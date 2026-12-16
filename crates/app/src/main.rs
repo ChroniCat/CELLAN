@@ -6690,7 +6690,12 @@ impl SheetApp {
             .map(|(index, s)| data_dialogs_ui::CfManagerSheetSummary {
                 index,
                 name: s.name.clone(),
-                rule_count: s.cf.blocks.iter().map(|b| b.rules.len()).sum(),
+                rule_count: data_dialogs_ui::cf_united_rule_groups(
+                    &s.cf.blocks,
+                    &s.cf.dxfs,
+                    &s.name,
+                )
+                .len(),
                 hidden: s.hidden,
             })
             .collect();
@@ -6727,16 +6732,20 @@ impl SheetApp {
                 data_dialogs_ui::CfManagerAction::NewRule => self.open_cf_new_rule_dlg(),
                 data_dialogs_ui::CfManagerAction::ClearSelection => self.clear_cf(),
                 data_dialogs_ui::CfManagerAction::ClearAll => self.apply_cf_preset("CfClearSheet"),
-                data_dialogs_ui::CfManagerAction::EditRule { block_idx, rule_idx } => {
-                    self.open_cf_edit_rule_dlg(block_idx, rule_idx);
+                data_dialogs_ui::CfManagerAction::EditRule { members } => {
+                    self.open_cf_edit_rule_group_dlg(&members);
                 }
-                data_dialogs_ui::CfManagerAction::DuplicateRule { block_idx, rule_idx } => {
+                data_dialogs_ui::CfManagerAction::DuplicateRule { members } => {
                     let mut created = None;
+                    let sh_name = sheet_name.clone();
                     if self.mutate_cf(
                         tr("复制条件格式规则", "Duplicate Conditional Formatting Rule"),
                         |cf| {
-                            created =
-                                data_dialogs_ui::duplicate_cf_rule_in_sheet(cf, block_idx, rule_idx);
+                            created = data_dialogs_ui::duplicate_cf_rule_group_in_sheet(
+                                cf,
+                                &members,
+                                &sh_name,
+                            );
                             created.is_some()
                         },
                     ) {
@@ -6750,28 +6759,10 @@ impl SheetApp {
                         }
                     }
                 }
-                data_dialogs_ui::CfManagerAction::ToggleStop {
-                    block_idx,
-                    rule_idx,
-                    stop,
-                } => {
+                data_dialogs_ui::CfManagerAction::ToggleStop { members, stop } => {
                     if self.mutate_cf(
                         tr("切换条件格式命中即停", "Toggle Conditional Formatting Stop If True"),
-                        |cf| {
-                            if let Some(rule) = cf
-                                .blocks
-                                .get_mut(block_idx)
-                                .and_then(|b| b.rules.get_mut(rule_idx))
-                            {
-                                if rule.kind.dxf_id().is_none() || rule.stop == stop {
-                                    return false;
-                                }
-                                rule.stop = stop;
-                                true
-                            } else {
-                                false
-                            }
-                        },
+                        |cf| data_dialogs_ui::toggle_cf_rule_group_stop_in_sheet(cf, &members, stop),
                     ) && self.net.is_none()
                     {
                         self.status = if stop {
@@ -6785,28 +6776,30 @@ impl SheetApp {
                     let mut parsed_edits = Vec::with_capacity(edits.len());
                     let mut bad = false;
                     for e in &edits {
-                        let parsed = sheetcore::cf::parse_sqref(&e.sqref);
+                        let parsed = data_dialogs_ui::parse_cf_sqref_input(&e.sqref);
                         if parsed.is_empty() {
                             bad = true;
                             break;
                         }
-                        parsed_edits.push((e.block_idx, e.rule_idx, parsed));
+                        parsed_edits.push((e.members.clone(), parsed));
                     }
                     if bad || parsed_edits.is_empty() {
                         self.status = tr(
-                            "条件格式区域无效，请使用 A1:B10 形式",
-                            "Invalid conditional formatting range. Use A1:B10 format.",
+                            "条件格式区域无效，请使用 A1:B10 或 ∪/逗号/空格分隔多区域",
+                            "Invalid conditional formatting range. Use A1:B10 or union ranges.",
                         )
                         .into();
                     } else {
                         let mut next_sel = None;
+                        let sh_name = sheet_name.clone();
                         if self.mutate_cf(
                             tr("修改条件格式区域", "Update Conditional Formatting Range"),
                             |cf| {
                                 let (changed, pos) =
-                                    data_dialogs_ui::apply_cf_rule_ranges_in_sheet(
+                                    data_dialogs_ui::apply_cf_rule_group_ranges_in_sheet(
                                         cf,
                                         &parsed_edits,
+                                        &sh_name,
                                     );
                                 next_sel = pos;
                                 changed
@@ -6815,10 +6808,13 @@ impl SheetApp {
                             data_dialogs_ui::set_cf_manager_selected(ctx, sh_id, next_sel);
                             if self.net.is_none() {
                                 self.status = if edits.len() == 1 {
+                                    let pretty = data_dialogs_ui::format_cf_union_ranges(
+                                        &parsed_edits[0].1,
+                                    );
                                     if en {
-                                        format!("Updated rule range to {}", edits[0].sqref)
+                                        format!("Updated rule range to {pretty}")
                                     } else {
-                                        format!("已更新规则区域为 {}", edits[0].sqref)
+                                        format!("已更新规则区域为 {pretty}")
                                     }
                                 } else if en {
                                     format!("Updated {} rule ranges", edits.len())
@@ -6829,13 +6825,13 @@ impl SheetApp {
                         }
                     }
                 }
-                data_dialogs_ui::CfManagerAction::DeleteRule { block_idx, rule_idx } => {
+                data_dialogs_ui::CfManagerAction::DeleteRule { members } => {
                     let mut next_sel = None;
                     if self.mutate_cf(
                         tr("删除条件格式规则", "Delete Conditional Formatting Rule"),
                         |cf| {
                             if let Some(sel) =
-                                data_dialogs_ui::delete_cf_rule_in_sheet(cf, block_idx, rule_idx)
+                                data_dialogs_ui::delete_cf_rule_group_in_sheet(cf, &members)
                             {
                                 next_sel = sel;
                                 true
@@ -6854,13 +6850,18 @@ impl SheetApp {
                         }
                     }
                 }
-                data_dialogs_ui::CfManagerAction::ReorderRule { from, target } => {
+                data_dialogs_ui::CfManagerAction::ReorderRule {
+                    from,
+                    target,
+                    move_up,
+                } => {
                     let mut moved_to = None;
                     if self.mutate_cf(
                         tr("调整条件格式优先级", "Reorder Conditional Formatting Rule"),
                         |cf| {
-                            moved_to =
-                                data_dialogs_ui::reorder_cf_rule_in_sheet(cf, from, target);
+                            moved_to = data_dialogs_ui::reorder_cf_rule_group_in_sheet(
+                                cf, &from, &target, move_up,
+                            );
                             moved_to.is_some()
                         },
                     ) {

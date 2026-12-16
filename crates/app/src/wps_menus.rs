@@ -323,6 +323,7 @@ impl CfRuleOp {
 #[derive(Clone, Debug)]
 pub(crate) struct CfRuleDlgState {
     pub edit_target: Option<(usize, usize)>,
+    pub edit_extra_members: Vec<(usize, usize)>,
     pub sqref: String,
     pub op: CfRuleOp,
     pub v1: String,
@@ -4922,14 +4923,7 @@ impl SheetApp {
     // ========================================================================
 
     fn sel_sqref_string(&self) -> String {
-        let (r1, c1, r2, c2) = self.sel_rect();
-        format!(
-            "{}{}:{}{}",
-            sheetcore::model::col_label(c1),
-            r1 + 1,
-            sheetcore::model::col_label(c2),
-            r2 + 1
-        )
+        crate::data_dialogs_ui::format_cf_union_ranges(&self.sel_rects())
     }
 
     pub(crate) fn open_cf_rule_dlg(&mut self, op: CfRuleOp) {
@@ -4962,6 +4956,7 @@ impl SheetApp {
         };
         self.dialogs.cell_sheet.cf_rule_dlg = Some(CfRuleDlgState {
             edit_target: None,
+            edit_extra_members: Vec::new(),
             sqref: self.sel_sqref_string(),
             op,
             v1,
@@ -5004,12 +4999,46 @@ impl SheetApp {
     }
 
     pub(crate) fn open_cf_edit_rule_dlg(&mut self, bi: usize, ri: usize) {
+        self.open_cf_edit_rule_group_dlg(&[(bi, ri)]);
+    }
+
+    pub(crate) fn open_cf_edit_rule_group_dlg(&mut self, members: &[(usize, usize)]) {
+        let Some(&(bi, ri)) = members.first() else { return };
         let sh = self.wb.sheet(self.sheet_idx);
         let Some(blk) = sh.cf.blocks.get(bi) else { return };
-        let Some(rule) = blk.rules.get(ri) else { return };
-        let sqref = crate::data_dialogs_ui::format_cf_block_ranges(&blk.ranges);
+        let Some(raw_rule) = blk.rules.get(ri) else { return };
+        let mut all_ranges = Vec::new();
+        let mut extra_members = Vec::new();
+        for &(mbi, mri) in members {
+            if let Some(mblk) = sh.cf.blocks.get(mbi)
+                && mri < mblk.rules.len()
+            {
+                all_ranges.extend_from_slice(&mblk.ranges);
+                if (mbi, mri) != (bi, ri) {
+                    extra_members.push((mbi, mri));
+                }
+            }
+        }
+        let coalesced = crate::data_dialogs_ui::coalesce_cf_ranges(&all_ranges);
+        let p_anchor = blk
+            .ranges
+            .first()
+            .map(|&(r1, c1, _, _)| (r1, c1))
+            .unwrap_or((0, 0));
+        let u_anchor = coalesced
+            .first()
+            .map(|&(r1, c1, _, _)| (r1, c1))
+            .unwrap_or(p_anchor);
+        let rule = crate::data_dialogs_ui::cf_rule_for_anchor(
+            raw_rule,
+            p_anchor,
+            u_anchor,
+            &sh.name,
+        );
+        let sqref = crate::data_dialogs_ui::format_cf_union_ranges(&coalesced);
         let mut st = CfRuleDlgState {
             edit_target: Some((bi, ri)),
+            edit_extra_members: extra_members,
             sqref,
             op: CfRuleOp::Greater,
             v1: String::new(),
@@ -5215,7 +5244,7 @@ impl SheetApp {
                 | CfRuleOp::Errors
                 | CfRuleOp::NoErrors
         );
-        let sqref_valid = !sheetcore::cf::parse_sqref(&st.sqref).is_empty();
+        let sqref_valid = !crate::data_dialogs_ui::parse_cf_sqref_input(&st.sqref).is_empty();
 
         ui_kit::window(ctx, &title, if en { 548.0_f32 } else { 496.0_f32 })
             .open(&mut open)
@@ -5296,7 +5325,7 @@ impl SheetApp {
                             ui,
                             &mut st.sqref,
                             232.0,
-                            tr("如 A1:D20（支持空格分隔多区域）", "e.g. A1:D20"),
+                            tr("如 A1:D20 或 A1:A7 ∪ A13:A20", "e.g. A1:D20 or A1:A7 ∪ A13:A20"),
                         );
                         if !sqref_valid {
                             ui.painter().rect_stroke(
@@ -5313,8 +5342,8 @@ impl SheetApp {
                     if !sqref_valid {
                         ui.label(
                             RichText::new(tr(
-                                "请输入有效的单元格区域，例如 A1:D20 或 A1:A10 C1:C10",
-                                "Enter a valid range such as A1:D20 or A1:A10 C1:C10.",
+                                "请输入有效的单元格区域，例如 A1:D20 或 A1:A7 ∪ A13:A20",
+                                "Enter a valid range such as A1:D20 or A1:A7 ∪ A13:A20.",
                             ))
                             .size(ui_kit::T_SMALL)
                             .color(pal.err_fg),
@@ -5822,53 +5851,71 @@ impl SheetApp {
                             },
                         );
                         if !st.use_custom_style {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            let row_w = ui.available_width();
-                            for (idx, lbl) in [
-                                (0u8, tr("浅红填充色深红色文本", "Light Red Fill with Dark Red Text")),
-                                (1, tr("黄填充色深黄色文本", "Yellow Fill with Dark Yellow Text")),
-                                (2, tr("绿填充色深绿色文本", "Green Fill with Dark Green Text")),
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let gap = 6.0_f32;
+                            let cell_w = ((ui.available_width() - gap) * 0.5).max(160.0);
+                            let presets = [
+                                (0u8, tr("浅红填充深红字", "Light Red Fill & Text")),
+                                (1, tr("黄填充深黄字", "Yellow Fill & Text")),
+                                (2, tr("绿填充深绿字", "Green Fill & Text")),
                                 (3, tr("仅浅红填充", "Light Red Fill")),
                                 (4, tr("仅红色文本", "Red Text")),
-                                (5, tr("浅蓝填充色深蓝色文本", "Light Blue Fill with Dark Blue Text")),
-                            ] {
-                                let selected = st.style_idx == idx;
-                                let dxf = preset_cf_dxf(idx, st.bold, st.italic);
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(Vec2::new(row_w, 24.0), Sense::click());
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                ui_kit::paint_dialog_row_bg(ui, rect, &resp, selected, pal);
-                                let sw = Rect::from_center_size(
-                                    egui::pos2(rect.left() + 24.0, rect.center().y),
-                                    Vec2::new(28.0, 16.0),
-                                );
-                                let preview_kind = CfKind::Blanks { blank: true, dxf: 0 };
-                                crate::data_dialogs_ui::draw_cf_format_preview(
-                                    ui,
-                                    sw,
-                                    &preview_kind,
-                                    &[dxf],
-                                    pal,
-                                );
-                                ui.painter().text(
-                                    egui::pos2(sw.right() + 9.0, rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    lbl,
-                                    if selected {
-                                        ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
-                                    } else {
-                                        FontId::proportional(ui_kit::T_BODY)
-                                    },
-                                    pal.text,
-                                );
-                                ui_kit::focus_ring(ui, &resp, rect, 5.0);
-                                ui_kit::a11y_name(&resp, lbl, ui.is_enabled(), Some(selected));
-                                if resp.clicked() {
-                                    st.style_idx = idx;
-                                    cf_sync_custom_from_preset(&mut st);
-                                }
+                                (5, tr("浅蓝填充深蓝字", "Light Blue Fill & Text")),
+                            ];
+                            for pair in presets.chunks(2) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for &(idx, lbl) in pair {
+                                        let selected = st.style_idx == idx;
+                                        let dxf = preset_cf_dxf(idx, st.bold, st.italic);
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(cell_w, 26.0),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(
+                                                egui::CursorIcon::PointingHand,
+                                            );
+                                        }
+                                        ui_kit::paint_dialog_row_bg(
+                                            ui, rect, &resp, selected, pal,
+                                        );
+                                        let sw = Rect::from_center_size(
+                                            egui::pos2(rect.left() + 20.0, rect.center().y),
+                                            Vec2::new(28.0, 16.0),
+                                        );
+                                        let preview_kind = CfKind::Blanks { blank: true, dxf: 0 };
+                                        crate::data_dialogs_ui::draw_cf_format_preview(
+                                            ui,
+                                            sw,
+                                            &preview_kind,
+                                            &[dxf],
+                                            pal,
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(sw.right() + 7.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            lbl,
+                                            if selected {
+                                                ui_kit::medium_in(ui.ctx(), ui_kit::T_SMALL)
+                                            } else {
+                                                FontId::proportional(ui_kit::T_SMALL)
+                                            },
+                                            pal.text,
+                                        );
+                                        ui_kit::focus_ring(ui, &resp, rect, 5.0);
+                                        ui_kit::a11y_name(
+                                            &resp,
+                                            lbl,
+                                            ui.is_enabled(),
+                                            Some(selected),
+                                        );
+                                        if resp.clicked() {
+                                            st.style_idx = idx;
+                                            cf_sync_custom_from_preset(&mut st);
+                                        }
+                                    }
+                                });
                             }
                         } else {
                             ui.horizontal_wrapped(|ui| {
@@ -5973,7 +6020,9 @@ impl SheetApp {
             });
 
         if apply {
-            let parsed_ranges = sheetcore::cf::parse_sqref(&st.sqref);
+            let parsed_ranges = crate::data_dialogs_ui::coalesce_cf_ranges(
+                &crate::data_dialogs_ui::parse_cf_sqref_input(&st.sqref),
+            );
             if parsed_ranges.is_empty() {
                 return;
             }
@@ -6032,6 +6081,9 @@ impl SheetApp {
             let stop_v = if st.op.uses_dxf() { st.stop } else { false };
             if let Some((bi, ri)) = st.edit_target {
                 let sh_id = self.wb.sheet(self.sheet_idx).identity;
+                let mut members = Vec::with_capacity(1 + st.edit_extra_members.len());
+                members.push((bi, ri));
+                members.extend(st.edit_extra_members.iter().copied());
                 let mut next_sel = Some((bi, ri));
                 if self.mutate_cf(tr("编辑条件格式规则", "Edit Conditional Formatting Rule"), |cf| {
                     if cf
@@ -6046,28 +6098,19 @@ impl SheetApp {
                         let idx = ensure_cf_dxf(cf, want);
                         kind.remap_dxf(&[idx]);
                     }
-                    let blk_len = cf.blocks[bi].rules.len();
-                    let range_changed = cf.blocks[bi].ranges != parsed_ranges;
-                    if blk_len > 1 && range_changed {
-                        let pivot = cf.blocks[bi].pivot;
-                        let mut rule = cf.blocks[bi].rules.remove(ri);
-                        rule.kind = kind;
-                        rule.stop = stop_v;
-                        let new_bi = cf.blocks.len();
-                        cf.blocks.push(sheetcore::cf::CfBlock {
-                            ranges: parsed_ranges,
-                            rules: vec![rule],
-                            pivot,
-                        });
-                        next_sel = Some((new_bi, 0));
+                    let updated = crate::data_dialogs_ui::update_cf_rule_group_in_sheet(
+                        cf,
+                        &members,
+                        parsed_ranges,
+                        kind,
+                        stop_v,
+                    );
+                    if let Some(pos) = updated {
+                        next_sel = Some(pos);
+                        true
                     } else {
-                        let blk = &mut cf.blocks[bi];
-                        blk.ranges = parsed_ranges;
-                        let rule = &mut blk.rules[ri];
-                        rule.kind = kind;
-                        rule.stop = stop_v;
+                        false
                     }
-                    true
                 }) {
                     crate::data_dialogs_ui::set_cf_manager_selected(ctx, sh_id, next_sel);
                     if self.net.is_none() {

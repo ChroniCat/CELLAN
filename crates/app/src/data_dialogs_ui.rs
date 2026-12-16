@@ -37,11 +37,10 @@ pub(crate) struct CfManagerCtx<'a> {
     pub(crate) dxf_unsupported: bool,
 }
 
-/// 单条规则的应用区域修改意图。
+/// 单条（或并集分组）规则的应用区域修改意图。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CfRangeEdit {
-    pub(crate) block_idx: usize,
-    pub(crate) rule_idx: usize,
+    pub(crate) members: Vec<(usize, usize)>,
     pub(crate) sqref: String,
 }
 
@@ -52,12 +51,16 @@ pub(crate) enum CfManagerAction {
     NewRule,
     ClearSelection,
     ClearAll,
-    EditRule { block_idx: usize, rule_idx: usize },
-    DuplicateRule { block_idx: usize, rule_idx: usize },
-    ToggleStop { block_idx: usize, rule_idx: usize, stop: bool },
+    EditRule { members: Vec<(usize, usize)> },
+    DuplicateRule { members: Vec<(usize, usize)> },
+    ToggleStop { members: Vec<(usize, usize)>, stop: bool },
     ApplyRanges(Vec<CfRangeEdit>),
-    DeleteRule { block_idx: usize, rule_idx: usize },
-    ReorderRule { from: (usize, usize), target: (usize, usize) },
+    DeleteRule { members: Vec<(usize, usize)> },
+    ReorderRule {
+        from: Vec<(usize, usize)>,
+        target: Vec<(usize, usize)>,
+        move_up: bool,
+    },
     GotoRanges(Vec<(u32, u32, u32, u32)>),
 }
 
@@ -72,8 +75,12 @@ struct CfMgrUiState {
     scope: CfMgrScope,
     search: String,
     selected: Option<(usize, usize)>,
-    /// Keyed by `(block_idx, rule_idx)` -> `(baseline_sqref, draft_sqref)`
+    /// Keyed by group `primary = (block_idx, rule_idx)` -> `(baseline_union_sqref, draft_sqref)`
     range_drafts: BTreeMap<(usize, usize), (String, String)>,
+    /// Active inline range editor for a multi-range union chip strip (keyed by group `primary`)
+    editing_range_for: Option<(usize, usize)>,
+    /// One-shot focus request applied on the exact frame the inline range editor mounts
+    focus_range_edit: Option<(usize, usize)>,
 }
 
 impl Default for CfMgrUiState {
@@ -83,6 +90,8 @@ impl Default for CfMgrUiState {
             search: String::new(),
             selected: None,
             range_drafts: BTreeMap::new(),
+            editing_range_for: None,
+            focus_range_edit: None,
         }
     }
 }
@@ -102,16 +111,145 @@ pub(crate) fn set_cf_manager_selected(
         let st = d.get_temp_mut_or_default::<CfMgrUiState>(id);
         st.selected = selected;
         st.range_drafts.clear();
+        st.editing_range_for = None;
+        st.focus_range_edit = None;
     });
 }
 
-/// 格式化条件格式规则块的应用区域文本（如 `"A1:B10 D1:D5"`）。
+/// 格式化条件格式规则块的 OOXML 规范应用区域文本（如 `"A1:B10 D1:D5"`）。
 pub(crate) fn format_cf_block_ranges(ranges: &[(u32, u32, u32, u32)]) -> String {
     ranges
         .iter()
         .map(|(r1, c1, r2, c2)| format!("{}{}:{}{}", col_label(*c1), r1 + 1, col_label(*c2), r2 + 1))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// 规范化单个矩形并格式化为人类友好标签（单格 `A5`、整列 `A:A`、整行 `2:5`、常规 `A1:A7`）。
+pub(crate) fn format_single_cf_range(rect: (u32, u32, u32, u32)) -> String {
+    const MAX_ROW: u32 = 1_048_575;
+    const MAX_COL: u32 = 16_383;
+    let (r1, c1, r2, c2) = (
+        rect.0.min(rect.2),
+        rect.1.min(rect.3),
+        rect.0.max(rect.2),
+        rect.1.max(rect.3),
+    );
+    if r1 == 0 && r2 >= MAX_ROW && !(c1 == 0 && c2 >= MAX_COL) {
+        format!("{}:{}", col_label(c1), col_label(c2))
+    } else if c1 == 0 && c2 >= MAX_COL && !(r1 == 0 && r2 >= MAX_ROW) {
+        format!("{}:{}", r1 + 1, r2 + 1)
+    } else if r1 == r2 && c1 == c2 {
+        format!("{}{}", col_label(c1), r1 + 1)
+    } else {
+        format!("{}{}:{}{}", col_label(c1), r1 + 1, col_label(c2), r2 + 1)
+    }
+}
+
+/// 合并相邻/重叠的同宽纵带与同高横带，按阅读顺序 `(r1, c1, r2, c2)` 排序去重。
+pub(crate) fn coalesce_cf_ranges(ranges: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)> {
+    let mut out: Vec<(u32, u32, u32, u32)> = ranges
+        .iter()
+        .map(|&(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    if out.len() <= 1 || out.len() > 256 {
+        return out;
+    }
+    loop {
+        let mut merged = false;
+        'outer: for i in 0..out.len() {
+            for j in (i + 1)..out.len() {
+                let a = out[i];
+                let b = out[j];
+                // 包含去重
+                if a.0 <= b.0 && a.1 <= b.1 && a.2 >= b.2 && a.3 >= b.3 {
+                    out.remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+                if b.0 <= a.0 && b.1 <= a.1 && b.2 >= a.2 && b.3 >= a.3 {
+                    out[i] = b;
+                    out.remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+                // 同列跨度纵向相邻或重叠 -> 合并
+                if a.1 == b.1
+                    && a.3 == b.3
+                    && a.0 <= b.2.saturating_add(1)
+                    && b.0 <= a.2.saturating_add(1)
+                {
+                    out[i] = (a.0.min(b.0), a.1, a.2.max(b.2), a.3);
+                    out.remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+                // 同行跨度横向相邻或重叠 -> 合并
+                if a.0 == b.0
+                    && a.2 == b.2
+                    && a.1 <= b.3.saturating_add(1)
+                    && b.1 <= a.3.saturating_add(1)
+                {
+                    out[i] = (a.0, a.1.min(b.1), a.2, a.3.max(b.3));
+                    out.remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !merged {
+            break;
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// 格式化条件格式并集区域文本（如 `"A1:A7 ∪ A13:A20"`；单区域直接返回 `"A1:A20"`）。
+pub(crate) fn format_cf_union_ranges(ranges: &[(u32, u32, u32, u32)]) -> String {
+    let coalesced = coalesce_cf_ranges(ranges);
+    coalesced
+        .iter()
+        .map(|&r| format_single_cf_range(r))
+        .collect::<Vec<_>>()
+        .join(" ∪ ")
+}
+
+/// 解析用户输入的条件格式区域表达式：兼容 `∪`、`,`、`、`、`;`、`+` 与空格分隔，严格拒绝含非法片段的输入。
+pub(crate) fn parse_cf_sqref_input(s: &str) -> Vec<(u32, u32, u32, u32)> {
+    let normalized: String = s
+        .chars()
+        .map(|ch| match ch {
+            '∪' | ',' | '，' | ';' | '；' | '+' | '、' => ' ',
+            other => other,
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut saw_any = false;
+    for tok in normalized.split_whitespace() {
+        saw_any = true;
+        let parsed = sheetcore::cf::parse_sqref(tok);
+        if parsed.len() != 1 {
+            return Vec::new();
+        }
+        out.extend(parsed);
+    }
+    if !saw_any {
+        return Vec::new();
+    }
+    out
+}
+
+/// 统计并集矩形集合的总单元格数（不重复计入非重叠片段）。
+fn cf_range_cell_count(ranges: &[(u32, u32, u32, u32)]) -> u64 {
+    ranges.iter().fold(0u64, |acc, &(r1, c1, r2, c2)| {
+        let rows = u64::from(r2.max(r1) - r1.min(r2) + 1);
+        let cols = u64::from(c2.max(c1) - c1.min(c2) + 1);
+        acc.saturating_add(rows.saturating_mul(cols))
+    })
 }
 
 /// 两个闭区间矩形是否相交。
@@ -124,14 +262,41 @@ pub(crate) fn cf_rects_intersect(
     ar1 <= br2 && ar2 >= br1 && ac1 <= bc2 && ac2 >= bc1
 }
 
+/// 判断两组矩形列表之间是否存在任意交集。
+fn cf_range_lists_intersect(
+    a: &[(u32, u32, u32, u32)],
+    b: &[(u32, u32, u32, u32)],
+) -> bool {
+    a.iter().any(|&ra| b.iter().any(|&rb| cf_rects_intersect(ra, rb)))
+}
+
 /// 判断规则块是否与当前选区集合（含多选区）有任意交集。
 pub(crate) fn cf_block_intersects_selection(
     blk: &sheetcore::cf::CfBlock,
     sel_rects: &[(u32, u32, u32, u32)],
 ) -> bool {
-    blk.ranges
-        .iter()
-        .any(|&r| sel_rects.iter().any(|&s| cf_rects_intersect(r, s)))
+    cf_range_lists_intersect(&blk.ranges, sel_rects)
+}
+
+/// 将单条规则中的相对公式从 `old_anchor` 平移至 `new_anchor`（用于展示、编辑与并集归并）。
+pub(crate) fn cf_rule_for_anchor(
+    rule: &sheetcore::cf::CfRule,
+    old_anchor: (u32, u32),
+    new_anchor: (u32, u32),
+    sheet_name: &str,
+) -> sheetcore::cf::CfRule {
+    let mut out = rule.clone();
+    let dr = i64::from(new_anchor.0) - i64::from(old_anchor.0);
+    let dc = i64::from(new_anchor.1) - i64::from(old_anchor.1);
+    if dr != 0 || dc != 0 {
+        crate::cell_edit_ops::translate_cf_rules(
+            std::slice::from_mut(&mut out),
+            dr,
+            dc,
+            sheet_name,
+        );
+    }
+    out
 }
 
 /// 按核心求值优先级 `(rule.priority, block_idx, rule_idx)` 返回全表规则顺序。
@@ -144,6 +309,361 @@ pub(crate) fn cf_sorted_rule_entries(blocks: &[sheetcore::cf::CfBlock]) -> Vec<(
     }
     entries.sort_unstable_by_key(|&(p, bi, ri)| (p, bi, ri));
     entries.into_iter().map(|(_, bi, ri)| (bi, ri)).collect()
+}
+
+/// 条件格式管理器中的「并集规则分组」：
+/// 将因中间插入/粘贴等操作被拆分为上下（或左右）多个同义分离块的规则合并展示为同一并集项，
+/// 同时严格保证每个单元格的求值语义与优先级顺序不发生任何改变。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CfRuleGroup {
+    /// 代表项（组内最高优先级的 `(block_idx, rule_idx)`）。
+    pub(crate) primary: (usize, usize),
+    /// 组成该并集的全部底层 `(block_idx, rule_idx)`（首项必为 `primary`）。
+    pub(crate) members: Vec<(usize, usize)>,
+    /// 归并相邻片段并按阅读顺序排序后的全部并集区域。
+    pub(crate) ranges: Vec<(u32, u32, u32, u32)>,
+    /// 该并集由多于 1 个底层独立规则块联合而成。
+    pub(crate) merged_blocks: bool,
+}
+
+fn cf_kind_uses_block_stats(kind: &sheetcore::cf::CfKind) -> bool {
+    matches!(
+        kind,
+        sheetcore::cf::CfKind::Dup { .. }
+            | sheetcore::cf::CfKind::Top { .. }
+            | sheetcore::cf::CfKind::Avg { .. }
+            | sheetcore::cf::CfKind::Scale { .. }
+            | sheetcore::cf::CfKind::Bar { .. }
+            | sheetcore::cf::CfKind::IconSet { .. }
+    )
+}
+
+fn cf_norm_formula_str(s: &str) -> String {
+    let t = s.trim();
+    t.strip_prefix('=').unwrap_or(t).trim().to_string()
+}
+
+fn cf_same_relative_formula(
+    f1: &str,
+    f2: &str,
+    dr: i64,
+    dc: i64,
+    sheet_name: &str,
+) -> bool {
+    let n1 = cf_norm_formula_str(f1);
+    let n2 = cf_norm_formula_str(f2);
+    if n1.is_empty() && n2.is_empty() {
+        return true;
+    }
+    if dr == 0 && dc == 0 {
+        return n1 == n2;
+    }
+    let fwd = cf_norm_formula_str(&sheetcore::refs::translate(&n1, dr, dc, sheet_name));
+    if fwd != n2 {
+        return false;
+    }
+    let rev = cf_norm_formula_str(&sheetcore::refs::translate(&n2, -dr, -dc, sheet_name));
+    rev == n1
+}
+
+fn cf_same_cfvo(
+    v1: &sheetcore::cf::Cfvo,
+    v2: &sheetcore::cf::Cfvo,
+    dr: i64,
+    dc: i64,
+    sheet_name: &str,
+) -> bool {
+    if v1.kind != v2.kind {
+        return false;
+    }
+    match v1.kind {
+        sheetcore::cf::CfvoKind::Min | sheetcore::cf::CfvoKind::Max => true,
+        sheetcore::cf::CfvoKind::Formula => {
+            cf_same_relative_formula(&v1.formula, &v2.formula, dr, dc, sheet_name)
+        }
+        sheetcore::cf::CfvoKind::Num
+        | sheetcore::cf::CfvoKind::Percent
+        | sheetcore::cf::CfvoKind::Percentile => (v1.val - v2.val).abs() <= 1e-9,
+    }
+}
+
+fn cf_rules_equivalent_for_union(
+    blocks: &[sheetcore::cf::CfBlock],
+    dxfs: &[sheetcore::cf::Dxf],
+    sheet_name: &str,
+    e1: (usize, usize),
+    e2: (usize, usize),
+) -> bool {
+    if e1.0 == e2.0 {
+        return false;
+    }
+    let (Some(b1), Some(b2)) = (blocks.get(e1.0), blocks.get(e2.0)) else {
+        return false;
+    };
+    let (Some(r1), Some(r2)) = (b1.rules.get(e1.1), b2.rules.get(e2.1)) else {
+        return false;
+    };
+    if b1.pivot != b2.pivot || r1.stop != r2.stop {
+        return false;
+    }
+    let (Some(&(ar1, ac1, _, _)), Some(&(ar2, ac2, _, _))) =
+        (b1.ranges.first(), b2.ranges.first())
+    else {
+        return false;
+    };
+    match (r1.kind.dxf_id(), r2.kind.dxf_id()) {
+        (Some(id1), Some(id2)) => {
+            if id1 != id2 && dxfs.get(id1) != dxfs.get(id2) {
+                return false;
+            }
+        }
+        (None, None) => {}
+        _ => return false,
+    }
+    let dr = i64::from(ar2) - i64::from(ar1);
+    let dc = i64::from(ac2) - i64::from(ac1);
+    use sheetcore::cf::{CfKind, CfOp};
+    match (&r1.kind, &r2.kind) {
+        (
+            CfKind::CellIs { op: op1, a: a1, b: b1, .. },
+            CfKind::CellIs { op: op2, a: a2, b: b2, .. },
+        ) => {
+            op1 == op2
+                && cf_same_relative_formula(a1, a2, dr, dc, sheet_name)
+                && (!matches!(op1, CfOp::Between | CfOp::NotBetween)
+                    || cf_same_relative_formula(b1, b2, dr, dc, sheet_name))
+        }
+        (CfKind::Text { contains: c1, .. }, CfKind::Text { contains: c2, .. }) => c1 == c2,
+        (
+            CfKind::TextMatch { op: op1, text: t1, .. },
+            CfKind::TextMatch { op: op2, text: t2, .. },
+        ) => op1 == op2 && t1 == t2,
+        (CfKind::TimePeriod { period: p1, .. }, CfKind::TimePeriod { period: p2, .. }) => {
+            p1 == p2
+        }
+        (CfKind::Blanks { blank: b1, .. }, CfKind::Blanks { blank: b2, .. }) => b1 == b2,
+        (CfKind::Errors { error: er1, .. }, CfKind::Errors { error: er2, .. }) => er1 == er2,
+        (CfKind::Expr { formula: f1, .. }, CfKind::Expr { formula: f2, .. }) => {
+            cf_same_relative_formula(f1, f2, dr, dc, sheet_name)
+        }
+        (CfKind::Dup { unique: u1, .. }, CfKind::Dup { unique: u2, .. }) => u1 == u2,
+        (
+            CfKind::Top { top: t1, n: n1, percent: p1, .. },
+            CfKind::Top { top: t2, n: n2, percent: p2, .. },
+        ) => t1 == t2 && n1 == n2 && p1 == p2,
+        (CfKind::Avg { above: a1, .. }, CfKind::Avg { above: a2, .. }) => a1 == a2,
+        (CfKind::Scale { points: p1 }, CfKind::Scale { points: p2 }) => {
+            p1.len() == p2.len()
+                && p1.iter().zip(p2.iter()).all(|((v1, c1), (v2, c2))| {
+                    c1 == c2 && cf_same_cfvo(v1, v2, dr, dc, sheet_name)
+                })
+        }
+        (
+            CfKind::Bar {
+                color: c1,
+                neg_color: nc1,
+                min: min1,
+                max: max1,
+                show_value: sv1,
+            },
+            CfKind::Bar {
+                color: c2,
+                neg_color: nc2,
+                min: min2,
+                max: max2,
+                show_value: sv2,
+            },
+        ) => {
+            c1 == c2
+                && nc1 == nc2
+                && sv1 == sv2
+                && cf_same_cfvo(min1, min2, dr, dc, sheet_name)
+                && cf_same_cfvo(max1, max2, dr, dc, sheet_name)
+        }
+        (
+            CfKind::IconSet {
+                set: s1,
+                reverse: rev1,
+                thresholds: th1,
+                show_value: sv1,
+            },
+            CfKind::IconSet {
+                set: s2,
+                reverse: rev2,
+                thresholds: th2,
+                show_value: sv2,
+            },
+        ) => {
+            s1 == s2
+                && rev1 == rev2
+                && sv1 == sv2
+                && th1.len() == th2.len()
+                && th1
+                    .iter()
+                    .zip(th2.iter())
+                    .all(|(v1, v2)| cf_same_cfvo(v1, v2, dr, dc, sheet_name))
+        }
+        _ => false,
+    }
+}
+
+fn cf_ranges_bounds(ranges: &[(u32, u32, u32, u32)]) -> Option<(u32, u32, u32, u32)> {
+    let mut r1 = u32::MAX;
+    let mut c1 = u32::MAX;
+    let mut r2 = 0u32;
+    let mut c2 = 0u32;
+    if ranges.is_empty() {
+        return None;
+    }
+    for &(a, b, c, d) in ranges {
+        r1 = r1.min(a.min(c));
+        c1 = c1.min(b.min(d));
+        r2 = r2.max(a.max(c));
+        c2 = c2.max(b.max(d));
+    }
+    Some((r1, c1, r2, c2))
+}
+
+/// 统计类规则（色阶/数据条/图标集/重复值/前N/平均值）仅在明确呈现「同列/同行被中间插入块打断或紧邻」时
+/// 才联合为同一并集分组，避免把两列独立的数据条（如 B2:B20 与 D2:D20）误合并。
+fn cf_stats_split_bridged(
+    blocks: &[sheetcore::cf::CfBlock],
+    group_members: &[(usize, usize)],
+    group_ranges: &[(u32, u32, u32, u32)],
+    cand_bi: usize,
+    cand_ranges: &[(u32, u32, u32, u32)],
+) -> bool {
+    let (Some((ar1, ac1, ar2, ac2)), Some((br1, bc1, br2, bc2))) =
+        (cf_ranges_bounds(group_ranges), cf_ranges_bounds(cand_ranges))
+    else {
+        return false;
+    };
+    let is_other_block = |bi: usize| {
+        bi != cand_bi && !group_members.iter().any(|&(mbi, _)| mbi == bi)
+    };
+    // 1. 同列跨度：紧邻或中间存在其它条件格式块穿插
+    if ac1 == bc1 && ac2 == bc2 {
+        if ar2.saturating_add(1) == br1 || br2.saturating_add(1) == ar1 {
+            return true;
+        }
+        let (gap_top, gap_bot) = if ar2 < br1 {
+            (ar2 + 1, br1 - 1)
+        } else if br2 < ar1 {
+            (br2 + 1, ar1 - 1)
+        } else {
+            // 候选区落在组边界内部（例如原有块为 A1:A7 ∪ A13:A20，候选为 A8:A12）
+            return true;
+        };
+        if gap_top <= gap_bot {
+            let gap = (gap_top, ac1, gap_bot, ac2);
+            if blocks
+                .iter()
+                .enumerate()
+                .any(|(bi, b)| is_other_block(bi) && cf_range_lists_intersect(&b.ranges, &[gap]))
+            {
+                return true;
+            }
+        }
+    }
+    // 2. 同行跨度：紧邻或中间存在其它条件格式块穿插
+    if ar1 == br1 && ar2 == br2 {
+        if ac2.saturating_add(1) == bc1 || bc2.saturating_add(1) == ac1 {
+            return true;
+        }
+        let (gap_left, gap_right) = if ac2 < bc1 {
+            (ac2 + 1, bc1 - 1)
+        } else if bc2 < ac1 {
+            (bc2 + 1, ac1 - 1)
+        } else {
+            return true;
+        };
+        if gap_left <= gap_right {
+            let gap = (ar1, gap_left, ar2, gap_right);
+            if blocks
+                .iter()
+                .enumerate()
+                .any(|(bi, b)| is_other_block(bi) && cf_range_lists_intersect(&b.ranges, &[gap]))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 将全表规则按真实求值优先级分组：将互不相交、语义等价（含相对公式锚点等价）且与中间规则无交集冲突的
+/// 分裂规则联合为同一 `CfRuleGroup`，保证每个单元格上的最终求值优先级完全不变。
+pub(crate) fn cf_united_rule_groups(
+    blocks: &[sheetcore::cf::CfBlock],
+    dxfs: &[sheetcore::cf::Dxf],
+    sheet_name: &str,
+) -> Vec<CfRuleGroup> {
+    let ordered = cf_sorted_rule_entries(blocks);
+    let mut groups: Vec<CfRuleGroup> = Vec::with_capacity(ordered.len());
+    for entry @ (bi, ri) in ordered {
+        let Some(blk) = blocks.get(bi) else {
+            continue;
+        };
+        let Some(rule) = blk.rules.get(ri) else {
+            continue;
+        };
+        let uses_stats = cf_kind_uses_block_stats(&rule.kind);
+        let mut target_group: Option<usize> = None;
+        for g_idx in 0..groups.len() {
+            // 1. 必须语义等价（含 DXF 与相对公式锚点等价）
+            if !cf_rules_equivalent_for_union(
+                blocks,
+                dxfs,
+                sheet_name,
+                groups[g_idx].primary,
+                entry,
+            ) {
+                continue;
+            }
+            // 2. 必须与目标组已有区域互不相交（避免吞并同区域重复规则）
+            if cf_range_lists_intersect(&groups[g_idx].ranges, &blk.ranges) {
+                continue;
+            }
+            // 3. 优先级可交换不变量：位于 g_idx 之后的任何已放置组都不得与当前候选区域相交，
+            //    确保将 entry 提升到 g_idx 后，表内任意单元格上的规则求值先后顺序完全不变。
+            if groups[(g_idx + 1)..]
+                .iter()
+                .any(|later| cf_range_lists_intersect(&later.ranges, &blk.ranges))
+            {
+                continue;
+            }
+            // 4. 统计类规则仅在同列/同行被中间块打断或紧邻时联合，避免误合并两列独立数据条/色阶
+            if uses_stats
+                && !cf_stats_split_bridged(
+                    blocks,
+                    &groups[g_idx].members,
+                    &groups[g_idx].ranges,
+                    bi,
+                    &blk.ranges,
+                )
+            {
+                continue;
+            }
+            target_group = Some(g_idx);
+            break;
+        }
+        if let Some(g_idx) = target_group {
+            groups[g_idx].members.push(entry);
+            groups[g_idx].ranges.extend_from_slice(&blk.ranges);
+            groups[g_idx].merged_blocks = true;
+        } else {
+            groups.push(CfRuleGroup {
+                primary: entry,
+                members: vec![entry],
+                ranges: blk.ranges.clone(),
+                merged_blocks: false,
+            });
+        }
+    }
+    for g in &mut groups {
+        g.ranges = coalesce_cf_ranges(&g.ranges);
+    }
+    groups
 }
 
 fn normalize_cf_order_tracking(
@@ -190,7 +710,46 @@ fn normalize_cf_order_tracking(
     tracked
 }
 
-/// 将规则 `from` 调整到 `target` 所在全局优先级位置（支持同块内与跨块精确调序）。
+/// 将规则分组 `from` 整体移动到相邻分组 `target` 之前（`move_up == true`）或之后（`move_up == false`）。
+/// 返回移动后组内主代表项的新 `(block_idx, rule_idx)`。
+pub(crate) fn reorder_cf_rule_group_in_sheet(
+    cf: &mut sheetcore::cf::CfSheet,
+    from: &[(usize, usize)],
+    target: &[(usize, usize)],
+    move_up: bool,
+) -> Option<(usize, usize)> {
+    if from.is_empty() || target.is_empty() {
+        return None;
+    }
+    let from_set: BTreeSet<(usize, usize)> = from.iter().copied().collect();
+    let target_set: BTreeSet<(usize, usize)> = target.iter().copied().collect();
+    if from_set.iter().any(|x| target_set.contains(x)) {
+        return None;
+    }
+    let ordered = cf_sorted_rule_entries(&cf.blocks);
+    let moved_items: Vec<(usize, usize)> = ordered
+        .iter()
+        .copied()
+        .filter(|x| from_set.contains(x))
+        .collect();
+    if moved_items.is_empty() {
+        return None;
+    }
+    let mut remaining: Vec<(usize, usize)> = ordered
+        .into_iter()
+        .filter(|x| !from_set.contains(x))
+        .collect();
+    let insert_at = if move_up {
+        remaining.iter().position(|x| target_set.contains(x))?
+    } else {
+        remaining.iter().rposition(|x| target_set.contains(x))? + 1
+    };
+    let tracked = moved_items[0];
+    remaining.splice(insert_at..insert_at, moved_items);
+    normalize_cf_order_tracking(cf, &remaining, Some(tracked))
+}
+
+/// 将单条规则 `from` 调整到 `target` 所在全局优先级位置（支持同块内与跨块精确调序）。
 /// 返回移动后规则的新 `(block_idx, rule_idx)`。
 pub(crate) fn reorder_cf_rule_in_sheet(
     cf: &mut sheetcore::cf::CfSheet,
@@ -200,129 +759,448 @@ pub(crate) fn reorder_cf_rule_in_sheet(
     if from == target {
         return None;
     }
-    let mut ordered = cf_sorted_rule_entries(&cf.blocks);
+    let ordered = cf_sorted_rule_entries(&cf.blocks);
     let pos_from = ordered.iter().position(|&x| x == from)?;
     let pos_target = ordered.iter().position(|&x| x == target)?;
-    let moved = ordered.remove(pos_from);
-    ordered.insert(pos_target, moved);
-    normalize_cf_order_tracking(cf, &ordered, Some(moved))
+    reorder_cf_rule_group_in_sheet(cf, &[from], &[target], pos_from > pos_target)
 }
 
-/// 复制一条条件格式规则，并紧随原规则之后排布优先级。
-/// 返回新规则的 `(block_idx, rule_idx)`。
-pub(crate) fn duplicate_cf_rule_in_sheet(
+/// 复制整组规则（并集自动归并为单个多区域块），并紧随原主规则之后排布优先级。
+pub(crate) fn duplicate_cf_rule_group_in_sheet(
     cf: &mut sheetcore::cf::CfSheet,
-    bi: usize,
-    ri: usize,
+    members: &[(usize, usize)],
+    sheet_name: &str,
 ) -> Option<(usize, usize)> {
-    let blk = cf.blocks.get(bi)?;
-    let rule = blk.rules.get(ri)?.clone();
-    let ranges = blk.ranges.clone();
-    let pivot = blk.pivot;
+    let &(pbi, pri) = members.first()?;
+    let primary_blk = cf.blocks.get(pbi)?;
+    let primary_rule = primary_blk.rules.get(pri)?;
+    let primary_anchor = primary_blk
+        .ranges
+        .first()
+        .map(|&(r1, c1, _, _)| (r1, c1))
+        .unwrap_or((0, 0));
+    let mut union_ranges = Vec::new();
+    for &(bi, ri) in members {
+        if let Some(blk) = cf.blocks.get(bi)
+            && ri < blk.rules.len()
+        {
+            union_ranges.extend_from_slice(&blk.ranges);
+        }
+    }
+    let ranges = coalesce_cf_ranges(&union_ranges);
+    if ranges.is_empty() {
+        return None;
+    }
+    let new_anchor = (ranges[0].0, ranges[0].1);
+    let rule = cf_rule_for_anchor(primary_rule, primary_anchor, new_anchor, sheet_name);
+    let pivot = primary_blk.pivot;
     let mut ordered = cf_sorted_rule_entries(&cf.blocks);
-    let pos = ordered.iter().position(|&x| x == (bi, ri))?;
+    let member_set: BTreeSet<(usize, usize)> = members.iter().copied().collect();
+    let insert_pos = ordered.iter().rposition(|x| member_set.contains(x))? + 1;
     let new_bi = cf.blocks.len();
     cf.blocks.push(sheetcore::cf::CfBlock {
         ranges,
         rules: vec![rule],
         pivot,
     });
-    ordered.insert(pos + 1, (new_bi, 0));
+    ordered.insert(insert_pos, (new_bi, 0));
     normalize_cf_order_tracking(cf, &ordered, Some((new_bi, 0)))
 }
 
-/// 删除指定规则并保留其余规则的相对优先级顺序。
-/// 返回 `Some(next_selected)` 表示已删除，`None` 表示索引无效。
+/// 复制单条条件格式规则，并紧随原规则之后排布优先级。
+pub(crate) fn duplicate_cf_rule_in_sheet(
+    cf: &mut sheetcore::cf::CfSheet,
+    bi: usize,
+    ri: usize,
+) -> Option<(usize, usize)> {
+    duplicate_cf_rule_group_in_sheet(cf, &[(bi, ri)], "")
+}
+
+/// 切换整组规则的「命中即停」标志。
+pub(crate) fn toggle_cf_rule_group_stop_in_sheet(
+    cf: &mut sheetcore::cf::CfSheet,
+    members: &[(usize, usize)],
+    stop: bool,
+) -> bool {
+    let mut changed = false;
+    for &(bi, ri) in members {
+        if let Some(rule) = cf.blocks.get_mut(bi).and_then(|b| b.rules.get_mut(ri))
+            && rule.kind.dxf_id().is_some()
+            && rule.stop != stop
+        {
+            rule.stop = stop;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 删除整组条件格式规则并保留其余规则的相对优先级顺序。
+/// 返回 `Some(next_selected)` 表示已删除，`None` 表示无有效目标。
+pub(crate) fn delete_cf_rule_group_in_sheet(
+    cf: &mut sheetcore::cf::CfSheet,
+    members: &[(usize, usize)],
+) -> Option<Option<(usize, usize)>> {
+    let valid: BTreeSet<(usize, usize)> = members
+        .iter()
+        .copied()
+        .filter(|&(bi, ri)| cf.blocks.get(bi).and_then(|b| b.rules.get(ri)).is_some())
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let ordered = cf_sorted_rule_entries(&cf.blocks);
+    let first_removed_pos = ordered.iter().position(|x| valid.contains(x))?;
+    let mut remaining: Vec<(usize, usize)> = ordered
+        .into_iter()
+        .filter(|x| !valid.contains(x))
+        .collect();
+    let next_hint = remaining
+        .get(first_removed_pos)
+        .or_else(|| first_removed_pos.checked_sub(1).and_then(|p| remaining.get(p)))
+        .copied();
+
+    // 按降序 (bi, ri) 逐条删除并同步修正同块内后续下标
+    let mut desc: Vec<(usize, usize)> = valid.into_iter().collect();
+    desc.sort_unstable_by(|a, b| b.cmp(a));
+    let mut adjusted_hint = next_hint;
+    for (bi, ri) in desc {
+        cf.blocks[bi].rules.remove(ri);
+        for entry in &mut remaining {
+            if entry.0 == bi && entry.1 > ri {
+                entry.1 -= 1;
+            }
+        }
+        if let Some((hbi, hri)) = adjusted_hint
+            && hbi == bi
+            && hri > ri
+        {
+            adjusted_hint = Some((hbi, hri - 1));
+        }
+    }
+    let next_sel = normalize_cf_order_tracking(cf, &remaining, adjusted_hint);
+    Some(next_sel)
+}
+
+/// 删除单条规则并保留其余规则的相对优先级顺序。
 pub(crate) fn delete_cf_rule_in_sheet(
     cf: &mut sheetcore::cf::CfSheet,
     bi: usize,
     ri: usize,
 ) -> Option<Option<(usize, usize)>> {
-    if cf.blocks.get(bi).and_then(|b| b.rules.get(ri)).is_none() {
-        return None;
-    }
-    let mut ordered = cf_sorted_rule_entries(&cf.blocks);
-    let pos = ordered.iter().position(|&x| x == (bi, ri))?;
-    ordered.remove(pos);
-    let next_hint = ordered
-        .get(pos)
-        .or_else(|| pos.checked_sub(1).and_then(|p| ordered.get(p)))
-        .copied();
-    // 删除目标规则，并修正同块内后续规则下标
-    cf.blocks[bi].rules.remove(ri);
-    for entry in &mut ordered {
-        if entry.0 == bi && entry.1 > ri {
-            entry.1 -= 1;
-        }
-    }
-    let adjusted_hint = next_hint.map(|(hbi, hri)| {
-        if hbi == bi && hri > ri {
-            (hbi, hri - 1)
-        } else {
-            (hbi, hri)
-        }
-    });
-    let next_sel = normalize_cf_order_tracking(cf, &ordered, adjusted_hint);
-    Some(next_sel)
+    delete_cf_rule_group_in_sheet(cf, &[(bi, ri)])
 }
 
-/// 批量修改规则应用区域：若目标规则与其它规则共享一个 `CfBlock`，自动拆分为独立块，避免误改同块其它规则区域。
+/// 批量修改规则（或并集分组）的应用区域：
+/// - 若目标规则与其它规则共享一个 `CfBlock`，自动拆分为独立块，避免误改同块其它规则区域；
+/// - 若目标为多块并集分组，将各分片归并为单个干净的多区域 `CfBlock` 并保持相对公式锚点准确。
 /// 返回 `(changed, primary_new_pos)`。
-pub(crate) fn apply_cf_rule_ranges_in_sheet(
+pub(crate) fn apply_cf_rule_group_ranges_in_sheet(
     cf: &mut sheetcore::cf::CfSheet,
-    edits: &[(usize, usize, Vec<(u32, u32, u32, u32)>)],
+    edits: &[(Vec<(usize, usize)>, Vec<(u32, u32, u32, u32)>)],
+    sheet_name: &str,
 ) -> (bool, Option<(usize, usize)>) {
-    let mut sorted_edits: Vec<(usize, usize, Vec<(u32, u32, u32, u32)>, bool)> = edits
-        .iter()
-        .enumerate()
-        .map(|(idx, (bi, ri, ranges))| (*bi, *ri, ranges.clone(), idx == 0))
+    // 1. 给每条原始规则赋予稳定 uid，避免批量删除/拆块时下标串位
+    let mut uid_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut next_uid = 0usize;
+    for (bi, blk) in cf.blocks.iter().enumerate() {
+        for ri in 0..blk.rules.len() {
+            uid_map.insert((bi, ri), next_uid);
+            next_uid += 1;
+        }
+    }
+    let old_ordered_uids: Vec<usize> = cf_sorted_rule_entries(&cf.blocks)
+        .into_iter()
+        .filter_map(|pos| uid_map.get(&pos).copied())
         .collect();
-    // 降序处理，保证同块拆分 remove(ri) 与末尾 push 新块时不破坏尚未处理项的 (bi, ri)
-    sorted_edits.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-    let mut changed = false;
-    let mut tracked: Option<(usize, usize)> = None;
-    for (bi, ri, parsed, is_primary) in sorted_edits {
-        if parsed.is_empty() {
+
+    // 2. 解析各条编辑意图（含多块并集归一化锚点与被吸收分片）
+    struct PreparedEdit {
+        primary_uid: usize,
+        absorbed_uids: Vec<usize>,
+        new_ranges: Vec<(u32, u32, u32, u32)>,
+        normalized_rule: sheetcore::cf::CfRule,
+        pivot: bool,
+        is_primary_sel: bool,
+    }
+    let mut prepared: Vec<PreparedEdit> = Vec::new();
+    let mut claimed_uids: BTreeSet<usize> = BTreeSet::new();
+    let mut primary_tracked_uid: Option<usize> = None;
+
+    for (idx, (members, raw_parsed)) in edits.iter().enumerate() {
+        let parsed = coalesce_cf_ranges(raw_parsed);
+        if parsed.is_empty() || members.is_empty() {
             continue;
         }
-        let Some(blk) = cf.blocks.get(bi) else {
+        let valid_members: Vec<(usize, usize)> = members
+            .iter()
+            .copied()
+            .filter(|pos| uid_map.contains_key(pos))
+            .collect();
+        let Some(&primary_pos @ (pbi, pri)) = valid_members.first() else {
             continue;
         };
-        if ri >= blk.rules.len() {
+        let puid = uid_map[&primary_pos];
+        if claimed_uids.contains(&puid) {
             continue;
         }
-        if blk.ranges == parsed {
-            if is_primary {
-                tracked = Some((bi, ri));
+        let mut cur_union = Vec::new();
+        for &(bi, _) in &valid_members {
+            cur_union.extend_from_slice(&cf.blocks[bi].ranges);
+        }
+        let cur_coalesced = coalesce_cf_ranges(&cur_union);
+        let cur_anchor = cur_coalesced
+            .first()
+            .map(|&(r1, c1, _, _)| (r1, c1))
+            .unwrap_or((0, 0));
+        let p_anchor = cf.blocks[pbi]
+            .ranges
+            .first()
+            .map(|&(r1, c1, _, _)| (r1, c1))
+            .unwrap_or((0, 0));
+
+        // 仅当区域确实变化、或需要把多块碎片归并为单块时才写入
+        let unchanged = valid_members.len() == 1 && cf.blocks[pbi].ranges == parsed;
+        if unchanged {
+            if idx == 0 {
+                primary_tracked_uid = Some(puid);
             }
             continue;
         }
-        changed = true;
-        if blk.rules.len() == 1 {
-            cf.blocks[bi].ranges = parsed;
-            if is_primary {
-                tracked = Some((bi, 0));
+        let normalized_rule = cf_rule_for_anchor(
+            &cf.blocks[pbi].rules[pri],
+            p_anchor,
+            cur_anchor,
+            sheet_name,
+        );
+        let mut absorbed_uids = Vec::new();
+        claimed_uids.insert(puid);
+        for &pos in valid_members.iter().skip(1) {
+            let uid = uid_map[&pos];
+            if claimed_uids.insert(uid) {
+                absorbed_uids.push(uid);
             }
-        } else {
-            let pivot = cf.blocks[bi].pivot;
-            let rule = cf.blocks[bi].rules.remove(ri);
+        }
+        if idx == 0 {
+            primary_tracked_uid = Some(puid);
+        }
+        prepared.push(PreparedEdit {
+            primary_uid: puid,
+            absorbed_uids,
+            new_ranges: parsed,
+            normalized_rule,
+            pivot: cf.blocks[pbi].pivot,
+            is_primary_sel: idx == 0,
+        });
+    }
+
+    if prepared.is_empty() {
+        let pos = primary_tracked_uid.and_then(|want| {
+            uid_map
+                .iter()
+                .find_map(|(&pos, &uid)| (uid == want).then_some(pos))
+        });
+        return (false, pos);
+    }
+
+    let mut absorbed_set: BTreeSet<usize> = BTreeSet::new();
+    let mut primary_edit_by_uid: BTreeMap<usize, usize> = BTreeMap::new();
+    for (ei, pe) in prepared.iter().enumerate() {
+        primary_edit_by_uid.insert(pe.primary_uid, ei);
+        for &au in &pe.absorbed_uids {
+            absorbed_set.insert(au);
+        }
+        if pe.is_primary_sel {
+            primary_tracked_uid = Some(pe.primary_uid);
+        }
+    }
+
+    // 3. 重建 blocks，为每个规则保留 uid 映射，随后按原优先级顺序重新编号
+    let mut new_blocks: Vec<sheetcore::cf::CfBlock> = Vec::with_capacity(cf.blocks.len() + prepared.len());
+    let mut new_pos_by_uid: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+
+    for (bi, blk) in cf.blocks.iter().enumerate() {
+        let mut kept_rules: Vec<(usize, sheetcore::cf::CfRule)> = Vec::new();
+        let mut edited_in_blk: Vec<usize> = Vec::new();
+        for (ri, rule) in blk.rules.iter().enumerate() {
+            let uid = uid_map[&(bi, ri)];
+            if absorbed_set.contains(&uid) {
+                continue;
+            }
+            if let Some(&ei) = primary_edit_by_uid.get(&uid) {
+                edited_in_blk.push(ei);
+            } else {
+                kept_rules.push((uid, rule.clone()));
+            }
+        }
+        if !kept_rules.is_empty() {
+            let new_bi = new_blocks.len();
+            let mut rules = Vec::with_capacity(kept_rules.len());
+            for (new_ri, (uid, rule)) in kept_rules.into_iter().enumerate() {
+                new_pos_by_uid.insert(uid, (new_bi, new_ri));
+                rules.push(rule);
+            }
+            new_blocks.push(sheetcore::cf::CfBlock {
+                ranges: blk.ranges.clone(),
+                rules,
+                pivot: blk.pivot,
+            });
+        }
+        for ei in edited_in_blk {
+            let pe = &prepared[ei];
+            let new_bi = new_blocks.len();
+            new_pos_by_uid.insert(pe.primary_uid, (new_bi, 0));
+            new_blocks.push(sheetcore::cf::CfBlock {
+                ranges: pe.new_ranges.clone(),
+                rules: vec![pe.normalized_rule.clone()],
+                pivot: pe.pivot,
+            });
+        }
+    }
+
+    cf.blocks = new_blocks;
+    let surviving_order: Vec<(usize, usize)> = old_ordered_uids
+        .into_iter()
+        .filter_map(|uid| new_pos_by_uid.get(&uid).copied())
+        .collect();
+    let tracked = primary_tracked_uid.and_then(|uid| new_pos_by_uid.get(&uid).copied());
+    let next_pos = normalize_cf_order_tracking(cf, &surviving_order, tracked);
+    (true, next_pos)
+}
+
+/// 更新整组规则的内容（`kind` / `stop`）与应用区域：
+/// - 共享多规则块时若区域变更自动拆分，不误改同块其它规则；
+/// - 多块并集分组自动归并为单个干净的多区域 `CfBlock`，保持其余规则的相对优先级不变。
+/// 返回更新后规则的新 `(block_idx, rule_idx)`。
+pub(crate) fn update_cf_rule_group_in_sheet(
+    cf: &mut sheetcore::cf::CfSheet,
+    members: &[(usize, usize)],
+    new_ranges: Vec<(u32, u32, u32, u32)>,
+    new_kind: sheetcore::cf::CfKind,
+    new_stop: bool,
+) -> Option<(usize, usize)> {
+    let parsed = coalesce_cf_ranges(&new_ranges);
+    if parsed.is_empty() || members.is_empty() {
+        return None;
+    }
+    let &(pbi, pri) = members.first()?;
+    if cf.blocks.get(pbi).and_then(|b| b.rules.get(pri)).is_none() {
+        return None;
+    }
+    // 常见单块快捷路径
+    if members.len() == 1 {
+        let blk_len = cf.blocks[pbi].rules.len();
+        let range_changed = cf.blocks[pbi].ranges != parsed;
+        if blk_len > 1 && range_changed {
+            let pivot = cf.blocks[pbi].pivot;
+            let mut rule = cf.blocks[pbi].rules.remove(pri);
+            rule.kind = new_kind;
+            rule.stop = new_stop;
             let new_bi = cf.blocks.len();
             cf.blocks.push(sheetcore::cf::CfBlock {
                 ranges: parsed,
                 rules: vec![rule],
                 pivot,
             });
-            if is_primary {
-                tracked = Some((new_bi, 0));
-            }
+            let ordered = cf_sorted_rule_entries(&cf.blocks);
+            return normalize_cf_order_tracking(cf, &ordered, Some((new_bi, 0)));
+        }
+        let blk = &mut cf.blocks[pbi];
+        blk.ranges = parsed;
+        let rule = &mut blk.rules[pri];
+        rule.kind = new_kind;
+        rule.stop = new_stop;
+        return Some((pbi, pri));
+    }
+
+    // 多块并集归并路径：先按稳定 uid 记录顺序，再将主项替换为归并后的单块并移除其余碎片
+    let mut uid_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut next_uid = 0usize;
+    for (bi, blk) in cf.blocks.iter().enumerate() {
+        for ri in 0..blk.rules.len() {
+            uid_map.insert((bi, ri), next_uid);
+            next_uid += 1;
         }
     }
-    if !changed {
-        return (false, tracked);
+    let old_ordered_uids: Vec<usize> = cf_sorted_rule_entries(&cf.blocks)
+        .into_iter()
+        .filter_map(|pos| uid_map.get(&pos).copied())
+        .collect();
+    let puid = uid_map[&(pbi, pri)];
+    let absorbed_uids: BTreeSet<usize> = members
+        .iter()
+        .skip(1)
+        .filter_map(|pos| uid_map.get(pos).copied())
+        .filter(|&uid| uid != puid)
+        .collect();
+    let primary_priority = cf.blocks[pbi].rules[pri].priority;
+    let primary_pivot = cf.blocks[pbi].pivot;
+    let updated_rule = sheetcore::cf::CfRule {
+        kind: new_kind,
+        stop: new_stop,
+        priority: primary_priority,
+    };
+
+    let mut new_blocks: Vec<sheetcore::cf::CfBlock> = Vec::with_capacity(cf.blocks.len() + 1);
+    let mut new_pos_by_uid: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    for (bi, blk) in cf.blocks.iter().enumerate() {
+        let mut kept_rules: Vec<(usize, sheetcore::cf::CfRule)> = Vec::new();
+        let mut saw_primary = false;
+        for (ri, rule) in blk.rules.iter().enumerate() {
+            let uid = uid_map[&(bi, ri)];
+            if absorbed_uids.contains(&uid) {
+                continue;
+            }
+            if uid == puid {
+                saw_primary = true;
+            } else {
+                kept_rules.push((uid, rule.clone()));
+            }
+        }
+        if !kept_rules.is_empty() {
+            let new_bi = new_blocks.len();
+            let mut rules = Vec::with_capacity(kept_rules.len());
+            for (new_ri, (uid, rule)) in kept_rules.into_iter().enumerate() {
+                new_pos_by_uid.insert(uid, (new_bi, new_ri));
+                rules.push(rule);
+            }
+            new_blocks.push(sheetcore::cf::CfBlock {
+                ranges: blk.ranges.clone(),
+                rules,
+                pivot: blk.pivot,
+            });
+        }
+        if saw_primary {
+            let new_bi = new_blocks.len();
+            new_pos_by_uid.insert(puid, (new_bi, 0));
+            new_blocks.push(sheetcore::cf::CfBlock {
+                ranges: parsed.clone(),
+                rules: vec![updated_rule.clone()],
+                pivot: primary_pivot,
+            });
+        }
     }
-    let ordered = cf_sorted_rule_entries(&cf.blocks);
-    let next_pos = normalize_cf_order_tracking(cf, &ordered, tracked);
-    (true, next_pos)
+
+    cf.blocks = new_blocks;
+    let surviving_order: Vec<(usize, usize)> = old_ordered_uids
+        .into_iter()
+        .filter_map(|uid| new_pos_by_uid.get(&uid).copied())
+        .collect();
+    let tracked = new_pos_by_uid.get(&puid).copied();
+    normalize_cf_order_tracking(cf, &surviving_order, tracked)
+}
+
+/// 批量修改单条规则应用区域：若目标规则与其它规则共享一个 `CfBlock`，自动拆分为独立块。
+/// 返回 `(changed, primary_new_pos)`。
+pub(crate) fn apply_cf_rule_ranges_in_sheet(
+    cf: &mut sheetcore::cf::CfSheet,
+    edits: &[(usize, usize, Vec<(u32, u32, u32, u32)>)],
+) -> (bool, Option<(usize, usize)>) {
+    let group_edits: Vec<(Vec<(usize, usize)>, Vec<(u32, u32, u32, u32)>)> = edits
+        .iter()
+        .map(|(bi, ri, ranges)| (vec![(*bi, *ri)], ranges.clone()))
+        .collect();
+    apply_cf_rule_group_ranges_in_sheet(cf, &group_edits, "")
 }
 
 fn describe_cfvo_short(v: &sheetcore::cf::Cfvo) -> String {
@@ -823,6 +1701,221 @@ pub(crate) fn draw_cf_format_preview(
     }
 }
 
+/// 在「应用于」列绘制数学并集风格的紧凑胶囊条（例如 `[A1:A7] ∪ [A13:A20]`，超出宽度时以 `+N` 收敛）。
+/// 点击可就地展开编辑，悬浮展示完整并集区域与单元格总数。
+fn draw_cf_union_ranges_strip(
+    ui: &mut egui::Ui,
+    width: f32,
+    ranges: &[(u32, u32, u32, u32)],
+    selected: bool,
+    merged_blocks: bool,
+    member_count: usize,
+    pal: theme::ThemePalette,
+) -> egui::Response {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
+    let labels: Vec<String> = ranges.iter().map(|&r| format_single_cf_range(r)).collect();
+    let full_union = labels.join(" ∪ ");
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(72.0), 24.0), Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let bg = if hovered {
+        pal.hover_on_page
+    } else if selected {
+        pal.grid_bg
+    } else {
+        pal.surface_subtle()
+    };
+    let border_col = if hovered || selected {
+        pal.accent.gamma_multiply(0.6)
+    } else {
+        pal.card_border
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        4.0,
+        bg,
+        Stroke::new(1.0_f32, border_col),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink2(Vec2::new(4.0, 2.0));
+    let clip_painter = painter.with_clip_rect(inner);
+    let chip_font = FontId::proportional(11.0);
+    let op_font = ui_kit::ui_bold_in(ui.ctx(), 12.0);
+    let chip_h = 17.0_f32;
+    let chip_pad_x = 4.0_f32;
+    let op_pad = 3.0_f32;
+    let cy = inner.center().y;
+
+    let op_galley = ui.fonts(|f| f.layout_no_wrap("∪".into(), op_font.clone(), pal.brand_ink()));
+    let op_w = op_galley.size().x + op_pad * 2.0;
+
+    let chip_galleys: Vec<std::sync::Arc<egui::Galley>> = labels
+        .iter()
+        .map(|lbl| ui.fonts(|f| f.layout_no_wrap(lbl.clone(), chip_font.clone(), pal.text)))
+        .collect();
+    let chip_widths: Vec<f32> = chip_galleys
+        .iter()
+        .map(|g| g.size().x + chip_pad_x * 2.0)
+        .collect();
+
+    // 计算当前宽度下能完整放下的前 k 个胶囊，其余折叠为 `+N` 徽章
+    let n = labels.len();
+    let mut fit_count = 0usize;
+    let mut used_w = 0.0_f32;
+    for i in 0..n {
+        let sep = if i > 0 { op_w } else { 0.0 };
+        let rem_after = n - (i + 1);
+        let overflow_reserve = if rem_after > 0 {
+            let ov_text = format!("+{rem_after}");
+            let ov_g = ui.fonts(|f| f.layout_no_wrap(ov_text, chip_font.clone(), pal.brand_ink()));
+            op_w + ov_g.size().x + chip_pad_x * 2.0
+        } else {
+            0.0
+        };
+        if used_w + sep + chip_widths[i] + overflow_reserve <= inner.width() {
+            used_w += sep + chip_widths[i];
+            fit_count = i + 1;
+        } else {
+            break;
+        }
+    }
+
+    let paint_chip = |p: &egui::Painter,
+                      x: f32,
+                      w: f32,
+                      galley: std::sync::Arc<egui::Galley>,
+                      fill: Color32,
+                      stroke: Color32| {
+        let cr = Rect::from_min_size(egui::pos2(x, cy - chip_h * 0.5), Vec2::new(w, chip_h));
+        p.rect(
+            cr,
+            3.0,
+            fill,
+            Stroke::new(1.0_f32, stroke),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            cr.left() + chip_pad_x,
+            cy - galley.size().y * 0.5,
+        );
+        p.galley(text_pos, galley, pal.text);
+    };
+
+    let mut x = inner.left();
+    let chip_fill = pal.grid_bg;
+    let chip_stroke = pal.card_border.gamma_multiply(0.85);
+    let ov_fill = pal.accent.gamma_multiply(0.14);
+    let ov_stroke = pal.accent.gamma_multiply(0.45);
+
+    if fit_count == 0 && n > 0 {
+        // 极端窄宽兜底：展示首段截断胶囊 + ∪ + `+N`
+        let rem = n - 1;
+        let ov_galley = if rem > 0 {
+            Some(ui.fonts(|f| {
+                f.layout_no_wrap(format!("+{rem}"), chip_font.clone(), pal.brand_ink())
+            }))
+        } else {
+            None
+        };
+        let ov_total = ov_galley
+            .as_ref()
+            .map_or(0.0, |g| op_w + g.size().x + chip_pad_x * 2.0);
+        let first_w = (inner.width() - ov_total).max(28.0);
+        let cr = Rect::from_min_size(egui::pos2(x, cy - chip_h * 0.5), Vec2::new(first_w, chip_h));
+        clip_painter.rect(
+            cr,
+            3.0,
+            chip_fill,
+            Stroke::new(1.0_f32, chip_stroke),
+            egui::StrokeKind::Inside,
+        );
+        let chip_clip = clip_painter.with_clip_rect(cr.shrink2(Vec2::new(2.0, 0.0)));
+        chip_clip.galley(
+            egui::pos2(cr.left() + chip_pad_x, cy - chip_galleys[0].size().y * 0.5),
+            chip_galleys[0].clone(),
+            pal.text,
+        );
+        x += first_w;
+        if let Some(ov_g) = ov_galley {
+            clip_painter.galley(
+                egui::pos2(x + op_pad, cy - op_galley.size().y * 0.5),
+                op_galley.clone(),
+                pal.brand_ink(),
+            );
+            x += op_w;
+            let ov_w = ov_g.size().x + chip_pad_x * 2.0;
+            paint_chip(&clip_painter, x, ov_w, ov_g, ov_fill, ov_stroke);
+        }
+    } else {
+        for i in 0..fit_count {
+            if i > 0 {
+                clip_painter.galley(
+                    egui::pos2(x + op_pad, cy - op_galley.size().y * 0.5),
+                    op_galley.clone(),
+                    pal.brand_ink(),
+                );
+                x += op_w;
+            }
+            paint_chip(
+                &clip_painter,
+                x,
+                chip_widths[i],
+                chip_galleys[i].clone(),
+                chip_fill,
+                chip_stroke,
+            );
+            x += chip_widths[i];
+        }
+        let rem = n - fit_count;
+        if rem > 0 {
+            clip_painter.galley(
+                egui::pos2(x + op_pad, cy - op_galley.size().y * 0.5),
+                op_galley.clone(),
+                pal.brand_ink(),
+            );
+            x += op_w;
+            let ov_g = ui.fonts(|f| {
+                f.layout_no_wrap(format!("+{rem}"), chip_font.clone(), pal.brand_ink())
+            });
+            let ov_w = ov_g.size().x + chip_pad_x * 2.0;
+            paint_chip(&clip_painter, x, ov_w, ov_g, ov_fill, ov_stroke);
+        }
+    }
+
+    let aria_label = full_union.clone();
+    resp.widget_info(move || {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, aria_label.clone())
+    });
+
+    let cells = cf_range_cell_count(ranges);
+    let mut tip_lines = vec![if en {
+        format!("Union range ({} areas, {} cells): {full_union}", ranges.len(), cells)
+    } else {
+        format!("并集区域（{} 段，共 {} 格）：{full_union}", ranges.len(), cells)
+    }];
+    if merged_blocks && member_count > 1 {
+        tip_lines.push(if en {
+            format!("Grouped {member_count} split fragments of the same rule into one union")
+        } else {
+            format!("已自动将拆分的 {member_count} 段相同规则以并集形式合并显示")
+        });
+    }
+    tip_lines.push(
+        tr(
+            "点击编辑并集区域，或点「定位」在工作表中同时选中全部区域",
+            "Click to edit ranges, or click Go To to select all union areas",
+        )
+        .into(),
+    );
+    resp.on_hover_text(tip_lines.join("\n"))
+}
+
 /// 渲染条件格式规则管理器窗口并返回待派发动作。
 pub(crate) fn show_cf_manager(
     ctx: &egui::Context,
@@ -841,40 +1934,57 @@ pub(crate) fn show_cf_manager(
         d.get_temp_mut_or_default::<CfMgrUiState>(ui_state_id).clone()
     });
 
-    // 全表按真实求值优先级排序后的全部规则
-    let all_ordered = cf_sorted_rule_entries(state.blocks);
-    let total_rules = all_ordered.len();
-    let sel_hit_count = all_ordered
+    // 全表按真实求值优先级合并等价分离块后的并集规则分组
+    let all_groups = cf_united_rule_groups(state.blocks, state.dxfs, state.sheet_name);
+    let total_rules = all_groups.len();
+    let sel_hit_count = all_groups
         .iter()
-        .filter(|&&(bi, _)| cf_block_intersects_selection(&state.blocks[bi], state.sel_rects))
+        .filter(|g| cf_range_lists_intersect(&g.ranges, state.sel_rects))
         .count();
 
     // 清理过期的范围草稿（底层规则被移动、编辑或删除后自动回归实时范围）
-    ui_st.range_drafts.retain(|&(bi, ri), (base, _)| {
-        state
-            .blocks
-            .get(bi)
-            .is_some_and(|b| ri < b.rules.len() && format_cf_block_ranges(&b.ranges) == *base)
+    ui_st.range_drafts.retain(|&primary, (base, _)| {
+        all_groups
+            .iter()
+            .find(|g| g.primary == primary)
+            .is_some_and(|g| format_cf_union_ranges(&g.ranges) == *base)
     });
+    if let Some(editing) = ui_st.editing_range_for
+        && !all_groups.iter().any(|g| g.primary == editing)
+    {
+        ui_st.editing_range_for = None;
+    }
 
-    // 结合范围筛选与关键词搜索得到当前可见规则列表
+    // 结合范围筛选与关键词搜索得到当前可见并集分组列表
     let needle = ui_st.search.trim().to_ascii_lowercase();
-    let visible_rules: Vec<(usize, usize)> = all_ordered
+    let visible_groups: Vec<usize> = all_groups
         .iter()
-        .copied()
-        .filter(|&(bi, ri)| {
-            let blk = &state.blocks[bi];
+        .enumerate()
+        .filter(|(_, g)| {
             if ui_st.scope == CfMgrScope::CurrentSelection
-                && !cf_block_intersects_selection(blk, state.sel_rects)
+                && !cf_range_lists_intersect(&g.ranges, state.sel_rects)
             {
                 return false;
             }
             if needle.is_empty() {
                 return true;
             }
-            let rule = &blk.rules[ri];
+            let (bi, ri) = g.primary;
+            let blk = &state.blocks[bi];
+            let p_anchor = blk
+                .ranges
+                .first()
+                .map(|&(r1, c1, _, _)| (r1, c1))
+                .unwrap_or((0, 0));
+            let g_anchor = g
+                .ranges
+                .first()
+                .map(|&(r1, c1, _, _)| (r1, c1))
+                .unwrap_or(p_anchor);
+            let rule = cf_rule_for_anchor(&blk.rules[ri], p_anchor, g_anchor, state.sheet_name);
             let desc = describe_cf_kind(&rule.kind).to_ascii_lowercase();
-            let sq = format_cf_block_ranges(&blk.ranges).to_ascii_lowercase();
+            let sq_union = format_cf_union_ranges(&g.ranges).to_ascii_lowercase();
+            let sq_space = format_cf_block_ranges(&g.ranges).to_ascii_lowercase();
             let sub = cf_rule_subtitle(
                 &rule.kind,
                 rule.kind.dxf_id().and_then(|id| state.dxfs.get(id)),
@@ -882,35 +1992,49 @@ pub(crate) fn show_cf_manager(
             )
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-            desc.contains(&needle) || sq.contains(&needle) || sub.contains(&needle)
+            desc.contains(&needle)
+                || sq_union.contains(&needle)
+                || sq_space.contains(&needle)
+                || sub.contains(&needle)
         })
+        .map(|(gi, _)| gi)
         .collect();
 
-    // 选中行始终保持有效：若空或已不在当前可见列表，默认选中首条可见规则
-    if !ui_st
-        .selected
-        .is_some_and(|sel| visible_rules.contains(&sel))
-    {
-        ui_st.selected = visible_rules.first().copied();
+    // 选中行始终保持有效：若空或已不在当前可见列表，默认选中首条可见规则；
+    // 若指向组内任意成员则规范化到该组的 primary。
+    if let Some(sel) = ui_st.selected {
+        if let Some(&gi) = visible_groups
+            .iter()
+            .find(|&&gi| all_groups[gi].members.contains(&sel))
+        {
+            ui_st.selected = Some(all_groups[gi].primary);
+        } else {
+            ui_st.selected = visible_groups.first().map(|&gi| all_groups[gi].primary);
+        }
+    } else {
+        ui_st.selected = visible_groups.first().map(|&gi| all_groups[gi].primary);
     }
 
-    let sel_vis_pos = ui_st
-        .selected
-        .and_then(|sel| visible_rules.iter().position(|&x| x == sel));
+    let sel_vis_pos = ui_st.selected.and_then(|sel| {
+        visible_groups
+            .iter()
+            .position(|&gi| all_groups[gi].primary == sel)
+    });
+    let sel_group = sel_vis_pos.map(|p| &all_groups[visible_groups[p]]);
     let can_move_up = sel_vis_pos.is_some_and(|p| p > 0);
-    let can_move_down = sel_vis_pos.is_some_and(|p| p + 1 < visible_rules.len());
+    let can_move_down = sel_vis_pos.is_some_and(|p| p + 1 < visible_groups.len());
 
     // 键盘快捷键（无输入框聚焦且无弹窗打开时生效）
     let mut open = true;
     let mut switch_sheet: Option<usize> = None;
-    let mut del: Option<(usize, usize)> = None;
-    let mut dup: Option<(usize, usize)> = None;
-    let mut edit_req: Option<(usize, usize)> = None;
-    let mut toggle_stop: Option<(usize, usize, bool)> = None;
-    let mut immediate_range_apply: Option<CfRangeEdit> = None;
+    let mut del: Option<Vec<(usize, usize)>> = None;
+    let mut dup: Option<Vec<(usize, usize)>> = None;
+    let mut edit_req: Option<Vec<(usize, usize)>> = None;
+    let mut toggle_stop: Option<(Vec<(usize, usize)>, bool)> = None;
+    let mut immediate_range_apply: Option<(CfRangeEdit, (usize, usize))> = None;
     let mut batch_apply_all = false;
     let mut revert_drafts = false;
-    let mut reorder_req: Option<((usize, usize), (usize, usize))> = None;
+    let mut reorder_req: Option<(Vec<(usize, usize)>, Vec<(usize, usize)>, bool)> = None;
     let mut goto_ranges: Option<Vec<(u32, u32, u32, u32)>> = None;
     let mut want_new = false;
     let mut want_clear_sel = false;
@@ -920,32 +2044,40 @@ pub(crate) fn show_cf_manager(
     let any_text_focused = ctx.wants_keyboard_input();
     if !any_popup_open && !any_text_focused {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            open = false;
+            if let Some(editing) = ui_st.editing_range_for.take() {
+                ui_st.range_drafts.remove(&editing);
+                ui_st.focus_range_edit = None;
+            } else {
+                open = false;
+            }
         } else if let Some(pos) = sel_vis_pos {
+            let cur_g = &all_groups[visible_groups[pos]];
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp))
                 && can_move_up
             {
-                reorder_req = Some((visible_rules[pos], visible_rules[pos - 1]));
+                let prev_g = &all_groups[visible_groups[pos - 1]];
+                reorder_req = Some((cur_g.members.clone(), prev_g.members.clone(), true));
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown))
                 && can_move_down
             {
-                reorder_req = Some((visible_rules[pos], visible_rules[pos + 1]));
+                let next_g = &all_groups[visible_groups[pos + 1]];
+                reorder_req = Some((cur_g.members.clone(), next_g.members.clone(), false));
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
                 && pos > 0
             {
-                ui_st.selected = Some(visible_rules[pos - 1]);
+                ui_st.selected = Some(all_groups[visible_groups[pos - 1]].primary);
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
-                && pos + 1 < visible_rules.len()
+                && pos + 1 < visible_groups.len()
             {
-                ui_st.selected = Some(visible_rules[pos + 1]);
+                ui_st.selected = Some(all_groups[visible_groups[pos + 1]].primary);
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
-                del = Some(visible_rules[pos]);
+                del = Some(cur_g.members.clone());
             }
         }
     }
 
-    let sel_sqref_text = format_cf_block_ranges(state.sel_rects);
-    let win_w = if en { 820.0_f32 } else { 760.0_f32 };
+    let sel_sqref_text = format_cf_union_ranges(state.sel_rects);
+    let win_w = if en { 840.0_f32 } else { 780.0_f32 };
 
     ui_kit::window(
         ctx,
@@ -1100,16 +2232,22 @@ pub(crate) fn show_cf_manager(
             if ui_kit::compact_primary_button(ui, tr("新建规则", "New Rule")).clicked() {
                 want_new = true;
             }
-            let has_sel = ui_st.selected.is_some();
+            let has_sel = sel_group.is_some();
             ui.add_enabled_ui(has_sel, |ui| {
-                if ui_kit::compact_button(ui, tr("编辑", "Edit Rule")).clicked() {
-                    edit_req = ui_st.selected;
+                if ui_kit::compact_button(ui, tr("编辑", "Edit Rule")).clicked()
+                    && let Some(g) = sel_group
+                {
+                    edit_req = Some(g.members.clone());
                 }
-                if ui_kit::compact_button(ui, tr("复制", "Duplicate")).clicked() {
-                    dup = ui_st.selected;
+                if ui_kit::compact_button(ui, tr("复制", "Duplicate")).clicked()
+                    && let Some(g) = sel_group
+                {
+                    dup = Some(g.members.clone());
                 }
-                if ui_kit::compact_danger_button(ui, tr("删除", "Delete")).clicked() {
-                    del = ui_st.selected;
+                if ui_kit::compact_danger_button(ui, tr("删除", "Delete")).clicked()
+                    && let Some(g) = sel_group
+                {
+                    del = Some(g.members.clone());
                 }
             });
 
@@ -1129,7 +2267,9 @@ pub(crate) fn show_cf_manager(
                     .clicked()
                     && let Some(pos) = sel_vis_pos
                 {
-                    reorder_req = Some((visible_rules[pos], visible_rules[pos - 1]));
+                    let cur_g = &all_groups[visible_groups[pos]];
+                    let prev_g = &all_groups[visible_groups[pos - 1]];
+                    reorder_req = Some((cur_g.members.clone(), prev_g.members.clone(), true));
                 }
             });
             ui.add_enabled_ui(can_move_down, |ui| {
@@ -1138,21 +2278,19 @@ pub(crate) fn show_cf_manager(
                     .clicked()
                     && let Some(pos) = sel_vis_pos
                 {
-                    reorder_req = Some((visible_rules[pos], visible_rules[pos + 1]));
+                    let cur_g = &all_groups[visible_groups[pos]];
+                    let next_g = &all_groups[visible_groups[pos + 1]];
+                    reorder_req = Some((cur_g.members.clone(), next_g.members.clone(), false));
                 }
             });
-            let sel_has_ranges = ui_st
-                .selected
-                .and_then(|(bi, _)| state.blocks.get(bi))
-                .is_some_and(|b| !b.ranges.is_empty());
+            let sel_has_ranges = sel_group.is_some_and(|g| !g.ranges.is_empty());
             ui.add_enabled_ui(sel_has_ranges, |ui| {
                 if ui_kit::compact_button(ui, tr("定位", "Go To"))
-                    .on_hover_text(tr("在工作表中选中该规则的应用区域", "Select the rule's target range on the sheet"))
+                    .on_hover_text(tr("在工作表中选中该规则的应用区域（含全部并集片段）", "Select all target ranges of this rule on the sheet"))
                     .clicked()
-                    && let Some((bi, _)) = ui_st.selected
-                    && let Some(blk) = state.blocks.get(bi)
+                    && let Some(g) = sel_group
                 {
-                    goto_ranges = Some(blk.ranges.clone());
+                    goto_ranges = Some(g.ranges.clone());
                 }
             });
 
@@ -1249,7 +2387,7 @@ pub(crate) fn show_cf_manager(
                 );
                 ui.add_space(6.0);
             });
-        } else if visible_rules.is_empty() {
+        } else if visible_groups.is_empty() {
             ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.add_space(4.0);
@@ -1293,8 +2431,8 @@ pub(crate) fn show_cf_manager(
             });
         } else {
             let screen_h = ui.ctx().screen_rect().height();
-            let overhead = if compact { 228.0 } else { 220.0 } + banner_h;
-            let scroll_max_h = (screen_h - overhead).clamp(96.0, 400.0);
+            let overhead = if compact { 256.0 } else { 260.0 } + banner_h;
+            let scroll_max_h = (screen_h - overhead).clamp(96.0, 360.0);
 
             ui_kit::dialog_list_frame(pal)
                 .inner_margin(egui::Margin::same(0))
@@ -1306,7 +2444,7 @@ pub(crate) fn show_cf_manager(
                     let inner_w = (table_w - row_pad_x * 2.0 - 12.0).max(200.0);
                     let col_prio_w = 34.0_f32;
                     let col_fmt_w = 96.0_f32;
-                    let col_range_w = (inner_w * 0.25).clamp(146.0, 206.0);
+                    let col_range_w = (inner_w * 0.27).clamp(164.0, 224.0);
                     let col_stop_w = if en { 76.0_f32 } else { 62.0_f32 };
                     let col_rule_w = (inner_w
                         - col_prio_w
@@ -1377,35 +2515,61 @@ pub(crate) fn show_cf_manager(
                     ui_kit::style_list_scrollbar(ui);
                     egui::ScrollArea::vertical()
                         .id_salt("cf_mgr_scroll")
+                        .min_scrolled_height(0.0)
                         .max_height(scroll_max_h)
-                        .auto_shrink([false, false])
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.visuals_mut().widgets = base_widgets;
                             ui.spacing_mut().item_spacing.y = 0.0;
 
-                            for (vis_idx, &(bi, ri)) in visible_rules.iter().enumerate() {
+                            for (vis_idx, &gi) in visible_groups.iter().enumerate() {
+                                let group = &all_groups[gi];
+                                let (bi, ri) = group.primary;
                                 let blk = &state.blocks[bi];
-                                let rule = &blk.rules[ri];
-                                let selected = ui_st.selected == Some((bi, ri));
+                                let p_anchor = blk
+                                    .ranges
+                                    .first()
+                                    .map(|&(r1, c1, _, _)| (r1, c1))
+                                    .unwrap_or((0, 0));
+                                let g_anchor = group
+                                    .ranges
+                                    .first()
+                                    .map(|&(r1, c1, _, _)| (r1, c1))
+                                    .unwrap_or(p_anchor);
+                                let rule = cf_rule_for_anchor(
+                                    &blk.rules[ri],
+                                    p_anchor,
+                                    g_anchor,
+                                    state.sheet_name,
+                                );
+                                let selected = ui_st.selected == Some(group.primary);
                                 let hits_sel =
-                                    cf_block_intersects_selection(blk, state.sel_rects);
-                                let base_sqref = format_cf_block_ranges(&blk.ranges);
+                                    cf_range_lists_intersect(&group.ranges, state.sel_rects);
+                                let base_sqref = format_cf_union_ranges(&group.ranges);
                                 let mut edit_sqref = ui_st
                                     .range_drafts
-                                    .get(&(bi, ri))
+                                    .get(&group.primary)
                                     .map(|(_, d)| d.clone())
                                     .unwrap_or_else(|| base_sqref.clone());
                                 let is_modified = edit_sqref.trim() != base_sqref;
-                                let is_valid = !sheetcore::cf::parse_sqref(&edit_sqref).is_empty();
+                                let is_valid = !parse_cf_sqref_input(&edit_sqref).is_empty();
+                                let is_union_multi = group.ranges.len() > 1;
+                                let edit_id = egui::Id::new((
+                                    "cf_mgr_sqref",
+                                    state.sheet_id,
+                                    bi,
+                                    ri,
+                                ));
+                                let show_union_chips = is_union_multi
+                                    && !is_modified
+                                    && ui_st.editing_range_for != Some(group.primary)
+                                    && !ui.ctx().memory(|m| m.has_focus(edit_id));
                                 let supports_stop = rule.kind.dxf_id().is_some();
                                 let dxf = rule.kind.dxf_id().and_then(|id| state.dxfs.get(id));
                                 let desc = describe_cf_kind(&rule.kind);
                                 let subtitle = cf_rule_subtitle(&rule.kind, dxf, blk.pivot);
                                 let fmt_tip = cf_format_tooltip(&rule.kind, state.dxfs);
-                                let global_rank = all_ordered
-                                    .iter()
-                                    .position(|&x| x == (bi, ri))
-                                    .map_or(vis_idx + 1, |p| p + 1);
+                                let global_rank = gi + 1;
 
                                 if vis_idx > 0 {
                                     let r = ui.available_rect_before_wrap();
@@ -1499,10 +2663,10 @@ pub(crate) fn show_cf_manager(
                                                 presp.union(txt_resp).union(fresp)
                                             });
                                             if top_resp.inner.double_clicked() {
-                                                ui_st.selected = Some((bi, ri));
-                                                edit_req = Some((bi, ri));
+                                                ui_st.selected = Some(group.primary);
+                                                edit_req = Some(group.members.clone());
                                             } else if top_resp.inner.clicked() {
-                                                ui_st.selected = Some((bi, ri));
+                                                ui_st.selected = Some(group.primary);
                                             }
 
                                             ui.horizontal_wrapped(|ui| {
@@ -1512,59 +2676,92 @@ pub(crate) fn show_cf_manager(
                                                         .size(ui_kit::T_SMALL)
                                                         .color(pal.text_weak),
                                                 );
-                                                let edit_id = egui::Id::new((
-                                                    "cf_mgr_sqref",
-                                                    state.sheet_id,
-                                                    bi,
-                                                    ri,
-                                                ));
-                                                let te_resp = ui_kit::singleline_edit_with_id(
-                                                    ui,
-                                                    edit_id,
-                                                    &mut edit_sqref,
-                                                    |te| te.desired_width(136.0),
-                                                )
-                                                .labelled_by(lbl.id);
-                                                if te_resp.gained_focus() || te_resp.clicked() {
-                                                    ui_st.selected = Some((bi, ri));
-                                                }
-                                                if te_resp.changed() {
-                                                    if edit_sqref.trim() == base_sqref {
-                                                        ui_st.range_drafts.remove(&(bi, ri));
-                                                    } else {
-                                                        ui_st.range_drafts.insert(
-                                                            (bi, ri),
-                                                            (base_sqref.clone(), edit_sqref.clone()),
+                                                if show_union_chips {
+                                                    let strip_resp = draw_cf_union_ranges_strip(
+                                                        ui,
+                                                        156.0,
+                                                        &group.ranges,
+                                                        selected,
+                                                        group.merged_blocks,
+                                                        group.members.len(),
+                                                        pal,
+                                                    );
+                                                    if strip_resp.clicked() {
+                                                        ui_st.selected = Some(group.primary);
+                                                        ui_st.editing_range_for =
+                                                            Some(group.primary);
+                                                        ui_st.focus_range_edit =
+                                                            Some(group.primary);
+                                                    }
+                                                } else {
+                                                    let esc_before = ui.input(|i| {
+                                                        i.key_pressed(egui::Key::Escape)
+                                                    });
+                                                    let te_resp = ui_kit::singleline_edit_with_id(
+                                                        ui,
+                                                        edit_id,
+                                                        &mut edit_sqref,
+                                                        |te| te.desired_width(156.0),
+                                                    )
+                                                    .labelled_by(lbl.id);
+                                                    if ui_st.focus_range_edit
+                                                        == Some(group.primary)
+                                                    {
+                                                        te_resp.request_focus();
+                                                        ui_st.focus_range_edit = None;
+                                                    }
+                                                    if te_resp.gained_focus() || te_resp.clicked() {
+                                                        ui_st.selected = Some(group.primary);
+                                                    }
+                                                    if te_resp.changed() {
+                                                        if edit_sqref.trim() == base_sqref {
+                                                            ui_st.range_drafts.remove(&group.primary);
+                                                        } else {
+                                                            ui_st.range_drafts.insert(
+                                                                group.primary,
+                                                                (
+                                                                    base_sqref.clone(),
+                                                                    edit_sqref.clone(),
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                    if esc_before
+                                                        && (te_resp.has_focus()
+                                                            || te_resp.lost_focus())
+                                                    {
+                                                        ui_st.range_drafts.remove(&group.primary);
+                                                        ui_st.editing_range_for = None;
+                                                        te_resp.surrender_focus();
+                                                    } else if is_modified
+                                                        && is_valid
+                                                        && ui_kit::text_edit_enter_submitted(
+                                                            ui, &te_resp,
+                                                        )
+                                                    {
+                                                        ui_st.editing_range_for = None;
+                                                        immediate_range_apply = Some((
+                                                            CfRangeEdit {
+                                                                members: group.members.clone(),
+                                                                sqref: edit_sqref.clone(),
+                                                            },
+                                                            group.primary,
+                                                        ));
+                                                    } else if te_resp.lost_focus() && !is_modified {
+                                                        if ui_st.editing_range_for
+                                                            == Some(group.primary)
+                                                        {
+                                                            ui_st.editing_range_for = None;
+                                                        }
+                                                    }
+                                                    if !is_valid {
+                                                        ui.painter().rect_stroke(
+                                                            te_resp.rect,
+                                                            4.0,
+                                                            Stroke::new(1.2_f32, pal.err_fg),
+                                                            egui::StrokeKind::Inside,
                                                         );
                                                     }
-                                                }
-                                                if te_resp.has_focus()
-                                                    && ui.input_mut(|i| {
-                                                        i.consume_key(
-                                                            egui::Modifiers::NONE,
-                                                            egui::Key::Escape,
-                                                        )
-                                                    })
-                                                {
-                                                    ui_st.range_drafts.remove(&(bi, ri));
-                                                    te_resp.surrender_focus();
-                                                } else if is_modified
-                                                    && is_valid
-                                                    && ui_kit::text_edit_enter_submitted(ui, &te_resp)
-                                                {
-                                                    immediate_range_apply = Some(CfRangeEdit {
-                                                        block_idx: bi,
-                                                        rule_idx: ri,
-                                                        sqref: edit_sqref.clone(),
-                                                    });
-                                                }
-                                                if !is_valid {
-                                                    ui.painter().rect_stroke(
-                                                        te_resp.rect,
-                                                        4.0,
-                                                        Stroke::new(1.2_f32, pal.err_fg),
-                                                        egui::StrokeKind::Inside,
-                                                    );
                                                 }
                                                 if supports_stop {
                                                     let mut stop_v = rule.stop;
@@ -1573,8 +2770,9 @@ pub(crate) fn show_cf_manager(
                                                         tr("命中即停", "Stop If True"),
                                                     );
                                                     if cb.changed() {
-                                                        ui_st.selected = Some((bi, ri));
-                                                        toggle_stop = Some((bi, ri, stop_v));
+                                                        ui_st.selected = Some(group.primary);
+                                                        toggle_stop =
+                                                            Some((group.members.clone(), stop_v));
                                                     }
                                                 }
                                             });
@@ -1672,13 +2870,13 @@ pub(crate) fn show_cf_manager(
                                                     );
                                                 }
                                                 if click_band.double_clicked() {
-                                                    ui_st.selected = Some((bi, ri));
-                                                    edit_req = Some((bi, ri));
+                                                    ui_st.selected = Some(group.primary);
+                                                    edit_req = Some(group.members.clone());
                                                 } else if click_band.clicked() {
-                                                    ui_st.selected = Some((bi, ri));
+                                                    ui_st.selected = Some(group.primary);
                                                 }
 
-                                                // 列 4：应用于区域输入框（回车即应用，支持一键填入当前选区）
+                                                // 列 4：应用于区域（多区域以数学并集胶囊展示，点击进入就地编辑；回车应用，支持 ∪/逗号/空格）
                                                 ui.allocate_ui_with_layout(
                                                     Vec2::new(col_range_w, 24.0),
                                                     egui::Layout::left_to_right(egui::Align::Center),
@@ -1693,82 +2891,124 @@ pub(crate) fn show_cf_manager(
                                                         };
                                                         let input_w = (col_range_w - btn_reserve)
                                                             .max(96.0);
-                                                        let edit_id = egui::Id::new((
-                                                            "cf_mgr_sqref",
-                                                            state.sheet_id,
-                                                            bi,
-                                                            ri,
-                                                        ));
-                                                        let te_resp =
-                                                            ui_kit::singleline_edit_with_id(
-                                                                ui,
-                                                                edit_id,
-                                                                &mut edit_sqref,
-                                                                |te| te.desired_width(input_w),
-                                                            );
-                                                        if te_resp.gained_focus()
-                                                            || te_resp.clicked()
-                                                        {
-                                                            ui_st.selected = Some((bi, ri));
-                                                        }
-                                                        if te_resp.changed() {
-                                                            if edit_sqref.trim() == base_sqref {
-                                                                ui_st.range_drafts.remove(&(bi, ri));
-                                                            } else {
-                                                                ui_st.range_drafts.insert(
-                                                                    (bi, ri),
-                                                                    (
-                                                                        base_sqref.clone(),
-                                                                        edit_sqref.clone(),
-                                                                    ),
+                                                        if show_union_chips {
+                                                            let strip_resp =
+                                                                draw_cf_union_ranges_strip(
+                                                                    ui,
+                                                                    input_w,
+                                                                    &group.ranges,
+                                                                    selected,
+                                                                    group.merged_blocks,
+                                                                    group.members.len(),
+                                                                    pal,
                                                                 );
+                                                            if strip_resp.clicked() {
+                                                                ui_st.selected =
+                                                                    Some(group.primary);
+                                                                ui_st.editing_range_for =
+                                                                    Some(group.primary);
+                                                                ui_st.focus_range_edit =
+                                                                    Some(group.primary);
                                                             }
-                                                        }
-                                                        if te_resp.has_focus()
-                                                            && ui.input_mut(|i| {
-                                                                i.consume_key(
-                                                                    egui::Modifiers::NONE,
-                                                                    egui::Key::Escape,
+                                                        } else {
+                                                            let esc_before = ui.input(|i| {
+                                                                i.key_pressed(egui::Key::Escape)
+                                                            });
+                                                            let te_resp =
+                                                                ui_kit::singleline_edit_with_id(
+                                                                    ui,
+                                                                    edit_id,
+                                                                    &mut edit_sqref,
+                                                                    |te| te.desired_width(input_w),
+                                                                );
+                                                            if ui_st.focus_range_edit
+                                                                == Some(group.primary)
+                                                            {
+                                                                te_resp.request_focus();
+                                                                ui_st.focus_range_edit = None;
+                                                            }
+                                                            if te_resp.gained_focus()
+                                                                || te_resp.clicked()
+                                                            {
+                                                                ui_st.selected =
+                                                                    Some(group.primary);
+                                                            }
+                                                            if te_resp.changed() {
+                                                                if edit_sqref.trim() == base_sqref {
+                                                                    ui_st
+                                                                        .range_drafts
+                                                                        .remove(&group.primary);
+                                                                } else {
+                                                                    ui_st.range_drafts.insert(
+                                                                        group.primary,
+                                                                        (
+                                                                            base_sqref.clone(),
+                                                                            edit_sqref.clone(),
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                            if esc_before
+                                                                && (te_resp.has_focus()
+                                                                    || te_resp.lost_focus())
+                                                            {
+                                                                ui_st
+                                                                    .range_drafts
+                                                                    .remove(&group.primary);
+                                                                ui_st.editing_range_for = None;
+                                                                te_resp.surrender_focus();
+                                                            } else if is_modified
+                                                                && is_valid
+                                                                && ui_kit::text_edit_enter_submitted(
+                                                                    ui, &te_resp,
                                                                 )
-                                                            })
-                                                        {
-                                                            ui_st.range_drafts.remove(&(bi, ri));
-                                                            te_resp.surrender_focus();
-                                                        } else if is_modified
-                                                            && is_valid
-                                                            && ui_kit::text_edit_enter_submitted(
-                                                                ui, &te_resp,
-                                                            )
-                                                        {
-                                                            immediate_range_apply =
-                                                                Some(CfRangeEdit {
-                                                                    block_idx: bi,
-                                                                    rule_idx: ri,
-                                                                    sqref: edit_sqref.clone(),
-                                                                });
-                                                        }
-                                                        if !is_valid {
-                                                            ui.painter().rect_stroke(
-                                                                te_resp.rect,
-                                                                4.0,
-                                                                Stroke::new(1.2_f32, pal.err_fg),
-                                                                egui::StrokeKind::Inside,
-                                                            );
-                                                            let _ = te_resp.on_hover_text(tr(
-                                                                "区域无效，请使用 A1:B10 或空格分隔多区域",
-                                                                "Invalid range. Use A1:B10 or space-separated ranges.",
-                                                            ));
-                                                        } else if is_modified {
-                                                            ui.painter().rect_stroke(
-                                                                te_resp.rect,
-                                                                4.0,
-                                                                Stroke::new(1.2_f32, pal.accent),
-                                                                egui::StrokeKind::Inside,
-                                                            );
-                                                            let _ = te_resp.on_hover_text(tr(
-                                                                "按 Enter 应用修改，或按 Esc 还原",
-                                                                "Press Enter to apply, or Esc to revert.",
-                                                            ));
+                                                            {
+                                                                ui_st.editing_range_for = None;
+                                                                immediate_range_apply = Some((
+                                                                    CfRangeEdit {
+                                                                        members: group
+                                                                            .members
+                                                                            .clone(),
+                                                                        sqref: edit_sqref.clone(),
+                                                                    },
+                                                                    group.primary,
+                                                                ));
+                                                            } else if te_resp.lost_focus()
+                                                                && !is_modified
+                                                                && ui_st.editing_range_for
+                                                                    == Some(group.primary)
+                                                            {
+                                                                ui_st.editing_range_for = None;
+                                                            }
+                                                            if !is_valid {
+                                                                ui.painter().rect_stroke(
+                                                                    te_resp.rect,
+                                                                    4.0,
+                                                                    Stroke::new(
+                                                                        1.2_f32,
+                                                                        pal.err_fg,
+                                                                    ),
+                                                                    egui::StrokeKind::Inside,
+                                                                );
+                                                                let _ = te_resp.on_hover_text(tr(
+                                                                    "区域无效，请使用 A1:B10 或 ∪/逗号/空格分隔多区域",
+                                                                    "Invalid range. Use A1:B10 or separate union ranges with ∪, comma, or space.",
+                                                                ));
+                                                            } else if is_modified {
+                                                                ui.painter().rect_stroke(
+                                                                    te_resp.rect,
+                                                                    4.0,
+                                                                    Stroke::new(
+                                                                        1.2_f32,
+                                                                        pal.accent,
+                                                                    ),
+                                                                    egui::StrokeKind::Inside,
+                                                                );
+                                                                let _ = te_resp.on_hover_text(tr(
+                                                                    "按 Enter 应用修改，或按 Esc 还原",
+                                                                    "Press Enter to apply, or Esc to revert.",
+                                                                ));
+                                                            }
                                                         }
                                                         if show_sel_btn
                                                             && ui_kit::compact_button(
@@ -1787,15 +3027,20 @@ pub(crate) fn show_cf_manager(
                                                             .clicked()
                                                         {
                                                             if sel_sqref_text == base_sqref {
-                                                                ui_st.range_drafts.remove(&(bi, ri));
+                                                                ui_st
+                                                                    .range_drafts
+                                                                    .remove(&group.primary);
+                                                                ui_st.editing_range_for = None;
                                                             } else {
                                                                 ui_st.range_drafts.insert(
-                                                                    (bi, ri),
+                                                                    group.primary,
                                                                     (
                                                                         base_sqref.clone(),
                                                                         sel_sqref_text.clone(),
                                                                     ),
                                                                 );
+                                                                ui_st.editing_range_for =
+                                                                    Some(group.primary);
                                                             }
                                                         }
                                                     },
@@ -1817,9 +3062,12 @@ pub(crate) fn show_cf_manager(
                                                                     "Stop evaluating lower-priority rules if this rule matches",
                                                                 ));
                                                             if cb.changed() {
-                                                                ui_st.selected = Some((bi, ri));
-                                                                toggle_stop =
-                                                                    Some((bi, ri, stop_v));
+                                                                ui_st.selected =
+                                                                    Some(group.primary);
+                                                                toggle_stop = Some((
+                                                                    group.members.clone(),
+                                                                    stop_v,
+                                                                ));
                                                             }
                                                         } else {
                                                             let (nr, nresp) =
@@ -1906,7 +3154,7 @@ pub(crate) fn show_cf_manager(
         let invalid_draft_count = ui_st
             .range_drafts
             .values()
-            .filter(|(_, draft)| sheetcore::cf::parse_sqref(draft).is_empty())
+            .filter(|(_, draft)| parse_cf_sqref_input(draft).is_empty())
             .count();
 
         ui_kit::footer_split(
@@ -1976,22 +3224,25 @@ pub(crate) fn show_cf_manager(
 
     if revert_drafts {
         ui_st.range_drafts.clear();
+        ui_st.editing_range_for = None;
     }
-    if let Some(edit) = immediate_range_apply {
-        ui_st.range_drafts.remove(&(edit.block_idx, edit.rule_idx));
+    if let Some((edit, primary)) = immediate_range_apply {
+        ui_st.range_drafts.remove(&primary);
         actions.push(CfManagerAction::ApplyRanges(vec![edit]));
     } else if batch_apply_all {
         let mut edits = Vec::new();
-        for (&(bi, ri), (_, draft)) in &ui_st.range_drafts {
-            if !sheetcore::cf::parse_sqref(draft).is_empty() {
+        for (&primary, (_, draft)) in &ui_st.range_drafts {
+            if !parse_cf_sqref_input(draft).is_empty()
+                && let Some(g) = all_groups.iter().find(|g| g.primary == primary)
+            {
                 edits.push(CfRangeEdit {
-                    block_idx: bi,
-                    rule_idx: ri,
+                    members: g.members.clone(),
                     sqref: draft.clone(),
                 });
             }
         }
         ui_st.range_drafts.clear();
+        ui_st.editing_range_for = None;
         if !edits.is_empty() {
             actions.push(CfManagerAction::ApplyRanges(edits));
         }
@@ -2009,24 +3260,24 @@ pub(crate) fn show_cf_manager(
     if want_clear_all {
         actions.push(CfManagerAction::ClearAll);
     }
-    if let Some((block_idx, rule_idx)) = edit_req {
-        actions.push(CfManagerAction::EditRule { block_idx, rule_idx });
+    if let Some(members) = edit_req {
+        actions.push(CfManagerAction::EditRule { members });
     }
-    if let Some((block_idx, rule_idx)) = dup {
-        actions.push(CfManagerAction::DuplicateRule { block_idx, rule_idx });
+    if let Some(members) = dup {
+        actions.push(CfManagerAction::DuplicateRule { members });
     }
-    if let Some((block_idx, rule_idx, stop)) = toggle_stop {
-        actions.push(CfManagerAction::ToggleStop {
-            block_idx,
-            rule_idx,
-            stop,
+    if let Some((members, stop)) = toggle_stop {
+        actions.push(CfManagerAction::ToggleStop { members, stop });
+    }
+    if let Some(members) = del {
+        actions.push(CfManagerAction::DeleteRule { members });
+    }
+    if let Some((from, target, move_up)) = reorder_req {
+        actions.push(CfManagerAction::ReorderRule {
+            from,
+            target,
+            move_up,
         });
-    }
-    if let Some((block_idx, rule_idx)) = del {
-        actions.push(CfManagerAction::DeleteRule { block_idx, rule_idx });
-    }
-    if let Some((from, target)) = reorder_req {
-        actions.push(CfManagerAction::ReorderRule { from, target });
     }
     if let Some(ranges) = goto_ranges {
         actions.push(CfManagerAction::GotoRanges(ranges));
@@ -2986,5 +4237,268 @@ mod tests {
         assert!(next_sel.is_some());
         assert_eq!(cf_sorted_rule_entries(&cf.blocks).len(), before_count - 1);
         assert!(cf.blocks.iter().all(|b| !b.rules.is_empty()));
+    }
+
+    #[test]
+    fn cf_manager_union_grouping_split_middle_relative_formulas_priority_guards_and_ops() {
+        use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, CfSheet, Cfvo, Dxf};
+
+        // 1. 解析与格式化并集表达式
+        assert_eq!(
+            parse_cf_sqref_input("A1:A7 ∪ A13:A20"),
+            vec![(0, 0, 6, 0), (12, 0, 19, 0)]
+        );
+        assert_eq!(
+            parse_cf_sqref_input("$A$1:$A$7, $A$13:$A$20; C5"),
+            vec![(0, 0, 6, 0), (12, 0, 19, 0), (4, 2, 4, 2)]
+        );
+        assert!(parse_cf_sqref_input("A1:A7 ∪ not_a_range").is_empty());
+        assert!(parse_cf_sqref_input("  ∪  ").is_empty());
+        assert_eq!(
+            format_cf_union_ranges(&[(12, 0, 19, 0), (0, 0, 6, 0)]),
+            "A1:A7 ∪ A13:A20"
+        );
+        assert_eq!(
+            format_cf_union_ranges(&[(0, 0, 6, 0), (7, 0, 11, 0), (12, 0, 19, 0)]),
+            "A1:A20"
+        );
+        assert_eq!(format_cf_union_ranges(&[(4, 0, 4, 0)]), "A5");
+        assert_eq!(format_cf_union_ranges(&[(0, 2, 1_048_575, 2)]), "C:C");
+
+        let green = Dxf {
+            fill: Some([198, 239, 206]),
+            color: Some([0, 97, 0]),
+            bold: true,
+            ..Default::default()
+        };
+        let red = Dxf {
+            fill: Some([255, 199, 206]),
+            color: Some([156, 0, 6]),
+            ..Default::default()
+        };
+
+        // 2. 典型「中间插入拆成三份」场景：上 A1:A7 (=A1>100)，中 A8:A12 (<0)，下 A13:A20 (=A13>100，且使用不同 dxf 下标但同内容)
+        let mut cf = CfSheet {
+            dxfs: vec![green.clone(), red.clone(), green.clone()],
+            blocks: vec![
+                CfBlock {
+                    ranges: vec![(0, 0, 6, 0)],
+                    rules: vec![CfRule {
+                        kind: CfKind::Expr {
+                            formula: "=A1>100".into(),
+                            dxf: 0,
+                        },
+                        stop: false,
+                        priority: 1,
+                    }],
+                    pivot: false,
+                },
+                CfBlock {
+                    ranges: vec![(7, 0, 11, 0)],
+                    rules: vec![CfRule {
+                        kind: CfKind::CellIs {
+                            op: CfOp::Less,
+                            a: "0".into(),
+                            b: String::new(),
+                            dxf: 1,
+                        },
+                        stop: false,
+                        priority: 2,
+                    }],
+                    pivot: false,
+                },
+                CfBlock {
+                    ranges: vec![(12, 0, 19, 0)],
+                    rules: vec![CfRule {
+                        kind: CfKind::Expr {
+                            formula: "=A13>100".into(),
+                            dxf: 2,
+                        },
+                        stop: false,
+                        priority: 3,
+                    }],
+                    pivot: false,
+                },
+            ],
+            unknown_ext: false,
+            dxf_unsupported: false,
+        };
+
+        let groups = cf_united_rule_groups(&cf.blocks, &cf.dxfs, "Sheet1");
+        assert_eq!(groups.len(), 2, "上下同源规则应合并显示为 2 块而非 3 块");
+        assert_eq!(groups[0].primary, (0, 0));
+        assert_eq!(groups[0].members, vec![(0, 0), (2, 0)]);
+        assert!(groups[0].merged_blocks);
+        assert_eq!(groups[0].ranges, vec![(0, 0, 6, 0), (12, 0, 19, 0)]);
+        assert_eq!(format_cf_union_ranges(&groups[0].ranges), "A1:A7 ∪ A13:A20");
+        assert_eq!(groups[1].members, vec![(1, 0)]);
+        assert_eq!(format_cf_union_ranges(&groups[1].ranges), "A8:A12");
+
+        // 3. 优先级反向（下段优先于上段）时仍合并，且锚点规范化将公式归一至首区域 A1
+        let mut inverted = cf.clone();
+        inverted.blocks[0].rules[0].priority = 3;
+        inverted.blocks[2].rules[0].priority = 1;
+        let inv_groups = cf_united_rule_groups(&inverted.blocks, &inverted.dxfs, "Sheet1");
+        assert_eq!(inv_groups.len(), 2);
+        assert_eq!(inv_groups[0].primary, (2, 0));
+        assert_eq!(inv_groups[0].ranges, vec![(0, 0, 6, 0), (12, 0, 19, 0)]);
+        let normalized = cf_rule_for_anchor(
+            &inverted.blocks[2].rules[0],
+            (12, 0),
+            (0, 0),
+            "Sheet1",
+        );
+        assert!(matches!(
+            normalized.kind,
+            CfKind::Expr { ref formula, .. } if formula == "=A1>100"
+        ));
+
+        // 4. 负向安全守卫：
+        // (a) 相对公式未平移（语义不同）不得合并
+        let mut unshifted = cf.clone();
+        unshifted.blocks[2].rules[0].kind = CfKind::Expr {
+            formula: "=A1>100".into(),
+            dxf: 2,
+        };
+        assert_eq!(
+            cf_united_rule_groups(&unshifted.blocks, &unshifted.dxfs, "Sheet1").len(),
+            3,
+            "不同相对偏移的公式规则不得误合并"
+        );
+
+        // (b) 中间穿插规则覆盖 A1:A20（与下段 A13:A20 相交），提升会改变优先级顺序，必须拒绝合并
+        let mut conflict = cf.clone();
+        conflict.blocks[1].ranges = vec![(0, 0, 19, 0)];
+        assert_eq!(
+            cf_united_rule_groups(&conflict.blocks, &conflict.dxfs, "Sheet1").len(),
+            3,
+            "存在与下段相交的中间高优先级规则时不得破坏优先级语义"
+        );
+
+        // (c) 统计类规则：两列独立数据条 B2:B20 与 D2:D20 不得合并；同列被中间块打断的 A1:A7 + A8:A12 + A13:A20 合并
+        let indep_bars = CfSheet {
+            dxfs: vec![],
+            blocks: vec![
+                CfBlock {
+                    ranges: vec![(1, 1, 19, 1)],
+                    rules: vec![CfRule {
+                        kind: CfKind::bar_default([99, 142, 198], Cfvo::min(), Cfvo::max()),
+                        stop: false,
+                        priority: 1,
+                    }],
+                    pivot: false,
+                },
+                CfBlock {
+                    ranges: vec![(1, 3, 19, 3)],
+                    rules: vec![CfRule {
+                        kind: CfKind::bar_default([99, 142, 198], Cfvo::min(), Cfvo::max()),
+                        stop: false,
+                        priority: 2,
+                    }],
+                    pivot: false,
+                },
+            ],
+            unknown_ext: false,
+            dxf_unsupported: false,
+        };
+        assert_eq!(
+            cf_united_rule_groups(&indep_bars.blocks, &indep_bars.dxfs, "Sheet1").len(),
+            2,
+            "不同列的独立数据条必须保持各自统计范围，不得误合并"
+        );
+        let split_bars = CfSheet {
+            dxfs: vec![red.clone()],
+            blocks: vec![
+                CfBlock {
+                    ranges: vec![(0, 0, 6, 0)],
+                    rules: vec![CfRule {
+                        kind: CfKind::bar_default([99, 142, 198], Cfvo::min(), Cfvo::max()),
+                        stop: false,
+                        priority: 1,
+                    }],
+                    pivot: false,
+                },
+                CfBlock {
+                    ranges: vec![(7, 0, 11, 0)],
+                    rules: vec![CfRule {
+                        kind: CfKind::CellIs {
+                            op: CfOp::Less,
+                            a: "0".into(),
+                            b: String::new(),
+                            dxf: 0,
+                        },
+                        stop: false,
+                        priority: 2,
+                    }],
+                    pivot: false,
+                },
+                CfBlock {
+                    ranges: vec![(12, 0, 19, 0)],
+                    rules: vec![CfRule {
+                        kind: CfKind::bar_default([99, 142, 198], Cfvo::min(), Cfvo::max()),
+                        stop: false,
+                        priority: 3,
+                    }],
+                    pivot: false,
+                },
+            ],
+            unknown_ext: false,
+            dxf_unsupported: false,
+        };
+        let split_bar_groups =
+            cf_united_rule_groups(&split_bars.blocks, &split_bars.dxfs, "Sheet1");
+        assert_eq!(split_bar_groups.len(), 2);
+        assert_eq!(
+            format_cf_union_ranges(&split_bar_groups[0].ranges),
+            "A1:A7 ∪ A13:A20"
+        );
+
+        // 5. 分组级操作：命中即停同步、整组上下移、复制不吞并、范围归并、编辑归并、整组删除
+        assert!(toggle_cf_rule_group_stop_in_sheet(&mut cf, &[(0, 0), (2, 0)], true));
+        assert!(cf.blocks[0].rules[0].stop && cf.blocks[2].rules[0].stop);
+
+        let moved = reorder_cf_rule_group_in_sheet(&mut cf, &[(0, 0), (2, 0)], &[(1, 0)], false)
+            .expect("move union group down");
+        let after_down = cf_united_rule_groups(&cf.blocks, &cf.dxfs, "Sheet1");
+        assert_eq!(after_down.len(), 2);
+        assert_eq!(format_cf_union_ranges(&after_down[0].ranges), "A8:A12");
+        assert_eq!(
+            format_cf_union_ranges(&after_down[1].ranges),
+            "A1:A7 ∪ A13:A20"
+        );
+        assert_eq!(after_down[1].primary, moved);
+
+        let dup_pos = duplicate_cf_rule_group_in_sheet(&mut cf, &after_down[1].members, "Sheet1")
+            .expect("duplicate union group");
+        assert_eq!(cf.blocks[dup_pos.0].ranges, vec![(0, 0, 6, 0), (12, 0, 19, 0)]);
+        assert_eq!(
+            cf_united_rule_groups(&cf.blocks, &cf.dxfs, "Sheet1").len(),
+            3,
+            "复制产生的同区域副本与原组重叠，必须保持独立可见行"
+        );
+        let _ = delete_cf_rule_group_in_sheet(&mut cf, &[dup_pos]);
+
+        let g_before_range = cf_united_rule_groups(&cf.blocks, &cf.dxfs, "Sheet1");
+        let (changed, pos) = apply_cf_rule_group_ranges_in_sheet(
+            &mut cf,
+            &[(
+                g_before_range[1].members.clone(),
+                vec![(0, 0, 6, 0), (12, 0, 24, 0)],
+            )],
+            "Sheet1",
+        );
+        assert!(changed);
+        assert_eq!(cf.blocks.len(), 2, "修改并集区域应将原两块碎片归并为单一多区域块");
+        let pos = pos.expect("updated pos");
+        assert_eq!(cf.blocks[pos.0].ranges, vec![(0, 0, 6, 0), (12, 0, 24, 0)]);
+
+        // 验证 delete_cf_rule_group_in_sheet 一次性删除整组多块碎片
+        let mut del_cf = inverted;
+        let del_groups = cf_united_rule_groups(&del_cf.blocks, &del_cf.dxfs, "Sheet1");
+        let next_sel = delete_cf_rule_group_in_sheet(&mut del_cf, &del_groups[0].members)
+            .expect("delete union group");
+        assert_eq!(del_cf.blocks.len(), 1);
+        assert_eq!(format_cf_union_ranges(&del_cf.blocks[0].ranges), "A8:A12");
+        assert_eq!(next_sel, Some((0, 0)));
     }
 }

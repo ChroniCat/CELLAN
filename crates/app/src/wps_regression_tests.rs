@@ -7899,6 +7899,7 @@ fn cf_manager_ui_scope_preview_reorder_duplicate_range_apply_and_undo() {
     }
     let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
     let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
     let dlg_out = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
     let ok_btn = dialog_control(&dlg_out, Role::Button, "确定");
     let pos = ok_btn.center();
@@ -7954,4 +7955,293 @@ fn cf_manager_ui_scope_preview_reorder_duplicate_range_apply_and_undo() {
     assert_eq!(app.wb.sheet(0).cf, cf_before_prot, "保护拒写时条件格式不得变化");
     assert_eq!(app.doc_gen, doc_gen_before, "保护拒写时 doc_gen 不得递增");
     assert_eq!(app.undo.top_redo_id(), redo_before, "保护拒写不得破坏重做分支");
+}
+
+#[test]
+fn cf_manager_union_display_merges_split_top_bottom_into_two_rows_with_edit_goto_and_undo() {
+    use egui::accesskit::Role;
+    use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, Dxf};
+
+    let env = crate::test_env::TestEnv::new("cf-manager-union-display");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    ctx.enable_accesskit();
+    let green = Dxf {
+        fill: Some([198, 239, 206]),
+        color: Some([0, 97, 0]),
+        bold: true,
+        ..Default::default()
+    };
+    let red = Dxf {
+        fill: Some([255, 199, 206]),
+        color: Some([156, 0, 6]),
+        ..Default::default()
+    };
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.cf.dxfs = vec![green.clone(), red.clone(), green.clone()];
+        // 模拟原 A1:A20 条件格式在中间 A8:A12 插入不同条件格式后被拆成的三块：
+        // 上 A1:A7（原公式 =A1>100）、中 A8:A12（插入规则 < 0）、下 A13:A20（原公式平移为 =A13>100）
+        sh.cf.blocks = vec![
+            CfBlock {
+                ranges: vec![(0, 0, 6, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::Expr {
+                        formula: "=A1>100".into(),
+                        dxf: 0,
+                    },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            },
+            CfBlock {
+                ranges: vec![(7, 0, 11, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Less,
+                        a: "0".into(),
+                        b: String::new(),
+                        dxf: 1,
+                    },
+                    stop: false,
+                    priority: 2,
+                }],
+                pivot: false,
+            },
+            CfBlock {
+                ranges: vec![(12, 0, 19, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::Expr {
+                        formula: "=A13>100".into(),
+                        dxf: 2,
+                    },
+                    stop: false,
+                    priority: 3,
+                }],
+                pivot: false,
+            },
+        ];
+    }
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.dialogs.cell_sheet.cf_mgr = true;
+
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(920.0, 620.0));
+    let render = |app: &mut SheetApp, events: Vec<egui::Event>| {
+        compact_dialog_frame(app, &ctx, SheetApp::cf_manager, screen, events)
+    };
+    let click_rect = |app: &mut SheetApp, rect: Rect| {
+        let pos = rect.center();
+        let _ = render(app, vec![egui::Event::PointerMoved(pos)]);
+        let _ = render(
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = render(
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        render(app, vec![])
+    };
+
+    // 1. 四套主题均正常渲染；三块拆分区合并显示为 2 条并集规则，含数学并集符号 ∪
+    for theme in crate::theme::AppTheme::ALL {
+        crate::theme::apply_app_theme(&ctx, theme);
+        let _ = render(&mut app, vec![]);
+    }
+    crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
+    let out = render(&mut app, vec![]);
+    let collect_texts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+        fn visit(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => {
+                    for c in v {
+                        visit(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in shapes {
+            visit(&cs.shape, &mut texts);
+        }
+        texts
+    };
+    let rendered_texts = collect_texts(&out.shapes);
+    let has_text = |needle: &str| rendered_texts.iter().any(|t| t.contains(needle));
+    assert!(
+        has_text("共 2 条规则"),
+        "三块拆分规则在管理器中应汇总为 2 条而非 3 条，实际文本: {rendered_texts:?}"
+    );
+    assert!(has_text("∪"), "多区域并集应展示数学并集符号 ∪");
+    assert!(has_text("A1:A7"), "应展示上半部分区域胶囊 A1:A7");
+    assert!(has_text("A13:A20"), "应展示下半部分区域胶囊 A13:A20");
+    assert!(has_text("=A1>100"), "应展示主规则公式 =A1>100");
+    assert!(has_text("小于 0"), "应展示中间插入规则");
+    let union_chip_rect = dialog_control(&out, Role::Button, "A1:A7 ∪ A13:A20");
+    assert!(union_chip_rect.width() > 60.0);
+
+    // 1.5 点击并集胶囊条进入就地编辑模式，按 Esc 退出回到胶囊态
+    let out_edit_mode = click_rect(&mut app, union_chip_rect);
+    assert!(
+        out_edit_mode.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("A1:A7 ∪ A13:A20"),
+            _ => false,
+        }),
+        "点击并集胶囊后应进入就地输入框并预填 A1:A7 ∪ A13:A20"
+    );
+    let _ = render(
+        &mut app,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let out = render(&mut app, vec![]);
+    let _ = dialog_control(&out, Role::Button, "A1:A7 ∪ A13:A20");
+
+    // 2. 点击「定位」同时选中上下两段并集区域（A1:A7 与 extra_sel=[A13:A20]）
+    let goto_btn = dialog_control(&out, Role::Button, "定位");
+    let out = click_rect(&mut app, goto_btn);
+    assert_eq!(app.sel_rect(), (0, 0, 6, 0));
+    assert_eq!(app.doc.view.extra_sel, vec![(12, 0, 19, 0)]);
+
+    // 3. 点击「下移」将并集组整体移至中间插入规则之后，单步撤销恢复原优先级
+    let down_btn = dialog_control(&out, Role::Button, "下移");
+    let _ = click_rect(&mut app, down_btn);
+    {
+        let sh = app.wb.sheet(0);
+        let groups = crate::data_dialogs_ui::cf_united_rule_groups(&sh.cf.blocks, &sh.cf.dxfs, &sh.name);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(crate::data_dialogs_ui::format_cf_union_ranges(&groups[0].ranges), "A8:A12");
+        assert_eq!(crate::data_dialogs_ui::format_cf_union_ranges(&groups[1].ranges), "A1:A7 ∪ A13:A20");
+    }
+    app.do_undo(false);
+    {
+        let sh = app.wb.sheet(0);
+        let groups = crate::data_dialogs_ui::cf_united_rule_groups(&sh.cf.blocks, &sh.cf.dxfs, &sh.name);
+        assert_eq!(crate::data_dialogs_ui::format_cf_union_ranges(&groups[0].ranges), "A1:A7 ∪ A13:A20");
+    }
+
+    // 4. 点击「编辑」打开规则编辑器：自动带出并集表达式 "A1:A7 ∪ A13:A20"，确定后归并为单个多区域块且 XLSX 往返保真
+    crate::data_dialogs_ui::set_cf_manager_selected(&ctx, app.wb.sheet(0).identity, Some((0, 0)));
+    let out = render(&mut app, vec![]);
+    let edit_btn = dialog_control(&out, Role::Button, "编辑");
+    let _ = click_rect(&mut app, edit_btn);
+    {
+        let st = app.dialogs.cell_sheet.cf_rule_dlg.as_mut().expect("edit dlg open");
+        assert_eq!(st.sqref, "A1:A7 ∪ A13:A20");
+        assert_eq!(st.v1, "=A1>100");
+        assert_eq!(st.edit_extra_members.len(), 1);
+        st.sqref = "A1:A7 ∪ A13:A25".into();
+    }
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    let dlg_out = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    let ok_btn = dialog_control(&dlg_out, Role::Button, "确定");
+    let pos = ok_btn.center();
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![egui::Event::PointerMoved(pos)]);
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
+    }]);
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE,
+    }]);
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    assert!(
+        app.dialogs.cell_sheet.cf_rule_dlg.is_none(),
+        "点击确定后编辑弹窗应关闭 (ok_btn={ok_btn:?}, screen={screen:?})"
+    );
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 2, "编辑并集确定后应归并为 2 个真实规则块");
+    assert_eq!(app.wb.sheet(0).cf.blocks[0].ranges, vec![(0, 0, 6, 0), (12, 0, 24, 0)]);
+
+    let xlsx_path = env.path("cf_union_roundtrip.xlsx");
+    sheetcore::xlsx::save(&xlsx_path, &app.wb).expect("save xlsx");
+    let reopened = sheetcore::xlsx::load(&xlsx_path).expect("reload xlsx");
+    let re_sh = reopened.sheet(0);
+    let re_groups = crate::data_dialogs_ui::cf_united_rule_groups(&re_sh.cf.blocks, &re_sh.cf.dxfs, &re_sh.name);
+    assert_eq!(re_groups.len(), 2);
+    assert_eq!(crate::data_dialogs_ui::format_cf_union_ranges(&re_groups[0].ranges), "A1:A7 ∪ A13:A25");
+
+    // 5. 撤销回 3 块初始状态后点击「删除」，单步删除上下全部碎片，仅保留中间规则；再撤销全部还原
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 3);
+    crate::data_dialogs_ui::set_cf_manager_selected(&ctx, app.wb.sheet(0).identity, Some((0, 0)));
+    let out = render(&mut app, vec![]);
+    let del_btn = dialog_control(&out, Role::Button, "删除");
+    let _ = click_rect(&mut app, del_btn);
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 1, "删除并集项应同步移除上下两段碎片");
+    assert_eq!(app.wb.sheet(0).cf.blocks[0].ranges, vec![(7, 0, 11, 0)]);
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 3, "撤销删除应完整还原原三段块");
+
+    // 6. 验证 CELLAN 内部粘贴在中间切分原规则后，管理器同样以 2 条并集形式呈现
+    let mut paste_app = wps_app(&ctx);
+    {
+        let sh = paste_app.wb.sheet_mut(0);
+        sh.cf.dxfs = vec![green, red];
+        sh.cf.blocks = vec![
+            CfBlock {
+                ranges: vec![(0, 0, 19, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Greater,
+                        a: "100".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            },
+            CfBlock {
+                ranges: vec![(0, 2, 4, 2)],
+                rules: vec![CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Less,
+                        a: "0".into(),
+                        b: String::new(),
+                        dxf: 1,
+                    },
+                    stop: false,
+                    priority: 2,
+                }],
+                pivot: false,
+            },
+        ];
+    }
+    paste_app.sel = (0, 2);
+    paste_app.sel_end = (4, 2);
+    paste_app.clip_copy(true, &ctx);
+    paste_app.sel = (7, 0);
+    paste_app.sel_end = (11, 0);
+    paste_app.clip_paste(false, None);
+    let psh = paste_app.wb.sheet(0);
+    let pgroups = crate::data_dialogs_ui::cf_united_rule_groups(&psh.cf.blocks, &psh.cf.dxfs, &psh.name);
+    assert_eq!(pgroups.len(), 2, "粘贴插入中间后原规则与插入规则在管理器中展示为 2 块并集");
+    assert_eq!(
+        crate::data_dialogs_ui::format_cf_union_ranges(&pgroups[0].ranges),
+        "A1:A7 ∪ A13:A20"
+    );
+    assert_eq!(
+        crate::data_dialogs_ui::format_cf_union_ranges(&pgroups[1].ranges),
+        "A8:A12"
+    );
 }
