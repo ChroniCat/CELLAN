@@ -221,7 +221,12 @@ fn is_responses_include_rejected(status: u32, body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     lower.contains("reasoning.encrypted_content")
         || lower.contains("encrypted_content")
-        || (lower.contains("\"include\"") && body_mentions_param_rejection(&lower))
+        || ((lower.contains("\"include\"")
+            || lower.contains("'include'")
+            || lower.contains("`include`")
+            || lower.contains("parameter: include")
+            || lower.contains("field: include"))
+            && body_mentions_param_rejection(&lower))
 }
 
 fn is_responses_reasoning_param_rejected(status: u32, body: &str) -> bool {
@@ -4074,13 +4079,15 @@ impl HttpModelProvider {
         let mut include_stream_options = true;
         let mut include_reasoning_param = true;
         loop {
-            let body = build_chat_completions_request_body_with_options(
+            let body_json = build_chat_completions_request_body_with_options(
                 ep,
                 req,
                 include_stream_options,
                 include_reasoning_param,
-            )
-            .to_string();
+            );
+            let sent_reasoning_effort = body_json.get("reasoning_effort").is_some();
+            let sent_thinking = body_json.get("thinking").is_some();
+            let body = body_json.to_string();
             let mut sink = ChatStreamAssembler::new();
             let mut emitted_any = false;
             let mut wrapped = |ev: ProviderEvent| {
@@ -4113,8 +4120,8 @@ impl HttpModelProvider {
                 Err(TransportFailure::HttpStatus { status, body })
                     if include_reasoning_param
                         && !emitted_any
-                        && (is_reasoning_effort_rejected(status, &body)
-                            || is_thinking_param_rejected(status, &body)) =>
+                        && ((sent_reasoning_effort && is_reasoning_effort_rejected(status, &body))
+                            || (sent_thinking && is_thinking_param_rejected(status, &body))) =>
                 {
                     include_reasoning_param = false;
                     continue;
@@ -5769,6 +5776,89 @@ mod tests {
         assert_eq!(reasoning.as_deref(), Some("先核对合计"));
         assert_eq!(encrypted_reasoning.as_deref(), Some("enc_xhigh_99"));
         assert_eq!(usage.reasoning_tokens, 25);
+
+        // 5) Single-quoted `Unknown parameter: 'include'` (without echoing `encrypted_content`)
+        //    must drop `include` while preserving `reasoning` and must NOT match plain English "include".
+        assert!(is_responses_include_rejected(
+            400,
+            r#"{"error":{"message":"Unknown parameter: 'include'"}}"#,
+        ));
+        assert!(is_responses_include_rejected(
+            422,
+            r#"{"detail":[{"type":"extra_forbidden","loc":["body","include"]}]}"#,
+        ));
+        assert!(!is_responses_include_rejected(
+            400,
+            r#"{"error":{"message":"Invalid request: please include a valid model"}}"#,
+        ));
+
+        let listener_inc = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_inc = listener_inc.local_addr().unwrap().port();
+        let server_inc = thread::spawn(move || {
+            let mut r1 = accept_http_request(&listener_inc);
+            let sent1: JsonValue = serde_json::from_slice(&r1.body).unwrap();
+            assert_eq!(sent1["include"], json!(["reasoning.encrypted_content"]));
+            assert_eq!(
+                sent1["reasoning"],
+                json!({"effort": "high", "summary": "auto"})
+            );
+            let err400 = r#"{"error":{"message":"Unknown parameter: 'include'"}}"#;
+            write!(
+                r1.stream,
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err400.len(),
+                err400
+            )
+            .unwrap();
+
+            let mut r2 = accept_http_request(&listener_inc);
+            let sent2: JsonValue = serde_json::from_slice(&r2.body).unwrap();
+            assert!(
+                sent2.get("include").is_none(),
+                "retry must drop `include` after single-quoted 400 rejection: {sent2}"
+            );
+            assert_eq!(
+                sent2["reasoning"],
+                json!({"effort": "high", "summary": "auto"})
+            );
+            r2.stream.write_all(SSE_HEADERS).unwrap();
+            write_chunk(
+                &mut r2.stream,
+                b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"include fallback ok\"}\n\n",
+            );
+            write_chunk(
+                &mut r2.stream,
+                b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_inc_fb\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n",
+            );
+            finish_chunked(&mut r2.stream);
+        });
+
+        let mut cfg_inc = loopback_config(port_inc, "/v1", WireApi::Responses);
+        cfg_inc.reasoning_effort = Some(ReasoningEffort::High);
+        let req_inc = ProviderRequest {
+            config: cfg_inc,
+            wire_api: WireApi::Responses,
+            system_prompt: "SYS".to_owned(),
+            items: vec![AgentItem::UserMessage {
+                id: 1,
+                text: "测试 include 单引号回退".to_owned(),
+                attachments: Vec::new(),
+                steered: false,
+            }],
+            tools: Vec::new(),
+            parallel_tool_calls: false,
+            previous_response_id: None,
+            prompt_cache_key: None,
+        };
+        let mut events_inc = Vec::new();
+        HttpModelProvider::new()
+            .stream_round(req_inc, CancelToken::new(), &mut |ev| events_inc.push(ev))
+            .unwrap();
+        server_inc.join().unwrap();
+        assert!(matches!(
+            events_inc.last(),
+            Some(ProviderEvent::Completed { visible_text, .. }) if visible_text == "include fallback ok"
+        ));
     }
 
     #[test]
@@ -6063,5 +6153,59 @@ mod tests {
             events.last(),
             Some(ProviderEvent::Completed { visible_text, .. }) if visible_text == "effort fallback ok"
         ));
+
+        // When no reasoning/thinking parameter was sent (`reasoning_effort: None`), a 400
+        // mentioning `reasoning_effort` or `thinking` must NOT trigger a redundant retry.
+        let listener_no_retry = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_no_retry = listener_no_retry.local_addr().unwrap().port();
+        let request_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_srv = std::sync::Arc::clone(&request_count);
+        let server_no_retry = thread::spawn(move || {
+            let mut r1 = accept_http_request(&listener_no_retry);
+            count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let sent1: JsonValue = serde_json::from_slice(&r1.body).unwrap();
+            assert!(sent1.get("reasoning_effort").is_none());
+            assert!(sent1.get("thinking").is_none());
+            let err_body = r#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#;
+            write!(
+                r1.stream,
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err_body.len(),
+                err_body
+            )
+            .unwrap();
+            listener_no_retry.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(80));
+            if listener_no_retry.accept().is_ok() {
+                count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let mut cfg_default = loopback_config(port_no_retry, "/v1", WireApi::ChatCompletions);
+        cfg_default.model = "gpt-5-codex".to_owned();
+        cfg_default.reasoning_effort = None;
+        let req_default = ProviderRequest {
+            config: cfg_default,
+            wire_api: WireApi::ChatCompletions,
+            system_prompt: "SYS".to_owned(),
+            items: vec![AgentItem::UserMessage {
+                id: 1,
+                text: "不应重复重试".to_owned(),
+                attachments: Vec::new(),
+                steered: false,
+            }],
+            tools: Vec::new(),
+            parallel_tool_calls: false,
+            previous_response_id: None,
+            prompt_cache_key: None,
+        };
+        let res = HttpModelProvider::new().stream_round(req_default, CancelToken::new(), &mut |_| {});
+        server_no_retry.join().unwrap();
+        assert!(res.is_err());
+        assert_eq!(
+            request_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "must not retry when neither reasoning_effort nor thinking was sent"
+        );
     }
 }
