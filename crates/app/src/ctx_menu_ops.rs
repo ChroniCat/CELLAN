@@ -88,6 +88,7 @@ pub(crate) enum CtxAct {
     TabColor(Option<[u8; 3]>),
     // 数据透视表上下文动作
     PivotRefresh,
+    PivotRefreshAll,
     PivotChangeSource,
     PivotDrillDown,
     PivotSortValDesc,
@@ -103,12 +104,27 @@ pub(crate) enum CtxAct {
     PivotCollapseEntireField,
     PivotExpandAll,
     PivotCollapseAll,
+    PivotExpandToLevel(bool, usize),
     PivotFilterKeepOnly,
     PivotFilterHideSelected,
     PivotFilterClearField,
+    PivotClearAllFilters,
+    PivotShowFilterPages,
     PivotFilterOpenPopup(u8),
     PivotMoveItem(i8),
+    PivotMoveField(i8),
     PivotToggleSubtotalField,
+    PivotToggleSubtotalAxisField(bool, usize),
+    PivotSubtotalAuto,
+    PivotSubtotalNone,
+    PivotSubtotalCustomAgg(sheetcore::pivot::Agg),
+    PivotSubtotalPos(sheetcore::pivot_engine::SubtotalPos),
+    PivotReportLayout(sheetcore::pivot_engine::ReportLayout),
+    PivotToggleRepeatLabels,
+    PivotToggleBlankLines,
+    PivotToggleDrillButtons,
+    PivotToggleFieldHeaders,
+    PivotGrandTotals(bool, bool),
     PivotRemoveField,
     PivotRemoveGrandTotal,
     PivotGroupSelection,
@@ -883,11 +899,16 @@ pub(crate) enum CtxHostOp {
     PivotQuickSetAgg(sheetcore::pivot::Agg),
     PivotQuickSetShowAs(sheetcore::pivot_multi::ShowAs),
     PivotExpandOrCollapse { collapse: bool, entire_field: bool },
+    PivotExpandToLevel { is_row: bool, depth: usize },
     PivotFilterKeepOrHide(bool),
     PivotClearActiveFieldFilter,
     PivotOpenFilterPopup(u8),
     PivotMoveSelectedItem(i8),
+    PivotMoveActiveField(i8),
     PivotToggleSubtotalAtSel,
+    PivotToggleSubtotalAxisField { is_row: bool, field_idx: usize },
+    PivotSetSubtotalAuto(bool),
+    PivotToggleSubtotalCustomAgg(sheetcore::pivot::Agg),
     PivotRemoveActiveField,
     PivotRemoveGrandTotalAtSel,
     PivotOpenFieldSettingsAtSel,
@@ -1161,6 +1182,7 @@ pub(crate) fn run_ctx_menu_action(
             }
         }
         CtxAct::PivotRefresh => host.exec_op(CtxHostOp::RunPivotCommand("PivotRefresh"), ctx),
+        CtxAct::PivotRefreshAll => host.exec_op(CtxHostOp::RunPivotCommand("PivotRefreshAll"), ctx),
         CtxAct::PivotChangeSource => {
             host.exec_op(CtxHostOp::RunPivotCommand("PivotChangeSource"), ctx)
         }
@@ -1216,6 +1238,9 @@ pub(crate) fn run_ctx_menu_action(
         CtxAct::PivotCollapseAll => {
             host.exec_op(CtxHostOp::RunPivotCommand("PivotCollapseAll"), ctx)
         }
+        CtxAct::PivotExpandToLevel(is_row, depth) => {
+            host.exec_op(CtxHostOp::PivotExpandToLevel { is_row, depth }, ctx)
+        }
         CtxAct::PivotFilterKeepOnly => host.exec_op(CtxHostOp::PivotFilterKeepOrHide(true), ctx),
         CtxAct::PivotFilterHideSelected => {
             host.exec_op(CtxHostOp::PivotFilterKeepOrHide(false), ctx)
@@ -1223,12 +1248,65 @@ pub(crate) fn run_ctx_menu_action(
         CtxAct::PivotFilterClearField => {
             host.exec_op(CtxHostOp::PivotClearActiveFieldFilter, ctx)
         }
+        CtxAct::PivotClearAllFilters => {
+            host.exec_op(CtxHostOp::RunPivotCommand("PivotClearFilters"), ctx)
+        }
+        CtxAct::PivotShowFilterPages => {
+            host.exec_op(CtxHostOp::RunPivotCommand("PivotShowFilterPages"), ctx)
+        }
         CtxAct::PivotFilterOpenPopup(mode) => {
             host.exec_op(CtxHostOp::PivotOpenFilterPopup(mode), ctx)
         }
         CtxAct::PivotMoveItem(dir) => host.exec_op(CtxHostOp::PivotMoveSelectedItem(dir), ctx),
+        CtxAct::PivotMoveField(op) => host.exec_op(CtxHostOp::PivotMoveActiveField(op), ctx),
         CtxAct::PivotToggleSubtotalField => {
             host.exec_op(CtxHostOp::PivotToggleSubtotalAtSel, ctx)
+        }
+        CtxAct::PivotToggleSubtotalAxisField(is_row, field_idx) => host.exec_op(
+            CtxHostOp::PivotToggleSubtotalAxisField { is_row, field_idx },
+            ctx,
+        ),
+        CtxAct::PivotSubtotalAuto => host.exec_op(CtxHostOp::PivotSetSubtotalAuto(true), ctx),
+        CtxAct::PivotSubtotalNone => host.exec_op(CtxHostOp::PivotSetSubtotalAuto(false), ctx),
+        CtxAct::PivotSubtotalCustomAgg(agg) => {
+            host.exec_op(CtxHostOp::PivotToggleSubtotalCustomAgg(agg), ctx)
+        }
+        CtxAct::PivotSubtotalPos(pos) => {
+            let cmd = match pos {
+                sheetcore::pivot_engine::SubtotalPos::Bottom => "PivotSubtotalsBottom",
+                sheetcore::pivot_engine::SubtotalPos::Top => "PivotSubtotalsTop",
+                sheetcore::pivot_engine::SubtotalPos::Off => "PivotSubtotalsOff",
+            };
+            host.exec_op(CtxHostOp::RunPivotCommand(cmd), ctx);
+        }
+        CtxAct::PivotReportLayout(layout) => {
+            let cmd = match layout {
+                sheetcore::pivot_engine::ReportLayout::Compact => "PivotLayoutCompact",
+                sheetcore::pivot_engine::ReportLayout::Outline => "PivotLayoutOutline",
+                sheetcore::pivot_engine::ReportLayout::Tabular => "PivotLayoutTabular",
+            };
+            host.exec_op(CtxHostOp::RunPivotCommand(cmd), ctx);
+        }
+        CtxAct::PivotToggleRepeatLabels => {
+            host.exec_op(CtxHostOp::RunPivotCommand("PivotRepeatLabels"), ctx)
+        }
+        CtxAct::PivotToggleBlankLines => {
+            host.exec_op(CtxHostOp::RunPivotCommand("PivotBlankLines"), ctx)
+        }
+        CtxAct::PivotToggleDrillButtons => {
+            host.exec_op(CtxHostOp::RunPivotCommand("PivotToggleDrillButtons"), ctx)
+        }
+        CtxAct::PivotToggleFieldHeaders => {
+            host.exec_op(CtxHostOp::RunPivotCommand("PivotToggleFieldHeaders"), ctx)
+        }
+        CtxAct::PivotGrandTotals(row_g, col_g) => {
+            let cmd = match (row_g, col_g) {
+                (true, true) => "PivotGrandBoth",
+                (true, false) => "PivotGrandRow",
+                (false, true) => "PivotGrandCol",
+                (false, false) => "PivotGrandOff",
+            };
+            host.exec_op(CtxHostOp::RunPivotCommand(cmd), ctx);
         }
         CtxAct::PivotRemoveField => host.exec_op(CtxHostOp::PivotRemoveActiveField, ctx),
         CtxAct::PivotRemoveGrandTotal => {

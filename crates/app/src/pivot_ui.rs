@@ -2992,59 +2992,304 @@ impl SheetApp {
         );
     }
 
-    /// 展开或折叠当前透视表的全部一级分组。
+    /// 展开或折叠当前透视表的全部分组。
     pub(crate) fn pivot_expand_or_collapse_all(&mut self, collapse: bool) {
-        if self.edit_blocked() {
-            return;
-        }
         let Some(pidx) = self.active_pivot_index() else {
             return;
         };
         let pid = self.wb.pivots[pidx].id;
+        self.pivot_expand_or_collapse_all_by_id(pid, collapse);
+    }
+
+    /// 按透视表 ID 展开或折叠全部分组（支持多级行/列字段，含无变化保护与只读/锁定校验）。
+    pub(crate) fn pivot_expand_or_collapse_all_by_id(&mut self, pid: u64, collapse: bool) {
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) else {
+            return;
+        };
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
         if !collapse {
-            if self.wb.pivots[pidx].options.collapsed_rows.is_empty()
-                && self.wb.pivots[pidx].options.collapsed_cols.is_empty()
-                && self.wb.pivots[pidx].options.row_ext.iter().chain(&self.wb.pivots[pidx].options.col_ext)
+            let m = &self.wb.pivots[pidx];
+            if m.options.collapsed_rows.is_empty()
+                && m.options.collapsed_cols.is_empty()
+                && m.options
+                    .row_ext
+                    .iter()
+                    .chain(&m.options.col_ext)
                     .all(|f| f.collapsed_items.is_empty())
             {
-                self.status = "当前透视表所有分组均已展开".into();
+                self.status = crate::i18n::pick(
+                    "当前透视表所有分组均已展开",
+                    "All PivotTable groups are already expanded",
+                )
+                .into();
                 return;
             }
             self.capture_pivot_undo_before();
-            self.wb.pivots[pidx].options.collapsed_rows.clear();
-            self.wb.pivots[pidx].options.collapsed_cols.clear();
             let opts = &mut self.wb.pivots[pidx].options;
-            for f in opts.row_ext.iter_mut().chain(&mut opts.col_ext) { f.collapsed_items.clear(); }
+            opts.collapsed_rows.clear();
+            opts.collapsed_cols.clear();
+            for f in opts.row_ext.iter_mut().chain(&mut opts.col_ext) {
+                f.collapsed_items.clear();
+            }
             self.recompute_pivot_by_id(pid, "展开透视表全部分组", true);
             return;
         }
-        if self.wb.pivots[pidx].spec.rows.len() < 2 && self.wb.pivots[pidx].spec.cols.len() < 2 {
-            self.status = "当前透视表为单级字段，无需折叠分组".into();
+        let row_n = self.wb.pivots[pidx].spec.rows.len();
+        let col_n = self.wb.pivots[pidx].spec.cols.len();
+        if row_n < 2 && col_n < 2 {
+            self.status = crate::i18n::pick(
+                "当前透视表为单级字段，无需折叠分组",
+                "Single-level PivotTable has no groups to collapse",
+            )
+            .into();
             return;
         }
-        let Some(src_idx) = self.source_sheet_index_of(&self.wb.pivots[pidx]) else {
+        let snap = Self::clone_pivot_light(&self.wb.pivots[pidx]);
+        let mut new_row_paths: Vec<Vec<String>> = Vec::new();
+        let mut new_row_inner: Vec<(usize, Vec<String>)> = Vec::new();
+        for d in 0..row_n.saturating_sub(1) {
+            let f = &snap.spec.rows[d];
+            let items = self.distinct_items_for_col_arc(&snap, f.col, &f.group);
+            if d == 0 {
+                new_row_paths = items.iter().map(|it| vec![it.key.clone()]).collect();
+            } else {
+                new_row_inner.push((d, items.iter().map(|it| it.key.clone()).collect()));
+            }
+        }
+        let mut new_col_paths: Vec<Vec<String>> = Vec::new();
+        let mut new_col_inner: Vec<(usize, Vec<String>)> = Vec::new();
+        for d in 0..col_n.saturating_sub(1) {
+            let f = &snap.spec.cols[d];
+            let items = self.distinct_items_for_col_arc(&snap, f.col, &f.group);
+            if d == 0 {
+                new_col_paths = items.iter().map(|it| vec![it.key.clone()]).collect();
+            } else {
+                new_col_inner.push((d, items.iter().map(|it| it.key.clone()).collect()));
+            }
+        }
+        let cur = &self.wb.pivots[pidx];
+        let unchanged = (row_n < 2
+            || (cur.options.collapsed_rows == new_row_paths
+                && cur
+                    .options
+                    .row_ext
+                    .first()
+                    .is_none_or(|e| e.collapsed_items.is_empty())
+                && new_row_inner.iter().all(|(d, keys)| {
+                    cur.options
+                        .row_ext
+                        .get(*d)
+                        .is_some_and(|e| e.collapsed_items == *keys)
+                })))
+            && (col_n < 2
+                || (cur.options.collapsed_cols == new_col_paths
+                    && cur
+                        .options
+                        .col_ext
+                        .first()
+                        .is_none_or(|e| e.collapsed_items.is_empty())
+                    && new_col_inner.iter().all(|(d, keys)| {
+                        cur.options
+                            .col_ext
+                            .get(*d)
+                            .is_some_and(|e| e.collapsed_items == *keys)
+                    })));
+        if unchanged {
+            self.status = crate::i18n::pick(
+                "当前透视表所有分组均已折叠",
+                "All PivotTable groups are already collapsed",
+            )
+            .into();
             return;
-        };
+        }
         self.capture_pivot_undo_before();
-        let src = self.wb.pivots[pidx].spec.source;
-        let ds = self.wb.date_system;
-        if self.wb.pivots[pidx].spec.rows.len() >= 2 {
-            let rf = self.wb.pivots[pidx].spec.rows[0].clone();
-            let vals = sheetcore::formula::with_date_system(ds, || {
-                distinct_field_items_with_styles(&self.wb.sheets[src_idx], Some(&self.wb.styles), src, rf.col, &rf.group)
-            });
-            self.wb.pivots[pidx].options.collapsed_rows =
-                vals.into_iter().map(|item| vec![item.key]).collect();
+        self.wb.pivots[pidx].ensure_ext_synced();
+        let opts = &mut self.wb.pivots[pidx].options;
+        if row_n >= 2 {
+            opts.collapsed_rows = new_row_paths;
+            if let Some(ext0) = opts.row_ext.first_mut() {
+                ext0.collapsed_items.clear();
+            }
+            for (d, keys) in new_row_inner {
+                if let Some(ext) = opts.row_ext.get_mut(d) {
+                    ext.collapsed_items = keys;
+                }
+            }
         }
-        if self.wb.pivots[pidx].spec.cols.len() >= 2 {
-            let cf = self.wb.pivots[pidx].spec.cols[0].clone();
-            let vals = sheetcore::formula::with_date_system(ds, || {
-                distinct_field_items_with_styles(&self.wb.sheets[src_idx], Some(&self.wb.styles), src, cf.col, &cf.group)
-            });
-            self.wb.pivots[pidx].options.collapsed_cols =
-                vals.into_iter().map(|item| vec![item.key]).collect();
+        if col_n >= 2 {
+            opts.collapsed_cols = new_col_paths;
+            if let Some(ext0) = opts.col_ext.first_mut() {
+                ext0.collapsed_items.clear();
+            }
+            for (d, keys) in new_col_inner {
+                if let Some(ext) = opts.col_ext.get_mut(d) {
+                    ext.collapsed_items = keys;
+                }
+            }
         }
         self.recompute_pivot_by_id(pid, "折叠透视表全部分组", true);
+    }
+
+    /// 按透视表 ID 与轴字段索引展开或折叠整个字段。
+    pub(crate) fn pivot_expand_or_collapse_field_by_id(
+        &mut self,
+        pid: u64,
+        is_row: bool,
+        field_idx: usize,
+        collapse: bool,
+    ) {
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) else {
+            return;
+        };
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
+        let axis_len = if is_row {
+            self.wb.pivots[pidx].spec.rows.len()
+        } else {
+            self.wb.pivots[pidx].spec.cols.len()
+        };
+        if field_idx + 1 >= axis_len {
+            self.status = crate::i18n::pick(
+                "最内层字段没有可展开或折叠的下级项",
+                "Innermost field has no child items to expand or collapse",
+            )
+            .into();
+            return;
+        }
+        if collapse {
+            let snap = Self::clone_pivot_light(&self.wb.pivots[pidx]);
+            let f = if is_row {
+                &snap.spec.rows[field_idx]
+            } else {
+                &snap.spec.cols[field_idx]
+            };
+            let keys: Vec<String> = self
+                .distinct_items_for_col_arc(&snap, f.col, &f.group)
+                .iter()
+                .map(|it| it.key.clone())
+                .collect();
+            let cur = &self.wb.pivots[pidx];
+            let (cur_ext, cur_paths) = if is_row {
+                (cur.options.row_ext.get(field_idx), &cur.options.collapsed_rows)
+            } else {
+                (cur.options.col_ext.get(field_idx), &cur.options.collapsed_cols)
+            };
+            let has_path_at_lvl = cur_paths.iter().any(|p| p.len() == field_idx + 1);
+            if cur_ext.is_some_and(|e| e.collapsed_items == keys) && !has_path_at_lvl {
+                return;
+            }
+            self.capture_pivot_undo_before();
+            self.wb.pivots[pidx].ensure_ext_synced();
+            let opts = &mut self.wb.pivots[pidx].options;
+            let (exts, paths) = if is_row {
+                (&mut opts.row_ext, &mut opts.collapsed_rows)
+            } else {
+                (&mut opts.col_ext, &mut opts.collapsed_cols)
+            };
+            exts[field_idx].collapsed_items = keys;
+            paths.retain(|p| p.len() != field_idx + 1);
+            self.recompute_pivot_by_id(pid, "折叠整个字段", true);
+        } else {
+            let cur = &self.wb.pivots[pidx];
+            let (cur_ext, cur_paths) = if is_row {
+                (cur.options.row_ext.get(field_idx), &cur.options.collapsed_rows)
+            } else {
+                (cur.options.col_ext.get(field_idx), &cur.options.collapsed_cols)
+            };
+            let has_collapsed_items = cur_ext.is_some_and(|e| !e.collapsed_items.is_empty());
+            let has_path_at_lvl = cur_paths.iter().any(|p| p.len() == field_idx + 1);
+            if !has_collapsed_items && !has_path_at_lvl {
+                return;
+            }
+            self.capture_pivot_undo_before();
+            self.wb.pivots[pidx].ensure_ext_synced();
+            let opts = &mut self.wb.pivots[pidx].options;
+            let (exts, paths) = if is_row {
+                (&mut opts.row_ext, &mut opts.collapsed_rows)
+            } else {
+                (&mut opts.col_ext, &mut opts.collapsed_cols)
+            };
+            exts[field_idx].collapsed_items.clear();
+            paths.retain(|p| p.len() != field_idx + 1);
+            self.recompute_pivot_by_id(pid, "展开整个字段", true);
+        }
+    }
+
+    /// 按透视表 ID 将指定轴展开至 `target_depth` 级（0 = 仅显示最外层，axis_len-1 = 全部展开）。
+    pub(crate) fn pivot_expand_to_level_by_id(
+        &mut self,
+        pid: u64,
+        is_row: bool,
+        target_depth: usize,
+    ) {
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) else {
+            return;
+        };
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
+        let axis_len = if is_row {
+            self.wb.pivots[pidx].spec.rows.len()
+        } else {
+            self.wb.pivots[pidx].spec.cols.len()
+        };
+        if axis_len < 2 {
+            return;
+        }
+        let target_depth = target_depth.min(axis_len - 1);
+        let snap = Self::clone_pivot_light(&self.wb.pivots[pidx]);
+        let collapsible_levels = axis_len - 1;
+        let mut desired: Vec<Vec<String>> = Vec::with_capacity(collapsible_levels);
+        for d in 0..collapsible_levels {
+            if d < target_depth {
+                desired.push(Vec::new());
+            } else {
+                let f = if is_row {
+                    &snap.spec.rows[d]
+                } else {
+                    &snap.spec.cols[d]
+                };
+                let keys = self
+                    .distinct_items_for_col_arc(&snap, f.col, &f.group)
+                    .iter()
+                    .map(|it| it.key.clone())
+                    .collect();
+                desired.push(keys);
+            }
+        }
+        let cur = &self.wb.pivots[pidx];
+        let (cur_exts, cur_paths) = if is_row {
+            (&cur.options.row_ext, &cur.options.collapsed_rows)
+        } else {
+            (&cur.options.col_ext, &cur.options.collapsed_cols)
+        };
+        let unchanged = cur_paths.is_empty()
+            && desired.iter().enumerate().all(|(d, keys)| {
+                cur_exts
+                    .get(d)
+                    .is_some_and(|e| e.collapsed_items == *keys)
+            });
+        if unchanged {
+            return;
+        }
+        self.capture_pivot_undo_before();
+        self.wb.pivots[pidx].ensure_ext_synced();
+        let opts = &mut self.wb.pivots[pidx].options;
+        let (exts, paths) = if is_row {
+            (&mut opts.row_ext, &mut opts.collapsed_rows)
+        } else {
+            (&mut opts.col_ext, &mut opts.collapsed_cols)
+        };
+        paths.clear();
+        for (d, keys) in desired.into_iter().enumerate() {
+            if let Some(ext) = exts.get_mut(d) {
+                ext.collapsed_items = keys;
+            }
+        }
+        self.recompute_pivot_by_id(pid, &format!("展开透视表至第 {} 级", target_depth + 1), true);
     }
 
     /// The ribbon and command dispatcher must agree, including keyboard and palette calls.
@@ -3593,10 +3838,25 @@ impl SheetApp {
         let Some(pidx) = self.active_pivot_index() else {
             return;
         };
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
         let pid = self.wb.pivots[pidx].id;
         let rel_r = self.sel.0.saturating_sub(self.wb.pivots[pidx].anchor.0) as usize;
         let rel_c = self.sel.1.saturating_sub(self.wb.pivots[pidx].anchor.1) as usize;
-        let raw_vi = self.wb.pivots[pidx].last_meta.value_idx_at(rel_r, rel_c);
+        let ctx_vi = match self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1) {
+            wps_interact::PivotCellContext::ValueCell { val_idx }
+            | wps_interact::PivotCellContext::Header {
+                val_idx: Some(val_idx),
+                ..
+            }
+            | wps_interact::PivotCellContext::GrandTotal {
+                val_idx: Some(val_idx),
+                ..
+            } => Some(val_idx),
+            _ => None,
+        };
+        let raw_vi = ctx_vi.or_else(|| self.wb.pivots[pidx].last_meta.value_idx_at(rel_r, rel_c));
         if let Some(vi) = raw_vi
             && vi >= self.wb.pivots[pidx].spec.values.len()
         {
@@ -3607,6 +3867,9 @@ impl SheetApp {
         if vi < self.wb.pivots[pidx].spec.values.len() {
             let col = self.wb.pivots[pidx].spec.values[vi].col;
             let old_agg = self.wb.pivots[pidx].spec.values[vi].agg;
+            if old_agg == agg {
+                return;
+            }
             let fname = self.field_header_name(&self.wb.pivots[pidx], col);
             self.capture_pivot_undo_before();
             let vf = &mut self.wb.pivots[pidx].spec.values[vi];
@@ -3633,10 +3896,25 @@ impl SheetApp {
         let Some(pidx) = self.active_pivot_index() else {
             return;
         };
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
         let pid = self.wb.pivots[pidx].id;
         let rel_r = self.sel.0.saturating_sub(self.wb.pivots[pidx].anchor.0) as usize;
         let rel_c = self.sel.1.saturating_sub(self.wb.pivots[pidx].anchor.1) as usize;
-        let raw_vi = self.wb.pivots[pidx].last_meta.value_idx_at(rel_r, rel_c);
+        let ctx_vi = match self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1) {
+            wps_interact::PivotCellContext::ValueCell { val_idx }
+            | wps_interact::PivotCellContext::Header {
+                val_idx: Some(val_idx),
+                ..
+            }
+            | wps_interact::PivotCellContext::GrandTotal {
+                val_idx: Some(val_idx),
+                ..
+            } => Some(val_idx),
+            _ => None,
+        };
+        let raw_vi = ctx_vi.or_else(|| self.wb.pivots[pidx].last_meta.value_idx_at(rel_r, rel_c));
         if let Some(vi) = raw_vi
             && vi >= self.wb.pivots[pidx].spec.values.len()
         {
@@ -3645,6 +3923,9 @@ impl SheetApp {
         }
         let vi = raw_vi.unwrap_or(0);
         if vi < self.wb.pivots[pidx].spec.values.len() {
+            if self.wb.pivots[pidx].spec.values[vi].show_as == show_as {
+                return;
+            }
             self.capture_pivot_undo_before();
             self.wb.pivots[pidx].spec.values[vi].show_as = show_as;
             self.recompute_pivot_by_id(pid, &format!("值显示方式改为{}", show_as.label()), true);
@@ -3660,15 +3941,30 @@ impl SheetApp {
         let Some(pidx) = self.active_pivot_index() else {
             return;
         };
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
         let pid = self.wb.pivots[pidx].id;
-        self.wb.pivots[pidx].ensure_ext_synced();
-        let meta = &self.wb.pivots[pidx].last_meta;
-        let rel_r = self.sel.0.saturating_sub(self.wb.pivots[pidx].anchor.0);
+        let n_vals = self.wb.pivots[pidx].spec.values.len()
+            + self.wb.pivots[pidx].options.calc_fields.len();
+        let cell_ctx = self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1);
+        let rel_r = self.sel.0.saturating_sub(self.wb.pivots[pidx].anchor.0) as usize;
         let rel_c = self.sel.1.saturating_sub(self.wb.pivots[pidx].anchor.1) as usize;
-        let n_vals = self.wb.pivots[pidx].spec.values.len();
-        let clicked_vi = meta
-            .value_idx_at(rel_r as usize, rel_c)
-            .filter(|&vi| vi < n_vals);
+        let clicked_vi = match &cell_ctx {
+            wps_interact::PivotCellContext::ValueCell { val_idx }
+            | wps_interact::PivotCellContext::Header {
+                val_idx: Some(val_idx),
+                ..
+            }
+            | wps_interact::PivotCellContext::GrandTotal {
+                val_idx: Some(val_idx),
+                ..
+            } => (*val_idx < n_vals).then_some(*val_idx),
+            _ => self.wb.pivots[pidx]
+                .last_meta
+                .value_idx_at(rel_r, rel_c)
+                .filter(|&vi| vi < n_vals),
+        };
         let resolved_mode = match mode {
             FieldSortMode::ValueDesc(_) => {
                 if n_vals == 0 {
@@ -3686,30 +3982,48 @@ impl SheetApp {
             }
             other => other,
         };
-        // 按光标所在位置自动定位排序目标字段：列标题区排对应列字段，行标签列排对应行字段，其余排首级行/列字段
-        let on_col_header = rel_r >= meta.page_filter_rows
-            && rel_r < meta.page_filter_rows + meta.header_rows
-            && rel_c >= meta.row_label_cols as usize;
-        let target: Option<(bool, usize)> = if on_col_header && !self.wb.pivots[pidx].options.col_ext.is_empty() {
-            let depth = (rel_r - meta.page_filter_rows) as usize;
-            Some((false, depth.min(self.wb.pivots[pidx].options.col_ext.len() - 1)))
-        } else if !self.wb.pivots[pidx].options.row_ext.is_empty() {
-            let fi = if rel_c < meta.row_label_cols as usize {
-                rel_c.min(self.wb.pivots[pidx].options.row_ext.len() - 1)
-            } else {
-                0
-            };
-            Some((true, fi))
-        } else if !self.wb.pivots[pidx].options.col_ext.is_empty() {
-            Some((false, 0))
-        } else {
-            None
+        let target: Option<(bool, usize)> = match cell_ctx {
+            wps_interact::PivotCellContext::AxisLabel {
+                is_row, field_idx, ..
+            }
+            | wps_interact::PivotCellContext::Header {
+                is_row: Some(is_row),
+                field_idx: Some(field_idx),
+                ..
+            } => Some((is_row, field_idx)),
+            _ => {
+                let m = &self.wb.pivots[pidx];
+                if !m.spec.rows.is_empty() {
+                    Some((true, 0))
+                } else if !m.spec.cols.is_empty() {
+                    Some((false, 0))
+                } else {
+                    None
+                }
+            }
         };
         let Some((is_row, fi)) = target else {
             self.status = "当前透视表没有可排序的行或列字段".into();
             return;
         };
+        let already = if is_row {
+            self.wb.pivots[pidx]
+                .options
+                .row_ext
+                .get(fi)
+                .is_some_and(|e| e.sort == resolved_mode)
+        } else {
+            self.wb.pivots[pidx]
+                .options
+                .col_ext
+                .get(fi)
+                .is_some_and(|e| e.sort == resolved_mode)
+        };
+        if already {
+            return;
+        }
         self.capture_pivot_undo_before();
+        self.wb.pivots[pidx].ensure_ext_synced();
         if is_row {
             self.wb.pivots[pidx].options.row_ext[fi].sort = resolved_mode;
         } else {
@@ -5748,6 +6062,7 @@ impl SheetApp {
                     (PivotZone::Filter, i, n),
                     col,
                     &fname,
+                    None,
                     placement,
                 );
                 chip_mids.push(mid_y);
@@ -5776,7 +6091,7 @@ impl SheetApp {
                         *changed_label = Some(format!("移除筛选字段「{fname}」"));
                         break;
                     }
-                    ChipAct::None => {}
+                    ChipAct::ToggleSubtotal | ChipAct::ExpandField | ChipAct::CollapseField | ChipAct::None => {}
                 }
             }
         })
@@ -5832,6 +6147,8 @@ impl SheetApp {
                 } else {
                     format!("{fname} ({})", crate::i18n::tr_dyn(&grp.label()))
                 };
+                let sub_on = edit_model.options.subtotal_pos != SubtotalPos::Off
+                    && ext.effective_subtotal_mode().is_enabled();
                 let (act, mid_y) = draw_zone_chip(
                     ui,
                     &chip_txt,
@@ -5840,6 +6157,7 @@ impl SheetApp {
                     (PivotZone::Col, i, n),
                     col,
                     &fname,
+                    Some(sub_on),
                     placement,
                 );
                 chip_mids.push(mid_y);
@@ -5879,6 +6197,44 @@ impl SheetApp {
                             PivotFilterTarget::ColField(i),
                             Pos2::new((anchor.x - 300.0).max(8.0), anchor.y),
                         ));
+                    }
+                    ChipAct::ToggleSubtotal => {
+                        edit_model.ensure_ext_synced();
+                        let pos_off = edit_model.options.subtotal_pos == SubtotalPos::Off;
+                        if let Some(ce) = edit_model.options.col_ext.get_mut(i) {
+                            if ce.effective_subtotal_mode().is_enabled() && !pos_off {
+                                ce.set_subtotal_mode(SubtotalMode::None);
+                            } else {
+                                let next = match &ce.subtotal_mode {
+                                    SubtotalMode::Custom(v) if !v.is_empty() => {
+                                        SubtotalMode::Custom(v.clone())
+                                    }
+                                    _ => SubtotalMode::Auto,
+                                };
+                                ce.set_subtotal_mode(next);
+                                if pos_off {
+                                    edit_model.options.subtotal_pos = SubtotalPos::Bottom;
+                                }
+                            }
+                        }
+                        *changed_label = Some(format!("切换列字段「{fname}」分类汇总"));
+                    }
+                    ChipAct::ExpandField => {
+                        edit_model.ensure_ext_synced();
+                        if let Some(ce) = edit_model.options.col_ext.get_mut(i) {
+                            ce.collapsed_items.clear();
+                        }
+                        edit_model.options.collapsed_cols.retain(|p| p.len() != i + 1);
+                        *changed_label = Some(format!("展开列字段「{fname}」"));
+                    }
+                    ChipAct::CollapseField => {
+                        let items = self.distinct_items_for_col_arc(edit_model, col, &grp);
+                        edit_model.ensure_ext_synced();
+                        if let Some(ce) = edit_model.options.col_ext.get_mut(i) {
+                            ce.collapsed_items = items.iter().map(|it| it.key.clone()).collect();
+                        }
+                        edit_model.options.collapsed_cols.retain(|p| p.len() != i + 1);
+                        *changed_label = Some(format!("折叠列字段「{fname}」"));
                     }
                     ChipAct::Remove => {
                         remove_from_zone(edit_model, PivotZone::Col, i);
@@ -5941,6 +6297,8 @@ impl SheetApp {
                 } else {
                     format!("{fname} ({})", crate::i18n::tr_dyn(&grp.label()))
                 };
+                let sub_on = edit_model.options.subtotal_pos != SubtotalPos::Off
+                    && ext.effective_subtotal_mode().is_enabled();
                 let (act, mid_y) = draw_zone_chip(
                     ui,
                     &chip_txt,
@@ -5949,6 +6307,7 @@ impl SheetApp {
                     (PivotZone::Row, i, n),
                     col,
                     &fname,
+                    Some(sub_on),
                     placement,
                 );
                 chip_mids.push(mid_y);
@@ -5988,6 +6347,44 @@ impl SheetApp {
                             PivotFilterTarget::RowField(i),
                             Pos2::new((anchor.x - 300.0).max(8.0), anchor.y),
                         ));
+                    }
+                    ChipAct::ToggleSubtotal => {
+                        edit_model.ensure_ext_synced();
+                        let pos_off = edit_model.options.subtotal_pos == SubtotalPos::Off;
+                        if let Some(re) = edit_model.options.row_ext.get_mut(i) {
+                            if re.effective_subtotal_mode().is_enabled() && !pos_off {
+                                re.set_subtotal_mode(SubtotalMode::None);
+                            } else {
+                                let next = match &re.subtotal_mode {
+                                    SubtotalMode::Custom(v) if !v.is_empty() => {
+                                        SubtotalMode::Custom(v.clone())
+                                    }
+                                    _ => SubtotalMode::Auto,
+                                };
+                                re.set_subtotal_mode(next);
+                                if pos_off {
+                                    edit_model.options.subtotal_pos = SubtotalPos::Bottom;
+                                }
+                            }
+                        }
+                        *changed_label = Some(format!("切换行字段「{fname}」分类汇总"));
+                    }
+                    ChipAct::ExpandField => {
+                        edit_model.ensure_ext_synced();
+                        if let Some(re) = edit_model.options.row_ext.get_mut(i) {
+                            re.collapsed_items.clear();
+                        }
+                        edit_model.options.collapsed_rows.retain(|p| p.len() != i + 1);
+                        *changed_label = Some(format!("展开行字段「{fname}」"));
+                    }
+                    ChipAct::CollapseField => {
+                        let items = self.distinct_items_for_col_arc(edit_model, col, &grp);
+                        edit_model.ensure_ext_synced();
+                        if let Some(re) = edit_model.options.row_ext.get_mut(i) {
+                            re.collapsed_items = items.iter().map(|it| it.key.clone()).collect();
+                        }
+                        edit_model.options.collapsed_rows.retain(|p| p.len() != i + 1);
+                        *changed_label = Some(format!("折叠行字段「{fname}」"));
                     }
                     ChipAct::Remove => {
                         remove_from_zone(edit_model, PivotZone::Row, i);
@@ -6041,6 +6438,7 @@ impl SheetApp {
                     (PivotZone::Value, i, n),
                     col,
                     &fname,
+                    None,
                     placement,
                 );
                 chip_mids.push(mid_y);
@@ -6066,7 +6464,11 @@ impl SheetApp {
                         *changed_label = Some(format!("移除值字段「{fname}」"));
                         break;
                     }
-                    ChipAct::FilterSort | ChipAct::None => {}
+                    ChipAct::FilterSort
+                    | ChipAct::ToggleSubtotal
+                    | ChipAct::ExpandField
+                    | ChipAct::CollapseField
+                    | ChipAct::None => {}
                 }
             }
         })
@@ -7969,6 +8371,7 @@ impl SheetApp {
         let pass_nr = ui.ctx().cumulative_pass_nr();
         let mut collapse_click: Option<(u64, bool, Vec<String>)> = None;
         let mut filter_click: Option<(u64, PivotFilterTarget, Pos2)> = None;
+        let mut overlay_ctx_click: Option<((u32, u32), Pos2)> = None;
         let mut stale_refresh_id: Option<u64> = None;
         let mut auto_refresh_ids: Vec<(u64, u64)> = Vec::new();
         let mut expand_cache_updates: Vec<(u64, (u64, u64, (u32, u32, u32, u32), u64, u32))> =
@@ -8256,6 +8659,10 @@ impl SheetApp {
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
+                        if resp.secondary_clicked() {
+                            let pos = resp.interact_pointer_pos().unwrap_or(hit.center());
+                            overlay_ctx_click = Some(((cb.row, cb.col), pos));
+                        }
                         if resp
                             .on_hover_text(if cb.collapsed { "展开该分组" } else { "折叠该分组" })
                             .clicked()
@@ -8420,6 +8827,10 @@ impl SheetApp {
                             }
                             lines.join("\n")
                         };
+                        if resp.secondary_clicked() {
+                            let pos = resp.interact_pointer_pos().unwrap_or(hit.center());
+                            overlay_ctx_click = Some(((fb.row, fb.col), pos));
+                        }
                         if resp
                             .on_hover_text(tip)
                             .clicked()
@@ -8811,6 +9222,32 @@ impl SheetApp {
             && ui.ctx().input(|i| i.pointer.primary_released() || !i.pointer.primary_down())
         {
             self.pivot_ui.drag = None;
+        } else if let Some(((cr, cc), pos)) = overlay_ctx_click {
+            if self.editing.is_none() || self.finish_pending_edit() {
+                let in_selection = self.selection_index().expanded_contains_cell(cr, cc);
+                if !in_selection {
+                    let hit = match self.caches.cf_inputs.merges.at(cr, cc) {
+                        Some((mr1, mc1, _, _)) => (mr1, mc1),
+                        None => (cr, cc),
+                    };
+                    self.sel = hit;
+                    self.sel_end = hit;
+                    self.doc.view.extra_sel.clear();
+                    self.doc.view.bump_extra_sel_rev();
+                    self.interaction.nav_rect = None;
+                }
+                self.pivot_ui.grid_filter = None;
+                self.interaction.ctx_menu = Some(crate::CtxMenuState {
+                    pos,
+                    frame: ui.ctx().cumulative_pass_nr(),
+                    sub: None,
+                    kind: crate::CtxKind::Cell,
+                    idx: 0,
+                    key: 0,
+                    sub_key: 0,
+                });
+                ui.ctx().request_repaint();
+            }
         } else if let Some((pid, is_row, path)) = collapse_click {
             self.toggle_pivot_collapse(pid, is_row, path);
         } else if let Some((pid, target, pos)) = filter_click {

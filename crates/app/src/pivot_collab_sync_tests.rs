@@ -1736,3 +1736,135 @@ fn pivot_collab_enhanced_filter_and_more_sort_sync_to_peer_and_undo() {
     guest.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn pivot_collab_filter_expand_collapse_and_header_subtotals_sync_and_undo() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-expand-collapse-subtotals");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    // 3-level hierarchy workbook: Region -> Province -> City -> Amount
+    let mut wb = Workbook::new_blank();
+    let sh = &mut wb.sheets[0];
+    sh.name = "Data".into();
+    for (r, row) in [
+        ["Region", "Province", "City", "Amount"],
+        ["East", "ZJ", "HZ", "100"],
+        ["East", "ZJ", "NB", "150"],
+        ["East", "JS", "NJ", "200"],
+        ["West", "SC", "CD", "80"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (c, v) in row.into_iter().enumerate() {
+            let cell = if r > 0 && c == 3 {
+                cell_num(v.parse::<f64>().unwrap())
+            } else {
+                cell_text(v)
+            };
+            sh.set(r as u32, c as u32, cell);
+        }
+    }
+    wb.dirty = false;
+
+    let (mut host, addr) = start_room_host(wb, 1, "Host", "pw");
+    host.sheet_idx = 0;
+    host.sel = (0, 0);
+    host.sel_end = (4, 3);
+    host.open_pivot_create_wizard(None);
+    let mut wiz = host.pivot_ui.create_wizard.take().expect("wizard open");
+    wiz.source_text = "Data!A1:D5".into();
+    wiz.dest_new_sheet = false;
+    wiz.dest_cell_text = "F1".into();
+    host.try_create_pivot_from_plan(&wiz, None)
+        .expect("create pivot");
+    let pid = host.wb.pivots[0].id;
+    host.wb.pivots[0].spec.rows = vec![
+        AxisField::plain(0),
+        AxisField::plain(1),
+        AxisField::plain(2),
+    ];
+    host.wb.pivots[0].spec.values = vec![ValueField {
+        col: 3,
+        agg: Agg::Sum,
+        label: None,
+        show_as: ShowAs::Normal,
+        base: None,
+    }];
+    host.wb.pivots[0].options.report_layout = sheetcore::pivot_engine::ReportLayout::Tabular;
+    host.wb.pivots[0].ensure_ext_synced();
+    assert!(host.recompute_pivot_by_id_checked(pid, "配置多级透视表", true));
+
+    let mut guest = join_room_guest(
+        Workbook::new_blank(),
+        2,
+        "Guest",
+        &addr,
+        "pw",
+        &host.wb.title(),
+    );
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].wb.pivots.len() == 1 && pivots_digest(&apps[0].wb) == pivots_digest(&apps[1].wb)
+    });
+    assert_peers_converged(&host, &guest, "initial multi-level pivot sync");
+
+    // 1) Host triggers one-click collapse all (from filter popup) -> Guest converges across all levels
+    host.pivot_expand_or_collapse_all_by_id(pid, true);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        !apps[1].wb.pivots[0].options.collapsed_rows.is_empty()
+            && !apps[1].wb.pivots[0].options.row_ext[1]
+                .collapsed_items
+                .is_empty()
+            && pivots_digest(&apps[0].wb) == pivots_digest(&apps[1].wb)
+    });
+    assert_peers_converged(&host, &guest, "after host one-click collapse all");
+
+    // 2) Host expands to level 2 (Province) -> Guest converges (level 0 expanded, level 1 collapsed)
+    host.pivot_expand_to_level_by_id(pid, true, 1);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].wb.pivots[0].options.collapsed_rows.is_empty()
+            && !apps[1].wb.pivots[0].options.row_ext[1]
+                .collapsed_items
+                .is_empty()
+            && pivots_digest(&apps[0].wb) == pivots_digest(&apps[1].wb)
+    });
+    assert_peers_converged(&host, &guest, "after host expand to level 2");
+
+    // 3) Host applies custom multi-function subtotals [Sum, Avg] on Region header -> Guest converges
+    let ctx = egui::Context::default();
+    let reg_hdr = host.wb.pivots[0].anchor;
+    host.sheet_idx = host.wb.pivots[0].target_sheet;
+    host.sel = reg_hdr;
+    host.sel_end = reg_hdr;
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut host, crate::CtxAct::PivotSubtotalCustomAgg(Agg::Sum), 0, &ctx);
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut host, crate::CtxAct::PivotSubtotalCustomAgg(Agg::Avg), 0, &ctx);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].wb.pivots[0].options.row_ext[0].effective_subtotal_mode()
+            == sheetcore::pivot_engine::SubtotalMode::Custom(vec![Agg::Sum, Agg::Avg])
+            && pivots_digest(&apps[0].wb) == pivots_digest(&apps[1].wb)
+    });
+    assert_peers_converged(&host, &guest, "after host custom header subtotals");
+
+    // 4) Host Undo reverts Avg subtotal cleanly on both peers
+    host.do_undo(false);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].wb.pivots[0].options.row_ext[0].effective_subtotal_mode()
+            == sheetcore::pivot_engine::SubtotalMode::Custom(vec![Agg::Sum])
+            && pivots_digest(&apps[0].wb) == pivots_digest(&apps[1].wb)
+    });
+    assert_peers_converged(&host, &guest, "after host undo custom subtotal");
+
+    // 5) Guest runs one-click expand all -> Host converges with all levels expanded
+    guest.pivot_expand_or_collapse_all_by_id(pid, false);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[0].wb.pivots[0].options.collapsed_rows.is_empty()
+            && apps[0].wb.pivots[0].options.row_ext[1]
+                .collapsed_items
+                .is_empty()
+            && pivots_digest(&apps[0].wb) == pivots_digest(&apps[1].wb)
+    });
+    assert_peers_converged(&host, &guest, "after guest one-click expand all");
+
+    guest.leave_session();
+    host.leave_session();
+}

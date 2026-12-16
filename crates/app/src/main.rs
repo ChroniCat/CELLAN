@@ -19081,11 +19081,16 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             Op::PivotQuickSetAgg(a) => { self.pivot_quick_set_agg(a); }
             Op::PivotQuickSetShowAs(sa) => { self.pivot_quick_set_show_as(sa); }
             Op::PivotExpandOrCollapse { collapse, entire_field } => { self.pivot_expand_or_collapse_at_sel(collapse, entire_field); }
+            Op::PivotExpandToLevel { is_row, depth } => { self.pivot_expand_to_level_at_sel(is_row, depth); }
             Op::PivotFilterKeepOrHide(keep) => { self.pivot_filter_keep_or_hide_selected(keep); }
             Op::PivotClearActiveFieldFilter => { self.pivot_clear_active_field_filter(); }
             Op::PivotOpenFilterPopup(mode) => { self.pivot_open_filter_popup_for_sel(mode); }
             Op::PivotMoveSelectedItem(dir) => { self.pivot_move_selected_item(dir); }
+            Op::PivotMoveActiveField(op) => { self.pivot_move_active_field(op); }
             Op::PivotToggleSubtotalAtSel => { self.pivot_toggle_subtotal_at_sel(); }
+            Op::PivotToggleSubtotalAxisField { is_row, field_idx } => { self.pivot_toggle_subtotal_for_axis_field(is_row, field_idx); }
+            Op::PivotSetSubtotalAuto(auto) => { self.pivot_set_subtotal_mode_at_sel(auto); }
+            Op::PivotToggleSubtotalCustomAgg(agg) => { self.pivot_toggle_subtotal_custom_agg_at_sel(agg); }
             Op::PivotRemoveActiveField => { self.pivot_remove_active_field(); }
             Op::PivotRemoveGrandTotalAtSel => { self.pivot_remove_grand_total_at_sel(); }
             Op::PivotOpenFieldSettingsAtSel => { self.pivot_open_field_settings_at_sel(); }

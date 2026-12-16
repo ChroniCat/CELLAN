@@ -1,4 +1,5 @@
 use super::*;
+use super::wps_interact::PivotCellContext;
 use crate::test_env::TestEnv;
 
 #[test]
@@ -2420,4 +2421,387 @@ fn pivot_coalesced_bg_undo_preserves_concurrent_other_pivot_edits_and_additions(
             );
         }
     }
+}
+
+#[test]
+fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
+    let env = TestEnv::new("pivot-wps-header-page-filter-subtotals-ctx");
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let src = app.wb.sheet_mut(0);
+    src.name = "Data".into();
+    let rows_data = [
+        ["Region", "Province", "City", "Year", "Quarter", "Channel", "Sales", "Qty"],
+        ["East", "ZJ", "HZ", "2024", "Q1", "Online", "100", "2"],
+        ["East", "ZJ", "NB", "2024", "Q2", "Store", "150", "3"],
+        ["East", "JS", "NJ", "2025", "Q1", "Online", "200", "4"],
+        ["West", "SC", "CD", "2025", "Q2", "Store", "80", "1"],
+    ];
+    for (r, row) in rows_data.iter().enumerate() {
+        for (c, v) in row.iter().enumerate() {
+            let cell = if r > 0 && c >= 6 {
+                number(v.parse::<f64>().unwrap())
+            } else {
+                text(v)
+            };
+            src.set(r as u32, c as u32, cell);
+        }
+    }
+    app.wb.sheets.push(Sheet::new("Report"));
+    let mut model = PivotTableModel::new(
+        "SalesPivot".into(),
+        "Data".into(),
+        Some(app.wb.sheet(0).identity),
+        1,
+        (0, 0),
+        PivotSpec2 {
+            source: (0, 0, 4, 7),
+            rows: vec![AxisField::plain(0), AxisField::plain(1), AxisField::plain(2)],
+            cols: vec![AxisField::plain(3), AxisField::plain(4)],
+            values: vec![
+                ValueField {
+                    col: 6,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                },
+                ValueField {
+                    col: 7,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                },
+            ],
+            filters: vec![sheetcore::pivot_multi::FilterField {
+                col: 5,
+                keep: Vec::new(),
+            }],
+            layout: PivotLayout::default(),
+        },
+    );
+    model.options.report_layout = ReportLayout::Compact;
+    model.ensure_ext_synced();
+    let pid = model.id;
+    app.wb.pivots.push(model);
+    app.sheet_idx = 1;
+    assert!(app.recompute_pivot_by_id_checked(pid, "init", false));
+
+    let find_cell = |app: &SheetApp, pred: &dyn Fn(&PivotCellContext) -> bool| -> (u32, u32) {
+        let p = &app.wb.pivots[0];
+        let r0 = p.rect.0.min(p.anchor.0);
+        let c0 = p.rect.1.min(p.anchor.1);
+        for r in r0..=p.rect.2 {
+            for c in c0..=p.rect.3 {
+                let cctx = app.pivot_cell_context_at(0, r, c);
+                if pred(&cctx) {
+                    return (r, c);
+                }
+            }
+        }
+        panic!("matching pivot cell context not found in rect {:?}", p.rect);
+    };
+
+    // 1) Compact 行标签筛选表头右键菜单：完整包含排序/筛选/移动字段/分类汇总拆分项/展开折叠/组/布局与显示
+    let row_hdr = find_cell(&app, &|c| {
+        matches!(
+            c,
+            PivotCellContext::Header {
+                is_row: Some(true),
+                field_idx: Some(0),
+                ..
+            }
+        )
+    });
+    app.sel = row_hdr;
+    app.sel_end = row_hdr;
+    let hdr_rows = app.cell_ctx_menu_rows();
+    assert!(hdr_rows.iter().any(|r| r.label == "排序"));
+    let flt_row = hdr_rows
+        .iter()
+        .find(|r| r.label == "筛选")
+        .expect("header 筛选 submenu");
+    assert!(flt_row
+        .children
+        .iter()
+        .any(|k| k.act == Some(crate::CtxAct::PivotFilterOpenPopup(2))));
+    assert!(flt_row
+        .children
+        .iter()
+        .any(|k| k.act == Some(crate::CtxAct::PivotFilterOpenPopup(3))));
+    assert!(hdr_rows.iter().any(|r| r.label == "移动字段"));
+    let sub_row = hdr_rows
+        .iter()
+        .find(|r| r.label == "分类汇总“Region”")
+        .expect("checked split 分类汇总 row on header");
+    assert!(sub_row.is_split() && sub_row.checked);
+    assert!(sub_row
+        .children
+        .iter()
+        .any(|k| k.act == Some(crate::CtxAct::PivotSubtotalAuto)));
+    assert!(sub_row
+        .children
+        .iter()
+        .any(|k| k.act == Some(crate::CtxAct::PivotSubtotalNone)));
+    assert!(sub_row
+        .children
+        .iter()
+        .any(|k| k.act == Some(crate::CtxAct::PivotSubtotalCustomAgg(Agg::Avg))));
+    assert!(sub_row
+        .children
+        .iter()
+        .any(|k| k.act == Some(crate::CtxAct::PivotToggleSubtotalAxisField(true, 1))));
+    let exp_row = hdr_rows
+        .iter()
+        .find(|r| r.label == "展开/折叠")
+        .expect("header 展开/折叠 submenu");
+    assert!(exp_row
+        .children
+        .iter()
+        .any(|k| k.act == Some(crate::CtxAct::PivotExpandToLevel(true, 1))));
+    assert!(hdr_rows.iter().any(|r| r.label == "布局与显示"));
+    assert!(hdr_rows.iter().any(|r| r.label == "删除“Region”"));
+
+    // 驱动右键菜单直达标签筛选与值筛选弹窗
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotFilterOpenPopup(2), 0, &ctx);
+    assert_eq!(
+        app.pivot_ui
+            .grid_filter
+            .as_ref()
+            .and_then(|g| g.active_dialog_kind()),
+        Some("label")
+    );
+    app.pivot_ui.grid_filter = None;
+
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotFilterOpenPopup(3), 0, &ctx);
+    assert_eq!(
+        app.pivot_ui
+            .grid_filter
+            .as_ref()
+            .and_then(|g| g.active_dialog_kind()),
+        Some("value")
+    );
+    app.pivot_ui.grid_filter = None;
+
+    // 切换为表格形式布局
+    crate::ctx_menu_ops::run_ctx_menu_action(
+        &mut app,
+        crate::CtxAct::PivotReportLayout(ReportLayout::Tabular),
+        0,
+        &ctx,
+    );
+    assert_eq!(app.wb.pivots[0].options.report_layout, ReportLayout::Tabular);
+
+    // 2) Tabular 行表头自定义多函数分类汇总（求和 + 平均值）+ 位置切换 + 按级折叠 + OOXML 往返 + 撤销/重做
+    let tab_reg_hdr = find_cell(&app, &|c| {
+        matches!(
+            c,
+            PivotCellContext::Header {
+                is_row: Some(true),
+                field_idx: Some(0),
+                ..
+            }
+        )
+    });
+    app.sel = tab_reg_hdr;
+    app.sel_end = tab_reg_hdr;
+    crate::ctx_menu_ops::run_ctx_menu_action(
+        &mut app,
+        crate::CtxAct::PivotSubtotalCustomAgg(Agg::Sum),
+        0,
+        &ctx,
+    );
+    crate::ctx_menu_ops::run_ctx_menu_action(
+        &mut app,
+        crate::CtxAct::PivotSubtotalCustomAgg(Agg::Avg),
+        0,
+        &ctx,
+    );
+    assert_eq!(
+        app.wb.pivots[0].options.row_ext[0].effective_subtotal_mode(),
+        SubtotalMode::Custom(vec![Agg::Sum, Agg::Avg])
+    );
+    let has_avg_sub = (app.wb.pivots[0].rect.0..=app.wb.pivots[0].rect.2).any(|r| {
+        matches!(app.wb.sheet(1).value(r, 0), Value::Text(ref s) if s.contains("平均值"))
+    });
+    assert!(has_avg_sub, "custom Average subtotal row must render in report");
+
+    // 位置切换 Top -> Off -> Auto 自动恢复 Bottom，再恢复自定义 [Sum, Avg]
+    crate::ctx_menu_ops::run_ctx_menu_action(
+        &mut app,
+        crate::CtxAct::PivotSubtotalPos(SubtotalPos::Top),
+        0,
+        &ctx,
+    );
+    assert_eq!(app.wb.pivots[0].options.subtotal_pos, SubtotalPos::Top);
+    crate::ctx_menu_ops::run_ctx_menu_action(
+        &mut app,
+        crate::CtxAct::PivotSubtotalPos(SubtotalPos::Off),
+        0,
+        &ctx,
+    );
+    assert_eq!(app.wb.pivots[0].options.subtotal_pos, SubtotalPos::Off);
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotSubtotalAuto, 0, &ctx);
+    assert_eq!(app.wb.pivots[0].options.subtotal_pos, SubtotalPos::Bottom);
+    assert_eq!(
+        app.wb.pivots[0].options.row_ext[0].effective_subtotal_mode(),
+        SubtotalMode::Auto
+    );
+    // 重新设为自定义 [Sum, Avg] 并从表头直接折叠整个字段 / 按级展开
+    crate::ctx_menu_ops::run_ctx_menu_action(
+        &mut app,
+        crate::CtxAct::PivotSubtotalCustomAgg(Agg::Sum),
+        0,
+        &ctx,
+    );
+    crate::ctx_menu_ops::run_ctx_menu_action(
+        &mut app,
+        crate::CtxAct::PivotSubtotalCustomAgg(Agg::Avg),
+        0,
+        &ctx,
+    );
+    let bottom_before_cf = app.wb.pivots[0].rect.2;
+    crate::ctx_menu_ops::run_ctx_menu_action(
+        &mut app,
+        crate::CtxAct::PivotCollapseEntireField,
+        0,
+        &ctx,
+    );
+    assert!(!app.wb.pivots[0].options.row_ext[0].collapsed_items.is_empty());
+    assert!(app.wb.pivots[0].rect.2 < bottom_before_cf);
+    crate::ctx_menu_ops::run_ctx_menu_action(
+        &mut app,
+        crate::CtxAct::PivotExpandEntireField,
+        0,
+        &ctx,
+    );
+    assert!(app.wb.pivots[0].options.collapsed_rows.is_empty());
+    assert!(app.wb.pivots[0].options.row_ext[0].collapsed_items.is_empty());
+    assert_eq!(app.wb.pivots[0].rect.2, bottom_before_cf);
+    crate::ctx_menu_ops::run_ctx_menu_action(
+        &mut app,
+        crate::CtxAct::PivotExpandToLevel(true, 1),
+        0,
+        &ctx,
+    );
+    assert!(app.wb.pivots[0].options.collapsed_rows.is_empty());
+    assert!(!app.wb.pivots[0].options.row_ext[1].collapsed_items.is_empty());
+
+    // OOXML 保存与重开往返校验
+    let xlsx = env.path("pivot_header_subtotals_and_level_collapse.xlsx");
+    sheetcore::xlsx::save(&xlsx, &app.wb).expect("save xlsx");
+    let reopened = sheetcore::xlsx::load(&xlsx).expect("reload xlsx");
+    assert_eq!(
+        reopened.pivots[0].options.row_ext[0].effective_subtotal_mode(),
+        SubtotalMode::Custom(vec![Agg::Sum, Agg::Avg]),
+        "custom multi-function subtotals must survive XLSX roundtrip"
+    );
+    let reloaded_collapsed: std::collections::BTreeSet<_> = reopened.pivots[0].options.row_ext[1]
+        .collapsed_items
+        .iter()
+        .cloned()
+        .collect();
+    let expected_collapsed: std::collections::BTreeSet<_> = app.wb.pivots[0].options.row_ext[1]
+        .collapsed_items
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(
+        reloaded_collapsed,
+        expected_collapsed,
+        "level-2 collapsed items must survive XLSX roundtrip"
+    );
+
+    // 撤销与重做按级展开
+    app.do_undo(false);
+    assert!(app.wb.pivots[0].options.row_ext[1].collapsed_items.is_empty());
+    app.do_undo(true);
+    assert!(!app.wb.pivots[0].options.row_ext[1].collapsed_items.is_empty());
+
+    // 3) 页筛选器（Channel）专属 WPS 右键菜单 + 清除筛选 + 移动字段 + 删除字段与撤销
+    let pf_cell = find_cell(&app, &|c| matches!(c, PivotCellContext::PageFilter { filter_idx: 0 }));
+    app.sel = pf_cell;
+    app.sel_end = pf_cell;
+    app.wb.pivots[0].spec.filters[0].keep = vec!["Online".into()];
+    assert!(app.recompute_pivot_by_id_checked(pid, "filter page", false));
+    let pf_rows = app.cell_ctx_menu_rows();
+    let pf_flt = pf_rows.iter().find(|r| r.label == "筛选").expect("page filter 筛选");
+    assert!(pf_flt
+        .children
+        .iter()
+        .any(|k| k.act == Some(crate::CtxAct::PivotFilterClearField) && k.enabled));
+    assert!(pf_flt
+        .children
+        .iter()
+        .any(|k| k.act == Some(crate::CtxAct::PivotShowFilterPages)));
+    assert!(pf_rows.iter().any(|r| r.label == "移动字段"));
+    assert!(pf_rows.iter().any(|r| r.label == "分类汇总"));
+    assert!(pf_rows.iter().any(|r| r.label == "展开/折叠"));
+    assert!(pf_rows.iter().any(|r| r.label == "布局与显示"));
+    assert!(pf_rows.iter().any(|r| r.label == "删除“Channel”"));
+
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotFilterClearField, 0, &ctx);
+    assert!(app.wb.pivots[0].spec.filters[0].keep.is_empty());
+
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotMoveField(10), 0, &ctx);
+    assert!(app.wb.pivots[0].spec.filters.is_empty());
+    assert_eq!(app.wb.pivots[0].spec.rows.len(), 4);
+    app.do_undo(false);
+    assert_eq!(app.wb.pivots[0].spec.filters.len(), 1);
+    assert_eq!(app.wb.pivots[0].spec.rows.len(), 3);
+
+    app.sel = pf_cell;
+    app.sel_end = pf_cell;
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotRemoveField, 0, &ctx);
+    assert!(app.wb.pivots[0].spec.filters.is_empty());
+    app.do_undo(false);
+    assert_eq!(app.wb.pivots[0].spec.filters.len(), 1);
+
+    // 4) 值表头右键更改汇总方式（Sum -> Max）并撤销
+    let val_hdr = find_cell(&app, &|c| {
+        matches!(c, PivotCellContext::Header { val_idx: Some(0), .. })
+    });
+    app.sel = val_hdr;
+    app.sel_end = val_hdr;
+    let vh_rows = app.cell_ctx_menu_rows();
+    assert!(vh_rows.iter().any(|r| r.label == "值汇总方式"));
+    assert!(vh_rows.iter().any(|r| r.label == "移动字段"));
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotAgg(Agg::Max), 0, &ctx);
+    assert_eq!(app.wb.pivots[0].spec.values[0].agg, Agg::Max);
+    app.do_undo(false);
+    assert_eq!(app.wb.pivots[0].spec.values[0].agg, Agg::Sum);
+
+    // 5) 受保护工作表：表头菜单保持「复制」可用并禁用全部写操作，直接派发也必须无副作用拒绝
+    let mut prot = sheetcore::protection::SheetProtection::default();
+    prot.sheet = true;
+    app.wb.sheets[1].protection = Some(prot);
+    app.sel = tab_reg_hdr;
+    app.sel_end = tab_reg_hdr;
+    let prot_rows = app.cell_ctx_menu_rows();
+    assert!(prot_rows
+        .iter()
+        .any(|r| r.act == Some(crate::CtxAct::Copy) && r.enabled));
+    assert!(prot_rows
+        .iter()
+        .any(|r| r.label == "分类汇总“Region”" && !r.enabled));
+    assert!(prot_rows
+        .iter()
+        .any(|r| r.label == "展开/折叠" && !r.enabled));
+    let depth_before_prot = app.undo.depth();
+    let mode_before_prot = app.wb.pivots[0].options.row_ext[0].effective_subtotal_mode();
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotCollapseAll, 0, &ctx);
+    crate::ctx_menu_ops::run_ctx_menu_action(
+        &mut app,
+        crate::CtxAct::PivotSubtotalCustomAgg(Agg::Max),
+        0,
+        &ctx,
+    );
+    assert!(app.wb.pivots[0].options.collapsed_rows.is_empty());
+    assert_eq!(
+        app.wb.pivots[0].options.row_ext[0].effective_subtotal_mode(),
+        mode_before_prot
+    );
+    assert_eq!(app.undo.depth(), depth_before_prot);
 }

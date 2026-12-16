@@ -54,6 +54,9 @@ pub(super) enum ChipAct {
     None,
     Click,
     FilterSort,
+    ToggleSubtotal,
+    ExpandField,
+    CollapseField,
     Remove,
 }
 
@@ -120,6 +123,7 @@ fn draw_zone_chip_menu(
     placement: &mut Option<Placement>,
     payload: impl Fn() -> PivotDragPayload,
     (zone, index, count): (PivotZone, usize, usize),
+    subtotal_on: Option<bool>,
 ) {
     if zone != PivotZone::Value
         && crate::ui_kit::popup_item(
@@ -128,6 +132,41 @@ fn draw_zone_chip_menu(
     {
         *action = ChipAct::FilterSort;
         ui.close_menu();
+    }
+    if let Some(sub_on) = subtotal_on {
+        let sub_lbl = if sub_on {
+            crate::i18n::pick("✓ 分类汇总", "✓ Subtotals")
+        } else {
+            crate::i18n::pick("分类汇总", "Subtotals")
+        };
+        if crate::ui_kit::popup_item(ui, sub_lbl, true, 0.0).clicked() {
+            *action = ChipAct::ToggleSubtotal;
+            ui.close_menu();
+        }
+        if index + 1 < count {
+            if crate::ui_kit::popup_item(
+                ui,
+                crate::i18n::pick("展开整个字段", "Expand Entire Field"),
+                true,
+                0.0,
+            )
+            .clicked()
+            {
+                *action = ChipAct::ExpandField;
+                ui.close_menu();
+            }
+            if crate::ui_kit::popup_item(
+                ui,
+                crate::i18n::pick("折叠整个字段", "Collapse Entire Field"),
+                true,
+                0.0,
+            )
+            .clicked()
+            {
+                *action = ChipAct::CollapseField;
+                ui.close_menu();
+            }
+        }
     }
     let settings = if zone == PivotZone::Value {
         crate::i18n::pick("值字段设置…", "Value Field Settings…")
@@ -221,6 +260,7 @@ pub(super) fn draw_zone_chip(
     (zone, index, count): (PivotZone, usize, usize),
     col: u32,
     name: &str,
+    subtotal_on: Option<bool>,
     placement: &mut Option<Placement>,
 ) -> (ChipAct, f32) {
     let pal = theme::palette();
@@ -302,6 +342,7 @@ pub(super) fn draw_zone_chip(
                         &mut *placement,
                         payload,
                         (zone, index, count),
+                        subtotal_on,
                     );
                     if !matches!(action, ChipAct::None) || (!had_place && placement.is_some()) {
                         *close_now = true;
@@ -330,7 +371,14 @@ pub(super) fn draw_zone_chip(
                         action = ChipAct::Click;
                     }
                     label.context_menu(|ui| {
-                        draw_zone_chip_menu(ui, &mut action, placement, payload, (zone, index, count));
+                        draw_zone_chip_menu(
+                            ui,
+                            &mut action,
+                            placement,
+                            payload,
+                            (zone, index, count),
+                            subtotal_on,
+                        );
                     });
                 });
             });
@@ -873,7 +921,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let card = crate::SheetApp::draw_drop_zone_card(ui, "行", PivotZone::Row, 155., 118., false, None, |ui| {
                     for (i, name) in ["地区", "城市", "客户"].iter().enumerate() {
-                        let (_, y) = draw_zone_chip(ui, name, false, &mut None, (PivotZone::Row, i, 3), i as u32, name, &mut None);
+                        let (_, y) = draw_zone_chip(ui, name, false, &mut None, (PivotZone::Row, i, 3), i as u32, name, Some(true), &mut None);
                         centers.push(y);
                     }
                 });

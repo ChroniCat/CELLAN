@@ -400,6 +400,9 @@ struct DateTreeCache {
     cached_sel_rev: u64,
     cached_sel_len: usize,
     years: Vec<DateYearNode>,
+    total_months: usize,
+    all_fully_expanded: bool,
+    any_expanded: bool,
     non_dates: Vec<usize>,
     visible_indices: Vec<usize>,
     flat_rows: Vec<DateTreeRow>,
@@ -488,12 +491,16 @@ impl GridFilterField {
             Vec::new()
         };
         let has_date_items = item_dates.iter().any(Option::is_some);
-        let has_date_tree = !is_page && has_date_items;
+        let has_date_tree = has_date_items;
         Self {
             target,
             field_name,
             label_filter: original.label_filter.clone(),
-            date: dates.map(|sys| DateDraft::new(sys, original.date_filter)),
+            date: if is_page {
+                None
+            } else {
+                dates.map(|sys| DateDraft::new(sys, original.date_filter))
+            },
             date_system: dates,
             date_tree_mode: has_date_tree,
             expanded_years: HashSet::new(),
@@ -665,6 +672,7 @@ impl GridFilterField {
             }
             visible_indices.extend(non_dates.iter().copied());
 
+            self.date_cache.total_months = years.iter().map(|yn| yn.months.len()).sum();
             self.date_cache.years = years;
             self.date_cache.non_dates = non_dates;
             self.date_cache.visible_indices = visible_indices;
@@ -680,14 +688,27 @@ impl GridFilterField {
         if !self.date_cache.flat_valid || self.date_cache.cached_expand_rev != self.date_expand_rev {
             let searching = !self.search.trim().is_empty();
             self.date_cache.flat_rows.clear();
+            let mut all_fully_expanded = !self.date_cache.years.is_empty();
+            let mut any_expanded = false;
             for (yi, ynode) in self.date_cache.years.iter().enumerate() {
                 self.date_cache.flat_rows.push(DateTreeRow::Year { yi });
-                let y_exp = searching || self.expanded_years.contains(&ynode.year);
+                let year_is_open = self.expanded_years.contains(&ynode.year);
+                if year_is_open {
+                    any_expanded = true;
+                } else {
+                    all_fully_expanded = false;
+                }
+                let y_exp = searching || year_is_open;
                 if y_exp {
                     for (mi, mnode) in ynode.months.iter().enumerate() {
                         self.date_cache.flat_rows.push(DateTreeRow::Month { yi, mi });
-                        let m_exp =
-                            searching || self.expanded_months.contains(&(ynode.year, mnode.month));
+                        let month_is_open = self.expanded_months.contains(&(ynode.year, mnode.month));
+                        if month_is_open {
+                            any_expanded = true;
+                        } else {
+                            all_fully_expanded = false;
+                        }
+                        let m_exp = searching || month_is_open;
                         if m_exp {
                             for di in 0..mnode.days.len() {
                                 self.date_cache
@@ -696,6 +717,16 @@ impl GridFilterField {
                             }
                         }
                     }
+                } else if !ynode.months.is_empty() {
+                    all_fully_expanded = false;
+                    if !any_expanded
+                        && ynode
+                            .months
+                            .iter()
+                            .any(|m| self.expanded_months.contains(&(ynode.year, m.month)))
+                    {
+                        any_expanded = true;
+                    }
                 }
             }
             for &item_idx in &self.date_cache.non_dates {
@@ -703,6 +734,8 @@ impl GridFilterField {
                     .flat_rows
                     .push(DateTreeRow::NonDate { item_idx });
             }
+            self.date_cache.all_fully_expanded = all_fully_expanded;
+            self.date_cache.any_expanded = any_expanded;
             self.date_cache.cached_expand_rev = self.date_expand_rev;
             self.date_cache.flat_valid = true;
             self.date_cache.flat_rebuilds += 1;
@@ -979,18 +1012,15 @@ impl GridFilterField {
         let vis_sel = self.date_cache.vis_sel;
         let all_on = vis_len > 0 && vis_sel == vis_len;
         let mixed_all = vis_sel > 0 && vis_sel < vis_len;
-        let all_years_expanded = !self.date_cache.years.is_empty()
-            && self
-                .date_cache
-                .years
-                .iter()
-                .all(|yn| self.expanded_years.contains(&yn.year));
+        let all_fully_expanded = self.date_cache.all_fully_expanded;
+        let any_expanded = self.date_cache.any_expanded;
 
         let mut select_all_clicked = false;
         let mut invert_clicked = false;
-        let mut toggle_expand_all_clicked = false;
+        let mut expand_all_clicked = false;
+        let mut collapse_all_clicked = false;
 
-        // 顶部快捷栏：(全选) + 展开/折叠 + 反选 + 计数
+        // 顶部快捷栏：(全选) + 一键展开/折叠全部（年→月→日） + 反选 + 计数
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             ui.set_width((width - 16.0).max(120.0));
@@ -1017,13 +1047,38 @@ impl GridFilterField {
                     invert_clicked = true;
                 }
                 if !searching && !self.date_cache.years.is_empty() {
-                    let exp_lbl = if all_years_expanded {
-                        pick("折叠", "Collapse")
-                    } else {
-                        pick("展开", "Expand")
-                    };
-                    if ui_kit::small_action(ui, exp_lbl).clicked() {
-                        toggle_expand_all_clicked = true;
+                    let partial = any_expanded && !all_fully_expanded;
+                    if any_expanded {
+                        let col_lbl = if partial {
+                            pick("折叠", "Collapse")
+                        } else {
+                            pick("全部折叠", "Collapse All")
+                        };
+                        if ui_kit::small_action(ui, col_lbl)
+                            .on_hover_text(pick(
+                                "一键折叠全部年/月/日层级",
+                                "Collapse all year/month/day levels",
+                            ))
+                            .clicked()
+                        {
+                            collapse_all_clicked = true;
+                        }
+                    }
+                    if !all_fully_expanded {
+                        let exp_lbl = if partial {
+                            pick("展开", "Expand")
+                        } else {
+                            pick("全部展开", "Expand All")
+                        };
+                        if ui_kit::small_action(ui, exp_lbl)
+                            .on_hover_text(pick(
+                                "一键展开全部年/月/日层级",
+                                "Expand all year/month/day levels",
+                            ))
+                            .clicked()
+                        {
+                            expand_all_clicked = true;
+                        }
                     }
                 }
             });
@@ -1050,18 +1105,20 @@ impl GridFilterField {
                 }
             }
         }
-        if toggle_expand_all_clicked {
-            if all_years_expanded {
-                self.expanded_years.clear();
-                self.expanded_months.clear();
-            } else {
-                for ynode in &self.date_cache.years {
-                    self.expanded_years.insert(ynode.year);
+        if collapse_all_clicked {
+            self.expanded_years.clear();
+            self.expanded_months.clear();
+            self.mark_date_expand_changed();
+        } else if expand_all_clicked {
+            for ynode in &self.date_cache.years {
+                self.expanded_years.insert(ynode.year);
+                for mnode in &ynode.months {
+                    self.expanded_months.insert((ynode.year, mnode.month));
                 }
             }
             self.mark_date_expand_changed();
         }
-        if select_all_clicked || invert_clicked || toggle_expand_all_clicked {
+        if select_all_clicked || invert_clicked || expand_all_clicked || collapse_all_clicked {
             self.ensure_date_tree_cache(date_system);
         }
         ui.add_space(3.0);
@@ -1717,6 +1774,16 @@ impl PivotFilterPopupState {
     pub(super) fn active_field(&self) -> &GridFilterField {
         &self.fields[self.active]
     }
+
+    #[cfg(test)]
+    pub(super) fn active_dialog_kind(&self) -> Option<&'static str> {
+        self.active_dialog.as_ref().map(|d| match d {
+            PivotRuleDialog::Label { .. } => "label",
+            PivotRuleDialog::Value { .. } => "value",
+            PivotRuleDialog::TopN { .. } => "top_n",
+            PivotRuleDialog::Date { .. } => "date",
+        })
+    }
 }
 
 impl SheetApp {
@@ -1755,9 +1822,7 @@ impl SheetApp {
         }
         let item_counts = summary.item_counts.clone();
         let has_dates = settings.date_filter.is_some()
-            || !matches!(target, PivotFilterTarget::PageFilter(_))
-                && settings.group == GroupBy::None
-                && summary.is_date_col;
+            || (settings.group == GroupBy::None && summary.is_date_col);
         let field_name = match target {
             PivotFilterTarget::RowField(i) => self.pivot_axis_field_display_name(&model, true, i),
             PivotFilterTarget::ColField(i) => self.pivot_axis_field_display_name(&model, false, i),
@@ -1782,7 +1847,8 @@ impl SheetApp {
         self.open_pivot_grid_filter_mode(pivot_id, target, pos, 0);
     }
 
-    /// Open pivot filter popup; `mode == 1` directly launches the Top 10 Filter dialog.
+    /// Open pivot filter popup; `mode` directly launches a rule dialog when non-zero:
+    /// `1` = Top 10, `2` = Label Filter, `3` = Value Filter, `4` = Date Filter.
     pub(crate) fn open_pivot_grid_filter_mode(
         &mut self,
         pivot_id: u64,
@@ -1822,19 +1888,96 @@ impl SheetApp {
             .map(|si| model.all_value_captions(self.wb.sheet(si)))
             .unwrap_or_default();
         let multiple_field_filters = model.options.multiple_field_filters;
-        let active_dialog = if mode == 1 && !value_names.is_empty() {
-            let tn = field
-                .top_n
-                .unwrap_or_else(|| TopNFilter::items(TopNKind::Top, 10, field.filter_value_idx));
-            Some(PivotRuleDialog::TopN {
-                kind: tn.kind,
-                mode: tn.mode,
-                threshold: tn.threshold.to_string(),
-                value_idx: tn.value_idx.min(value_names.len() - 1),
-                focus_first: true,
-            })
-        } else {
-            None
+        let active_dialog = match mode {
+            1 if !value_names.is_empty() => {
+                let tn = field
+                    .top_n
+                    .unwrap_or_else(|| TopNFilter::items(TopNKind::Top, 10, field.filter_value_idx));
+                Some(PivotRuleDialog::TopN {
+                    kind: tn.kind,
+                    mode: tn.mode,
+                    threshold: tn.threshold.to_string(),
+                    value_idx: tn.value_idx.min(value_names.len() - 1),
+                    focus_first: true,
+                })
+            }
+            2 if !matches!(target, PivotFilterTarget::PageFilter(_)) => {
+                let (op, inv, v1, v2) = field
+                    .label_filter
+                    .as_ref()
+                    .map(|p| {
+                        (
+                            p.rule.op,
+                            p.inverted,
+                            p.rule.val.clone(),
+                            p.rule.val2.clone().unwrap_or_default(),
+                        )
+                    })
+                    .unwrap_or((CmpOp::Contains, false, String::new(), String::new()));
+                Some(PivotRuleDialog::Label {
+                    op,
+                    inverted: inv,
+                    val1: v1,
+                    val2: v2,
+                    focus_first: true,
+                })
+            }
+            3 if !matches!(target, PivotFilterTarget::PageFilter(_)) && !value_names.is_empty() => {
+                let (vi, op, inv, v1, v2) = field
+                    .value_filter
+                    .as_ref()
+                    .map(|(i, p)| {
+                        (
+                            (*i).min(value_names.len() - 1),
+                            p.rule.op,
+                            p.inverted,
+                            p.rule.val.clone(),
+                            p.rule.val2.clone().unwrap_or_default(),
+                        )
+                    })
+                    .unwrap_or((
+                        field.filter_value_idx.min(value_names.len() - 1),
+                        CmpOp::Gt,
+                        false,
+                        String::new(),
+                        String::new(),
+                    ));
+                Some(PivotRuleDialog::Value {
+                    value_idx: vi,
+                    op,
+                    inverted: inv,
+                    val1: v1,
+                    val2: v2,
+                    focus_first: true,
+                })
+            }
+            4 if !matches!(target, PivotFilterTarget::PageFilter(_))
+                && field.date_system.is_some() =>
+            {
+                let sys = field.date_system.unwrap_or(self.wb.date_system);
+                let prev = field.date.as_ref().and_then(DateDraft::value);
+                let (kind, first, last) = prev
+                    .filter(|d| d.kind.operands() > 0)
+                    .map(|d| {
+                        (
+                            d.kind,
+                            d.first.map(|n| format_input(sys, n)).unwrap_or_default(),
+                            d.last.map(|n| format_input(sys, n)).unwrap_or_default(),
+                        )
+                    })
+                    .unwrap_or((
+                        sheetcore::pivot_field_filter::date::DateFilterKind::Equal,
+                        String::new(),
+                        String::new(),
+                    ));
+                Some(PivotRuleDialog::Date {
+                    kind,
+                    first,
+                    last,
+                    focus_first: true,
+                })
+            }
+            _ => None,
         };
         let focus_search = active_dialog.is_none();
         let direct_dialog = active_dialog.is_some();
@@ -2013,6 +2156,51 @@ impl SheetApp {
         let mut open_more_sort = false;
         let mut immediate_apply = false;
         let mut quick_sort = None;
+        #[derive(Clone, Copy)]
+        enum QuickExpandAction {
+            ExpandAll,
+            CollapseAll,
+            ExpandField(bool, usize),
+            CollapseField(bool, usize),
+            ExpandToLevel(bool, usize),
+        }
+        let mut quick_expand: Option<QuickExpandAction> = None;
+
+        // 预采集透视表层级信息，用于筛选弹窗内一键展开/折叠与按层级展开
+        let (any_collapsible, any_collapsed, field_axis, level_menu_axis, level_names) = {
+            let m = &self.wb.pivots[pidx];
+            let row_n = m.spec.rows.len();
+            let col_n = m.spec.cols.len();
+            let any_col = row_n > 1 || col_n > 1;
+            let any_cld = !m.options.collapsed_rows.is_empty()
+                || !m.options.collapsed_cols.is_empty()
+                || m.options
+                    .row_ext
+                    .iter()
+                    .chain(&m.options.col_ext)
+                    .any(|e| !e.collapsed_items.is_empty());
+            let f_axis = match target {
+                PivotFilterTarget::RowField(fi) => Some((true, fi, row_n)),
+                PivotFilterTarget::ColField(fi) => Some((false, fi, col_n)),
+                PivotFilterTarget::PageFilter(_) => None,
+            };
+            let lvl_axis = match target {
+                PivotFilterTarget::RowField(_) if row_n >= 3 => Some((true, row_n)),
+                PivotFilterTarget::ColField(_) if col_n >= 3 => Some((false, col_n)),
+                PivotFilterTarget::PageFilter(_) if row_n >= 3 => Some((true, row_n)),
+                PivotFilterTarget::PageFilter(_) if col_n >= 3 => Some((false, col_n)),
+                _ => None,
+            };
+            let names: Vec<String> = if let Some((is_r, n)) = lvl_axis {
+                (0..n)
+                    .map(|i| self.pivot_axis_field_display_name(m, is_r, i))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (any_col, any_cld, f_axis, lvl_axis, names)
+        };
+        let field_collapsible = field_axis.is_some_and(|(_, fi, n)| fi + 1 < n);
         let child_popup_open = ctx.memory(|m| m.any_popup_open());
         let modal_open = st.active_dialog.is_some();
 
@@ -2179,6 +2367,124 @@ impl SheetApp {
                             }
                             if r_more.clicked() {
                                 open_more_sort = true;
+                            }
+                            menu_separator(ui);
+                        }
+
+                        // 2.5 透视表分组一键展开/折叠条（多级行/列透视表时显示，支持一键全部展开/折叠及级联按字段/按级展开）
+                        if any_collapsible {
+                            let (row_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(popup_w, 26.0), Sense::hover());
+                            let sub_active =
+                                st.open_submenu == Some(PivotFilterSubmenu::ExpandCollapse);
+                            let ptr_in_row = ui.rect_contains_pointer(row_rect);
+                            if sub_active || ptr_in_row {
+                                ui.painter().rect_filled(
+                                    row_rect.shrink2(Vec2::new(3.0, 1.0)),
+                                    4.0,
+                                    pal.hover,
+                                );
+                            }
+                            let inner_r = row_rect.shrink2(Vec2::new(6.0, 1.0));
+                            let mut row_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(inner_r)
+                                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                            );
+                            row_ui.spacing_mut().item_spacing.x = 4.0;
+                            let (caret_r, caret_resp) =
+                                row_ui.allocate_exact_size(Vec2::new(14.0, 22.0), Sense::click());
+                            if caret_resp.hovered() {
+                                row_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if opens_right {
+                                ui_kit::caret_right(&mut row_ui, caret_r.center(), pal.text_weak);
+                            } else {
+                                ui_kit::caret_left(&mut row_ui, caret_r.center(), pal.text_weak);
+                            }
+                            if ui_kit::small_action(&mut row_ui, pick("全部折叠", "Collapse"))
+                                .on_hover_text(pick(
+                                    "一键折叠透视表全部分组",
+                                    "Collapse all PivotTable groups",
+                                ))
+                                .clicked()
+                            {
+                                quick_expand = Some(QuickExpandAction::CollapseAll);
+                            }
+                            if ui_kit::small_action(&mut row_ui, pick("全部展开", "Expand"))
+                                .on_hover_text(pick(
+                                    "一键展开透视表全部分组",
+                                    "Expand all PivotTable groups",
+                                ))
+                                .clicked()
+                            {
+                                quick_expand = Some(QuickExpandAction::ExpandAll);
+                            }
+                            let left_resp = row_ui
+                                .with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let (ir, _) = ui.allocate_exact_size(
+                                            Vec2::new(24.0, 20.0),
+                                            Sense::hover(),
+                                        );
+                                        ui_icons::draw_mono(
+                                            ui.painter(),
+                                            Rect::from_center_size(
+                                                Pos2::new(ir.left() + 11.0, ir.center().y),
+                                                Vec2::splat(14.0),
+                                            ),
+                                            if any_collapsed {
+                                                Icon::ShowDetail
+                                            } else {
+                                                Icon::HideDetail
+                                            },
+                                            if any_collapsed {
+                                                pal.accent
+                                            } else {
+                                                pal.text_weak
+                                            },
+                                        );
+                                        let lbl_w = ui.available_width().max(24.0);
+                                        let (lr, resp) = ui.allocate_exact_size(
+                                            Vec2::new(lbl_w, 22.0),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(
+                                                egui::CursorIcon::PointingHand,
+                                            );
+                                        }
+                                        let title = pick("展开/折叠", "Expand/Collapse");
+                                        let wt: egui::WidgetText =
+                                            egui::RichText::new(title).size(12.0).color(pal.text).into();
+                                        let g = wt.into_galley(
+                                            ui,
+                                            Some(egui::TextWrapMode::Truncate),
+                                            lbl_w,
+                                            egui::TextStyle::Button,
+                                        );
+                                        ui.painter().galley(
+                                            Pos2::new(
+                                                lr.left() + 2.0,
+                                                lr.center().y - g.size().y * 0.5,
+                                            ),
+                                            g,
+                                            pal.text,
+                                        );
+                                        ui_kit::a11y_name(&resp, title, true, None);
+                                        resp
+                                    },
+                                )
+                                .inner;
+                            if left_resp.hovered()
+                                || left_resp.clicked()
+                                || caret_resp.hovered()
+                                || caret_resp.clicked()
+                            {
+                                st.open_submenu = Some(PivotFilterSubmenu::ExpandCollapse);
+                                st.submenu_anchor = row_rect.right_top();
+                                st.date_period_open = false;
                             }
                             menu_separator(ui);
                         }
@@ -2402,6 +2708,12 @@ impl SheetApp {
                                     field.mark_selection_changed();
                                 }
                             });
+                            if field.page_multiple
+                                && field.date_system.is_some()
+                                && field.has_date_items
+                            {
+                                draw_date_view_toggle(ui, &mut field.date_tree_mode);
+                            }
                         } else if field.date_system.is_some() && field.has_date_items {
                             draw_date_view_toggle(ui, &mut field.date_tree_mode);
                         }
@@ -2419,8 +2731,7 @@ impl SheetApp {
                                 &mut st.focus_search,
                                 allow_enter,
                             )
-                        } else if !is_page
-                            && field.date_tree_mode
+                        } else if field.date_tree_mode
                             && let Some(ds) = field.date_system
                         {
                             let (rendered, ent) = field.draw_date_tree_items(
@@ -2631,11 +2942,11 @@ impl SheetApp {
             });
         }
 
-        // 9. 级联二级子菜单（标签筛选 / 日期筛选 / 值筛选）
+        // 9. 级联二级子菜单（展开/折叠 / 标签筛选 / 日期筛选 / 值筛选）
         let mut sub_rect = Rect::NOTHING;
         let mut sub2_rect = Rect::NOTHING;
         if let Some(sub_kind) = st.open_submenu
-            && !is_page
+            && (!is_page || sub_kind == PivotFilterSubmenu::ExpandCollapse)
             && !modal_open
         {
             let parent = popup_area_rect;
@@ -2646,6 +2957,7 @@ impl SheetApp {
             };
             let sub_id = egui::Id::new("pivot_grid_filter_submenu");
             let est_sub_h = match sub_kind {
+                PivotFilterSubmenu::ExpandCollapse => 220.0_f32,
                 PivotFilterSubmenu::Label => 385.0_f32,
                 PivotFilterSubmenu::Value => 270.0_f32,
                 PivotFilterSubmenu::Date => 680.0_f32,
@@ -2674,6 +2986,125 @@ impl SheetApp {
                                 .show(ui, |ui| {
                                     let field = &mut st.fields[st.active];
                                     match sub_kind {
+                                        PivotFilterSubmenu::ExpandCollapse => {
+                                            if let Some((is_r, fi, _)) = field_axis {
+                                                let ef_lbl = if en {
+                                                    format!("Expand \"{}\"", field.field_name)
+                                                } else {
+                                                    format!("展开整个字段“{}”", field.field_name)
+                                                };
+                                                let cf_lbl = if en {
+                                                    format!("Collapse \"{}\"", field.field_name)
+                                                } else {
+                                                    format!("折叠整个字段“{}”", field.field_name)
+                                                };
+                                                if menu_row(
+                                                    ui,
+                                                    &ef_lbl,
+                                                    field_collapsible,
+                                                    Some(Icon::ShowDetail),
+                                                    false,
+                                                    None,
+                                                    None,
+                                                    false,
+                                                )
+                                                .clicked()
+                                                    && field_collapsible
+                                                {
+                                                    quick_expand =
+                                                        Some(QuickExpandAction::ExpandField(is_r, fi));
+                                                }
+                                                if menu_row(
+                                                    ui,
+                                                    &cf_lbl,
+                                                    field_collapsible,
+                                                    Some(Icon::HideDetail),
+                                                    false,
+                                                    None,
+                                                    None,
+                                                    false,
+                                                )
+                                                .clicked()
+                                                    && field_collapsible
+                                                {
+                                                    quick_expand =
+                                                        Some(QuickExpandAction::CollapseField(is_r, fi));
+                                                }
+                                                menu_separator(ui);
+                                            }
+                                            if menu_row(
+                                                ui,
+                                                pick("展开全部字段", "Expand All Fields"),
+                                                any_collapsible,
+                                                Some(Icon::ShowDetail),
+                                                false,
+                                                None,
+                                                None,
+                                                false,
+                                            )
+                                            .clicked()
+                                                && any_collapsible
+                                            {
+                                                quick_expand = Some(QuickExpandAction::ExpandAll);
+                                            }
+                                            if menu_row(
+                                                ui,
+                                                pick("折叠全部字段", "Collapse All Fields"),
+                                                any_collapsible,
+                                                Some(Icon::HideDetail),
+                                                false,
+                                                None,
+                                                None,
+                                                false,
+                                            )
+                                            .clicked()
+                                                && any_collapsible
+                                            {
+                                                quick_expand = Some(QuickExpandAction::CollapseAll);
+                                            }
+                                            if let Some((is_r, n)) = level_menu_axis
+                                                && !level_names.is_empty()
+                                            {
+                                                menu_separator(ui);
+                                                for (lvl, nm) in level_names.iter().enumerate() {
+                                                    let lbl = if lvl == 0 {
+                                                        if en {
+                                                            format!("Level 1: {nm} only")
+                                                        } else {
+                                                            format!("仅显示“{nm}” (第1级)")
+                                                        }
+                                                    } else if lvl + 1 == n {
+                                                        if en {
+                                                            format!("Level {}: {nm} (All)", lvl + 1)
+                                                        } else {
+                                                            format!("展开至“{nm}” (全部)")
+                                                        }
+                                                    } else if en {
+                                                        format!("Expand to {nm} (L{})", lvl + 1)
+                                                    } else {
+                                                        format!("展开至“{nm}” (第{}级)", lvl + 1)
+                                                    };
+                                                    if menu_row(
+                                                        ui,
+                                                        &lbl,
+                                                        true,
+                                                        None,
+                                                        false,
+                                                        None,
+                                                        None,
+                                                        false,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        quick_expand = Some(
+                                                            QuickExpandAction::ExpandToLevel(
+                                                                is_r, lvl,
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
                                         PivotFilterSubmenu::Label => {
                                             let cur = field
                                                 .label_filter
@@ -3088,6 +3519,26 @@ impl SheetApp {
             }
         }
 
+        if let Some(exp_act) = quick_expand {
+            match exp_act {
+                QuickExpandAction::ExpandAll => {
+                    self.pivot_expand_or_collapse_all_by_id(st.pivot_id, false);
+                }
+                QuickExpandAction::CollapseAll => {
+                    self.pivot_expand_or_collapse_all_by_id(st.pivot_id, true);
+                }
+                QuickExpandAction::ExpandField(is_row, fi) => {
+                    self.pivot_expand_or_collapse_field_by_id(st.pivot_id, is_row, fi, false);
+                }
+                QuickExpandAction::CollapseField(is_row, fi) => {
+                    self.pivot_expand_or_collapse_field_by_id(st.pivot_id, is_row, fi, true);
+                }
+                QuickExpandAction::ExpandToLevel(is_row, lvl) => {
+                    self.pivot_expand_to_level_by_id(st.pivot_id, is_row, lvl);
+                }
+            }
+            return;
+        }
         if open_more_sort {
             match target {
                 PivotFilterTarget::RowField(fi) => {
@@ -4474,5 +4925,299 @@ mod tests {
         assert!(field_2500.flat_cache.is_unfiltered);
         assert!(field_2500.flat_cache.matched.is_empty());
         assert_eq!(field_2500.flat_cache.matched_checked, 2_499);
+    }
+
+    fn locate_all_text_rects(
+        out: &egui::FullOutput,
+        pred: &dyn Fn(&str) -> bool,
+    ) -> Vec<Rect> {
+        fn walk(shape: &egui::Shape, pred: &dyn Fn(&str) -> bool, acc: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Text(t) if pred(t.galley.text()) => {
+                    acc.push(Rect::from_min_size(t.pos, t.galley.size()));
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, pred, acc)),
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for cs in &out.shapes {
+            walk(&cs.shape, pred, &mut acc);
+        }
+        acc.sort_by(|a, b| a.min.y.total_cmp(&b.min.y).then(a.min.x.total_cmp(&b.min.x)));
+        acc
+    }
+
+    #[test]
+    fn pivot_filter_popup_one_click_expand_collapse_hierarchy_and_date_tree() {
+        let _env = TestEnv::new("pivot-filter-one-click-expand-collapse");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let src = app.wb.sheet_mut(0);
+        src.name = "销售流水".into();
+        for (c, h) in ["大区", "省份", "城市", "日期", "销售额"].into_iter().enumerate() {
+            src.set(
+                0,
+                c as u32,
+                Cell {
+                    value: Value::Text(h.into()),
+                    formula: None,
+                },
+            );
+        }
+        let date_style = app.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        let rows_data = [
+            ("华东", "浙江", "杭州", (2024, 1, 15), 100.0),
+            ("华东", "浙江", "宁波", (2024, 2, 20), 120.0),
+            ("华东", "江苏", "南京", (2025, 3, 10), 150.0),
+            ("华西", "四川", "成都", (2025, 3, 22), 200.0),
+        ];
+        for (idx, (reg, prov, city, (y, m, d), sales)) in rows_data.into_iter().enumerate() {
+            let r = idx as u32 + 1;
+            let serial =
+                sheetcore::formula::date_to_serial_in(app.wb.date_system, y, m, d).unwrap();
+            let sh = app.wb.sheet_mut(0);
+            sh.set(r, 0, Cell { value: Value::Text(reg.into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Text(prov.into()), formula: None });
+            sh.set(r, 2, Cell { value: Value::Text(city.into()), formula: None });
+            sh.set(r, 3, Cell { value: Value::Number(serial), formula: None });
+            sh.set_style(r, 3, date_style);
+            sh.set(r, 4, Cell { value: Value::Number(sales), formula: None });
+        }
+        let src_id = app.wb.sheet(0).identity;
+        let mut model = PivotTableModel::new(
+            "区域透视".into(),
+            "销售流水".into(),
+            Some(src_id),
+            1,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 4, 4),
+                rows: vec![AxisField::plain(0), AxisField::plain(1), AxisField::plain(2)],
+                cols: vec![],
+                values: vec![ValueField {
+                    col: 4,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                filters: vec![sheetcore::pivot_multi::FilterField {
+                    col: 3,
+                    keep: Vec::new(),
+                }],
+                layout: PivotLayout::default(),
+            },
+        );
+        model.options.report_layout = ReportLayout::Tabular;
+        model.ensure_ext_synced();
+        let pid = model.id;
+        app.wb.sheets.push(Sheet::new("透视报表"));
+        app.wb.pivots.push(model);
+        app.load_sheet_view(1);
+        app.recompute_pivot_by_id(pid, "init", false);
+        let full_bottom = app.wb.pivots[0].rect.2;
+
+        let draw = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.draw_pivot_grid_filter_popup(ctx);
+                },
+            )
+        };
+        let click = |app: &mut SheetApp, pos: Pos2| {
+            let btn = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(app, vec![egui::Event::PointerMoved(pos)]);
+            draw(app, vec![btn(true)]);
+            draw(app, vec![btn(false)]);
+            draw(app, vec![])
+        };
+
+        // 1) 行字段筛选弹窗内一键「全部折叠」：折叠所有可折叠层级（大区 + 省份）并可撤销/重做
+        let depth0 = app.undo.depth();
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(40.0, 40.0));
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        assert!(locate_text_rect(&out, &|t| t == "展开/折叠").is_some());
+        let top_collapse = locate_all_text_rects(&out, &|t| t == "全部折叠")
+            .first()
+            .expect("top 全部折叠 button")
+            .center();
+        click(&mut app, top_collapse);
+        assert!(app.pivot_ui.grid_filter.is_none());
+        assert!(!app.wb.pivots[0].options.collapsed_rows.is_empty());
+        assert!(!app.wb.pivots[0].options.row_ext[1].collapsed_items.is_empty());
+        assert!(app.wb.pivots[0].rect.2 < full_bottom);
+        assert_eq!(app.undo.depth().0, depth0.0 + 1);
+
+        // 撤销恢复全展开，重做重新全折叠
+        app.do_undo(false);
+        assert!(app.wb.pivots[0].options.collapsed_rows.is_empty());
+        assert!(app.wb.pivots[0].options.row_ext[1].collapsed_items.is_empty());
+        assert_eq!(app.wb.pivots[0].rect.2, full_bottom);
+        app.do_undo(true);
+        assert!(!app.wb.pivots[0].options.collapsed_rows.is_empty());
+        assert!(!app.wb.pivots[0].options.row_ext[1].collapsed_items.is_empty());
+
+        // 2) 已全折叠时再点「全部折叠」应为严格 no-op，不破坏撤销/重做栈
+        app.do_undo(false); // 撤销一次 -> redo_depth == 1，当前全展开
+        let depth_with_redo = app.undo.depth();
+        assert_eq!(depth_with_redo.1, 1);
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(40.0, 40.0));
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        let top_expand = locate_all_text_rects(&out, &|t| t == "全部展开")
+            .first()
+            .expect("top 全部展开 button")
+            .center();
+        click(&mut app, top_expand);
+        assert_eq!(
+            app.undo.depth(),
+            depth_with_redo,
+            "already-expanded one-click expand must be a strict no-op preserving redo stack"
+        );
+
+        // 3) 级联「展开/折叠」子菜单：按级展开至第2级（省份）+ 按字段折叠/展开「大区」+ 全部展开
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(40.0, 40.0));
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        let ec_pos = locate_text_rect(&out, &|t| t == "展开/折叠")
+            .expect("展开/折叠 row")
+            .center();
+        let out = click(&mut app, ec_pos);
+        assert!(locate_text_rect(&out, &|t| t == "展开整个字段“大区”").is_some());
+        assert!(locate_text_rect(&out, &|t| t == "折叠整个字段“大区”").is_some());
+        let lvl2 = locate_text_rect(&out, &|t| t == "展开至“省份” (第2级)")
+            .expect("level 2 item")
+            .center();
+        click(&mut app, lvl2);
+        assert!(
+            app.wb.pivots[0].options.collapsed_rows.is_empty(),
+            "level 0 (大区) must remain expanded"
+        );
+        assert!(
+            !app.wb.pivots[0].options.row_ext[1].collapsed_items.is_empty(),
+            "level 1 (省份) must be collapsed when expanding to level 2"
+        );
+
+        // 仅折叠整个字段「大区」，再仅展开整个字段「大区」（不影响省份折叠状态）
+        let bottom_lvl2 = app.wb.pivots[0].rect.2;
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(40.0, 40.0));
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        let out = click(&mut app, locate_text_rect(&out, &|t| t == "展开/折叠").unwrap().center());
+        let cf_pos = locate_text_rect(&out, &|t| t == "折叠整个字段“大区”").unwrap().center();
+        click(&mut app, cf_pos);
+        assert!(!app.wb.pivots[0].options.row_ext[0].collapsed_items.is_empty());
+        assert!(app.wb.pivots[0].rect.2 < bottom_lvl2);
+
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(40.0, 40.0));
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        let out = click(&mut app, locate_text_rect(&out, &|t| t == "展开/折叠").unwrap().center());
+        let ef_pos = locate_text_rect(&out, &|t| t == "展开整个字段“大区”").unwrap().center();
+        click(&mut app, ef_pos);
+        assert!(app.wb.pivots[0].options.collapsed_rows.is_empty());
+        assert!(app.wb.pivots[0].options.row_ext[0].collapsed_items.is_empty());
+        assert_eq!(app.wb.pivots[0].rect.2, bottom_lvl2);
+        assert!(
+            !app.wb.pivots[0].options.row_ext[1].collapsed_items.is_empty(),
+            "expanding outer field must keep inner field's collapsed state"
+        );
+
+        // 一键「全部展开」恢复全部层级
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(40.0, 40.0));
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        let top_exp = locate_all_text_rects(&out, &|t| t == "全部展开")
+            .first()
+            .unwrap()
+            .center();
+        click(&mut app, top_exp);
+        assert!(app.wb.pivots[0].options.collapsed_rows.is_empty());
+        assert!(app.wb.pivots[0].options.row_ext[1].collapsed_items.is_empty());
+        assert_eq!(app.wb.pivots[0].rect.2, full_bottom);
+
+        // 4) 页筛选器日期字段：支持多选日期层级树，且一键「全部展开」同时展开年与月（直达日），一键「全部折叠」全部收起
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::PageFilter(0), Pos2::new(40.0, 40.0));
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        assert!(
+            locate_text_rect(&out, &|t| t == "展开/折叠").is_some(),
+            "page filter popup must also expose PivotTable one-click expand/collapse bar"
+        );
+        let multi_pos = locate_text_rect(&out, &|t| t == "选择多项")
+            .expect("选择多项 checkbox")
+            .center();
+        let out = click(&mut app, multi_pos);
+        {
+            let f = app.pivot_ui.grid_filter.as_ref().unwrap().active_field();
+            assert!(f.page_multiple);
+            assert!(f.date_tree_mode);
+            assert!(f.expanded_years.is_empty());
+            assert!(f.expanded_months.is_empty());
+        }
+        // 日期树工具栏的「全部展开」位于顶部「展开/折叠」条下方
+        let exp_rects = locate_all_text_rects(&out, &|t| t == "全部展开");
+        assert!(
+            exp_rects.len() >= 2,
+            "expected both pivot hierarchy 全部展开 and date tree 全部展开, got {exp_rects:?}"
+        );
+        let date_expand_pos = exp_rects.last().unwrap().center();
+        let out = click(&mut app, date_expand_pos);
+        {
+            let f = app.pivot_ui.grid_filter.as_ref().unwrap().active_field();
+            assert_eq!(f.expanded_years.len(), 2, "must expand both 2024 and 2025");
+            assert_eq!(
+                f.expanded_months.len(),
+                3,
+                "one-click 全部展开 must also expand all months down to day level"
+            );
+        }
+        assert!(
+            locate_text_rect(&out, &|t| t == "15日").is_some(),
+            "day nodes must be visible after single-click 全部展开"
+        );
+        let col_rects = locate_all_text_rects(&out, &|t| t == "全部折叠");
+        assert!(col_rects.len() >= 2);
+        let date_collapse_pos = col_rects.last().unwrap().center();
+        let _ = click(&mut app, date_collapse_pos);
+        {
+            let f = app.pivot_ui.grid_filter.as_ref().unwrap().active_field();
+            assert!(f.expanded_years.is_empty());
+            assert!(f.expanded_months.is_empty());
+        }
+        app.pivot_ui.grid_filter = None;
+
+        // 5) 受保护工作表拒绝一键折叠，不改动模型与撤销栈
+        let mut prot = sheetcore::protection::SheetProtection::default();
+        prot.sheet = true;
+        app.wb.sheets[1].protection = Some(prot);
+        let depth_prot = app.undo.depth();
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(40.0, 40.0));
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        let top_col = locate_all_text_rects(&out, &|t| t == "全部折叠")
+            .first()
+            .unwrap()
+            .center();
+        click(&mut app, top_col);
+        assert!(app.wb.pivots[0].options.collapsed_rows.is_empty());
+        assert!(app.wb.pivots[0].options.row_ext[1].collapsed_items.is_empty());
+        assert_eq!(app.undo.depth(), depth_prot);
     }
 }

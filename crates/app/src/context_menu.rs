@@ -468,6 +468,11 @@ impl MenuPanel<'_> {
                     Pos2::new(r.left() + inset, r.top()),
                     Pos2::new(main_bg.right() - 10.0, r.bottom()),
                 );
+                if row.checked {
+                    let c = Pos2::new(main_bg.right() - 11.0, r.center().y);
+                    ui_kit::paint_check(ui.painter(), c, 10.0, pal.accent);
+                    label.max.x -= 15.0;
+                }
                 if !row.shortcut.is_empty() {
                     let hint = ui.painter().text(
                         label.right_center(),

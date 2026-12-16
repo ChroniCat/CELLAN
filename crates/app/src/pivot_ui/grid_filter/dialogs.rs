@@ -19,6 +19,7 @@ use sheetcore::sort_filter::CmpOp;
 /// Currently open flyout submenu on the pivot filter popup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PivotFilterSubmenu {
+    ExpandCollapse,
     Label,
     Date,
     Value,

@@ -6,9 +6,9 @@
 
 use super::{
     AxisField, AxisFieldExt, FieldKind, FieldSettingsPopup, FieldSortMode, GroupBy,
-    PivotFilterTarget, PivotRowKind, PivotTableModel, ReportLayout, ShowAs, ValuesAxis,
+    PivotDragPayload, PivotDragSource, PivotFilterTarget, PivotRowKind, PivotTableModel,
+    PivotZone, ReportLayout, ShowAs, SubtotalMode, SubtotalPos, ValuesAxis, apply_field_drop,
     pivot_has_fields, profile_source_fields, remove_from_zone,
-    PivotZone,
 };
 use crate::{CtxAct, CtxRow, SheetApp, ui_icons::Icon, ui_kit};
 use eframe::egui;
@@ -520,6 +520,38 @@ impl SheetApp {
         PivotCellContext::EmptyPlaceholder
     }
 
+    fn axis_field_looks_like_date(&self, model: &PivotTableModel, col: u32, group: &GroupBy) -> bool {
+        if *group != GroupBy::None {
+            return false;
+        }
+        let Some(si) = self.source_sheet_index_of(model) else {
+            return false;
+        };
+        let sh = self.wb.sheet(si);
+        let (r1, _, r2, _) = model.spec.source;
+        let start = r1.saturating_add(1);
+        if start > r2 {
+            return false;
+        }
+        let mut checked = 0usize;
+        let mut date_hits = 0usize;
+        let mut num_hits = 0usize;
+        for (pos, cell) in sh.iter_rect_views((start, col, r2, col)) {
+            if let Value::Number(_) = cell.value().as_ref() {
+                num_hits += 1;
+                let fmt = &self.wb.styles.get(sh.style_of(pos.row, pos.col)).format;
+                if sheetcore::style::is_date_format(fmt) {
+                    date_hits += 1;
+                }
+                checked += 1;
+                if checked >= 24 {
+                    break;
+                }
+            }
+        }
+        date_hits > 0 && date_hits * 2 >= num_hits
+    }
+
     /// WPS 语义分角色数据透视表右键菜单
     pub(crate) fn pivot_ctx_menu_rows(&self) -> Vec<CtxRow> {
         let Some(pidx) = self.pivot_at_sel() else {
@@ -531,6 +563,44 @@ impl SheetApp {
             crate::i18n::pick("隐藏字段列表", "Hide Field List")
         } else {
             crate::i18n::pick("显示字段列表", "Show Field List")
+        };
+
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
+        let dbl = tr("双击", "Dbl-click");
+        let has_values = !model.spec.values.is_empty() || !model.options.calc_fields.is_empty();
+        let any_collapsible = model.spec.rows.len() > 1 || model.spec.cols.len() > 1;
+        let any_filtered = model.spec.filters.iter().any(|f| !f.keep.is_empty())
+            || model.options.row_ext.iter().any(AxisFieldExt::is_filtered)
+            || model.options.col_ext.iter().any(AxisFieldExt::is_filtered)
+            || !model.options.slicer_filters.is_empty()
+            || model
+                .options
+                .slicers
+                .iter()
+                .any(|s| s.timeline_range.is_some());
+
+        let refresh_row = || {
+            CtxRow::split(
+                tr("刷新透视表", "Refresh PivotTable"),
+                Some(Icon::PivotRefresh),
+                "Alt+F5",
+                CtxAct::PivotRefresh,
+                vec![
+                    CtxRow::item(
+                        tr("刷新当前透视表", "Refresh PivotTable"),
+                        Some(Icon::PivotRefresh),
+                        "Alt+F5",
+                        CtxAct::PivotRefresh,
+                    ),
+                    CtxRow::item(
+                        tr("全部刷新", "Refresh All"),
+                        Some(Icon::Refresh),
+                        "Ctrl+Alt+F5",
+                        CtxAct::PivotRefreshAll,
+                    ),
+                ],
+            )
         };
 
         let all_show_as_rows = |cur_sa: Option<ShowAs>| -> Vec<CtxRow> {
@@ -551,21 +621,529 @@ impl SheetApp {
                 })
                 .collect()
         };
-        let en = crate::i18n::is_en();
-        let tr = crate::i18n::pick;
-        let dbl = tr("双击", "Dbl-click");
+
+        let build_axis_sort_menu = |cur_sort: FieldSortMode| -> CtxRow {
+            CtxRow::parent(
+                tr("排序", "Sort"),
+                Some(Icon::SortAsc),
+                vec![
+                    CtxRow::item(
+                        tr("升序 (A→Z)", "Sort A to Z"),
+                        Some(Icon::SortAsc),
+                        "",
+                        CtxAct::PivotSortLabelAsc,
+                    )
+                    .with_checked(cur_sort == FieldSortMode::PinyinAsc),
+                    CtxRow::item(
+                        tr("降序 (Z→A)", "Sort Z to A"),
+                        Some(Icon::SortDesc),
+                        "",
+                        CtxAct::PivotSortLabelDesc,
+                    )
+                    .with_checked(cur_sort == FieldSortMode::PinyinDesc),
+                    CtxRow::item(
+                        tr("按汇总值降序", "Sort by Values (High→Low)"),
+                        Some(Icon::SortDesc),
+                        "",
+                        CtxAct::PivotSortValDesc,
+                    )
+                    .with_enabled(has_values)
+                    .with_checked(matches!(cur_sort, FieldSortMode::ValueDesc(_))),
+                    CtxRow::item(
+                        tr("按汇总值升序", "Sort by Values (Low→High)"),
+                        Some(Icon::SortAsc),
+                        "",
+                        CtxAct::PivotSortValAsc,
+                    )
+                    .with_enabled(has_values)
+                    .with_checked(matches!(cur_sort, FieldSortMode::ValueAsc(_))),
+                    CtxRow::sep(),
+                    CtxRow::item(
+                        tr("其他排序选项…", "More Sort Options…"),
+                        Some(Icon::SortDialog),
+                        "",
+                        CtxAct::PivotMoreSortOptions,
+                    ),
+                ],
+            )
+        };
+
+        let build_subtotal_pos_items = || -> Vec<CtxRow> {
+            let pos = model.options.subtotal_pos;
+            vec![
+                CtxRow::item(
+                    tr("在组底部显示分类汇总", "Show Subtotals at Bottom of Group"),
+                    None,
+                    "",
+                    CtxAct::PivotSubtotalPos(SubtotalPos::Bottom),
+                )
+                .with_checked(pos == SubtotalPos::Bottom),
+                CtxRow::item(
+                    tr("在组顶部显示分类汇总", "Show Subtotals at Top of Group"),
+                    None,
+                    "",
+                    CtxAct::PivotSubtotalPos(SubtotalPos::Top),
+                )
+                .with_checked(pos == SubtotalPos::Top),
+                CtxRow::item(
+                    tr("不显示所有分类汇总", "Do Not Show Subtotals"),
+                    None,
+                    "",
+                    CtxAct::PivotSubtotalPos(SubtotalPos::Off),
+                )
+                .with_checked(pos == SubtotalPos::Off),
+            ]
+        };
+
+        let build_subtotal_split_row = |is_row: bool, field_idx: usize, include_siblings: bool| -> CtxRow {
+            let fname = self.pivot_axis_field_display_name(model, is_row, field_idx);
+            let ext = if is_row {
+                model.options.row_ext.get(field_idx)
+            } else {
+                model.options.col_ext.get(field_idx)
+            };
+            let pos_off = model.options.subtotal_pos == SubtotalPos::Off;
+            let eff_mode = ext
+                .map(AxisFieldExt::effective_subtotal_mode)
+                .unwrap_or(SubtotalMode::Auto);
+            let sub_on = eff_mode.is_enabled() && !pos_off;
+            let custom_aggs = if !pos_off { eff_mode.custom_aggs() } else { None };
+            let mut kids = vec![
+                CtxRow::item(tr("自动", "Automatic"), None, "", CtxAct::PivotSubtotalAuto)
+                    .with_checked(!pos_off && matches!(eff_mode, SubtotalMode::Auto)),
+                CtxRow::item(tr("无", "None"), None, "", CtxAct::PivotSubtotalNone)
+                    .with_checked(!sub_on),
+                CtxRow::sep(),
+            ];
+            for &agg in Agg::NATIVE {
+                kids.push(
+                    CtxRow::item(
+                        crate::i18n::tr(agg.label()),
+                        None,
+                        "",
+                        CtxAct::PivotSubtotalCustomAgg(agg),
+                    )
+                    .with_checked(custom_aggs.is_some_and(|v| v.contains(&agg))),
+                );
+            }
+            if include_siblings {
+                let axis_len = if is_row {
+                    model.spec.rows.len()
+                } else {
+                    model.spec.cols.len()
+                };
+                if axis_len > 1 {
+                    kids.push(CtxRow::sep());
+                    for other_i in 0..axis_len {
+                        if other_i == field_idx {
+                            continue;
+                        }
+                        let oname = self.pivot_axis_field_display_name(model, is_row, other_i);
+                        let oext = if is_row {
+                            model.options.row_ext.get(other_i)
+                        } else {
+                            model.options.col_ext.get(other_i)
+                        };
+                        let o_on = !pos_off
+                            && oext.is_none_or(|e| e.effective_subtotal_mode().is_enabled());
+                        kids.push(
+                            CtxRow::item(
+                                if en {
+                                    format!("Subtotal \"{oname}\"")
+                                } else {
+                                    format!("分类汇总“{oname}”")
+                                },
+                                None,
+                                "",
+                                CtxAct::PivotToggleSubtotalAxisField(is_row, other_i),
+                            )
+                            .with_checked(o_on),
+                        );
+                    }
+                }
+            }
+            kids.push(CtxRow::sep());
+            kids.extend(build_subtotal_pos_items());
+            CtxRow::split(
+                if en {
+                    format!("Subtotal \"{fname}\"")
+                } else {
+                    format!("分类汇总“{fname}”")
+                },
+                Some(Icon::Sum),
+                "",
+                CtxAct::PivotToggleSubtotalField,
+                kids,
+            )
+            .with_checked(sub_on)
+        };
+
+        let build_expand_menu = |item_state: Option<(bool, bool)>,
+                                 axis_field: Option<(bool, usize)>|
+         -> CtxRow {
+            let mut expand_kids = Vec::new();
+            if let Some((collapsible, collapsed)) = item_state
+                && collapsible
+            {
+                expand_kids.push(CtxRow::item(
+                    if collapsed {
+                        tr("展开", "Expand")
+                    } else {
+                        tr("折叠", "Collapse")
+                    },
+                    Some(if collapsed {
+                        Icon::ShowDetail
+                    } else {
+                        Icon::HideDetail
+                    }),
+                    dbl,
+                    if collapsed {
+                        CtxAct::PivotExpandItem
+                    } else {
+                        CtxAct::PivotCollapseItem
+                    },
+                ));
+                expand_kids.push(CtxRow::sep());
+            }
+            if let Some((is_r, fi)) = axis_field {
+                let axis_len = if is_r {
+                    model.spec.rows.len()
+                } else {
+                    model.spec.cols.len()
+                };
+                let field_collapsible = fi + 1 < axis_len;
+                expand_kids.push(
+                    CtxRow::item(
+                        tr("展开整个字段", "Expand Entire Field"),
+                        Some(Icon::ShowDetail),
+                        "",
+                        CtxAct::PivotExpandEntireField,
+                    )
+                    .with_enabled(field_collapsible),
+                );
+                expand_kids.push(
+                    CtxRow::item(
+                        tr("折叠整个字段", "Collapse Entire Field"),
+                        Some(Icon::HideDetail),
+                        "",
+                        CtxAct::PivotCollapseEntireField,
+                    )
+                    .with_enabled(field_collapsible),
+                );
+                expand_kids.push(CtxRow::sep());
+            }
+            expand_kids.push(
+                CtxRow::item(
+                    tr("展开全部字段", "Expand All Fields"),
+                    Some(Icon::ShowDetail),
+                    "",
+                    CtxAct::PivotExpandAll,
+                )
+                .with_enabled(any_collapsible),
+            );
+            expand_kids.push(
+                CtxRow::item(
+                    tr("折叠全部字段", "Collapse All Fields"),
+                    Some(Icon::HideDetail),
+                    "",
+                    CtxAct::PivotCollapseAll,
+                )
+                .with_enabled(any_collapsible),
+            );
+            let lvl_axis = match axis_field {
+                Some((is_r, _)) => {
+                    let n = if is_r {
+                        model.spec.rows.len()
+                    } else {
+                        model.spec.cols.len()
+                    };
+                    (n >= 3).then_some((is_r, n))
+                }
+                None if model.spec.rows.len() >= 3 => Some((true, model.spec.rows.len())),
+                None if model.spec.cols.len() >= 3 => Some((false, model.spec.cols.len())),
+                None => None,
+            };
+            if let Some((is_r, n)) = lvl_axis {
+                expand_kids.push(CtxRow::sep());
+                for lvl in 0..n {
+                    let nm = self.pivot_axis_field_display_name(model, is_r, lvl);
+                    let lbl = if lvl == 0 {
+                        if en {
+                            format!("Level 1: \"{nm}\" only")
+                        } else {
+                            format!("仅显示“{nm}” (第1级)")
+                        }
+                    } else if lvl + 1 == n {
+                        if en {
+                            format!("Expand to \"{nm}\" (All)")
+                        } else {
+                            format!("展开至“{nm}” (全部)")
+                        }
+                    } else if en {
+                        format!("Expand to \"{nm}\" (Level {})", lvl + 1)
+                    } else {
+                        format!("展开至“{nm}” (第{}级)", lvl + 1)
+                    };
+                    expand_kids.push(CtxRow::item(
+                        lbl,
+                        None,
+                        "",
+                        CtxAct::PivotExpandToLevel(is_r, lvl),
+                    ));
+                }
+            }
+            CtxRow::parent(
+                tr("展开/折叠", "Expand/Collapse"),
+                Some(Icon::ShowDetail),
+                expand_kids,
+            )
+            .with_enabled(any_collapsible)
+        };
+
+        let build_axis_filter_menu =
+            |is_row: bool, field_idx: usize, item_key: Option<&str>, with_item_ops: bool| -> CtxRow {
+                let fname = self.pivot_axis_field_display_name(model, is_row, field_idx);
+                let ext = if is_row {
+                    model.options.row_ext.get(field_idx)
+                } else {
+                    model.options.col_ext.get(field_idx)
+                };
+                let axis_field = if is_row {
+                    model.spec.rows.get(field_idx)
+                } else {
+                    model.spec.cols.get(field_idx)
+                };
+                let is_filtered = ext.is_some_and(AxisFieldExt::is_filtered);
+                let is_date = ext.is_some_and(|e| e.date_filter.is_some())
+                    || axis_field.is_some_and(|f| self.axis_field_looks_like_date(model, f.col, &f.group));
+                let mut kids = Vec::new();
+                if with_item_ops {
+                    kids.push(
+                        CtxRow::item(
+                            tr("仅保留所选项目", "Keep Only Selected Items"),
+                            Some(Icon::Filter),
+                            "",
+                            CtxAct::PivotFilterKeepOnly,
+                        )
+                        .with_enabled(item_key.is_some()),
+                    );
+                    kids.push(
+                        CtxRow::item(
+                            tr("隐藏所选项目", "Hide Selected Items"),
+                            Some(Icon::HideDetail),
+                            "",
+                            CtxAct::PivotFilterHideSelected,
+                        )
+                        .with_enabled(item_key.is_some()),
+                    );
+                    kids.push(CtxRow::sep());
+                }
+                kids.push(CtxRow::item(
+                    tr("打开筛选下拉菜单…", "Open Filter Dropdown…"),
+                    Some(Icon::Filter),
+                    "Alt+↓",
+                    CtxAct::PivotFilterOpenPopup(0),
+                ));
+                kids.push(
+                    CtxRow::item(
+                        if en {
+                            format!("Clear Filter from \"{fname}\"")
+                        } else {
+                            format!("从“{fname}”中清除筛选")
+                        },
+                        Some(Icon::Eraser),
+                        "",
+                        CtxAct::PivotFilterClearField,
+                    )
+                    .with_enabled(is_filtered),
+                );
+                kids.push(
+                    CtxRow::item(
+                        tr("清除全部筛选", "Clear All Filters"),
+                        Some(Icon::Eraser),
+                        "",
+                        CtxAct::PivotClearAllFilters,
+                    )
+                    .with_enabled(any_filtered),
+                );
+                kids.push(CtxRow::sep());
+                kids.push(CtxRow::item(
+                    tr("标签筛选…", "Label Filters…"),
+                    Some(Icon::Filter),
+                    "",
+                    CtxAct::PivotFilterOpenPopup(2),
+                ));
+                if is_date {
+                    kids.push(CtxRow::item(
+                        tr("日期筛选…", "Date Filters…"),
+                        Some(Icon::Filter),
+                        "",
+                        CtxAct::PivotFilterOpenPopup(4),
+                    ));
+                }
+                kids.push(
+                    CtxRow::item(
+                        tr("值筛选…", "Value Filters…"),
+                        Some(Icon::Sum),
+                        "",
+                        CtxAct::PivotFilterOpenPopup(3),
+                    )
+                    .with_enabled(has_values),
+                );
+                kids.push(
+                    CtxRow::item(
+                        tr("前 10 项…", "Top 10…"),
+                        Some(Icon::Filter),
+                        "",
+                        CtxAct::PivotFilterOpenPopup(1),
+                    )
+                    .with_enabled(has_values),
+                );
+                CtxRow::parent(tr("筛选", "Filter"), Some(Icon::Filter), kids)
+            };
+
+        let build_move_field_menu = |zone: PivotZone, idx: usize, len: usize| -> CtxRow {
+            let mut kids = Vec::new();
+            if len > 1 {
+                kids.push(
+                    CtxRow::item(tr("移至开头", "Move to Beginning"), None, "", CtxAct::PivotMoveField(-2))
+                        .with_enabled(idx > 0),
+                );
+                kids.push(
+                    CtxRow::item(tr("上移", "Move Up"), None, "", CtxAct::PivotMoveField(-1))
+                        .with_enabled(idx > 0),
+                );
+                kids.push(
+                    CtxRow::item(tr("下移", "Move Down"), None, "", CtxAct::PivotMoveField(1))
+                        .with_enabled(idx + 1 < len),
+                );
+                kids.push(
+                    CtxRow::item(tr("移至末尾", "Move to End"), None, "", CtxAct::PivotMoveField(2))
+                        .with_enabled(idx + 1 < len),
+                );
+                kids.push(CtxRow::sep());
+            }
+            for (z, zh, en_z, op) in [
+                (PivotZone::Row, "移动到「行」", "Move to Rows", 10i8),
+                (PivotZone::Col, "移动到「列」", "Move to Columns", 11i8),
+                (PivotZone::Filter, "移动到「筛选器」", "Move to Filters", 12i8),
+                (PivotZone::Value, "移动到「值」", "Move to Values", 13i8),
+            ] {
+                if z != zone {
+                    kids.push(CtxRow::item(tr(zh, en_z), None, "", CtxAct::PivotMoveField(op)));
+                }
+            }
+            CtxRow::parent(tr("移动字段", "Move Field"), Some(Icon::SortDialog), kids)
+        };
+
+        let build_layout_display_menu = || -> CtxRow {
+            let layout = model.options.report_layout;
+            let any_blank = model.options.row_ext.iter().any(|e| e.blank_line);
+            CtxRow::parent(
+                tr("布局与显示", "Layout & Display"),
+                Some(Icon::Table),
+                vec![
+                    CtxRow::item(
+                        tr("以压缩形式显示", "Show in Compact Form"),
+                        None,
+                        "",
+                        CtxAct::PivotReportLayout(ReportLayout::Compact),
+                    )
+                    .with_checked(layout == ReportLayout::Compact),
+                    CtxRow::item(
+                        tr("以大纲形式显示", "Show in Outline Form"),
+                        None,
+                        "",
+                        CtxAct::PivotReportLayout(ReportLayout::Outline),
+                    )
+                    .with_checked(layout == ReportLayout::Outline),
+                    CtxRow::item(
+                        tr("以表格形式显示", "Show in Tabular Form"),
+                        None,
+                        "",
+                        CtxAct::PivotReportLayout(ReportLayout::Tabular),
+                    )
+                    .with_checked(layout == ReportLayout::Tabular),
+                    CtxRow::sep(),
+                    CtxRow::item(
+                        tr("重复所有项目标签", "Repeat All Item Labels"),
+                        None,
+                        "",
+                        CtxAct::PivotToggleRepeatLabels,
+                    )
+                    .with_checked(model.options.repeat_labels),
+                    CtxRow::item(
+                        tr("每项后插入空行", "Insert Blank Line After Each Item"),
+                        None,
+                        "",
+                        CtxAct::PivotToggleBlankLines,
+                    )
+                    .with_checked(any_blank),
+                    CtxRow::sep(),
+                    CtxRow::item(
+                        tr("显示 +/- 按钮", "Show +/- Buttons"),
+                        None,
+                        "",
+                        CtxAct::PivotToggleDrillButtons,
+                    )
+                    .with_checked(model.options.show_drill),
+                    CtxRow::item(
+                        tr("显示字段标题", "Show Field Headers"),
+                        None,
+                        "",
+                        CtxAct::PivotToggleFieldHeaders,
+                    )
+                    .with_checked(model.options.show_headers),
+                ],
+            )
+        };
+
+        let build_grand_totals_kids = || -> Vec<CtxRow> {
+            let rg = model.options.row_grand_totals;
+            let cg = model.options.col_grand_totals;
+            vec![
+                CtxRow::item(
+                    tr("对行和列启用", "On for Rows and Columns"),
+                    None,
+                    "",
+                    CtxAct::PivotGrandTotals(true, true),
+                )
+                .with_checked(rg && cg),
+                CtxRow::item(
+                    tr("仅对行启用", "On for Rows Only"),
+                    None,
+                    "",
+                    CtxAct::PivotGrandTotals(true, false),
+                )
+                .with_checked(rg && !cg),
+                CtxRow::item(
+                    tr("仅对列启用", "On for Columns Only"),
+                    None,
+                    "",
+                    CtxAct::PivotGrandTotals(false, true),
+                )
+                .with_checked(!rg && cg),
+                CtxRow::item(
+                    tr("对行和列禁用", "Off for Rows and Columns"),
+                    None,
+                    "",
+                    CtxAct::PivotGrandTotals(false, false),
+                )
+                .with_checked(!rg && !cg),
+            ]
+        };
 
         match ctx {
             PivotCellContext::ValueCell { val_idx } => {
                 let vf = model.spec.values.get(val_idx);
                 let cur_agg = vf.map(|v| v.agg);
                 let cur_sa = vf.map(|v| v.show_as);
-                vec![
+                let mut rows = vec![
                     CtxRow::item(tr("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
                     CtxRow::item(tr("设置单元格格式…", "Format Cells…"), Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
                     CtxRow::item(tr("数字格式…", "Number Format…"), Some(Icon::Percent), "", CtxAct::PivotNumberFormat),
                     CtxRow::sep(),
-                    CtxRow::item(tr("刷新透视表", "Refresh PivotTable"), Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    refresh_row(),
                     CtxRow::item(tr("更改数据源…", "Change Data Source…"), Some(Icon::Table), "", CtxAct::PivotChangeSource),
                     CtxRow::sep(),
                     CtxRow::parent(
@@ -580,6 +1158,11 @@ impl SheetApp {
                     ),
                     CtxRow::parent(tr("值汇总方式", "Summarize Values By"), Some(Icon::Sum), all_agg_rows(cur_agg)),
                     CtxRow::parent(tr("值显示方式", "Show Values As"), Some(Icon::Percent), all_show_as_rows(cur_sa)),
+                ];
+                if any_collapsible {
+                    rows.push(build_expand_menu(None, None));
+                }
+                rows.extend([
                     CtxRow::sep(),
                     CtxRow::item(tr("查看明细（下钻）", "Show Details (Drill Down)"), Some(Icon::Find), dbl, CtxAct::PivotDrillDown),
                     CtxRow::item(tr("值字段设置…", "Value Field Settings…"), Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings),
@@ -587,7 +1170,8 @@ impl SheetApp {
                     CtxRow::item(tr("透视表选项…", "PivotTable Options…"), Some(Icon::PivotOptions), "", CtxAct::PivotOptions),
                     CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList),
                     CtxRow::item(tr("删除透视表", "Delete PivotTable"), Some(Icon::Eraser), "", CtxAct::PivotDelete),
-                ]
+                ]);
+                rows
             }
             PivotCellContext::AxisLabel {
                 is_row,
@@ -608,9 +1192,7 @@ impl SheetApp {
                 } else {
                     model.spec.cols.get(field_idx)
                 };
-                let sub_on = ext.is_none_or(|e| e.show_subtotal)
-                    && model.options.subtotal_pos != sheetcore::pivot_engine::SubtotalPos::Off;
-                let is_filtered = ext.is_some_and(AxisFieldExt::is_filtered);
+                let cur_sort = ext.map(|e| e.sort).unwrap_or_default();
                 let is_grouped = axis_field.is_some_and(|f| f.group != GroupBy::None);
                 let item_disp = item_key
                     .as_deref()
@@ -621,65 +1203,16 @@ impl SheetApp {
                     })
                     .unwrap_or_else(|| tr("当前项", "Item").into());
                 let short_item: String = item_disp.chars().take(12).collect();
-                let mut expand_kids = Vec::new();
-                if collapsible {
-                    expand_kids.push(CtxRow::item(
-                        if collapsed { tr("展开", "Expand") } else { tr("折叠", "Collapse") },
-                        Some(if collapsed { Icon::ShowDetail } else { Icon::HideDetail }),
-                        dbl,
-                        if collapsed {
-                            CtxAct::PivotExpandItem
-                        } else {
-                            CtxAct::PivotCollapseItem
-                        },
-                    ));
-                    expand_kids.push(CtxRow::sep());
-                }
-                expand_kids.push(CtxRow::item(tr("展开整个字段", "Expand Entire Field"), Some(Icon::ShowDetail), "", CtxAct::PivotExpandEntireField));
-                expand_kids.push(CtxRow::item(tr("折叠整个字段", "Collapse Entire Field"), Some(Icon::HideDetail), "", CtxAct::PivotCollapseEntireField));
-                expand_kids.push(CtxRow::sep());
-                expand_kids.push(CtxRow::item(tr("展开全部字段", "Expand All Fields"), Some(Icon::ShowDetail), "", CtxAct::PivotExpandAll));
-                expand_kids.push(CtxRow::item(tr("折叠全部字段", "Collapse All Fields"), Some(Icon::HideDetail), "", CtxAct::PivotCollapseAll));
 
-                let mut rows = vec![
+                vec![
                     CtxRow::item(tr("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
                     CtxRow::item(tr("设置单元格格式…", "Format Cells…"), Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
                     CtxRow::sep(),
-                    CtxRow::item(tr("刷新透视表", "Refresh PivotTable"), Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    refresh_row(),
                     CtxRow::item(tr("更改数据源…", "Change Data Source…"), Some(Icon::Table), "", CtxAct::PivotChangeSource),
                     CtxRow::sep(),
-                    CtxRow::parent(
-                        tr("排序", "Sort"),
-                        Some(Icon::SortAsc),
-                        vec![
-                            CtxRow::item(tr("升序 (A→Z)", "Sort A to Z"), Some(Icon::SortAsc), "", CtxAct::PivotSortLabelAsc),
-                            CtxRow::item(tr("降序 (Z→A)", "Sort Z to A"), Some(Icon::SortDesc), "", CtxAct::PivotSortLabelDesc),
-                            CtxRow::item(tr("按汇总值降序", "Sort by Values (High→Low)"), Some(Icon::SortDesc), "", CtxAct::PivotSortValDesc),
-                            CtxRow::item(tr("按汇总值升序", "Sort by Values (Low→High)"), Some(Icon::SortAsc), "", CtxAct::PivotSortValAsc),
-                            CtxRow::sep(),
-                            CtxRow::item(tr("其他排序选项…", "More Sort Options…"), Some(Icon::SortDialog), "", CtxAct::PivotMoreSortOptions),
-                        ],
-                    ),
-                    CtxRow::parent(
-                        tr("筛选", "Filter"),
-                        Some(Icon::Filter),
-                        vec![
-                            CtxRow::item(tr("仅保留所选项目", "Keep Only Selected Items"), Some(Icon::Filter), "", CtxAct::PivotFilterKeepOnly)
-                                .with_enabled(item_key.is_some()),
-                            CtxRow::item(tr("隐藏所选项目", "Hide Selected Items"), Some(Icon::HideDetail), "", CtxAct::PivotFilterHideSelected)
-                                .with_enabled(item_key.is_some()),
-                            CtxRow::sep(),
-                            CtxRow::item(
-                                if en { format!("Clear Filter from \"{fname}\"") } else { format!("从“{fname}”中清除筛选") },
-                                Some(Icon::Eraser),
-                                "",
-                                CtxAct::PivotFilterClearField,
-                            )
-                            .with_enabled(is_filtered),
-                            CtxRow::item(tr("标签 / 值筛选…", "Label / Value Filters…"), Some(Icon::Filter), "", CtxAct::PivotFilterOpenPopup(0)),
-                            CtxRow::item(tr("前 10 项…", "Top 10…"), Some(Icon::Filter), "", CtxAct::PivotFilterOpenPopup(1)),
-                        ],
-                    ),
+                    build_axis_sort_menu(cur_sort),
+                    build_axis_filter_menu(is_row, field_idx, item_key.as_deref(), true),
                     CtxRow::parent(
                         tr("移动", "Move"),
                         Some(Icon::SortDialog),
@@ -695,29 +1228,20 @@ impl SheetApp {
                         ],
                     ),
                     CtxRow::sep(),
-                    CtxRow::item(
-                        if en { format!("Subtotal \"{fname}\"") } else { format!("分类汇总“{fname}”") },
-                        Some(Icon::Sum),
-                        "",
-                        CtxAct::PivotToggleSubtotalField,
-                    )
-                    .with_checked(sub_on),
-                    CtxRow::parent(tr("展开/折叠", "Expand/Collapse"), Some(Icon::ShowDetail), expand_kids),
+                    build_subtotal_split_row(is_row, field_idx, false),
+                    build_expand_menu(Some((collapsible, collapsed)), Some((is_row, field_idx))),
                     CtxRow::item(tr("创建组…", "Group…"), Some(Icon::GroupRows), "Shift+Alt+→", CtxAct::PivotGroupSelection),
                     CtxRow::item(tr("取消组合", "Ungroup"), Some(Icon::UngroupRows), "Shift+Alt+←", CtxAct::PivotUngroup)
                         .with_enabled(is_grouped),
+                    build_layout_display_menu(),
                     CtxRow::sep(),
                     CtxRow::item(if en { format!("Remove \"{fname}\"") } else { format!("删除“{fname}”") }, Some(Icon::Eraser), "", CtxAct::PivotRemoveField),
                     CtxRow::item(tr("字段设置…", "Field Settings…"), Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings),
+                    CtxRow::item(tr("插入切片器…", "Insert Slicer…"), Some(Icon::Filter), "", CtxAct::PivotInsertSlicer),
                     CtxRow::item(tr("透视表选项…", "PivotTable Options…"), Some(Icon::PivotOptions), "", CtxAct::PivotOptions),
                     CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList),
                     CtxRow::item(tr("删除透视表", "Delete PivotTable"), Some(Icon::Eraser), "", CtxAct::PivotDelete),
-                ];
-                if !is_row {
-                    // 列标签上同时提供下钻（仅当实际落点允许时，此处保持菜单精简）
-                    rows.retain(|r| r.act != Some(CtxAct::PivotDrillDown));
-                }
-                rows
+                ]
             }
             PivotCellContext::GrandTotal { val_idx, .. } => {
                 let mut rows = vec![
@@ -725,18 +1249,35 @@ impl SheetApp {
                     CtxRow::item(tr("设置单元格格式…", "Format Cells…"), Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
                     CtxRow::item(tr("数字格式…", "Number Format…"), Some(Icon::Percent), "", CtxAct::PivotNumberFormat),
                     CtxRow::sep(),
-                    CtxRow::item(tr("刷新透视表", "Refresh PivotTable"), Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    refresh_row(),
                     CtxRow::item(tr("更改数据源…", "Change Data Source…"), Some(Icon::Table), "", CtxAct::PivotChangeSource),
                     CtxRow::item(tr("查看明细（下钻）", "Show Details (Drill Down)"), Some(Icon::Find), dbl, CtxAct::PivotDrillDown)
                         .with_enabled(val_idx.is_some()),
                 ];
                 if let Some(vi) = val_idx {
                     let vf = model.spec.values.get(vi);
+                    rows.push(CtxRow::sep());
+                    rows.push(CtxRow::parent(
+                        tr("排序", "Sort"),
+                        Some(Icon::SortDesc),
+                        vec![
+                            CtxRow::item(tr("升序（低→高）", "Sort Smallest to Largest"), Some(Icon::SortAsc), "", CtxAct::PivotSortValAsc),
+                            CtxRow::item(tr("降序（高→低）", "Sort Largest to Smallest"), Some(Icon::SortDesc), "", CtxAct::PivotSortValDesc),
+                            CtxRow::sep(),
+                            CtxRow::item(tr("其他排序选项…", "More Sort Options…"), Some(Icon::SortDialog), "", CtxAct::PivotMoreSortOptions),
+                        ],
+                    ));
                     rows.push(CtxRow::parent(tr("值汇总方式", "Summarize Values By"), Some(Icon::Sum), all_agg_rows(vf.map(|v| v.agg))));
                     rows.push(CtxRow::parent(tr("值显示方式", "Show Values As"), Some(Icon::Percent), all_show_as_rows(vf.map(|v| v.show_as))));
                 }
                 rows.push(CtxRow::sep());
-                rows.push(CtxRow::item(tr("删除总计", "Remove Grand Total"), Some(Icon::Eraser), "", CtxAct::PivotRemoveGrandTotal));
+                rows.push(CtxRow::split(
+                    tr("删除总计", "Remove Grand Total"),
+                    Some(Icon::Eraser),
+                    "",
+                    CtxAct::PivotRemoveGrandTotal,
+                    build_grand_totals_kids(),
+                ));
                 rows.push(CtxRow::item(tr("透视表选项…", "PivotTable Options…"), Some(Icon::PivotOptions), "", CtxAct::PivotOptions));
                 rows.push(CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList));
                 rows.push(CtxRow::item(tr("删除透视表", "Delete PivotTable"), Some(Icon::Eraser), "", CtxAct::PivotDelete));
@@ -746,26 +1287,152 @@ impl SheetApp {
                 is_row,
                 field_idx,
                 val_idx,
-                ..
+                is_data_caption,
             } => {
                 let mut rows = vec![
                     CtxRow::item(tr("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
                     CtxRow::item(tr("设置单元格格式…", "Format Cells…"), Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
-                    CtxRow::sep(),
-                    CtxRow::item(tr("刷新透视表", "Refresh PivotTable"), Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
-                    CtxRow::item(tr("更改数据源…", "Change Data Source…"), Some(Icon::Table), "", CtxAct::PivotChangeSource),
                 ];
+                if val_idx.is_some() {
+                    rows.push(CtxRow::item(
+                        tr("数字格式…", "Number Format…"),
+                        Some(Icon::Percent),
+                        "",
+                        CtxAct::PivotNumberFormat,
+                    ));
+                }
+                rows.push(CtxRow::sep());
+                rows.push(refresh_row());
+                rows.push(CtxRow::item(
+                    tr("更改数据源…", "Change Data Source…"),
+                    Some(Icon::Table),
+                    "",
+                    CtxAct::PivotChangeSource,
+                ));
                 if let Some(vi) = val_idx {
                     let vf = model.spec.values.get(vi);
                     rows.push(CtxRow::sep());
+                    rows.push(CtxRow::parent(
+                        tr("排序", "Sort"),
+                        Some(Icon::SortDesc),
+                        vec![
+                            CtxRow::item(tr("升序（低→高）", "Sort Smallest to Largest"), Some(Icon::SortAsc), "", CtxAct::PivotSortValAsc),
+                            CtxRow::item(tr("降序（高→低）", "Sort Largest to Smallest"), Some(Icon::SortDesc), "", CtxAct::PivotSortValDesc),
+                            CtxRow::sep(),
+                            CtxRow::item(tr("其他排序选项…", "More Sort Options…"), Some(Icon::SortDialog), "", CtxAct::PivotMoreSortOptions),
+                        ],
+                    ));
                     rows.push(CtxRow::parent(tr("值汇总方式", "Summarize Values By"), Some(Icon::Sum), all_agg_rows(vf.map(|v| v.agg))));
                     rows.push(CtxRow::parent(tr("值显示方式", "Show Values As"), Some(Icon::Percent), all_show_as_rows(vf.map(|v| v.show_as))));
+                    if any_collapsible {
+                        rows.push(build_expand_menu(None, None));
+                    }
+                    rows.push(CtxRow::sep());
+                    if vi < model.spec.values.len() {
+                        let vname = vf
+                            .and_then(|v| v.label.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                vf.map(|v| self.field_header_name(model, v.col))
+                                    .unwrap_or_else(|| tr("值", "Value").into())
+                            });
+                        if model.spec.values.len() > 1 {
+                            rows.push(build_move_field_menu(PivotZone::Value, vi, model.spec.values.len()));
+                        }
+                        rows.push(CtxRow::item(
+                            if en { format!("Remove \"{vname}\"") } else { format!("删除“{vname}”") },
+                            Some(Icon::Eraser),
+                            "",
+                            CtxAct::PivotRemoveField,
+                        ));
+                    }
                     rows.push(CtxRow::item(tr("值字段设置…", "Value Field Settings…"), Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings));
                 } else if let (Some(ir), Some(fi)) = (is_row, field_idx) {
                     let fname = self.pivot_axis_field_display_name(model, ir, fi);
+                    let ext = if ir {
+                        model.options.row_ext.get(fi)
+                    } else {
+                        model.options.col_ext.get(fi)
+                    };
+                    let axis_field = if ir {
+                        model.spec.rows.get(fi)
+                    } else {
+                        model.spec.cols.get(fi)
+                    };
+                    let cur_sort = ext.map(|e| e.sort).unwrap_or_default();
+                    let is_grouped = axis_field.is_some_and(|f| f.group != GroupBy::None);
+                    let axis_len = if ir {
+                        model.spec.rows.len()
+                    } else {
+                        model.spec.cols.len()
+                    };
+                    let zone = if ir { PivotZone::Row } else { PivotZone::Col };
+                    let include_compact_siblings =
+                        model.options.report_layout == ReportLayout::Compact && axis_len > 1;
                     rows.push(CtxRow::sep());
-                    rows.push(CtxRow::item(tr("字段设置…", "Field Settings…"), Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings));
-                    rows.push(CtxRow::item(if en { format!("Remove \"{fname}\"") } else { format!("删除“{fname}”") }, Some(Icon::Eraser), "", CtxAct::PivotRemoveField));
+                    rows.push(build_axis_sort_menu(cur_sort));
+                    rows.push(build_axis_filter_menu(ir, fi, None, false));
+                    rows.push(build_move_field_menu(zone, fi, axis_len));
+                    rows.push(CtxRow::sep());
+                    rows.push(build_subtotal_split_row(ir, fi, include_compact_siblings));
+                    rows.push(build_expand_menu(None, Some((ir, fi))));
+                    rows.push(CtxRow::item(
+                        tr("创建组…", "Group…"),
+                        Some(Icon::GroupRows),
+                        "Shift+Alt+→",
+                        CtxAct::PivotGroupField,
+                    ));
+                    rows.push(
+                        CtxRow::item(
+                            tr("取消组合", "Ungroup"),
+                            Some(Icon::UngroupRows),
+                            "Shift+Alt+←",
+                            CtxAct::PivotUngroup,
+                        )
+                        .with_enabled(is_grouped),
+                    );
+                    rows.push(build_layout_display_menu());
+                    rows.push(CtxRow::sep());
+                    rows.push(CtxRow::item(
+                        if en { format!("Remove \"{fname}\"") } else { format!("删除“{fname}”") },
+                        Some(Icon::Eraser),
+                        "",
+                        CtxAct::PivotRemoveField,
+                    ));
+                    rows.push(CtxRow::item(
+                        tr("字段设置…", "Field Settings…"),
+                        Some(Icon::PivotOptions),
+                        "",
+                        CtxAct::PivotFieldSettings,
+                    ));
+                } else if is_data_caption {
+                    let on_rows = model.options.values_axis == ValuesAxis::Row;
+                    rows.push(CtxRow::sep());
+                    rows.push(CtxRow::item(
+                        if on_rows {
+                            tr("将“值”移动到列", "Move Values to Columns")
+                        } else {
+                            tr("将“值”移动到行", "Move Values to Rows")
+                        },
+                        Some(Icon::SortDialog),
+                        "",
+                        CtxAct::PivotMoveField(if on_rows { 11 } else { 10 }),
+                    ));
+                    if any_collapsible {
+                        rows.push(build_expand_menu(None, None));
+                    }
+                    rows.push(build_layout_display_menu());
+                } else {
+                    rows.push(CtxRow::sep());
+                    if any_collapsible {
+                        rows.push(build_expand_menu(None, None));
+                    }
+                    rows.push(CtxRow::parent(
+                        tr("分类汇总", "Subtotals"),
+                        Some(Icon::Sum),
+                        build_subtotal_pos_items(),
+                    ));
+                    rows.push(build_layout_display_menu());
                 }
                 rows.push(CtxRow::sep());
                 rows.push(CtxRow::item(tr("插入切片器…", "Insert Slicer…"), Some(Icon::Filter), "", CtxAct::PivotInsertSlicer));
@@ -774,11 +1441,132 @@ impl SheetApp {
                 rows.push(CtxRow::item(tr("删除透视表", "Delete PivotTable"), Some(Icon::Eraser), "", CtxAct::PivotDelete));
                 rows
             }
-            PivotCellContext::PageFilter { .. } | PivotCellContext::EmptyPlaceholder => {
+            PivotCellContext::PageFilter { filter_idx } => {
+                let ff = model.spec.filters.get(filter_idx);
+                let fname = ff
+                    .map(|f| self.field_header_name(model, f.col))
+                    .unwrap_or_else(|| tr("筛选字段", "Filter Field").into());
+                let is_filtered = ff.is_some_and(|f| !f.keep.is_empty());
+                let pos_off = model.options.subtotal_pos == SubtotalPos::Off;
+                let mut subtotal_kids = Vec::new();
+                for (ri, _) in model.spec.rows.iter().enumerate() {
+                    if ri + 1 < model.spec.rows.len() {
+                        let rname = self.pivot_axis_field_display_name(model, true, ri);
+                        let ron = !pos_off
+                            && model
+                                .options
+                                .row_ext
+                                .get(ri)
+                                .is_none_or(|e| e.effective_subtotal_mode().is_enabled());
+                        subtotal_kids.push(
+                            CtxRow::item(
+                                if en { format!("Subtotal \"{rname}\"") } else { format!("分类汇总“{rname}”") },
+                                None,
+                                "",
+                                CtxAct::PivotToggleSubtotalAxisField(true, ri),
+                            )
+                            .with_checked(ron),
+                        );
+                    }
+                }
+                for (ci, _) in model.spec.cols.iter().enumerate() {
+                    if ci + 1 < model.spec.cols.len() {
+                        let cname = self.pivot_axis_field_display_name(model, false, ci);
+                        let con = !pos_off
+                            && model
+                                .options
+                                .col_ext
+                                .get(ci)
+                                .is_none_or(|e| e.effective_subtotal_mode().is_enabled());
+                        subtotal_kids.push(
+                            CtxRow::item(
+                                if en { format!("Subtotal \"{cname}\"") } else { format!("分类汇总“{cname}”") },
+                                None,
+                                "",
+                                CtxAct::PivotToggleSubtotalAxisField(false, ci),
+                            )
+                            .with_checked(con),
+                        );
+                    }
+                }
+                if !subtotal_kids.is_empty() {
+                    subtotal_kids.push(CtxRow::sep());
+                }
+                subtotal_kids.extend(build_subtotal_pos_items());
+
+                let mut rows = vec![
+                    CtxRow::item(tr("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+                    CtxRow::item(tr("设置单元格格式…", "Format Cells…"), Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
+                    CtxRow::sep(),
+                    refresh_row(),
+                    CtxRow::item(tr("更改数据源…", "Change Data Source…"), Some(Icon::Table), "", CtxAct::PivotChangeSource),
+                    CtxRow::sep(),
+                    CtxRow::parent(
+                        tr("筛选", "Filter"),
+                        Some(Icon::Filter),
+                        vec![
+                            CtxRow::item(
+                                tr("打开筛选下拉菜单…", "Open Filter Dropdown…"),
+                                Some(Icon::Filter),
+                                "Alt+↓",
+                                CtxAct::PivotFilterOpenPopup(0),
+                            ),
+                            CtxRow::item(
+                                if en {
+                                    format!("Clear Filter from \"{fname}\"")
+                                } else {
+                                    format!("从“{fname}”中清除筛选")
+                                },
+                                Some(Icon::Eraser),
+                                "",
+                                CtxAct::PivotFilterClearField,
+                            )
+                            .with_enabled(is_filtered),
+                            CtxRow::item(
+                                tr("清除全部筛选", "Clear All Filters"),
+                                Some(Icon::Eraser),
+                                "",
+                                CtxAct::PivotClearAllFilters,
+                            )
+                            .with_enabled(any_filtered),
+                            CtxRow::sep(),
+                            CtxRow::item(
+                                tr("显示报表筛选页…", "Show Report Filter Pages…"),
+                                Some(Icon::Table),
+                                "",
+                                CtxAct::PivotShowFilterPages,
+                            ),
+                        ],
+                    ),
+                    build_move_field_menu(PivotZone::Filter, filter_idx, model.spec.filters.len()),
+                    CtxRow::sep(),
+                    CtxRow::parent(tr("分类汇总", "Subtotals"), Some(Icon::Sum), subtotal_kids),
+                ];
+                if any_collapsible {
+                    rows.push(build_expand_menu(None, None));
+                }
+                rows.extend([
+                    build_layout_display_menu(),
+                    CtxRow::sep(),
+                    CtxRow::item(
+                        if en { format!("Remove \"{fname}\"") } else { format!("删除“{fname}”") },
+                        Some(Icon::Eraser),
+                        "",
+                        CtxAct::PivotRemoveField,
+                    ),
+                    CtxRow::item(tr("字段设置…", "Field Settings…"), Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings),
+                    CtxRow::item(tr("插入切片器…", "Insert Slicer…"), Some(Icon::Filter), "", CtxAct::PivotInsertSlicer),
+                    CtxRow::item(tr("透视表选项…", "PivotTable Options…"), Some(Icon::PivotOptions), "", CtxAct::PivotOptions),
+                    CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList),
+                    CtxRow::item(tr("删除透视表", "Delete PivotTable"), Some(Icon::Eraser), "", CtxAct::PivotDelete),
+                ]);
+                rows
+            }
+            PivotCellContext::EmptyPlaceholder => {
                 vec![
                     CtxRow::item(tr("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
                     CtxRow::sep(),
-                    CtxRow::item(tr("刷新透视表", "Refresh PivotTable"), Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    refresh_row(),
                     CtxRow::item(tr("更改数据源…", "Change Data Source…"), Some(Icon::Table), "", CtxAct::PivotChangeSource),
                     CtxRow::item(tr("查看明细（下钻）", "Show Details (Drill Down)"), Some(Icon::Find), dbl, CtxAct::PivotDrillDown)
                         .with_enabled(false),
@@ -821,6 +1609,31 @@ impl SheetApp {
         let Some((pidx, is_row, fi)) = self.active_axis_field_target() else {
             return;
         };
+        self.pivot_toggle_subtotal_for_pidx_field(pidx, is_row, fi);
+    }
+
+    pub(crate) fn pivot_toggle_subtotal_for_axis_field(&mut self, is_row: bool, fi: usize) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some(pidx) = self.active_pivot_index() else {
+            return;
+        };
+        self.pivot_toggle_subtotal_for_pidx_field(pidx, is_row, fi);
+    }
+
+    fn pivot_toggle_subtotal_for_pidx_field(&mut self, pidx: usize, is_row: bool, fi: usize) {
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
+        let axis_len = if is_row {
+            self.wb.pivots[pidx].spec.rows.len()
+        } else {
+            self.wb.pivots[pidx].spec.cols.len()
+        };
+        if fi >= axis_len {
+            return;
+        }
         self.capture_pivot_undo_before();
         let pid = self.wb.pivots[pidx].id;
         self.wb.pivots[pidx].ensure_ext_synced();
@@ -830,15 +1643,19 @@ impl SheetApp {
         } else {
             &mut model.options.col_ext
         };
-        let sub_off = model.options.subtotal_pos == sheetcore::pivot_engine::SubtotalPos::Off;
+        let sub_off = model.options.subtotal_pos == SubtotalPos::Off;
         let mut need_enable_pos = false;
         let mut changed = false;
         if let Some(ext) = exts.get_mut(fi) {
-            let currently_on = ext.show_subtotal && !sub_off;
+            let currently_on = ext.effective_subtotal_mode().is_enabled() && !sub_off;
             if currently_on {
-                ext.show_subtotal = false;
+                ext.set_subtotal_mode(SubtotalMode::None);
             } else {
-                ext.show_subtotal = true;
+                let next_mode = match &ext.subtotal_mode {
+                    SubtotalMode::Custom(v) if !v.is_empty() => SubtotalMode::Custom(v.clone()),
+                    _ => SubtotalMode::Auto,
+                };
+                ext.set_subtotal_mode(next_mode);
                 if sub_off {
                     need_enable_pos = true;
                 }
@@ -846,25 +1663,289 @@ impl SheetApp {
             changed = true;
         }
         if need_enable_pos {
-            model.options.subtotal_pos = sheetcore::pivot_engine::SubtotalPos::Bottom;
+            model.options.subtotal_pos = SubtotalPos::Bottom;
         }
         if changed {
             self.recompute_pivot_by_id(pid, "切换字段分类汇总", true);
         }
     }
 
-    pub(crate) fn pivot_remove_active_field(&mut self) {
+    /// 设置当前活动轴字段的分类汇总模式为「自动」或「无」。
+    pub(crate) fn pivot_set_subtotal_mode_at_sel(&mut self, auto: bool) {
         if self.edit_blocked() {
             return;
         }
         let Some((pidx, is_row, fi)) = self.active_axis_field_target() else {
             return;
         };
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
+        let target_mode = if auto {
+            SubtotalMode::Auto
+        } else {
+            SubtotalMode::None
+        };
+        let cur = &self.wb.pivots[pidx];
+        let cur_ext = if is_row {
+            cur.options.row_ext.get(fi)
+        } else {
+            cur.options.col_ext.get(fi)
+        };
+        let cur_mode = cur_ext
+            .map(AxisFieldExt::effective_subtotal_mode)
+            .unwrap_or(SubtotalMode::Auto);
+        let sub_off = cur.options.subtotal_pos == SubtotalPos::Off;
+        if cur_mode == target_mode && (!auto || !sub_off) {
+            return;
+        }
         self.capture_pivot_undo_before();
         let pid = self.wb.pivots[pidx].id;
-        let zone = if is_row { PivotZone::Row } else { PivotZone::Col };
+        self.wb.pivots[pidx].ensure_ext_synced();
+        let model = &mut self.wb.pivots[pidx];
+        let ext = if is_row {
+            &mut model.options.row_ext[fi]
+        } else {
+            &mut model.options.col_ext[fi]
+        };
+        ext.set_subtotal_mode(target_mode);
+        if auto && model.options.subtotal_pos == SubtotalPos::Off {
+            model.options.subtotal_pos = SubtotalPos::Bottom;
+        }
+        self.recompute_pivot_by_id(
+            pid,
+            if auto {
+                "字段分类汇总设为自动"
+            } else {
+                "关闭字段分类汇总"
+            },
+            true,
+        );
+    }
+
+    /// 切换当前活动轴字段的自定义多函数分类汇总（例如同时显示求和、平均值、最大值）。
+    pub(crate) fn pivot_toggle_subtotal_custom_agg_at_sel(&mut self, agg: Agg) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some((pidx, is_row, fi)) = self.active_axis_field_target() else {
+            return;
+        };
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
+        self.capture_pivot_undo_before();
+        let pid = self.wb.pivots[pidx].id;
+        self.wb.pivots[pidx].ensure_ext_synced();
+        let model = &mut self.wb.pivots[pidx];
+        let sub_off = model.options.subtotal_pos == SubtotalPos::Off;
+        let ext = if is_row {
+            &mut model.options.row_ext[fi]
+        } else {
+            &mut model.options.col_ext[fi]
+        };
+        let mut aggs = match ext.effective_subtotal_mode() {
+            SubtotalMode::Custom(v) if !sub_off => v,
+            _ => Vec::new(),
+        };
+        if aggs.contains(&agg) {
+            aggs.retain(|&x| x != agg);
+        } else {
+            aggs.push(agg);
+        }
+        let next_mode = if aggs.is_empty() {
+            SubtotalMode::None
+        } else {
+            let ordered: Vec<Agg> = Agg::NATIVE
+                .iter()
+                .copied()
+                .filter(|a| aggs.contains(a))
+                .collect();
+            SubtotalMode::Custom(ordered)
+        };
+        let enable_pos = next_mode.is_enabled() && sub_off;
+        ext.set_subtotal_mode(next_mode);
+        if enable_pos {
+            model.options.subtotal_pos = SubtotalPos::Bottom;
+        }
+        self.recompute_pivot_by_id(pid, &format!("自定义分类汇总（{}）", agg.label()), true);
+    }
+
+    pub(crate) fn pivot_remove_active_field(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some(pidx) = self.active_pivot_index() else {
+            return;
+        };
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
+        let (zone, fi) = match self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1) {
+            PivotCellContext::PageFilter { filter_idx }
+                if filter_idx < self.wb.pivots[pidx].spec.filters.len() =>
+            {
+                (PivotZone::Filter, filter_idx)
+            }
+            PivotCellContext::Header {
+                val_idx: Some(vi), ..
+            } if vi < self.wb.pivots[pidx].spec.values.len() => (PivotZone::Value, vi),
+            _ => {
+                let Some((_, is_row, fi)) = self.active_axis_field_target() else {
+                    return;
+                };
+                (if is_row { PivotZone::Row } else { PivotZone::Col }, fi)
+            }
+        };
+        self.capture_pivot_undo_before();
+        let pid = self.wb.pivots[pidx].id;
         remove_from_zone(&mut self.wb.pivots[pidx], zone, fi);
         self.recompute_pivot_by_id(pid, "从透视表删除字段", true);
+    }
+
+    /// 移动当前选中的透视表字段（表头/页筛选/值标题/`Σ 值`）：
+    /// `-2` 移至开头, `-1` 上移, `1` 下移, `2` 移至末尾,
+    /// `10` 移动到「行」, `11` 移动到「列」, `12` 移动到「筛选器」, `13` 移动到「值」。
+    pub(crate) fn pivot_move_active_field(&mut self, op: i8) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some(pidx) = self.active_pivot_index() else {
+            return;
+        };
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
+        let model = &self.wb.pivots[pidx];
+        let Some(src_si) = self.source_sheet_index_of(model) else {
+            return;
+        };
+        let (payload, cur_zone, cur_idx, cur_len) =
+            match self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1) {
+                PivotCellContext::PageFilter { filter_idx }
+                    if filter_idx < model.spec.filters.len() =>
+                {
+                    let col = model.spec.filters[filter_idx].col;
+                    let lbl = self.field_header_name(model, col);
+                    (
+                        PivotDragPayload {
+                            source: PivotDragSource::Zone(PivotZone::Filter, filter_idx),
+                            col,
+                            label: lbl,
+                        },
+                        PivotZone::Filter,
+                        filter_idx,
+                        model.spec.filters.len(),
+                    )
+                }
+                PivotCellContext::Header {
+                    is_data_caption: true,
+                    ..
+                } => {
+                    let cur_z = if model.options.values_axis == ValuesAxis::Row {
+                        PivotZone::Row
+                    } else {
+                        PivotZone::Col
+                    };
+                    (
+                        PivotDragPayload {
+                            source: PivotDragSource::ValuesVirtual,
+                            col: u32::MAX,
+                            label: model.options.data_caption.clone(),
+                        },
+                        cur_z,
+                        0,
+                        1,
+                    )
+                }
+                PivotCellContext::Header {
+                    val_idx: Some(vi), ..
+                } if vi < model.spec.values.len() => {
+                    let col = model.spec.values[vi].col;
+                    let lbl = self.field_header_name(model, col);
+                    (
+                        PivotDragPayload {
+                            source: PivotDragSource::Zone(PivotZone::Value, vi),
+                            col,
+                            label: lbl,
+                        },
+                        PivotZone::Value,
+                        vi,
+                        model.spec.values.len(),
+                    )
+                }
+                _ => {
+                    let Some((_, is_row, fi)) = self.active_axis_field_target() else {
+                        return;
+                    };
+                    let (zone, fields) = if is_row {
+                        (PivotZone::Row, &model.spec.rows)
+                    } else {
+                        (PivotZone::Col, &model.spec.cols)
+                    };
+                    let Some(f) = fields.get(fi) else {
+                        return;
+                    };
+                    let lbl = self.field_header_name(model, f.col);
+                    (
+                        PivotDragPayload {
+                            source: PivotDragSource::Zone(zone, fi),
+                            col: f.col,
+                            label: lbl,
+                        },
+                        zone,
+                        fi,
+                        fields.len(),
+                    )
+                }
+            };
+
+        let (target_zone, slot) = match op {
+            -2 => (cur_zone, Some(0)),
+            -1 => {
+                if cur_idx == 0 {
+                    return;
+                }
+                (cur_zone, Some(cur_idx - 1))
+            }
+            1 => {
+                if cur_idx + 1 >= cur_len {
+                    return;
+                }
+                (cur_zone, Some(cur_idx + 2))
+            }
+            2 => {
+                if cur_idx + 1 >= cur_len {
+                    return;
+                }
+                (cur_zone, Some(cur_len))
+            }
+            10 => (PivotZone::Row, None),
+            11 => (PivotZone::Col, None),
+            12 => (PivotZone::Filter, None),
+            13 => (PivotZone::Value, None),
+            _ => return,
+        };
+        let mut edited = Self::clone_pivot_light(&self.wb.pivots[pidx]);
+        let changed = sheetcore::formula::with_date_system(self.wb.date_system, || {
+            apply_field_drop(
+                &mut edited,
+                &payload,
+                target_zone,
+                slot,
+                self.wb.sheet(src_si),
+                &self.wb.styles,
+            )
+        });
+        if !changed {
+            return;
+        }
+        let pid = self.wb.pivots[pidx].id;
+        self.capture_pivot_undo_before();
+        let meta = std::mem::take(&mut self.wb.pivots[pidx].last_meta);
+        edited.last_meta = meta;
+        self.wb.pivots[pidx] = edited;
+        self.recompute_pivot_by_id(pid, &format!("移动字段「{}」", payload.label), true);
     }
 
     pub(crate) fn pivot_remove_grand_total_at_sel(&mut self) {
@@ -994,9 +2075,48 @@ impl SheetApp {
         if self.edit_blocked() {
             return;
         }
+        let Some(pidx) = self.active_pivot_index() else {
+            return;
+        };
+        if self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
+        if let PivotCellContext::PageFilter { filter_idx } =
+            self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1)
+        {
+            if self.wb.pivots[pidx]
+                .spec
+                .filters
+                .get(filter_idx)
+                .is_none_or(|f| f.keep.is_empty())
+            {
+                return;
+            }
+            self.capture_pivot_undo_before();
+            let pid = self.wb.pivots[pidx].id;
+            self.wb.pivots[pidx].spec.filters[filter_idx].keep.clear();
+            self.recompute_pivot_by_id(pid, "清除页筛选条件", true);
+            return;
+        }
         let Some((pidx, is_row, fi)) = self.active_axis_field_target() else {
             return;
         };
+        let cur_filtered = if is_row {
+            self.wb.pivots[pidx]
+                .options
+                .row_ext
+                .get(fi)
+                .is_some_and(AxisFieldExt::is_filtered)
+        } else {
+            self.wb.pivots[pidx]
+                .options
+                .col_ext
+                .get(fi)
+                .is_some_and(AxisFieldExt::is_filtered)
+        };
+        if !cur_filtered {
+            return;
+        }
         self.capture_pivot_undo_before();
         let pid = self.wb.pivots[pidx].id;
         self.wb.pivots[pidx].ensure_ext_synced();
@@ -1063,58 +2183,61 @@ impl SheetApp {
         let Some(pidx) = self.active_pivot_index() else {
             return;
         };
-        let PivotCellContext::AxisLabel {
-            is_row,
-            field_idx,
-            path,
-            ..
-        } = self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1)
-        else {
+        if self.pivot_fields_edit_blocked(pidx) {
             return;
-        };
+        }
         let pid = self.wb.pivots[pidx].id;
+        let (is_row, field_idx, path) =
+            match self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1) {
+                PivotCellContext::AxisLabel {
+                    is_row,
+                    field_idx,
+                    path,
+                    ..
+                } => (is_row, field_idx, path),
+                PivotCellContext::Header {
+                    is_row: Some(is_row),
+                    field_idx: Some(field_idx),
+                    ..
+                } if entire_field => (is_row, field_idx, Vec::new()),
+                _ => return,
+            };
+        if entire_field {
+            self.pivot_expand_or_collapse_field_by_id(pid, is_row, field_idx, collapse);
+            return;
+        }
         let axis_len = if is_row {
             self.wb.pivots[pidx].spec.rows.len()
         } else {
             self.wb.pivots[pidx].spec.cols.len()
         };
         if field_idx + 1 >= axis_len {
-            self.status = "最内层字段没有可展开或折叠的下级项".into();
+            self.status = crate::i18n::pick(
+                "最内层字段没有可展开或折叠的下级项",
+                "Innermost field has no child items to expand or collapse",
+            )
+            .into();
             return;
         }
-        self.capture_pivot_undo_before();
-        self.wb.pivots[pidx].ensure_ext_synced();
-        if entire_field {
-            let model_clone = self.wb.pivots[pidx].clone();
-            let col = if is_row {
-                model_clone.spec.rows[field_idx].col
+        if !path.is_empty() {
+            let cur = &self.wb.pivots[pidx];
+            let (cur_exts, cur_paths) = if is_row {
+                (&cur.options.row_ext, &cur.options.collapsed_rows)
             } else {
-                model_clone.spec.cols[field_idx].col
+                (&cur.options.col_ext, &cur.options.collapsed_cols)
             };
-            let grp = if is_row {
-                model_clone.spec.rows[field_idx].group.clone()
-            } else {
-                model_clone.spec.cols[field_idx].group.clone()
-            };
-            let items = self.distinct_items_for_col(&model_clone, col, &grp);
-            let model = &mut self.wb.pivots[pidx];
-            let (exts, paths) = if is_row {
-                (&mut model.options.row_ext, &mut model.options.collapsed_rows)
-            } else {
-                (&mut model.options.col_ext, &mut model.options.collapsed_cols)
-            };
-            if collapse {
-                exts[field_idx].collapsed_items = items.into_iter().map(|i| i.key).collect();
-            } else {
-                exts[field_idx].collapsed_items.clear();
-                paths.retain(|p| p.len() != field_idx + 1);
+            let in_paths = cur_paths.contains(&path);
+            let in_items = path.last().is_some_and(|last| {
+                cur_exts
+                    .get(field_idx)
+                    .is_some_and(|e| e.collapsed_items.iter().any(|k| member_matches(k, last)))
+            });
+            let currently_collapsed = in_paths || in_items;
+            if collapse == currently_collapsed {
+                return;
             }
-            self.recompute_pivot_by_id(
-                pid,
-                if collapse { "折叠整个字段" } else { "展开整个字段" },
-                true,
-            );
-        } else if !path.is_empty() {
+            self.capture_pivot_undo_before();
+            self.wb.pivots[pidx].ensure_ext_synced();
             let model = &mut self.wb.pivots[pidx];
             let (exts, paths) = if is_row {
                 (&mut model.options.row_ext, &mut model.options.collapsed_rows)
@@ -1135,6 +2258,17 @@ impl SheetApp {
             }
             self.recompute_pivot_by_id(pid, if collapse { "折叠项" } else { "展开项" }, true);
         }
+    }
+
+    pub(crate) fn pivot_expand_to_level_at_sel(&mut self, is_row: bool, target_depth: usize) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some(pidx) = self.active_pivot_index() else {
+            return;
+        };
+        let pid = self.wb.pivots[pidx].id;
+        self.pivot_expand_to_level_by_id(pid, is_row, target_depth);
     }
 
     /// 手动移动行/列字段中的单个项目（-2 移至开头, -1 上移, 1 下移, 2 移至末尾）
