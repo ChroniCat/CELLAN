@@ -392,26 +392,7 @@ fn resolved_rich_run(
     run: &crate::richtext::RichRun,
     style: &crate::style::CellStyle,
 ) -> crate::richtext::RichRun {
-    let mut out = run.clone();
-    if run.is_plain() {
-        // OOXML omits <rPr> on a run that inherits the cell's base font; WPS
-        // materializes those inherited attributes on .xlsx -> .et -> .xlsx roundtrips.
-        out.bold = style.bold;
-        out.italic = style.italic;
-        out.underline = style.underline || style.double_underline || style.accounting_underline;
-        out.strikethrough = style.strikethrough;
-        out.vert_align = style.vert_align;
-    }
-    if out.color.is_none() {
-        out.color = Some(style.color);
-    }
-    if out.size.is_none() {
-        out.size = Some(style.size);
-    }
-    if out.font.is_none() {
-        out.font = Some(style.font.clone());
-    }
-    out
+    crate::richtext::resolved_run(run, style)
 }
 
 fn equivalent_rich_maps(

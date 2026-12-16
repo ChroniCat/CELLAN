@@ -2246,8 +2246,14 @@ impl SheetApp {
             anchor.y.clamp(screen.top() + 6.0, (screen.bottom() - 320.0).max(6.0)),
         );
 
+        let inline_font_edit = for_font && self.is_inline_rich_editing();
         let cur_rgb = if for_font {
-            Some(self.current_style().color)
+            if inline_font_edit {
+                let (ist, mixed) = self.ribbon_font_style_and_mixed();
+                (!mixed.color).then_some(ist.color)
+            } else {
+                Some(self.current_style().color)
+            }
         } else {
             self.current_style().fill
         };
@@ -2352,9 +2358,17 @@ impl SheetApp {
         if check_outside_dismiss(ctx, pass_id, &[area_resp.response.rect]) {
             clear_live_style_preview(ctx);
             self.chrome.color_popup = None;
+            if inline_font_edit {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                });
+                self.restore_editor_focus_after_popup();
+            }
             return;
         }
-        sync_color_palette_live_preview(ctx, for_font, hovered_color);
+        if !inline_font_edit {
+            sync_color_palette_live_preview(ctx, for_font, hovered_color);
+        }
     }
 
     /// 带显式 Win11 Mica 半透明开关的顶栏绘制入口（供 `frame_pipeline.rs` 直连；
@@ -4112,7 +4126,24 @@ impl SheetApp {
 
 impl crate::ribbon::ui::CompactRibbonHost for SheetApp {
     fn compact_current_style(&self) -> sheetcore::style::CellStyle {
+        if self.is_inline_rich_editing() {
+            return self.ribbon_font_style_and_mixed().0;
+        }
         self.current_style()
+    }
+
+    fn compact_font_size_mixed(&self) -> (bool, bool) {
+        if self.is_inline_rich_editing() {
+            let (_, m) = self.ribbon_font_style_and_mixed();
+            return (m.font, m.size);
+        }
+        (false, false)
+    }
+
+    fn compact_restore_editor_focus(&mut self) {
+        if self.is_inline_rich_editing() {
+            self.restore_editor_focus_after_popup();
+        }
     }
 
     fn compact_ctl_state(
@@ -4167,10 +4198,16 @@ impl crate::ribbon::ui::CompactRibbonHost for SheetApp {
     }
 
     fn compact_set_font(&mut self, font: String) {
+        if self.apply_inline_font_name(font.clone()) {
+            return;
+        }
         self.apply_style(move |s| s.font = font.clone());
     }
 
     fn compact_set_font_size(&mut self, size: f32) {
+        if self.apply_inline_font_size(size) {
+            return;
+        }
         self.apply_style(move |s| s.size = size);
     }
 }

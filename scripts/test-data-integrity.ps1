@@ -436,7 +436,8 @@ try {
         "pic::tests::media_zip_source_batches_plain_and_encrypted_ole_with_bounds",
         "cell_shift_patch::overlay::pivot_overlay_tests::gen9_lightweight_media_manifest_handles_1024_pics_over_24mb_dispimg_and_save_guard",
         "cell_shift_patch::overlay::pivot_overlay_tests::gen9_deferred_overlay_shared_drive_zero_dirty_and_hydrate_manifest_flow",
-        "cell_shift_patch::overlay::pivot_overlay_tests::gen9_manifest_finalization_is_idempotent_and_never_resurrects_oversized_in_memory_part")
+        "cell_shift_patch::overlay::pivot_overlay_tests::gen9_manifest_finalization_is_idempotent_and_never_resurrects_oversized_in_memory_part",
+        "richtext::tests::resolved_run_and_base_run_preserve_partial_unbold_and_mixed_fonts_across_xlsx_roundtrip")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",
@@ -1525,7 +1526,12 @@ try {
         "collaboration::collab_media_room_tests::collab_media_dispimg_viewport_invalidation_notice_isolation_and_failed_save_guard",
         "document_tests::sharing_fixes_tests::guest_delegated_save_everyday_edits_undo_redo_and_xlsx_roundtrip",
         "document_tests::sharing_fixes_tests::guest_delegated_save_large_multiframe_outbox_drain_and_immediate_ctrl_s",
-        "document_tests::sharing_fixes_tests::guest_delegated_save_m10_negative_guards_unsynced_local_and_stale_receipts")
+        "document_tests::sharing_fixes_tests::guest_delegated_save_m10_negative_guards_unsynced_local_and_stale_receipts",
+        "edit_regression_tests::in_cell_ribbon_font_size_color_and_style_edits_only_selected_text_never_unifies_cell",
+        "edit_regression_tests::in_cell_typing_style_and_formula_bar_partial_format_keep_distinct_runs",
+        "edit_regression_tests::styled_cell_partial_override_multiline_render_and_ctrl1_font_dialog",
+        "edit_regression_tests::in_cell_rich_edit_protection_rejection_and_rich_dialog_font_size_selection",
+        "data_reorder::cell_shift_room_tests::in_cell_rich_edit_collab_tcp_sync_preserves_multi_font_runs")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

@@ -3,7 +3,7 @@
 mod geometry;
 mod frozen;
 mod retained;
-pub(crate) use retained::{CellRenderCtx, has_filter_button_at};
+pub(crate) use retained::{CellRenderCtx, has_filter_button_at, resolve_cell_text_color};
 #[allow(unused_imports)]
 pub(crate) use retained::{density_row_scale, effective_grid_palette};
 use cells::effective_borders;
