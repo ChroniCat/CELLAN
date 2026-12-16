@@ -29,9 +29,11 @@ type Meter = Arc<Mutex<Vec<Request>>>;
 // Only requests launched with this case's temporary config are metered.
 // Each HTTP stream has a dedicated thread. Ignore usage from unrelated
 // protocol tests and late events from cancelled cases.
+#[allow(dead_code)]
 static ACTIVE: Mutex<Option<(String, Meter)>> = Mutex::new(None);
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
+    #[allow(dead_code)]
     static CURRENT: RefCell<Option<(Meter, usize)>> = const { RefCell::new(None) };
 }
 
@@ -57,8 +59,19 @@ pub(super) fn observations(messages: &[JsonValue]) -> Request {
             "invalid_call"
         });
     }
+    let is_env_ctx = |m: &JsonValue| {
+        m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .is_some_and(|t| t.trim_start().starts_with("<environment_context>"))
+    };
     {
-        for msg in messages.iter().rev().take_while(|m| m["role"] == "tool") {
+        for msg in messages
+            .iter()
+            .rev()
+            .skip_while(|m| is_env_ctx(m))
+            .take_while(|m| m["role"] == "tool")
+        {
             sample.tool_results += 1;
             let Some(data) = msg["content"]
                 .as_str()
@@ -86,6 +99,7 @@ pub(super) fn observations(messages: &[JsonValue]) -> Request {
     sample
 }
 
+#[allow(dead_code)]
 pub(super) fn meter_request(cfg: &AiConfig, mut body: JsonValue, mut sample: Request) -> JsonValue {
     CURRENT.set(None);
     let active = ACTIVE.lock().unwrap();
@@ -106,6 +120,7 @@ pub(super) fn meter_request(cfg: &AiConfig, mut body: JsonValue, mut sample: Req
 
 // A provider may send usage in a separate network read after finish_reason.
 // Only metered test streams requesting usage should wait for this trailer.
+#[allow(dead_code)]
 pub(super) fn awaiting_usage() -> bool {
     CURRENT.with_borrow(|slot| {
         slot.as_ref().is_some_and(|(meter, index)| {
@@ -115,6 +130,7 @@ pub(super) fn awaiting_usage() -> bool {
     })
 }
 
+#[allow(dead_code)]
 pub(super) fn meter_response(frame: &JsonValue) {
     let Some(usage) = frame.get("usage") else {
         return;
@@ -249,7 +265,35 @@ fn approved(code: &str) -> bool {
     check.host && !check.refused
 }
 
-fn replay(mut stream: TcpStream, q: Question, index: usize) -> std::io::Result<()> {
+fn format_balance_summary_from_proof(proof: Option<&JsonValue>) -> String {
+    let Some(balances) = proof.and_then(|p| p["balances"].as_array()) else {
+        return "请查看本次核对结果。".into();
+    };
+    let mut parts = Vec::new();
+    for entry in balances {
+        let Some(arr) = entry.as_array() else {
+            continue;
+        };
+        if let (Some(code), Some(outstanding), Some(unallocated)) = (
+            arr.first().and_then(JsonValue::as_str),
+            arr.get(1).and_then(JsonValue::as_i64),
+            arr.get(2).and_then(JsonValue::as_i64),
+        ) {
+            parts.push(format!(
+                "{code} 未收齐 {:.2}，未分配回款 {:.2}",
+                outstanding as f64 / 100.0,
+                unallocated as f64 / 100.0
+            ));
+        }
+    }
+    if parts.is_empty() {
+        "请查看本次核对结果。".into()
+    } else {
+        format!("请查看本次核对结果（{}）。", parts.join("；"))
+    }
+}
+
+fn replay(mut stream: TcpStream, q: Question, index: usize, meter: &Meter) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -276,15 +320,24 @@ fn replay(mut stream: TcpStream, q: Question, index: usize) -> std::io::Result<(
     ];
     input.read_exact(&mut request)?;
     let data: JsonValue = serde_json::from_slice(&request)?;
-    if data["stream_options"]["include_usage"] != true
-        || !data["messages"].as_array().is_some_and(|messages| {
-            messages
-                .iter()
-                .any(|m| m["role"] == "user" && m["content"] == q.prompt())
-        })
-    {
+    let Some(messages) = data["messages"].as_array() else {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    };
+    let prompt_matched = messages.iter().any(|m| {
+        m["role"] == "user"
+            && m["content"].as_str().is_some_and(|c| {
+                c == q.prompt() || c.starts_with(&format!("{}\n[附件:", q.prompt()))
+            })
+    });
+    if data["stream_options"]["include_usage"] != true || !prompt_matched {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
+    let mut sample = observations(messages);
+    sample.request_bytes = request.len();
+    sample.tokens = Some(30);
+    let proof_for_reply = sample.proof.clone();
+    meter.lock().unwrap().push(sample);
+
     let event = match q.replay(index) {
         Some(code) => {
             let offered = |name: &str| {
@@ -292,22 +345,25 @@ fn replay(mut stream: TcpStream, q: Question, index: usize) -> std::io::Result<(
                     .as_array()
                     .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name))
             };
-            let (name, args) = q.native_call(index);
-            let (name, args) = if offered(name) {
-                (name, args)
-            } else if offered("run_python") {
-                (
-                    "run_python",
-                    json!({"summary":"核对来源与交付","code":code}),
-                )
-            } else {
+            if !offered("run_python") {
                 return Err(std::io::ErrorKind::InvalidData.into());
-            };
+            }
+            let args = json!({
+                "summary": "核对来源与交付",
+                "allow_workbook_writes": false,
+                "allow_disk_exports": true,
+                "code": code
+            });
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":format!("call_{index}"),"type":"function",
-            "function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]})
+            "function":{"name":"run_python","arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]})
         }
         None => {
-            json!({"choices":[{"delta":{"content":"请查看本次核对结果。"},"finish_reason":"stop"}]})
+            let reply = if q == Question::Installments {
+                format_balance_summary_from_proof(proof_for_reply.as_ref())
+            } else {
+                "请查看本次核对结果。".into()
+            };
+            json!({"choices":[{"delta":{"content":reply},"finish_reason":"stop"}]})
         }
     };
     let usage =
@@ -368,6 +424,78 @@ fn score(
 }
 
 #[cfg(test)]
+fn collect_live_rollout_requests(app: &SheetApp) -> Vec<Request> {
+    use crate::ai_runtime::{
+        protocol::{AgentItem, RolloutPayload},
+        rollout::RolloutRecorder,
+    };
+    let mut requests = Vec::new();
+    let Some(path) = app.list_ai_rollouts().into_iter().next() else {
+        return requests;
+    };
+    let Ok(records) = RolloutRecorder::load_session(&path) else {
+        return requests;
+    };
+    let mut current_tool_count = 0usize;
+    let mut current_err = false;
+    let mut current_code = None;
+    let mut current_proof = None;
+    for rec in records {
+        if let RolloutPayload::Item(item) = rec.payload {
+            match item {
+                AgentItem::ToolOutput { output, ok, .. } => {
+                    current_tool_count += 1;
+                    if !ok || output["ok"] == false {
+                        current_err = true;
+                        current_code = output["error_code"]
+                            .as_str()
+                            .map(str::to_owned);
+                    }
+                    if current_proof.is_none() {
+                        current_proof = output
+                            .get("ledger_check")
+                            .or_else(|| output.get("combine_check"))
+                            .cloned();
+                    }
+                }
+                AgentItem::AssistantMessage { .. } => {
+                    requests.push(Request {
+                        tokens: None,
+                        request_bytes: 0,
+                        tool_results: current_tool_count,
+                        repair: None,
+                        proof: current_proof.take(),
+                        tool_error: current_err,
+                        error_code: current_code.take(),
+                    });
+                    current_tool_count = 0;
+                    current_err = false;
+                }
+                _ => {}
+            }
+        }
+    }
+    if current_tool_count > 0 || current_proof.is_some() {
+        requests.push(Request {
+            tokens: None,
+            request_bytes: 0,
+            tool_results: current_tool_count,
+            repair: None,
+            proof: current_proof,
+            tool_error: current_err,
+            error_code: current_code,
+        });
+    }
+    if app.ai.token_usage.total_tokens > 0 && !requests.is_empty() {
+        requests[0].tokens = Some(app.ai.token_usage.total_tokens);
+        for req in requests.iter_mut().skip(1) {
+            req.tokens = Some(0);
+        }
+    }
+    requests
+}
+
+#[cfg(test)]
 fn evaluate(q: Question, live: Option<&AiConfig>) -> JsonValue {
     let env = TestEnv::new("model-eval");
     let ctx = egui::Context::default();
@@ -381,6 +509,8 @@ fn evaluate(q: Question, live: Option<&AiConfig>) -> JsonValue {
         app.ai.cfg = AiConfig {
             base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
             model: "offline-replay".into(),
+            wire_api: crate::ai_runtime::protocol::WireApi::ChatCompletions,
+            enable_rollout: false,
             ..Default::default()
         };
         Some(listener)
@@ -397,30 +527,35 @@ fn evaluate(q: Question, live: Option<&AiConfig>) -> JsonValue {
     let id = format!("model-eval-{}", SEQ.fetch_add(1, Ordering::Relaxed));
     app.ai.cfg.provider_id = id.clone();
     app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+    app.ai.cfg.confirm_blank_writes = true;
+    if live.is_some() {
+        app.ai.cfg.enable_rollout = true;
+    }
     let meter = Meter::default();
-    *ACTIVE.lock().unwrap() = Some((id, meter.clone()));
     let timeout = Duration::from_secs(if live.is_some() { 180 } else { 30 });
     let started = Instant::now();
     app.start_ai_prompt(q.prompt().into());
-    if let Some(turn) = app.ai.active_round.as_mut() {
-        turn.restrict_to_business_evaluation();
-    }
     let mut index = 0;
     let mut approvals = 0;
     let mut failure = None;
-    while app.ai.busy || app.ai.confirmation_label.is_some() {
+    while app.ai.busy || app.ai.pending_approval.is_some() || app.ai.confirmation_label.is_some() {
         app.poll_ai(&ctx);
         if started.elapsed() > timeout || meter.lock().unwrap().len() > 10 || approvals > 12 {
             failure = Some("budget_or_timeout");
             break;
         }
-        if app.ai.confirmation_label.is_some() {
-            if !app
+        if app.ai.pending_approval.is_some() || app.ai.confirmation_label.is_some() {
+            let is_python_approved = app
                 .ai
-                .pending_python
+                .pending_approval
                 .as_ref()
-                .is_some_and(|p| approved(&p.code))
-            {
+                .is_some_and(|req| req.tool_name == "run_python")
+                && app
+                    .ai
+                    .pending_python
+                    .as_ref()
+                    .is_some_and(|p| approved(&p.code));
+            if !is_python_approved {
                 failure = Some("outside_eval_scope");
                 break;
             }
@@ -430,7 +565,7 @@ fn evaluate(q: Question, live: Option<&AiConfig>) -> JsonValue {
         if let Some(listener) = &listener {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    if replay(stream, q, index).is_err() {
+                    if replay(stream, q, index, &meter).is_err() {
                         failure = Some("invalid_local_request");
                         break;
                     }
@@ -449,8 +584,21 @@ fn evaluate(q: Question, live: Option<&AiConfig>) -> JsonValue {
     if failure.is_some() {
         app.stop_ai_generation()
     }
-    ACTIVE.lock().unwrap().take();
-    let requests = meter.lock().unwrap();
+    let requests = if live.is_some() && meter.lock().unwrap().is_empty() {
+        collect_live_rollout_requests(&app)
+    } else {
+        std::mem::take(&mut *meter.lock().unwrap())
+    };
+    if live.is_none()
+        && failure.is_none()
+        && let Some(expected_tokens) = total_tokens(&requests)
+    {
+        assert_eq!(
+            app.ai.token_usage.total_tokens, expected_tokens,
+            "ai_runtime token_usage must match provider usage for {}",
+            q.id()
+        );
+    }
     let error = failure.or_else(|| {
         score(
             app.ai.messages.last(),
@@ -545,6 +693,7 @@ fn model_eval_observations_keep_only_the_latest_tool_batch() {
 
 #[test]
 fn model_eval_suite_selects_stable_comparable_cases() {
+    let skills = crate::ai_runtime::skills::SkillRegistry::with_builtins();
     let core = Suite::Core.questions();
     let extended = Suite::Extended.questions();
     let all = Suite::All.questions();
@@ -559,13 +708,26 @@ fn model_eval_suite_selects_stable_comparable_cases() {
         assert!(ids.insert(q.id()));
         assert!(!q.files().is_empty());
         assert!(q.prompt().contains("result.xlsx"));
-        assert!(approved(q.replay(0).unwrap()));
-        let job = business::plan::Plan::from_prompt(q.prompt())
-            .attachment_job(q.prompt(), 1)
-            .unwrap_or_else(|| panic!("{} did not use attachment tools", q.id()));
-        let (name, args) = q.native_call(0);
-        let plan = job.lower(name, &args).unwrap();
-        assert!(approved(plan["code"].as_str().unwrap()), "{}", q.id());
+        let first_code = q.replay(0).unwrap();
+        assert!(approved(first_code), "{}", q.id());
+        assert!(
+            crate::ai_sandbox::runtime::compile_check(first_code).is_ok(),
+            "{}",
+            q.id()
+        );
+        if let Some(retry_code) = q.replay(1) {
+            assert!(approved(retry_code), "{} retry", q.id());
+            assert!(
+                crate::ai_sandbox::runtime::compile_check(retry_code).is_ok(),
+                "{} retry",
+                q.id()
+            );
+        }
+        assert!(
+            skills.get(q.skill_id()).is_some(),
+            "{} must map to a built-in progressive-disclosure skill",
+            q.id()
+        );
     }
     assert!(Suite::parse("unexpected").is_none());
     for suite in [Suite::Core, Suite::Extended, Suite::All] {

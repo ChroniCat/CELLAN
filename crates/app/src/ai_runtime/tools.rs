@@ -1627,9 +1627,6 @@ impl ToolRuntime for RunPythonTool {
 
         let req = Self::parse_request(&invocation.arguments, ctx)?;
 
-        // Always run side-effect-free preflight before prompting the user.
-        backend.preflight(&req.code)?;
-
         // Real structural export policy check (never fragile substring matching).
         if req.allow_disk_exports && ctx.output_dir.is_none() {
             return Ok(ApprovalRequirement::Forbidden {
@@ -1637,6 +1634,19 @@ impl ToolRuntime for RunPythonTool {
                     .to_owned(),
             });
         }
+
+        // Always run side-effect-free contextual preflight (syntax, imports, host-call
+        // coordinates/kwargs, sheet names, mounted files, slice bounds) before prompting.
+        let sheet_names: Vec<String> = match ctx.host.environment_snapshot() {
+            Ok(env) if !env.sheet_metas.is_empty() => env
+                .sheet_metas
+                .into_iter()
+                .map(|m| m.name)
+                .collect(),
+            Ok(env) if !env.active_sheet_name.is_empty() => vec![env.active_sheet_name],
+            _ => Vec::new(),
+        };
+        backend.preflight_with_context(&req, &sheet_names, ctx.cancel)?;
 
         let risk = if req.backend == SandboxBackendKind::OsPython || req.allow_disk_exports {
             RiskLevel::DestructiveOrExternal
@@ -1747,44 +1757,55 @@ impl ToolRuntime for RunPythonTool {
         let mut mutated_workbook = false;
         let mut commit_json = JsonValue::Null;
 
-        if outcome.ok
-            && let Some(staged_patch) = outcome.staged_patch
-        {
-            let initial_receipt =
-                ctx.host
-                    .commit_staged_sandbox_patch(staged_patch, expected_rev, ctx.cancel)?;
-            match settle_room_receipt(initial_receipt, ctx)? {
-                Ok(receipt) => {
-                    undo_ids = receipt.undo_ids.clone();
-                    mutated_workbook = receipt.mutated_workbook;
-                    commit_json = json!({
-                        "summary": receipt.summary,
-                        "mutated_workbook": receipt.mutated_workbook,
-                        "active_sheet": receipt.active_sheet,
-                        "revision_after": receipt.revision_after,
-                        "stats": receipt.stats,
-                        "collab": receipt.collab,
-                        "undo_ids": receipt.undo_ids,
-                    });
-                }
-                Err(reason) => {
-                    return Ok(ToolExecutionResult {
-                        ok: false,
-                        output: json!({
-                            "ok": false,
-                            "error_code": "room_rejected",
-                            "error": reason,
-                            "exported_files": outcome.exported_files,
-                            "session_reset": outcome.session_reset,
-                        }),
-                        summary: format!("协作房间拒绝提交 Python 暂存修改：{reason}"),
-                        undo_ids: Vec::new(),
-                        exported_files: outcome.exported_files,
-                        mutated_workbook: false,
-                        warnings: Vec::new(),
-                    });
+        match (outcome.ok, outcome.staged_patch) {
+            (true, Some(staged_patch)) => {
+                let initial_receipt =
+                    ctx.host
+                        .commit_staged_sandbox_patch(staged_patch, expected_rev, ctx.cancel)?;
+                match settle_room_receipt(initial_receipt, ctx)? {
+                    Ok(receipt) => {
+                        undo_ids = receipt.undo_ids.clone();
+                        mutated_workbook = receipt.mutated_workbook;
+                        commit_json = json!({
+                            "summary": receipt.summary,
+                            "mutated_workbook": receipt.mutated_workbook,
+                            "active_sheet": receipt.active_sheet,
+                            "revision_after": receipt.revision_after,
+                            "stats": receipt.stats,
+                            "collab": receipt.collab,
+                            "undo_ids": receipt.undo_ids,
+                        });
+                    }
+                    Err(reason) => {
+                        return Ok(ToolExecutionResult {
+                            ok: false,
+                            output: json!({
+                                "ok": false,
+                                "error_code": "room_rejected",
+                                "error": reason,
+                                "exported_files": outcome.exported_files,
+                                "session_reset": outcome.session_reset,
+                            }),
+                            summary: format!("协作房间拒绝提交 Python 暂存修改：{reason}"),
+                            undo_ids: Vec::new(),
+                            exported_files: outcome.exported_files,
+                            mutated_workbook: false,
+                            warnings: Vec::new(),
+                        });
+                    }
                 }
             }
+            (_, None) => {
+                if let Some(ids) = outcome
+                    .extra_metadata
+                    .get("committed_undo_ids")
+                    .and_then(JsonValue::as_array)
+                {
+                    undo_ids = ids.iter().filter_map(JsonValue::as_u64).collect();
+                    mutated_workbook = !undo_ids.is_empty();
+                }
+            }
+            (false, Some(_)) => {}
         }
 
         let summary = if outcome.ok {
@@ -1802,7 +1823,8 @@ impl ToolRuntime for RunPythonTool {
                 .and_then(crate::ai_agent::sandbox_error_steering_hint)
                 .map(str::to_owned)
         });
-        let output = json!({
+        let mut warnings = Vec::new();
+        let mut output = json!({
             "ok": outcome.ok,
             "value": outcome.value,
             "stdout": outcome.stdout,
@@ -1818,6 +1840,42 @@ impl ToolRuntime for RunPythonTool {
             "commit": commit_json,
             "extra_metadata": outcome.extra_metadata,
         });
+        if let Some(obj) = output.as_object_mut() {
+            for key in [
+                "stats",
+                "business_check",
+                "ledger_check",
+                "combine_check",
+                "file_check",
+            ] {
+                if let Some(val) = outcome.extra_metadata.get(key)
+                    && !val.is_null()
+                {
+                    obj.insert(key.to_owned(), val.clone());
+                }
+            }
+            if outcome
+                .extra_metadata
+                .get("business_check")
+                .and_then(|v| v.get("stale"))
+                .and_then(JsonValue::as_bool)
+                == Some(true)
+            {
+                obj.insert(
+                    "business_hint".to_owned(),
+                    json!("核对后工作簿有修改，原结论只适用于写入前，请重算后重新核对"),
+                );
+            }
+            if let Some(warn) = outcome
+                .extra_metadata
+                .get("list_files_warning")
+                .and_then(JsonValue::as_str)
+                && !warn.is_empty()
+            {
+                warnings.push(warn.to_owned());
+                obj.insert("warnings".to_owned(), json!([warn]));
+            }
+        }
 
         Ok(ToolExecutionResult {
             ok: outcome.ok,
@@ -1826,7 +1884,7 @@ impl ToolRuntime for RunPythonTool {
             undo_ids,
             exported_files: outcome.exported_files,
             mutated_workbook,
-            warnings: Vec::new(),
+            warnings,
         })
     }
 }
@@ -3582,5 +3640,169 @@ mod tests {
             &committed[1].ops[0],
             PatchOp::DataOperation { range, .. } if range == "A1:C10"
         ));
+    }
+
+    #[test]
+    fn run_python_lifts_checks_stats_and_harvests_sliced_committed_undo_ids() {
+        struct ReceiptCodeBackend {
+            ok: bool,
+            extra_metadata: JsonValue,
+        }
+
+        impl CodeExecutionBackend for ReceiptCodeBackend {
+            fn kind(&self) -> SandboxBackendKind {
+                SandboxBackendKind::Monty
+            }
+
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            fn capabilities_summary(&self) -> String {
+                "receipt-mock".to_owned()
+            }
+
+            fn preflight(&self, _code: &str) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn reset_session(&self) {}
+
+            fn execute(
+                &self,
+                _req: CodeExecRequest,
+                _host: &dyn WorkbookHostPort,
+                _cancel: &CancelToken,
+                _on_progress: &mut dyn FnMut(SandboxProgressEvent),
+            ) -> Result<CodeExecOutcome, String> {
+                Ok(CodeExecOutcome {
+                    ok: self.ok,
+                    value: json!({"done": self.ok}),
+                    stdout: String::new(),
+                    error: if self.ok {
+                        None
+                    } else {
+                        Some("partial failure".to_owned())
+                    },
+                    error_code: if self.ok {
+                        None
+                    } else {
+                        Some("file_mismatch".to_owned())
+                    },
+                    steering_hint: None,
+                    elapsed_ms: 12,
+                    host_elapsed_ms: 4,
+                    session_reset: true,
+                    staged_patch: None,
+                    exported_files: Vec::new(),
+                    slice_report: Some(json!({"completed": 2, "total": 2})),
+                    extra_metadata: self.extra_metadata.clone(),
+                })
+            }
+        }
+
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+        let host = MockHost::new();
+        let cancel = CancelToken::new();
+        let orch = ToolOrchestrator::new();
+        let prompter = AutoApprovePrompter::new();
+
+        // 1. Completed sliced run: lifts non-null checks & stats, omits null combine_check,
+        //    sets business_hint when stale=true, propagates warning, and harvests undo_ids.
+        let ok_backend = ReceiptCodeBackend {
+            ok: true,
+            extra_metadata: json!({
+                "already_committed": true,
+                "committed_undo_ids": [71, 72],
+                "stats": {
+                    "cells_written": 10,
+                    "images_inserted": 3,
+                    "files_read": 4,
+                    "host_calls": 18
+                },
+                "business_check": {
+                    "calls": 1,
+                    "compared": 1,
+                    "issues": 0,
+                    "needs_review": 0,
+                    "stale": true
+                },
+                "ledger_check": {
+                    "complete": true,
+                    "sources": 2,
+                    "rows": 20,
+                    "issues": 0
+                },
+                "combine_check": null,
+                "file_check": {
+                    "matched": true,
+                    "checked": 4
+                },
+                "list_files_warning": "目录文件过多，仅返回前 5000 项"
+            }),
+        };
+        let ctx_ok = ToolExecutionContext {
+            host: &host,
+            code_backend: Some(&ok_backend),
+            approval_policy: ApprovalPolicy::Never,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        let inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "py-slice-1".to_owned(),
+            name: "run_python".to_owned(),
+            arguments: json!({
+                "code": "1 + 1",
+                "summary": "sliced batch",
+                "slice": { "total": 2, "batch_size": 1 }
+            }),
+        };
+        let out_ok = orch.execute_single(&inv, &router, &ctx_ok, &prompter);
+        assert!(out_ok.result.ok);
+        assert_eq!(out_ok.result.undo_ids, vec![71, 72]);
+        assert!(out_ok.result.mutated_workbook);
+        assert_eq!(out_ok.result.output["stats"]["images_inserted"], json!(3));
+        assert_eq!(out_ok.result.output["stats"]["files_read"], json!(4));
+        assert_eq!(out_ok.result.output["business_check"]["calls"], json!(1));
+        assert!(out_ok.result.output["business_hint"].is_string());
+        assert_eq!(out_ok.result.output["ledger_check"]["complete"], json!(true));
+        assert!(
+            out_ok.result.output.get("combine_check").is_none(),
+            "null checks must not be lifted to top-level output"
+        );
+        assert_eq!(out_ok.result.output["file_check"]["matched"], json!(true));
+        assert_eq!(out_ok.result.warnings, vec!["目录文件过多，仅返回前 5000 项"]);
+
+        // 2. Partial-failure sliced run still harvests already-committed undo_ids and lifts file_check.
+        let fail_backend = ReceiptCodeBackend {
+            ok: false,
+            extra_metadata: json!({
+                "already_committed": true,
+                "committed_undo_ids": [81],
+                "stats": { "cells_written": 5, "images_inserted": 0, "files_read": 2 },
+                "file_check": { "matched": false, "missing": ["/input/a.csv"] }
+            }),
+        };
+        let ctx_fail = ToolExecutionContext {
+            host: &host,
+            code_backend: Some(&fail_backend),
+            approval_policy: ApprovalPolicy::Never,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        let out_fail = orch.execute_single(&inv, &router, &ctx_fail, &prompter);
+        assert!(!out_fail.result.ok);
+        assert_eq!(out_fail.result.undo_ids, vec![81]);
+        assert!(out_fail.result.mutated_workbook);
+        assert_eq!(out_fail.result.output["file_check"]["matched"], json!(false));
+        assert_eq!(out_fail.result.output["stats"]["files_read"], json!(2));
     }
 }

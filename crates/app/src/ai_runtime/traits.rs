@@ -712,6 +712,17 @@ pub trait CodeExecutionBackend: Send + Sync {
     /// Fast syntax/AST preflight check without side effects.
     fn preflight(&self, code: &str) -> Result<(), String>;
 
+    /// Contextual preflight check with live sheet names, mounted paths, slice spec,
+    /// and cooperative cancellation before approval prompts or execution.
+    fn preflight_with_context(
+        &self,
+        req: &CodeExecRequest,
+        _sheet_names: &[String],
+        _cancel: &CancelToken,
+    ) -> Result<(), String> {
+        self.preflight(&req.code)
+    }
+
     /// Executes a script (or multi-slice schedule) against `host`.
     fn execute(
         &self,

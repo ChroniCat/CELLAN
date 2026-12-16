@@ -4166,16 +4166,33 @@ mod tests {
         }
     }
 
+    fn is_benign_peer_close(err: &std::io::Error) -> bool {
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+        )
+    }
+
     fn write_chunk(stream: &mut TcpStream, data: &[u8]) {
-        write!(stream, "{:x}\r\n", data.len()).unwrap();
-        stream.write_all(data).unwrap();
-        stream.write_all(b"\r\n").unwrap();
-        stream.flush().unwrap();
+        let mut frame = Vec::with_capacity(data.len() + 24);
+        let _ = write!(frame, "{:x}\r\n", data.len());
+        frame.extend_from_slice(data);
+        frame.extend_from_slice(b"\r\n");
+        if let Err(err) = stream.write_all(&frame).and_then(|()| stream.flush())
+            && !is_benign_peer_close(&err)
+        {
+            panic!("write_chunk failed: {err}");
+        }
     }
 
     fn finish_chunked(stream: &mut TcpStream) {
-        stream.write_all(b"0\r\n\r\n").unwrap();
-        stream.flush().unwrap();
+        if let Err(err) = stream.write_all(b"0\r\n\r\n").and_then(|()| stream.flush())
+            && !is_benign_peer_close(&err)
+        {
+            panic!("finish_chunked failed: {err}");
+        }
     }
 
     fn loopback_config(port: u16, path: &str, wire_api: WireApi) -> ModelProviderConfig {

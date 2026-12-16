@@ -327,6 +327,9 @@ enum WorkerCmd {
         input: UserInput,
         config: TurnConfig,
     },
+    RetryTurn {
+        config: TurnConfig,
+    },
     Compact {
         instructions: Option<String>,
     },
@@ -354,6 +357,12 @@ fn run_control_dispatcher(
                     input,
                     config,
                 });
+            }
+            Op::RetryTurn { config } => {
+                if control.stopping.load(Ordering::Acquire) {
+                    continue;
+                }
+                let _ = worker_tx.send(WorkerCmd::RetryTurn { config });
             }
             Op::Steer { text, attachments } => {
                 if !text.trim().is_empty() || !attachments.is_empty() {
@@ -552,6 +561,17 @@ impl ApprovalPrompter for SessionApprovalPrompter<'_> {
 // Turn Worker State Machine
 // ============================================================================
 
+struct RetryableTurnState {
+    turn_id: TurnId,
+    active_mounts: Vec<AttachmentRef>,
+    active_output_dir: Option<PathBuf>,
+    turn_usage: TokenUsage,
+    turn_undo_ids: Vec<u64>,
+    turn_exported_files: Vec<ExportedFileRecord>,
+    completion_notes: Vec<String>,
+    last_assistant_text: String,
+}
+
 struct SessionWorker {
     session_id: SessionId,
     deps: SessionDependencies,
@@ -569,6 +589,7 @@ struct SessionWorker {
     sandbox_caps_advertised: bool,
     last_advertised_mounts: Option<Vec<(String, bool)>>,
     last_advertised_output_dir: Option<bool>,
+    retry_state: Option<RetryableTurnState>,
 }
 
 impl SessionWorker {
@@ -599,6 +620,7 @@ impl SessionWorker {
             sandbox_caps_advertised: false,
             last_advertised_mounts: None,
             last_advertised_output_dir: None,
+            retry_state: None,
         }
     }
 
@@ -622,6 +644,12 @@ impl SessionWorker {
                         break;
                     }
                     self.execute_turn(turn_id, input, config);
+                }
+                WorkerCmd::RetryTurn { config } => {
+                    if self.control.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    self.execute_retry_turn(config);
                 }
                 WorkerCmd::Compact { instructions } => {
                     if self.control.stopping.load(Ordering::Acquire) {
@@ -861,25 +889,72 @@ impl SessionWorker {
         }
     }
 
+    fn execute_retry_turn(&mut self, config: TurnConfig) {
+        let Some(saved) = self.retry_state.take() else {
+            if self.transcript.is_empty() {
+                self.emitter.emit(
+                    None,
+                    EventMsg::Error {
+                        message: "没有可重试的失败推理轮次".to_owned(),
+                        detail: None,
+                        recoverable: true,
+                    },
+                );
+                return;
+            }
+            let turn_id = self.last_turn_id.max(1);
+            self.run_turn_sampling_loop(
+                turn_id,
+                config,
+                Vec::new(),
+                None,
+                TokenUsage::default(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+            );
+            return;
+        };
+
+        self.last_turn_id = saved.turn_id;
+        self.last_config = Some(config.clone());
+        let config_summary = format!(
+            "retry model={} wire={:?} approval={:?} native_tools={}",
+            config.provider.model,
+            config.provider.wire_api,
+            config.approval_policy,
+            config.provider.native_tools
+        );
+        self.emitter.emit(
+            Some(saved.turn_id),
+            EventMsg::TurnStarted {
+                turn_id: saved.turn_id,
+                config_summary,
+            },
+        );
+        self.run_turn_sampling_loop(
+            saved.turn_id,
+            config,
+            saved.active_mounts,
+            saved.active_output_dir,
+            saved.turn_usage,
+            saved.turn_undo_ids,
+            saved.turn_exported_files,
+            saved.completion_notes,
+            saved.last_assistant_text,
+        );
+    }
+
     fn execute_turn(&mut self, requested_turn_id: Option<TurnId>, input: UserInput, config: TurnConfig) {
+        self.retry_state = None;
         let turn_id = requested_turn_id.unwrap_or(self.next_turn_id);
         self.next_turn_id = self.next_turn_id.max(turn_id.saturating_add(1));
         self.last_turn_id = turn_id;
         self.last_config = Some(config.clone());
 
-        let cancel = CancelToken::new();
-        self.control.set_active_cancel(Some(cancel.clone()));
-
         let context_mgr = ContextManager::new(config.provider.max_context_tokens);
-        let mut loop_guard = TurnLoopGuard::new();
-        let mut turn_usage = TokenUsage::default();
-        let mut turn_undo_ids: Vec<u64> = Vec::new();
-        let mut turn_exported_files: Vec<ExportedFileRecord> = Vec::new();
-        let mut completion_notes: Vec<String> = Vec::new();
-        let mut last_assistant_text = String::new();
-        let mut overflow_compactions = 0usize;
-
-        let mut active_mounts: Vec<AttachmentRef> = input.attachments.clone();
+        let active_mounts: Vec<AttachmentRef> = input.attachments.clone();
         let active_output_dir: Option<PathBuf> = input.output_dir.clone();
 
         if !self.meta_recorded {
@@ -992,6 +1067,39 @@ impl SessionWorker {
                 steered: false,
             },
         );
+
+        self.run_turn_sampling_loop(
+            turn_id,
+            config,
+            active_mounts,
+            active_output_dir,
+            TokenUsage::default(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_turn_sampling_loop(
+        &mut self,
+        turn_id: TurnId,
+        config: TurnConfig,
+        mut active_mounts: Vec<AttachmentRef>,
+        active_output_dir: Option<PathBuf>,
+        mut turn_usage: TokenUsage,
+        mut turn_undo_ids: Vec<u64>,
+        mut turn_exported_files: Vec<ExportedFileRecord>,
+        mut completion_notes: Vec<String>,
+        mut last_assistant_text: String,
+    ) {
+        let cancel = CancelToken::new();
+        self.control.set_active_cancel(Some(cancel.clone()));
+
+        let context_mgr = ContextManager::new(config.provider.max_context_tokens);
+        let mut loop_guard = TurnLoopGuard::new();
+        let mut overflow_compactions = 0usize;
 
         let final_status = loop {
             if cancel.is_cancelled() || self.control.stopping.load(Ordering::Acquire) {
@@ -1630,6 +1738,23 @@ impl SessionWorker {
 
         // Turn cleanup & durable rollout flush.
         self.control.set_active_cancel(None);
+        if matches!(
+            final_status,
+            TurnEndStatus::Failed { .. } | TurnEndStatus::Interrupted
+        ) {
+            self.retry_state = Some(RetryableTurnState {
+                turn_id,
+                active_mounts,
+                active_output_dir,
+                turn_usage,
+                turn_undo_ids: turn_undo_ids.clone(),
+                turn_exported_files: turn_exported_files.clone(),
+                completion_notes: completion_notes.clone(),
+                last_assistant_text: last_assistant_text.clone(),
+            });
+        } else {
+            self.retry_state = None;
+        }
         self.record_rollout(
             Some(turn_id),
             RolloutPayload::TurnFinished {
@@ -2848,5 +2973,138 @@ mod tests {
         assert!(joined.contains("[已授权导出目录 /output] 仅新建写入（不可覆盖已有文件）"));
         assert!(!joined.contains("内部机密导出"));
         assert!(!joined.contains("Alice"));
+    }
+
+    #[test]
+    fn retry_turn_preserves_transcript_switches_native_tools_and_retains_undo_ids() {
+        let host = Arc::new(MockHost::new());
+        let router = Arc::new(ToolRouter::new());
+        router.register(Arc::new(MockWriteTool {
+            executions: AtomicUsize::new(0),
+        }));
+
+        let seen_requests: Arc<Mutex<Vec<(bool, Vec<AgentItem>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_requests);
+        let seen_clone2 = Arc::clone(&seen_requests);
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // Round 1: emit write tool call (commits undo_id = 77)
+            Box::new(|_req, _cancel, on_event| {
+                on_event(ProviderEvent::Completed {
+                    response_id: Some("r1".to_owned()),
+                    visible_text: String::new(),
+                    reasoning: None,
+                    encrypted_reasoning: None,
+                    tool_calls: vec![ProviderToolCall {
+                        call_id: "w1".to_owned(),
+                        name: "mock_write".to_owned(),
+                        arguments: json!({"cell": "A1", "value": 17}),
+                    }],
+                    parse_errors: Vec::new(),
+                    finish_reason: Some("tool_calls".to_owned()),
+                    usage: TokenUsage::default(),
+                });
+                Ok(())
+            }),
+            // Round 2: capture items + native_tools=true, then fail transiently
+            Box::new(move |req, _cancel, on_event| {
+                seen_clone
+                    .lock()
+                    .unwrap()
+                    .push((req.config.native_tools, req.items.clone()));
+                on_event(ProviderEvent::Failed(
+                    "model does not support tools".to_owned(),
+                ));
+                Ok(())
+            }),
+            // Round 3 (via Op::RetryTurn with native_tools=false): assert identical items
+            Box::new(move |req, _cancel, on_event| {
+                seen_clone2
+                    .lock()
+                    .unwrap()
+                    .push((req.config.native_tools, req.items.clone()));
+                on_event(ProviderEvent::Completed {
+                    response_id: Some("r3".to_owned()),
+                    visible_text: "重试成功，A1 已写入".to_owned(),
+                    reasoning: None,
+                    encrypted_reasoning: None,
+                    tool_calls: Vec::new(),
+                    parse_errors: Vec::new(),
+                    finish_reason: Some("stop".to_owned()),
+                    usage: TokenUsage::default(),
+                });
+                Ok(())
+            }),
+        ]));
+
+        let handle = AgentSession::spawn(
+            "sess-retry".to_owned(),
+            base_deps(provider, host, router, None),
+        );
+
+        let mut cfg = TurnConfig {
+            approval_policy: ApprovalPolicy::Never,
+            ..TurnConfig::default()
+        };
+        cfg.provider.native_tools = true;
+
+        handle
+            .submit(Op::SubmitTurn {
+                turn_id: Some(1),
+                input: UserInput {
+                    display_text: "填写 A1".to_owned(),
+                    wire_text: "填写 A1".to_owned(),
+                    ..UserInput::default()
+                },
+                config: cfg.clone(),
+            })
+            .unwrap();
+
+        let first_events = drain_until_turn_completed(&handle);
+        let failed_undo_ids = first_events
+            .iter()
+            .find_map(|ev| match ev {
+                EventMsg::TurnCompleted {
+                    status: TurnEndStatus::Failed { .. },
+                    undo_ids,
+                    ..
+                } => Some(undo_ids.clone()),
+                _ => None,
+            })
+            .expect("first turn should end Failed with committed undo_ids");
+        assert!(!failed_undo_ids.is_empty());
+
+        // Now retry with native_tools = false on the exact same transcript.
+        cfg.provider.native_tools = false;
+        handle.submit(Op::RetryTurn { config: cfg }).unwrap();
+
+        let retry_events = drain_until_turn_completed(&handle);
+        let (final_text, retry_undo_ids) = retry_events
+            .iter()
+            .find_map(|ev| match ev {
+                EventMsg::TurnCompleted {
+                    turn_id: 1,
+                    status: TurnEndStatus::Completed,
+                    final_text,
+                    undo_ids,
+                    ..
+                } => Some((final_text.clone(), undo_ids.clone())),
+                _ => None,
+            })
+            .expect("retry turn should complete on same turn_id=1");
+        assert_eq!(final_text, "重试成功，A1 已写入");
+        assert_eq!(retry_undo_ids, failed_undo_ids);
+
+        let seen = seen_requests.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0, "before retry native_tools should be true");
+        assert!(!seen[1].0, "on retry native_tools should be switched to false");
+        assert_eq!(
+            seen[0].1, seen[1].1,
+            "Op::RetryTurn must preserve the exact SessionTranscript without duplicating UserMessage"
+        );
+
+        handle.stop_and_join();
     }
 }

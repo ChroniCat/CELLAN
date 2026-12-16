@@ -313,9 +313,6 @@ impl SheetApp {
         if bulk_overwrite {
             return true;
         }
-        if let Some(call) = self.ai_front_pending_call() {
-            return self.ai_call_requires_confirmation_in_mode(call, AiExecutionMode::Auto);
-        }
         self.ai.confirmation_label.as_deref().is_some_and(|lbl| {
             lbl.starts_with("清空内容") || lbl.starts_with("删除")
         })

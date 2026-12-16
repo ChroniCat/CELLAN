@@ -23,7 +23,7 @@ use sheetcore::model::Workbook;
 use crate::ai_sandbox::fs_guard::{
     CreatedOutputFile, OutputDirSpec, ReadOnlyMounts, mount_specs_from_paths, path_is_within,
 };
-use crate::ai_sandbox::host_ops::{StagedWorkbookPatch, WorkbookBridge};
+use crate::ai_sandbox::host_ops::{HostBridgeStats, StagedWorkbookPatch, WorkbookBridge};
 use crate::ai_sandbox::protocol::{
     DEFAULT_HOST_FUNCTIONS, HostRequest, HostResponse, MountSpec, SandboxLimits, SandboxProgress,
 };
@@ -549,6 +549,11 @@ impl InternalizedSliceRunner {
         let mut peak_seen = 0usize;
         let mut total_cells = 0usize;
         let mut total_images = 0usize;
+        let mut total_row_heights = 0usize;
+        let mut total_col_widths = 0usize;
+        let mut total_sheets_created = 0usize;
+        let mut total_sheets_renamed = 0usize;
+        let mut total_files_read = 0usize;
         let mut total_host_calls = 0usize;
         let mut total_host_elapsed_ms = 0u64;
         let mut committed_undo_ids: Vec<u64> = Vec::new();
@@ -559,6 +564,11 @@ impl InternalizedSliceRunner {
         let mut last_error: Option<String> = None;
         let mut last_error_code: Option<String> = None;
         let mut last_steering: Option<String> = None;
+        let mut last_business_check: Option<JsonValue> = None;
+        let mut last_ledger_check: Option<JsonValue> = None;
+        let mut last_combine_check: Option<JsonValue> = None;
+        let mut last_file_check: Option<JsonValue> = None;
+        let mut last_list_files_warning: Option<String> = None;
         let mut check_partial_effects = false;
         let mut uncertain_export = false;
 
@@ -670,9 +680,44 @@ impl InternalizedSliceRunner {
                 .exec
                 .extra_metadata
                 .get("file_verification")
+                .or_else(|| attempt.exec.extra_metadata.get("file_check"))
                 .and_then(|v| v.get("matched"))
                 .and_then(JsonValue::as_bool)
                 == Some(false);
+
+            if let Some(v) = attempt.exec.extra_metadata.get("business_check")
+                && !v.is_null()
+            {
+                last_business_check = Some(v.clone());
+            }
+            if let Some(v) = attempt.exec.extra_metadata.get("ledger_check")
+                && !v.is_null()
+            {
+                last_ledger_check = Some(v.clone());
+            }
+            if let Some(v) = attempt.exec.extra_metadata.get("combine_check")
+                && !v.is_null()
+            {
+                last_combine_check = Some(v.clone());
+            }
+            if let Some(v) = attempt
+                .exec
+                .extra_metadata
+                .get("file_check")
+                .or_else(|| attempt.exec.extra_metadata.get("file_verification"))
+                && !v.is_null()
+            {
+                last_file_check = Some(v.clone());
+            }
+            if let Some(warn) = attempt
+                .exec
+                .extra_metadata
+                .get("list_files_warning")
+                .and_then(JsonValue::as_str)
+                && !warn.is_empty()
+            {
+                last_list_files_warning = Some(warn.to_owned());
+            }
 
             let slice_exports_count = attempt.exec.exported_files.len();
             let slice_ok = attempt.exec.ok && !file_check_mismatch;
@@ -729,6 +774,19 @@ impl InternalizedSliceRunner {
                 all_exports.extend(attempt.exec.exported_files);
                 total_cells = total_cells.saturating_add(attempt.cells_written);
                 total_images = total_images.saturating_add(attempt.images_inserted);
+                if let Some(s) = attempt.exec.extra_metadata.get("stats") {
+                    let stat_usize = |k: &str| {
+                        s.get(k)
+                            .and_then(JsonValue::as_u64)
+                            .and_then(|n| usize::try_from(n).ok())
+                            .unwrap_or(0)
+                    };
+                    total_row_heights = total_row_heights.saturating_add(stat_usize("row_heights_set"));
+                    total_col_widths = total_col_widths.saturating_add(stat_usize("col_widths_set"));
+                    total_sheets_created = total_sheets_created.saturating_add(stat_usize("sheets_created"));
+                    total_sheets_renamed = total_sheets_renamed.saturating_add(stat_usize("sheets_renamed"));
+                    total_files_read = total_files_read.saturating_add(stat_usize("files_read"));
+                }
                 last_value = attempt.exec.value;
                 cursor = end;
                 batches_completed += 1;
@@ -854,6 +912,18 @@ impl InternalizedSliceRunner {
             "failures": failures,
         });
 
+        let agg_stats = HostBridgeStats {
+            cells_written: total_cells,
+            images_inserted: total_images,
+            row_heights_set: total_row_heights,
+            col_widths_set: total_col_widths,
+            sheets_created: total_sheets_created,
+            sheets_renamed: total_sheets_renamed,
+            files_exported: all_exports.len(),
+            host_calls: total_host_calls,
+        };
+        let stats_json = build_bridge_stats_json(&agg_stats, total_files_read);
+
         Ok(CodeExecOutcome {
             ok: completed_all,
             value: if completed_all {
@@ -880,6 +950,13 @@ impl InternalizedSliceRunner {
                 "already_committed": true,
                 "committed_undo_ids": committed_undo_ids,
                 "slice_report": slice_report,
+                "stats": stats_json,
+                "business_check": last_business_check,
+                "ledger_check": last_ledger_check,
+                "combine_check": last_combine_check,
+                "file_check": &last_file_check,
+                "file_verification": &last_file_check,
+                "list_files_warning": last_list_files_warning,
             }),
         })
     }
@@ -1174,7 +1251,11 @@ impl MontyBackend {
                 stats,
             }) => {
                 let host_stats = bridge.stats().clone();
+                let files_read = bridge.successful_file_reads();
+                let stats_json = build_bridge_stats_json(&host_stats, files_read);
                 let image_payload_bytes = bridge.image_payload_bytes();
+                let business_check = bridge.business_receipt();
+                let [ledger_check, combine_check] = bridge.job_receipts();
                 let file_verification = bridge.file_verification();
                 let list_files_warning = bridge.list_files_warning();
                 let output_root = bridge.output_root().map(Path::to_path_buf);
@@ -1186,13 +1267,17 @@ impl MontyBackend {
 
                 let extra_metadata = json!({
                     "backend": "monty",
-                    "stats": host_stats,
+                    "stats": stats_json,
                     "suspensions": stats.suspensions,
                     "host_calls": stats.host_calls,
                     "os_calls": stats.os_calls,
                     "peak_process_memory_bytes": stats.peak_process_memory_bytes,
                     "checkpoint_dumps": stats.checkpoint_dumps,
-                    "file_verification": file_verification,
+                    "business_check": business_check,
+                    "ledger_check": ledger_check,
+                    "combine_check": combine_check,
+                    "file_check": &file_verification,
+                    "file_verification": &file_verification,
                     "list_files_warning": list_files_warning,
                 });
 
@@ -1249,6 +1334,14 @@ fn cancelled_outcome(elapsed_ms: u64) -> CodeExecOutcome {
     }
 }
 
+fn build_bridge_stats_json(host_stats: &HostBridgeStats, files_read: usize) -> JsonValue {
+    let mut stats_json = serde_json::to_value(host_stats).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = stats_json.as_object_mut() {
+        obj.insert("files_read".to_owned(), json!(files_read));
+    }
+    stats_json
+}
+
 fn classify_monty_error(
     err: SandboxError,
     bridge: WorkbookBridge,
@@ -1257,7 +1350,13 @@ fn classify_monty_error(
     started: Instant,
 ) -> SliceAttemptOutcome {
     let host_stats = bridge.stats().clone();
+    let files_read = bridge.successful_file_reads();
+    let stats_json = build_bridge_stats_json(&host_stats, files_read);
     let image_payload_bytes = bridge.image_payload_bytes();
+    let business_check = bridge.business_receipt();
+    let [ledger_check, combine_check] = bridge.job_receipts();
+    let file_verification = bridge.file_verification();
+    let list_files_warning = bridge.list_files_warning();
     let output_root = bridge.output_root().map(Path::to_path_buf);
     let exported_files =
         exported_records_from_created(output_root.as_deref(), bridge.exported_files());
@@ -1373,8 +1472,14 @@ fn classify_monty_error(
             slice_report: None,
             extra_metadata: json!({
                 "backend": "monty",
-                "stats": host_stats,
+                "stats": stats_json,
                 "peak_process_memory_bytes": peak_mem,
+                "business_check": business_check,
+                "ledger_check": ledger_check,
+                "combine_check": combine_check,
+                "file_check": &file_verification,
+                "file_verification": &file_verification,
+                "list_files_warning": list_files_warning,
             }),
         },
         snapshot_revision: Some(snapshot_revision),
@@ -1405,6 +1510,50 @@ impl CodeExecutionBackend for MontyBackend {
 
     fn preflight(&self, code: &str) -> Result<(), String> {
         standalone_monty_preflight(code)
+    }
+
+    fn preflight_with_context(
+        &self,
+        req: &CodeExecRequest,
+        sheet_names: &[String],
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        if let Some(ref spec) = req.slice {
+            ValidatedSliceSpec::validate(
+                spec,
+                &req.code,
+                &req.mounts,
+                req.output_dir.as_deref(),
+                req.allow_disk_exports,
+            )?;
+        }
+        let mount_specs = mount_specs_from_attachments(&req.mounts);
+        let mount_paths: Vec<PathBuf> = mount_specs.iter().map(|m| m.host_path.clone()).collect();
+        let limits = build_sandbox_limits(req);
+        let prior_shadowed = if req.warm_session && req.slice.is_none() {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .session
+                .as_ref()
+                .is_some_and(|s| s.is_alive() && s.mounts_match(&mount_specs))
+                && state.max_process_memory_bytes == limits.max_process_memory_bytes
+            {
+                Some(state.shadowed_builtins.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let sbx_cancel = link_sandbox_cancel(cancel);
+        sandbox_preflight::check(
+            &req.code,
+            sheet_names,
+            &mount_paths,
+            prior_shadowed,
+            &sbx_cancel,
+        )
+        .map(|_| ())
     }
 
     fn execute(
@@ -1536,6 +1685,28 @@ impl CodeExecutionBackend for CompositeCodeBackend {
 
     fn preflight(&self, code: &str) -> Result<(), String> {
         self.monty.preflight(code)
+    }
+
+    fn preflight_with_context(
+        &self,
+        req: &CodeExecRequest,
+        sheet_names: &[String],
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        match req.backend {
+            SandboxBackendKind::Monty => {
+                self.monty.preflight_with_context(req, sheet_names, cancel)
+            }
+            SandboxBackendKind::OsPython => match &self.os_python {
+                Some(os_py) if os_py.is_available() => {
+                    os_py.preflight_with_context(req, sheet_names, cancel)
+                }
+                _ if self.fallback_to_monty => {
+                    self.monty.preflight_with_context(req, sheet_names, cancel)
+                }
+                _ => Err("未启用或未检测到可用的本机隔离 Python 运行时".to_owned()),
+            },
+        }
     }
 
     fn execute(
@@ -2017,5 +2188,69 @@ mod tests {
         let strict = CompositeCodeBackend::new(monty, Some(missing_os_py))
             .with_fallback_to_monty(false);
         assert!(strict.execute(req, &host, &cancel, &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn monty_backend_records_stats_files_read_and_check_receipts() {
+        let env = TestEnv::new("monty-receipts");
+        let mount_dir = env.path("input_data");
+        std::fs::create_dir_all(&mount_dir).expect("create mount dir");
+        std::fs::write(mount_dir.join("notes.txt"), "hello world").expect("write sample file");
+
+        let host = MockWorkbookHost::new_with_sample();
+        let monty = MontyBackend::new();
+        let cancel = CancelToken::new();
+
+        // 1. Successful run reading mounted file & verifying files populates stats.files_read + file_check.
+        let mut req_ok = base_req(
+            "txt = read_text('/input/notes.txt')\nverify_files(['/input/notes.txt'], kind='reads')\nlen(txt)",
+        );
+        req_ok.mounts = vec![AttachmentRef {
+            host_path: mount_dir.clone(),
+            virtual_path: "/input".to_owned(),
+            is_dir: true,
+        }];
+        let out_ok = monty
+            .execute(req_ok, &host, &cancel, &mut |_| {})
+            .expect("monty execution should succeed");
+        assert!(out_ok.ok, "error={:?}", out_ok.error);
+        assert_eq!(out_ok.value, json!(11));
+        assert_eq!(out_ok.extra_metadata["stats"]["files_read"], json!(1));
+        assert_eq!(out_ok.extra_metadata["file_check"]["matched"], json!(true));
+        assert!(out_ok.extra_metadata.get("business_check").is_some());
+        assert!(out_ok.extra_metadata.get("ledger_check").is_some());
+        assert!(out_ok.extra_metadata.get("combine_check").is_some());
+
+        // 2. Failing run after a read still records stats.files_read and check fields in extra_metadata.
+        let mut req_err = base_req(
+            "read_text('/input/notes.txt')\nverify_files(['/input/notes.txt'], kind='reads')\n1 / 0",
+        );
+        req_err.mounts = vec![AttachmentRef {
+            host_path: mount_dir,
+            virtual_path: "/input".to_owned(),
+            is_dir: true,
+        }];
+        let out_err = monty
+            .execute(req_err, &host, &cancel, &mut |_| {})
+            .expect("error returns CodeExecOutcome");
+        assert!(!out_err.ok);
+        assert_eq!(out_err.extra_metadata["stats"]["files_read"], json!(1));
+        assert_eq!(out_err.extra_metadata["file_check"]["matched"], json!(true));
+        assert!(out_err.extra_metadata.get("business_check").is_some());
+        assert!(out_err.extra_metadata.get("ledger_check").is_some());
+        assert!(out_err.extra_metadata.get("combine_check").is_some());
+
+        // 3. Contextual preflight rejects invalid 0-based coordinates and missing sheets before confirmation.
+        let bad_coord = base_req("wb_set_cell(1, 1, 100)\nwb_set_cell(row=0, col=2, value=1)");
+        let coord_err = monty
+            .preflight_with_context(&bad_coord, &["Sales".to_owned()], &cancel)
+            .expect_err("0-based row must fail contextual preflight");
+        assert!(coord_err.contains("行号"), "unexpected err: {coord_err}");
+
+        let bad_sheet = base_req("wb_read_range(sheet='MissingSheet')");
+        let sheet_err = monty
+            .preflight_with_context(&bad_sheet, &["Sales".to_owned()], &cancel)
+            .expect_err("missing sheet must fail contextual preflight");
+        assert!(sheet_err.contains("wb_sheets"), "unexpected err: {sheet_err}");
     }
 }

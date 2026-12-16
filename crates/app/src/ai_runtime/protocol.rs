@@ -287,6 +287,11 @@ pub enum Op {
         input: UserInput,
         config: TurnConfig,
     },
+    /// Retry the most recent failed or interrupted turn on the existing
+    /// transcript without duplicating the user message, applying updated
+    /// `config` (e.g. toggling `native_tools`) and preserving accumulated
+    /// `undo_ids` and `exported_files`.
+    RetryTurn { config: TurnConfig },
     /// Inject a mid-turn steering message without cancelling in-flight work.
     Steer {
         text: String,

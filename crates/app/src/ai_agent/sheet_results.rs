@@ -66,7 +66,7 @@ type SearchWorkerOutput = Option<(
 
 enum CalcKind {
     Verification {
-        rx: mpsc::Receiver<(Box<Workbook>, Result<JsonValue, String>)>,
+        rx: mpsc::Receiver<(Arc<Workbook>, Result<JsonValue, String>)>,
         revision: (u64,u64,u64),
     },
     ProfileWaiting { args: JsonValue, calculation: Box<AiToolCalculation> },
@@ -427,9 +427,6 @@ impl SheetApp {
         if let Some(wb) = self.ai_calculated_workbook() {
             return read(WorkbookToolView { wb, sheet_idx }).into();
         }
-        if let Some(turn) = self.ai.active_round.as_mut() {
-            turn.start_recalculation();
-        }
         if !self.wb.calc_manual {
             // Reuse the regular background recalculation instead of cancelling it and
             // calculating the whole workbook again; its result also clears the pending state.
@@ -582,8 +579,7 @@ impl SheetApp {
                     return CalcPoll::Failed("业务核对期间工作簿已变化，请重新核对".into());
                 }
                 match rx.try_recv() {
-                    Ok((snapshot, output)) => {
-                        self.cache_python_snapshot(Some(snapshot));
+                    Ok((_snapshot, output)) => {
                         match output {
                             Ok(result) => {
                                 let label = if result["matched"] != true {
@@ -694,9 +690,6 @@ impl SheetApp {
                         return CalcPoll::Pending(self.silent_recalc_progress());
                     }
                 }
-                if let Some(turn) = self.ai.active_round.as_mut() {
-                    turn.end_recalculation();
-                }
                 let Some(read) = read.take() else {
                     return CalcPoll::Failed("公式复核任务已结束".into());
                 };
@@ -705,9 +698,6 @@ impl SheetApp {
             }
             CalcKind::Snapshot { rx, progress, revision, .. } => match rx.try_recv() {
                 Ok(((label, result), wb, deps, read)) => {
-                    if let Some(turn) = self.ai.active_round.as_mut() {
-                        turn.end_recalculation();
-                    }
                     let current = self.ai_calc_revision();
                     if revision.0 != current.0 || revision.2 != current.2 {
                         return CalcPoll::Failed("核对表格期间工作簿已切换或重新载入".into());

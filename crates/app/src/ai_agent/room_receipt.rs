@@ -71,7 +71,7 @@ mod tests {
     #[test]
     fn sheet_switch_refusal_keeps_view_and_reports_failure() {
         let _env = TestEnv::new("ai-sheet-hidden");
-        let mut app = super::super::tests::pending_app(&eframe::egui::Context::default());
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
         let mut hidden = sheetcore::model::Sheet::new("Hidden");
         hidden.hidden = true;
         app.wb.sheets.push(hidden);

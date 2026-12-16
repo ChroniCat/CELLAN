@@ -198,33 +198,16 @@ impl Question {
         }
     }
 
-    // Exercise the same wire format as a live provider when the compact
-    // business tools are offered. The application owns mode and coverage.
-    pub(super) fn native_call(self, index: usize) -> (&'static str, JsonValue) {
-        match (self, index) {
-            (Self::Remap, 1) => (
-                "combine_tables",
-                json!({
-                    "sources":[
-                        {"path":"/input/a.csv","columns":{"订单号":"A","金额":"B"}},
-                        {"path":"/input/b.csv","header_row":1,"columns":{"订单号":"C","金额":"A"}}
-                    ],"report":"result.xlsx"
-                }),
-            ),
-            (Self::Consolidate | Self::Remap, _) => (
-                "combine_tables",
-                json!({
-                    "sources":[{"folder":"/input"}],"report":"result.xlsx"
-                }),
-            ),
-            _ => (
-                "reconcile_ledgers",
-                json!({
-                    "left":[{"folder":"/input/orders"}],
-                    "right":[{"folder":"/input/paid"}],
-                    "report":"result.xlsx"
-                }),
-            ),
+    /// Built-in progressive-disclosure skill ID applicable to this evaluation case.
+    pub(super) fn skill_id(self) -> &'static str {
+        match self {
+            Self::Consolidate | Self::Remap => "table_combine",
+            Self::Installments
+            | Self::Grouped
+            | Self::Payables
+            | Self::Currencies
+            | Self::PartyConflict
+            | Self::Overpayment => "ledger_reconcile",
         }
     }
 
