@@ -273,8 +273,24 @@ pub(crate) fn insert_would_overflow(sheet: &Sheet, rect: (u32, u32, u32, u32), s
         Shift::Horizontal => (r1, (crate::sync::MAX_COLS - n).max(c1), r2, crate::sync::MAX_COLS - 1),
     };
     let inside = |r, c| (tail.0..=tail.2).contains(&r) && (tail.1..=tail.3).contains(&c);
+    let style_overflow = sheet.styles.iter_rect(tail).any(|(k, sid)| {
+        let pre = match shift {
+            Shift::Vertical => k.row.checked_sub(n).filter(|&pr| pr >= r1).map(|pr| (pr, k.col)),
+            Shift::Horizontal => k.col.checked_sub(n).filter(|&pc| pc >= c1).map(|pc| (k.row, pc)),
+        };
+        let after_explicit = pre.and_then(|(pr, pc)| sheet.explicit_style_of(pr, pc));
+        let after_sid = after_explicit.unwrap_or_else(|| {
+            sheet
+                .row_styles
+                .get(&k.row)
+                .or_else(|| sheet.col_styles.get(&k.col))
+                .copied()
+                .unwrap_or(0)
+        });
+        sid != after_sid
+    });
     sheet.iter_rect_views(tail).next().is_some()
-        || sheet.styles.iter_rect(tail).next().is_some()
+        || style_overflow
         || sheet.notes.keys().chain(sheet.threads.keys()).any(|k| inside(k.row, k.col))
         || sheet.rich.keys().any(|&(r, c)| inside(r, c))
         || sheet.ignored_errors.iter().any(|&(r, c)| inside(r, c))
@@ -307,7 +323,11 @@ pub(crate) fn try_insert(sheet: &mut Sheet, rect: (u32, u32, u32, u32), shift: S
             let c2_eff = c2.min(used_c2);
             if used_r2 >= r1 {
                 sheet.shift_col_band_rows(c1, c2_eff, r1, n, false);
-                shift_ray_metadata(sheet, (r1, c1, used_r2, c2_eff), |r, c| Some((r + n, c)));
+                shift_ray_metadata(sheet, (r1, c1, used_r2, c2_eff), |r, c| {
+                    r.checked_add(n)
+                        .filter(|&nr| nr < crate::sync::MAX_ROWS)
+                        .map(|nr| (nr, c))
+                });
             }
             let mut merges_changed = false;
             for m in sheet.merges.iter_mut() {
@@ -328,7 +348,11 @@ pub(crate) fn try_insert(sheet: &mut Sheet, rect: (u32, u32, u32, u32), shift: S
             }
             let r2_eff = r2.min(used_r2);
             if used_c2 >= c1 {
-                shift_sparse_ray(sheet, (r1, c1, r2_eff, used_c2), |r, c| Some((r, c + n)));
+                shift_sparse_ray(sheet, (r1, c1, r2_eff, used_c2), |r, c| {
+                    c.checked_add(n)
+                        .filter(|&nc| nc < crate::sync::MAX_COLS)
+                        .map(|nc| (r, nc))
+                });
             }
             let mut merges_changed = false;
             for m in sheet.merges.iter_mut() {

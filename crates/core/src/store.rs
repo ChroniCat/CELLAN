@@ -2667,7 +2667,7 @@ impl CellStyles {
                     Some(r - n)
                 }
             } else if r >= at {
-                r.checked_add(n)
+                r.checked_add(n).filter(|&nr| nr < crate::sync::MAX_ROWS)
             } else {
                 Some(r)
             }
@@ -14514,7 +14514,7 @@ impl Store {
                     Some(r - n)
                 }
             } else if r >= at {
-                r.checked_add(n)
+                r.checked_add(n).filter(|&nr| nr < crate::sync::MAX_ROWS)
             } else {
                 Some(r)
             }

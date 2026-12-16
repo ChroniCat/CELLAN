@@ -61,10 +61,13 @@ impl Default for RolloutRetentionPolicy {
 pub struct ResumedSessionState {
     pub session_id: SessionId,
     pub transcript: SessionTranscript,
+    /// Historical decisions for audit only. Never seed live grants from this list.
     pub approval_rules: Vec<ApprovalRule>,
     pub last_seq: u64,
     pub last_turn_id: TurnId,
     pub skipped_corrupt_lines: usize,
+    /// Also true for missing rotation segments or a legacy text-only remote window.
+    pub context_incomplete: bool,
 }
 
 // ============================================================================
@@ -454,10 +457,10 @@ fn serialize_sanitized_record(record: &RolloutRecord) -> Result<(RolloutRecord, 
     let mut val =
         serde_json::to_value(record).map_err(|e| format!("序列化会话日志失败: {e}"))?;
     sanitize_json_value(&mut val);
-    let sanitized: RolloutRecord = serde_json::from_value(val.clone())
-        .map_err(|e| format!("校验脱敏会话日志失败: {e}"))?;
     let line =
         serde_json::to_string(&val).map_err(|e| format!("编码 JSONL 会话日志失败: {e}"))?;
+    let sanitized: RolloutRecord = serde_json::from_value(val)
+        .map_err(|e| format!("校验脱敏会话日志失败: {e}"))?;
     Ok((sanitized, line))
 }
 
@@ -547,9 +550,16 @@ impl RolloutWriterLoop {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("session");
-        self.rotation_index = self.rotation_index.saturating_add(1);
-        let rotated_name = format!("{stem}.rot-{}-{}.jsonl", now_unix_ms(), self.rotation_index);
-        let rotated_path = parent.join(rotated_name);
+        // A restarted recorder may rotate within the very same clock tick.
+        let timestamp = now_unix_ms();
+        let rotated_path = loop {
+            self.rotation_index = self.rotation_index.checked_add(1)
+                .ok_or("会话日志轮转编号已用尽")?;
+            let candidate = parent.join(format!("{stem}.rot-{timestamp}-{}.jsonl", self.rotation_index));
+            if !candidate.try_exists().map_err(|e| format!("检查会话日志轮转路径失败: {e}"))? {
+                break candidate;
+            }
+        };
 
         // Close current writer before renaming on Windows (open handle blocks rename).
         let placeholder_path = parent.join(format!(".{stem}.tmp-open"));
@@ -680,16 +690,20 @@ impl RolloutRecorder {
         let worker = thread::Builder::new()
             .name(format!("cellan-rollout-{}", sanitize_path_segment(&session_id)))
             .spawn(move || {
+                let mut pending_error = None;
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         WriterCmd::Append { line, flush_now } => {
-                            let _ = writer_loop.write_line(&line, flush_now);
+                            if let Err(error) = writer_loop.write_line(&line, flush_now) {
+                                pending_error.get_or_insert(error);
+                            }
                         }
                         WriterCmd::Flush(ack) => {
-                            let _ = ack.send(writer_loop.flush_inner());
+                            let res = pending_error.take().map_or_else(|| writer_loop.flush_inner(), Err);
+                            let _ = ack.send(res);
                         }
                         WriterCmd::Close(ack) => {
-                            let res = writer_loop.flush_inner();
+                            let res = pending_error.take().map_or_else(|| writer_loop.flush_inner(), Err);
                             let _ = ack.send(res);
                             break;
                         }
@@ -749,15 +763,36 @@ impl RolloutRecorder {
                 | RolloutPayload::Approval { .. }
                 | RolloutPayload::PatchCommitted { .. }
                 | RolloutPayload::Compaction { .. }
+                | RolloutPayload::Item(AgentItem::CompactionSummary { .. })
                 | RolloutPayload::TurnFinished { .. }
         );
         let seq = self.next_seq;
         let raw_record =
             RolloutRecord::new(seq, now_unix_ms(), self.session_id.clone(), payload);
-        let (sanitized, line) = serialize_sanitized_record(&raw_record)?;
+        let (mut sanitized, mut line) = serialize_sanitized_record(&raw_record)?;
+        if line.len().saturating_add(1) > MAX_ROLLOUT_LINE_BYTES {
+            // A skipped compaction would shift the prefix consumed by every
+            // subsequent compaction. Keep its boundary even if its window
+            // cannot fit after JSON escaping and credential redaction.
+            if let RolloutPayload::Item(AgentItem::CompactionSummary {
+                response_window, summary_text, ..
+            }) = &mut sanitized.payload
+            {
+                *response_window = None;
+                *summary_text = "压缩结果过大，历史不完整。继续前请重新读取工作表和相关文件。".into();
+                line = serde_json::to_string(&sanitized)
+                    .map_err(|e| format!("编码压缩记录失败: {e}"))?;
+            }
+            if line.len().saturating_add(1) > MAX_ROLLOUT_LINE_BYTES {
+                return Err("会话记录超过单条上限，已保留此前的历史。恢复后请重新核对数据。".into());
+            }
+        }
         tx.send(WriterCmd::Append { line, flush_now })
             .map_err(|_| "会话日志写入线程已退出".to_owned())?;
         self.next_seq = self.next_seq.saturating_add(1);
+        if matches!(&sanitized.payload, RolloutPayload::Item(AgentItem::CompactionSummary { .. })) {
+            self.flush()?;
+        }
         Ok(sanitized)
     }
 
@@ -806,7 +841,9 @@ impl RolloutRecorder {
     /// Reconstructs transcript items and session approval rules from a JSONL
     /// rollout file for session resume.
     pub fn resume_session(path: &Path) -> Result<ResumedSessionState, String> {
-        let (records, skipped_corrupt_lines) = load_session_with_diagnostics(path)?;
+        let (records, skipped_corrupt_lines) = load_session_segments(path)?;
+        let mut context_incomplete = skipped_corrupt_lines > 0;
+        let mut expected_seq = 1;
         let mut session_id = String::new();
         let mut replayed_items: Vec<AgentItem> = Vec::new();
         let mut approval_rules: Vec<ApprovalRule> = Vec::new();
@@ -815,6 +852,8 @@ impl RolloutRecorder {
         let mut last_turn_id = 0_u64;
 
         for rec in records {
+            context_incomplete |= rec.seq != expected_seq;
+            expected_seq = rec.seq.saturating_add(1);
             if session_id.is_empty() {
                 session_id = rec.session_id.clone();
             }
@@ -838,8 +877,24 @@ impl RolloutRecorder {
                         approval_rules.push(rule);
                     }
                 }
-                RolloutPayload::Item(item) => {
-                    if let AgentItem::CompactionSummary { compacted_items, .. } = &item {
+                RolloutPayload::Item(mut item) => {
+                    if let AgentItem::CompactionSummary {
+                        compacted_items, mode, response_window, summary_text, ..
+                    } = &mut item {
+                        if *mode == super::protocol::CompactionMode::RemoteResponses
+                            && response_window.as_ref().is_none_or(|window| {
+                                window.is_empty() || window.iter().any(|it| {
+                                    !it.is_object() || it["encrypted_content"].as_str()
+                                        .is_some_and(|s| s.contains("[REDACTED]"))
+                                })
+                            })
+                        {
+                            // Never send a redacted opaque token as if it were valid.
+                            *response_window = None;
+                            context_incomplete = true;
+                            summary_text.insert_str(0, "历史压缩记录不完整，继续前请重新读取工作表和相关文件。\n");
+                        }
+                        context_incomplete |= *compacted_items > replayed_items.len();
                         let drop_count = (*compacted_items).min(replayed_items.len());
                         if drop_count > 0 {
                             replayed_items.drain(0..drop_count);
@@ -860,6 +915,7 @@ impl RolloutRecorder {
             last_seq,
             last_turn_id,
             skipped_corrupt_lines,
+            context_incomplete,
         })
     }
 
@@ -953,6 +1009,57 @@ fn read_bounded_line(
     }
 }
 
+// Rotation may put the recent, uncompacted suffix in a previous file. Load
+// only contiguous segments from the same session, subject to retention limits.
+// A selected older segment must never pick up a later branch of the session.
+fn load_session_segments(path: &Path) -> Result<(Vec<RolloutRecord>, usize), String> {
+    let (current, mut skipped) = load_session_with_diagnostics(path)?;
+    let Some(first) = current.first().filter(|r| r.seq > 1) else {
+        return Ok((current, skipped));
+    };
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) else {
+        return Ok((current, skipped));
+    };
+    let mut next_seq = first.seq;
+    let session_id = first.session_id.clone();
+    let mut segments = vec![current];
+    let mut budget = DEFAULT_MAX_TOTAL_BYTES_PER_DOC.saturating_sub(
+        fs::metadata(path).map_or(0, |m| m.len())
+    );
+    let prefix = format!("{stem}.rot-");
+    let mut parts = Vec::new();
+    for sibling in RolloutRecorder::list_sessions(dir)? {
+        if let Some(suffix) = sibling.file_stem().and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix(&prefix))
+            && let Some((time, index)) = suffix.split_once('-')
+            && let (Ok(time), Ok(index)) = (time.parse::<u64>(), index.parse::<u32>())
+        {
+            parts.push((time, index, sibling));
+        }
+    }
+    parts.sort_unstable();
+    for (_, _, file) in parts.into_iter().rev().take(DEFAULT_MAX_SESSIONS_PER_DOC - 1) {
+        let Ok(meta) = file.symlink_metadata() else { break };
+        if !meta.is_file() || meta.len() > budget {
+            break;
+        }
+        budget -= meta.len();
+        let Ok((records, bad)) = load_session_with_diagnostics(&file) else { break };
+        if records.last().is_none_or(|r| r.seq.checked_add(1) != Some(next_seq))
+            || records.iter().any(|r| r.session_id != session_id)
+        {
+            break;
+        }
+        next_seq = records[0].seq;
+        skipped = skipped.saturating_add(bad);
+        segments.push(records);
+        if next_seq == 1 {
+            break;
+        }
+    }
+    Ok((segments.into_iter().rev().flatten().collect(), skipped))
+}
+
 fn load_session_with_diagnostics(path: &Path) -> Result<(Vec<RolloutRecord>, usize), String> {
     let file = File::open(path)
         .map_err(|e| format!("打开会话日志文件失败 {}: {e}", path.display()))?;
@@ -963,7 +1070,8 @@ fn load_session_with_diagnostics(path: &Path) -> Result<(Vec<RolloutRecord>, usi
     loop {
         match read_bounded_line(&mut reader, MAX_ROLLOUT_LINE_BYTES) {
             Ok(None) => break,
-            Ok(Some(Err(()))) | Err(_) => {
+            Err(error) => return Err(format!("读取会话日志失败: {error}")),
+            Ok(Some(Err(()))) => {
                 skipped_corrupt = skipped_corrupt.saturating_add(1);
                 continue;
             }
@@ -973,7 +1081,13 @@ fn load_session_with_diagnostics(path: &Path) -> Result<(Vec<RolloutRecord>, usi
                     continue;
                 }
                 match serde_json::from_str::<RolloutRecord>(trimmed) {
-                    Ok(rec) if rec.schema_version <= ROLLOUT_SCHEMA_VERSION => {
+                    Ok(mut rec) if rec.schema_version <= ROLLOUT_SCHEMA_VERSION => {
+                        if let RolloutPayload::Item(AgentItem::AssistantMessage { phase, .. }) =
+                            &mut rec.payload
+                            && phase.as_deref().is_some_and(|p| !super::provider::message_phase(p))
+                        {
+                            *phase = None;
+                        }
                         records.push(rec);
                     }
                     _ => {
@@ -1157,6 +1271,106 @@ mod tests {
     }
 
     #[test]
+    fn remote_compaction_windows_resume_in_order_and_redact_nested_secrets() {
+        use crate::ai_runtime::{provider::build_responses_compact_body, traits::CompactionRequest};
+        use serde_json::json;
+
+        let env = TestEnv::new("ai-remote-windows");
+        let path = env.path("doc_rollouts/windows.jsonl");
+        let policy = RolloutRetentionPolicy {
+            max_file_bytes: 320, // rotate before both compaction records
+            ..Default::default()
+        };
+        let message = |id| RolloutPayload::Item(AgentItem::AssistantMessage {
+            id,
+            text: format!("text {id}"),
+            phase: Some("stop".into()), // old client persisted a chat finish reason
+        });
+        let summary = |id, response_window| RolloutPayload::Item(AgentItem::CompactionSummary {
+            id,
+            summary_text: format!("UI summary {id}"),
+            response_window,
+            compacted_items: 2,
+            estimated_tokens_before: 500,
+            estimated_tokens_after: 200,
+            mode: CompactionMode::RemoteResponses,
+        });
+        let restored_input = || {
+            let state = RolloutRecorder::resume_session(&path).unwrap();
+            assert!(!state.context_incomplete);
+            assert!(state.transcript.items().iter().all(|item| matches!(item,
+                AgentItem::CompactionSummary { .. } | AgentItem::AssistantMessage { phase: None, .. }
+            )));
+            let body = build_responses_compact_body(&CompactionRequest {
+                config: Default::default(),
+                system_prompt: String::new(),
+                items: state.transcript.items().to_vec(),
+                previous_response_id: None,
+                custom_instructions: None,
+            });
+            body["input"].clone()
+        };
+        {
+            let mut recorder = RolloutRecorder::open_with_policy("test", path.clone(), policy).unwrap();
+            for id in 1..=3 {
+                recorder.record(message(id)).unwrap();
+            }
+            recorder.record(summary(4, Some(vec![
+                json!({"type":"compaction","encrypted_content":"opaque-one"}),
+                json!({"type":"message","role":"assistant","phase":"commentary",
+                    "content":[{"type":"output_text","text":"retained"}]}),
+            ]))).unwrap();
+            recorder.close().unwrap();
+        }
+        let first = restored_input();
+        assert_eq!(first.as_array().unwrap().len(), 3);
+        assert_eq!(first[0]["encrypted_content"], "opaque-one");
+        assert_eq!(first[1]["phase"], "commentary");
+        assert_eq!(first[2]["content"][0]["text"], "text 3");
+        {
+            let mut recorder = RolloutRecorder::open_with_policy("test", path.clone(), policy).unwrap();
+            recorder.record(message(5)).unwrap();
+            recorder.record(summary(6, Some(vec![
+                json!({"type":"message","role":"user","content":"next"}),
+                json!({"type":"compaction","encrypted_content":"opaque-two"}),
+                json!({"type":"future_record","fields":[{"api_key":"nested-fixture",
+                    "note":"Bearer inline-fixture-sensitive-value"}]}),
+            ]))).unwrap();
+            recorder.record(message(7)).unwrap();
+            recorder.close().unwrap();
+        }
+        let second = restored_input();
+        assert_eq!(second.as_array().unwrap().len(), 5);
+        assert_eq!(second[0]["content"], "next");
+        assert_eq!(second[1]["encrypted_content"], "opaque-two");
+        assert_eq!(second[2]["fields"][0]["api_key"], "[REDACTED]");
+        assert_eq!(second[3]["content"][0]["text"], "text 5");
+        assert_eq!(second[4]["content"][0]["text"], "text 7");
+        assert!(!second.to_string().contains("opaque-one"));
+        for segment in RolloutRecorder::list_sessions(path.parent().unwrap()).unwrap() {
+            let disk = fs::read_to_string(segment).unwrap();
+            assert!(!disk.contains("nested-fixture") && !disk.contains("inline-fixture"));
+        }
+
+        // Version 1 logs contained only a remote UI summary. Resume explicitly
+        // flags missing context and never invents an opaque provider token.
+        let legacy = env.path("doc_rollouts/legacy.jsonl");
+        let mut recorder = RolloutRecorder::open("legacy", legacy.clone()).unwrap();
+        recorder.record(message(1)).unwrap();
+        recorder.record(message(2)).unwrap();
+        recorder.record(summary(3, None)).unwrap();
+        recorder.close().unwrap();
+        assert!(!fs::read_to_string(&legacy).unwrap().contains("response_window"));
+        let resumed = RolloutRecorder::resume_session(&legacy).unwrap();
+        assert!(resumed.context_incomplete);
+        assert_eq!(resumed.skipped_corrupt_lines, 0);
+        assert!(matches!(&resumed.transcript.items()[0],
+            AgentItem::CompactionSummary { summary_text, response_window: None, .. }
+            if summary_text.contains("重新读取") && summary_text.contains("UI summary 3")
+        ));
+    }
+
+    #[test]
     fn rollout_resumes_compacted_transcript_and_enforces_rotation_retention() {
         let env = TestEnv::new("ai-rollout-rotate");
         let dir = env.path("doc_rollouts");
@@ -1184,6 +1398,7 @@ mod tests {
             rec.record(RolloutPayload::Item(AgentItem::CompactionSummary {
                 id: 5,
                 summary_text: "compacted 2 oldest items".to_owned(),
+                response_window: None,
                 compacted_items: 2,
                 estimated_tokens_before: 1000,
                 estimated_tokens_after: 300,

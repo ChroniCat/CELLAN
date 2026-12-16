@@ -6804,6 +6804,45 @@ impl BaselineBook {
         }
     }
 
+    pub fn default_style(&self) -> &crate::style::CellStyle {
+        self.styles.get(0)
+    }
+
+    pub fn any_style_in_rect(
+        &self,
+        sheet: usize,
+        rect: (u32, u32, u32, u32),
+        mut pred: impl FnMut(u32, u32, &crate::style::CellStyle) -> bool,
+    ) -> bool {
+        let Some(sh) = self.sheets.get(sheet) else {
+            return false;
+        };
+        if self.pending_structural.is_empty() {
+            for (k, sid) in sh.styles.iter_rect(rect) {
+                if pred(k.row, k.col, self.styles.get(sid)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let Some(pre_rect) = self.inverse_map_rect(sheet, rect) else {
+            return false;
+        };
+        let (r1, c1, r2, c2) = rect;
+        for (k, sid) in sh.styles.iter_rect(pre_rect) {
+            if let Some((nr, nc)) = self.forward_map_coord(sheet, k.row, k.col)
+                && nr >= r1
+                && nr <= r2
+                && nc >= c1
+                && nc <= c2
+                && pred(nr, nc, self.styles.get(sid))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn has_any_style_in_rect(&self, sheet: usize, rect: (u32, u32, u32, u32)) -> bool {
         let Some(sh) = self.sheets.get(sheet) else {
             return false;

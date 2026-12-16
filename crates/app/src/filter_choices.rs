@@ -398,6 +398,21 @@ impl Choices {
         (out, count == total, count)
     }
 
+    /// O(1) 消费选项表并生成「仅筛选此项」的 `(放行集合, 是否全选, 保留项数)`，
+    /// 忽略搜索未勾选集合与「添加到筛选器」选项，确保严格仅保留目标项。
+    pub(super) fn into_only_item_for_apply(mut self, idx: usize) -> (HashSet<String>, bool, usize) {
+        let total = self.items.len();
+        if idx >= total {
+            return (HashSet::new(), true, total);
+        }
+        if total == 1 {
+            return (HashSet::new(), true, 1);
+        }
+        let mut out = HashSet::with_capacity(1);
+        out.insert(std::mem::take(&mut self.items[idx].0));
+        (out, false, 1)
+    }
+
     fn prepare(
         column: FilterColumn,
         allows: Option<&HashSet<String>>,
@@ -515,11 +530,19 @@ impl Choices {
         height: f32,
         search: &str,
         changes: &mut Arc<HashMap<String, bool>>,
-    ) {
+    ) -> Option<usize> {
         self.sync_search(search);
         let visible_len = self.shown_len();
         let search_active = self.search_active;
         let show_empty_hint = search_active && visible_len == 0;
+        let only_action = ui_kit::ChecklistHoverAction {
+            label: crate::i18n::pick("仅筛选此项", "Only"),
+            tooltip: crate::i18n::pick(
+                "仅筛选此项并立即应用",
+                "Filter only this item immediately",
+            ),
+        };
+        let mut only_clicked_idx = None;
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()
             .id_salt("filter_list")
@@ -614,7 +637,19 @@ impl Choices {
                             choice_display_label(value.as_str(), self.labels.get(i).map(String::as_str));
                         let cnt = self.item_count(i);
                         let cnt_text = (cnt > 0).then(|| ui_kit::format_count(u64::from(cnt)));
-                        if checkbox_with_count(ui, label.as_ref(), cnt_text.as_deref(), on, false) {
+                        let row_res = ui_kit::checklist_row_with_hover_action(
+                            ui,
+                            ("flt_val", i),
+                            label.as_ref(),
+                            cnt_text.as_deref(),
+                            on,
+                            false,
+                            20.0,
+                            Some(only_action),
+                        );
+                        if row_res.action_clicked {
+                            only_clicked_idx = Some(i);
+                        } else if row_res.toggled {
                             let next = !on;
                             let c = u64::from(cnt);
                             if search_active {
@@ -653,6 +688,7 @@ impl Choices {
                     }
                 }
             });
+        only_clicked_idx
     }
 }
 
@@ -4113,5 +4149,264 @@ mod tests {
         assert!(CompiledDateQuery::compile("年").matches(i32::MIN, u32::MAX, u32::MAX));
         assert!(CompiledDateQuery::compile("日").matches(i32::MIN, u32::MAX, u32::MAX));
         assert!(CompiledDateQuery::compile("4294967295").matches(i32::MIN, u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn filter_popup_hover_only_this_item_applies_immediately_with_undo_search_protection_and_roundtrip() {
+        let env = crate::test_env::TestEnv::new("filter-hover-only-this-item");
+        fn find_text_rect(
+            shapes: &[egui::epaint::Shape],
+            needle: &str,
+            out: &mut Option<egui::Rect>,
+        ) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => {
+                        if ts.galley.job.text == needle && out.is_none() {
+                            *out = Some(ts.visual_bounding_rect());
+                        }
+                    }
+                    egui::epaint::Shape::Vec(inner) => find_text_rect(inner, needle, out),
+                    _ => {}
+                }
+            }
+        }
+        let locate = |out: &egui::FullOutput, needle: &str| -> Option<egui::Rect> {
+            let mut found = None;
+            for clipped in &out.shapes {
+                find_text_rect(std::slice::from_ref(&clipped.shape), needle, &mut found);
+                if found.is_some() {
+                    break;
+                }
+            }
+            found
+        };
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("区域".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            for (r, (region, amt)) in [
+                (1u32, ("华东", 100.0)),
+                (2, ("华南", 200.0)),
+                (3, ("华东", 300.0)),
+                (4, ("华北", 400.0)),
+                (5, ("", 500.0)),
+            ] {
+                if !region.is_empty() {
+                    sh.set(r, 0, Cell { value: Value::Text(region.into()), formula: None });
+                }
+                sh.set(r, 1, Cell { value: Value::Number(amt), formula: None });
+            }
+            sh.set(7, 1, Cell { value: Value::Empty, formula: Some("=SUBTOTAL(109,B2:B6)".into()) });
+            sh.filter = Some(Filter::new(0, 0, 5, 1));
+        }
+        app.recalc_all_and_deps_adaptive();
+        assert_eq!(app.wb.sheet(0).value(7, 1), Value::Number(1500.0));
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+        let run = |app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.filter_dialog(ctx),
+            )
+        };
+        let open_popup = |app: &mut SheetApp| {
+            let range = app.wb.sheet(0).filter.as_ref().unwrap().range;
+            app.dialogs.data.filter_popup = FilterPopup::open_for_range(
+                app.wb.sheet(0),
+                &app.wb.styles,
+                app.wb.date_system,
+                app.doc_gen,
+                range,
+                0,
+                egui::pos2(60.0, 60.0),
+                Some(ctx.clone()),
+            );
+            let _ = run(app, vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+            run(app, vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))])
+        };
+        let click_at = |app: &mut SheetApp, pos: egui::Pos2| {
+            let _ = run(app, vec![egui::Event::PointerMoved(pos)]);
+            let _ = run(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            run(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            )
+        };
+
+        // 1. Not hovered -> 「仅筛选此项」 is hidden; hovering "(全选)" must NOT show it.
+        let out = open_popup(&mut app);
+        assert!(locate(&out, "仅筛选此项").is_none());
+        let select_all_rect = locate(&out, "(全选)").expect("(全选) row");
+        let out_all = run(
+            &mut app,
+            vec![egui::Event::PointerMoved(select_all_rect.center())],
+        );
+        assert!(
+            locate(&out_all, "仅筛选此项").is_none(),
+            "(全选) row must never show 仅筛选此项"
+        );
+
+        // 2. Hover "华南" -> reveals 「仅筛选此项」 (including AccessKit button); clicking applies & closes immediately!
+        let south_rect = locate(&out_all, "华南").expect("华南 row");
+        let out_hov = run(&mut app, vec![egui::Event::PointerMoved(south_rect.center())]);
+        let only_rect = locate(&out_hov, "仅筛选此项").expect("hovering 华南 must show 仅筛选此项");
+        let has_a11y_only = out_hov
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .is_some_and(|u| u.nodes.iter().any(|(_, n)| n.label() == Some("仅筛选此项")));
+        assert!(has_a11y_only, "AccessKit must expose 仅筛选此项 button");
+        let undo_before = app.undo.depth().0;
+        let _ = click_at(&mut app, only_rect.center());
+        assert!(app.dialogs.data.filter_popup.is_none(), "clicking 仅筛选此项 must close popup immediately");
+        {
+            let sh = app.wb.sheet(0);
+            assert!(sh.hidden_rows.contains(&1));
+            assert!(!sh.hidden_rows.contains(&2), "华南 row 2 must stay visible");
+            assert!(sh.hidden_rows.contains(&3));
+            assert!(sh.hidden_rows.contains(&4));
+            assert!(sh.hidden_rows.contains(&5));
+            assert_eq!(sh.value(7, 1), Value::Number(200.0));
+        }
+        assert_eq!(app.undo.depth().0, undo_before + 1);
+
+        // 3. No-op when clicking 「仅筛选此项」 on the already-isolated item ("华南"): zero extra undo!
+        let out_noop = open_popup(&mut app);
+        let south_rect2 = locate(&out_noop, "华南").expect("华南 row on reopen");
+        let out_hov2 = run(&mut app, vec![egui::Event::PointerMoved(south_rect2.center())]);
+        let only_rect2 = locate(&out_hov2, "仅筛选此项").expect("仅筛选此项 on 华南");
+        let depth_before_noop = app.undo.depth();
+        let _ = click_at(&mut app, only_rect2.center());
+        assert!(app.dialogs.data.filter_popup.is_none());
+        assert_eq!(app.undo.depth(), depth_before_noop, "repeating 仅筛选此项 on same item must be a no-op");
+
+        // 4. Undo & Redo work cleanly in one step.
+        assert!(app.apply_undo(false));
+        assert!(app.wb.sheet(0).hidden_rows.is_empty());
+        assert_eq!(app.wb.sheet(0).value(7, 1), Value::Number(1500.0));
+        assert!(app.apply_undo(true));
+        assert!(!app.wb.sheet(0).hidden_rows.contains(&2));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&1));
+        assert_eq!(app.wb.sheet(0).value(7, 1), Value::Number(200.0));
+
+        // 5. Search active + add_search_to_selection=true: clicking 「仅筛选此项」 on "华北" still isolates ONLY "华北"!
+        let _ = open_popup(&mut app);
+        {
+            let pop = app.dialogs.data.filter_popup.as_mut().unwrap();
+            pop.search = "华".into();
+            pop.list.add_search_to_selection = true;
+        }
+        let out_search = run(&mut app, vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+        let north_rect = locate(&out_search, "华北").expect("华北 row in search");
+        let out_hov_n = run(&mut app, vec![egui::Event::PointerMoved(north_rect.center())]);
+        let only_rect_n = locate(&out_hov_n, "仅筛选此项").expect("仅筛选此项 in search mode");
+        let _ = click_at(&mut app, only_rect_n.center());
+        assert!(app.dialogs.data.filter_popup.is_none());
+        {
+            let sh = app.wb.sheet(0);
+            assert!(sh.hidden_rows.contains(&1));
+            assert!(sh.hidden_rows.contains(&2), "must NOT keep 华南 when clicking 仅筛选此项 on 华北");
+            assert!(sh.hidden_rows.contains(&3));
+            assert!(!sh.hidden_rows.contains(&4), "华北 row 4 must be visible");
+            assert!(sh.hidden_rows.contains(&5));
+            assert_eq!(sh.value(7, 1), Value::Number(400.0));
+        }
+
+        // 6. Blanks row: clicking 「仅筛选此项」 on "（空白）" keeps ONLY blank row 5.
+        let out_b = open_popup(&mut app);
+        let blank_rect = locate(&out_b, "（空白）").expect("（空白） row");
+        let out_hov_b = run(&mut app, vec![egui::Event::PointerMoved(blank_rect.center())]);
+        let only_rect_b = locate(&out_hov_b, "仅筛选此项").expect("仅筛选此项 on blanks");
+        let _ = click_at(&mut app, only_rect_b.center());
+        assert!(app.dialogs.data.filter_popup.is_none());
+        {
+            let sh = app.wb.sheet(0);
+            assert!(sh.hidden_rows.contains(&1) && sh.hidden_rows.contains(&4));
+            assert!(!sh.hidden_rows.contains(&5), "blank row 5 must stay visible");
+            assert_eq!(sh.value(7, 1), Value::Number(500.0));
+        }
+
+        // 7. Clears stale criteria/top/dynamic rules and isolates "华东" (rows 1 & 3, SUBTOTAL = 400).
+        {
+            let f = app.wb.sheet_mut(0).filter.as_mut().unwrap();
+            f.criteria.insert(0, Criterion::new(CmpOp::Eq, "华北"));
+            f.dynamic_filters.insert(0, sheetcore::sort_filter::DynamicFilter::AboveAverage);
+        }
+        let out_e = open_popup(&mut app);
+        let east_rect = locate(&out_e, "华东").expect("华东 row");
+        let out_hov_e = run(&mut app, vec![egui::Event::PointerMoved(east_rect.center())]);
+        let only_rect_e = locate(&out_hov_e, "仅筛选此项").expect("仅筛选此项 on 华东");
+        let _ = click_at(&mut app, only_rect_e.center());
+        assert!(app.dialogs.data.filter_popup.is_none());
+        {
+            let sh = app.wb.sheet(0);
+            let f = sh.filter.as_ref().unwrap();
+            assert!(f.criteria.is_empty() && f.dynamic_filters.is_empty());
+            assert!(!sh.hidden_rows.contains(&1) && !sh.hidden_rows.contains(&3));
+            assert!(sh.hidden_rows.contains(&2) && sh.hidden_rows.contains(&4) && sh.hidden_rows.contains(&5));
+            assert_eq!(sh.value(7, 1), Value::Number(400.0));
+        }
+
+        // 8. Sheet protection (allow_auto_filter = false) rejects 「仅筛选此项」 with zero mutation.
+        app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection {
+            sheet: true,
+            ..Default::default()
+        });
+        let depth_prot = app.undo.depth();
+        let hidden_prot = app.wb.sheet(0).hidden_rows.clone();
+        let out_p = open_popup(&mut app);
+        let south_rect_p = locate(&out_p, "华南").expect("华南 row under protection");
+        let out_hov_p = run(&mut app, vec![egui::Event::PointerMoved(south_rect_p.center())]);
+        let only_rect_p = locate(&out_hov_p, "仅筛选此项").expect("仅筛选此项 under protection");
+        let _ = click_at(&mut app, only_rect_p.center());
+        assert!(app.dialogs.data.filter_popup.is_none());
+        assert_eq!(app.undo.depth(), depth_prot);
+        assert_eq!(app.wb.sheet(0).hidden_rows, hidden_prot);
+        app.wb.sheet_mut(0).protection = None;
+
+        // 9. XLSX save & reopen roundtrip preserves the 「仅筛选此项」 filter ("华东").
+        let path = env.path("hover_only_roundtrip.xlsx");
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        let reloaded = sheetcore::xlsx::load(&path).unwrap();
+        let rf = reloaded.sheet(0).filter.as_ref().expect("filter preserved in xlsx");
+        assert_eq!(rf.allows.get(&0), Some(&HashSet::from(["华东".to_owned()])));
+        assert_eq!(reloaded.sheet(0).hidden_rows, app.wb.sheet(0).hidden_rows);
+
+        // 10. O(1) `into_only_item_for_apply` single-item column returns all_on = true.
+        let mut single_sheet = Sheet::new("Single");
+        single_sheet.set(0, 0, Cell { value: Value::Text("Col".into()), formula: None });
+        single_sheet.set(1, 0, Cell { value: Value::Text("OnlyVal".into()), formula: None });
+        let single_list = Choices::prepare(
+            FilterColumn::new(&single_sheet, (0, 0, 1, 0), 0),
+            None,
+            &HashMap::new(),
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let (set, all_on, cnt) = single_list.into_only_item_for_apply(0);
+        assert!(all_on && set.is_empty() && cnt == 1);
     }
 }

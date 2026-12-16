@@ -748,6 +748,628 @@ impl SheetApp {
         }
     }
 
+    /// 行号 / 列标右键菜单「行统计 / 列统计」一键生成汇总公式（求和 / 平均值 / 计数 / 最大值 / 最小值）。
+    /// - `AppendRowSummaryRight` / `AppendColSummaryBelow`：在数据右侧/底部空白列/行通过 `execute_cell_batch_edit` 写入（离线与协作通用）；
+    /// - `InsertSummaryRowBelow` / `InsertSummaryColRight`：离线原子插入新汇总行/列并写入公式（单步 `commit_structure_tx` 撤销）。
+    pub(crate) fn apply_head_stat_formula(
+        &mut self,
+        target: crate::ctx_menu_ops::HeadStatTarget,
+        func: crate::ctx_menu_ops::HeadStatFunc,
+    ) {
+        use crate::ctx_menu_ops::{HeadStatTarget, selected_axis_intervals};
+        use sheetcore::model::col_label;
+        use sheetcore::style::{Border, BorderSide};
+        use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+        use sheetcore::tx::{CellBatchIntent, CellWrite, StyledCellWrite, TxIntent};
+
+        const MAX_SUMMARY_FORMULAS: usize = 50_000;
+        const MAX_EXCEL_ARGS: usize = 255;
+
+        if self.edit_blocked() {
+            return;
+        }
+        if self.doc.calc.deps_pending {
+            self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+            return;
+        }
+        if !self.finish_pending_edit() {
+            return;
+        }
+        let is_col_mode = matches!(
+            target,
+            HeadStatTarget::InsertSummaryColRight | HeadStatTarget::AppendColSummaryBelow
+        );
+        let is_insert_mode = matches!(
+            target,
+            HeadStatTarget::InsertSummaryRowBelow | HeadStatTarget::InsertSummaryColRight
+        );
+        if is_insert_mode {
+            let (perm, what) = if is_col_mode {
+                (sheetcore::protection::ProtOp::InsertColumns, "插入汇总列")
+            } else {
+                (sheetcore::protection::ProtOp::InsertRows, "插入汇总行")
+            };
+            if self.prot_denied(perm, what) {
+                return;
+            }
+            if self.net.is_some() || self.doc.collab.room_lost {
+                self.status = if is_col_mode {
+                    "当前协作会话暂不支持原子插入并写入汇总列，请改用「底部添加列汇总」或先插入空列".into()
+                } else {
+                    "当前协作会话暂不支持原子插入并写入汇总行，请改用「右侧添加行汇总」或先插入空行".into()
+                };
+                return;
+            }
+        }
+        let rects = self.sel_rects();
+        let intervals = selected_axis_intervals(&rects, is_col_mode);
+        if intervals.is_empty() {
+            return;
+        }
+        if intervals.len() > MAX_EXCEL_ARGS {
+            self.status = "离散选区过多（超过公式参数上限 255 段），请缩小选区".into();
+            return;
+        }
+        let axis_limit = if is_col_mode { MAX_COLS } else { MAX_ROWS };
+        let total_sel: u64 = intervals.iter().map(|&(a, b)| u64::from(b - a) + 1).sum();
+        if total_sel >= u64::from(axis_limit) {
+            self.status = "不能对整张工作表直接插入汇总，请先选中数据所在的行或列".into();
+            return;
+        }
+        let si = self.sheet_idx;
+        let Some((ur1, uc1, ur2, uc2)) = self.wb.sheet(si).used_bounds() else {
+            self.status = "当前工作表没有可统计的数据".into();
+            return;
+        };
+
+        let summary_label = if crate::i18n::is_en() {
+            func.en_label()
+        } else {
+            func.zh_label()
+        };
+        let build_bold_style = |base: &sheetcore::style::CellStyle, add_top_border: bool| -> sheetcore::style::CellStyle {
+            let mut st = base.clone();
+            st.bold = true;
+            if add_top_border && st.border[BorderSide::Top.idx()].is_none() {
+                st.border[BorderSide::Top.idx()] = Border {
+                    style: 1,
+                    color: [0, 0, 0],
+                };
+            }
+            st
+        };
+        let make_bold_style = |styles: &mut sheetcore::style::StyleTable, base_sid: u16, add_top_border: bool| -> u16 {
+            let st = build_bold_style(styles.get(base_sid), add_top_border);
+            styles.intern(st)
+        };
+        let format_col_args = |col: u32, ivs: &[(u32, u32)]| -> String {
+            ivs.iter()
+                .map(|&(a, b)| {
+                    if a == b {
+                        cell_name(a, col)
+                    } else {
+                        format!("{}:{}", cell_name(a, col), cell_name(b, col))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let format_row_args = |row: u32, ivs: &[(u32, u32)]| -> String {
+            ivs.iter()
+                .map(|&(a, b)| {
+                    if a == b {
+                        cell_name(row, a)
+                    } else {
+                        format!("{}:{}", cell_name(row, a), cell_name(row, b))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+
+        match target {
+            HeadStatTarget::InsertSummaryRowBelow => {
+                let last_r = intervals.last().unwrap().1;
+                let Some(target_r) = last_r.checked_add(1).filter(|&v| v < MAX_ROWS) else {
+                    self.status = "已到达工作表底部边界，无法在下方插入汇总行".into();
+                    return;
+                };
+                // 稀疏扫描所选行内的数据列
+                let (min_used_col, col_styles, use_subtotal): (
+                    Option<u32>,
+                    std::collections::BTreeMap<u32, u16>,
+                    bool,
+                ) = {
+                    let sh = self.wb.sheet(si);
+                    let mut min_c: Option<u32> = None;
+                    let mut num_cols: std::collections::BTreeMap<u32, u16> =
+                        std::collections::BTreeMap::new();
+                    let use_subtotal = intervals.len() == 1
+                        && !sh.hidden_rows.is_empty()
+                        && sh.hidden_rows.intersects_range(intervals[0].0, intervals[0].1);
+                    for &(lo, hi) in &intervals {
+                        let r_lo = lo.max(ur1);
+                        let r_hi = hi.min(ur2);
+                        if r_lo > r_hi {
+                            continue;
+                        }
+                        for (cr, view) in sh.iter_rect_views((r_lo, uc1, r_hi, uc2)) {
+                            if sh.hidden_rows.contains(&cr.row)
+                                || sh.hidden_rows_user.contains(&cr.row)
+                            {
+                                continue;
+                            }
+                            if matches!(view.value().as_ref(), Value::Empty)
+                                && view.formula().is_none()
+                            {
+                                continue;
+                            }
+                            min_c = Some(min_c.map_or(cr.col, |m| m.min(cr.col)));
+                            if matches!(view.value().as_ref(), Value::Number(_)) {
+                                num_cols.insert(cr.col, sh.style_of(cr.row, cr.col));
+                            }
+                        }
+                    }
+                    (min_c, num_cols, use_subtotal)
+                };
+                if col_styles.is_empty() {
+                    self.status = "所选行中没有可统计的数值列".into();
+                    return;
+                }
+                if col_styles.len() > MAX_SUMMARY_FORMULAS {
+                    self.status = "待生成汇总公式过多，请缩小选区范围".into();
+                    return;
+                }
+                let op = sheetcore::structural::Structural::InsertRows {
+                    at: target_r,
+                    n: 1,
+                };
+                if self.structural_partially_slices_pivot(si, &op) {
+                    self.status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
+                    return;
+                }
+                let label = format!("插入汇总行（{}）", func.zh_label());
+                let mut writes = Vec::with_capacity(col_styles.len() + 1);
+                let first_num_col = *col_styles.keys().next().unwrap();
+                let last_num_col = *col_styles.keys().next_back().unwrap();
+                let mut sel_c1 = first_num_col;
+                if let Some(mc) = min_used_col
+                    && mc < first_num_col
+                {
+                    let label_st = build_bold_style(self.wb.styles.get(0), true);
+                    writes.push(StyledCellWrite {
+                        row: target_r,
+                        col: mc,
+                        cell: Some(Cell {
+                            value: Value::Text(summary_label.into()),
+                            formula: None,
+                        }),
+                        style: Some(label_st),
+                    });
+                    sel_c1 = mc;
+                }
+                for (c, base_sid) in col_styles {
+                    let formula = if use_subtotal {
+                        let (r1, r2) = intervals[0];
+                        format!(
+                            "=SUBTOTAL({},{}:{})",
+                            func.subtotal_code(),
+                            cell_name(r1, c),
+                            cell_name(r2, c)
+                        )
+                    } else {
+                        format!("={}({})", func.excel_name(), format_col_args(c, &intervals))
+                    };
+                    let st = build_bold_style(self.wb.styles.get(base_sid), true);
+                    writes.push(StyledCellWrite {
+                        row: target_r,
+                        col: c,
+                        cell: Some(Cell {
+                            value: Value::Empty,
+                            formula: Some(formula.into()),
+                        }),
+                        style: Some(st),
+                    });
+                }
+                let focus = (si, target_r, sel_c1);
+                if let Err(err) = self.execute_local_tx(
+                    TxIntent::StructuralWithCells {
+                        sheet: si,
+                        op,
+                        writes,
+                    },
+                    Some(label.clone()),
+                    focus,
+                ) {
+                    self.status = err.message().into();
+                    return;
+                }
+                self.sel = (target_r, sel_c1);
+                self.sel_end = (target_r, last_num_col);
+                self.doc.view.extra_sel.clear();
+                self.status = format!("已在第 {} 行{label}（可 Ctrl+Z 撤销）", target_r + 1);
+            }
+
+            HeadStatTarget::AppendRowSummaryRight => {
+                let (max_used_col, row_spans, header_row): (
+                    Option<u32>,
+                    std::collections::BTreeMap<u32, (u32, u32, u16)>,
+                    Option<u32>,
+                ) = {
+                    let sh = self.wb.sheet(si);
+                    let mut max_c: Option<u32> = None;
+                    let mut spans: std::collections::BTreeMap<u32, (u32, u32, u16)> =
+                        std::collections::BTreeMap::new();
+                    let mut text_only_first: Option<u32> = None;
+                    let first_sel_row = intervals[0].0;
+                    for &(lo, hi) in &intervals {
+                        let r_lo = lo.max(ur1);
+                        let r_hi = hi.min(ur2);
+                        if r_lo > r_hi {
+                            continue;
+                        }
+                        for (cr, view) in sh.iter_rect_views((r_lo, uc1, r_hi, uc2)) {
+                            if sh.hidden_rows.contains(&cr.row)
+                                || sh.hidden_rows_user.contains(&cr.row)
+                                || sh.hidden_cols.contains(&cr.col)
+                            {
+                                continue;
+                            }
+                            if matches!(view.value().as_ref(), Value::Empty)
+                                && view.formula().is_none()
+                            {
+                                continue;
+                            }
+                            max_c = Some(max_c.map_or(cr.col, |m| m.max(cr.col)));
+                            if matches!(view.value().as_ref(), Value::Number(_)) {
+                                let st = sh.style_of(cr.row, cr.col);
+                                spans
+                                    .entry(cr.row)
+                                    .and_modify(|(lo_c, hi_c, last_st)| {
+                                        *lo_c = (*lo_c).min(cr.col);
+                                        *hi_c = (*hi_c).max(cr.col);
+                                        *last_st = st;
+                                    })
+                                    .or_insert((cr.col, cr.col, st));
+                            } else if cr.row == first_sel_row {
+                                text_only_first = Some(cr.row);
+                            }
+                        }
+                    }
+                    let hdr = if let Some(r0) = text_only_first
+                        && !spans.contains_key(&r0)
+                    {
+                        Some(r0)
+                    } else if let Some(&first_num_r) = spans.keys().next()
+                        && first_num_r > 0
+                    {
+                        let prev = first_num_r - 1;
+                        let has_prev_text = sh
+                            .iter_rect_views((prev, uc1, prev, uc2))
+                            .any(|(_, v)| matches!(v.value().as_ref(), Value::Text(t) if !t.trim().is_empty()));
+                        has_prev_text.then_some(prev)
+                    } else {
+                        None
+                    };
+                    (max_c, spans, hdr)
+                };
+                if row_spans.is_empty() {
+                    self.status = "所选行中没有可统计的数值单元格".into();
+                    return;
+                }
+                if row_spans.len() > MAX_SUMMARY_FORMULAS {
+                    self.status = "待生成汇总公式过多（上限 50,000 行），请缩小选区".into();
+                    return;
+                }
+                let Some(target_c) = max_used_col.and_then(|c| c.checked_add(1)).filter(|&v| v < MAX_COLS) else {
+                    self.status = "已到达工作表右侧边界，无法在右侧添加行汇总".into();
+                    return;
+                };
+                let styles_before = self.wb.styles.clone();
+                let mut writes = Vec::with_capacity(row_spans.len() + 1);
+                let first_r = *row_spans.keys().next().unwrap();
+                let last_r = *row_spans.keys().next_back().unwrap();
+                let mut sel_r1 = first_r;
+                if let Some(hr) = header_row
+                    && self.wb.sheet(si).get(hr, target_c).is_none_or(|c| c.is_blank())
+                {
+                    let label_sid = make_bold_style(&mut self.wb.styles, 0, false);
+                    writes.push(CellWrite::cell_and_style(
+                        hr,
+                        target_c,
+                        Cell {
+                            value: Value::Text(summary_label.into()),
+                            formula: None,
+                        },
+                        label_sid,
+                    ));
+                    sel_r1 = sel_r1.min(hr);
+                }
+                for (r, (c_lo, c_hi, base_sid)) in row_spans {
+                    let formula = format!(
+                        "={}({}:{})",
+                        func.excel_name(),
+                        cell_name(r, c_lo),
+                        cell_name(r, c_hi)
+                    );
+                    let sid = make_bold_style(&mut self.wb.styles, base_sid, false);
+                    writes.push(CellWrite::cell_and_style(
+                        r,
+                        target_c,
+                        Cell {
+                            value: Value::Empty,
+                            formula: Some(formula.into()),
+                        },
+                        sid,
+                    ));
+                }
+                let label = format!("右侧添加行汇总（{}）", func.zh_label());
+                let focus = (si, sel_r1, target_c);
+                match self.execute_cell_batch_edit(CellBatchIntent { sheet: si, writes }, &label, focus) {
+                    Ok(_) => {
+                        self.sel = (sel_r1, target_c);
+                        self.sel_end = (last_r, target_c);
+                        self.doc.view.extra_sel.clear();
+                        self.status = format!("已在 {} 列{label}", col_label(target_c));
+                    }
+                    Err(err) => {
+                        self.wb.styles = styles_before;
+                        if self.status.is_empty() {
+                            self.status = err.message().into();
+                        }
+                    }
+                }
+            }
+
+            HeadStatTarget::InsertSummaryColRight => {
+                let last_c = intervals.last().unwrap().1;
+                let Some(target_c) = last_c.checked_add(1).filter(|&v| v < MAX_COLS) else {
+                    self.status = "已到达工作表右侧边界，无法在右侧插入汇总列".into();
+                    return;
+                };
+                let (row_styles, header_row): (
+                    std::collections::BTreeMap<u32, u16>,
+                    Option<u32>,
+                ) = {
+                    let sh = self.wb.sheet(si);
+                    let mut num_rows: std::collections::BTreeMap<u32, u16> =
+                        std::collections::BTreeMap::new();
+                    for &(lo, hi) in &intervals {
+                        let c_lo = lo.max(uc1);
+                        let c_hi = hi.min(uc2);
+                        if c_lo > c_hi {
+                            continue;
+                        }
+                        for (cr, view) in sh.iter_rect_views((ur1, c_lo, ur2, c_hi)) {
+                            if sh.hidden_cols.contains(&cr.col)
+                                || sh.hidden_rows.contains(&cr.row)
+                                || sh.hidden_rows_user.contains(&cr.row)
+                            {
+                                continue;
+                            }
+                            if matches!(view.value().as_ref(), Value::Number(_)) {
+                                num_rows.insert(cr.row, sh.style_of(cr.row, cr.col));
+                            }
+                        }
+                    }
+                    let hdr = num_rows.keys().next().copied().and_then(|first_r| {
+                        if first_r == 0 {
+                            return None;
+                        }
+                        let prev = first_r - 1;
+                        let has_hdr = intervals.iter().any(|&(lo, hi)| {
+                            let c_lo = lo.max(uc1);
+                            let c_hi = hi.min(uc2);
+                            c_lo <= c_hi
+                                && sh.iter_rect_views((prev, c_lo, prev, c_hi)).any(|(_, v)| {
+                                    matches!(v.value().as_ref(), Value::Text(t) if !t.trim().is_empty())
+                                })
+                        });
+                        has_hdr.then_some(prev)
+                    });
+                    (num_rows, hdr)
+                };
+                if row_styles.is_empty() {
+                    self.status = "所选列中没有可统计的数值行".into();
+                    return;
+                }
+                if row_styles.len() > MAX_SUMMARY_FORMULAS {
+                    self.status = "待生成汇总公式过多（上限 50,000 行），请缩小选区".into();
+                    return;
+                }
+                let op = sheetcore::structural::Structural::InsertCols {
+                    at: target_c,
+                    n: 1,
+                };
+                if self.structural_partially_slices_pivot(si, &op) {
+                    self.status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
+                    return;
+                }
+                let label = format!("插入汇总列（{}）", func.zh_label());
+                let mut writes = Vec::with_capacity(row_styles.len() + 1);
+                let first_r = *row_styles.keys().next().unwrap();
+                let last_r = *row_styles.keys().next_back().unwrap();
+                let mut sel_r1 = first_r;
+                if let Some(hr) = header_row {
+                    let label_st = build_bold_style(self.wb.styles.get(0), false);
+                    writes.push(StyledCellWrite {
+                        row: hr,
+                        col: target_c,
+                        cell: Some(Cell {
+                            value: Value::Text(summary_label.into()),
+                            formula: None,
+                        }),
+                        style: Some(label_st),
+                    });
+                    sel_r1 = sel_r1.min(hr);
+                }
+                for (r, base_sid) in row_styles {
+                    let formula = format!("={}({})", func.excel_name(), format_row_args(r, &intervals));
+                    let st = build_bold_style(self.wb.styles.get(base_sid), false);
+                    writes.push(StyledCellWrite {
+                        row: r,
+                        col: target_c,
+                        cell: Some(Cell {
+                            value: Value::Empty,
+                            formula: Some(formula.into()),
+                        }),
+                        style: Some(st),
+                    });
+                }
+                let focus = (si, sel_r1, target_c);
+                if let Err(err) = self.execute_local_tx(
+                    TxIntent::StructuralWithCells {
+                        sheet: si,
+                        op,
+                        writes,
+                    },
+                    Some(label.clone()),
+                    focus,
+                ) {
+                    self.status = err.message().into();
+                    return;
+                }
+                self.sel = (sel_r1, target_c);
+                self.sel_end = (last_r, target_c);
+                self.doc.view.extra_sel.clear();
+                self.status = format!("已在 {} 列{label}（可 Ctrl+Z 撤销）", col_label(target_c));
+            }
+
+            HeadStatTarget::AppendColSummaryBelow => {
+                let (max_used_row, col_spans, has_left_label_col): (
+                    Option<u32>,
+                    std::collections::BTreeMap<u32, (u32, u32, u16, bool)>,
+                    bool,
+                ) = {
+                    let sh = self.wb.sheet(si);
+                    let mut max_r: Option<u32> = None;
+                    let mut spans: std::collections::BTreeMap<u32, (u32, u32, u16, bool)> =
+                        std::collections::BTreeMap::new();
+                    for &(lo, hi) in &intervals {
+                        let c_lo = lo.max(uc1);
+                        let c_hi = hi.min(uc2);
+                        if c_lo > c_hi {
+                            continue;
+                        }
+                        for (cr, view) in sh.iter_rect_views((ur1, c_lo, ur2, c_hi)) {
+                            if sh.hidden_cols.contains(&cr.col)
+                                || sh.hidden_rows.contains(&cr.row)
+                                || sh.hidden_rows_user.contains(&cr.row)
+                            {
+                                continue;
+                            }
+                            if matches!(view.value().as_ref(), Value::Empty)
+                                && view.formula().is_none()
+                            {
+                                continue;
+                            }
+                            max_r = Some(max_r.map_or(cr.row, |m| m.max(cr.row)));
+                            if matches!(view.value().as_ref(), Value::Number(_)) {
+                                let st = sh.style_of(cr.row, cr.col);
+                                spans
+                                    .entry(cr.col)
+                                    .and_modify(|(lo_r, hi_r, last_st, _)| {
+                                        *lo_r = (*lo_r).min(cr.row);
+                                        *hi_r = (*hi_r).max(cr.row);
+                                        *last_st = st;
+                                    })
+                                    .or_insert((cr.row, cr.row, st, false));
+                            }
+                        }
+                    }
+                    for (lo_r, hi_r, _, use_sub) in spans.values_mut() {
+                        *use_sub = !sh.hidden_rows.is_empty()
+                            && sh.hidden_rows.intersects_range(*lo_r, *hi_r);
+                    }
+                    let left_ok = spans.keys().next().copied().is_some_and(|first_c| {
+                        first_c > 0
+                            && max_r.is_some_and(|mr| {
+                                sh.iter_rect_views((ur1, first_c - 1, mr, first_c - 1))
+                                    .next()
+                                    .is_some()
+                            })
+                    });
+                    (max_r, spans, left_ok)
+                };
+                if col_spans.is_empty() {
+                    self.status = "所选列中没有可统计的数值单元格".into();
+                    return;
+                }
+                let Some(target_r) = max_used_row.and_then(|r| r.checked_add(1)).filter(|&v| v < MAX_ROWS) else {
+                    self.status = "已到达工作表底部边界，无法在底部添加列汇总".into();
+                    return;
+                };
+                let styles_before = self.wb.styles.clone();
+                let mut writes = Vec::with_capacity(col_spans.len() + 1);
+                let first_c = *col_spans.keys().next().unwrap();
+                let last_c = *col_spans.keys().next_back().unwrap();
+                let mut sel_c1 = first_c;
+                if has_left_label_col
+                    && self
+                        .wb
+                        .sheet(si)
+                        .get(target_r, first_c - 1)
+                        .is_none_or(|c| c.is_blank())
+                {
+                    let label_sid = make_bold_style(&mut self.wb.styles, 0, true);
+                    writes.push(CellWrite::cell_and_style(
+                        target_r,
+                        first_c - 1,
+                        Cell {
+                            value: Value::Text(summary_label.into()),
+                            formula: None,
+                        },
+                        label_sid,
+                    ));
+                    sel_c1 = first_c - 1;
+                }
+                for (c, (r_lo, r_hi, base_sid, use_sub)) in col_spans {
+                    let formula = if use_sub {
+                        format!(
+                            "=SUBTOTAL({},{}:{})",
+                            func.subtotal_code(),
+                            cell_name(r_lo, c),
+                            cell_name(r_hi, c)
+                        )
+                    } else {
+                        format!(
+                            "={}({}:{})",
+                            func.excel_name(),
+                            cell_name(r_lo, c),
+                            cell_name(r_hi, c)
+                        )
+                    };
+                    let sid = make_bold_style(&mut self.wb.styles, base_sid, true);
+                    writes.push(CellWrite::cell_and_style(
+                        target_r,
+                        c,
+                        Cell {
+                            value: Value::Empty,
+                            formula: Some(formula.into()),
+                        },
+                        sid,
+                    ));
+                }
+                let label = format!("底部添加列汇总（{}）", func.zh_label());
+                let focus = (si, target_r, sel_c1);
+                match self.execute_cell_batch_edit(CellBatchIntent { sheet: si, writes }, &label, focus) {
+                    Ok(_) => {
+                        self.sel = (target_r, sel_c1);
+                        self.sel_end = (target_r, last_c);
+                        self.doc.view.extra_sel.clear();
+                        self.status = format!("已在第 {} 行{label}", target_r + 1);
+                    }
+                    Err(err) => {
+                        self.wb.styles = styles_before;
+                        if self.status.is_empty() {
+                            self.status = err.message().into();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn fill_source_available(&mut self, rect: (u32, u32, u32, u32)) -> bool {
         let (r1, c1, r2, c2) = rect;
         if self.wb.sheet(self.sheet_idx).protection.is_some() && self.rects_have_locked(&[rect]) {

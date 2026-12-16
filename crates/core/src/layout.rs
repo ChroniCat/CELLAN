@@ -595,6 +595,7 @@ impl HiddenIndices {
         }
         fn split_interval(lo: u32, hi: u32, map: &impl Fn(u32) -> Option<u32>, out: &mut Vec<(u32, u32)>) {
             match (map(lo), map(hi)) {
+                (None, None) => {}
                 (Some(a), Some(b)) if b >= a && b - a == hi - lo => out.push((a, b)),
                 _ if lo == hi => {
                     if let Some(a) = map(lo) {
@@ -2805,6 +2806,7 @@ impl Axis {
             out: &mut Vec<(u32, u32, f32)>,
         ) {
             match (map(lo), map(hi)) {
+                (None, None) => {}
                 (Some(a), Some(b)) if b >= a && b - a == hi - lo => out.push((a, b, size)),
                 _ if lo == hi => {
                     if let Some(a) = map(lo) {

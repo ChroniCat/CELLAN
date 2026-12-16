@@ -14065,17 +14065,34 @@ impl SheetApp {
         ctx_menu_ops::build_cell_ctx_menu_rows(&input, native_rows)
     }
 
-    /// 动态计算行号/列标右键菜单各行灰态（委托至 `ctx_menu_ops::build_head_ctx_menu_rows`）
+    /// 动态计算行号/列标右键菜单各行灰态（默认以活动格所在行/列作为右击目标）。
     pub(crate) fn head_ctx_menu_rows(&self, is_col: bool) -> Vec<CtxRow> {
+        let clicked_idx = if is_col { self.sel.1 } else { self.sel.0 };
+        self.head_ctx_menu_rows_at(is_col, clicked_idx)
+    }
+
+    /// 动态计算行号/列标右键菜单各行灰态（显式传入右击的行号/列号，委托至 `ctx_menu_ops::build_head_ctx_menu_rows`）。
+    pub(crate) fn head_ctx_menu_rows_at(&self, is_col: bool, clicked_idx: u32) -> Vec<CtxRow> {
         let blocked = self.is_edit_blocked();
-        let (can_hide, can_unhide) = ctx_menu_ops::compute_head_hide_caps(
-            self.wb.sheet(self.sheet_idx),
-            self.sel_rect(),
-            is_col,
-            blocked,
-        );
+        let rects = self.sel_rects();
+        let sh = self.wb.sheet(self.sheet_idx);
+        let (can_hide, can_unhide) =
+            ctx_menu_ops::compute_head_hide_caps_multi(sh, &rects, is_col, blocked);
+        let (has_selected_outline, has_any_outline) =
+            ctx_menu_ops::head_selection_outline_caps(sh, &rects, is_col);
+        let intervals = ctx_menu_ops::selected_axis_intervals(&rects, is_col);
+        let axis_limit = if is_col {
+            sheetcore::sync::MAX_COLS
+        } else {
+            sheetcore::sync::MAX_ROWS
+        };
+        let can_insert_after = intervals
+            .last()
+            .is_some_and(|&(_, hi)| hi.saturating_add(1) < axis_limit);
+        let active_filter = self.selected_filter().or_else(|| sh.ordinary_filter());
         let input = ctx_menu_ops::HeadCtxMenuInput {
             is_col,
+            clicked_idx,
             blocked,
             paste_ok: self.has_pasteable_clip() && !blocked,
             del_note_ok: self.selection_has_comment() && !blocked,
@@ -14084,6 +14101,14 @@ impl SheetApp {
             del_obj_ok: self.selection_has_pictures_or_textboxes() && !blocked,
             can_hide,
             can_unhide,
+            clip_insert: self.head_clip_insert_kind(is_col),
+            current_freeze: sh.freeze,
+            has_filter: active_filter.is_some(),
+            filter_has_criteria: active_filter.is_some_and(|f| f.has_any_active()),
+            has_selected_outline,
+            has_any_outline,
+            can_insert_after,
+            summary: self.head_selection_stats_snapshot(is_col),
         };
         ctx_menu_ops::build_head_ctx_menu_rows(&input)
     }
@@ -19148,6 +19173,10 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
         SheetApp::sel_rect(self)
     }
 
+    fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
+        SheetApp::sel_rects(self)
+    }
+
     fn switch_sheet_view(&mut self, idx: usize) -> bool {
         SheetApp::switch_sheet_view(self, idx)
     }
@@ -19170,9 +19199,20 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             Op::PasteValuesVisible => self.paste_values_visible(ctx),
             Op::PasteAsPicture => self.paste_as_picture(ctx),
             Op::Structural(s) => self.structural(s),
+            Op::InsertAxisMulti { is_col, after, count } => {
+                structural_ops::insert_axis_multi(self, is_col, after, count);
+            }
+            Op::InsertInterleavedAxis { is_col } => {
+                structural_ops::insert_interleaved_axis(self, is_col);
+            }
+            Op::InsertCopiedAxis { is_col } => self.insert_copied_axis(is_col),
             Op::ShiftCells { insert, shift_left } => self.shift_cells(insert, shift_left),
             Op::DeleteRowsRange { r1, r2 } => self.delete_rows_range(r1, r2),
+            Op::DeleteAxisIntervals { is_col, intervals } => {
+                structural_ops::delete_axis_intervals(self, is_col, intervals);
+            }
             Op::DeleteEmptyRowsInSel => self.delete_empty_rows_in_sel(),
+            Op::DeleteEmptyColsInSel => self.delete_empty_cols_in_sel(),
             Op::ClearValues => self.clear_values(),
             Op::ClearAll => self.clear_all(),
             Op::ClearFormats => self.clear_formats(),
@@ -19202,6 +19242,32 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             Op::AutofitSelCols => self.autofit_sel_cols(ctx),
             Op::SetRowsHiddenUndoable { r1, r2, hidden } => self.set_rows_hidden_undoable(r1, r2, hidden),
             Op::SetColsHiddenUndoable { c1, c2, hidden } => self.set_cols_hidden_undoable(c1, c2, hidden),
+            Op::SetAxisHiddenIntervals { is_col, intervals, hidden } => {
+                if is_col {
+                    structural_ops::set_cols_hidden_intervals_undoable(self, &intervals, hidden);
+                } else {
+                    structural_ops::set_rows_hidden_intervals_undoable(self, &intervals, hidden);
+                }
+            }
+            Op::FreezeToAxis { is_col, idx } => structural_ops::freeze_to_axis(self, is_col, idx),
+            Op::UnfreezePanes => structural_ops::unfreeze_panes(self),
+            Op::GroupAxis { is_col } => {
+                if is_col {
+                    self.group_cols();
+                } else {
+                    self.group_rows();
+                }
+            }
+            Op::UngroupAxis { is_col } => {
+                if is_col {
+                    self.ungroup_cols();
+                } else {
+                    self.ungroup_rows();
+                }
+            }
+            Op::ClearOutline => self.clear_outline(),
+            Op::HeadCopyStat { is_col, bit } => self.copy_head_stat(ctx, is_col, bit),
+            Op::HeadStatFormula { target, func } => self.apply_head_stat_formula(target, func),
             Op::AddSheet => self.add_sheet(),
             Op::DeleteSheet(i) => self.delete_sheet(i),
             Op::DuplicateSheet(i) => self.duplicate_sheet(i),

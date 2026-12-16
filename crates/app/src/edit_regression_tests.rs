@@ -4453,18 +4453,62 @@ fn ctx_head_menu_hides_and_unhides_rows_and_cols() {
 #[test]
 fn ctx_head_menu_rows_are_excel_like() {
     let rows = ctx_head_rows(true);
-    let labels: Vec<&str> = rows.iter().filter(|r| !r.is_sep() && !r.strip).map(|r| r.label.as_ref()).collect();
+    let labels: Vec<&str> = rows
+        .iter()
+        .filter(|r| !r.is_sep() && !r.strip && r.stat_strip.is_none())
+        .map(|r| r.label.as_ref())
+        .collect();
     assert_eq!(
         labels,
         [
-            "剪切", "复制", "粘贴", "选择性粘贴…", "插入", "删除", "清除内容",
-            "列宽…", "最适合的列宽", "隐藏", "取消隐藏", "设置单元格格式…"
+            "剪切",
+            "复制",
+            "粘贴",
+            "选择性粘贴…",
+            "在左侧插入",
+            "在右侧插入",
+            "删除",
+            "清除内容",
+            "列统计",
+            "排序",
+            "筛选",
+            "列宽…",
+            "最适合的列宽",
+            "隐藏",
+            "取消隐藏",
+            "冻结至 A 列",
+            "组合列",
+            "设置单元格格式…"
         ]
     );
-    // 列标用「列宽…/最适合的列宽」，行号用「行高…/最适合的行高」
+    // 列标用「列宽…/最适合的列宽/列统计/在左侧插入/在右侧插入」，行号用「行高…/最适合的行高/行统计/在上方插入/在下方插入」
     let head_rows = ctx_head_rows(false);
-    let row_labels: Vec<&str> = head_rows.iter().map(|r| r.label.as_ref()).collect();
-    assert!(row_labels.contains(&"行高…") && row_labels.contains(&"最适合的行高") && !row_labels.contains(&"列宽…"));
+    let row_labels: Vec<&str> = head_rows
+        .iter()
+        .filter(|r| !r.is_sep() && !r.strip && r.stat_strip.is_none())
+        .map(|r| r.label.as_ref())
+        .collect();
+    assert_eq!(
+        row_labels,
+        [
+            "剪切",
+            "复制",
+            "粘贴",
+            "选择性粘贴…",
+            "在上方插入",
+            "在下方插入",
+            "删除",
+            "清除内容",
+            "行统计",
+            "行高…",
+            "最适合的行高",
+            "隐藏",
+            "取消隐藏",
+            "冻结至第 1 行",
+            "组合行",
+            "设置单元格格式…"
+        ]
+    );
 }
 
 #[test]
@@ -22835,6 +22879,525 @@ fn formula_bar_qualified_coordinate_pick_keeps_one_sheet_prefix() {
         assert_eq!(app.wb.sheet(0).formula_of(7, 4), Some(original));
         assert_eq!(app.wb.sheet(0).value(7, 4), Value::Number(2.0));
     }
+}
+
+#[test]
+fn ctx_head_wps_directional_insert_and_multi_selection_ops() {
+    let _env = crate::test_env::TestEnv::new("ctx-head-wps-dir-multi");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    for r in 0..8u32 {
+        app.wb.sheet_mut(0).set(r, 0, text(&format!("R{r}")));
+        app.wb.sheet_mut(0).set(r, 1, number((r + 1) as f64 * 10.0));
+    }
+    app.wb.sheet_mut(0).set(0, 3, text("C3"));
+    app.wb.sheet_mut(0).set(0, 5, text("C5"));
+    ui_frame(&mut app, &ctx, vec![]);
+
+    let open_head = |app: &mut SheetApp, ctx: &egui::Context, kind: CtxKind, idx: usize| {
+        app.interaction.ctx_menu = Some(CtxMenuState {
+            pos: egui::pos2(80.0, 60.0),
+            frame: ctx.cumulative_pass_nr(),
+            sub: None,
+            kind,
+            idx,
+            key: 0,
+            sub_key: 0,
+        });
+        ui_frame(app, ctx, vec![]);
+        ui_frame(app, ctx, vec![]);
+    };
+
+    // 1) 行号右键「在下方插入」行内数量框输入 3 + Enter，并 1 步撤销/重做
+    app.sel = (1, 0);
+    app.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    open_head(&mut app, &ctx, CtxKind::Rows, 1);
+    let head_rows = app.head_ctx_menu_rows_at(false, 1);
+    let below_idx = head_rows
+        .iter()
+        .position(|r| r.act == Some(CtxAct::InsertRowsBelow))
+        .expect("行号右键应包含「在下方插入」");
+    let menu_rect = app.interaction.ctx_rects[0];
+    let below_y = ctx_row_top(&head_rows, below_idx, menu_rect.top() + 4.0) + CTX_ROW_H * 0.5;
+    click(&mut app, &ctx, egui::pos2(menu_rect.right() - 50.0, below_y));
+    assert!(app.interaction.ctx_menu.is_some());
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("3".into())]);
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.interaction.ctx_menu.is_none());
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("R1".into()));
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Text("R2".into()));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Text("R2".into()));
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Text("R2".into()));
+    app.do_undo(false);
+
+    // 2) 列标右键「在右侧插入」行内数量框输入 2 + Enter，并 1 步撤销
+    app.sel = (0, 1);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 1);
+    open_head(&mut app, &ctx, CtxKind::Cols, 1);
+    let col_rows = app.head_ctx_menu_rows_at(true, 1);
+    let right_idx = col_rows
+        .iter()
+        .position(|r| r.act == Some(CtxAct::InsertColsRight))
+        .expect("列标右键应包含「在右侧插入」");
+    let col_rect = app.interaction.ctx_rects[0];
+    let right_y = ctx_row_top(&col_rows, right_idx, col_rect.top() + 4.0) + CTX_ROW_H * 0.5;
+    click(&mut app, &ctx, egui::pos2(col_rect.right() - 50.0, right_y));
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("2".into())]);
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.wb.sheet(0).value(0, 5), Value::Text("C3".into()));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("C3".into()));
+
+    // 3) Ctrl 不连续多选：隔行插入空行、多区间隐藏/取消隐藏、多区间组合/取消组合/清除分级显示
+    app.sel = (1, 0);
+    app.sel_end = (2, sheetcore::sync::MAX_COLS - 1);
+    app.doc.view.extra_sel = vec![(5, 0, 5, sheetcore::sync::MAX_COLS - 1)];
+    app.ctx_menu_run(CtxAct::InsertInterleavedRows, 1, &ctx);
+    // 原 R1(1), R2(2), R5(5) 之间各插入空行 -> R1@1, blank@2, R2@3, blank@4, R3@5, R4@6, R5@7
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("R1".into()));
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(3, 0), Value::Text("R2".into()));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Text("R2".into()));
+
+    // 多区间隐藏与取消隐藏行
+    app.sel = (1, 0);
+    app.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    app.doc.view.extra_sel = vec![(4, 0, 5, sheetcore::sync::MAX_COLS - 1)];
+    app.ctx_menu_run(CtxAct::HideRows, 1, &ctx);
+    assert!(app.wb.sheet(0).hidden_rows_user.contains(&1));
+    assert!(!app.wb.sheet(0).hidden_rows_user.contains(&2));
+    assert!(app.wb.sheet(0).hidden_rows_user.contains(&4));
+    assert!(app.wb.sheet(0).hidden_rows_user.contains(&5));
+    app.ctx_menu_run(CtxAct::UnhideRows, 1, &ctx);
+    assert!(app.wb.sheet(0).hidden_rows_user.is_empty());
+
+    // 多区间组合行、取消组合行、清除分级显示
+    app.ctx_menu_run(CtxAct::GroupRows, 1, &ctx);
+    assert_eq!(app.wb.sheet(0).row_levels.get(&1).copied(), Some(1));
+    assert_eq!(app.wb.sheet(0).row_levels.get(&4).copied(), Some(1));
+    assert_eq!(app.wb.sheet(0).row_levels.get(&5).copied(), Some(1));
+    app.ctx_menu_run(CtxAct::ClearOutline, 1, &ctx);
+    assert!(app.wb.sheet(0).row_levels.is_empty());
+
+    // 4) 筛选态多选删行应保留被筛选隐藏的行
+    app.wb.sheet_mut(0).hidden_rows.insert_range(2, 2); // R2 被筛选隐藏
+    app.sel = (1, 0);
+    app.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    app.doc.view.extra_sel.clear();
+    app.ctx_menu_run(CtxAct::DeleteRows, 1, &ctx);
+    // R1 和 R3 被删，R2 应保留下来
+    let col0_texts: Vec<String> = (0..8u32)
+        .filter_map(|r| match app.wb.sheet(0).value(r, 0) {
+            Value::Text(t) => Some(t.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(col0_texts.contains(&"R2".to_string()), "筛选隐藏行 R2 不应被删除: {col0_texts:?}");
+    assert!(!col0_texts.contains(&"R1".to_string()));
+    assert!(!col0_texts.contains(&"R3".to_string()));
+    app.do_undo(false);
+    app.wb.sheet_mut(0).hidden_rows.clear();
+
+    // 5) 多区间删列 & 删除空列（保留跨水平合并的列）
+    app.wb.sheet_mut(0).merge_range(0, 3, 0, 4); // D1:E1 合并，E 列虽无独立值但属于水平合并，不可被当作空列删除
+    app.sel = (0, 2);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 5);
+    app.doc.view.extra_sel.clear();
+    app.ctx_menu_run(CtxAct::DeleteEmptyCols, 2, &ctx);
+    // 只有 C 列(2) 是真正空列；原 D1:E1(3..=4) 左移到 C1:D1(2..=3)，原 F1(5)="C5" 左移到 E1(4)
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Text("C3".into()));
+    assert_eq!(app.wb.sheet(0).value(0, 4), Value::Text("C5".into()));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(0, 5), Value::Text("C5".into()));
+}
+
+#[test]
+fn ctx_head_wps_stats_strip_copy_formulas_protection_and_xlsx_roundtrip() {
+    use crate::ctx_menu_ops::{HeadStatFunc, HeadStatTarget};
+    let env = crate::test_env::TestEnv::new("ctx-head-wps-stats-xlsx");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, text("项目"));
+        sh.set(0, 1, text("一月"));
+        sh.set(0, 2, text("二月"));
+        sh.set(1, 0, text("甲"));
+        sh.set(1, 1, number(10.0));
+        sh.set(1, 2, number(20.0));
+        sh.set(2, 0, text("乙"));
+        sh.set(2, 1, number(30.0));
+        sh.set(2, 2, number(40.0));
+        sh.set(3, 0, text("丙"));
+        sh.set(3, 1, number(50.0));
+        sh.set(3, 2, number(60.0));
+    }
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // 1) 多选 2..4 行时菜单内呈现实时统计条 + 一键复制
+    app.sel = (1, 0);
+    app.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    app.interaction.ctx_menu = Some(CtxMenuState {
+        pos: egui::pos2(80.0, 60.0),
+        frame: ctx.cumulative_pass_nr(),
+        sub: None,
+        kind: CtxKind::Rows,
+        idx: 1,
+        key: 0,
+        sub_key: 0,
+    });
+    ui_frame(&mut app, &ctx, vec![]);
+    let head_rows = app.head_ctx_menu_rows_at(false, 1);
+    let strip = head_rows
+        .iter()
+        .find_map(|r| r.stat_strip.as_ref())
+        .expect("多选行号右键应包含行统计实时预览条");
+    assert!(strip.header_text.contains("3 行"), "header={}", strip.header_text);
+    assert!(
+        strip.chips.iter().any(|(_, disp, raw, _)| raw == "210" && disp.contains("210")),
+        "应实时展示求和 210: {:?}",
+        strip.chips
+    );
+    app.interaction.ctx_menu = None;
+
+    app.ctx_menu_run(CtxAct::HeadCopyStat { is_col: false, bit: 8 }, 1, &ctx);
+    assert!(app.status.contains("210"), "应复制求和 210，实际 status={}", app.status);
+    app.ctx_menu_run(CtxAct::HeadCopyStat { is_col: false, bit: 255 }, 1, &ctx);
+    assert!(app.status.contains("统计"), "status={}", app.status);
+
+    // 2) 不连续多选行 -> 下方插入汇总行（逗号多参 SUM）+ 1 步撤销
+    app.sel = (1, 0);
+    app.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    app.doc.view.extra_sel = vec![(3, 0, 3, sheetcore::sync::MAX_COLS - 1)];
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::InsertSummaryRowBelow, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    assert_eq!(app.wb.sheet(0).value(4, 0), Value::Text("合计".into()));
+    assert_eq!(app.wb.sheet(0).formula_of(4, 1), Some("=SUM(B2,B4)"));
+    assert_eq!(app.wb.sheet(0).value(4, 1), Value::Number(60.0));
+    assert_eq!(app.wb.sheet(0).formula_of(4, 2), Some("=SUM(C2,C4)"));
+    assert_eq!(app.wb.sheet(0).value(4, 2), Value::Number(80.0));
+    assert!(app.wb.styles.get(app.wb.sheet(0).style_of(4, 1)).bold);
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(4, 1), Value::Empty);
+
+    // 3) 筛选态单区间行 -> 下方插入汇总行自动使用 SUBTOTAL(109, ...)
+    app.doc.view.extra_sel.clear();
+    app.wb.sheet_mut(0).hidden_rows.insert_range(2, 2); // 隐藏乙(第3行)
+    app.sel = (1, 0);
+    app.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::InsertSummaryRowBelow, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    assert_eq!(app.wb.sheet(0).formula_of(4, 1), Some("=SUBTOTAL(109,B2:B4)"));
+    assert_eq!(app.wb.sheet(0).value(4, 1), Value::Number(60.0));
+    app.do_undo(false);
+    app.wb.sheet_mut(0).hidden_rows.clear();
+
+    // 4) 右侧添加行汇总（AppendRowSummaryRight，支持 AVERAGE/SUM）
+    app.sel = (1, 0);
+    app.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::AppendRowSummaryRight, HeadStatFunc::Average),
+        1,
+        &ctx,
+    );
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("平均值".into()));
+    assert_eq!(app.wb.sheet(0).formula_of(1, 3), Some("=AVERAGE(B2:C2)"));
+    assert_eq!(app.wb.sheet(0).value(1, 3), Value::Number(15.0));
+    assert_eq!(app.wb.sheet(0).value(3, 3), Value::Number(55.0));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(1, 3), Value::Empty);
+
+    // 5) 列统计：右侧插入汇总列（InsertSummaryColRight MAX）+ 底部添加列汇总（AppendColSummaryBelow SUM）
+    app.sel = (0, 1);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 2);
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::InsertSummaryColRight, HeadStatFunc::Max),
+        1,
+        &ctx,
+    );
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("最大值".into()));
+    assert_eq!(app.wb.sheet(0).formula_of(1, 3), Some("=MAX(B2:C2)"));
+    assert_eq!(app.wb.sheet(0).value(1, 3), Value::Number(20.0));
+
+    app.sel = (0, 1);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 3);
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::AppendColSummaryBelow, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    assert_eq!(app.wb.sheet(0).value(4, 0), Value::Text("合计".into()));
+    assert_eq!(app.wb.sheet(0).formula_of(4, 1), Some("=SUM(B2:B4)"));
+    assert_eq!(app.wb.sheet(0).value(4, 1), Value::Number(90.0));
+    assert_eq!(app.wb.sheet(0).value(4, 3), Value::Number(120.0));
+
+    // 6) 冻结至第 1 行 + 组合行 + XLSX 保存重开往返保真
+    app.ctx_menu_run(CtxAct::FreezeToRow, 0, &ctx);
+    assert_eq!(app.wb.sheet(0).freeze, Some((1, 0)));
+    app.sel = (1, 0);
+    app.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    app.ctx_menu_run(CtxAct::GroupRows, 1, &ctx);
+    let xlsx_path = env.path("head_stats_roundtrip.xlsx");
+    sheetcore::xlsx::save_atomic(&xlsx_path, &app.wb).expect("save xlsx");
+    let mut reloaded = sheetcore::xlsx::load(&xlsx_path).expect("reload xlsx");
+    sheetcore::formula::recalc_all_force(&mut reloaded);
+    assert_eq!(reloaded.sheet(0).formula_of(1, 3), Some("=MAX(B2:C2)"));
+    assert_eq!(reloaded.sheet(0).value(1, 3), Value::Number(20.0));
+    assert_eq!(reloaded.sheet(0).formula_of(4, 1), Some("=SUM(B2:B4)"));
+    assert_eq!(reloaded.sheet(0).value(4, 1), Value::Number(90.0));
+    assert_eq!(reloaded.sheet(0).freeze, Some((1, 0)));
+    assert_eq!(reloaded.sheet(0).row_levels.get(&1).copied(), Some(1));
+
+    // 7) 工作表保护拒写：严格零变更（含 wb.styles、undo、dirty、doc_gen）
+    let mut prot = sheetcore::protection::SheetProtection::default();
+    prot.sheet = true;
+    app.wb.sheet_mut(0).protection = Some(prot);
+    app.wb.dirty = false;
+    let styles_before: Vec<_> = (0..app.wb.styles.len())
+        .map(|i| app.wb.styles.get(i as u16).clone())
+        .collect();
+    let undo_before = app.undo.depth();
+    let gen_before = app.doc_gen;
+    app.sel = (1, 0);
+    app.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::InsertSummaryRowBelow, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::AppendRowSummaryRight, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    let styles_after: Vec<_> = (0..app.wb.styles.len())
+        .map(|i| app.wb.styles.get(i as u16).clone())
+        .collect();
+    assert_eq!(styles_after, styles_before, "受保护拒写不得污染样式表");
+    assert_eq!(app.undo.depth(), undo_before);
+    assert_eq!(app.doc_gen, gen_before);
+    assert!(!app.wb.dirty);
+}
+
+#[test]
+fn ctx_head_wps_copied_axis_freeze_sort_filter_and_collab_sync() {
+    use crate::ctx_menu_ops::{HeadClipInsertKind, HeadStatFunc, HeadStatTarget};
+    let env = crate::test_env::TestEnv::new("ctx-head-wps-clip-collab");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, text("名称"));
+        sh.set(0, 1, text("数值"));
+        sh.set(0, 2, text("双倍"));
+        sh.set(1, 0, text("B"));
+        sh.set(1, 1, number(20.0));
+        sh.set(1, 2, Cell { value: Value::Empty, formula: Some("=B2*2".into()) });
+        sh.set(2, 0, text("A"));
+        sh.set(2, 1, number(10.0));
+        sh.set(2, 2, Cell { value: Value::Empty, formula: Some("=B3*2".into()) });
+        sh.rows.set(1, 34.0);
+        sh.cols.set(1, 120.0);
+    }
+    sheetcore::formula::recalc_all_force(&mut app.wb);
+
+    // 1) 复制整行 -> 插入已复制的行（公式相对平移、保留行高、1 步撤销）
+    app.sel = (1, 0);
+    app.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    app.clip_copy(false, &ctx);
+    assert_eq!(app.head_clip_insert_kind(false), Some(HeadClipInsertKind::CopiedRows(1)));
+    app.sel = (0, 0);
+    app.sel_end = (0, sheetcore::sync::MAX_COLS - 1);
+    app.ctx_menu_run(CtxAct::InsertCopiedRows, 0, &ctx);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("B".into()));
+    assert_eq!(app.wb.sheet(0).formula_of(0, 2), Some("=B1*2"));
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(40.0));
+    assert!((app.wb.sheet(0).rows.size(0) - 34.0).abs() < 0.01);
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("名称".into()));
+
+    // 2) 同表剪切整行 -> 插入已剪切的行（走原子轴移动并 1 步撤销）
+    app.sel = (2, 0);
+    app.sel_end = (2, sheetcore::sync::MAX_COLS - 1);
+    app.clip_copy(true, &ctx);
+    assert_eq!(app.head_clip_insert_kind(false), Some(HeadClipInsertKind::CutRows(1)));
+    app.sel = (1, 0);
+    app.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    app.ctx_menu_run(CtxAct::InsertCopiedRows, 1, &ctx);
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("A".into()));
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Text("B".into()));
+    assert!(app.clipboard.clip.is_none());
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("B".into()));
+
+    // 2b) 复制整列 -> 插入已复制的列（保留列宽、相对公式平移、1 步撤销）
+    app.sel = (0, 1);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 1);
+    app.clip_copy(false, &ctx);
+    if app.head_clip_insert_kind(true) == Some(HeadClipInsertKind::CopiedCols(1)) {
+        app.sel = (0, 3);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 3);
+        app.ctx_menu_run(CtxAct::InsertCopiedCols, 3, &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("数值".into()));
+        assert_eq!(app.wb.sheet(0).value(1, 3), Value::Number(20.0));
+        assert!((app.wb.sheet(0).cols.size(3) - 120.0).abs() < 0.01);
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Empty);
+    }
+
+    // 3) 列标右键快捷排序 & 筛选 & 冻结/取消冻结
+    // 3a) 单选 B 列相邻有数据时触发 WPS 排序提醒，不贸然破坏相邻列对应关系
+    app.sel = (0, 1);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 1);
+    app.ctx_menu_run(CtxAct::HeadSortAsc, 1, &ctx);
+    assert!(app.dialogs.data.sort_warn_dlg.is_some(), "单列旁有数据时应弹出 WPS 排序提醒");
+    app.dialogs.data.sort_warn_dlg = None;
+
+    // 3b) 选中整表数据列 A:C 后在 B 列右击升序/降序，直接按 B 列排序
+    app.sel = (0, 0);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 2);
+    app.ctx_menu_run(CtxAct::HeadSortAsc, 1, &ctx);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(10.0));
+    assert_eq!(app.wb.sheet(0).value(2, 1), Value::Number(20.0));
+    app.ctx_menu_run(CtxAct::HeadSortDesc, 1, &ctx);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(20.0));
+    app.ctx_menu_run(CtxAct::ToggleFilter, 1, &ctx);
+    assert!(app.wb.sheet(0).ordinary_filter().is_some());
+    app.ctx_menu_run(CtxAct::DisableFilter, 1, &ctx);
+    assert!(app.wb.sheet(0).ordinary_filter().is_none());
+
+    app.ctx_menu_run(CtxAct::FreezeToCol, 1, &ctx);
+    assert_eq!(app.wb.sheet(0).freeze, Some((0, 2)));
+    app.ctx_menu_run(CtxAct::UnfreezePanes, 1, &ctx);
+    assert_eq!(app.wb.sheet(0).freeze, None);
+
+    // 4) 真实 TCP 局域网协作：单区间下方插行、多区间隐/显、冻结、组合、右侧添加行汇总同步一致；
+    //    离线专属原子命令（多区间插入、插入汇总行）在协作房间内干净拒绝且零副作用
+    let path = env.path("head_collab.xlsx");
+    let mut base = Workbook::new_blank();
+    base.sheets[0].set(0, 0, text("项"));
+    base.sheets[0].set(0, 1, text("值"));
+    base.sheets[0].set(1, 0, text("甲"));
+    base.sheets[0].set(1, 1, number(10.0));
+    base.sheets[0].set(2, 0, text("乙"));
+    base.sheets[0].set(2, 1, number(30.0));
+    sheetcore::xlsx::save_atomic(&path, &base).unwrap();
+
+    let (host_net, port) = crate::net::host_for_test(1, "Host", "head_collab.xlsx", "pw");
+    let mut host = SheetApp::new_with_context(&ctx, None);
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    let mut host_peer = sheetcore::sync::Peer::new(1);
+    host_peer.seed_workbook(&host.wb);
+    host_net.seed_snapshot(
+        &host_peer,
+        &host.wb,
+        sheetcore::sync::Cursor {
+            site: 1,
+            name: "Host".into(),
+            color: 1,
+            sheet: 0,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+    host.net = Some(host_net);
+    host.doc.collab.peer = Some(host_peer);
+    host.doc.collab.joined_doc = true;
+
+    let guest_net = crate::net::join(
+        2,
+        "Guest".into(),
+        "head_collab.xlsx".into(),
+        &format!("127.0.0.1:{port}"),
+        "pw".into(),
+    )
+    .unwrap();
+    let mut guest = SheetApp::new_with_context(&ctx, None);
+    guest.wb = sheetcore::xlsx::load(&path).unwrap();
+    guest.doc.collab.shared_client_source = Some((guest.doc_uid, path.clone()));
+    guest.net = Some(guest_net);
+    guest.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
+
+    let pump = |h: &mut SheetApp, g: &mut SheetApp, cond: &dyn Fn(&SheetApp, &SheetApp) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !cond(h, g) && std::time::Instant::now() < deadline {
+            h.poll_net();
+            g.poll_net();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(cond(h, g), "collab convergence timed out");
+    };
+    pump(&mut host, &mut guest, &|_, g| g.doc.collab.joined_doc);
+
+    // 4a) 单区间在下方插入行同步
+    host.sel = (1, 0);
+    host.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    host.ctx_menu_run(CtxAct::InsertRowsBelow, 1, &ctx);
+    pump(&mut host, &mut guest, &|_, g| {
+        g.wb.sheet(0).value(3, 0) == Value::Text("乙".into())
+    });
+
+    // 4b) 冻结与多区间隐藏同步
+    host.ctx_menu_run(CtxAct::FreezeToRow, 0, &ctx);
+    pump(&mut host, &mut guest, &|_, g| g.wb.sheet(0).freeze == Some((1, 0)));
+
+    host.sel = (1, 0);
+    host.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    host.doc.view.extra_sel = vec![(3, 0, 3, sheetcore::sync::MAX_COLS - 1)];
+    host.ctx_menu_run(CtxAct::HideRows, 1, &ctx);
+    pump(&mut host, &mut guest, &|_, g| {
+        g.wb.sheet(0).hidden_rows_user.contains(&1) && g.wb.sheet(0).hidden_rows_user.contains(&3)
+    });
+    host.ctx_menu_run(CtxAct::UnhideRows, 1, &ctx);
+    pump(&mut host, &mut guest, &|_, g| g.wb.sheet(0).hidden_rows_user.is_empty());
+
+    // 4c) 右侧添加行汇总（CellBatchIntent）在协作房间内同步
+    host.doc.view.extra_sel.clear();
+    host.sel = (1, 0);
+    host.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    host.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::AppendRowSummaryRight, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    pump(&mut host, &mut guest, &|_, g| {
+        g.wb.sheet(0).formula_of(1, 2) == Some("=SUM(B2:B2)")
+            && g.wb.sheet(0).formula_of(3, 2) == Some("=SUM(B4:B4)")
+    });
+
+    // 4d) 离线专属原子命令（插入汇总行、多区间插入）在协作会话中干净拒绝且零污染
+    let undo_before = host.undo.depth();
+    let gen_before = host.doc_gen;
+    host.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::InsertSummaryRowBelow, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    assert_eq!(host.undo.depth(), undo_before);
+    assert_eq!(host.doc_gen, gen_before);
+    assert!(host.status.contains("协作"));
+
+    host.sel = (1, 0);
+    host.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    host.doc.view.extra_sel = vec![(3, 0, 3, sheetcore::sync::MAX_COLS - 1)];
+    host.ctx_menu_run(CtxAct::InsertInterleavedRows, 1, &ctx);
+    assert_eq!(host.undo.depth(), undo_before);
+    assert_eq!(host.doc_gen, gen_before);
+    assert!(host.status.contains("协作"));
 }
 
 #[test]

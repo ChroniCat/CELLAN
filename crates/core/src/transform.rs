@@ -762,6 +762,39 @@ impl CoordTransform {
         })
     }
 
+    /// Map a whole-axis rectangle while preserving full-axis (`0..=last_valid`) spans
+    /// (e.g. `$A:$H` pivot/sparkline sources) and, when `pin_interior_end` is true,
+    /// keeping edge-pinned sources (e.g. `$A$2:$H$1048576`) intact for interior inserts.
+    pub(crate) fn map_rect_preserving_full_axis(
+        &self,
+        rect: (u32, u32, u32, u32),
+        pin_interior_end: bool,
+    ) -> Option<(u32, u32, u32, u32)> {
+        if self.band().is_none() {
+            let norm = crate::participant::norm_rect(rect);
+            let last_valid = self.axis_limit() - 1;
+            let (lo, hi) = match self.axis() {
+                Axis::Row => (norm.0, norm.2),
+                Axis::Col => (norm.1, norm.3),
+            };
+            if lo == 0 && hi == last_valid {
+                return Some(norm);
+            }
+            let is_non_deleting_insert = matches!(
+                self,
+                Self::AxisShift { delete: false, band: None, .. } | Self::MultiInsert { .. }
+            );
+            if pin_interior_end
+                && is_non_deleting_insert
+                && hi == last_valid
+                && self.map_index(lo) == Some(lo)
+            {
+                return Some(norm);
+            }
+        }
+        self.map_rect(rect)
+    }
+
     /// Convenience predicate for reference tracking: returns `true` iff `rect`
     /// is moved, resized, deleted, or split by this transform.
     #[inline]
@@ -1229,7 +1262,8 @@ impl CoordTransform {
                 continue;
             }
             let norm = crate::participant::norm_rect(sp.rect);
-            match self.map_rect(norm) {
+            let mapped = self.map_rect_preserving_full_axis(norm, false);
+            match mapped {
                 Some(next) => {
                     if next != norm {
                         sp.rect = next;
@@ -1332,7 +1366,7 @@ impl CoordTransform {
                 || p.source_sheet.eq_ignore_ascii_case(target_name);
             let mut changed = false;
             if is_src {
-                let Some(new_src) = self.map_rect(p.spec.source) else {
+                let Some(new_src) = self.map_rect_preserving_full_axis(p.spec.source, true) else {
                     if let Some(part) = p.imported_part.take() {
                         wb.pivots_removed_parts.push(part);
                     }

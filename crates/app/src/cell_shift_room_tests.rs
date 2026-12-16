@@ -2801,10 +2801,15 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
         ("no-overlay", None),
     ];
 
-    for (label, maybe_ov) in modes {
+    // First joins of a saved clean file buffer the complete introduction.
+    // Reconnecting to the same room enters the snapshot immediately. Both
+    // guests have the saved file that provides the legacy layout baseline.
+    for (label, maybe_ov, first_join) in modes.into_iter().flat_map(|(name, overlay)| {
+        [(name, overlay.clone(), true), (name, overlay, false)]
+    }) {
         let (port, _srv) = spawn_silent_listener();
         let mut guest = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
-        guest.wb.path = Some(env.path(&format!("r1_cross_{label}.xlsx")));
+        guest.wb.path = Some(env.path(&format!("r1_cross_{label}_{first_join}.xlsx")));
         seed_phase7_r1_baseline(&mut guest.wb);
         guest.net = Some(
             crate::net::join(
@@ -2818,6 +2823,13 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
         );
         guest.doc.collab.peer = Some(Peer::new(2));
         guest.undo.set_site(2);
+
+        // Simulate the transport binding the connection before Welcome.
+        let room = "phase7-snapshot";
+        *guest.net.as_ref().unwrap().save_receipt_room().lock().unwrap() = room.into();
+        if !first_join {
+            guest.doc.collab.shift_intro.room_id = room.into();
+        }
 
         // Frame 1: Welcome + StructuralHistory arrive BEFORE SnapshotDone.
         {
@@ -2834,7 +2846,17 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
             )]));
         }
         tick_ui_frame(&mut guest);
-        assert!(guest.doc.collab.in_snapshot, "{label}: still in snapshot on frame 1");
+        if first_join {
+            let intro = &guest.net.as_ref().unwrap().takeover.intro;
+            assert!(matches!(intro.as_slice(), [
+                crate::net::NetEvent::Welcome { .. },
+                crate::net::NetEvent::StructuralHistory(_),
+            ]), "{label}: first file join buffers both events");
+            assert!(!guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot,
+                "{label}: a partial snapshot cannot replace the open file");
+        } else {
+            assert!(guest.doc.collab.in_snapshot, "{label}: still in snapshot on frame 1");
+        }
         assert_eq!(
             guest.wb.sheet(0).tables[0].range,
             (0, 0, 1, 1),
@@ -2860,6 +2882,8 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
         }
         tick_ui_frame(&mut guest);
         assert!(guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot, "{label}: snapshot settled");
+        assert!(guest.net.as_ref().unwrap().takeover.intro.is_empty());
+        assert!(!guest.wb.sheet(0).tables.is_empty(), "{label}: file table retained, first_join={first_join}");
         assert_eq!(
             guest.wb.sheet(0).tables[0].range,
             (1, 0, 2, 1),
@@ -4254,8 +4278,13 @@ fn room_image_catalog_converges_when_selector_changes_after_late_join() {
         selected(h, "ID_first") && selected(g, "ID_first")
     });
     let mut late = late_join(&env, &guest, |_| {});
+    // A visible image does not prove that the rest of the catalog has
+    // arrived. Both must converge before the selector changes on the guest.
     until(&mut host, &mut late, |_, l| {
-        l.doc.collab.joined_doc && selected(l, "ID_first")
+        l.doc.collab.joined_doc
+            && !l.doc.collab.in_snapshot
+            && selected(l, "ID_first")
+            && l.wb.cell_image_catalog.contains("ID_second")
     });
     assert!(late.wb.cell_image_catalog.contains("ID_second"));
     guest.sel = (6, 3);
@@ -5701,6 +5730,214 @@ fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
 
     guest4.leave_session();
     host.leave_session();
+}
+
+#[test]
+fn edge_pinned_rules_pivot_and_uniform_tail_styles_insert_cleanly_offline_and_in_room() {
+    use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, Dxf};
+    use sheetcore::dv::{DataValidation, DvKind};
+    use sheetcore::pivot::Agg;
+    use sheetcore::pivot_engine::PivotTableModel;
+    use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+    use sheetcore::sort_filter::Filter;
+    use sheetcore::structural::Structural;
+    use sheetcore::style::CellStyle;
+    use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+    use sheetcore::{Cell, Value};
+
+    let last_r = MAX_ROWS - 1;
+    let last_c = MAX_COLS - 1;
+    let env = crate::test_env::TestEnv::new("edge-pinned-insert-offline-and-room");
+
+    // 1. Offline: Ctrl+A bold (`col_styles` 0..=16383) + edge-pinned CF/DV + full-width AutoFilter
+    //    + whole-col Pivot source (`A:H`) must allow InsertRows & InsertCols + Undo/Redo cleanly!
+    {
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        app.wb.sheets.push(sheetcore::model::Sheet::new("PivotSheet"));
+        let sid0 = app.wb.sheet(0).identity;
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Key".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Val".into()), formula: None });
+            sh.set(19, 0, Cell { value: Value::Text("Row20".into()), formula: None });
+            sh.set(19, 1, Cell { value: Value::Number(100.0), formula: None });
+            sh.cf.dxfs.push(Dxf::default());
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(19, 0, last_r, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Greater,
+                        a: "0".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            });
+            sh.dv.push(DataValidation {
+                ranges: vec![(10, 5, last_r, 5)],
+                kind: DvKind::Any,
+                ..Default::default()
+            });
+            sh.filter = Some(Filter {
+                range: (9, 0, 40, last_c),
+                allows: Default::default(),
+                criteria: Default::default(),
+                date_groups: Default::default(),
+                color_filters: Default::default(),
+                multi_color_filters: Default::default(),
+                top_filters: Default::default(),
+                dynamic_filters: Default::default(),
+            });
+            sh.hidden_rows_user.insert_range(500, last_r);
+        }
+        let spec = PivotSpec2 {
+            source: (0, 0, last_r, 7),
+            rows: vec![AxisField::plain(0)],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: PivotLayout::default(),
+        };
+        app.wb.pivots.push(PivotTableModel::new(
+            "PT1".into(),
+            app.wb.sheet(0).name.clone(),
+            Some(sid0),
+            1,
+            (0, 0),
+            spec,
+        ));
+
+        // Ctrl+A -> Bold creates col_styles span 0..=16383.
+        app.sheet_idx = 0;
+        app.sel = (0, 0);
+        app.sel_end = (last_r, last_c);
+        app.apply_style(|s| s.bold = true);
+        assert_eq!(app.wb.sheet(0).col_styles.max_index(), Some(last_c));
+
+        // InsertRows at row 20 (at = 19) must succeed (no Overflow!).
+        app.status.clear();
+        app.structural(Structural::InsertRows { at: 19, n: 1 });
+        assert_eq!(app.wb.sheet(0).value(20, 0), Value::Text("Row20".into()));
+        assert_eq!(app.wb.sheet(0).cf.blocks[0].ranges, vec![(20, 0, last_r, 0)]);
+        assert_eq!(app.wb.pivots[0].spec.source, (0, 0, last_r, 7));
+        assert_eq!(app.wb.sheet(0).hidden_rows_user.intervals(), &[(501, last_r)]);
+
+        // InsertCols at col C (at = 2) must succeed despite Ctrl+A col_styles 0..=16383 & full-width AutoFilter!
+        app.status.clear();
+        app.structural(Structural::InsertCols { at: 2, n: 1 });
+        assert_eq!(app.wb.sheet(0).col_styles.max_index(), Some(last_c));
+        assert_eq!(app.wb.sheet(0).filter.as_ref().unwrap().range, (9, 0, 41, last_c));
+        assert_eq!(app.wb.pivots[0].spec.source, (0, 0, last_r, 8));
+
+        // Undo both structural edits -> restores exact original CF & Pivot source & AutoFilter.
+        assert!(app.apply_undo(false));
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).value(19, 0), Value::Text("Row20".into()));
+        assert_eq!(app.wb.sheet(0).cf.blocks[0].ranges, vec![(19, 0, last_r, 0)]);
+        assert_eq!(app.wb.pivots[0].spec.source, (0, 0, last_r, 7));
+        assert_eq!(app.wb.sheet(0).hidden_rows_user.intervals(), &[(500, last_r)]);
+    }
+
+    // 2. Collab room (Host + Guest): guest InsertRows & InsertCols + Undo converge cleanly!
+    {
+        let baseline = |wb: &mut sheetcore::Workbook| {
+            wb.sheets.push(sheetcore::model::Sheet::new("PivotSheet"));
+            let sid0 = wb.sheet(0).identity;
+            let bold_sid = wb.styles.intern(CellStyle { bold: true, ..Default::default() });
+            {
+                let sh = wb.sheet_mut(0);
+                sh.set(19, 0, Cell { value: Value::Text("Row20".into()), formula: None });
+                sh.set(19, 1, Cell { value: Value::Number(42.0), formula: None });
+                sh.cf.dxfs.push(Dxf::default());
+                sh.cf.blocks.push(CfBlock {
+                    ranges: vec![(19, 0, last_r, 0)],
+                    rules: vec![CfRule {
+                        kind: CfKind::CellIs {
+                            op: CfOp::Greater,
+                            a: "0".into(),
+                            b: String::new(),
+                            dxf: 0,
+                        },
+                        stop: false,
+                        priority: 1,
+                    }],
+                    pivot: false,
+                });
+                sh.col_styles.set_range(16, last_c, bold_sid);
+                sh.hidden_rows_user.insert_range(500, last_r);
+            }
+            let spec = PivotSpec2 {
+                source: (0, 0, last_r, 7),
+                rows: vec![AxisField::plain(0)],
+                cols: Vec::new(),
+                values: vec![ValueField {
+                    col: 1,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                filters: Vec::new(),
+                layout: PivotLayout::default(),
+            };
+            wb.pivots.push(PivotTableModel::new(
+                "PT1".into(),
+                wb.sheet(0).name.clone(),
+                Some(sid0),
+                1,
+                (0, 0),
+                spec,
+            ));
+        };
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
+
+        guest.sheet_idx = 0;
+        guest.structural(Structural::InsertRows { at: 19, n: 1 });
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).value(20, 0) == Value::Text("Row20".into())
+                && g.wb.sheet(0).value(20, 0) == Value::Text("Row20".into())
+                && !g.net.as_ref().unwrap().pending_structure()
+        });
+        assert_eq!(host.wb.sheet(0).cf.blocks[0].ranges, vec![(20, 0, last_r, 0)]);
+        assert_eq!(guest.wb.sheet(0).cf.blocks[0].ranges, vec![(20, 0, last_r, 0)]);
+        assert_eq!(host.wb.pivots[0].spec.source, (0, 0, last_r, 7));
+        assert_eq!(guest.wb.pivots[0].spec.source, (0, 0, last_r, 7));
+
+        guest.structural(Structural::InsertCols { at: 2, n: 1 });
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.pivots[0].spec.source == (0, 0, last_r, 8)
+                && g.wb.pivots[0].spec.source == (0, 0, last_r, 8)
+                && !g.net.as_ref().unwrap().pending_structure()
+        });
+        assert_eq!(host.wb.sheet(0).col_styles.max_index(), Some(last_c));
+        assert_eq!(guest.wb.sheet(0).col_styles.max_index(), Some(last_c));
+
+        // Guest Undo InsertCols & Undo InsertRows restore exact pre-insert state on both peers.
+        assert!(guest.apply_undo(false));
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.pivots[0].spec.source == (0, 0, last_r, 7)
+                && g.wb.pivots[0].spec.source == (0, 0, last_r, 7)
+        });
+        assert!(guest.apply_undo(false));
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).value(19, 0) == Value::Text("Row20".into())
+                && g.wb.sheet(0).value(19, 0) == Value::Text("Row20".into())
+        });
+        assert_eq!(host.wb.sheet(0).cf.blocks[0].ranges, vec![(19, 0, last_r, 0)]);
+        assert_eq!(guest.wb.sheet(0).cf.blocks[0].ranges, vec![(19, 0, last_r, 0)]);
+
+        guest.leave_session();
+        host.leave_session();
+    }
 }
 
 #[test]

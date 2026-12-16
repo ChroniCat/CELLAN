@@ -1387,6 +1387,157 @@ pub(crate) fn copy_status_bar_text(
     crate::clipboard::set_test_clipboard(text);
 }
 
+impl SheetApp {
+    /// 驱动当前选区的全项统计缓存（供行号/列标右键菜单「行统计 / 列统计」复用，不阻塞 UI 线程）。
+    pub(crate) fn ensure_head_stats_cached(&mut self, ctx: &egui::Context) {
+        let _ = self.selection_stats_label_cached_with_area(ctx, 0b11_1111);
+    }
+
+    /// 读取当前行/列选区的只读统计摘要（选区计数 O(intervals)；格值统计复用缓存或小表稀疏快算，大表走后台工作线程）。
+    pub(crate) fn head_selection_stats_snapshot(
+        &self,
+        is_col: bool,
+    ) -> crate::ctx_menu_ops::HeadSelectionSummary {
+        let rects = self.sel_rects();
+        let sh = self.wb.sheet(self.sheet_idx);
+        let (total_selected, interval_count, visible_selected, hidden_selected) =
+            crate::ctx_menu_ops::compute_head_selection_metrics(sh, &rects, is_col);
+        let sep = StatNumberSep::from_u8(self.app.prefs.stat_num_sep);
+
+        let mut acc_opt: Option<StatsAcc> = None;
+        let mut calculating = self.caches.stats_job.is_some();
+
+        // 优先复用状态栏已缓存的当前选区统计结果（零扫描）
+        if let Some((key, acc, _snapshot)) = self.caches.stat_cache.as_ref() {
+            let same_doc_sheet = key.document == self.doc_uid
+                && key.sheet == sh.identity
+                && key.style_revision == sh.display_style_revision()
+                && key.cells == *sh.cell_version()
+                && key.rows == sh.rows.revision()
+                && key.visibility
+                    == (sh.hidden_rows.revision(), sh.hidden_rows_user.revision());
+            let mut sorted_rects = rects.clone();
+            sorted_rects.sort_unstable();
+            let same_rects = match &key.rects {
+                StatsRects::Indexed(prev) => prev.all_sorted_raw() == sorted_rects.as_slice(),
+                #[cfg(test)]
+                StatsRects::Raw(v) => v.as_slice() == sorted_rects.as_slice(),
+            };
+            if same_doc_sheet && same_rects {
+                acc_opt = Some(acc.clone());
+                calculating = false;
+            }
+        }
+
+        // 未命中缓存且数据区与选区交集较小（<= 4,096 格且 <= 64 块）时同步稀疏快算，首帧即显结果
+        if acc_opt.is_none() && !calculating {
+            if let Some((ur1, uc1, ur2, uc2)) = sh.used_bounds() {
+                if rects.len() <= 64 {
+                    let mut clamped = Vec::with_capacity(rects.len());
+                    let mut clamped_area: u64 = 0;
+                    for &(r1, c1, r2, c2) in &rects {
+                        let a = r1.max(ur1);
+                        let b = c1.max(uc1);
+                        let c = r2.min(ur2);
+                        let d = c2.min(uc2);
+                        if a <= c && b <= d {
+                            clamped.push((a, b, c, d));
+                            clamped_area = clamped_area
+                                .saturating_add(u64::from(c - a + 1).saturating_mul(u64::from(d - b + 1)));
+                        }
+                    }
+                    if clamped.is_empty() {
+                        acc_opt = Some(StatsAcc::default());
+                    } else if clamped_area <= 4_096 {
+                        acc_opt = Some(compute_stats_acc_with_disjoint(
+                            sh,
+                            Some(&self.wb.styles),
+                            &clamped,
+                            false,
+                            None,
+                        ));
+                    } else {
+                        calculating = true;
+                    }
+                } else {
+                    calculating = true;
+                }
+            } else {
+                acc_opt = Some(StatsAcc::default());
+            }
+        }
+
+        let items = acc_opt
+            .as_ref()
+            .map(|a| a.items_with_sep(0b11_1111, sep))
+            .unwrap_or_default();
+        let copy_all = if items.is_empty() {
+            String::new()
+        } else {
+            let unit = if is_col {
+                crate::i18n::pick("列", "cols")
+            } else {
+                crate::i18n::pick("行", "rows")
+            };
+            let prefix = if crate::i18n::is_en() {
+                format!("Selected {total_selected} {unit}")
+            } else {
+                format!("已选 {total_selected} {unit}")
+            };
+            let joined = items
+                .iter()
+                .map(|it| format!("{}: {}", it.label, it.copy_value))
+                .collect::<Vec<_>>()
+                .join("    ");
+            format!("{prefix}    {joined}")
+        };
+        crate::ctx_menu_ops::HeadSelectionSummary {
+            total_selected,
+            interval_count,
+            visible_selected,
+            hidden_selected,
+            calculating,
+            items,
+            copy_all,
+        }
+    }
+
+    /// 复制行号/列标右键菜单中的单项或全部统计值。
+    pub(crate) fn copy_head_stat(&mut self, ctx: &egui::Context, is_col: bool, bit: u8) {
+        let summary = self.head_selection_stats_snapshot(is_col);
+        let unit = if is_col {
+            crate::i18n::pick("列", "cols")
+        } else {
+            crate::i18n::pick("行", "rows")
+        };
+        if bit == 0 {
+            let text = summary.total_selected.to_string();
+            copy_status_bar_text(ctx, &mut self.clipboard, &text);
+            self.status = if crate::i18n::is_en() {
+                format!("Copied selected count: {text} {unit}")
+            } else {
+                format!("已复制选中{unit}数：{text}")
+            };
+            return;
+        }
+        if bit == 255 {
+            if !summary.copy_all.is_empty() {
+                copy_status_bar_text(ctx, &mut self.clipboard, &summary.copy_all);
+                self.status = crate::i18n::pick("已复制全部统计结果", "Copied all statistics").into();
+            }
+            return;
+        }
+        if let Some(item) = summary.items.iter().find(|it| it.bit == bit) {
+            copy_status_bar_text(ctx, &mut self.clipboard, &item.copy_value);
+            self.status = if crate::i18n::is_en() {
+                format!("Copied {}: {}", item.label, item.display_value)
+            } else {
+                format!("已复制{}：{}", item.label, item.display_value)
+            };
+        }
+    }
+}
+
 const STAT_COPY_TOAST_HOLD_SECS: f64 = 1.2;
 const STAT_COPY_TOAST_FADE_SECS: f64 = 0.3;
 const STAT_COPY_TOAST_TOTAL_SECS: f64 = STAT_COPY_TOAST_HOLD_SECS + STAT_COPY_TOAST_FADE_SECS;
