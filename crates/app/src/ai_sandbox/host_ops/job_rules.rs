@@ -14,28 +14,16 @@ pub(crate) struct JobPolicy {
     // Keep only hashes of the actual report specifications. A wrapper list,
     // folder expansion, equivalent column number or new filename cannot
     // disguise a retry of the same delivered report.
-    delivered: Vec<u64>,
 }
 
 impl JobPolicy {
-    pub(crate) fn observe(&mut self, ids: &[u64], failed: bool, business_task: bool) {
-        if failed {
-            self.blocked.extend(ids);
-            if business_task {
-                self.blocked.extend(self.delivered.iter().copied());
-            }
-        }
-        self.delivered.extend_from_slice(ids);
-    }
-
+    #[cfg(test)]
     pub(crate) fn for_attempt(&self) -> Self {
         Self {
             requirements: self.requirements,
             reuse: self.reuse.clone(),
-            #[cfg(test)]
             evaluation_only: self.evaluation_only,
             blocked: self.blocked.clone(),
-            delivered: vec![],
         }
     }
 
@@ -78,15 +66,7 @@ impl JobPolicy {
         Ok(id)
     }
 
-    pub(super) fn delivered(&mut self, id: u64) {
-        self.delivered.push(id);
-    }
-}
-
-impl WorkbookBridge {
-    pub(crate) fn delivered_jobs(&self) -> Vec<u64> {
-        self.job_policy.delivered.clone()
-    }
+    pub(super) fn delivered(&mut self, _id: u64) {}
 }
 
 pub(crate) fn reusable_field_name(name: &str) -> bool {

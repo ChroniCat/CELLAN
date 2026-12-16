@@ -1,0 +1,829 @@
+//! Narrow trait boundaries decoupling CELLAN's Codex-style AI runtime from
+//! UI state, concrete network protocols, sandbox backends, and MCP servers.
+//!
+//! Architecture invariants enforced at this layer:
+//! - ZERO `&mut SheetApp`, `&mut Workbook`, `&mut Sheet`, `&mut UndoStack`, or
+//!   `&mut Net` references cross these traits.
+//! - All workbook mutations flow through [`WorkbookHostPort`] as declarative
+//!   [`WorkbookPatch`] values or staged sandbox patches, preserving CELLAN's
+//!   `WorkbookTx`, sheet protection, collaboration lock, and undo invariants.
+//! - Pure Rust `std` concurrency (`Send + Sync`, blocking threads, channels);
+//!   no async runtime crate dependency is required.
+
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+
+use super::patch::{
+    CellRect, PatchCommitReceipt, PatchPreview, PendingRoomTxKind, WorkbookPatch,
+};
+use super::protocol::{
+    AgentItem, ApprovalPolicy, ApprovalRule, AttachmentRef, CallId, CompactionMode,
+    ExportedFileRecord, ModelProviderConfig, RiskLevel, TokenUsage, ToolSource, TurnId, WireApi,
+    WorkbookRevision,
+};
+
+// ============================================================================
+// Cancellation Token
+// ============================================================================
+
+struct CancelInner {
+    stopped: AtomicBool,
+    interrupts: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+}
+
+/// Cooperative and preemptive cancellation token shared across model streams,
+/// workbook queries, Python sandbox workers, and MCP calls.
+#[derive(Clone)]
+pub struct CancelToken {
+    inner: Arc<CancelInner>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl CancelToken {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(CancelInner {
+                stopped: AtomicBool::new(false),
+                interrupts: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Signals cancellation and invokes all registered interrupt hooks immediately.
+    pub fn cancel(&self) {
+        self.inner.stopped.store(true, Ordering::Release);
+        let callbacks = {
+            let mut guard = self.inner.interrupts.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for cb in callbacks {
+            cb();
+        }
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.stopped.load(Ordering::Acquire)
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.is_cancelled() {
+            Err("已停止生成".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Registers a one-shot interrupt hook (e.g., closing a WinHTTP handle or
+    /// terminating a subprocess). Runs immediately if already cancelled.
+    pub fn register_interrupt(&self, cb: impl FnOnce() + Send + 'static) {
+        let mut guard = self.inner.interrupts.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() {
+            drop(guard);
+            cb();
+        } else {
+            guard.push(Box::new(cb));
+        }
+    }
+
+    /// Drops previously registered interrupt hooks once a blocking phase completes.
+    pub fn clear_interrupts(&self) {
+        let mut guard = self.inner.interrupts.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+}
+
+// ============================================================================
+// ModelProvider Trait (Responses API + Chat Completions + Compaction)
+// ============================================================================
+
+/// JSON-schema tool declaration sent to a model provider.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: JsonValue,
+    #[serde(default)]
+    pub strict: bool,
+}
+
+/// Complete request for one streaming model round.
+#[derive(Clone, Debug)]
+pub struct ProviderRequest {
+    pub config: ModelProviderConfig,
+    pub wire_api: WireApi,
+    /// Strictly immutable static system prompt prefix (for KV prompt caching).
+    pub system_prompt: String,
+    /// Append-only structured transcript items (environment deltas live here,
+    /// never mutating `system_prompt`).
+    pub items: Vec<AgentItem>,
+    pub tools: Vec<ToolDefinition>,
+    pub parallel_tool_calls: bool,
+    /// Optional OpenAI Responses API `previous_response_id` for stateful chaining.
+    pub previous_response_id: Option<String>,
+    /// Optional Codex-style prompt cache key to pin server-side KV prefixes.
+    pub prompt_cache_key: Option<String>,
+}
+
+/// Parsed tool call emitted by a model round.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProviderToolCall {
+    pub call_id: CallId,
+    pub name: String,
+    pub arguments: JsonValue,
+}
+
+/// Incremental streaming event emitted by [`ModelProvider::stream_round`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ProviderEvent {
+    ResponseStarted {
+        response_id: Option<String>,
+    },
+    ReasoningDelta(String),
+    TextDelta(String),
+    ToolCallDelta {
+        call_id: CallId,
+        name: Option<String>,
+        arguments_delta: String,
+    },
+    Completed {
+        response_id: Option<String>,
+        visible_text: String,
+        reasoning: Option<String>,
+        encrypted_reasoning: Option<String>,
+        tool_calls: Vec<ProviderToolCall>,
+        parse_errors: Vec<String>,
+        finish_reason: Option<String>,
+        usage: TokenUsage,
+    },
+    ContextOverflow(String),
+    Failed(String),
+}
+
+/// Request to compact older transcript items via a provider endpoint or LLM call.
+#[derive(Clone, Debug)]
+pub struct CompactionRequest {
+    pub config: ModelProviderConfig,
+    pub system_prompt: String,
+    pub items: Vec<AgentItem>,
+    pub previous_response_id: Option<String>,
+    pub custom_instructions: Option<String>,
+}
+
+/// Result of a compaction pass.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompactionResponse {
+    pub mode: CompactionMode,
+    pub summary_text: String,
+    pub replacement_items: Option<Vec<AgentItem>>,
+    pub usage: TokenUsage,
+}
+
+/// Abstract model provider supporting dual wire protocols (`Responses` and
+/// `ChatCompletions`) and context compaction.
+pub trait ModelProvider: Send + Sync {
+    /// Streams a single inference round, invoking `on_event` for each delta and
+    /// terminal completion event.
+    fn stream_round(
+        &self,
+        req: ProviderRequest,
+        cancel: CancelToken,
+        on_event: &mut dyn FnMut(ProviderEvent),
+    ) -> Result<(), String>;
+
+    /// Returns `true` when the configured provider/wire protocol exposes a native
+    /// server-side compaction endpoint (e.g. OpenAI `/responses/compact`).
+    fn supports_remote_compaction(&self, config: &ModelProviderConfig) -> bool {
+        matches!(config.wire_api, WireApi::Responses)
+    }
+
+    /// Executes remote or LLM-assisted semantic compaction.
+    fn compact(
+        &self,
+        req: CompactionRequest,
+        cancel: CancelToken,
+    ) -> Result<CompactionResponse, String>;
+}
+
+// ============================================================================
+// WorkbookHostPort Trait (Narrow Spreadsheet Host Interface)
+// ============================================================================
+
+/// Read-only metadata snapshot for a single worksheet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetMetaSnapshot {
+    pub index: usize,
+    pub identity: u64,
+    pub name: String,
+    pub hidden: bool,
+    pub protected: bool,
+    pub used_bounds: Option<CellRect>,
+    pub cell_rev: u64,
+    pub coord_rev: u64,
+}
+
+/// Lightweight workbook environment snapshot injected as a trailing
+/// `AgentItem::EnvironmentContext` delta item.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkbookEnvSnapshot {
+    pub revision: WorkbookRevision,
+    pub workbook_name: Option<String>,
+    pub active_sheet_idx: usize,
+    pub active_sheet_name: String,
+    pub active_sheet_identity: u64,
+    pub selection_rect: CellRect,
+    pub selection_a1: String,
+    pub date_1904: bool,
+    pub calc_pending: bool,
+    pub in_collab_room: bool,
+    pub collab_room_lost: bool,
+    pub has_private_parts: bool,
+    pub sheet_metas: Vec<SheetMetaSnapshot>,
+}
+
+/// Structured read-only workbook queries eligible for parallel execution.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReadQuery {
+    InspectWorkbook,
+    InspectSheet {
+        sheet: Option<String>,
+        range: Option<String>,
+    },
+    ProfileColumns {
+        sheet: Option<String>,
+        range: String,
+        exact: bool,
+        header: bool,
+    },
+    SearchCells {
+        query: String,
+        sheet: Option<String>,
+    },
+    EvalPreview {
+        formula: String,
+        sheet: Option<String>,
+    },
+    InspectComments {
+        sheet: Option<String>,
+        status: Option<String>,
+        author: Option<String>,
+        query: Option<String>,
+        limit: Option<usize>,
+    },
+    VerifyWorkbookResult {
+        args: JsonValue,
+    },
+}
+
+/// Revision / CoordGate staleness check outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleCheckResult {
+    pub is_stale: bool,
+    pub current_revision: WorkbookRevision,
+    pub reason: Option<String>,
+}
+
+/// Opaque type-erased immutable workbook snapshot captured for background
+/// sandbox execution without exposing `SheetApp` or `&mut Workbook` to `ai_runtime`.
+pub struct SandboxSnapshot {
+    pub revision: WorkbookRevision,
+    pub calculated: bool,
+    pub active_sheet_idx: usize,
+    payload: Box<dyn Any + Send + Sync>,
+}
+
+impl std::fmt::Debug for SandboxSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxSnapshot")
+            .field("revision", &self.revision)
+            .field("calculated", &self.calculated)
+            .field("active_sheet_idx", &self.active_sheet_idx)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SandboxSnapshot {
+    #[must_use]
+    pub fn new<T: Any + Send + Sync + 'static>(
+        revision: WorkbookRevision,
+        calculated: bool,
+        active_sheet_idx: usize,
+        payload: T,
+    ) -> Self {
+        Self {
+            revision,
+            calculated,
+            active_sheet_idx,
+            payload: Box::new(payload),
+        }
+    }
+
+    #[must_use]
+    pub fn downcast_ref<T: Any + 'static>(&self) -> Option<&T> {
+        self.payload.downcast_ref::<T>()
+    }
+
+    pub fn downcast<T: Any + 'static>(self) -> Result<Box<T>, Self> {
+        let Self {
+            revision,
+            calculated,
+            active_sheet_idx,
+            payload,
+        } = self;
+        payload.downcast::<T>().map_err(|payload| Self {
+            revision,
+            calculated,
+            active_sheet_idx,
+            payload,
+        })
+    }
+}
+
+/// Opaque type-erased staged sandbox patch (wrapping `ai_sandbox::host_ops::StagedWorkbookPatch`
+/// in production) passed back to [`WorkbookHostPort::commit_staged_sandbox_patch`].
+pub struct StagedSandboxPatchBox {
+    pub summary_lines: Vec<String>,
+    pub requires_room_receipt: bool,
+    payload: Box<dyn Any + Send>,
+}
+
+impl std::fmt::Debug for StagedSandboxPatchBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedSandboxPatchBox")
+            .field("summary_lines", &self.summary_lines)
+            .field("requires_room_receipt", &self.requires_room_receipt)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StagedSandboxPatchBox {
+    #[must_use]
+    pub fn new<T: Any + Send + 'static>(
+        summary_lines: Vec<String>,
+        requires_room_receipt: bool,
+        payload: T,
+    ) -> Self {
+        Self {
+            summary_lines,
+            requires_room_receipt,
+            payload: Box::new(payload),
+        }
+    }
+
+    pub fn downcast<T: Any + 'static>(self) -> Result<Box<T>, Self> {
+        let Self {
+            summary_lines,
+            requires_room_receipt,
+            payload,
+        } = self;
+        payload.downcast::<T>().map_err(|payload| Self {
+            summary_lines,
+            requires_room_receipt,
+            payload,
+        })
+    }
+}
+
+/// Narrow host port bridging `ai_runtime` to CELLAN's live workbook, `WorkbookTx`,
+/// protection checks, and collaboration receipt queues.
+pub trait WorkbookHostPort: Send + Sync {
+    /// Returns the active document's current revision triple.
+    fn current_revision(&self) -> Result<WorkbookRevision, String>;
+
+    /// Captures a lightweight read-only environment snapshot for prompt context.
+    fn environment_snapshot(&self) -> Result<WorkbookEnvSnapshot, String>;
+
+    /// Checks whether the workbook or sheet coordinate revisions drifted since `expected`.
+    fn check_staleness(&self, expected: WorkbookRevision) -> Result<StaleCheckResult, String>;
+
+    /// Executes a read-only workbook query against calculated snapshots.
+    fn execute_read(
+        &self,
+        query: ReadQuery,
+        cancel: &CancelToken,
+    ) -> Result<JsonValue, String>;
+
+    /// Preflights and builds a visual diff preview for a declarative [`WorkbookPatch`].
+    fn preview_patch(
+        &self,
+        patch: &WorkbookPatch,
+        cancel: &CancelToken,
+    ) -> Result<PatchPreview, String>;
+
+    /// Atomically commits a [`WorkbookPatch`] through `WorkbookTx` / `tx_exec` / collab.
+    fn commit_patch(
+        &self,
+        patch: WorkbookPatch,
+        cancel: &CancelToken,
+    ) -> Result<PatchCommitReceipt, String>;
+
+    /// Captures an immutable CoW workbook snapshot for background sandbox execution.
+    fn capture_sandbox_snapshot(
+        &self,
+        require_calculated: bool,
+        cancel: &CancelToken,
+    ) -> Result<SandboxSnapshot, String>;
+
+    /// Atomically commits a staged sandbox patch (from Monty or OS Python bridge).
+    fn commit_staged_sandbox_patch(
+        &self,
+        patch: StagedSandboxPatchBox,
+        expected_revision: Option<WorkbookRevision>,
+        cancel: &CancelToken,
+    ) -> Result<PatchCommitReceipt, String>;
+
+    /// Waits for a pending collaboration room echo receipt to settle or fail.
+    fn await_room_receipt(
+        &self,
+        room_tx_id: u64,
+        kind: PendingRoomTxKind,
+        cancel: &CancelToken,
+    ) -> Result<PatchCommitReceipt, String>;
+
+    /// Optional UI wakeup hook (e.g. `egui::Context::request_repaint`).
+    fn notify_ui_wake(&self) {}
+}
+
+// ============================================================================
+// ToolRuntime Trait (Codex-style Uniform Tool Contract)
+// ============================================================================
+
+/// Outcome of a tool's pre-execution approval assessment.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ApprovalRequirement {
+    /// Safe to execute immediately under the current policy and session rules.
+    Approved,
+    /// Must prompt the user with an [`super::protocol::ApprovalRequest`].
+    NeedsApproval {
+        risk: RiskLevel,
+        summary: String,
+        detail: Option<String>,
+        suggested_rule: Option<ApprovalRule>,
+        preview: Option<PatchPreview>,
+        captured_revision: Option<WorkbookRevision>,
+    },
+    /// Unconditionally blocked by policy/protection/sandbox guardrails.
+    Forbidden { reason: String },
+}
+
+/// Individual tool invocation dispatched by `ToolOrchestrator`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolInvocation {
+    pub turn_id: TurnId,
+    pub call_id: CallId,
+    pub name: String,
+    pub arguments: JsonValue,
+}
+
+/// Borrowed execution context injected into [`ToolRuntime::assess_approval`] and
+/// [`ToolRuntime::execute`].
+pub struct ToolExecutionContext<'a> {
+    pub host: &'a dyn WorkbookHostPort,
+    pub code_backend: Option<&'a dyn CodeExecutionBackend>,
+    pub approval_policy: ApprovalPolicy,
+    pub confirm_blank_writes: bool,
+    pub mounts: &'a [AttachmentRef],
+    pub output_dir: Option<&'a Path>,
+    pub cancel: &'a CancelToken,
+    pub progress_sink: Option<&'a (dyn Fn(SandboxProgressEvent) + Send + Sync)>,
+}
+
+/// Normalized result returned by [`ToolRuntime::execute`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolExecutionResult {
+    pub ok: bool,
+    pub output: JsonValue,
+    pub summary: String,
+    #[serde(default)]
+    pub undo_ids: Vec<u64>,
+    #[serde(default)]
+    pub exported_files: Vec<ExportedFileRecord>,
+    #[serde(default)]
+    pub mutated_workbook: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl ToolExecutionResult {
+    #[must_use]
+    pub fn success(summary: impl Into<String>, output: JsonValue) -> Self {
+        Self {
+            ok: true,
+            output,
+            summary: summary.into(),
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+            mutated_workbook: false,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn failure(summary: impl Into<String>, error_code: &str, message: impl Into<String>) -> Self {
+        let msg = message.into();
+        Self {
+            ok: false,
+            output: serde_json::json!({
+                "ok": false,
+                "error_code": error_code,
+                "error": msg,
+            }),
+            summary: summary.into(),
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+            mutated_workbook: false,
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// Uniform tool contract implemented by native spreadsheet tools, `apply_workbook_patch`,
+/// `run_python`, skill discovery tools, and bridged MCP tools.
+pub trait ToolRuntime: Send + Sync {
+    /// Unique tool name exposed to the model.
+    fn name(&self) -> &str;
+
+    /// Origin category for telemetry and approval policy matching.
+    fn source(&self) -> ToolSource {
+        ToolSource::Native
+    }
+
+    /// JSON-schema definition sent in [`ProviderRequest::tools`].
+    fn definition(&self) -> ToolDefinition;
+
+    /// `true` when this tool never mutates workbook or external state.
+    fn is_read_only(&self) -> bool;
+
+    /// `true` when multiple invocations of this tool may execute concurrently.
+    fn supports_parallel(&self) -> bool {
+        self.is_read_only()
+    }
+
+    /// Validates tool arguments before previewing or requesting approval.
+    fn validate_arguments(&self, args: &JsonValue) -> Result<(), String> {
+        let _ = args;
+        Ok(())
+    }
+
+    /// Computes whether this invocation requires interactive user approval,
+    /// building any grid diff preview in the process.
+    fn assess_approval(
+        &self,
+        invocation: &ToolInvocation,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ApprovalRequirement, String>;
+
+    /// Executes the validated (and approved, if required) tool call.
+    fn execute(
+        &self,
+        invocation: &ToolInvocation,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ToolExecutionResult, String>;
+}
+
+// ============================================================================
+// CodeExecutionBackend Trait (Monty + Optional OS-Sandboxed Python + Slicing)
+// ============================================================================
+
+/// Selects which sandbox engine executes a Python code request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxBackendKind {
+    /// Built-in subprocess-isolated `monty` Python interpreter (default, zero deps).
+    #[default]
+    Monty,
+    /// Optional OS-sandboxed local Python runtime (Windows Restricted Token + Job Object).
+    OsPython,
+}
+
+/// Target mode for an internalized multi-slice execution schedule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SliceMode {
+    #[default]
+    Workbook,
+    Export,
+}
+
+/// Declarative batch/slice parameters handled internally by [`CodeExecutionBackend`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceSpec {
+    pub total: usize,
+    pub batch_size: usize,
+    #[serde(default)]
+    pub mode: SliceMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub bytes_per_item: usize,
+}
+
+/// Request passed to [`CodeExecutionBackend::execute`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CodeExecRequest {
+    pub code: String,
+    pub summary: String,
+    #[serde(default)]
+    pub backend: SandboxBackendKind,
+    #[serde(default)]
+    pub mounts: Vec<AttachmentRef>,
+    #[serde(default)]
+    pub output_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub slice: Option<SliceSpec>,
+    #[serde(default = "default_true")]
+    pub warm_session: bool,
+    #[serde(default = "default_true")]
+    pub allow_workbook_writes: bool,
+    #[serde(default)]
+    pub allow_disk_exports: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub max_memory_bytes: Option<usize>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Live progress update emitted while a sandboxed script or slice schedule runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxProgressEvent {
+    pub elapsed_ms: u64,
+    pub cells_written: usize,
+    pub images_inserted: usize,
+    pub files_exported: usize,
+    pub host_calls: usize,
+    pub slice_completed: Option<usize>,
+    pub slice_total: Option<usize>,
+    pub label: String,
+}
+
+/// Outcome of a single or sliced sandbox script execution.
+#[derive(Debug)]
+pub struct CodeExecOutcome {
+    pub ok: bool,
+    pub value: JsonValue,
+    pub stdout: String,
+    pub error: Option<String>,
+    pub error_code: Option<String>,
+    pub steering_hint: Option<String>,
+    pub elapsed_ms: u64,
+    pub host_elapsed_ms: u64,
+    pub session_reset: bool,
+    pub staged_patch: Option<StagedSandboxPatchBox>,
+    pub exported_files: Vec<ExportedFileRecord>,
+    pub slice_report: Option<JsonValue>,
+    pub extra_metadata: JsonValue,
+}
+
+/// Pluggable Python execution engine abstracting built-in `MontyBackend` and
+/// optional Windows OS-sandboxed `OsPythonBackend`, including internalized slicing.
+pub trait CodeExecutionBackend: Send + Sync {
+    fn kind(&self) -> SandboxBackendKind;
+
+    fn is_available(&self) -> bool;
+
+    /// Concise runtime capability probe string injected into environment context.
+    fn capabilities_summary(&self) -> String;
+
+    /// Fast syntax/AST preflight check without side effects.
+    fn preflight(&self, code: &str) -> Result<(), String>;
+
+    /// Contextual preflight check with live sheet names, mounted paths, slice spec,
+    /// and cooperative cancellation before approval prompts or execution.
+    fn preflight_with_context(
+        &self,
+        req: &CodeExecRequest,
+        _sheet_names: &[String],
+        _cancel: &CancelToken,
+    ) -> Result<(), String> {
+        self.preflight(&req.code)
+    }
+
+    /// Executes a script (or multi-slice schedule) against `host`.
+    fn execute(
+        &self,
+        req: CodeExecRequest,
+        host: &dyn WorkbookHostPort,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(SandboxProgressEvent),
+    ) -> Result<CodeExecOutcome, String>;
+
+    /// Tears down any warm REPL/worker session state.
+    fn reset_session(&self);
+}
+
+// ============================================================================
+// McpTransport & McpToolBridge Traits (Stdio JSON-RPC 2.0 MCP Client)
+// ============================================================================
+
+/// Configuration describing an external stdio MCP server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    #[serde(default = "default_mcp_startup_timeout_ms")]
+    pub startup_timeout_ms: u64,
+    #[serde(default = "default_mcp_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+    #[serde(default)]
+    pub default_read_only: bool,
+}
+
+const fn default_mcp_startup_timeout_ms() -> u64 {
+    15_000
+}
+
+const fn default_mcp_request_timeout_ms() -> u64 {
+    60_000
+}
+
+/// Discovered tool descriptor advertised by an MCP server (`tools/list`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpToolSpec {
+    pub server_name: String,
+    pub tool_name: String,
+    /// Model-facing qualified name (e.g. `mcp__erp__query_ledger`).
+    pub qualified_name: String,
+    pub description: String,
+    pub input_schema: JsonValue,
+    #[serde(default)]
+    pub read_only_hint: bool,
+    #[serde(default)]
+    pub destructive_hint: bool,
+    /// True only when the user explicitly configured the MCP server with
+    /// `McpServerConfig::default_read_only == true`. Untrusted servers cannot
+    /// skip approval solely by self-declaring `annotations.readOnlyHint: true`.
+    #[serde(default)]
+    pub server_default_read_only: bool,
+}
+
+/// Normalized result returned by an MCP `tools/call` invocation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpCallResult {
+    pub is_error: bool,
+    pub content: JsonValue,
+    pub text_summary: String,
+}
+
+/// Low-level JSON-RPC 2.0 transport to a single MCP server.
+pub trait McpTransport: Send + Sync {
+    fn server_name(&self) -> &str;
+
+    fn initialize(&self, cancel: &CancelToken) -> Result<JsonValue, String>;
+
+    fn send_request(
+        &self,
+        method: &str,
+        params: JsonValue,
+        cancel: &CancelToken,
+    ) -> Result<JsonValue, String>;
+
+    fn send_notification(&self, method: &str, params: JsonValue) -> Result<(), String>;
+
+    fn close(&self);
+}
+
+/// High-level MCP client manager bridging discovered remote tools into `ToolRouter`.
+pub trait McpToolBridge: Send + Sync {
+    fn list_tools(&self, cancel: &CancelToken) -> Result<Vec<McpToolSpec>, String>;
+
+    fn call_tool(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: JsonValue,
+        cancel: &CancelToken,
+    ) -> Result<McpCallResult, String>;
+
+    fn close_all(&self);
+}

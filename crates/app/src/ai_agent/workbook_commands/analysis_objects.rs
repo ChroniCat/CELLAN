@@ -1,4 +1,6 @@
-use super::{JsonValue, Region, SheetApp, definition, json, text};
+use super::{JsonValue, Region, SheetApp, text};
+#[cfg(test)]
+use super::json;
 use crate::{cell_name, pivot_ui::{PivotCreateWizard, validate_output}, range_label};
 use sheetcore::{
     chart_engine::build_smart_chart,
@@ -10,34 +12,6 @@ use sheetcore::{
     pivot_multi::{AxisField, PivotSpec2, ValueField},
     sync::{MAX_COLS, MAX_ROWS},
 };
-
-pub(super) fn definitions() -> Vec<JsonValue> {
-    vec![
-        definition(
-            "manage_chart",
-            "创建图表时 range 是含标签与数值的数据区域。更改或删除时 range 的左上角须在目标图表或其数据源内，target 是现有图表的完整标题。",
-            json!({
-                "operation":{"type":"string","enum":["create","update","delete"]},
-                "kind":{"type":"string","enum":["column","bar","line","area","pie","scatter"]},
-                "title":{"type":"string","description":"新增或修改后的标题"},
-                "target":{"type":"string","description":"更新或删除的图表标题"}
-            }),
-            &["operation"],
-        ),
-        definition(
-            "manage_pivot",
-            "创建可刷新的透视表。range 含表头，group_column/value_column 是源区域内从 1 起计的相对列号，destination 是同一张表上的空白起始单格。刷新或删除时在 range 的左上角指定现有透视表内任意单元格。",
-            json!({
-                "operation":{"type":"string","enum":["create","refresh","delete"]},
-                "group_column":{"type":"integer","minimum":1},
-                "value_column":{"type":"integer","minimum":1},
-                "aggregation":{"type":"string","enum":["sum","count","average","min","max","product","count_numbers","stddev","stddevp","var","varp"]},
-                "destination":{"type":"string"}
-            }),
-            &["operation"],
-        ),
-    ]
-}
 
 enum Action {
     NewChart(Chart),

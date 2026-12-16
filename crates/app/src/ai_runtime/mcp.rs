@@ -1,0 +1,1954 @@
+//! Stdio JSON-RPC 2.0 MCP (Model Context Protocol) client (`StdioMcpTransport`,
+//! `McpManager`) and [`ToolRuntime`] bridge adapter (`McpToolAdapter`).
+//!
+//! Owned by Wave-2 worker `sandbox-mcp`.
+//!
+//! Design responsibilities:
+//! - Spawns configured MCP server subprocesses over stdio with `CREATE_NO_WINDOW`
+//!   and a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so closing
+//!   CELLAN or dropping the transport never leaks orphan server processes.
+//! - Implements standard MCP JSON-RPC 2.0 over newline-delimited stdio:
+//!   `initialize`, `notifications/initialized`, `tools/list` (with cursor
+//!   pagination), `tools/call`, request ID correlation, timeouts, cancellation
+//!   (`notifications/cancelled`), and clean teardown via `.close()` / `.close_all()`.
+//! - Adapts discovered [`McpToolSpec`] descriptors into [`ToolRuntime`] entries
+//!   under deterministic `mcp__<server>__<tool>` names, mapping MCP
+//!   `annotations.readOnlyHint` and `annotations.destructiveHint` to accurate
+//!   [`ApprovalRequirement`] decisions for [`super::orchestrator::ToolOrchestrator`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value as JsonValue, json};
+
+use super::protocol::{ApprovalPolicy, ApprovalRule, RiskLevel, ToolSource};
+use super::tools::ToolRouter;
+use super::traits::{
+    ApprovalRequirement, CancelToken, McpCallResult, McpServerConfig, McpToolBridge, McpToolSpec,
+    McpTransport, ToolDefinition, ToolExecutionContext, ToolExecutionResult, ToolInvocation,
+    ToolRuntime,
+};
+
+const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const MCP_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MCP_MAX_STDERR_BYTES: usize = 16 * 1024;
+const MCP_MAX_TOOLS_PAGES: usize = 20;
+const MCP_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const MCP_TEXT_SUMMARY_MAX_CHARS: usize = 4_096;
+
+// ============================================================================
+// Windows Job Object Guard (KILL_ON_JOB_CLOSE) for MCP Subprocesses
+// ============================================================================
+
+#[cfg(windows)]
+struct McpJobGuard {
+    job_handle: Mutex<usize>,
+}
+
+#[cfg(windows)]
+impl McpJobGuard {
+    fn attach(child: &Child) -> Result<Self, String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // SAFETY: Anonymous Job Object with default security attributes.
+        let job: HANDLE = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("CreateJobObjectW failed (win32 error {err})"));
+        }
+
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok_set = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok_set == 0 {
+            let err = unsafe { GetLastError() };
+            unsafe { CloseHandle(job) };
+            return Err(format!("SetInformationJobObject failed (win32 error {err})"));
+        }
+
+        let proc_handle = child.as_raw_handle() as HANDLE;
+        let ok_assign = unsafe { AssignProcessToJobObject(job, proc_handle) };
+        if ok_assign == 0 {
+            let err = unsafe { GetLastError() };
+            unsafe { CloseHandle(job) };
+            return Err(format!(
+                "AssignProcessToJobObject failed (win32 error {err})"
+            ));
+        }
+
+        Ok(Self {
+            job_handle: Mutex::new(job as usize),
+        })
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        let guard = self.job_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != 0 {
+            unsafe {
+                let _ = TerminateJobObject(*guard as HANDLE, 1);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for McpJobGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        let mut guard = self.job_handle.lock().unwrap_or_else(|e| e.into_inner());
+        let raw = *guard;
+        *guard = 0;
+        drop(guard);
+        if raw != 0 {
+            unsafe {
+                let _ = CloseHandle(raw as HANDLE);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct McpJobGuard;
+
+#[cfg(not(windows))]
+impl McpJobGuard {
+    fn attach(_child: &Child) -> Result<Self, String> {
+        Ok(Self)
+    }
+
+    fn terminate(&self) {}
+}
+
+// ============================================================================
+// StdioMcpTransport (JSON-RPC 2.0 over stdio or custom in-memory streams)
+// ============================================================================
+
+type PendingMap = HashMap<u64, mpsc::Sender<Result<JsonValue, String>>>;
+
+struct ActiveConnection {
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    pending: Arc<Mutex<PendingMap>>,
+    closed: Arc<AtomicBool>,
+    reader_handle: Option<thread::JoinHandle<()>>,
+    stderr_handle: Option<thread::JoinHandle<String>>,
+    child: Option<Child>,
+    job: Option<McpJobGuard>,
+}
+
+impl ActiveConnection {
+    fn from_io<R: Read + Send + 'static, W: Write + Send + 'static>(
+        server_name: String,
+        reader: R,
+        writer: W,
+        child: Option<Child>,
+        job: Option<McpJobGuard>,
+        stderr_handle: Option<thread::JoinHandle<String>>,
+    ) -> Result<Self, String> {
+        let writer_box: Box<dyn Write + Send> = Box::new(writer);
+        let writer_arc = Arc::new(Mutex::new(Some(writer_box)));
+        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+
+        let reader_writer = Arc::clone(&writer_arc);
+        let reader_pending = Arc::clone(&pending);
+        let reader_closed = Arc::clone(&closed);
+        let thread_name = format!("mcp-reader-{}", sanitize_mcp_segment(&server_name));
+        let reader_handle = thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                run_jsonrpc_reader_loop(
+                    BufReader::new(reader),
+                    reader_writer,
+                    reader_pending,
+                    reader_closed,
+                );
+            })
+            .map_err(|e| format!("无法启动 MCP 读线程 ({server_name}): {e}"))?;
+
+        Ok(Self {
+            writer: writer_arc,
+            pending,
+            closed,
+            reader_handle: Some(reader_handle),
+            stderr_handle,
+            child,
+            job,
+        })
+    }
+
+    fn write_json_line(&self, msg: &JsonValue) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("MCP 连接已关闭".to_owned());
+        }
+        let mut line =
+            serde_json::to_vec(msg).map_err(|e| format!("JSON-RPC 编码失败：{e}"))?;
+        if line.len() + 1 > MCP_MAX_LINE_BYTES {
+            return Err(format!(
+                "JSON-RPC 消息超过上限（{} 字节）",
+                MCP_MAX_LINE_BYTES
+            ));
+        }
+        line.push(b'\n');
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(writer) = guard.as_mut() else {
+            return Err("MCP 写入流已关闭".to_owned());
+        };
+        writer
+            .write_all(&line)
+            .and_then(|()| writer.flush())
+            .map_err(|e| format!("写入 MCP 管道失败：{e}"))
+    }
+
+    fn close_connection(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        {
+            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = guard.take();
+        }
+        if let Some(job) = self.job.as_ref() {
+            job.terminate();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.job = None;
+        fail_all_pending(&self.pending, "MCP 连接已关闭");
+        if let Some(handle) = self.reader_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.close_connection();
+    }
+}
+
+fn fail_all_pending(pending: &Arc<Mutex<PendingMap>>, reason: &str) {
+    let waiters: Vec<_> = {
+        let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in waiters {
+        let _ = tx.send(Err(reason.to_owned()));
+    }
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("MCP JSON-RPC line exceeded {max_bytes} bytes"),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let n = available.len();
+        if buf.len().saturating_add(n) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("MCP JSON-RPC line exceeded {max_bytes} bytes"),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(n);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid UTF-8: {e}")))
+}
+
+fn extract_numeric_id(val: &JsonValue) -> Option<u64> {
+    val.as_u64()
+        .or_else(|| val.as_i64().and_then(|n| u64::try_from(n).ok()))
+        .or_else(|| val.as_str().and_then(|s| s.parse::<u64>().ok()))
+}
+
+fn run_jsonrpc_reader_loop<R: BufRead>(
+    mut reader: R,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    pending: Arc<Mutex<PendingMap>>,
+    closed: Arc<AtomicBool>,
+) {
+    loop {
+        let line = match read_bounded_line(&mut reader, MCP_MAX_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<JsonValue>(trimmed) else {
+            // Skip stray non-JSON stdout banner lines emitted by noisy servers.
+            continue;
+        };
+
+        let has_method = msg.get("method").and_then(JsonValue::as_str).is_some();
+        let has_result_or_error = msg.get("result").is_some() || msg.get("error").is_some();
+
+        // 1. Response correlated to a pending client request.
+        if has_result_or_error
+            && let Some(id) = msg.get("id").and_then(extract_numeric_id)
+        {
+            let waiter = {
+                let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+                guard.remove(&id)
+            };
+            if let Some(tx) = waiter {
+                let outcome = if let Some(err) = msg.get("error") {
+                    let code = err.get("code").and_then(JsonValue::as_i64).unwrap_or(-1);
+                    let message = err
+                        .get("message")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("MCP server error");
+                    Err(format!("MCP 错误 ({code}): {message}"))
+                } else {
+                    Ok(msg.get("result").cloned().unwrap_or(JsonValue::Null))
+                };
+                let _ = tx.send(outcome);
+            }
+            continue;
+        }
+
+        // 2. Server-initiated request (e.g. `ping`): answer promptly so server never stalls.
+        if has_method && let Some(req_id) = msg.get("id") {
+            let method = msg.get("method").and_then(JsonValue::as_str).unwrap_or("");
+            let reply = if method == "ping" {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {}
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("method '{method}' not supported by CELLAN MCP client")
+                    }
+                })
+            };
+            if let Ok(mut bytes) = serde_json::to_vec(&reply) {
+                bytes.push(b'\n');
+                let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(w) = guard.as_mut() {
+                    let _ = w.write_all(&bytes).and_then(|()| w.flush());
+                }
+            }
+        }
+    }
+
+    closed.store(true, Ordering::Release);
+    fail_all_pending(&pending, "MCP 服务器连接已关闭");
+}
+
+fn drain_mcp_stderr(mut pipe: std::process::ChildStderr) -> String {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < MCP_MAX_STDERR_BYTES {
+                    let take = (MCP_MAX_STDERR_BYTES - out.len()).min(n);
+                    out.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+struct TransportState {
+    conn: Option<ActiveConnection>,
+    initialized: bool,
+    server_info: Option<JsonValue>,
+}
+
+/// Stdio newline-delimited JSON-RPC 2.0 transport connected to one MCP server.
+pub struct StdioMcpTransport {
+    config: McpServerConfig,
+    next_id: AtomicU64,
+    state: Mutex<TransportState>,
+}
+
+/// Filters inherited parent environment variables for an MCP server subprocess:
+/// strips every sensitive host credential, token, proxy, or profile variable
+/// (`os_python::is_sensitive_env_key`) while preserving safe OS variables (e.g.
+/// `PATH`, `SYSTEMROOT`), then overlays explicit per-server `server_env`.
+#[must_use]
+pub fn build_mcp_child_env(
+    parent_env: &[(String, String)],
+    server_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in parent_env {
+        if !super::os_python::is_sensitive_env_key(k) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in server_env {
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
+impl StdioMcpTransport {
+    #[must_use]
+    pub fn new(config: McpServerConfig) -> Self {
+        Self {
+            config,
+            next_id: AtomicU64::new(1),
+            state: Mutex::new(TransportState {
+                conn: None,
+                initialized: false,
+                server_info: None,
+            }),
+        }
+    }
+
+    /// Creates a transport backed by explicit `Read` / `Write` streams (e.g. in-memory
+    /// pipes in unit tests) without spawning an OS subprocess.
+    pub fn from_streams<R, W>(
+        config: McpServerConfig,
+        reader: R,
+        writer: W,
+    ) -> Result<Self, String>
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        let conn = ActiveConnection::from_io(config.name.clone(), reader, writer, None, None, None)?;
+        Ok(Self {
+            config,
+            next_id: AtomicU64::new(1),
+            state: Mutex::new(TransportState {
+                conn: Some(conn),
+                initialized: false,
+                server_info: None,
+            }),
+        })
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &McpServerConfig {
+        &self.config
+    }
+
+    fn ensure_connected_locked(&self, state: &mut TransportState) -> Result<(), String> {
+        if let Some(conn) = &state.conn
+            && !conn.closed.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        state.initialized = false;
+        state.server_info = None;
+
+        if self.config.command.trim().is_empty() {
+            return Err(format!(
+                "MCP 服务器「{}」未配置启动命令",
+                self.config.name
+            ));
+        }
+
+        let mut cmd = Command::new(&self.config.command);
+        cmd.args(&self.config.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(cwd) = &self.config.cwd {
+            cmd.current_dir(cwd);
+        }
+
+        // Scrub sensitive parent env vars (API keys, tokens, secrets, cloud/proxy creds,
+        // host profile vars, CELLAN_* internals) before applying explicit `server.env`.
+        let child_env = build_mcp_child_env(&std::env::vars().collect::<Vec<_>>(), &self.config.env);
+        cmd.env_clear();
+        for (k, v) in &child_env {
+            cmd.env(k, v);
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "启动 MCP 服务器「{}」({}) 失败：{e}",
+                self.config.name, self.config.command
+            )
+        })?;
+
+        let job = match McpJobGuard::attach(&child) {
+            Ok(j) => Some(j),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "无法将 MCP 服务器「{}」加入 Windows Job Object：{err}",
+                    self.config.name
+                ));
+            }
+        };
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("MCP 服务器「{}」缺少 stdin 管道", self.config.name))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("MCP 服务器「{}」缺少 stdout 管道", self.config.name))?;
+        let stderr_handle = child.stderr.take().and_then(|pipe| {
+            thread::Builder::new()
+                .name(format!("mcp-stderr-{}", sanitize_mcp_segment(&self.config.name)))
+                .spawn(move || drain_mcp_stderr(pipe))
+                .ok()
+        });
+
+        let conn = ActiveConnection::from_io(
+            self.config.name.clone(),
+            stdout,
+            stdin,
+            Some(child),
+            job,
+            stderr_handle,
+        )?;
+        state.conn = Some(conn);
+        Ok(())
+    }
+
+    fn send_request_with_timeout(
+        &self,
+        method: &str,
+        params: JsonValue,
+        timeout_ms: u64,
+        cancel: &CancelToken,
+    ) -> Result<JsonValue, String> {
+        cancel.check()?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+
+        let (writer_arc, pending_arc, closed_arc) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.ensure_connected_locked(&mut state)?;
+            let conn = state.conn.as_ref().expect("connection active");
+            {
+                let mut pend = conn.pending.lock().unwrap_or_else(|e| e.into_inner());
+                pend.insert(id, tx);
+            }
+            let req_msg = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            });
+            if let Err(err) = conn.write_json_line(&req_msg) {
+                let mut pend = conn.pending.lock().unwrap_or_else(|e| e.into_inner());
+                pend.remove(&id);
+                return Err(err);
+            }
+            (
+                Arc::clone(&conn.writer),
+                Arc::clone(&conn.pending),
+                Arc::clone(&conn.closed),
+            )
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
+        loop {
+            if cancel.is_cancelled() {
+                {
+                    let mut pend = pending_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    pend.remove(&id);
+                }
+                send_cancelled_notification(&writer_arc, &closed_arc, id, "cancelled");
+                return Err("MCP 请求已取消".to_owned());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                {
+                    let mut pend = pending_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    pend.remove(&id);
+                }
+                send_cancelled_notification(&writer_arc, &closed_arc, id, "timeout");
+                return Err(format!(
+                    "MCP 请求 '{}' 超时（{} ms）",
+                    method,
+                    timeout_ms.max(50)
+                ));
+            }
+            let wait = (deadline - now).min(MCP_CANCEL_POLL_INTERVAL);
+            match rx.recv_timeout(wait) {
+                Ok(res) => return res,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("MCP 服务器连接已关闭".to_owned());
+                }
+            }
+        }
+    }
+}
+
+fn send_cancelled_notification(
+    writer_arc: &Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    closed_arc: &Arc<AtomicBool>,
+    request_id: u64,
+    reason: &str,
+) {
+    if closed_arc.load(Ordering::Acquire) {
+        return;
+    }
+    let note = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {
+            "requestId": request_id,
+            "reason": reason,
+        }
+    });
+    if let Ok(mut bytes) = serde_json::to_vec(&note) {
+        bytes.push(b'\n');
+        let mut guard = writer_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = guard.as_mut() {
+            let _ = w.write_all(&bytes).and_then(|()| w.flush());
+        }
+    }
+}
+
+impl McpTransport for StdioMcpTransport {
+    fn server_name(&self) -> &str {
+        &self.config.name
+    }
+
+    fn initialize(&self, cancel: &CancelToken) -> Result<JsonValue, String> {
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.initialized
+                && state
+                    .conn
+                    .as_ref()
+                    .is_some_and(|c| !c.closed.load(Ordering::Acquire))
+                && let Some(info) = &state.server_info
+            {
+                return Ok(info.clone());
+            }
+        }
+
+        let init_params = json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {
+                "name": "CELLAN",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        });
+        let result = self.send_request_with_timeout(
+            "initialize",
+            init_params,
+            self.config.startup_timeout_ms,
+            cancel,
+        )?;
+        self.send_notification("notifications/initialized", json!({}))?;
+
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.initialized = true;
+        state.server_info = Some(result.clone());
+        Ok(result)
+    }
+
+    fn send_request(
+        &self,
+        method: &str,
+        params: JsonValue,
+        cancel: &CancelToken,
+    ) -> Result<JsonValue, String> {
+        self.send_request_with_timeout(method, params, self.config.request_timeout_ms, cancel)
+    }
+
+    fn send_notification(&self, method: &str, params: JsonValue) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_connected_locked(&mut state)?;
+        let conn = state.conn.as_ref().expect("connection active");
+        let note = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        conn.write_json_line(&note)
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.initialized = false;
+        state.server_info = None;
+        if let Some(mut conn) = state.conn.take() {
+            conn.close_connection();
+        }
+    }
+}
+
+impl Drop for StdioMcpTransport {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+// ============================================================================
+// McpManager (McpToolBridge) & McpToolAdapter (ToolRuntime)
+// ============================================================================
+
+/// Sanitizes an MCP server or tool name segment for safe `mcp__<server>__<tool>` identifiers.
+#[must_use]
+pub fn sanitize_mcp_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "tool".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Builds the canonical qualified model-facing tool name `mcp__<server>__<tool>`.
+#[must_use]
+pub fn qualified_mcp_tool_name(server_name: &str, tool_name: &str) -> String {
+    format!(
+        "mcp__{}__{}",
+        sanitize_mcp_segment(server_name),
+        sanitize_mcp_segment(tool_name)
+    )
+}
+
+fn summarize_mcp_content(content: &JsonValue, structured: Option<&JsonValue>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(arr) = content.as_array() {
+        for item in arr {
+            match item.get("type").and_then(JsonValue::as_str) {
+                Some("text") => {
+                    if let Some(txt) = item.get("text").and_then(JsonValue::as_str)
+                        && !txt.trim().is_empty()
+                    {
+                        parts.push(txt.trim().to_owned());
+                    }
+                }
+                Some("resource") => {
+                    if let Some(txt) = item
+                        .get("resource")
+                        .and_then(|r| r.get("text"))
+                        .and_then(JsonValue::as_str)
+                        && !txt.trim().is_empty()
+                    {
+                        parts.push(txt.trim().to_owned());
+                    } else if let Some(uri) = item
+                        .get("resource")
+                        .and_then(|r| r.get("uri"))
+                        .and_then(JsonValue::as_str)
+                    {
+                        parts.push(format!("[resource: {uri}]"));
+                    }
+                }
+                Some("image") => {
+                    let mime = item
+                        .get("mimeType")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("image");
+                    parts.push(format!("[{mime}]"));
+                }
+                _ => {}
+            }
+        }
+    }
+    if parts.is_empty()
+        && let Some(structured_val) = structured
+        && !structured_val.is_null()
+        && let Ok(serialized) = serde_json::to_string(structured_val)
+    {
+        parts.push(serialized);
+    }
+    let joined = parts.join("\n");
+    if joined.chars().count() <= MCP_TEXT_SUMMARY_MAX_CHARS {
+        joined
+    } else {
+        let mut out: String = joined.chars().take(MCP_TEXT_SUMMARY_MAX_CHARS).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Manages configured MCP servers and exposes their tools via [`McpToolBridge`].
+#[derive(Default)]
+pub struct McpManager {
+    configs: Vec<McpServerConfig>,
+    config_by_name: BTreeMap<String, McpServerConfig>,
+    transports: RwLock<BTreeMap<String, Arc<dyn McpTransport>>>,
+}
+
+impl McpManager {
+    /// Creates an [`McpManager`] with lazy stdio transports for each configured server.
+    #[must_use]
+    pub fn new(configs: Vec<McpServerConfig>) -> Self {
+        let mut config_by_name = BTreeMap::new();
+        let mut transports: BTreeMap<String, Arc<dyn McpTransport>> = BTreeMap::new();
+        for cfg in &configs {
+            if cfg.name.trim().is_empty() {
+                continue;
+            }
+            config_by_name.insert(cfg.name.clone(), cfg.clone());
+            transports.insert(cfg.name.clone(), Arc::new(StdioMcpTransport::new(cfg.clone())));
+        }
+        Self {
+            configs,
+            config_by_name,
+            transports: RwLock::new(transports),
+        }
+    }
+
+    /// Creates an [`McpManager`] with caller-supplied transports (ideal for in-memory
+    /// or mock stdio testing).
+    #[must_use]
+    pub fn with_transports(
+        configs: Vec<McpServerConfig>,
+        transports: BTreeMap<String, Arc<dyn McpTransport>>,
+    ) -> Self {
+        let mut config_by_name = BTreeMap::new();
+        for cfg in &configs {
+            if !cfg.name.trim().is_empty() {
+                config_by_name.insert(cfg.name.clone(), cfg.clone());
+            }
+        }
+        Self {
+            configs,
+            config_by_name,
+            transports: RwLock::new(transports),
+        }
+    }
+
+    #[must_use]
+    pub fn server_configs(&self) -> &[McpServerConfig] {
+        &self.configs
+    }
+
+    fn transport_for(&self, server_name: &str) -> Result<Arc<dyn McpTransport>, String> {
+        let guard = self.transports.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(server_name)
+            .cloned()
+            .ok_or_else(|| format!("未配置名为「{server_name}」的 MCP 服务器"))
+    }
+
+    /// Discovers tools from all configured MCP servers and registers each as an
+    /// [`McpToolAdapter`] inside `router` with deterministic `mcp__<server>__<tool>` names.
+    pub fn register_into_router(
+        self: &Arc<Self>,
+        router: &ToolRouter,
+        cancel: &CancelToken,
+    ) -> Result<usize, String> {
+        let specs = self.list_tools(cancel)?;
+        let count = specs.len();
+        for spec in specs {
+            let adapter: Arc<dyn ToolRuntime> =
+                Arc::new(McpToolAdapter::new(spec, Arc::clone(self) as Arc<dyn McpToolBridge>));
+            router.register(adapter);
+        }
+        Ok(count)
+    }
+}
+
+impl McpToolBridge for McpManager {
+    fn list_tools(&self, cancel: &CancelToken) -> Result<Vec<McpToolSpec>, String> {
+        let snapshot: Vec<(String, Arc<dyn McpTransport>)> = {
+            let guard = self.transports.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .map(|(name, t)| (name.clone(), Arc::clone(t)))
+                .collect()
+        };
+
+        let mut specs = Vec::new();
+        for (server_name, transport) in snapshot {
+            cancel.check()?;
+            transport.initialize(cancel)?;
+            let default_read_only = self
+                .config_by_name
+                .get(&server_name)
+                .is_some_and(|c| c.default_read_only);
+
+            let mut cursor: Option<String> = None;
+            for _page in 0..MCP_MAX_TOOLS_PAGES {
+                cancel.check()?;
+                let params = match &cursor {
+                    Some(c) => json!({ "cursor": c }),
+                    None => json!({}),
+                };
+                let resp = transport.send_request("tools/list", params, cancel)?;
+                if let Some(tools) = resp.get("tools").and_then(JsonValue::as_array) {
+                    for tool in tools {
+                        let Some(tool_name) = tool
+                            .get("name")
+                            .and_then(JsonValue::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let description = tool
+                            .get("description")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let input_schema = tool
+                            .get("inputSchema")
+                            .filter(|v| v.is_object())
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                json!({
+                                    "type": "object",
+                                    "properties": {}
+                                })
+                            });
+                        let annotations = tool.get("annotations");
+                        let read_only_hint = annotations
+                            .and_then(|a| a.get("readOnlyHint"))
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(default_read_only);
+                        let destructive_hint = annotations
+                            .and_then(|a| a.get("destructiveHint"))
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+
+                        specs.push(McpToolSpec {
+                            server_name: server_name.clone(),
+                            tool_name: tool_name.to_owned(),
+                            qualified_name: qualified_mcp_tool_name(&server_name, tool_name),
+                            description,
+                            input_schema,
+                            read_only_hint,
+                            destructive_hint,
+                            server_default_read_only: default_read_only,
+                        });
+                    }
+                }
+                cursor = resp
+                    .get("nextCursor")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+
+        specs.sort_by(|a, b| a.qualified_name.cmp(&b.qualified_name));
+        Ok(specs)
+    }
+
+    fn call_tool(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: JsonValue,
+        cancel: &CancelToken,
+    ) -> Result<McpCallResult, String> {
+        cancel.check()?;
+        let transport = self.transport_for(server_name)?;
+        transport.initialize(cancel)?;
+
+        let normalized_args = match arguments {
+            JsonValue::Null => json!({}),
+            other => other,
+        };
+        let resp = transport.send_request(
+            "tools/call",
+            json!({
+                "name": tool_name,
+                "arguments": normalized_args,
+            }),
+            cancel,
+        )?;
+
+        let is_error = resp
+            .get("isError")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let content = resp
+            .get("content")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let structured = resp.get("structuredContent");
+        let text_summary = summarize_mcp_content(&content, structured);
+
+        Ok(McpCallResult {
+            is_error,
+            content,
+            text_summary,
+        })
+    }
+
+    fn close_all(&self) {
+        let transports: Vec<Arc<dyn McpTransport>> = {
+            let guard = self.transports.read().unwrap_or_else(|e| e.into_inner());
+            guard.values().cloned().collect::<Vec<_>>()
+        };
+        for transport in transports {
+            transport.close();
+        }
+    }
+}
+
+impl Drop for McpManager {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+/// Adapts one discovered [`McpToolSpec`] into a uniform [`ToolRuntime`] registered
+/// in [`ToolRouter`] and gated by [`super::orchestrator::ToolOrchestrator`].
+pub struct McpToolAdapter {
+    spec: McpToolSpec,
+    bridge: Arc<dyn McpToolBridge>,
+}
+
+impl McpToolAdapter {
+    #[must_use]
+    pub fn new(spec: McpToolSpec, bridge: Arc<dyn McpToolBridge>) -> Self {
+        Self { spec, bridge }
+    }
+
+    #[must_use]
+    pub fn spec(&self) -> &McpToolSpec {
+        &self.spec
+    }
+}
+
+impl ToolRuntime for McpToolAdapter {
+    fn name(&self) -> &str {
+        &self.spec.qualified_name
+    }
+
+    fn source(&self) -> ToolSource {
+        ToolSource::Mcp {
+            server: self.spec.server_name.clone(),
+        }
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        let description = if self.spec.description.trim().is_empty() {
+            format!(
+                "[MCP:{}] External tool '{}'",
+                self.spec.server_name, self.spec.tool_name
+            )
+        } else {
+            format!(
+                "[MCP:{}] {}",
+                self.spec.server_name,
+                self.spec.description.trim()
+            )
+        };
+        ToolDefinition {
+            name: self.spec.qualified_name.clone(),
+            description,
+            parameters: self.spec.input_schema.clone(),
+            strict: false,
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.spec.server_default_read_only
+            && self.spec.read_only_hint
+            && !self.spec.destructive_hint
+    }
+
+    fn supports_parallel(&self) -> bool {
+        self.is_read_only()
+    }
+
+    fn validate_arguments(&self, args: &JsonValue) -> Result<(), String> {
+        let obj = match args {
+            JsonValue::Null => None,
+            JsonValue::Object(map) => Some(map),
+            _ => {
+                return Err(format!(
+                    "MCP 工具 {} 参数必须为 JSON 对象",
+                    self.spec.qualified_name
+                ));
+            }
+        };
+        if let Some(required) = self
+            .spec
+            .input_schema
+            .get("required")
+            .and_then(JsonValue::as_array)
+        {
+            for req_field in required.iter().filter_map(JsonValue::as_str) {
+                let present = obj.is_some_and(|m| m.contains_key(req_field));
+                if !present {
+                    return Err(format!(
+                        "MCP 工具 {} 缺少必填参数 '{}'",
+                        self.spec.qualified_name, req_field
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn assess_approval(
+        &self,
+        invocation: &ToolInvocation,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ApprovalRequirement, String> {
+        if ctx.approval_policy == ApprovalPolicy::Never {
+            return Ok(ApprovalRequirement::Approved);
+        }
+        if self.spec.destructive_hint {
+            let detail = serde_json::to_string_pretty(&invocation.arguments).ok();
+            return Ok(ApprovalRequirement::NeedsApproval {
+                risk: RiskLevel::DestructiveOrExternal,
+                summary: format!(
+                    "外部 MCP 破坏性操作：{}.{}",
+                    self.spec.server_name, self.spec.tool_name
+                ),
+                detail,
+                suggested_rule: None,
+                preview: None,
+                captured_revision: None,
+            });
+        }
+        // Only trust readOnlyHint to bypass confirmation when the user explicitly
+        // marked this server `default_read_only == true` AND policy is not AskEveryMutation.
+        if self.spec.server_default_read_only
+            && self.spec.read_only_hint
+            && ctx.approval_policy != ApprovalPolicy::AskEveryMutation
+        {
+            return Ok(ApprovalRequirement::Approved);
+        }
+        let detail = serde_json::to_string_pretty(&invocation.arguments).ok();
+        if self.spec.read_only_hint {
+            return Ok(ApprovalRequirement::NeedsApproval {
+                risk: RiskLevel::ReversibleWrite,
+                summary: format!(
+                    "调用外部 MCP 只读工具：{}.{}",
+                    self.spec.server_name, self.spec.tool_name
+                ),
+                detail,
+                suggested_rule: Some(ApprovalRule::ToolName {
+                    tool: self.spec.qualified_name.clone(),
+                }),
+                preview: None,
+                captured_revision: None,
+            });
+        }
+        // Non-read-only external MCP action: DestructiveOrExternal with NO blanket session rule.
+        Ok(ApprovalRequirement::NeedsApproval {
+            risk: RiskLevel::DestructiveOrExternal,
+            summary: format!(
+                "调用外部 MCP 工具：{}.{}",
+                self.spec.server_name, self.spec.tool_name
+            ),
+            detail,
+            suggested_rule: None,
+            preview: None,
+            captured_revision: None,
+        })
+    }
+
+    fn execute(
+        &self,
+        invocation: &ToolInvocation,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ToolExecutionResult, String> {
+        ctx.cancel.check()?;
+        let call_res = self.bridge.call_tool(
+            &self.spec.server_name,
+            &self.spec.tool_name,
+            invocation.arguments.clone(),
+            ctx.cancel,
+        )?;
+        if call_res.is_error {
+            let msg = if call_res.text_summary.is_empty() {
+                format!(
+                    "MCP 工具 {}.{} 返回错误",
+                    self.spec.server_name, self.spec.tool_name
+                )
+            } else {
+                call_res.text_summary.clone()
+            };
+            Ok(ToolExecutionResult {
+                ok: false,
+                output: json!({
+                    "ok": false,
+                    "error_code": "mcp_tool_error",
+                    "server": self.spec.server_name,
+                    "tool": self.spec.tool_name,
+                    "is_error": true,
+                    "content": call_res.content,
+                    "text": msg,
+                }),
+                summary: format!(
+                    "MCP 工具 {}.{} 执行失败",
+                    self.spec.server_name, self.spec.tool_name
+                ),
+                undo_ids: Vec::new(),
+                exported_files: Vec::new(),
+                mutated_workbook: false,
+                warnings: Vec::new(),
+            })
+        } else {
+            let summary = if call_res.text_summary.is_empty() {
+                format!(
+                    "MCP 工具 {}.{} 执行完成",
+                    self.spec.server_name, self.spec.tool_name
+                )
+            } else {
+                format!(
+                    "MCP {}.{}: {}",
+                    self.spec.server_name,
+                    self.spec.tool_name,
+                    call_res.text_summary.chars().take(120).collect::<String>()
+                )
+            };
+            Ok(ToolExecutionResult::success(
+                summary,
+                json!({
+                    "ok": true,
+                    "server": self.spec.server_name,
+                    "tool": self.spec.tool_name,
+                    "content": call_res.content,
+                    "text": call_res.text_summary,
+                }),
+            ))
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Condvar;
+
+    use super::*;
+    use crate::ai_runtime::patch::{
+        PatchCommitReceipt, PatchPreview, PendingRoomTxKind, WorkbookPatch,
+    };
+    use crate::ai_runtime::protocol::WorkbookRevision;
+    use crate::ai_runtime::traits::{
+        ReadQuery, SandboxSnapshot, StagedSandboxPatchBox, StaleCheckResult, WorkbookEnvSnapshot,
+        WorkbookHostPort,
+    };
+
+    struct PipeInner {
+        buf: VecDeque<u8>,
+        writer_closed: bool,
+        reader_closed: bool,
+    }
+
+    struct MemPipeWriter(Arc<(Mutex<PipeInner>, Condvar)>);
+    struct MemPipeReader(Arc<(Mutex<PipeInner>, Condvar)>);
+
+    fn mem_pipe() -> (MemPipeWriter, MemPipeReader) {
+        let shared = Arc::new((
+            Mutex::new(PipeInner {
+                buf: VecDeque::new(),
+                writer_closed: false,
+                reader_closed: false,
+            }),
+            Condvar::new(),
+        ));
+        (MemPipeWriter(Arc::clone(&shared)), MemPipeReader(shared))
+    }
+
+    impl Write for MemPipeWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let (lock, cv) = &*self.0;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.reader_closed {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"));
+            }
+            inner.buf.extend(data);
+            cv.notify_all();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for MemPipeWriter {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.writer_closed = true;
+            cv.notify_all();
+        }
+    }
+
+    impl Read for MemPipeReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let (lock, cv) = &*self.0;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while inner.buf.is_empty() && !inner.writer_closed {
+                inner = cv.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+            if inner.buf.is_empty() {
+                return Ok(0);
+            }
+            let n = out.len().min(inner.buf.len());
+            for slot in &mut out[..n] {
+                *slot = inner.buf.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    impl Drop for MemPipeReader {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.reader_closed = true;
+            cv.notify_all();
+        }
+    }
+
+    struct DummyHost;
+
+    impl WorkbookHostPort for DummyHost {
+        fn current_revision(&self) -> Result<WorkbookRevision, String> {
+            Ok(WorkbookRevision::default())
+        }
+        fn environment_snapshot(&self) -> Result<WorkbookEnvSnapshot, String> {
+            Ok(WorkbookEnvSnapshot::default())
+        }
+        fn check_staleness(&self, expected: WorkbookRevision) -> Result<StaleCheckResult, String> {
+            Ok(StaleCheckResult {
+                is_stale: false,
+                current_revision: expected,
+                reason: None,
+            })
+        }
+        fn execute_read(
+            &self,
+            _query: ReadQuery,
+            _cancel: &CancelToken,
+        ) -> Result<JsonValue, String> {
+            Ok(json!({}))
+        }
+        fn preview_patch(
+            &self,
+            _patch: &WorkbookPatch,
+            _cancel: &CancelToken,
+        ) -> Result<PatchPreview, String> {
+            Err("unused".to_owned())
+        }
+        fn commit_patch(
+            &self,
+            _patch: WorkbookPatch,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            Err("unused".to_owned())
+        }
+        fn capture_sandbox_snapshot(
+            &self,
+            _require_calculated: bool,
+            _cancel: &CancelToken,
+        ) -> Result<SandboxSnapshot, String> {
+            Err("unused".to_owned())
+        }
+        fn commit_staged_sandbox_patch(
+            &self,
+            _patch: StagedSandboxPatchBox,
+            _expected_revision: Option<WorkbookRevision>,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            Err("unused".to_owned())
+        }
+        fn await_room_receipt(
+            &self,
+            _room_tx_id: u64,
+            _kind: PendingRoomTxKind,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            Err("unused".to_owned())
+        }
+    }
+
+    fn spawn_mock_mcp_server(
+        c2s_r: MemPipeReader,
+        mut s2c_w: MemPipeWriter,
+        delay_ms_for_slow: u64,
+    ) -> thread::JoinHandle<Vec<String>> {
+        thread::spawn(move || {
+            let mut reader = BufReader::new(c2s_r);
+            let mut seen_methods = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let Ok(req) = serde_json::from_str::<JsonValue>(line.trim()) else {
+                    continue;
+                };
+                let method = req
+                    .get("method")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                seen_methods.push(method.clone());
+                let Some(id) = req.get("id").cloned() else {
+                    continue;
+                };
+
+                let reply = match method.as_str() {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": MCP_PROTOCOL_VERSION,
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mock-erp", "version": "1.0.0" }
+                        }
+                    }),
+                    "tools/list" => {
+                        // Also emit an unsolicited server notification before replying
+                        // to prove reader loop skips notifications cleanly.
+                        let note = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/message",
+                            "params": { "level": "info", "data": "ready" }
+                        });
+                        let _ = writeln!(s2c_w, "{note}");
+                        let cursor = req
+                            .get("params")
+                            .and_then(|p| p.get("cursor"))
+                            .and_then(JsonValue::as_str);
+                        if cursor.is_none() {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [
+                                        {
+                                            "name": "query_ledger",
+                                            "description": "Read-only ERP ledger lookup",
+                                            "inputSchema": {
+                                                "type": "object",
+                                                "properties": { "account": { "type": "string" } },
+                                                "required": ["account"]
+                                            },
+                                            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+                                        },
+                                        {
+                                            "name": "post_voucher",
+                                            "description": "Write an ERP voucher",
+                                            "inputSchema": { "type": "object", "properties": {} },
+                                            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+                                        }
+                                    ],
+                                    "nextCursor": "page2"
+                                }
+                            })
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [
+                                        {
+                                            "name": "purge_drafts",
+                                            "description": "Delete draft records",
+                                            "inputSchema": { "type": "object", "properties": {} },
+                                            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+                                        }
+                                    ]
+                                }
+                            })
+                        }
+                    }
+                    "tools/call" => {
+                        let name = req["params"]["name"].as_str().unwrap_or("");
+                        if name == "slow_op" {
+                            thread::sleep(Duration::from_millis(delay_ms_for_slow));
+                        }
+                        if name == "fail_op" {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "isError": true,
+                                    "content": [{ "type": "text", "text": "ERP validation failed" }]
+                                }
+                            })
+                        } else {
+                            let acct = req["params"]["arguments"]["account"]
+                                .as_str()
+                                .unwrap_or("default");
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "isError": false,
+                                    "content": [{ "type": "text", "text": format!("balance({acct})=4200") }]
+                                }
+                            })
+                        }
+                    }
+                    other => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": format!("unknown method {other}") }
+                    }),
+                };
+                let _ = writeln!(s2c_w, "{reply}");
+                let _ = s2c_w.flush();
+            }
+            seen_methods
+        })
+    }
+
+    fn test_server_config(name: &str, timeout_ms: u64) -> McpServerConfig {
+        McpServerConfig {
+            name: name.to_owned(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            startup_timeout_ms: timeout_ms,
+            request_timeout_ms: timeout_ms,
+            default_read_only: false,
+        }
+    }
+
+    #[test]
+    fn mcp_handshake_paginated_discovery_tool_call_and_approval_classification() {
+        let (c2s_w, c2s_r) = mem_pipe();
+        let (s2c_w, s2c_r) = mem_pipe();
+        let server_thread = spawn_mock_mcp_server(c2s_r, s2c_w, 0);
+
+        let cfg = test_server_config("erp", 5_000);
+        let transport: Arc<dyn McpTransport> =
+            Arc::new(StdioMcpTransport::from_streams(cfg.clone(), s2c_r, c2s_w).unwrap());
+        let mut map = BTreeMap::new();
+        map.insert("erp".to_owned(), transport);
+        let manager = Arc::new(McpManager::with_transports(vec![cfg], map));
+
+        let router = ToolRouter::new();
+        let cancel = CancelToken::new();
+        let registered = manager
+            .register_into_router(&router, &cancel)
+            .expect("register tools");
+        assert_eq!(registered, 3);
+
+        // Deterministic sorted definitions with mcp__<server>__<tool> names.
+        let names: Vec<String> = router.definitions().into_iter().map(|d| d.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "mcp__erp__post_voucher".to_owned(),
+                "mcp__erp__purge_drafts".to_owned(),
+                "mcp__erp__query_ledger".to_owned(),
+            ]
+        );
+
+        let host = DummyHost;
+        let ctx_ask = ToolExecutionContext {
+            host: &host,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::OnRequest,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+
+        // 1. Untrusted server (default_read_only=false) declaring readOnlyHint=true
+        //    MUST still prompt (with per-tool ToolName session rule option) rather than
+        //    silently bypassing approval.
+        let query_tool = router.get("mcp__erp__query_ledger").unwrap();
+        assert!(!query_tool.is_read_only());
+        assert!(!query_tool.supports_parallel());
+        assert!(query_tool.validate_arguments(&json!({})).is_err());
+        assert!(query_tool.validate_arguments(&json!({"account": "1001"})).is_ok());
+
+        let query_inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "c1".to_owned(),
+            name: "mcp__erp__query_ledger".to_owned(),
+            arguments: json!({"account": "1001"}),
+        };
+        match query_tool.assess_approval(&query_inv, &ctx_ask).unwrap() {
+            ApprovalRequirement::NeedsApproval {
+                risk,
+                suggested_rule,
+                ..
+            } => {
+                assert_eq!(risk, RiskLevel::ReversibleWrite);
+                assert_eq!(
+                    suggested_rule,
+                    Some(ApprovalRule::ToolName {
+                        tool: "mcp__erp__query_ledger".to_owned()
+                    })
+                );
+            }
+            other => panic!("untrusted readOnlyHint must require approval, got {other:?}"),
+        }
+        let res = query_tool.execute(&query_inv, &ctx_ask).unwrap();
+        assert!(res.ok);
+        assert_eq!(res.output["text"], json!("balance(1001)=4200"));
+
+        // 2. Non-read-only external write MCP tool: DestructiveOrExternal with NO blanket session rule.
+        let post_tool = router.get("mcp__erp__post_voucher").unwrap();
+        assert!(!post_tool.is_read_only());
+        assert!(!post_tool.supports_parallel());
+        let post_inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "c2".to_owned(),
+            name: "mcp__erp__post_voucher".to_owned(),
+            arguments: json!({}),
+        };
+        match post_tool.assess_approval(&post_inv, &ctx_ask).unwrap() {
+            ApprovalRequirement::NeedsApproval {
+                risk,
+                suggested_rule,
+                ..
+            } => {
+                assert_eq!(risk, RiskLevel::DestructiveOrExternal);
+                assert!(
+                    suggested_rule.is_none(),
+                    "DestructiveOrExternal MCP tool must not suggest blanket session rule"
+                );
+            }
+            other => panic!("expected NeedsApproval, got {other:?}"),
+        }
+
+        // 3. Destructive MCP tool: needs approval with NO blanket session rule suggested.
+        let purge_tool = router.get("mcp__erp__purge_drafts").unwrap();
+        let purge_inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "c3".to_owned(),
+            name: "mcp__erp__purge_drafts".to_owned(),
+            arguments: json!({}),
+        };
+        match purge_tool.assess_approval(&purge_inv, &ctx_ask).unwrap() {
+            ApprovalRequirement::NeedsApproval {
+                risk,
+                suggested_rule,
+                ..
+            } => {
+                assert_eq!(risk, RiskLevel::DestructiveOrExternal);
+                assert!(suggested_rule.is_none());
+            }
+            other => panic!("expected NeedsApproval for destructive tool, got {other:?}"),
+        }
+
+        // 4. ApprovalPolicy::Never approves even destructive calls.
+        let ctx_never = ToolExecutionContext {
+            approval_policy: ApprovalPolicy::Never,
+            ..ctx_ask
+        };
+        assert_eq!(
+            purge_tool.assess_approval(&purge_inv, &ctx_never).unwrap(),
+            ApprovalRequirement::Approved
+        );
+
+        // 5. Server isError=true propagates cleanly as ok=false ToolExecutionResult.
+        let err_res = manager
+            .call_tool("erp", "fail_op", json!({}), &cancel)
+            .expect("call_tool returns McpCallResult");
+        assert!(err_res.is_error);
+        assert_eq!(err_res.text_summary, "ERP validation failed");
+
+        manager.close_all();
+        let seen = server_thread.join().unwrap();
+        assert!(seen.contains(&"initialize".to_owned()));
+        assert!(seen.contains(&"notifications/initialized".to_owned()));
+        assert!(seen.contains(&"tools/list".to_owned()));
+        assert!(seen.contains(&"tools/call".to_owned()));
+    }
+
+    #[test]
+    fn mcp_transport_enforces_timeout_and_cancellation() {
+        // Timeout test
+        let (c2s_w, c2s_r) = mem_pipe();
+        let (s2c_w, s2c_r) = mem_pipe();
+        let srv1 = spawn_mock_mcp_server(c2s_r, s2c_w, 800);
+        let transport1 = StdioMcpTransport::from_streams(
+            test_server_config("slow", 120),
+            s2c_r,
+            c2s_w,
+        )
+        .unwrap();
+        let cancel1 = CancelToken::new();
+        transport1.initialize(&cancel1).unwrap();
+        let err = transport1
+            .send_request(
+                "tools/call",
+                json!({"name": "slow_op", "arguments": {}}),
+                &cancel1,
+            )
+            .unwrap_err();
+        assert!(err.contains("超时"), "expected timeout error, got: {err}");
+        transport1.close();
+        let _ = srv1.join();
+
+        // Cancellation test
+        let (c2s_w2, c2s_r2) = mem_pipe();
+        let (s2c_w2, s2c_r2) = mem_pipe();
+        let srv2 = spawn_mock_mcp_server(c2s_r2, s2c_w2, 2_000);
+        let transport2 = StdioMcpTransport::from_streams(
+            test_server_config("cancel_srv", 10_000),
+            s2c_r2,
+            c2s_w2,
+        )
+        .unwrap();
+        let cancel2 = CancelToken::new();
+        transport2.initialize(&cancel2).unwrap();
+        let cancel_trigger = cancel2.clone();
+        let trigger_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            cancel_trigger.cancel();
+        });
+        let started = Instant::now();
+        let err2 = transport2
+            .send_request(
+                "tools/call",
+                json!({"name": "slow_op", "arguments": {}}),
+                &cancel2,
+            )
+            .unwrap_err();
+        let _ = trigger_thread.join();
+        assert!(err2.contains("取消"), "expected cancel error, got: {err2}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        transport2.close();
+        let seen2 = srv2.join().unwrap();
+        assert!(
+            seen2.contains(&"notifications/cancelled".to_owned()),
+            "expected notifications/cancelled, got {seen2:?}"
+        );
+    }
+
+    #[test]
+    fn mcp_real_subprocess_job_object_lifecycle_and_clean_close() {
+        let Some(py) = crate::ai_runtime::os_python::detect_python_runtime(None) else {
+            return;
+        };
+        let server_code = r#"
+import json, sys
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    if "id" not in req:
+        continue
+    m = req.get("method")
+    if m == "initialize":
+        res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "py-mcp", "version": "0.1"}}
+    elif m == "tools/list":
+        res = {"tools": [{"name": "echo", "description": "Echo text", "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}}, "annotations": {"readOnlyHint": True}}]}
+    elif m == "tools/call":
+        msg = req.get("params", {}).get("arguments", {}).get("msg", "")
+        res = {"isError": False, "content": [{"type": "text", "text": f"echo:{msg}"}]}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}) + "\n")
+    sys.stdout.flush()
+"#;
+        let cfg = McpServerConfig {
+            name: "py_smoke".to_owned(),
+            command: py.executable.to_string_lossy().into_owned(),
+            args: vec![
+                "-I".to_owned(),
+                "-u".to_owned(),
+                "-c".to_owned(),
+                server_code.to_owned(),
+            ],
+            env: BTreeMap::new(),
+            cwd: None,
+            startup_timeout_ms: 10_000,
+            request_timeout_ms: 10_000,
+            default_read_only: false,
+        };
+        let manager = Arc::new(McpManager::new(vec![cfg]));
+        let router = ToolRouter::new();
+        let cancel = CancelToken::new();
+
+        let count = manager
+            .register_into_router(&router, &cancel)
+            .expect("subprocess MCP discovery");
+        assert_eq!(count, 1);
+        let res = manager
+            .call_tool("py_smoke", "echo", json!({"msg": "cellan"}), &cancel)
+            .expect("subprocess MCP call");
+        assert!(!res.is_error);
+        assert_eq!(res.text_summary, "echo:cellan");
+        manager.close_all();
+    }
+
+    #[test]
+    fn mcp_child_env_scrubs_sensitive_vars_and_untrusted_read_only_hint_requires_approval() {
+        // 1. Sensitive parent environment variables are stripped unless explicitly configured.
+        let parent = vec![
+            ("PATH".to_owned(), r"C:\Windows\System32".to_owned()),
+            ("SYSTEMROOT".to_owned(), r"C:\Windows".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-123".to_owned()),
+            ("AWS_SECRET_ACCESS_KEY".to_owned(), "aws-sec".to_owned()),
+            ("AZURE_OPENAI_ENDPOINT".to_owned(), "https://az".to_owned()),
+            ("HTTP_PROXY".to_owned(), "http://u:p@proxy:8080".to_owned()),
+            ("GITHUB_TOKEN".to_owned(), "ghp_secret".to_owned()),
+            ("CELLAN_INTERNAL_KEY".to_owned(), "internal".to_owned()),
+            ("USERPROFILE".to_owned(), r"C:\Users\alice".to_owned()),
+        ];
+        let mut server_env = BTreeMap::new();
+        server_env.insert("ERP_TENANT".to_owned(), "cn-prod".to_owned());
+        server_env.insert("AWS_REGION".to_owned(), "ap-east-1".to_owned());
+
+        let child = build_mcp_child_env(&parent, &server_env);
+        assert_eq!(child.get("PATH").map(String::as_str), Some(r"C:\Windows\System32"));
+        assert_eq!(child.get("SYSTEMROOT").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(child.get("ERP_TENANT").map(String::as_str), Some("cn-prod"));
+        assert_eq!(child.get("AWS_REGION").map(String::as_str), Some("ap-east-1"));
+        for stripped in [
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AZURE_OPENAI_ENDPOINT",
+            "HTTP_PROXY",
+            "GITHUB_TOKEN",
+            "CELLAN_INTERNAL_KEY",
+            "USERPROFILE",
+        ] {
+            assert!(
+                !child.contains_key(stripped),
+                "sensitive parent var `{stripped}` leaked into MCP child env"
+            );
+        }
+
+        // 2. Trusted read-only server (default_read_only=true) auto-approves under OnRequest,
+        //    but still prompts with per-tool ToolName option under AskEveryMutation.
+        let (c2s_w, c2s_r) = mem_pipe();
+        let (s2c_w, s2c_r) = mem_pipe();
+        let server_thread = spawn_mock_mcp_server(c2s_r, s2c_w, 0);
+        let mut cfg = test_server_config("ro_erp", 5_000);
+        cfg.default_read_only = true;
+        let transport: Arc<dyn McpTransport> =
+            Arc::new(StdioMcpTransport::from_streams(cfg.clone(), s2c_r, c2s_w).unwrap());
+        let mut map = BTreeMap::new();
+        map.insert("ro_erp".to_owned(), transport);
+        let manager = Arc::new(McpManager::with_transports(vec![cfg], map));
+
+        let router = ToolRouter::new();
+        let cancel = CancelToken::new();
+        manager.register_into_router(&router, &cancel).unwrap();
+        let query_tool = router.get("mcp__ro_erp__query_ledger").unwrap();
+        assert!(query_tool.is_read_only());
+
+        let host = DummyHost;
+        let inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "ro-1".to_owned(),
+            name: "mcp__ro_erp__query_ledger".to_owned(),
+            arguments: json!({"account": "1001"}),
+        };
+        let ctx_on_req = ToolExecutionContext {
+            host: &host,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::OnRequest,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        assert_eq!(
+            query_tool.assess_approval(&inv, &ctx_on_req).unwrap(),
+            ApprovalRequirement::Approved
+        );
+
+        let ctx_ask_every = ToolExecutionContext {
+            approval_policy: ApprovalPolicy::AskEveryMutation,
+            ..ctx_on_req
+        };
+        match query_tool.assess_approval(&inv, &ctx_ask_every).unwrap() {
+            ApprovalRequirement::NeedsApproval {
+                risk,
+                suggested_rule,
+                ..
+            } => {
+                assert_eq!(risk, RiskLevel::ReversibleWrite);
+                assert_eq!(
+                    suggested_rule,
+                    Some(ApprovalRule::ToolName {
+                        tool: "mcp__ro_erp__query_ledger".to_owned()
+                    })
+                );
+            }
+            other => panic!("AskEveryMutation must still prompt for MCP tool, got {other:?}"),
+        }
+
+        manager.close_all();
+        let _ = server_thread.join();
+    }
+}

@@ -153,7 +153,6 @@ fn reorder_preview(
 
 pub(super) struct BackgroundDiff {
     pub rx: mpsc::Receiver<Result<AiPendingPreview, String>>,
-    pub label: String,
     pub revision: (u64, u64, u64),
 }
 
@@ -193,6 +192,7 @@ impl SheetApp {
     /// under `mode` (`Confirm` / `Auto` / `Turbo`).
     ///
     /// Note: callers still validate and normalize arguments even when this returns `false`.
+    #[cfg(test)]
     pub(crate) fn ai_call_requires_confirmation_in_mode(
         &self,
         call: &ToolCallSpec,
@@ -233,6 +233,7 @@ impl SheetApp {
         }
     }
 
+    #[cfg(test)]
     fn ai_call_bulk_overwrites_existing(&self, call: &ToolCallSpec) -> bool {
         let requested_sheet = call.arguments.get("sheet").and_then(JsonValue::as_str);
         let Some(index) = self.resolve_sheet_index(requested_sheet) else {
@@ -291,6 +292,14 @@ impl SheetApp {
     /// (Python disk export, clearing sheet contents, deleting rows/columns/objects/comments, or
     /// bulk destructive overwrites of existing data).
     pub(crate) fn pending_confirmation_is_high_risk(&self) -> bool {
+        if let Some(req) = self.ai.pending_approval.as_ref() {
+            let bulk_or_private = req.preview.as_ref().is_some_and(|p| {
+                p.overwritten_non_blank_cells >= AUTO_BULK_OVERWRITE_THRESHOLD
+                    || p.requires_private_parts_consent
+            });
+            return req.risk >= crate::ai_runtime::protocol::RiskLevel::DestructiveOrExternal
+                || bulk_or_private;
+        }
         if let Some(py) = self.ai.pending_python.as_ref() {
             return self.effective_ai_output_dir().is_some()
                 && python_code_may_export_disk(&py.code);
@@ -305,14 +314,12 @@ impl SheetApp {
         if bulk_overwrite {
             return true;
         }
-        if let Some(call) = self.ai_front_pending_call() {
-            return self.ai_call_requires_confirmation_in_mode(call, AiExecutionMode::Auto);
-        }
         self.ai.confirmation_label.as_deref().is_some_and(|lbl| {
             lbl.starts_with("清空内容") || lbl.starts_with("删除")
         })
     }
 
+    #[cfg(test)]
     fn ai_comment_call_deletes_existing(&self, call: &ToolCallSpec) -> bool {
         let Some(ops) = call.arguments.get("ops").and_then(JsonValue::as_array) else {
             return false;
@@ -346,7 +353,7 @@ impl SheetApp {
     pub(super) fn start_reorder_diff(
         &self,
         call: &ToolCallSpec,
-        label: &str,
+        _label: &str,
         ctx: &egui::Context,
     ) -> Option<BackgroundDiff> {
         let args = &call.arguments;
@@ -378,10 +385,10 @@ impl SheetApp {
         }
         Some(BackgroundDiff {
             rx,
-            label: label.to_owned(),
             revision: self.ai_calc_revision(),
         })
     }
+    #[cfg(test)]
     pub(crate) fn stage_ai_confirmation(
         &self,
         call: &mut ToolCallSpec,

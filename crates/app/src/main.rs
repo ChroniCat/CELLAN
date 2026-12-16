@@ -109,6 +109,7 @@ mod flash_ghost;
 use flash_fill::FlashFillSession;
 pub(crate) use fill_ops::LastFillState;
 mod ai_agent;
+mod ai_runtime;
 mod ai_sandbox;
 mod comments_panel;
 mod command_palette;

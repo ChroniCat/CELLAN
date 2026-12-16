@@ -37,7 +37,12 @@ impl Conversation {
     }
 
     fn request(&mut self) -> (TcpStream, JsonValue) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let (stream, _path, body) = self.request_with_path();
+        (stream, body)
+    }
+
+    fn request_with_path(&mut self) -> (TcpStream, String, JsonValue) {
+        let deadline = Instant::now() + Duration::from_secs(10);
         let stream = loop {
             match self.listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -51,6 +56,25 @@ impl Conversation {
             assert!(Instant::now() < deadline, "{}", self.app.ai.status_hint);
             std::thread::sleep(Duration::from_millis(5));
         };
+        self.read_http_request(stream)
+    }
+
+    fn request_no_auto_confirm(&mut self) -> (TcpStream, String, JsonValue) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let stream = loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("{error}"),
+            }
+            self.app.poll_ai(&self.ctx);
+            assert!(Instant::now() < deadline, "{}", self.app.ai.status_hint);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        self.read_http_request(stream)
+    }
+
+    fn read_http_request(&self, stream: TcpStream) -> (TcpStream, String, JsonValue) {
         stream.set_nonblocking(false).unwrap();
         // Reading the first request can include WinHTTP connection setup. The
         // subsequent workflow assertions keep their independent short deadlines.
@@ -58,6 +82,13 @@ impl Conversation {
             .set_read_timeout(Some(Duration::from_secs(15)))
             .unwrap();
         let mut reader = BufReader::new(&stream);
+        let mut request_line = String::new();
+        assert!(reader.read_line(&mut request_line).unwrap() > 0);
+        let path = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
         let mut size = None;
         loop {
             let mut line = String::new();
@@ -79,13 +110,40 @@ impl Conversation {
         reader.read_exact(&mut body).unwrap();
         let body = serde_json::from_slice(&body).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-        (stream, body)
+        (stream, path, body)
     }
 }
 
 fn respond(mut stream: TcpStream, event: JsonValue) {
     let body = format!("data: {event}\n\ndata: [DONE]\n\n");
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+}
+
+fn respond_responses_sse(mut stream: TcpStream, frames: &[(&str, JsonValue)]) {
+    let mut body = String::new();
+    for (event, data) in frames {
+        body.push_str("event: ");
+        body.push_str(event);
+        body.push_str("\ndata: ");
+        body.push_str(&data.to_string());
+        body.push_str("\n\n");
+    }
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+fn last_tool_message(body: &JsonValue) -> &JsonValue {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .expect("missing tool observation message")
 }
 
 fn tool_event(name: &str, args: JsonValue) -> JsonValue {
@@ -508,14 +566,15 @@ fn ai_prepared_pivot_rechecks_distant_source_and_live_protection() {
             chat.app.doc_gen += 1;
         }
         chat.app.answer_ai_confirmation(true, &chat.ctx);
-        if lock_after_preview {
-            let (second, body) = chat.request();
-            let tool_message = body["messages"].as_array().unwrap().last().unwrap();
-            let result: JsonValue =
-                serde_json::from_str(tool_message["content"].as_str().unwrap()).unwrap();
-            assert_eq!(result["ok"], false);
-            respond(second, json!({"choices":[{"delta":{"content":"未修改"}}]}));
+        let (second, body) = chat.request();
+        let tool_message = last_tool_message(&body);
+        let result: JsonValue =
+            serde_json::from_str(tool_message["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["ok"], false, "lock={lock_after_preview}: {result}");
+        if !lock_after_preview {
+            assert_eq!(result["error_code"], "stale_revision", "{result}");
         }
+        respond(second, json!({"choices":[{"delta":{"content":"未修改"}}]}));
         chat.poll_until(|app| !app.ai.busy);
         assert!(chat.app.wb.pivots.is_empty());
         assert!(chat.app.ai.messages.last().unwrap().undo_ids.is_empty());
@@ -846,7 +905,7 @@ fn ai_write_samples_follow_the_written_sheet_after_reordering() {
     chat.app.move_sheet(0, 1);
     assert_eq!(chat.app.wb.sheet(1).name, target);
     let (second, request) = chat.request();
-    let observation = request["messages"].as_array().unwrap().last().unwrap();
+    let observation = last_tool_message(&request);
     let result: JsonValue = serde_json::from_str(observation["content"].as_str().unwrap()).unwrap();
     assert_eq!(result["samples"][0]["value"], "1");
     assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Number(80.0));
@@ -890,9 +949,28 @@ fn ai_workbook_data_is_returned_only_after_a_real_tool_call() {
     respond(second, json!({"choices":[{"delta":{"content":"已读取"}}]}));
     chat.poll_until(|app| !app.ai.busy);
 
+    // Seed a new uninspected cell before Turn 2: Codex's SessionTranscript intentionally
+    // retains Turn 1's ToolOutput for KV prompt caching, while STILL never leaking any new
+    // uninspected workbook cell data before a real tool call reads it.
+    chat.app.wb.sheet_mut(0).set(
+        0,
+        1,
+        Cell {
+            value: Value::Text("second-turn-uninspected-secret".into()),
+            formula: None,
+        },
+    );
+    chat.app.doc_gen += 1;
     chat.app.start_ai_prompt("谢谢".into());
     let (third, next_turn) = chat.request();
-    assert!(!next_turn.to_string().contains("sample-only-from-workbook"));
+    assert_eq!(next_turn["messages"][0], opening["messages"][0]);
+    assert_eq!(next_turn["tools"], opening["tools"]);
+    assert!(
+        !next_turn
+            .to_string()
+            .contains("second-turn-uninspected-secret"),
+        "Turn 2 must not leak uninspected cell data without a tool call"
+    );
     respond(third, json!({"choices":[{"delta":{"content":"不客气"}}]}));
     chat.poll_until(|app| !app.ai.busy);
 }
@@ -946,12 +1024,13 @@ fn ai_rejected_or_stale_approval_preserves_cells() {
     for (edit, approved, expected) in [
         (None, false, Value::Number(8.0)),
         (Some((0, 0, 9.0)), true, Value::Number(9.0)),
-        (Some((4, 2, 1.0)), true, Value::Empty),
+        (Some((4, 2, 1.0)), true, Value::Number(8.0)),
+        (None, true, Value::Empty),
     ] {
         let mut chat = Conversation::new();
         chat.app.wb.sheet_mut(0).set(0, 0, number(8.0));
         chat.app.start_ai_prompt("清空 A1".into());
-        let (first, _) = chat.request();
+        let (first, _, _) = chat.request_no_auto_confirm();
         respond(
             first,
             tool_event(
@@ -966,19 +1045,43 @@ fn ai_rejected_or_stale_approval_preserves_cells() {
             chat.app.doc_gen += 1;
         }
         chat.app.answer_ai_confirmation(approved, &chat.ctx);
-        if expected == Value::Empty {
-            // Only the approved target matters: an unrelated edit does not cancel it.
-            let (next, _) = chat.request();
-            respond(next, json!({"choices":[{"delta":{"content":"已清空"}}]}));
-            chat.poll_until(|app| !app.ai.busy);
-            assert_eq!(chat.app.wb.sheet(0).value(4, 2), Value::Number(1.0));
-        } else {
-            assert!(!chat.app.ai.busy);
+        if !approved {
+            assert!(
+                chat.app.ai.busy,
+                "non-fatal Deny must keep turn active so the model can adapt"
+            );
         }
+        let (next, _, body) = chat.request_no_auto_confirm();
+        let obs_msg = last_tool_message(&body);
+        let obs: JsonValue = serde_json::from_str(obs_msg["content"].as_str().unwrap()).unwrap();
+        if expected == Value::Empty {
+            assert_eq!(obs["ok"], true, "{obs}");
+            respond(next, json!({"choices":[{"delta":{"content":"已清空"}}]}));
+        } else if !approved {
+            assert_eq!(obs["ok"], false, "{obs}");
+            assert_eq!(obs["denied"], true, "{obs}");
+            respond(next, json!({"choices":[{"delta":{"content":"已取消清空"}}]}));
+        } else {
+            assert_eq!(obs["ok"], false, "{obs}");
+            assert_eq!(obs["error_code"], "stale_revision", "{obs}");
+            assert!(
+                obs["error"].as_str().unwrap_or("").contains("变更"),
+                "{obs}"
+            );
+            respond(
+                next,
+                json!({"choices":[{"delta":{"content":"工作簿已变更，未修改 A1"}}]}),
+            );
+        }
+        chat.poll_until(|app| !app.ai.busy);
         assert_eq!(chat.app.wb.sheet(0).value(0, 0), expected);
-        if approved && expected != Value::Empty {
-            let error = chat.app.ai.messages.last().unwrap().error.clone().unwrap();
-            assert!(error.contains("变化"), "{error}");
+        if let Some((row, col, n)) = edit {
+            assert_eq!(chat.app.wb.sheet(0).value(row, col), Value::Number(n));
+        }
+        if expected == Value::Empty {
+            assert_eq!(chat.app.ai.messages.last().unwrap().undo_ids.len(), 1);
+        } else {
+            assert!(chat.app.ai.messages.last().unwrap().undo_ids.is_empty());
         }
     }
 }
@@ -1434,539 +1537,1447 @@ fn ai_consecutive_write_tools_coalesce_recalc_and_streaming_blocks_stay_stable()
 }
 
 #[test]
-fn ai_scheduled_slices_send_one_parent_result_and_no_intermediate_requests() {
+fn codex_responses_api_e2e_streaming_reasoning_patch_and_undo() {
+    use crate::ai_runtime::protocol::WireApi;
+
     let mut chat = Conversation::new();
-    chat.app.start_ai_prompt("分五批写入编号".into());
-    let (first, _) = chat.request();
-    respond(first, tool_event("run_python", json!({
-        "summary":"分批写 10 行编号",
-        "code":"for i in range(batch_start,batch_end):\n    wb_set_cell(i+1,1,i+1)",
-        "repeat":{"total":10,"batch_size":2,"unit":"rows"}
-    })));
-    chat.poll_until(|app| app.ai.confirmation_label.is_some());
+    chat.app.ai.cfg.wire_api = WireApi::Responses;
+    chat.app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+    chat.app.ai.cfg.confirm_blank_writes = true;
+    chat.app.ai.cfg.enable_rollout = false;
+
+    chat.app
+        .start_ai_prompt("录入货品 A 金额并用公式翻倍且加粗表头".into());
+    let (stream1, path1, req1) = chat.request_no_auto_confirm();
+    assert_eq!(path1, "/v1/responses", "Responses wire API must hit /v1/responses");
+    assert_eq!(req1["stream"], true);
+    assert_eq!(req1["store"], false);
+    assert!(
+        req1["instructions"].as_str().is_some_and(|s| !s.is_empty()),
+        "Responses request must include static instructions"
+    );
+    let tools1 = req1["tools"].as_array().expect("tools array");
+    assert!(tools1.iter().any(|t| t["name"] == "apply_workbook_patch"));
+    let tool_names: Vec<&str> = tools1
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    let mut sorted_names = tool_names.clone();
+    sorted_names.sort();
+    assert_eq!(tool_names, sorted_names, "Responses tools must be sorted for KV cache");
+
+    let patch_args = json!({
+        "summary": "录入货品金额、设置表头样式并填充汇总公式",
+        "ops": [
+            {
+                "op": "set_cells",
+                "edits": [
+                    {"cell": "A1", "value": "项目"},
+                    {"cell": "B1", "value": "金额"},
+                    {"cell": "A2", "value": "货品A"},
+                    {"cell": "B2", "value": 12.5}
+                ]
+            },
+            {
+                "op": "fill_formula_range",
+                "range": "B3:B3",
+                "top_left_formula": "=B2*2",
+                "format": "0.00"
+            },
+            {
+                "op": "style_range",
+                "range": "A1:B1",
+                "bold": true,
+                "fill_hex": "#E8F0FE"
+            }
+        ]
+    })
+    .to_string();
+    let split_at = patch_args.len() / 2;
+    let (args_head, args_tail) = patch_args.split_at(split_at);
+
+    respond_responses_sse(
+        stream1,
+        &[
+            (
+                "response.created",
+                json!({"type": "response.created", "response": {"id": "resp_e2e_1"}}),
+            ),
+            (
+                "response.reasoning_summary_text.delta",
+                json!({"type": "response.reasoning_summary_text.delta", "delta": "使用 apply_workbook_patch 一次原子提交数据、公式与样式。"}),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "type": "reasoning",
+                        "id": "rs_e2e_1",
+                        "summary": [{"type": "summary_text", "text": "使用 apply_workbook_patch 一次原子提交数据、公式与样式。"}],
+                        "encrypted_content": "enc_reasoning_blob_v1"
+                    }
+                }),
+            ),
+            (
+                "response.output_item.added",
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 1,
+                    "item": {
+                        "type": "function_call",
+                        "id": "fc_e2e_1",
+                        "call_id": "call_patch_1",
+                        "name": "apply_workbook_patch",
+                        "arguments": ""
+                    }
+                }),
+            ),
+            (
+                "response.function_call_arguments.delta",
+                json!({"type": "response.function_call_arguments.delta", "item_id": "fc_e2e_1", "output_index": 1, "delta": args_head}),
+            ),
+            (
+                "response.function_call_arguments.delta",
+                json!({"type": "response.function_call_arguments.delta", "item_id": "fc_e2e_1", "output_index": 1, "delta": args_tail}),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 1,
+                    "item": {
+                        "type": "function_call",
+                        "id": "fc_e2e_1",
+                        "call_id": "call_patch_1",
+                        "name": "apply_workbook_patch",
+                        "arguments": patch_args
+                    }
+                }),
+            ),
+            (
+                "response.completed",
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_e2e_1",
+                        "usage": {
+                            "input_tokens": 120,
+                            "input_tokens_details": {"cached_tokens": 80},
+                            "output_tokens": 40,
+                            "output_tokens_details": {"reasoning_tokens": 15},
+                            "total_tokens": 160
+                        }
+                    }
+                }),
+            ),
+        ],
+    );
+
+    chat.poll_until(|app| app.ai.pending_approval.is_some());
+    assert_eq!(
+        chat.app.ai.pending_approval.as_ref().unwrap().tool_name,
+        "apply_workbook_patch"
+    );
+    assert!(chat.app.ai.pending_preview.is_some());
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Empty);
+
     chat.app.answer_ai_confirmation(true, &chat.ctx);
-    chat.poll_until(|app| app.ai.round == 2 || app.ai.confirmation_label.is_some());
-    assert!(chat.app.ai.confirmation_label.is_none());
-    let (last, body) = chat.request();
-    let replies: Vec<_> = body["messages"].as_array().unwrap().iter()
-        .filter(|m| m["role"] == "tool").collect();
-    assert_eq!(replies.len(), 1);
-    assert_eq!(replies[0]["tool_call_id"], "call_unit");
-    let result: JsonValue = serde_json::from_str(replies[0]["content"].as_str().unwrap()).unwrap();
-    assert_eq!(result["schedule"]["batches"], 5, "{result}");
-    assert_eq!(result["schedule"]["cells_written"], 10);
-    respond(last, json!({"choices":[{"delta":{"content":"完成"}}]}));
+    let (stream2, path2, req2) = chat.request_no_auto_confirm();
+    assert_eq!(path2, "/v1/responses");
+    assert_eq!(
+        req2["instructions"], req1["instructions"],
+        "Responses static instructions must remain byte-identical across rounds"
+    );
+    assert_eq!(
+        req2["tools"], req1["tools"],
+        "Responses sorted tools must remain byte-identical across rounds"
+    );
+    let input2 = req2["input"].as_array().expect("input array");
+    assert!(
+        input2.iter().any(|item| {
+            item["type"] == "reasoning" && item["encrypted_content"] == "enc_reasoning_blob_v1"
+        }),
+        "Responses input must preserve opaque encrypted reasoning across rounds: {input2:?}"
+    );
+    let call_output = input2
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "call_patch_1")
+        .expect("function_call_output for apply_workbook_patch");
+    let parsed_out: JsonValue =
+        serde_json::from_str(call_output["output"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_out["ok"], true, "{parsed_out}");
+
+    respond_responses_sse(
+        stream2,
+        &[
+            (
+                "response.created",
+                json!({"type": "response.created", "response": {"id": "resp_e2e_2"}}),
+            ),
+            (
+                "response.output_text.delta",
+                json!({"type": "response.output_text.delta", "delta": "已通过原子补丁写入 "}),
+            ),
+            (
+                "response.output_text.delta",
+                json!({"type": "response.output_text.delta", "delta": "B3 = 25.00。"}),
+            ),
+            (
+                "response.completed",
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_e2e_2",
+                        "usage": {
+                            "input_tokens": 180,
+                            "input_tokens_details": {"cached_tokens": 120},
+                            "output_tokens": 20,
+                            "total_tokens": 200
+                        }
+                    }
+                }),
+            ),
+        ],
+    );
     chat.poll_until(|app| !app.ai.busy);
-    let message = chat.app.ai.messages.last().unwrap();
-    assert!(message.tool_logs.last().unwrap().contains("2 次请求"));
-    let timing = message.tool_logs.last().unwrap();
-    assert!(timing.contains(crate::ai_sandbox::runtime::VERSION) && timing.contains("脚本预检"));
-    assert_eq!(message.undo_ids.len(), 5);
-    assert!(matches!(chat.listener.accept(), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+
+    let last = chat.app.ai.messages.last().unwrap();
+    assert!(last.error.is_none(), "unexpected error: {:?}", last.error);
+    assert_eq!(last.content, "已通过原子补丁写入 B3 = 25.00。");
+    assert!(last.reasoning.contains("apply_workbook_patch"));
+    assert_eq!(chat.app.ai.token_usage.cached_input_tokens, 200);
+    assert_eq!(chat.app.ai.token_usage.reasoning_tokens, 15);
+    assert_eq!(chat.app.ai.token_usage.total_tokens, 360);
+
+    let sh = chat.app.wb.sheet(0);
+    assert_eq!(sh.value(0, 0), Value::Text("项目".into()));
+    assert_eq!(sh.value(1, 0), Value::Text("货品A".into()));
+    assert_eq!(sh.value(1, 1), Value::Number(12.5));
+    assert_eq!(sh.value(2, 1), Value::Number(25.0));
+    assert!(chat.app.wb.styles.get(sh.style_of(0, 0)).bold);
+    assert_eq!(
+        chat.app.wb.styles.get(sh.style_of(0, 0)).fill,
+        Some([0xE8, 0xF0, 0xFE])
+    );
+
+    assert!(!last.undo_ids.is_empty());
+    chat.app.undo_last_ai_change();
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Empty);
+    assert_eq!(chat.app.wb.sheet(0).value(1, 1), Value::Empty);
+    assert_eq!(chat.app.wb.sheet(0).value(2, 1), Value::Empty);
 }
 
 #[test]
-fn ai_business_reconciliation_one_tool_round_trip_and_no_silent_success() {
+fn codex_prompt_cache_prefix_invariance_across_rounds_and_turns() {
     let mut chat = Conversation::new();
-    let root = chat._env.path("ledgers");
-    std::fs::create_dir_all(&root).unwrap();
-    // A displaced Excel table with a title, a repeated header and a footer.
-    let mut book = sheetcore::Workbook::new_blank();
-    for (r, c, v) in [
-        (39, 2, "华东订单明细"),
-        (40, 2, "订单编号"),
-        (40, 3, "金额"),
-        (41, 2, "0001"),
-        (41, 3, "10.50"),
-        (42, 2, "订单编号"),
-        (42, 3, "金额"),
-        (43, 2, "0002"),
-        (43, 3, "20.50"),
-        (44, 2, "合计"),
-        (44, 3, "31.00"),
+    chat.app.ai.cfg.enable_rollout = false;
+    chat.app.start_ai_prompt("查看工作簿、写入 A1 并新建汇总表".into());
+
+    let (s1, req1) = chat.request();
+    let sys_prefix = serde_json::to_string(&req1["messages"][0]).unwrap();
+    let tools_prefix = serde_json::to_string(&req1["tools"]).unwrap();
+    let tool_names: Vec<&str> = req1["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    let mut sorted_names = tool_names.clone();
+    sorted_names.sort();
+    assert_eq!(tool_names, sorted_names, "ChatCompletions tools must stay sorted");
+
+    respond(s1, tool_event("inspect_workbook", json!({})));
+    let (s2, req2) = chat.request();
+    assert_eq!(serde_json::to_string(&req2["messages"][0]).unwrap(), sys_prefix);
+    assert_eq!(serde_json::to_string(&req2["tools"]).unwrap(), tools_prefix);
+    let m1 = req1["messages"].as_array().unwrap();
+    let m2 = req2["messages"].as_array().unwrap();
+    assert_eq!(&m2[..m1.len()], m1, "Round 2 must strictly preserve Round 1 prefix");
+
+    respond(
+        s2,
+        tool_event("set_cells", json!({"edits":[{"cell":"A1","value":123}]})),
+    );
+    let (s3, req3) = chat.request();
+    assert_eq!(serde_json::to_string(&req3["messages"][0]).unwrap(), sys_prefix);
+    assert_eq!(serde_json::to_string(&req3["tools"]).unwrap(), tools_prefix);
+    let m3 = req3["messages"].as_array().unwrap();
+    assert_eq!(&m3[..m2.len()], m2, "Round 3 must strictly preserve Round 2 prefix");
+
+    respond(
+        s3,
+        tool_event("manage_sheet", json!({"op":"create","name":"汇总表"})),
+    );
+    let (s4, req4) = chat.request();
+    assert_eq!(serde_json::to_string(&req4["messages"][0]).unwrap(), sys_prefix);
+    assert_eq!(serde_json::to_string(&req4["tools"]).unwrap(), tools_prefix);
+    let m4 = req4["messages"].as_array().unwrap();
+    assert_eq!(&m4[..m3.len()], m3, "Round 4 must strictly preserve Round 3 prefix");
+    let tail = m4.last().unwrap();
+    assert_eq!(tail["role"], "user");
+    let tail_text = tail["content"].as_str().unwrap();
+    assert!(
+        tail_text.contains("<environment_context>") && tail_text.contains("汇总表"),
+        "structural sheet change must append EnvironmentContext delta at tail: {tail_text}"
+    );
+
+    respond(s4, json!({"choices":[{"delta":{"content":"已完成建表与写入"}}]}));
+    chat.poll_until(|app| !app.ai.busy);
+
+    // Turn 2 must preserve both static prefix and Turn 1 transcript prefix verbatim.
+    chat.app.start_ai_prompt("继续确认刚才的新表名称".into());
+    let (s5, req5) = chat.request();
+    assert_eq!(serde_json::to_string(&req5["messages"][0]).unwrap(), sys_prefix);
+    assert_eq!(serde_json::to_string(&req5["tools"]).unwrap(), tools_prefix);
+    let m5 = req5["messages"].as_array().unwrap();
+    assert_eq!(
+        &m5[..m4.len()],
+        m4,
+        "Turn 2 must keep Turn 1 transcript prefix byte-identical for KV caching"
+    );
+    respond(s5, json!({"choices":[{"delta":{"content":"新表名称是汇总表。"}}]}));
+    chat.poll_until(|app| !app.ai.busy);
+    assert_eq!(chat.app.wb.sheets.len(), 2);
+}
+
+#[test]
+fn codex_mid_turn_steer_injects_guidance_without_aborting() {
+    use crate::ai_runtime::protocol::ApprovalDecision;
+
+    let mut chat = Conversation::new();
+    chat.app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+    chat.app.ai.cfg.confirm_blank_writes = true;
+    chat.app.ai.cfg.enable_rollout = false;
+
+    chat.app.start_ai_prompt("把 A1 设为 10".into());
+    let (s1, _, req1) = chat.request_no_auto_confirm();
+    respond(
+        s1,
+        tool_event("set_cells", json!({"edits":[{"cell":"A1","value":10}]})),
+    );
+    chat.poll_until(|app| app.ai.pending_approval.is_some());
+
+    // User steers mid-turn without interrupting or cancelling the active turn.
+    chat.app.steer_ai_turn("另外把 B1 设为 88".into());
+    assert!(chat.app.ai.busy);
+    chat.app
+        .resolve_ai_approval(ApprovalDecision::Approve, &chat.ctx);
+
+    let (s2, _, req2) = chat.request_no_auto_confirm();
+    assert_eq!(req2["messages"][0], req1["messages"][0]);
+    let m2 = req2["messages"].as_array().unwrap();
+    assert!(
+        m2.iter().any(|m| {
+            m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("另外把 B1 设为 88"))
+        }),
+        "Round 2 must include mid-turn steered instruction: {m2:?}"
+    );
+    let tool1: JsonValue =
+        serde_json::from_str(last_tool_message(&req2)["content"].as_str().unwrap()).unwrap();
+    assert_eq!(tool1["ok"], true);
+
+    respond(
+        s2,
+        tool_event("set_cells", json!({"edits":[{"cell":"B1","value":88}]})),
+    );
+    chat.poll_until(|app| app.ai.pending_approval.is_some());
+    chat.app
+        .resolve_ai_approval(ApprovalDecision::Approve, &chat.ctx);
+
+    let (s3, _, _) = chat.request_no_auto_confirm();
+    respond(
+        s3,
+        json!({"choices":[{"delta":{"content":"已写入 A1=10，并按补充要求写入 B1=88。"}}]}),
+    );
+    chat.poll_until(|app| !app.ai.busy);
+
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Number(10.0));
+    assert_eq!(chat.app.wb.sheet(0).value(0, 1), Value::Number(88.0));
+    let last = chat.app.ai.messages.last().unwrap();
+    assert!(
+        last.tool_logs.iter().any(|l| l.contains("用户插话")),
+        "tool_logs should record steered message: {:?}",
+        last.tool_logs
+    );
+    assert_eq!(last.undo_ids.len(), 2);
+    chat.app.undo_last_ai_change();
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Empty);
+    assert_eq!(chat.app.wb.sheet(0).value(0, 1), Value::Empty);
+}
+
+#[test]
+fn codex_non_fatal_deny_and_approve_for_session_rules() {
+    use crate::ai_runtime::protocol::ApprovalDecision;
+
+    let mut chat = Conversation::new();
+    chat.app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+    chat.app.ai.cfg.confirm_blank_writes = true;
+    chat.app.ai.cfg.enable_rollout = false;
+
+    chat.app.start_ai_prompt("依次写入单元格".into());
+    let (s1, _, _) = chat.request_no_auto_confirm();
+    respond(
+        s1,
+        tool_event("set_cells", json!({"edits":[{"cell":"A1","value":10}]})),
+    );
+    chat.poll_until(|app| app.ai.pending_approval.is_some());
+
+    // 1) Non-fatal Deny with custom reason keeps the turn alive and feeds denial to model.
+    chat.app.resolve_ai_approval(
+        ApprovalDecision::Deny {
+            reason: "不要写 A1，改写 B1=20 和 B2=30".into(),
+        },
+        &chat.ctx,
+    );
+    assert!(chat.app.ai.busy);
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Empty);
+
+    let (s2, _, req2) = chat.request_no_auto_confirm();
+    let deny_obs: JsonValue =
+        serde_json::from_str(last_tool_message(&req2)["content"].as_str().unwrap()).unwrap();
+    assert_eq!(deny_obs["ok"], false, "{deny_obs}");
+    assert_eq!(deny_obs["denied"], true, "{deny_obs}");
+    assert_eq!(deny_obs["error_code"], "approval_denied", "{deny_obs}");
+    assert!(
+        deny_obs["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("不要写 A1，改写 B1=20 和 B2=30"),
+        "{deny_obs}"
+    );
+
+    // 2) ApproveForSession remembers the rule for matching `set_cells` scope.
+    respond(
+        s2,
+        tool_event("set_cells", json!({"edits":[{"cell":"B1","value":20}]})),
+    );
+    chat.poll_until(|app| app.ai.pending_approval.is_some());
+    let rule = chat
+        .app
+        .ai
+        .pending_approval
+        .as_ref()
+        .and_then(|r| r.suggested_session_rule.clone())
+        .expect("suggested_session_rule for set_cells");
+    chat.app
+        .resolve_ai_approval(ApprovalDecision::ApproveForSession { rule }, &chat.ctx);
+
+    let (s3, _, req3) = chat.request_no_auto_confirm();
+    let ok1: JsonValue =
+        serde_json::from_str(last_tool_message(&req3)["content"].as_str().unwrap()).unwrap();
+    assert_eq!(ok1["ok"], true);
+
+    // 3) Next `set_cells` call MUST skip confirmation prompt via remembered session rule!
+    respond(
+        s3,
+        tool_event("set_cells", json!({"edits":[{"cell":"B2","value":30}]})),
+    );
+    let (s4, _, req4) = chat.request_no_auto_confirm();
+    assert!(
+        chat.app.ai.pending_approval.is_none(),
+        "remembered session rule must skip repeat confirmation prompt"
+    );
+    let ok2: JsonValue =
+        serde_json::from_str(last_tool_message(&req4)["content"].as_str().unwrap()).unwrap();
+    assert_eq!(ok2["ok"], true);
+
+    respond(s4, json!({"choices":[{"delta":{"content":"已改写 B1=20、B2=30，A1 保持为空。"}}]}));
+    chat.poll_until(|app| !app.ai.busy);
+
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Empty);
+    assert_eq!(chat.app.wb.sheet(0).value(0, 1), Value::Number(20.0));
+    assert_eq!(chat.app.wb.sheet(0).value(1, 1), Value::Number(30.0));
+    assert!(chat.app.ai.session_approval_count >= 1);
+    chat.app.undo_last_ai_change();
+    assert_eq!(chat.app.wb.sheet(0).value(0, 1), Value::Empty);
+    assert_eq!(chat.app.wb.sheet(0).value(1, 1), Value::Empty);
+}
+
+#[test]
+fn codex_parallel_read_only_batch_and_serialized_writes_preserve_order() {
+    let mut chat = Conversation::new();
+    chat.app.ai.cfg.enable_rollout = false;
+    let sh = chat.app.wb.sheet_mut(0);
+    for (r, dept, amt) in [
+        (0, "部门", Value::Text("金额".into())),
+        (1, "甲", Value::Number(18.0)),
+        (2, "乙", Value::Number(24.0)),
     ] {
-        book.sheet_mut(0).set(
+        sh.set(
             r,
-            c,
+            0,
             Cell {
-                value: Value::Text(v.into()),
+                value: Value::Text(dept.into()),
+                formula: None,
+            },
+        );
+        sh.set(
+            r,
+            1,
+            Cell {
+                value: amt,
                 formula: None,
             },
         );
     }
-    sheetcore::xlsx::save_atomic(&root.join("a.xlsx"), &book).unwrap();
-    std::fs::write(
-        root.join("b.csv"),
-        "\u{feff}金额,订单号\r\n\r\n20.51,0002\r\n10.49,0001\r\n",
-    )
-    .unwrap();
-    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, root);
+
     chat.app
-        .start_ai_prompt("请按订单号对账，列出逐笔差异，不修改原表".into());
-    let (first, body) = chat.request();
-    assert!(
-        body["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("analyze_tables")
-    );
+        .start_ai_prompt("并行读取工作簿和统计信息，再依次写入关联公式".into());
+    let (s1, _) = chat.request();
     respond(
-        first,
-        tool_event(
-            "run_python",
-            json!({
-                "summary":"核对两份订单",
-                "code":"analyze_tables({'path':'/input/a.xlsx'}, {'path':'/input/b.csv'}, reconcile=True)"
-            }),
-        ),
+        s1,
+        json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [
+                        {"index": 0, "id": "call_r1", "type": "function", "function": {"name": "inspect_workbook", "arguments": "{}"}},
+                        {"index": 1, "id": "call_r2", "type": "function", "function": {"name": "inspect_sheet", "arguments": "{\"range\":\"A1:B3\"}"}},
+                        {"index": 2, "id": "call_r3", "type": "function", "function": {"name": "profile_columns", "arguments": "{\"range\":\"A1:B3\",\"header\":true,\"mode\":\"exact\"}"}},
+                        {"index": 3, "id": "call_r4", "type": "function", "function": {"name": "eval_preview", "arguments": "{\"formula\":\"=SUM(B2:B3)\"}"}}
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }),
     );
-    chat.poll_until(|app| app.ai.confirmation_label.is_some());
-    chat.app.answer_ai_confirmation(true, &chat.ctx);
-    chat.poll_until(|app| app.ai.round == 2 || app.ai.confirmation_label.is_some());
-    assert!(chat.app.ai.confirmation_label.is_none());
-    let (last, body) = chat.request();
-    let observations: Vec<_> = body["messages"]
+
+    let (s2, req2) = chat.request();
+    let tool_msgs: Vec<&JsonValue> = req2["messages"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|m| m["role"] == "tool")
         .collect();
-    assert_eq!(observations.len(), 1);
-    let result: JsonValue =
-        serde_json::from_str(observations[0]["content"].as_str().unwrap()).unwrap();
-    let report = &result["value"];
-    assert_eq!(report["status"], "differences", "{result}");
-    assert_eq!(report["left"]["header_row"], 41);
-    assert_eq!(report["left"]["start_col"], 3);
-    assert_eq!(report["left"]["repeated_headers"], json!([43]));
-    assert_eq!(report["left"]["total_rows"], json!([45]));
-    assert_eq!(report["reconciliation"]["columns"]["key"], json!([3, 2]));
+    let call_ids: Vec<&str> = tool_msgs
+        .iter()
+        .map(|m| m["tool_call_id"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        report["reconciliation"]["issue_counts"]["amount_mismatch"],
-        2
+        call_ids,
+        vec!["call_r1", "call_r2", "call_r3", "call_r4"],
+        "parallel read-only batch must preserve exact call_id order"
     );
-    assert_eq!(
-        report["reconciliation"]["totals_by_currency"]["unspecified"]["delta_cents"],
-        0
+    let prof: JsonValue =
+        serde_json::from_str(tool_msgs[2]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(prof["columns"][1]["sum"], 42.0, "{prof}");
+    let eval: JsonValue =
+        serde_json::from_str(tool_msgs[3]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(eval["result"], "42", "{eval}");
+
+    // Two sequential write calls in one round: second formula depends on first cell write.
+    respond(
+        s2,
+        json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [
+                        {"index": 0, "id": "call_w1", "type": "function", "function": {"name": "set_cells", "arguments": "{\"edits\":[{\"cell\":\"C2\",\"value\":100}]}"}},
+                        {"index": 1, "id": "call_w2", "type": "function", "function": {"name": "fill_formula_range", "arguments": "{\"range\":\"D2:D2\",\"top_left_formula\":\"=C2*3\"}"}}
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }),
     );
-    let first_diff = &report["reconciliation"]["examples"][0];
-    assert_eq!(first_diff["left_row"], 42);
-    assert_eq!(first_diff["right_row"], 4);
-    assert_eq!(first_diff["delta_cents"], 1);
-    assert_eq!(result["business_check"]["issues"], 2);
-    assert_eq!(result["stats"]["files_read"], 2);
-    respond(last, json!({"choices":[{"delta":{"content":"处理完成"}}]}));
+
+    let (s3, req3) = chat.request();
+    let all_tools: Vec<&JsonValue> = req3["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .collect();
+    let tail_ids: Vec<&str> = all_tools[all_tools.len() - 2..]
+        .iter()
+        .map(|m| m["tool_call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(tail_ids, vec!["call_w1", "call_w2"]);
+    let w2: JsonValue =
+        serde_json::from_str(all_tools.last().unwrap()["content"].as_str().unwrap()).unwrap();
+    assert_eq!(w2["ok"], true, "{w2}");
+    assert_eq!(w2["samples"][0]["value"], "300", "{w2}");
+    assert_eq!(chat.app.wb.sheet(0).value(1, 2), Value::Number(100.0));
+    assert_eq!(chat.app.wb.sheet(0).value(1, 3), Value::Number(300.0));
+
+    respond(s3, json!({"choices":[{"delta":{"content":"读取与顺序写入均已完成。"}}]}));
     chat.poll_until(|app| !app.ai.busy);
-    let m = chat.app.ai.messages.last().unwrap();
-    assert!(m.content.contains("表格分析曾发现差异"), "{}", m.content);
-    assert!(m.tool_logs.last().unwrap().contains("2 次请求"));
-    assert!(m.undo_ids.is_empty() && !chat.app.undo.can_undo());
-    assert!(matches!(chat.listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+
+    assert_eq!(chat.app.ai.messages.last().unwrap().undo_ids.len(), 2);
+    chat.app.undo_last_ai_change();
+    assert_eq!(chat.app.wb.sheet(0).value(1, 2), Value::Empty);
+    assert_eq!(chat.app.wb.sheet(0).value(1, 3), Value::Empty);
 }
 
 #[test]
-fn ai_business_folder_settlement_delivers_checked_excel_in_one_tool_call() {
-    let mut chat = Conversation::new();
-    let root = chat._env.path("batch");
-    let out = chat._env.path("out");
-    for (path, text) in [
-        (
-            "orders/a.csv",
-            "订单号,客户名称,金额,币种\n001,甲,100,CNY\n002,乙,90,CNY\n",
-        ),
-        (
-            "payments/a.csv",
-            "金额,订单编号,币种\n30,001,CNY\n20,002,CNY\n",
-        ),
-        (
-            "payments/other/b.csv",
-            "订单号,币种,金额\n001,CNY,70\n999,CNY,5\n",
-        ),
-    ] {
-        let file = root.join(path);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file, format!("\u{feff}{text}")).unwrap();
-    }
-    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, root);
-    chat.app.ai.sandbox_output_dir = Some(out.clone());
-    chat.app.start_ai_prompt("核对文件夹里所有销售订单和银行回款，考虑分次付款，把没有收齐款的客户、金额不一致的订单和无法匹配的流水整理成一份 Excel，最后给我一份汇总说明。".into());
-    let (first, body) = chat.request();
-    let system = body["messages"][0]["content"].as_str().unwrap();
-    assert!(system.contains("mode='one_to_many'") && system.contains("核实交付的 Excel 报告"));
-    respond(
-        first,
-        tool_event(
-            "reconcile_ledgers",
-            json!({"left":[{"folder":"/input/orders"}],"right":[{"folder":"/input/payments"}],"report":"check.xlsx"}),
-        ),
-    );
-    chat.poll_until(|a| a.ai.confirmation_label.is_some());
-    assert!(!out.join("check.xlsx").exists());
-    chat.app.answer_ai_confirmation(true, &chat.ctx);
-    let (last, body) = chat.request();
-    let tools: Vec<_> = body["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|m| m["role"] == "tool")
-        .collect();
-    assert_eq!(tools.len(), 1);
-    let r: JsonValue = serde_json::from_str(tools[0]["content"].as_str().unwrap()).unwrap();
-    assert_eq!(r["ok"], true, "{r}");
-    let proof = &r["ledger_check"];
-    assert_eq!(proof["sources"], 3, "{r}");
-    assert_eq!(proof["rows"], 6);
-    assert_eq!(proof["issues"], 2);
-    assert!(proof.to_string().len() <= 1024);
-    for field in [
-        "coverage_verified",
-        "folder_verified",
-        "report_verified",
-        "complete",
-        "party",
-    ] {
-        assert_eq!(proof[field], true, "{r}");
-    }
-    assert_eq!(
-        r["value"]["totals_by_currency"]["CNY"]["outstanding_cents"],
-        7000
-    );
-    assert_eq!(r["stats"]["files_exported"], 1);
-    assert!(
-        body["messages"][0]["content"]
-            .as_str()
+fn codex_progressive_disclosure_load_skill_and_financial_reconciliation_e2e() {
+    // Phase 1: Progressive disclosure (`load_skill("ledger_reconcile")`) + full 7-sheet Excel
+    // settlement via `reconcile_ledgers` WITHOUT keyword narrow-rail tool hiding or messages[0] mutation.
+    {
+        let mut chat = Conversation::new();
+        chat.app.ai.cfg.enable_rollout = false;
+        let root = chat._env.path("settlement_batch");
+        let out = chat._env.path("settlement_out");
+        for (path, text) in [
+            (
+                "orders/a.csv",
+                "订单号,客户名称,金额,币种\n001,甲,100,CNY\n002,乙,90,CNY\n",
+            ),
+            (
+                "payments/a.csv",
+                "金额,订单编号,币种\n30,001,CNY\n20,002,CNY\n",
+            ),
+            (
+                "payments/other/b.csv",
+                "订单号,币种,金额\n001,CNY,70\n999,CNY,5\n",
+            ),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, format!("\u{feff}{text}")).unwrap();
+        }
+        chat.app.ai.add_sandbox_mount(chat.app.doc_uid, root);
+        chat.app.ai.sandbox_output_dir = Some(out.clone());
+        chat.app.start_ai_prompt(
+            "核对文件夹里所有销售订单和银行回款，考虑分次付款，输出核销报告 check.xlsx。".into(),
+        );
+
+        let (s1, _, req1) = chat.request_no_auto_confirm();
+        let sys1 = req1["messages"][0]["content"].as_str().unwrap().to_owned();
+        let tools1 = serde_json::to_string(&req1["tools"]).unwrap();
+        let req1_msgs = req1["messages"].as_array().unwrap();
+        assert!(
+            req1_msgs.iter().any(|m| {
+                m["content"].as_str().is_some_and(|c| {
+                    c.contains("load_skill") && c.contains("ledger_reconcile")
+                })
+            }),
+            "opening request should advertise compact skill catalog in environment context"
+        );
+        assert!(
+            !req1.to_string().contains("reconcile_ledgers(left, right"),
+            "full playbook instructions must stay behind progressive disclosure"
+        );
+        let offered: Vec<&str> = req1["tools"]
+            .as_array()
             .unwrap()
-            .contains("\"complete\":true")
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(
+            offered.contains(&"load_skill")
+                && offered.contains(&"run_python")
+                && offered.contains(&"apply_workbook_patch"),
+            "no keyword tool restriction; full toolset must stay available: {offered:?}"
+        );
+
+        // Round 1: Model dynamically loads the `ledger_reconcile` skill (read-only, zero confirmation).
+        respond(
+            s1,
+            tool_event("load_skill", json!({"skill_id": "ledger_reconcile"})),
+        );
+        let (s2, _, req2) = chat.request_no_auto_confirm();
+        assert_eq!(req2["messages"][0]["content"].as_str().unwrap(), sys1);
+        assert_eq!(serde_json::to_string(&req2["tools"]).unwrap(), tools1);
+        let skill_obs: JsonValue =
+            serde_json::from_str(last_tool_message(&req2)["content"].as_str().unwrap()).unwrap();
+        assert_eq!(skill_obs["ok"], true, "{skill_obs}");
+        assert_eq!(skill_obs["skill"]["id"], "ledger_reconcile");
+        let instructions = skill_obs["skill"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("reconcile_ledgers") && instructions.contains("ledger_check"));
+
+        // Round 2: Model executes `reconcile_ledgers` inside `run_python` -> requires approval before writing disk.
+        respond(
+            s2,
+            tool_event(
+                "run_python",
+                json!({
+                    "summary": "按分次付款核销全部订单与回款并导出 check.xlsx",
+                    "allow_workbook_writes": false,
+                    "allow_disk_exports": true,
+                    "code": "reconcile_ledgers({'folder':'/input/orders'}, {'folder':'/input/payments'}, mode='one_to_many', report='check.xlsx', verify_all=True)"
+                }),
+            ),
+        );
+        chat.poll_until(|a| a.ai.confirmation_label.is_some());
+        assert!(!out.join("check.xlsx").exists(), "export must wait for user confirmation");
+        chat.app.answer_ai_confirmation(true, &chat.ctx);
+
+        let (s3, _, req3) = chat.request_no_auto_confirm();
+        assert_eq!(
+            req3["messages"][0]["content"].as_str().unwrap(),
+            sys1,
+            "system prompt must stay byte-identical even after financial reconciliation"
+        );
+        assert_eq!(serde_json::to_string(&req3["tools"]).unwrap(), tools1);
+        let r: JsonValue =
+            serde_json::from_str(last_tool_message(&req3)["content"].as_str().unwrap()).unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        let proof = &r["ledger_check"];
+        assert_eq!(proof["sources"], 3, "{r}");
+        assert_eq!(proof["rows"], 6);
+        assert_eq!(proof["issues"], 2);
+        assert!(proof.to_string().len() <= 1024);
+        for field in [
+            "coverage_verified",
+            "folder_verified",
+            "report_verified",
+            "complete",
+            "party",
+        ] {
+            assert_eq!(proof[field], true, "missing {field} in {r}");
+        }
+        assert_eq!(
+            r["value"]["totals_by_currency"]["CNY"]["outstanding_cents"],
+            7000
+        );
+        assert_eq!(
+            r["value"]["totals_by_currency"]["CNY"]["unallocated_cents"],
+            500
+        );
+        assert_eq!(r["stats"]["files_exported"], 1);
+
+        let book = sheetcore::xlsx::load(&out.join("check.xlsx")).unwrap();
+        assert_eq!(
+            book.sheets
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "核销汇总",
+                "未收齐",
+                "金额差异",
+                "未匹配",
+                "异常清单",
+                "核销明细",
+                "来源清单"
+            ]
+        );
+        assert_eq!(book.sheet(1).value(1, 1), Value::Text("002".into()));
+        assert_eq!(book.sheet(1).value(1, 2), Value::Text("乙".into()));
+        assert_eq!(book.sheet(1).value(1, 6), Value::Number(70.0));
+        assert_eq!(book.sheet(3).value(1, 1), Value::Text("999".into()));
+        assert_eq!(
+            book.sheet(6).value(3, 2),
+            Value::Text("/input/payments/other/b.csv".into())
+        );
+
+        respond(
+            s3,
+            json!({"choices":[{"delta":{"content":"核销报告 check.xlsx 已核验生成：CNY 未收齐 70.00，未分配回款 5.00，共 2 项差异。"}}]}),
+        );
+        chat.poll_until(|a| !a.ai.busy);
+        let m = chat.app.ai.messages.last().unwrap();
+        assert_eq!(m.exported_files.len(), 1);
+        assert_eq!(m.exported_files[0].virtual_path, "/output/check.xlsx");
+        assert!(!chat.app.undo.can_undo() && m.undo_ids.is_empty());
+    }
+
+    // Phase 2: Displaced Excel table (title + repeated header + footer) vs CSV cent-exact
+    // reconciliation via `analyze_tables` preserves exact offsetting-difference detection.
+    {
+        let mut chat = Conversation::new();
+        chat.app.ai.cfg.enable_rollout = false;
+        let root = chat._env.path("displaced_ledgers");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut book = sheetcore::Workbook::new_blank();
+        for (r, c, v) in [
+            (39, 2, "华东订单明细"),
+            (40, 2, "订单编号"),
+            (40, 3, "金额"),
+            (41, 2, "0001"),
+            (41, 3, "10.50"),
+            (42, 2, "订单编号"),
+            (42, 3, "金额"),
+            (43, 2, "0002"),
+            (43, 3, "20.50"),
+            (44, 2, "合计"),
+            (44, 3, "31.00"),
+        ] {
+            book.sheet_mut(0).set(
+                r,
+                c,
+                Cell {
+                    value: Value::Text(v.into()),
+                    formula: None,
+                },
+            );
+        }
+        sheetcore::xlsx::save_atomic(&root.join("a.xlsx"), &book).unwrap();
+        std::fs::write(
+            root.join("b.csv"),
+            "\u{feff}金额,订单号\r\n\r\n20.51,0002\r\n10.49,0001\r\n",
+        )
+        .unwrap();
+        chat.app.ai.add_sandbox_mount(chat.app.doc_uid, root);
+        chat.app
+            .start_ai_prompt("请按订单号逐笔对账，不修改原表".into());
+        let (s1, _, _) = chat.request_no_auto_confirm();
+        respond(
+            s1,
+            tool_event(
+                "run_python",
+                json!({
+                    "summary": "核对两份订单明细",
+                    "allow_workbook_writes": false,
+                    "code": "analyze_tables({'path':'/input/a.xlsx'}, {'path':'/input/b.csv'}, reconcile=True)"
+                }),
+            ),
+        );
+        chat.poll_until(|a| a.ai.confirmation_label.is_some());
+        chat.app.answer_ai_confirmation(true, &chat.ctx);
+        let (s2, _, req2) = chat.request_no_auto_confirm();
+        let result: JsonValue =
+            serde_json::from_str(last_tool_message(&req2)["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        let report = &result["value"];
+        assert_eq!(report["status"], "differences", "{result}");
+        assert_eq!(report["left"]["header_row"], 41);
+        assert_eq!(report["left"]["start_col"], 3);
+        assert_eq!(report["left"]["repeated_headers"], json!([43]));
+        assert_eq!(report["left"]["total_rows"], json!([45]));
+        assert_eq!(report["reconciliation"]["columns"]["key"], json!([3, 2]));
+        assert_eq!(
+            report["reconciliation"]["issue_counts"]["amount_mismatch"],
+            2
+        );
+        assert_eq!(
+            report["reconciliation"]["totals_by_currency"]["unspecified"]["delta_cents"],
+            0
+        );
+        let first_diff = &report["reconciliation"]["examples"][0];
+        assert_eq!(first_diff["left_row"], 42);
+        assert_eq!(first_diff["right_row"], 4);
+        assert_eq!(first_diff["delta_cents"], 1);
+        assert_eq!(result["business_check"]["issues"], 2);
+        assert_eq!(result["stats"]["files_read"], 2);
+
+        respond(
+            s2,
+            json!({"choices":[{"delta":{"content":"发现 2 笔 0.01 元互抵金额差异，原表未改动。"}}]}),
+        );
+        chat.poll_until(|a| !a.ai.busy);
+        assert!(!chat.app.undo.can_undo() && chat.app.ai.messages.last().unwrap().undo_ids.is_empty());
+    }
+}
+
+#[test]
+fn codex_progressive_disclosure_table_combine_bad_mapping_recovery_e2e() {
+    let mut chat = Conversation::new();
+    chat.app.ai.cfg.enable_rollout = false;
+    let dir = chat._env.path("combine_inputs");
+    let out = chat._env.path("combine_out");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.csv"), "\u{feff}订单号,金额\n001,100\n").unwrap();
+    std::fs::write(dir.join("b.csv"), "\u{feff}金额,单号,备注\n20,002,样本\n").unwrap();
+    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir);
+    chat.app.ai.sandbox_output_dir = Some(out.clone());
+
+    chat.app.start_ai_prompt(
+        "合并所有附件为 result.xlsx，只保留订单号和金额两列，保留文本前导零。".into(),
     );
-    assert!(body["messages"][0]["content"].as_str().unwrap().contains("已由程序重开并逐格核验"));
-    let book = sheetcore::xlsx::load(&out.join("check.xlsx")).unwrap();
+    let (s1, req1) = chat.request();
+    let sys1 = req1["messages"][0]["content"].as_str().unwrap().to_owned();
+    respond(
+        s1,
+        tool_event("load_skill", json!({"skill_id": "table_combine"})),
+    );
+
+    let (s2, req2) = chat.request();
+    assert_eq!(req2["messages"][0]["content"].as_str().unwrap(), sys1);
+    let skill_obs: JsonValue =
+        serde_json::from_str(last_tool_message(&req2)["content"].as_str().unwrap()).unwrap();
+    assert_eq!(skill_obs["skill"]["id"], "table_combine");
+
+    // Attempt 1: ambiguous column header on b.csv fails cleanly with zero disk export.
+    respond(
+        s2,
+        tool_event(
+            "run_python",
+            json!({
+                "summary": "尝试自动合并目录表格",
+                "allow_workbook_writes": false,
+                "allow_disk_exports": true,
+                "code": "combine_tables({'folder':'/input'}, 'result.xlsx', True)"
+            }),
+        ),
+    );
+    let (s3, req3) = chat.request();
+    assert_eq!(req3["messages"][0]["content"].as_str().unwrap(), sys1);
+    let failed_obs: JsonValue =
+        serde_json::from_str(last_tool_message(&req3)["content"].as_str().unwrap()).unwrap();
+    assert_eq!(failed_obs["ok"], false, "{failed_obs}");
+    assert_eq!(failed_obs["combine_check"]["failed"], true, "{failed_obs}");
+    assert!(!out.join("result.xlsx").exists());
+    assert!(!chat.app.undo.can_undo());
+
+    // Attempt 2: model supplies explicit column mapping and succeeds with full verification.
+    respond(
+        s3,
+        tool_event(
+            "run_python",
+            json!({
+                "summary": "显式映射单号与金额列并导出 result.xlsx",
+                "allow_workbook_writes": false,
+                "allow_disk_exports": true,
+                "code": "combine_tables([{'path':'/input/a.csv','columns':{'订单号':1,'金额':2}},{'path':'/input/b.csv','columns':{'订单号':2,'金额':1}}], report='result.xlsx', verify_all=True)"
+            }),
+        ),
+    );
+    let (s4, req4) = chat.request();
+    assert_eq!(req4["messages"][0]["content"].as_str().unwrap(), sys1);
+    let ok_obs: JsonValue =
+        serde_json::from_str(last_tool_message(&req4)["content"].as_str().unwrap()).unwrap();
+    assert_eq!(ok_obs["ok"], true, "{ok_obs}");
+    assert_eq!(ok_obs["combine_check"]["report_verified"], true, "{ok_obs}");
+    assert_eq!(ok_obs["combine_check"]["coverage_verified"], true, "{ok_obs}");
+    assert_eq!(ok_obs["combine_check"]["rows"], 2, "{ok_obs}");
+
+    let book = sheetcore::xlsx::load(&out.join("result.xlsx")).unwrap();
     assert_eq!(
         book.sheets
             .iter()
             .map(|s| s.name.as_str())
             .collect::<Vec<_>>(),
-        [
-            "核销汇总",
-            "未收齐",
-            "金额差异",
-            "未匹配",
-            "异常清单",
-            "核销明细",
-            "来源清单"
-        ]
+        ["汇总明细", "来源清单", "字段映射"]
     );
-    assert_eq!(book.sheet(1).value(1, 1), Value::Text("002".into()));
-    assert_eq!(book.sheet(1).value(1, 2), Value::Text("乙".into()));
-    assert_eq!(book.sheet(1).value(1, 6), Value::Number(70.0));
-    assert_eq!(book.sheet(3).value(1, 1), Value::Text("999".into()));
-    assert_eq!(
-        book.sheet(6).value(3, 2),
-        Value::Text("/input/payments/other/b.csv".into())
-    );
-    respond(
-        last,
-        json!({"choices":[{"delta":{"content":"报告已生成"}}]}),
-    );
+    assert_eq!(book.sheet(0).value(1, 2), Value::Text("001".into()));
+    assert_eq!(book.sheet(0).value(2, 2), Value::Text("002".into()));
+    assert_eq!(book.sheet(0).value(2, 3), Value::Text("20".into()));
+
+    respond(s4, json!({"choices":[{"delta":{"content":"已修正列映射并生成 result.xlsx。"}}]}));
     chat.poll_until(|a| !a.ai.busy);
     let m = chat.app.ai.messages.last().unwrap();
-    assert!(
-        m.content.contains("2 项差异") && !m.content.contains("仍需"),
-        "{}",
-        m.content
-    );
-    assert!(m.tool_logs.last().unwrap().contains("2 次请求"));
     assert_eq!(m.exported_files.len(), 1);
-    assert!(m.content.contains("CNY 未收齐 70.00，未分配回款 5.00"), "{}", m.content);
     assert!(!chat.app.undo.can_undo() && m.undo_ids.is_empty());
 }
 
 #[test]
-fn ai_business_claim_without_execution_keeps_missing_steps_visible() {
+fn codex_internalized_slice_batching_and_rollout_resume_e2e() {
     let mut chat = Conversation::new();
-    chat.app
-        .start_ai_prompt("把所有附件合并成一个 Excel 文件".into());
-    let (first, _) = chat.request();
+    chat.app.ai.cfg.enable_rollout = true;
+    chat.app.ai.cfg.api_key = "sk-local-secret-do-not-persist-123456".into();
+
+    chat.app.start_ai_prompt("分 5 批写入 1 到 10 编号".into());
+    let (first, _, _) = chat.request_no_auto_confirm();
     respond(
         first,
-        json!({"choices":[{"delta":{"content":"全部处理完毕"}}]}),
+        tool_event(
+            "run_python",
+            json!({
+                "summary": "分批写 10 行编号",
+                "code": "for i in range(batch_start, batch_end):\n    wb_set_cell(i + 1, 1, i + 1)",
+                "slice": {"total": 10, "batch_size": 2, "mode": "workbook", "unit": "rows"}
+            }),
+        ),
     );
-    chat.poll_until(|a| !a.ai.busy);
-    let m = chat.app.ai.messages.last().unwrap();
-    assert!(
-        m.content.contains("仍需确认来源清单") && m.content.contains("尚未确认 Excel 报告交付"),
-        "{}",
-        m.content
-    );
-    assert!(m.exported_files.is_empty() && m.undo_ids.is_empty());
-}
+    chat.poll_until(|app| app.ai.confirmation_label.is_some());
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
 
-#[test]
-fn ai_business_recovers_bad_mapping_once_and_skips_dependent_writes() {
-    let mut chat = Conversation::new();
-    let dir = chat._env.path("inputs");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("a.csv"), "\u{feff}订单号,金额\n001,100\n").unwrap();
-    std::fs::write(dir.join("b.csv"), "\u{feff}金额,单号,备注\n20,002,样本\n").unwrap();
-    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir);
-    chat.app.ai.sandbox_output_dir = Some(chat._env.path("out"));
-    chat.app.start_ai_prompt(
-        // Exercise the general multi-call Python route, including a dependent
-        // workbook edit. A focused attachment job only accepts one native call.
-        "用 Python 合并所有附件，只要订单号与金额两列，单号对应订单号，导出 result.xlsx".into(),
-    );
-    let (first, _) = chat.request();
-    let mut evt = tool_event(
-        "run_python",
-        json!({"summary":"合并","code":"combine_tables({'folder':'/input'},'result.xlsx',True)"}),
-    );
-    evt["choices"][0]["delta"]["tool_calls"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({
-        "index":1,"id":"dependent","type":"function","function":{"name":"run_python",
-        "arguments":json!({"summary":"写入","code":"wb_set_cell(1,1,99)"}).to_string()}}));
-    respond(first, evt);
-    let (second, body) = chat.request();
-    let obs: Vec<JsonValue> = body["messages"]
+    // InternalizedSliceRunner executes all 5 slices with ONE approval and ZERO intermediate LLM requests.
+    let (second, _, body) = chat.request_no_auto_confirm();
+    assert!(chat.app.ai.confirmation_label.is_none());
+    let replies: Vec<&JsonValue> = body["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|r| r["role"] == "tool")
-        .map(|r| serde_json::from_str(r["content"].as_str().unwrap()).unwrap())
+        .filter(|m| m["role"] == "tool")
         .collect();
-    assert_eq!(obs.len(), 2);
-    assert_eq!(obs[0]["recovery"]["action"], "remap_fields", "{obs:?}");
-    assert_eq!(obs[0]["recovery"]["source_index"], 2);
-    assert_eq!(obs[1]["executed"], false);
-    assert!(!chat.app.undo.can_undo());
-    respond(second, json!({"choices":[{"delta":{"content":"已完成"}}]}));
-    let (third, body) = chat.request();
-    assert!(
-        body["messages"].as_array().unwrap().last().unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .contains("仅修复失败项")
-    );
-    respond(
-        third,
-        tool_event(
-            "run_python",
-            json!({"summary":"修正单号字段",
-        "code":"combine_tables([{'path':'/input/a.csv','columns':{'订单号':1,'金额':2}},{'path':'/input/b.csv','columns':{'订单号':2,'金额':1}}],report='result.xlsx',verify_all=True)"}),
-        ),
-    );
-    let (last, body) = chat.request();
-    assert!(
-        body["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("\"business_repair\":null")
-    );
-    respond(last, json!({"choices":[{"delta":{"content":"已完成"}}]}));
-    chat.poll_until(|a| !a.ai.busy);
-    let m = chat.app.ai.messages.last().unwrap();
-    assert_eq!(m.exported_files.len(), 1, "{}", m.content);
-    assert!(!m.content.contains("仍需") && !chat.app.undo.can_undo());
-}
+    assert_eq!(replies.len(), 1, "slice batching must return one consolidated tool result");
+    assert_eq!(replies[0]["tool_call_id"], "call_unit");
+    let result: JsonValue = serde_json::from_str(replies[0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["slice_report"]["batches_completed"], 5, "{result}");
+    assert_eq!(result["slice_report"]["completed"], 10, "{result}");
+    assert_eq!(result["slice_report"]["cells_written"], 10, "{result}");
 
-#[test]
-fn ai_business_reuses_only_confirmed_rules_and_rechecks_new_inputs() {
-    let mut chat = Conversation::new();
-    let dir = chat._env.path("rules");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("L.csv"), "\u{feff}订单号,含税应收金额\n001,100\n").unwrap();
-    std::fs::write(
-        dir.join("R.csv"),
-        "\u{feff}订单号,含税实收金额\n001,20\n001,80\n",
-    )
-    .unwrap();
-    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir);
-    chat.app
-        .start_ai_prompt("按含税应收和实收对账，考虑分次付款，先预览".into());
-    let (first, _) = chat.request();
-    respond(
-        first,
-        tool_event(
-            "run_python",
-            json!({"summary":"核对",
-        "code":"reconcile_ledgers({'path':'/input/L.csv','key_col':'A','amount_col':'B'},{'path':'/input/R.csv','key_col':1,'amount_col':2},mode='one_to_many')"}),
-        ),
-    );
-    let (end, body) = chat.request();
-    let last = body["messages"].as_array().unwrap().last().unwrap();
-    let r: JsonValue = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
-    assert_eq!(r["ledger_check"]["matched"], true, "{r}");
-    respond(end, json!({"choices":[{"delta":{"content":"核对完毕"}}]}));
-    chat.poll_until(|a| !a.ai.busy);
-    assert!(chat.app.ai.business_rules.is_some());
-    chat.app.ai.wire_history.clear(); // independent of natural language history
-    chat.app
-        .start_ai_prompt("按刚才的规则再处理这几份，只预览".into());
-    let (next, body) = chat.request();
-    let system = body["messages"][0]["content"].as_str().unwrap();
-    assert!(
-        system.contains("上次列映射")
-            && system.contains("\"amount_col\":2")
-            && system.contains("mode='one_to_many'")
-    );
-    assert!(system.contains("\"completed_steps\":0") && !system.contains("L.csv"));
-    respond(next, json!({"choices":[{"delta":{"content":"完成"}}]}));
-    chat.poll_until(|a| !a.ai.busy);
-    assert!(
-        chat.app
-            .ai
-            .messages
-            .last()
-            .unwrap()
-            .content
-            .contains("仍需确认来源清单")
-    );
-    chat.app.ai.clear_conversation();
-    assert!(chat.app.ai.business_rules.is_none());
-}
-
-#[test]
-fn ai_business_structured_plan_uses_confirmation_and_local_template_after_new_chat() {
-    let mut chat = Conversation::new();
-    let dir = chat._env.path("inputs");
-    let out = chat._env.path("out");
-    std::fs::create_dir_all(&dir).unwrap();
-    for id in ["a", "b"] {
-        std::fs::write(
-            dir.join(format!("{id}.csv")),
-            format!("\u{feff}订单号,金额\n{id},23\n"),
-        )
-        .unwrap();
+    respond(second, json!({"choices":[{"delta":{"content":"5 批共 10 行编号写入完成。"}}]}));
+    chat.poll_until(|app| !app.ai.busy);
+    for row in 0..10u32 {
+        assert_eq!(
+            chat.app.wb.sheet(0).value(row, 0),
+            Value::Number(f64::from(row + 1))
+        );
     }
-    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir.clone());
-    chat.app.ai.sandbox_output_dir = Some(out.clone());
-    chat.app
-        .start_ai_prompt("合并文件夹下所有文件，保留来源行号，导出本月.xlsx".into());
-    let (first, body) = chat.request();
-    let tools = body["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 2);
-    assert_eq!(tools[0]["function"]["name"], "combine_tables");
-    assert!(!body.to_string().contains("wb_insert_images"));
-    respond(
-        first,
-        tool_event(
-            "combine_tables",
-            json!({"sources":[{"folder":"/input"}],"report":"本月.xlsx"}),
-        ),
-    );
-    chat.poll_until(|a| a.ai.confirmation_label.is_some());
-    assert!(!out.join("本月.xlsx").exists());
-    assert!(
-        chat.app
-            .ai
-            .pending_python
-            .as_ref()
-            .unwrap()
-            .code
-            .contains("verify_all=True")
-    );
-    chat.app.answer_ai_confirmation(true, &chat.ctx);
-    let (end, body) = chat.request();
-    let messages = body["messages"].as_array().unwrap();
-    let receipt: JsonValue =
-        serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap()).unwrap();
+    let last_msg = chat.app.ai.messages.last().unwrap();
     assert_eq!(
-        receipt["combine_check"]["report_verified"], true,
-        "{receipt}"
+        last_msg.undo_ids.len(),
+        5,
+        "all 5 slice commit undo_ids must be collected for one-click undo"
     );
-    let call = &messages[messages.len() - 2]["tool_calls"][0];
-    assert_eq!(call["function"]["name"], "combine_tables");
-    assert_eq!(call["id"], messages.last().unwrap()["tool_call_id"]);
-    respond(
-        end,
-        json!({"choices":[{"delta":{"content":"已合并，旧记录不应随模板发送"}}]}),
+    assert!(
+        matches!(chat.listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "no stray intermediate HTTP requests may be sent during slicing"
     );
-    chat.poll_until(|a| !a.ai.busy);
-    assert!(out.join("本月.xlsx").exists());
-    let cfg = chat.app.ai.cfg.clone();
-    chat.app.ai.cfg = AiConfig::default();
-    chat.app.start_ai_prompt("保存为模板 月度合并".into());
-    assert!(!chat.app.ai.busy);
+
+    // One-click AI undo cleanly reverts all 5 slices.
+    chat.app.undo_last_ai_change();
+    for row in 0..10u32 {
+        assert_eq!(chat.app.wb.sheet(0).value(row, 0), Value::Empty);
+    }
+
+    // Verify JSONL Rollout persistence in isolated TestEnv, secret redaction, and session resume.
+    let rollouts = chat.app.list_ai_rollouts();
+    assert!(!rollouts.is_empty(), "rollout JSONL must be persisted in TestEnv");
+    assert!(
+        rollouts[0].starts_with(crate::test_env::run_root()),
+        "rollout must stay strictly inside TestEnv: {:?}",
+        rollouts[0]
+    );
+    let raw_jsonl = std::fs::read_to_string(&rollouts[0]).unwrap();
+    assert!(
+        !raw_jsonl.contains("sk-local-secret-do-not-persist-123456"),
+        "rollout JSONL must NEVER persist API keys"
+    );
+
+    chat.app.new_ai_chat();
+    assert!(chat.app.ai.messages.is_empty());
+    chat.app.resume_ai_rollout(&rollouts[0]).unwrap();
     assert!(
         chat.app
             .ai
             .messages
-            .last()
-            .unwrap()
-            .content
-            .contains("已在本机保存业务模板")
+            .iter()
+            .any(|m| m.content.contains("5 批共 10 行编号写入完成")),
+        "resumed timeline must restore Turn 1 output: {:?}",
+        chat.app.ai.messages
     );
-    chat.app.ai.clear_conversation();
-    chat.app.start_ai_prompt("列出模板".into());
+
+    chat.app.start_ai_prompt("复述刚才写了多少行".into());
+    let (third, _, req3) = chat.request_no_auto_confirm();
     assert!(
-        chat.app
-            .ai
-            .messages
-            .last()
-            .unwrap()
-            .content
-            .contains("月度合并")
+        req3.to_string().contains("5 批共 10 行编号写入完成"),
+        "resumed session must send Turn 1 transcript to provider"
     );
-    chat.app.ai.cfg = cfg;
-    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir);
-    chat.app
-        .start_ai_prompt("使用模板 月度合并 处理所有附件，先预览".into());
-    let (next, body) = chat.request();
-    assert_eq!(body["tools"][0]["function"]["name"], "combine_tables");
-    assert!(
-        body["tools"][0]["function"]["parameters"]["properties"]
-            .get("report")
-            .is_none()
+    respond(third, json!({"choices":[{"delta":{"content":"刚才共分 5 批写入了 10 行。"}}]}));
+    chat.poll_until(|app| !app.ai.busy);
+    assert_eq!(
+        chat.app.ai.messages.last().unwrap().content,
+        "刚才共分 5 批写入了 10 行。"
     );
-    assert!(!body.to_string().contains("月度合并") && !body.to_string().contains("本月.xlsx"));
-    respond(
-        next,
-        tool_event("combine_tables", json!({"sources":[{"folder":"/input"}]})),
-    );
-    let (last, body) = chat.request();
-    let r: JsonValue = serde_json::from_str(
-        body["messages"].as_array().unwrap().last().unwrap()["content"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(r["combine_check"]["rows"], 2, "{r}");
-    assert_eq!(r["combine_check"]["report_created"], false);
-    respond(
-        last,
-        json!({"choices":[{"delta":{"content":"预览两条明细"}}]}),
-    );
-    chat.poll_until(|a| !a.ai.busy);
-    chat.app.start_ai_prompt("删除模板 月度合并".into());
-    assert!(
-        chat.app
-            .ai
-            .messages
-            .last()
-            .unwrap()
-            .content
-            .contains("已删除本机业务模板")
-    );
-    assert!(!chat.app.undo.can_undo());
-    assert_eq!(std::fs::read_dir(out).unwrap().count(), 1);
 }
 
 #[test]
-fn ai_business_scoped_job_rejects_out_of_scope_actions_before_execution() {
+fn codex_reasoning_effort_and_interleaved_timeline_e2e() {
+    use crate::ai_runtime::protocol::{ApprovalDecision, ReasoningEffort, WireApi};
+
     let mut chat = Conversation::new();
-    chat.app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
-    let dir = chat._env.path("inputs");
-    std::fs::create_dir_all(&dir).unwrap();
-    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir);
-    chat.app.start_ai_prompt("合并文件夹中的所有附件，只预览".into());
-    let (first, body) = chat.request();
-    assert_eq!(body["tools"][0]["function"]["name"],"combine_tables");
-    respond(first, tool_event("run_python",json!({"summary":"改表","code":"wb_set_cell(1,1,42)"})));
-    let (second, body) = chat.request();
-    assert!(body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("整批未执行"));
-    assert!(!chat.app.undo.can_undo());
-    assert!(chat.app.ai.confirmation_label.is_none());
-    respond(second,json!({"choices":[{"delta":{"content":"请确认待合并文件。"}}]}));
-    chat.poll_until(|a|!a.ai.busy);
-    assert!(!chat.app.undo.can_undo());
+    chat.app.ai.cfg.wire_api = WireApi::Responses;
+    chat.app.ai.cfg.reasoning_effort = Some(ReasoningEffort::High);
+    chat.app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+    chat.app.ai.cfg.confirm_blank_writes = true;
+    chat.app.ai.cfg.enable_rollout = true;
+
+    chat.app
+        .start_ai_prompt("先用 Python 验算 12+30，再加载核销技能并写表".into());
+
+    // Round 1: Verify Responses API payload carries `reasoning: {effort: "high", summary: "auto"}`
+    // and `include: ["reasoning.encrypted_content"]`, then stream reasoning + note + `run_python`.
+    let (stream1, path1, req1) = chat.request_no_auto_confirm();
+    assert_eq!(path1, "/v1/responses");
+    assert_eq!(req1["reasoning"]["effort"], "high", "{req1}");
+    assert_eq!(req1["reasoning"]["summary"], "auto", "{req1}");
+    assert!(
+        req1["include"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == "reasoning.encrypted_content")),
+        "high reasoning effort must request encrypted_content: {req1}"
+    );
+
+    let py_args = json!({
+        "summary": "计算 12+30",
+        "allow_workbook_writes": false,
+        "code": "total = 12 + 30\nprint('SUM=', total)\ntotal"
+    })
+    .to_string();
+    respond_responses_sse(
+        stream1,
+        &[
+            (
+                "response.created",
+                json!({"type": "response.created", "response": {"id": "resp_tl_1"}}),
+            ),
+            (
+                "response.reasoning_summary_text.delta",
+                json!({"type": "response.reasoning_summary_text.delta", "delta": "第一轮思考：先在沙箱运行 Python 验算 12+30。"}),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "type": "reasoning",
+                        "id": "rs_tl_1",
+                        "summary": [{"type": "summary_text", "text": "第一轮思考：先在沙箱运行 Python 验算 12+30。"}],
+                        "encrypted_content": "enc_tl_r1"
+                    }
+                }),
+            ),
+            (
+                "response.output_text.delta",
+                json!({"type": "response.output_text.delta", "delta": "我先运行 Python 沙箱核算结果。"}),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 1,
+                    "item": {
+                        "type": "function_call",
+                        "id": "fc_tl_py",
+                        "call_id": "call_tl_py",
+                        "name": "run_python",
+                        "arguments": py_args
+                    }
+                }),
+            ),
+            (
+                "response.completed",
+                json!({"type": "response.completed", "response": {"id": "resp_tl_1"}}),
+            ),
+        ],
+    );
+
+    chat.poll_until(|app| app.ai.pending_approval.is_some());
+    assert_eq!(
+        chat.app.ai.pending_approval.as_ref().unwrap().tool_name,
+        "run_python"
+    );
+    // Approve `run_python` and queue a mid-turn steer right after.
+    chat.app
+        .resolve_ai_approval(ApprovalDecision::Approve, &chat.ctx);
+    chat.app
+        .steer_ai_turn("加载账表核销技能后再决定写入位置".into());
+
+    // Round 2: Model sees Python stdout (`SUM= 42`) + Steer, then calls `load_skill` + `set_cells`.
+    let (stream2, path2, req2) = chat.request_no_auto_confirm();
+    assert_eq!(path2, "/v1/responses");
+    let req2_str = req2.to_string();
+    assert!(req2_str.contains("SUM= 42"), "missing python stdout in req2: {req2_str}");
+    assert!(
+        req2_str.contains("加载账表核销技能后再决定写入位置"),
+        "missing steer text in req2: {req2_str}"
+    );
+
+    let skill_args = json!({"skill_id": "ledger_reconcile"}).to_string();
+    let set_args = json!({"edits": [{"cell": "A1", "value": 42}]}).to_string();
+    respond_responses_sse(
+        stream2,
+        &[
+            (
+                "response.created",
+                json!({"type": "response.created", "response": {"id": "resp_tl_2"}}),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "type": "function_call",
+                        "id": "fc_tl_skill",
+                        "call_id": "call_tl_skill",
+                        "name": "load_skill",
+                        "arguments": skill_args
+                    }
+                }),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 1,
+                    "item": {
+                        "type": "function_call",
+                        "id": "fc_tl_deny",
+                        "call_id": "call_tl_deny",
+                        "name": "set_cells",
+                        "arguments": set_args
+                    }
+                }),
+            ),
+            (
+                "response.completed",
+                json!({"type": "response.completed", "response": {"id": "resp_tl_2"}}),
+            ),
+        ],
+    );
+
+    // `load_skill` auto-runs (read-only); `set_cells` pauses for approval -> Deny with reason!
+    chat.poll_until(|app| app.ai.pending_approval.is_some());
+    assert_eq!(
+        chat.app.ai.pending_approval.as_ref().unwrap().tool_name,
+        "set_cells"
+    );
+    chat.app.resolve_ai_approval(
+        ApprovalDecision::Deny {
+            reason: "不要写入 A1，只汇报计算结果".into(),
+        },
+        &chat.ctx,
+    );
+    assert!(chat.app.ai.busy, "denying approval must keep turn active");
+
+    // Round 3: Trigger reactive context overflow -> `/v1/responses/compact` -> `Compacted` node!
+    let (mut stream3, path3, req3) = chat.request_no_auto_confirm();
+    assert_eq!(path3, "/v1/responses");
+    assert!(
+        req3.to_string().contains("不要写入 A1，只汇报计算结果"),
+        "denial reason must be fed back to model: {req3}"
+    );
+    let overflow_body = r#"{"error":{"message":"maximum context length exceeded"}}"#;
+    write!(
+        stream3,
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        overflow_body.len(),
+        overflow_body
+    )
+    .unwrap();
+
+    let (mut compact_stream, compact_path, _compact_req) = chat.request_no_auto_confirm();
+    assert_eq!(compact_path, "/v1/responses/compact");
+    let compact_payload = json!({
+        "id": "resp_tl_cmp",
+        "object": "response.compaction",
+        "output": [
+            {
+                "type": "compaction",
+                "summary": "已压缩前期计算与拒绝反馈上下文，保留结果 42",
+                "encrypted_content": "cmp_enc_tl_1"
+            }
+        ],
+        "usage": {
+            "input_tokens": 900,
+            "output_tokens": 60,
+            "total_tokens": 960
+        }
+    })
+    .to_string();
+    write!(
+        compact_stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        compact_payload.len(),
+        compact_payload
+    )
+    .unwrap();
+
+    // Round 4: Post-compaction retry streams Round 2 reasoning + final answer.
+    let (stream4, path4, req4) = chat.request_no_auto_confirm();
+    assert_eq!(path4, "/v1/responses");
+    assert_eq!(req4["reasoning"]["effort"], "high", "{req4}");
+    respond_responses_sse(
+        stream4,
+        &[
+            (
+                "response.created",
+                json!({"type": "response.created", "response": {"id": "resp_tl_4"}}),
+            ),
+            (
+                "response.reasoning_summary_text.delta",
+                json!({"type": "response.reasoning_summary_text.delta", "delta": "第二轮思考：已遵守拒绝反馈，仅回报 12+30=42。"}),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "type": "reasoning",
+                        "id": "rs_tl_2",
+                        "summary": [{"type": "summary_text", "text": "第二轮思考：已遵守拒绝反馈，仅回报 12+30=42。"}],
+                        "encrypted_content": "enc_tl_r2"
+                    }
+                }),
+            ),
+            (
+                "response.output_text.delta",
+                json!({"type": "response.output_text.delta", "delta": "验算结果 12 + 30 = 42，已按要求未写入 A1。"}),
+            ),
+            (
+                "response.completed",
+                json!({"type": "response.completed", "response": {"id": "resp_tl_4"}}),
+            ),
+        ],
+    );
+
+    chat.poll_until(|app| !app.ai.busy);
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Empty);
+
+    let last = chat.app.ai.messages.last().expect("assistant message");
+    assert!(last.error.is_none(), "unexpected error: {:?}", last.error);
+    assert_eq!(last.content, "验算结果 12 + 30 = 42，已按要求未写入 A1。");
+
+    let tl = &last.timeline;
+    let idx_r1 = tl
+        .iter()
+        .position(|e| {
+            !e.expanded
+                && matches!(
+                    &e.kind,
+                    AiTimelineKind::Reasoning {
+                        round: 1,
+                        live: false,
+                        text,
+                        ..
+                    } if text.contains("第一轮思考")
+                )
+        })
+        .unwrap_or_else(|| panic!("missing auto-collapsed Reasoning round 1: {tl:#?}"));
+    let idx_note = tl
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::AssistantNote { text, .. } if text.contains("先运行 Python 沙箱")
+            )
+        })
+        .unwrap_or_else(|| panic!("missing AssistantNote: {tl:#?}"));
+    let idx_py = tl
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::ToolCall {
+                    tool_name,
+                    status: AiTimelineToolStatus::Ok,
+                    python_code: Some(code),
+                    output_detail,
+                    ..
+                } if tool_name == "run_python"
+                    && code.contains("total = 12 + 30")
+                    && output_detail.contains("SUM= 42")
+            )
+        })
+        .unwrap_or_else(|| panic!("missing completed run_python ToolCall: {tl:#?}"));
+    let idx_steer = tl
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::Steer { text, .. } if text.contains("加载账表核销技能后再决定写入位置")
+            )
+        })
+        .unwrap_or_else(|| panic!("missing Steer node: {tl:#?}"));
+    let idx_skill = tl
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::SkillLoaded {
+                    skill_id,
+                    skill_name,
+                    ..
+                } if skill_id == "ledger_reconcile" && !skill_name.is_empty()
+            )
+        })
+        .unwrap_or_else(|| panic!("missing SkillLoaded node: {tl:#?}"));
+    let idx_denied = tl
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::ApprovalDenied {
+                    tool_name,
+                    reason,
+                    ..
+                } if tool_name == "set_cells" && reason.contains("不要写入 A1")
+            )
+        })
+        .unwrap_or_else(|| panic!("missing ApprovalDenied node: {tl:#?}"));
+    let idx_compact = tl
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::Compacted {
+                    mode_label,
+                    summary_preview: Some(prev),
+                    ..
+                } if mode_label == "远端压缩" && prev.contains("已压缩前期计算与拒绝反馈上下文")
+            )
+        })
+        .unwrap_or_else(|| panic!("missing Compacted node: {tl:#?}"));
+    let idx_r2 = tl
+        .iter()
+        .position(|e| {
+            !e.expanded
+                && matches!(
+                    &e.kind,
+                    AiTimelineKind::Reasoning {
+                        round: 2,
+                        live: false,
+                        text,
+                        ..
+                    } if text.contains("第二轮思考")
+                )
+        })
+        .unwrap_or_else(|| panic!("missing auto-collapsed Reasoning round 2: {tl:#?}"));
+
+    assert!(
+        idx_r1 < idx_note
+            && idx_note < idx_py
+            && idx_py < idx_steer
+            && idx_steer < idx_skill
+            && idx_skill < idx_denied
+            && idx_denied < idx_compact
+            && idx_compact < idx_r2,
+        "timeline nodes out of chronological order: r1={idx_r1}, note={idx_note}, py={idx_py}, steer={idx_steer}, skill={idx_skill}, denied={idx_denied}, compact={idx_compact}, r2={idx_r2}\n{tl:#?}"
+    );
+
+    // Rollout resume reconstructs final answer and post-compaction timeline nodes cleanly.
+    let rollouts = chat.app.list_ai_rollouts();
+    assert!(!rollouts.is_empty(), "expected persisted rollout file");
+    chat.app.new_ai_chat();
+    chat.app.resume_ai_rollout(&rollouts[0]).unwrap();
+    let resumed_assistant = chat
+        .app
+        .ai
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == AiRole::Assistant)
+        .expect("resumed assistant message");
+    assert_eq!(
+        resumed_assistant.content,
+        "验算结果 12 + 30 = 42，已按要求未写入 A1。"
+    );
+    let resumed_cmp_idx = resumed_assistant
+        .timeline
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::Compacted {
+                    mode_label,
+                    summary_preview: Some(prev),
+                    ..
+                } if mode_label == "远端压缩" && prev.contains("已压缩前期计算与拒绝反馈上下文")
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "resumed timeline must restore leading CompactionSummary as Compacted node: {:#?}",
+                resumed_assistant.timeline
+            )
+        });
+    let resumed_r2_idx = resumed_assistant
+        .timeline
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::Reasoning { text, live: false, .. } if text.contains("第二轮思考")
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "resumed timeline should restore Reasoning item: {:#?}",
+                resumed_assistant.timeline
+            )
+        });
+    assert!(
+        resumed_cmp_idx < resumed_r2_idx,
+        "restored Compacted node ({resumed_cmp_idx}) must precede post-compaction Reasoning ({resumed_r2_idx})"
+    );
 }

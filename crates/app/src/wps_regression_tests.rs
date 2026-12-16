@@ -739,6 +739,7 @@ fn ai_config_defaults_and_roundtrip() {
         confirm_blank_writes: true,
         execution_mode: ai_agent::AiExecutionMode::Confirm,
         allow_unframed_text: true,
+        ..Default::default()
     };
     custom.save_to(&file);
     let loaded = ai_agent::AiConfig::load_from(&file);
@@ -2793,6 +2794,7 @@ fn audit_fixes_ai_config_dpapi_redaction_and_html_rowspan_paste() {
         execution_mode: ai_agent::AiExecutionMode::Confirm,
         native_tools: true,
         allow_unframed_text: false,
+        ..Default::default()
     };
     cfg.try_save_to(&cfg_path).expect("atomic save must succeed");
     let raw_disk = std::fs::read_to_string(&cfg_path).unwrap();
@@ -3991,6 +3993,7 @@ fn comments_phase2_ai_agent_inspect_and_manage_comments_with_confirmation_and_un
         reasoning: String::new(),
         reasoning_open: false,
         tool_logs: Vec::new(),
+        timeline: Vec::new(),
         error: None,
         undo_ids: Vec::new(),
         exported_files: Vec::new(),

@@ -1,0 +1,2256 @@
+//! Built-in `MontyBackend` (wrapping CELLAN's subprocess-isolated `ai_sandbox`),
+//! `InternalizedSliceRunner` (adaptive multi-slice execution without LLM-side
+//! `batch_id`/`batch_index` boilerplate), and `CompositeCodeBackend` router.
+//!
+//! Owned by Wave-2 worker `sandbox-mcp`.
+//!
+//! Design invariants:
+//! - Reuses `crate::ai_sandbox::{SandboxSession, preflight, WorkbookBridge,
+//!   StagedWorkbookPatch, fs_guard}` directly without duplicating sandbox internals.
+//! - Zero `SheetApp`, `&mut Workbook`, `&mut Sheet`, `&mut UndoStack`, or `&mut Net`
+//!   coupling; all workbook reads use immutable snapshots and all writes return
+//!   atomic [`StagedSandboxPatchBox`] values committed via [`WorkbookHostPort`].
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use ruff_python_ast::Stmt;
+use serde_json::{Value as JsonValue, json};
+use sheetcore::model::Workbook;
+
+use crate::ai_sandbox::fs_guard::{
+    CreatedOutputFile, OutputDirSpec, ReadOnlyMounts, mount_specs_from_paths, path_is_within,
+};
+use crate::ai_sandbox::host_ops::{HostBridgeStats, StagedWorkbookPatch, WorkbookBridge};
+use crate::ai_sandbox::protocol::{
+    DEFAULT_HOST_FUNCTIONS, HostRequest, HostResponse, MountSpec, SandboxLimits, SandboxProgress,
+};
+use crate::ai_sandbox::{
+    SandboxCancel, SandboxConfig, SandboxError, SandboxHost, SandboxResult, SandboxSession,
+    TimeoutKind, preflight as sandbox_preflight, run_sandbox_subprocess,
+    runtime as sandbox_runtime,
+};
+
+use super::os_python::OsPythonBackend;
+use super::patch::CollabDeliveryStatus;
+use super::protocol::{AttachmentRef, ExportedFileRecord, WorkbookRevision};
+use super::traits::{
+    CancelToken, CodeExecOutcome, CodeExecRequest, CodeExecutionBackend, SandboxBackendKind,
+    SandboxProgressEvent, SandboxSnapshot, SliceMode, SliceSpec, StagedSandboxPatchBox,
+    WorkbookHostPort,
+};
+
+const MAX_STANDALONE_CODE_BYTES: usize = 256 * 1024;
+const MAX_SLICE_CODE_BYTES: usize = 255 * 1024;
+const MAX_SLICE_TOTAL_ITEMS: usize = 1_000_000;
+const MAX_SLICE_BATCH_SIZE: usize = 10_000;
+const MAX_SLICE_IMAGE_BATCH_SIZE: usize = 500;
+const MAX_SLICE_BATCHES_LIMIT: usize = 5_000;
+const MAX_SLICE_BYTES_PER_ITEM: usize = 128 * 1024 * 1024;
+const SLICE_IMAGE_BUDGET_CAP_BYTES: usize = 112 * 1024 * 1024;
+const SLICE_ADAPTIVE_IMAGE_SOFT_BYTES: usize = 100 * 1024 * 1024;
+const SLICE_ADAPTIVE_IMAGE_TARGET_BYTES: usize = 96 * 1024 * 1024;
+const MAX_SLICE_CONSECUTIVE_RETRIES: usize = 4;
+const MAX_SLICE_FAILURE_SAMPLES: usize = 6;
+
+const MUTATING_WORKBOOK_HOST_FNS: &[&str] = &[
+    "wb_set_cell",
+    "wb_set_cells",
+    "wb_set_row_height",
+    "wb_set_col_width",
+    "wb_manage_sheet",
+    "wb_insert_image",
+    "wb_insert_images",
+];
+
+const DISK_EXPORT_HOST_FNS: &[&str] = &[
+    "export_new_xlsx",
+    "export_filtered_xlsx",
+    "export_sheet_image",
+];
+
+// ============================================================================
+// Shared Sandbox Bridge Helpers (reused by MontyBackend & OsPythonBackend)
+// ============================================================================
+
+/// Extracts an immutable `&Workbook` from a type-erased [`SandboxSnapshot`].
+///
+/// Accepts direct `Workbook`, `Arc<Workbook>`, or `Box<Workbook>` payloads so
+/// host implementations have flexibility while keeping `ai_runtime` strictly
+/// read-only with respect to live workbooks.
+pub(super) fn workbook_from_snapshot(snap: &SandboxSnapshot) -> Result<&Workbook, String> {
+    if let Some(wb) = snap.downcast_ref::<Workbook>() {
+        return Ok(wb);
+    }
+    if let Some(wb) = snap.downcast_ref::<Arc<Workbook>>() {
+        return Ok(wb.as_ref());
+    }
+    if let Some(wb) = snap.downcast_ref::<Box<Workbook>>() {
+        return Ok(wb.as_ref());
+    }
+    Err("沙箱工作簿快照载荷类型不匹配（预期 sheetcore::model::Workbook）".to_owned())
+}
+
+/// Converts [`AttachmentRef`] mounts into [`MountSpec`] entries for `ai_sandbox`.
+pub(super) fn mount_specs_from_attachments(attachments: &[AttachmentRef]) -> Vec<MountSpec> {
+    if attachments.is_empty() {
+        return Vec::new();
+    }
+    let all_named = attachments
+        .iter()
+        .all(|a| !a.virtual_path.trim().is_empty());
+    if all_named {
+        return attachments
+            .iter()
+            .map(|a| MountSpec {
+                virtual_path: a.virtual_path.trim().to_owned(),
+                host_path: a.host_path.clone(),
+            })
+            .collect();
+    }
+    let host_paths: Vec<PathBuf> = attachments.iter().map(|a| a.host_path.clone()).collect();
+    let generated = mount_specs_from_paths(&host_paths);
+    attachments
+        .iter()
+        .zip(generated)
+        .map(|(att, fallback)| MountSpec {
+            virtual_path: if att.virtual_path.trim().is_empty() {
+                fallback.virtual_path
+            } else {
+                att.virtual_path.trim().to_owned()
+            },
+            host_path: att.host_path.clone(),
+        })
+        .collect()
+}
+
+/// Converts [`CreatedOutputFile`] records from `fs_guard` into [`ExportedFileRecord`]s.
+pub(super) fn exported_records_from_created(
+    output_root: Option<&Path>,
+    created: &[CreatedOutputFile],
+) -> Vec<ExportedFileRecord> {
+    created
+        .iter()
+        .map(|item| {
+            let mut host_path = output_root.map(Path::to_path_buf).unwrap_or_default();
+            for segment in item.relative_path.split('/') {
+                if !segment.is_empty() {
+                    host_path.push(segment);
+                }
+            }
+            let display_name = item
+                .relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&item.relative_path)
+                .to_owned();
+            ExportedFileRecord {
+                host_path,
+                display_name,
+                virtual_path: item.virtual_path.clone(),
+                bytes_written: item.bytes_written,
+            }
+        })
+        .collect()
+}
+
+/// Wraps a non-empty [`StagedWorkbookPatch`] inside [`StagedSandboxPatchBox`].
+pub(super) fn box_staged_patch(patch: StagedWorkbookPatch) -> Option<StagedSandboxPatchBox> {
+    if patch.is_empty() {
+        return None;
+    }
+    let summary_lines = patch.summary_lines();
+    let requires_room_receipt = patch.requires_room_receipt();
+    Some(StagedSandboxPatchBox::new(
+        summary_lines,
+        requires_room_receipt,
+        patch,
+    ))
+}
+
+/// Bridges `ai_runtime::CancelToken` to `ai_sandbox::SandboxCancel` without
+/// clearing unrelated interrupts on a shared turn token.
+pub(super) fn link_sandbox_cancel(cancel: &CancelToken) -> SandboxCancel {
+    let sbx_cancel = SandboxCancel::new();
+    if cancel.is_cancelled() {
+        sbx_cancel.cancel();
+    } else {
+        let forwarded = sbx_cancel.clone();
+        cancel.register_interrupt(move || forwarded.cancel());
+    }
+    sbx_cancel
+}
+
+/// Builds a [`SandboxLimits`] honoring optional per-request timeout & memory overrides.
+pub(super) fn build_sandbox_limits(req: &CodeExecRequest) -> SandboxLimits {
+    let mut limits = SandboxLimits::default();
+    if let Some(timeout_ms) = req.timeout_ms
+        && timeout_ms > 0
+    {
+        let clamped = timeout_ms.max(100);
+        limits.wall_timeout_ms = clamped;
+        limits.max_feed_duration_ms = limits.max_feed_duration_ms.min(clamped);
+        if limits.idle_timeout_ms > clamped {
+            limits.idle_timeout_ms = clamped;
+        }
+        if limits.max_turn_duration_ms > clamped {
+            limits.max_turn_duration_ms = clamped;
+        }
+    }
+    if let Some(max_mem) = req.max_memory_bytes
+        && max_mem > 0
+    {
+        limits.max_process_memory_bytes = max_mem;
+        if limits.max_memory_bytes > max_mem {
+            limits.max_memory_bytes = max_mem;
+        }
+    }
+    limits
+}
+
+/// Classifies whether a script error string came from CELLAN's image count/bytes budget.
+pub(super) fn is_image_limit_error(message: &str) -> bool {
+    message.contains("IMAGE_COUNT_LIMIT") || message.contains("IMAGE_BYTES_LIMIT")
+}
+
+/// Scrubs all mounted host paths recursively inside a JSON value.
+pub(super) fn sanitize_json_with_mounts(val: &mut JsonValue, mounts: &ReadOnlyMounts) {
+    if !mounts.has_scrub_prefixes() {
+        return;
+    }
+    match val {
+        JsonValue::String(s) => {
+            mounts.sanitize_str_in_place(s);
+        }
+        JsonValue::Array(items) => {
+            for item in items.iter_mut() {
+                sanitize_json_with_mounts(item, mounts);
+            }
+        }
+        JsonValue::Object(map) => {
+            if map.keys().any(|k| mounts.needs_sanitize(k)) {
+                let old_map = std::mem::take(map);
+                for (mut k, mut v) in old_map {
+                    mounts.sanitize_str_in_place(&mut k);
+                    sanitize_json_with_mounts(&mut v, mounts);
+                    map.insert(k, v);
+                }
+            } else {
+                for v in map.values_mut() {
+                    sanitize_json_with_mounts(v, mounts);
+                }
+            }
+        }
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
+    }
+}
+
+/// Wraps [`WorkbookBridge`] to enforce per-request `allow_workbook_writes` and
+/// `allow_disk_exports` policies and emit live [`SandboxProgressEvent`] updates.
+pub(super) struct GuardedSandboxHost<'a> {
+    bridge: WorkbookBridge,
+    allow_workbook_writes: bool,
+    allow_disk_exports: bool,
+    progress: Arc<SandboxProgress>,
+    label: String,
+    slice_completed: Option<usize>,
+    slice_total: Option<usize>,
+    on_progress: &'a mut dyn FnMut(SandboxProgressEvent),
+}
+
+impl<'a> GuardedSandboxHost<'a> {
+    pub(super) fn new(
+        bridge: WorkbookBridge,
+        allow_workbook_writes: bool,
+        allow_disk_exports: bool,
+        progress: Arc<SandboxProgress>,
+        label: impl Into<String>,
+        slice_completed: Option<usize>,
+        slice_total: Option<usize>,
+        on_progress: &'a mut dyn FnMut(SandboxProgressEvent),
+    ) -> Self {
+        Self {
+            bridge,
+            allow_workbook_writes,
+            allow_disk_exports,
+            progress,
+            label: label.into(),
+            slice_completed,
+            slice_total,
+            on_progress,
+        }
+    }
+
+    pub(super) fn bridge(&self) -> &WorkbookBridge {
+        &self.bridge
+    }
+
+    pub(super) fn into_bridge(self) -> WorkbookBridge {
+        self.bridge
+    }
+
+    fn emit_progress(&mut self) {
+        let snap = self.progress.snapshot();
+        (self.on_progress)(SandboxProgressEvent {
+            elapsed_ms: snap.elapsed_ms,
+            cells_written: snap.cells_written,
+            images_inserted: snap.images_inserted,
+            files_exported: snap.files_exported,
+            host_calls: snap.host_calls,
+            slice_completed: self.slice_completed,
+            slice_total: self.slice_total,
+            label: self.label.clone(),
+        });
+    }
+}
+
+impl SandboxHost for GuardedSandboxHost<'_> {
+    fn exported_functions(&self) -> Vec<String> {
+        DEFAULT_HOST_FUNCTIONS
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect()
+    }
+
+    fn handle_call(&mut self, req: HostRequest) -> HostResponse {
+        if !self.allow_workbook_writes && MUTATING_WORKBOOK_HOST_FNS.contains(&req.name.as_str()) {
+            return HostResponse::permission_error(format!(
+                "当前执行处于只读模式，禁止调用工作簿写入函数 '{}'",
+                req.name
+            ));
+        }
+        if !self.allow_disk_exports && DISK_EXPORT_HOST_FNS.contains(&req.name.as_str()) {
+            return HostResponse::permission_error(format!(
+                "当前执行未授权磁盘导出，禁止调用导出函数 '{}'",
+                req.name
+            ));
+        }
+        let resp = self.bridge.handle_call(req);
+        self.emit_progress();
+        resp
+    }
+}
+
+/// Fast in-process syntax & import preflight without spawning a subprocess.
+fn standalone_monty_preflight(code: &str) -> Result<(), String> {
+    if code.trim().is_empty() || code.len() > MAX_STANDALONE_CODE_BYTES {
+        return Err("请提供非空且不超过 256 KiB 的脚本".to_owned());
+    }
+    sandbox_runtime::compile_check(code)?;
+    let parsed = ruff_python_parser::parse_module(code).map_err(|e| e.to_string())?;
+    for stmt in &parsed.syntax().body {
+        match stmt {
+            Stmt::Import(imp) => {
+                for alias in &imp.names {
+                    let mod_name = alias.name.as_str();
+                    if sandbox_runtime::module_supported(mod_name) == Some(false) {
+                        return Err(format!("ModuleNotFoundError: No module named '{mod_name}'"));
+                    }
+                }
+            }
+            Stmt::ImportFrom(imp) => {
+                if imp.level == 0
+                    && let Some(module) = &imp.module
+                {
+                    let mod_name = module.as_str();
+                    if sandbox_runtime::module_supported(mod_name) == Some(false) {
+                        return Err(format!("ModuleNotFoundError: No module named '{mod_name}'"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Internalized Batch/Slice Runner
+// ============================================================================
+
+/// Validated view of a [`SliceSpec`] with normalized unit label and cap.
+#[derive(Clone, Debug)]
+pub struct ValidatedSliceSpec {
+    pub spec: SliceSpec,
+    pub cap: usize,
+    pub unit_label: &'static str,
+}
+
+impl ValidatedSliceSpec {
+    /// Validates a [`SliceSpec`] against code references, bounds, and mount/output rules.
+    pub fn validate(
+        spec: &SliceSpec,
+        code: &str,
+        mounts: &[AttachmentRef],
+        output_dir: Option<&Path>,
+        allow_disk_exports: bool,
+    ) -> Result<Self, String> {
+        if !(1..=MAX_SLICE_TOTAL_ITEMS).contains(&spec.total)
+            || !(1..=MAX_SLICE_BATCH_SIZE).contains(&spec.batch_size)
+            || spec.bytes_per_item > MAX_SLICE_BYTES_PER_ITEM
+            || !matches!(
+                spec.unit.as_deref(),
+                None | Some("items" | "files" | "images" | "rows")
+            )
+        {
+            return Err(
+                "分批参数无效：总数须在 1..=1,000,000，每批 1..=10,000，单位仅支持 items/files/images/rows"
+                    .to_owned(),
+            );
+        }
+        let base_cap = if spec.unit.as_deref() == Some("images") {
+            spec.batch_size.min(MAX_SLICE_IMAGE_BATCH_SIZE)
+        } else {
+            spec.batch_size
+        };
+        let cap = base_cap.min(
+            (SLICE_IMAGE_BUDGET_CAP_BYTES / spec.bytes_per_item.max(1)).max(1),
+        );
+        if spec.total.div_ceil(cap) > MAX_SLICE_BATCHES_LIMIT {
+            return Err(format!(
+                "预计批次数超过上限（最多 {MAX_SLICE_BATCHES_LIMIT} 批），请增大 batch_size 或拆分任务"
+            ));
+        }
+        if code.trim().is_empty() || code.len() > MAX_SLICE_CODE_BYTES {
+            return Err("分批脚本须非空且不超过 255 KiB".to_owned());
+        }
+        if !code_references_ident(code, "batch_start") || !code_references_ident(code, "batch_end")
+        {
+            return Err("分批脚本须使用内置变量 batch_start 和 batch_end 指定当前切片区间".to_owned());
+        }
+        if spec.mode == SliceMode::Export {
+            if !allow_disk_exports {
+                return Err("导出模式的分批任务需要授权磁盘导出".to_owned());
+            }
+            let Some(out) = output_dir else {
+                return Err("导出模式的分批任务必须指定输出目录".to_owned());
+            };
+            if mounts
+                .iter()
+                .any(|m| m.is_dir && path_is_within(out, &m.host_path))
+            {
+                return Err("分批导出目录不能位于只读输入目录内部，请选择独立输出目录".to_owned());
+            }
+        }
+        let unit_label = match spec.unit.as_deref() {
+            Some("files") => "个文件",
+            Some("rows") => "行",
+            Some("images") => "张图片",
+            _ => "项",
+        };
+        Ok(Self {
+            spec: spec.clone(),
+            cap,
+            unit_label,
+        })
+    }
+}
+
+fn code_references_ident(code: &str, ident: &str) -> bool {
+    code.lines().any(|line| {
+        line.split('#')
+            .next()
+            .unwrap_or("")
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|tok| tok == ident)
+    })
+}
+
+/// Adaptive batch sizing rule mirroring CELLAN's proven memory/latency/image budget guards.
+#[must_use]
+pub fn compute_next_slice_size(
+    cap: usize,
+    current_chunk: usize,
+    elapsed_ms: u64,
+    peak_memory_bytes: usize,
+    image_payload_bytes: usize,
+    memory_limit_bytes: usize,
+) -> usize {
+    let mut next = if elapsed_ms > 4_000
+        || (memory_limit_bytes > 0 && peak_memory_bytes > memory_limit_bytes / 4 * 3)
+        || image_payload_bytes > SLICE_ADAPTIVE_IMAGE_SOFT_BYTES
+    {
+        current_chunk / 2
+    } else if elapsed_ms < 1_500
+        && (peak_memory_bytes == 0
+            || memory_limit_bytes == 0
+            || peak_memory_bytes < memory_limit_bytes / 2)
+    {
+        current_chunk.saturating_add(current_chunk.div_ceil(4))
+    } else {
+        current_chunk
+    };
+    if image_payload_bytes > 0 {
+        let by_image = SLICE_ADAPTIVE_IMAGE_TARGET_BYTES
+            .saturating_mul(current_chunk)
+            / image_payload_bytes;
+        next = next.min(by_image);
+    }
+    next.clamp(1, cap.max(1))
+}
+
+/// Result returned by a single slice invocation before per-slice commit.
+#[derive(Debug)]
+pub struct SliceAttemptOutcome {
+    pub exec: CodeExecOutcome,
+    pub snapshot_revision: Option<WorkbookRevision>,
+    pub peak_memory_bytes: usize,
+    pub image_payload_bytes: usize,
+    pub cells_written: usize,
+    pub images_inserted: usize,
+    pub host_calls: usize,
+}
+
+/// Internalized multi-slice runner that handles `[batch_start, batch_end)` injection,
+/// adaptive batch sizing, zero-side-effect retry on pressure (OOM/timeout/image budget),
+/// per-slice transactional workbook commit via [`WorkbookHostPort`], cooperative
+/// cancellation, progress reporting, and partial-effect tracking.
+pub struct InternalizedSliceRunner;
+
+impl InternalizedSliceRunner {
+    /// Executes all slices of `req` sequentially using `run_slice` for each concrete
+    /// `[batch_start, batch_end)` attempt.
+    pub fn execute<F>(
+        req: &CodeExecRequest,
+        spec: &SliceSpec,
+        host: &dyn WorkbookHostPort,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(SandboxProgressEvent),
+        mut run_slice: F,
+    ) -> Result<CodeExecOutcome, String>
+    where
+        F: FnMut(
+            CodeExecRequest,
+            usize,
+            usize,
+            &mut dyn FnMut(SandboxProgressEvent),
+        ) -> Result<SliceAttemptOutcome, String>,
+    {
+        let validated = ValidatedSliceSpec::validate(
+            spec,
+            &req.code,
+            &req.mounts,
+            req.output_dir.as_deref(),
+            req.allow_disk_exports,
+        )?;
+        let started = Instant::now();
+        let memory_limit = req
+            .max_memory_bytes
+            .unwrap_or_else(|| SandboxLimits::default().max_process_memory_bytes);
+
+        let mut cursor = 0usize;
+        let mut next_batch_size = validated.cap;
+        let mut batches_completed = 0usize;
+        let mut failed_attempts = 0usize;
+        let mut consecutive_retries = 0usize;
+        let mut adaptive_shrinks = 0usize;
+        let mut peak_seen = 0usize;
+        let mut total_cells = 0usize;
+        let mut total_images = 0usize;
+        let mut total_row_heights = 0usize;
+        let mut total_col_widths = 0usize;
+        let mut total_sheets_created = 0usize;
+        let mut total_sheets_renamed = 0usize;
+        let mut total_files_read = 0usize;
+        let mut total_host_calls = 0usize;
+        let mut total_host_elapsed_ms = 0u64;
+        let mut committed_undo_ids: Vec<u64> = Vec::new();
+        let mut all_exports: Vec<ExportedFileRecord> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        let mut last_value = JsonValue::Null;
+        let mut combined_stdout = String::new();
+        let mut last_error: Option<String> = None;
+        let mut last_error_code: Option<String> = None;
+        let mut last_steering: Option<String> = None;
+        let mut last_business_check: Option<JsonValue> = None;
+        let mut last_ledger_check: Option<JsonValue> = None;
+        let mut last_combine_check: Option<JsonValue> = None;
+        let mut last_file_check: Option<JsonValue> = None;
+        let mut last_list_files_warning: Option<String> = None;
+        let mut check_partial_effects = false;
+        let mut uncertain_export = false;
+
+        let mut push_failure = |msg: String| {
+            failed_attempts += 1;
+            if failures.len() >= MAX_SLICE_FAILURE_SAMPLES {
+                failures.remove(0);
+            }
+            failures.push(truncate_chars(&msg, 320));
+        };
+
+        while cursor < validated.spec.total {
+            if cancel.is_cancelled() {
+                last_error_code = Some("cancelled".to_owned());
+                last_error = Some("分批执行已取消".to_owned());
+                last_steering = Some("任务已按请求停止，请核对已完成区间后再决定是否继续。".to_owned());
+                check_partial_effects = cursor > 0 || !all_exports.is_empty();
+                break;
+            }
+            if batches_completed >= MAX_SLICE_BATCHES_LIMIT {
+                last_error_code = Some("batch_limit".to_owned());
+                last_error = Some(format!(
+                    "实际执行已达到 {MAX_SLICE_BATCHES_LIMIT} 批上限，请核对已完成区间并拆分任务"
+                ));
+                check_partial_effects = true;
+                break;
+            }
+
+            let end = (cursor.saturating_add(next_batch_size)).min(validated.spec.total);
+            let chunk = end - cursor;
+            let batch_num = batches_completed + 1;
+            let slice_label = format!(
+                "分批执行第 {} 批 ({}–{} / {}{})",
+                batch_num,
+                cursor + 1,
+                end,
+                validated.spec.total,
+                validated.unit_label
+            );
+
+            on_progress(SandboxProgressEvent {
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                cells_written: total_cells,
+                images_inserted: total_images,
+                files_exported: all_exports.len(),
+                host_calls: total_host_calls,
+                slice_completed: Some(cursor),
+                slice_total: Some(validated.spec.total),
+                label: slice_label.clone(),
+            });
+
+            let injected_code = format!(
+                "batch_start = {cursor}\nbatch_end = {end}\n{}",
+                req.code
+            );
+            let slice_req = CodeExecRequest {
+                code: injected_code,
+                summary: format!("{} · {}", slice_label, req.summary),
+                backend: req.backend,
+                mounts: req.mounts.clone(),
+                output_dir: if validated.spec.mode == SliceMode::Export {
+                    req.output_dir.clone()
+                } else {
+                    None
+                },
+                slice: None,
+                warm_session: false,
+                allow_workbook_writes: validated.spec.mode == SliceMode::Workbook
+                    && req.allow_workbook_writes,
+                allow_disk_exports: validated.spec.mode == SliceMode::Export
+                    && req.allow_disk_exports,
+                timeout_ms: req.timeout_ms,
+                max_memory_bytes: req.max_memory_bytes,
+            };
+
+            let mut slice_progress = |ev: SandboxProgressEvent| {
+                on_progress(SandboxProgressEvent {
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    cells_written: total_cells.saturating_add(ev.cells_written),
+                    images_inserted: total_images.saturating_add(ev.images_inserted),
+                    files_exported: all_exports.len().saturating_add(ev.files_exported),
+                    host_calls: total_host_calls.saturating_add(ev.host_calls),
+                    slice_completed: Some(cursor),
+                    slice_total: Some(validated.spec.total),
+                    label: slice_label.clone(),
+                });
+            };
+
+            let mut attempt = match run_slice(slice_req, cursor, end, &mut slice_progress) {
+                Ok(a) => a,
+                Err(infra_err) => {
+                    push_failure(format!("第 {batch_num} 批（{}–{}）{infra_err}", cursor + 1, end));
+                    last_error = Some(infra_err);
+                    last_error_code = Some("worker_failed".to_owned());
+                    check_partial_effects = cursor > 0 || !all_exports.is_empty();
+                    break;
+                }
+            };
+
+            total_host_calls = total_host_calls.saturating_add(attempt.host_calls);
+            total_host_elapsed_ms =
+                total_host_elapsed_ms.saturating_add(attempt.exec.host_elapsed_ms);
+            peak_seen = peak_seen.max(attempt.peak_memory_bytes);
+            if !attempt.exec.stdout.is_empty() {
+                append_bounded_stdout(&mut combined_stdout, &attempt.exec.stdout, 32 * 1024);
+            }
+
+            let file_check_mismatch = attempt
+                .exec
+                .extra_metadata
+                .get("file_verification")
+                .or_else(|| attempt.exec.extra_metadata.get("file_check"))
+                .and_then(|v| v.get("matched"))
+                .and_then(JsonValue::as_bool)
+                == Some(false);
+
+            if let Some(v) = attempt.exec.extra_metadata.get("business_check")
+                && !v.is_null()
+            {
+                last_business_check = Some(v.clone());
+            }
+            if let Some(v) = attempt.exec.extra_metadata.get("ledger_check")
+                && !v.is_null()
+            {
+                last_ledger_check = Some(v.clone());
+            }
+            if let Some(v) = attempt.exec.extra_metadata.get("combine_check")
+                && !v.is_null()
+            {
+                last_combine_check = Some(v.clone());
+            }
+            if let Some(v) = attempt
+                .exec
+                .extra_metadata
+                .get("file_check")
+                .or_else(|| attempt.exec.extra_metadata.get("file_verification"))
+                && !v.is_null()
+            {
+                last_file_check = Some(v.clone());
+            }
+            if let Some(warn) = attempt
+                .exec
+                .extra_metadata
+                .get("list_files_warning")
+                .and_then(JsonValue::as_str)
+                && !warn.is_empty()
+            {
+                last_list_files_warning = Some(warn.to_owned());
+            }
+
+            let slice_exports_count = attempt.exec.exported_files.len();
+            let slice_ok = attempt.exec.ok && !file_check_mismatch;
+
+            if slice_ok {
+                // Commit staged workbook patch transactionally before advancing cursor.
+                let mut slice_mutated = false;
+                if let Some(patch_box) = attempt.exec.staged_patch.take() {
+                    match host.commit_staged_sandbox_patch(
+                        patch_box,
+                        attempt.snapshot_revision,
+                        cancel,
+                    ) {
+                        Ok(mut receipt) => {
+                            if let CollabDeliveryStatus::PendingRoomEcho { room_tx_id, kind } =
+                                receipt.collab
+                            {
+                                match host.await_room_receipt(room_tx_id, kind, cancel) {
+                                    Ok(confirmed) => receipt = confirmed,
+                                    Err(err) => {
+                                        push_failure(format!(
+                                            "第 {batch_num} 批协作回执失败：{err}"
+                                        ));
+                                        last_error = Some(err);
+                                        last_error_code = Some("commit_failed".to_owned());
+                                        check_partial_effects = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if let CollabDeliveryStatus::RejectedByRoom { reason } = &receipt.collab
+                            {
+                                push_failure(format!(
+                                    "第 {batch_num} 批被协作房间拒绝：{reason}"
+                                ));
+                                last_error = Some(reason.clone());
+                                last_error_code = Some("commit_rejected".to_owned());
+                                check_partial_effects = cursor > 0;
+                                break;
+                            }
+                            slice_mutated = receipt.mutated_workbook;
+                            committed_undo_ids.extend(receipt.undo_ids);
+                        }
+                        Err(err) => {
+                            push_failure(format!("第 {batch_num} 批提交工作簿失败：{err}"));
+                            last_error = Some(err);
+                            last_error_code = Some("commit_failed".to_owned());
+                            check_partial_effects = cursor > 0 || !all_exports.is_empty();
+                            break;
+                        }
+                    }
+                }
+                let _ = slice_mutated;
+                all_exports.extend(attempt.exec.exported_files);
+                total_cells = total_cells.saturating_add(attempt.cells_written);
+                total_images = total_images.saturating_add(attempt.images_inserted);
+                if let Some(s) = attempt.exec.extra_metadata.get("stats") {
+                    let stat_usize = |k: &str| {
+                        s.get(k)
+                            .and_then(JsonValue::as_u64)
+                            .and_then(|n| usize::try_from(n).ok())
+                            .unwrap_or(0)
+                    };
+                    total_row_heights = total_row_heights.saturating_add(stat_usize("row_heights_set"));
+                    total_col_widths = total_col_widths.saturating_add(stat_usize("col_widths_set"));
+                    total_sheets_created = total_sheets_created.saturating_add(stat_usize("sheets_created"));
+                    total_sheets_renamed = total_sheets_renamed.saturating_add(stat_usize("sheets_renamed"));
+                    total_files_read = total_files_read.saturating_add(stat_usize("files_read"));
+                }
+                last_value = attempt.exec.value;
+                cursor = end;
+                batches_completed += 1;
+                consecutive_retries = 0;
+                next_batch_size = compute_next_slice_size(
+                    validated.cap,
+                    chunk,
+                    attempt.exec.elapsed_ms,
+                    attempt.peak_memory_bytes,
+                    attempt.image_payload_bytes,
+                    memory_limit,
+                );
+                continue;
+            }
+
+            // Slice failed: check if safe, zero-side-effect adaptive downsizing retry applies.
+            let err_code = if file_check_mismatch {
+                "file_mismatch"
+            } else {
+                attempt
+                    .exec
+                    .error_code
+                    .as_deref()
+                    .unwrap_or("script_error")
+            };
+            let is_pressure = matches!(err_code, "memory_limit" | "timeout" | "image_limit");
+            let can_retry_smaller = is_pressure
+                && chunk > 1
+                && slice_exports_count == 0
+                && consecutive_retries < MAX_SLICE_CONSECUTIVE_RETRIES
+                && !cancel.is_cancelled();
+
+            let err_msg = if file_check_mismatch {
+                "分批文件核对存在差异，已停止后续批次，请核查已提交内容".to_owned()
+            } else {
+                attempt
+                    .exec
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "分批脚本执行失败".to_owned())
+            };
+            push_failure(format!(
+                "第 {batch_num} 批（{}–{}）{}",
+                cursor + 1,
+                end,
+                err_msg
+            ));
+
+            if can_retry_smaller {
+                next_batch_size = (chunk / 2).max(1);
+                consecutive_retries += 1;
+                adaptive_shrinks += 1;
+                continue;
+            }
+
+            // Non-retryable failure or side effects may have already landed.
+            all_exports.extend(attempt.exec.exported_files);
+            uncertain_export = slice_exports_count > 0
+                || (validated.spec.mode == SliceMode::Export
+                    && matches!(err_code, "worker_failed" | "cancelled" | "timeout"));
+            check_partial_effects = cursor > 0 || !all_exports.is_empty() || uncertain_export;
+            last_error = Some(err_msg);
+            last_error_code = Some(err_code.to_owned());
+            last_steering = attempt.exec.steering_hint.or_else(|| {
+                Some(if uncertain_export {
+                    "导出批次中断且可能已有文件落盘，请先核对 /output 目录，切勿整批重放。"
+                        .to_owned()
+                } else {
+                    format!(
+                        "已完成 {}/{} {}，请检查报错原因后再从第 {} 项继续。",
+                        cursor,
+                        validated.spec.total,
+                        validated.unit_label,
+                        cursor + 1
+                    )
+                })
+            });
+            break;
+        }
+
+        let completed_all = cursor >= validated.spec.total && last_error.is_none();
+        let total_elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        on_progress(SandboxProgressEvent {
+            elapsed_ms: total_elapsed_ms,
+            cells_written: total_cells,
+            images_inserted: total_images,
+            files_exported: all_exports.len(),
+            host_calls: total_host_calls,
+            slice_completed: Some(cursor),
+            slice_total: Some(validated.spec.total),
+            label: if completed_all {
+                format!(
+                    "分批执行完成（{}/{}{}，共 {} 批）",
+                    cursor, validated.spec.total, validated.unit_label, batches_completed
+                )
+            } else {
+                format!(
+                    "分批执行已停止（已完成 {}/{}{}）",
+                    cursor, validated.spec.total, validated.unit_label
+                )
+            },
+        });
+
+        let slice_report = json!({
+            "mode": validated.spec.mode,
+            "unit": validated.spec.unit,
+            "completed": cursor,
+            "total": validated.spec.total,
+            "next_start": cursor,
+            "batches_completed": batches_completed,
+            "failed_attempts": failed_attempts,
+            "adaptive_shrinks": adaptive_shrinks,
+            "cells_written": total_cells,
+            "images_inserted": total_images,
+            "files_exported": all_exports.len(),
+            "elapsed_ms": total_elapsed_ms,
+            "peak_memory_bytes": peak_seen,
+            "committed_undo_ids": committed_undo_ids,
+            "already_committed": true,
+            "check_partial_effects": check_partial_effects,
+            "uncertain_export": uncertain_export,
+            "failures": failures,
+        });
+
+        let agg_stats = HostBridgeStats {
+            cells_written: total_cells,
+            images_inserted: total_images,
+            row_heights_set: total_row_heights,
+            col_widths_set: total_col_widths,
+            sheets_created: total_sheets_created,
+            sheets_renamed: total_sheets_renamed,
+            files_exported: all_exports.len(),
+            host_calls: total_host_calls,
+        };
+        let stats_json = build_bridge_stats_json(&agg_stats, total_files_read);
+
+        Ok(CodeExecOutcome {
+            ok: completed_all,
+            value: if completed_all {
+                last_value
+            } else {
+                json!({
+                    "completed": cursor,
+                    "total": validated.spec.total,
+                    "next_start": cursor,
+                    "batches_completed": batches_completed,
+                })
+            },
+            stdout: combined_stdout,
+            error: last_error,
+            error_code: last_error_code,
+            steering_hint: last_steering,
+            elapsed_ms: total_elapsed_ms,
+            host_elapsed_ms: total_host_elapsed_ms,
+            session_reset: true,
+            staged_patch: None,
+            exported_files: all_exports,
+            slice_report: Some(slice_report.clone()),
+            extra_metadata: json!({
+                "already_committed": true,
+                "committed_undo_ids": committed_undo_ids,
+                "slice_report": slice_report,
+                "stats": stats_json,
+                "business_check": last_business_check,
+                "ledger_check": last_ledger_check,
+                "combine_check": last_combine_check,
+                "file_check": &last_file_check,
+                "file_verification": &last_file_check,
+                "list_files_warning": last_list_files_warning,
+            }),
+        })
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn append_bounded_stdout(dst: &mut String, chunk: &str, max_bytes: usize) {
+    if dst.len() >= max_bytes {
+        return;
+    }
+    if !dst.is_empty() && !dst.ends_with('\n') {
+        dst.push('\n');
+    }
+    let rem = max_bytes.saturating_sub(dst.len());
+    if chunk.len() <= rem {
+        dst.push_str(chunk);
+    } else {
+        let cut = chunk.floor_char_boundary(rem);
+        dst.push_str(&chunk[..cut]);
+    }
+}
+
+// ============================================================================
+// MontyBackend
+// ============================================================================
+
+#[derive(Default)]
+struct MontySessionState {
+    session: Option<SandboxSession>,
+    mounts: Vec<MountSpec>,
+    max_process_memory_bytes: usize,
+    shadowed_builtins: BTreeSet<String>,
+}
+
+/// Default built-in Python execution backend powered by CELLAN's `monty` worker.
+pub struct MontyBackend {
+    state: Mutex<MontySessionState>,
+    worker_exe: Option<PathBuf>,
+    worker_args: Vec<String>,
+}
+
+impl Default for MontyBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MontyBackend {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(MontySessionState::default()),
+            worker_exe: None,
+            worker_args: Vec::new(),
+        }
+    }
+
+    /// Creates a backend with an explicit worker executable / CLI argument override.
+    #[must_use]
+    pub fn with_worker_override(worker_exe: Option<PathBuf>, worker_args: Vec<String>) -> Self {
+        Self {
+            state: Mutex::new(MontySessionState::default()),
+            worker_exe,
+            worker_args,
+        }
+    }
+
+    /// Marks the active warm `MontyRepl` session to roll back its uncommitted
+    /// bindings before the next snippet executes (e.g., if host commit failed).
+    pub fn reject_last_exec(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = state.session.as_mut() {
+            session.reject_last_exec();
+        }
+    }
+
+    /// Returns `true` when a warm persistent worker process is currently alive.
+    #[must_use]
+    pub fn has_warm_session(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.session.as_ref().is_some_and(SandboxSession::is_alive)
+    }
+
+    fn execute_single_attempt(
+        &self,
+        req: &CodeExecRequest,
+        host: &dyn WorkbookHostPort,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(SandboxProgressEvent),
+        run_full_preflight: bool,
+    ) -> Result<SliceAttemptOutcome, String> {
+        let started = Instant::now();
+        if cancel.is_cancelled() {
+            return Ok(SliceAttemptOutcome {
+                exec: cancelled_outcome(0),
+                snapshot_revision: None,
+                peak_memory_bytes: 0,
+                image_payload_bytes: 0,
+                cells_written: 0,
+                images_inserted: 0,
+                host_calls: 0,
+            });
+        }
+
+        let mount_specs = mount_specs_from_attachments(&req.mounts);
+        let mount_paths: Vec<PathBuf> = mount_specs.iter().map(|m| m.host_path.clone()).collect();
+        let output_spec = if req.allow_disk_exports {
+            req.output_dir.clone().map(OutputDirSpec::new_lazy)
+        } else {
+            None
+        };
+
+        let snapshot = host.capture_sandbox_snapshot(true, cancel)?;
+        let snapshot_revision = snapshot.revision;
+        let wb = workbook_from_snapshot(&snapshot)?;
+        let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+
+        let sbx_cancel = link_sandbox_cancel(cancel);
+        let limits = build_sandbox_limits(req);
+
+        // Determine warm-session prior shadowed identifiers for preflight.
+        let prior_shadowed = if req.warm_session {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .session
+                .as_ref()
+                .is_some_and(|s| s.is_alive() && s.mounts_match(&mount_specs))
+                && state.max_process_memory_bytes == limits.max_process_memory_bytes
+            {
+                Some(state.shadowed_builtins.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let next_shadowed = if run_full_preflight {
+            match sandbox_preflight::check(
+                &req.code,
+                &sheet_names,
+                &mount_paths,
+                prior_shadowed,
+                &sbx_cancel,
+            ) {
+                Ok(shadowed) => Some(shadowed),
+                Err(err) => {
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let steering_hint = crate::ai_agent::sandbox_error_steering_hint(&err)
+                        .unwrap_or("脚本预检未通过（尚未执行任何写入），请先修正语法、参数或工作表/文件路径。")
+                        .to_owned();
+                    return Ok(SliceAttemptOutcome {
+                        exec: CodeExecOutcome {
+                            ok: false,
+                            value: JsonValue::Null,
+                            stdout: String::new(),
+                            error: Some(err),
+                            error_code: Some("preflight_error".to_owned()),
+                            steering_hint: Some(steering_hint),
+                            elapsed_ms,
+                            host_elapsed_ms: 0,
+                            session_reset: false,
+                            staged_patch: None,
+                            exported_files: Vec::new(),
+                            slice_report: None,
+                            extra_metadata: json!({"backend": "monty", "phase": "preflight"}),
+                        },
+                        snapshot_revision: Some(snapshot_revision),
+                        peak_memory_bytes: 0,
+                        image_payload_bytes: 0,
+                        cells_written: 0,
+                        images_inserted: 0,
+                        host_calls: 0,
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+        let progress = Arc::new(SandboxProgress::new());
+        let bridge = WorkbookBridge::from_workbook(
+            wb,
+            snapshot.active_sheet_idx,
+            &mount_specs,
+            output_spec.clone(),
+        )
+        .map_err(|e| format!("初始化沙箱挂载失败：{e}"))?
+        .with_progress(Arc::clone(&progress))
+        .with_cancel(sbx_cancel.clone());
+
+        let mut cfg = SandboxConfig::new(req.code.clone());
+        cfg.input_mounts = mount_specs.clone();
+        cfg.output_dir = output_spec;
+        cfg.limits = limits.clone();
+        cfg.progress = Some(Arc::clone(&progress));
+        cfg.worker_exe = self.worker_exe.clone();
+        cfg.worker_args = self.worker_args.clone();
+
+        let mut guarded_host = GuardedSandboxHost::new(
+            bridge,
+            req.allow_workbook_writes,
+            req.allow_disk_exports,
+            Arc::clone(&progress),
+            if req.summary.trim().is_empty() {
+                "执行 Python 沙箱脚本"
+            } else {
+                req.summary.as_str()
+            },
+            None,
+            None,
+            on_progress,
+        );
+
+        let mut session_reset = false;
+        let run_res = if req.warm_session {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mem_matches = state.max_process_memory_bytes == limits.max_process_memory_bytes;
+            let reusable = mem_matches
+                && state
+                    .session
+                    .as_mut()
+                    .is_some_and(|s| s.ready_for_retry() && s.mounts_match(&mount_specs));
+            if !reusable {
+                if state.session.take().is_some() {
+                    session_reset = true;
+                }
+                state.shadowed_builtins.clear();
+                match SandboxSession::spawn_with_worker(
+                    mount_specs.clone(),
+                    limits.max_process_memory_bytes,
+                    self.worker_exe.clone(),
+                    self.worker_args.clone(),
+                ) {
+                    Ok(mut session) => {
+                        session.enable_background_cleanup();
+                        state.session = Some(session);
+                        state.mounts = mount_specs.clone();
+                        state.max_process_memory_bytes = limits.max_process_memory_bytes;
+                    }
+                    Err(err) => {
+                        return Ok(classify_monty_error(
+                            err,
+                            guarded_host.into_bridge(),
+                            snapshot_revision,
+                            true,
+                            started,
+                        ));
+                    }
+                }
+            }
+            let exec_res = state
+                .session
+                .as_mut()
+                .expect("warm session initialized")
+                .exec(&cfg, &mut guarded_host, &sbx_cancel);
+            match &exec_res {
+                Ok(_) => {
+                    if let Some(shadowed) = next_shadowed {
+                        state.shadowed_builtins = shadowed;
+                    }
+                }
+                Err(SandboxError::ScriptError { .. }) => {
+                    // Recoverable script error: SandboxSession already scheduled rollback.
+                }
+                Err(_) => {
+                    state.session = None;
+                    state.shadowed_builtins.clear();
+                    session_reset = true;
+                }
+            }
+            exec_res
+        } else {
+            run_sandbox_subprocess(&cfg, &mut guarded_host, &sbx_cancel)
+        };
+
+        let bridge = guarded_host.into_bridge();
+        match run_res {
+            Ok(SandboxResult {
+                value,
+                stdout,
+                stats,
+            }) => {
+                let host_stats = bridge.stats().clone();
+                let files_read = bridge.successful_file_reads();
+                let stats_json = build_bridge_stats_json(&host_stats, files_read);
+                let image_payload_bytes = bridge.image_payload_bytes();
+                let business_check = bridge.business_receipt();
+                let [ledger_check, combine_check] = bridge.job_receipts();
+                let file_verification = bridge.file_verification();
+                let list_files_warning = bridge.list_files_warning();
+                let output_root = bridge.output_root().map(Path::to_path_buf);
+                let created_files = bridge.exported_files().to_vec();
+                let exported_files =
+                    exported_records_from_created(output_root.as_deref(), &created_files);
+                let patch = bridge.into_patch();
+                let staged_patch = box_staged_patch(patch);
+
+                let extra_metadata = json!({
+                    "backend": "monty",
+                    "stats": stats_json,
+                    "suspensions": stats.suspensions,
+                    "host_calls": stats.host_calls,
+                    "os_calls": stats.os_calls,
+                    "peak_process_memory_bytes": stats.peak_process_memory_bytes,
+                    "checkpoint_dumps": stats.checkpoint_dumps,
+                    "business_check": business_check,
+                    "ledger_check": ledger_check,
+                    "combine_check": combine_check,
+                    "file_check": &file_verification,
+                    "file_verification": &file_verification,
+                    "list_files_warning": list_files_warning,
+                });
+
+                Ok(SliceAttemptOutcome {
+                    exec: CodeExecOutcome {
+                        ok: true,
+                        value,
+                        stdout,
+                        error: None,
+                        error_code: None,
+                        steering_hint: None,
+                        elapsed_ms: stats.elapsed_ms,
+                        host_elapsed_ms: stats.host_elapsed_ms,
+                        session_reset,
+                        staged_patch,
+                        exported_files,
+                        slice_report: None,
+                        extra_metadata,
+                    },
+                    snapshot_revision: Some(snapshot_revision),
+                    peak_memory_bytes: stats.peak_process_memory_bytes.unwrap_or(0),
+                    image_payload_bytes,
+                    cells_written: host_stats.cells_written,
+                    images_inserted: host_stats.images_inserted,
+                    host_calls: host_stats.host_calls,
+                })
+            }
+            Err(err) => Ok(classify_monty_error(
+                err,
+                bridge,
+                snapshot_revision,
+                session_reset,
+                started,
+            )),
+        }
+    }
+}
+
+fn cancelled_outcome(elapsed_ms: u64) -> CodeExecOutcome {
+    CodeExecOutcome {
+        ok: false,
+        value: JsonValue::Null,
+        stdout: String::new(),
+        error: Some("Python 沙箱执行已取消。".to_owned()),
+        error_code: Some("cancelled".to_owned()),
+        steering_hint: Some("执行已被用户取消，无未提交的工作簿修改。".to_owned()),
+        elapsed_ms,
+        host_elapsed_ms: 0,
+        session_reset: true,
+        staged_patch: None,
+        exported_files: Vec::new(),
+        slice_report: None,
+        extra_metadata: json!({"backend": "monty"}),
+    }
+}
+
+fn build_bridge_stats_json(host_stats: &HostBridgeStats, files_read: usize) -> JsonValue {
+    let mut stats_json = serde_json::to_value(host_stats).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = stats_json.as_object_mut() {
+        obj.insert("files_read".to_owned(), json!(files_read));
+    }
+    stats_json
+}
+
+fn classify_monty_error(
+    err: SandboxError,
+    bridge: WorkbookBridge,
+    snapshot_revision: WorkbookRevision,
+    session_reset: bool,
+    started: Instant,
+) -> SliceAttemptOutcome {
+    let host_stats = bridge.stats().clone();
+    let files_read = bridge.successful_file_reads();
+    let stats_json = build_bridge_stats_json(&host_stats, files_read);
+    let image_payload_bytes = bridge.image_payload_bytes();
+    let business_check = bridge.business_receipt();
+    let [ledger_check, combine_check] = bridge.job_receipts();
+    let file_verification = bridge.file_verification();
+    let list_files_warning = bridge.list_files_warning();
+    let output_root = bridge.output_root().map(Path::to_path_buf);
+    let exported_files =
+        exported_records_from_created(output_root.as_deref(), bridge.exported_files());
+    let fallback_elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let (error_code, message, stdout, elapsed_ms, host_elapsed_ms, peak_mem, steering) = match err {
+        SandboxError::Cancelled => (
+            "cancelled",
+            "Python 沙箱执行已取消。".to_owned(),
+            String::new(),
+            fallback_elapsed,
+            0,
+            0,
+            "执行已被取消，工作簿未被修改。".to_owned(),
+        ),
+        SandboxError::Timeout {
+            elapsed_ms,
+            stdout,
+            kind,
+        } => {
+            let msg = SandboxError::Timeout {
+                elapsed_ms,
+                stdout: String::new(),
+                kind,
+            }
+            .user_message();
+            let hint = crate::ai_agent::sandbox_error_steering_hint(&msg)
+                .unwrap_or(match kind {
+                    TimeoutKind::Idle => "脚本长时间无宿主进展，请缩小批大小或避免阻塞循环。",
+                    TimeoutKind::Turn | TimeoutKind::Feed | TimeoutKind::Wall => {
+                        "脚本执行超时，请缩小处理区间（使用 slice 参数）或减少每批计算量。"
+                    }
+                });
+            ("timeout", msg, stdout, elapsed_ms, 0, 0, hint.to_owned())
+        }
+        SandboxError::MemoryLimitExceeded {
+            message,
+            stdout,
+            stats,
+        } => (
+            "memory_limit",
+            message,
+            stdout,
+            stats.elapsed_ms,
+            stats.host_elapsed_ms,
+            stats.peak_process_memory_bytes.unwrap_or(0),
+            "超出沙箱内存上限，请缩小 batch_size 或分批读取单元格/图片。".to_owned(),
+        ),
+        SandboxError::ScriptError {
+            message,
+            stdout,
+            stats,
+        } => {
+            let code = if is_image_limit_error(&message) {
+                "image_limit"
+            } else {
+                "script_error"
+            };
+            let hint = if code == "image_limit" {
+                "超出单次插图数量或总字节上限，请使用 slice 分批或降低 max_dim_px。".to_owned()
+            } else if let Some(specific) = crate::ai_agent::sandbox_error_steering_hint(&message) {
+                specific.to_owned()
+            } else {
+                "脚本运行报错，已自动回滚未提交变量和工作簿修改，请根据错误修正脚本。".to_owned()
+            };
+            (
+                code,
+                message,
+                stdout,
+                stats.elapsed_ms,
+                stats.host_elapsed_ms,
+                stats.peak_process_memory_bytes.unwrap_or(0),
+                hint,
+            )
+        }
+        SandboxError::InvalidConfig(message) => (
+            "invalid_config",
+            message,
+            String::new(),
+            fallback_elapsed,
+            0,
+            0,
+            "沙箱配置无效，请检查脚本长度与挂载路径。".to_owned(),
+        ),
+        SandboxError::WorkerFailed {
+            message,
+            stdout,
+            stats,
+        } => (
+            "worker_failed",
+            message,
+            stdout,
+            stats.elapsed_ms.max(fallback_elapsed),
+            stats.host_elapsed_ms,
+            stats.peak_process_memory_bytes.unwrap_or(0),
+            "沙箱子进程异常退出，工作簿未受影响，请重试或缩小数据规模。".to_owned(),
+        ),
+    };
+
+    SliceAttemptOutcome {
+        exec: CodeExecOutcome {
+            ok: false,
+            value: JsonValue::Null,
+            stdout,
+            error: Some(message),
+            error_code: Some(error_code.to_owned()),
+            steering_hint: Some(steering),
+            elapsed_ms,
+            host_elapsed_ms,
+            session_reset,
+            staged_patch: None,
+            exported_files,
+            slice_report: None,
+            extra_metadata: json!({
+                "backend": "monty",
+                "stats": stats_json,
+                "peak_process_memory_bytes": peak_mem,
+                "business_check": business_check,
+                "ledger_check": ledger_check,
+                "combine_check": combine_check,
+                "file_check": &file_verification,
+                "file_verification": &file_verification,
+                "list_files_warning": list_files_warning,
+            }),
+        },
+        snapshot_revision: Some(snapshot_revision),
+        peak_memory_bytes: peak_mem,
+        image_payload_bytes,
+        cells_written: host_stats.cells_written,
+        images_inserted: host_stats.images_inserted,
+        host_calls: host_stats.host_calls,
+    }
+}
+
+impl CodeExecutionBackend for MontyBackend {
+    fn kind(&self) -> SandboxBackendKind {
+        SandboxBackendKind::Monty
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn capabilities_summary(&self) -> String {
+        format!(
+            "Monty {} subprocess-isolated Python sandbox ({})",
+            sandbox_runtime::VERSION,
+            sandbox_runtime::prompt_hint()
+        )
+    }
+
+    fn preflight(&self, code: &str) -> Result<(), String> {
+        standalone_monty_preflight(code)
+    }
+
+    fn preflight_with_context(
+        &self,
+        req: &CodeExecRequest,
+        sheet_names: &[String],
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        if let Some(ref spec) = req.slice {
+            ValidatedSliceSpec::validate(
+                spec,
+                &req.code,
+                &req.mounts,
+                req.output_dir.as_deref(),
+                req.allow_disk_exports,
+            )?;
+        }
+        let mount_specs = mount_specs_from_attachments(&req.mounts);
+        let mount_paths: Vec<PathBuf> = mount_specs.iter().map(|m| m.host_path.clone()).collect();
+        let limits = build_sandbox_limits(req);
+        let prior_shadowed = if req.warm_session && req.slice.is_none() {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .session
+                .as_ref()
+                .is_some_and(|s| s.is_alive() && s.mounts_match(&mount_specs))
+                && state.max_process_memory_bytes == limits.max_process_memory_bytes
+            {
+                Some(state.shadowed_builtins.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let sbx_cancel = link_sandbox_cancel(cancel);
+        sandbox_preflight::check(
+            &req.code,
+            sheet_names,
+            &mount_paths,
+            prior_shadowed,
+            &sbx_cancel,
+        )
+        .map(|_| ())
+    }
+
+    fn execute(
+        &self,
+        req: CodeExecRequest,
+        host: &dyn WorkbookHostPort,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(SandboxProgressEvent),
+    ) -> Result<CodeExecOutcome, String> {
+        if let Some(spec) = req.slice.clone() {
+            // Preflight base script syntax once before running slices.
+            if let Err(err) = standalone_monty_preflight(&req.code) {
+                let steering_hint = crate::ai_agent::sandbox_error_steering_hint(&err)
+                    .unwrap_or("分批脚本预检失败，尚未启动任何批次。")
+                    .to_owned();
+                return Ok(CodeExecOutcome {
+                    ok: false,
+                    value: JsonValue::Null,
+                    stdout: String::new(),
+                    error: Some(err),
+                    error_code: Some("preflight_error".to_owned()),
+                    steering_hint: Some(steering_hint),
+                    elapsed_ms: 0,
+                    host_elapsed_ms: 0,
+                    session_reset: false,
+                    staged_patch: None,
+                    exported_files: Vec::new(),
+                    slice_report: None,
+                    extra_metadata: json!({"backend": "monty", "phase": "preflight"}),
+                });
+            }
+            return InternalizedSliceRunner::execute(
+                &req,
+                &spec,
+                host,
+                cancel,
+                on_progress,
+                |slice_req, _start, _end, progress_cb| {
+                    self.execute_single_attempt(&slice_req, host, cancel, progress_cb, false)
+                },
+            );
+        }
+
+        let attempt = self.execute_single_attempt(&req, host, cancel, on_progress, true)?;
+        Ok(attempt.exec)
+    }
+
+    fn reset_session(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.session = None;
+        state.mounts.clear();
+        state.shadowed_builtins.clear();
+        state.max_process_memory_bytes = 0;
+    }
+}
+
+// ============================================================================
+// CompositeCodeBackend
+// ============================================================================
+
+/// Composite backend dispatching between built-in [`MontyBackend`] (default,
+/// single-binary zero-dependency) and optional Windows OS-sandboxed
+/// [`OsPythonBackend`], with automatic fallback to `MontyBackend` when external
+/// Python is unavailable.
+pub struct CompositeCodeBackend {
+    monty: Arc<MontyBackend>,
+    os_python: Option<Arc<OsPythonBackend>>,
+    fallback_to_monty: bool,
+}
+
+impl CompositeCodeBackend {
+    /// Creates a composite backend that automatically falls back to `MontyBackend`
+    /// if `SandboxBackendKind::OsPython` is requested while unavailable.
+    #[must_use]
+    pub fn new(monty: Arc<MontyBackend>, os_python: Option<Arc<OsPythonBackend>>) -> Self {
+        Self {
+            monty,
+            os_python,
+            fallback_to_monty: true,
+        }
+    }
+
+    /// Configures whether unavailable `OsPython` requests fall back to `Monty`
+    /// (`true`) or return an explicit error (`false`).
+    #[must_use]
+    pub fn with_fallback_to_monty(mut self, fallback: bool) -> Self {
+        self.fallback_to_monty = fallback;
+        self
+    }
+
+    #[must_use]
+    pub fn monty(&self) -> &Arc<MontyBackend> {
+        &self.monty
+    }
+
+    #[must_use]
+    pub fn os_python(&self) -> Option<&Arc<OsPythonBackend>> {
+        self.os_python.as_ref()
+    }
+
+    /// Returns `true` when an external OS-sandboxed Python runtime is attached and ready.
+    #[must_use]
+    pub fn os_python_available(&self) -> bool {
+        self.os_python
+            .as_ref()
+            .is_some_and(|backend| backend.is_available())
+    }
+}
+
+impl CodeExecutionBackend for CompositeCodeBackend {
+    fn kind(&self) -> SandboxBackendKind {
+        SandboxBackendKind::Monty
+    }
+
+    fn is_available(&self) -> bool {
+        self.monty.is_available()
+    }
+
+    fn capabilities_summary(&self) -> String {
+        let mut summary = self.monty.capabilities_summary();
+        if let Some(os_py) = &self.os_python
+            && os_py.is_available()
+        {
+            summary.push_str("; ");
+            summary.push_str(&os_py.capabilities_summary());
+        }
+        summary
+    }
+
+    fn preflight(&self, code: &str) -> Result<(), String> {
+        self.monty.preflight(code)
+    }
+
+    fn preflight_with_context(
+        &self,
+        req: &CodeExecRequest,
+        sheet_names: &[String],
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        match req.backend {
+            SandboxBackendKind::Monty => {
+                self.monty.preflight_with_context(req, sheet_names, cancel)
+            }
+            SandboxBackendKind::OsPython => match &self.os_python {
+                Some(os_py) if os_py.is_available() => {
+                    os_py.preflight_with_context(req, sheet_names, cancel)
+                }
+                _ if self.fallback_to_monty => {
+                    self.monty.preflight_with_context(req, sheet_names, cancel)
+                }
+                _ => Err("未启用或未检测到可用的本机隔离 Python 运行时".to_owned()),
+            },
+        }
+    }
+
+    fn execute(
+        &self,
+        mut req: CodeExecRequest,
+        host: &dyn WorkbookHostPort,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(SandboxProgressEvent),
+    ) -> Result<CodeExecOutcome, String> {
+        match req.backend {
+            SandboxBackendKind::Monty => self.monty.execute(req, host, cancel, on_progress),
+            SandboxBackendKind::OsPython => match &self.os_python {
+                Some(os_py) if os_py.is_available() => {
+                    os_py.execute(req, host, cancel, on_progress)
+                }
+                _ if self.fallback_to_monty => {
+                    req.backend = SandboxBackendKind::Monty;
+                    let mut outcome = self.monty.execute(req, host, cancel, on_progress)?;
+                    if let Some(obj) = outcome.extra_metadata.as_object_mut() {
+                        obj.insert("requested_backend".to_owned(), json!("os_python"));
+                        obj.insert("actual_backend".to_owned(), json!("monty"));
+                        obj.insert("fallback_from_os_python".to_owned(), json!(true));
+                    } else {
+                        outcome.extra_metadata = json!({
+                            "requested_backend": "os_python",
+                            "actual_backend": "monty",
+                            "fallback_from_os_python": true,
+                        });
+                    }
+                    Ok(outcome)
+                }
+                _ => Err("未启用或未检测到可用的本机隔离 Python 运行时".to_owned()),
+            },
+        }
+    }
+
+    fn reset_session(&self) {
+        self.monty.reset_session();
+        if let Some(os_py) = &self.os_python {
+            os_py.reset_session();
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use sheetcore::model::{Cell, Sheet, Value, Workbook};
+
+    use super::*;
+    use crate::ai_runtime::os_python::OsPythonConfig;
+    use crate::ai_runtime::patch::{
+        PatchCommitReceipt, PatchCommitStats, PatchPreview, PendingRoomTxKind, WorkbookPatch,
+    };
+    use crate::ai_runtime::traits::{ReadQuery, StaleCheckResult, WorkbookEnvSnapshot};
+    use crate::test_env::TestEnv;
+
+    struct MockWorkbookHost {
+        wb: Mutex<Workbook>,
+        rev_gen: AtomicUsize,
+        commit_count: AtomicUsize,
+        next_undo_id: AtomicUsize,
+    }
+
+    impl MockWorkbookHost {
+        fn new_with_sample() -> Self {
+            let mut wb = Workbook::new_blank();
+            let mut sh = Sheet::new("Sales");
+            sh.set(0, 0, Cell { value: Value::Text("Item".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Amount".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("Alpha".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(120.0_f64), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("Beta".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(80.0_f64), formula: None });
+            wb.sheets = vec![sh];
+            Self {
+                wb: Mutex::new(wb),
+                rev_gen: AtomicUsize::new(1),
+                commit_count: AtomicUsize::new(0),
+                next_undo_id: AtomicUsize::new(100),
+            }
+        }
+
+        fn commits(&self) -> usize {
+            self.commit_count.load(Ordering::SeqCst)
+        }
+    }
+
+    impl WorkbookHostPort for MockWorkbookHost {
+        fn current_revision(&self) -> Result<WorkbookRevision, String> {
+            Ok(WorkbookRevision::new(
+                1,
+                self.rev_gen.load(Ordering::SeqCst) as u64,
+                1,
+            ))
+        }
+
+        fn environment_snapshot(&self) -> Result<WorkbookEnvSnapshot, String> {
+            Ok(WorkbookEnvSnapshot::default())
+        }
+
+        fn check_staleness(&self, expected: WorkbookRevision) -> Result<StaleCheckResult, String> {
+            let cur = self.current_revision()?;
+            Ok(StaleCheckResult {
+                is_stale: cur != expected,
+                current_revision: cur,
+                reason: None,
+            })
+        }
+
+        fn execute_read(
+            &self,
+            _query: ReadQuery,
+            _cancel: &CancelToken,
+        ) -> Result<JsonValue, String> {
+            Ok(json!({}))
+        }
+
+        fn preview_patch(
+            &self,
+            _patch: &WorkbookPatch,
+            _cancel: &CancelToken,
+        ) -> Result<PatchPreview, String> {
+            Err("unused in sandbox backend test".to_owned())
+        }
+
+        fn commit_patch(
+            &self,
+            _patch: WorkbookPatch,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            Err("unused in sandbox backend test".to_owned())
+        }
+
+        fn capture_sandbox_snapshot(
+            &self,
+            _require_calculated: bool,
+            _cancel: &CancelToken,
+        ) -> Result<SandboxSnapshot, String> {
+            let wb = self.wb.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let rev = self.current_revision()?;
+            Ok(SandboxSnapshot::new(rev, true, 0, wb))
+        }
+
+        fn commit_staged_sandbox_patch(
+            &self,
+            patch: StagedSandboxPatchBox,
+            _expected_revision: Option<WorkbookRevision>,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            let boxed = patch
+                .downcast::<StagedWorkbookPatch>()
+                .map_err(|_| "expected StagedWorkbookPatch".to_owned())?;
+            let stats = boxed.stats().clone();
+            self.commit_count.fetch_add(1, Ordering::SeqCst);
+            let undo_id = self.next_undo_id.fetch_add(1, Ordering::SeqCst) as u64;
+            let new_gen = self.rev_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(PatchCommitReceipt {
+                summary: boxed.summary_lines().join("；"),
+                mutated_workbook: !boxed.is_empty(),
+                undo_ids: vec![undo_id],
+                collab: CollabDeliveryStatus::LocalCommitted,
+                revision_after: WorkbookRevision::new(1, new_gen as u64, 1),
+                active_sheet: "Sales".to_owned(),
+                stats: PatchCommitStats {
+                    cells_written: stats.cells_written,
+                    images_inserted: stats.images_inserted,
+                    sheets_created: stats.sheets_created,
+                    sheets_renamed: stats.sheets_renamed,
+                    ..PatchCommitStats::default()
+                },
+                details: json!({"cells_written": stats.cells_written}),
+            })
+        }
+
+        fn await_room_receipt(
+            &self,
+            _room_tx_id: u64,
+            _kind: PendingRoomTxKind,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            Err("unused".to_owned())
+        }
+    }
+
+    fn base_req(code: &str) -> CodeExecRequest {
+        CodeExecRequest {
+            code: code.to_owned(),
+            summary: "unit test".to_owned(),
+            backend: SandboxBackendKind::Monty,
+            mounts: Vec::new(),
+            output_dir: None,
+            slice: None,
+            warm_session: true,
+            allow_workbook_writes: true,
+            allow_disk_exports: false,
+            timeout_ms: Some(15_000),
+            max_memory_bytes: None,
+        }
+    }
+
+    #[test]
+    fn monty_backend_real_execution_warm_session_and_staged_patch() {
+        let _env = TestEnv::new("monty-backend-exec");
+        let host = MockWorkbookHost::new_with_sample();
+        let backend = MontyBackend::new();
+        let cancel = CancelToken::new();
+
+        // Preflight rejects syntax errors & unsupported third-party imports.
+        assert!(backend.preflight("x = (").is_err());
+        assert!(backend.preflight("import pandas as pd\n1").is_err());
+        assert!(backend.preflight("x = 1 + 2\nx").is_ok());
+
+        // Step 1: read workbook range and store variable in warm session.
+        let mut events = Vec::new();
+        let res1 = backend
+            .execute(
+                base_req(
+                    "data = wb_read_range('Sales', 'A1:B3')\n\
+                     total = data['values'][1][1] + data['values'][2][1]\n\
+                     print('sum=', total)\n\
+                     total",
+                ),
+                &host,
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("monty exec 1");
+        assert!(res1.ok, "unexpected error: {:?}", res1.error);
+        assert_eq!(res1.value, json!(200));
+        assert!(res1.stdout.contains("sum= 200"));
+        assert!(res1.staged_patch.is_none());
+        assert!(!events.is_empty());
+        assert!(backend.has_warm_session());
+
+        // Step 2: reuse warm variable `total` and write back to workbook -> StagedWorkbookPatch.
+        let res2 = backend
+            .execute(
+                base_req("wb_set_cell(4, 2, total, sheet='Sales')\n{'written': total}"),
+                &host,
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("monty exec 2");
+        assert!(res2.ok, "unexpected error: {:?}", res2.error);
+        assert_eq!(res2.value, json!({"written": 200}));
+        let patch_box = res2
+            .staged_patch
+            .expect("write should produce StagedSandboxPatchBox");
+        let receipt = host
+            .commit_staged_sandbox_patch(patch_box, None, &cancel)
+            .expect("commit staged patch");
+        assert!(receipt.mutated_workbook);
+        assert_eq!(receipt.stats.cells_written, 1);
+
+        // Step 3: read-only policy blocks wb_set_cell cleanly without mutating.
+        let mut ro_req = base_req("wb_set_cell(5, 1, 'blocked', sheet='Sales')");
+        ro_req.allow_workbook_writes = false;
+        let res3 = backend
+            .execute(ro_req, &host, &cancel, &mut |_| {})
+            .expect("monty exec 3");
+        assert!(!res3.ok);
+        assert_eq!(res3.error_code.as_deref(), Some("script_error"));
+        assert!(res3.staged_patch.is_none());
+
+        // Step 4: literal preflight catches nonexistent sheet before running.
+        let res4 = backend
+            .execute(
+                base_req("wb_read_range(sheet='DoesNotExist')"),
+                &host,
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("monty preflight");
+        assert!(!res4.ok);
+        assert_eq!(res4.error_code.as_deref(), Some("preflight_error"));
+
+        backend.reset_session();
+        assert!(!backend.has_warm_session());
+    }
+
+    #[test]
+    fn monty_backend_internalized_slice_runner_commits_every_slice() {
+        let _env = TestEnv::new("monty-backend-slice");
+        let host = MockWorkbookHost::new_with_sample();
+        let backend = MontyBackend::new();
+        let cancel = CancelToken::new();
+
+        let mut req = base_req(
+            "edits = [{'row': i + 4, 'col': 1, 'value': f'row-{i}'} for i in range(batch_start, batch_end)]\n\
+             wb_set_cells(edits, sheet='Sales')\n\
+             {'from': batch_start, 'to': batch_end}",
+        );
+        req.slice = Some(SliceSpec {
+            total: 5,
+            batch_size: 2,
+            mode: SliceMode::Workbook,
+            unit: Some("rows".to_owned()),
+            bytes_per_item: 0,
+        });
+
+        let mut progress_log = Vec::new();
+        let outcome = backend
+            .execute(req, &host, &cancel, &mut |ev| progress_log.push(ev))
+            .expect("sliced execution");
+        assert!(outcome.ok, "slice failed: {:?}", outcome.error);
+        assert!(outcome.staged_patch.is_none(), "slices commit per-slice");
+        let report = outcome.slice_report.expect("slice_report present");
+        assert_eq!(report["completed"], json!(5));
+        assert_eq!(report["total"], json!(5));
+        assert_eq!(report["cells_written"], json!(5));
+        assert!(host.commits() >= 2);
+        assert!(!progress_log.is_empty());
+        assert_eq!(progress_log.last().unwrap().slice_completed, Some(5));
+        assert_eq!(progress_log.last().unwrap().slice_total, Some(5));
+    }
+
+    #[test]
+    fn internalized_slice_runner_adaptive_shrink_and_cancellation() {
+        let host = MockWorkbookHost::new_with_sample();
+        let cancel = CancelToken::new();
+
+        let req = base_req("res = [batch_start, batch_end]");
+        let spec = SliceSpec {
+            total: 6,
+            batch_size: 4,
+            mode: SliceMode::Workbook,
+            unit: Some("items".to_owned()),
+            bytes_per_item: 0,
+        };
+
+        // Simulate memory_limit when chunk > 2, succeeding once shrunk to <= 2.
+        let mut attempts = Vec::new();
+        let outcome = InternalizedSliceRunner::execute(
+            &req,
+            &spec,
+            &host,
+            &cancel,
+            &mut |_| {},
+            |_slice_req, start, end, _cb| {
+                let chunk = end - start;
+                attempts.push((start, end));
+                if chunk > 2 {
+                    Ok(SliceAttemptOutcome {
+                        exec: CodeExecOutcome {
+                            ok: false,
+                            value: JsonValue::Null,
+                            stdout: String::new(),
+                            error: Some("MemoryError: simulated OOM".to_owned()),
+                            error_code: Some("memory_limit".to_owned()),
+                            steering_hint: None,
+                            elapsed_ms: 500,
+                            host_elapsed_ms: 0,
+                            session_reset: true,
+                            staged_patch: None,
+                            exported_files: Vec::new(),
+                            slice_report: None,
+                            extra_metadata: json!({}),
+                        },
+                        snapshot_revision: Some(WorkbookRevision::new(1, 1, 1)),
+                        peak_memory_bytes: 200 * 1024 * 1024,
+                        image_payload_bytes: 0,
+                        cells_written: 0,
+                        images_inserted: 0,
+                        host_calls: 0,
+                    })
+                } else {
+                    Ok(SliceAttemptOutcome {
+                        exec: CodeExecOutcome {
+                            ok: true,
+                            value: json!([start, end]),
+                            stdout: String::new(),
+                            error: None,
+                            error_code: None,
+                            steering_hint: None,
+                            elapsed_ms: 2_000,
+                            host_elapsed_ms: 10,
+                            session_reset: false,
+                            staged_patch: None,
+                            exported_files: Vec::new(),
+                            slice_report: None,
+                            extra_metadata: json!({}),
+                        },
+                        snapshot_revision: Some(WorkbookRevision::new(1, 1, 1)),
+                        peak_memory_bytes: 16 * 1024 * 1024,
+                        image_payload_bytes: 0,
+                        cells_written: chunk,
+                        images_inserted: 0,
+                        host_calls: 1,
+                    })
+                }
+            },
+        )
+        .expect("adaptive shrink should complete");
+
+        assert!(outcome.ok);
+        assert_eq!(attempts, vec![(0, 4), (0, 2), (2, 4), (4, 6)]);
+        let report = outcome.slice_report.expect("slice report");
+        assert_eq!(report["adaptive_shrinks"], json!(1));
+        assert_eq!(report["failed_attempts"], json!(1));
+        assert_eq!(report["completed"], json!(6));
+
+        // Now verify cooperative cancellation halts cleanly with partial-effect tracking.
+        let cancel2 = CancelToken::new();
+        let cancel2_trigger = cancel2.clone();
+        let outcome2 = InternalizedSliceRunner::execute(
+            &req,
+            &spec,
+            &host,
+            &cancel2,
+            &mut |_| {},
+            |_slice_req, start, end, _cb| {
+                // Cancel after first slice completes.
+                cancel2_trigger.cancel();
+                Ok(SliceAttemptOutcome {
+                    exec: CodeExecOutcome {
+                        ok: true,
+                        value: json!([start, end]),
+                        stdout: String::new(),
+                        error: None,
+                        error_code: None,
+                        steering_hint: None,
+                        elapsed_ms: 100,
+                        host_elapsed_ms: 5,
+                        session_reset: false,
+                        staged_patch: None,
+                        exported_files: Vec::new(),
+                        slice_report: None,
+                        extra_metadata: json!({}),
+                    },
+                    snapshot_revision: Some(WorkbookRevision::new(1, 1, 1)),
+                    peak_memory_bytes: 0,
+                    image_payload_bytes: 0,
+                    cells_written: end - start,
+                    images_inserted: 0,
+                    host_calls: 1,
+                })
+            },
+        )
+        .expect("cancelled slice returns outcome");
+
+        assert!(!outcome2.ok);
+        assert_eq!(outcome2.error_code.as_deref(), Some("cancelled"));
+        let report2 = outcome2.slice_report.expect("cancel report");
+        assert_eq!(report2["completed"], json!(4));
+        assert_eq!(report2["next_start"], json!(4));
+        assert_eq!(report2["check_partial_effects"], json!(true));
+    }
+
+    #[test]
+    fn composite_backend_falls_back_to_monty_when_os_python_unavailable() {
+        let _env = TestEnv::new("composite-fallback");
+        let host = MockWorkbookHost::new_with_sample();
+        let monty = Arc::new(MontyBackend::new());
+        let missing_os_py = Arc::new(OsPythonBackend::new(OsPythonConfig {
+            python_exe: Some(PathBuf::from("Z:\\nonexistent\\python.exe")),
+            ..OsPythonConfig::default()
+        }));
+        assert!(!missing_os_py.is_available());
+
+        let composite = CompositeCodeBackend::new(Arc::clone(&monty), Some(Arc::clone(&missing_os_py)));
+        let cancel = CancelToken::new();
+        let mut req = base_req("40 + 2");
+        req.backend = SandboxBackendKind::OsPython;
+        let out = composite
+            .execute(req.clone(), &host, &cancel, &mut |_| {})
+            .expect("fallback execution");
+        assert!(out.ok);
+        assert_eq!(out.value, json!(42));
+        assert_eq!(out.extra_metadata["fallback_from_os_python"], json!(true));
+        assert_eq!(out.extra_metadata["actual_backend"], json!("monty"));
+
+        // Strict mode without fallback returns explicit error.
+        let strict = CompositeCodeBackend::new(monty, Some(missing_os_py))
+            .with_fallback_to_monty(false);
+        assert!(strict.execute(req, &host, &cancel, &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn monty_backend_records_stats_files_read_and_check_receipts() {
+        let env = TestEnv::new("monty-receipts");
+        let mount_dir = env.path("input_data");
+        std::fs::create_dir_all(&mount_dir).expect("create mount dir");
+        std::fs::write(mount_dir.join("notes.txt"), "hello world").expect("write sample file");
+
+        let host = MockWorkbookHost::new_with_sample();
+        let monty = MontyBackend::new();
+        let cancel = CancelToken::new();
+
+        // 1. Successful run reading mounted file & verifying files populates stats.files_read + file_check.
+        let mut req_ok = base_req(
+            "txt = read_text('/input/notes.txt')\nverify_files(['/input/notes.txt'], kind='reads')\nlen(txt)",
+        );
+        req_ok.mounts = vec![AttachmentRef {
+            host_path: mount_dir.clone(),
+            virtual_path: "/input".to_owned(),
+            is_dir: true,
+        }];
+        let out_ok = monty
+            .execute(req_ok, &host, &cancel, &mut |_| {})
+            .expect("monty execution should succeed");
+        assert!(out_ok.ok, "error={:?}", out_ok.error);
+        assert_eq!(out_ok.value, json!(11));
+        assert_eq!(out_ok.extra_metadata["stats"]["files_read"], json!(1));
+        assert_eq!(out_ok.extra_metadata["file_check"]["matched"], json!(true));
+        assert!(out_ok.extra_metadata.get("business_check").is_some());
+        assert!(out_ok.extra_metadata.get("ledger_check").is_some());
+        assert!(out_ok.extra_metadata.get("combine_check").is_some());
+
+        // 2. Failing run after a read still records stats.files_read and check fields in extra_metadata.
+        let mut req_err = base_req(
+            "read_text('/input/notes.txt')\nverify_files(['/input/notes.txt'], kind='reads')\n1 / 0",
+        );
+        req_err.mounts = vec![AttachmentRef {
+            host_path: mount_dir,
+            virtual_path: "/input".to_owned(),
+            is_dir: true,
+        }];
+        let out_err = monty
+            .execute(req_err, &host, &cancel, &mut |_| {})
+            .expect("error returns CodeExecOutcome");
+        assert!(!out_err.ok);
+        assert_eq!(out_err.extra_metadata["stats"]["files_read"], json!(1));
+        assert_eq!(out_err.extra_metadata["file_check"]["matched"], json!(true));
+        assert!(out_err.extra_metadata.get("business_check").is_some());
+        assert!(out_err.extra_metadata.get("ledger_check").is_some());
+        assert!(out_err.extra_metadata.get("combine_check").is_some());
+
+        // 3. Contextual preflight rejects invalid 0-based coordinates and missing sheets before confirmation.
+        let bad_coord = base_req("wb_set_cell(1, 1, 100)\nwb_set_cell(row=0, col=2, value=1)");
+        let coord_err = monty
+            .preflight_with_context(&bad_coord, &["Sales".to_owned()], &cancel)
+            .expect_err("0-based row must fail contextual preflight");
+        assert!(coord_err.contains("行号"), "unexpected err: {coord_err}");
+
+        let bad_sheet = base_req("wb_read_range(sheet='MissingSheet')");
+        let sheet_err = monty
+            .preflight_with_context(&bad_sheet, &["Sales".to_owned()], &cancel)
+            .expect_err("missing sheet must fail contextual preflight");
+        assert!(sheet_err.contains("wb_sheets"), "unexpected err: {sheet_err}");
+    }
+}

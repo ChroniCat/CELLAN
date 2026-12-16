@@ -1,0 +1,2361 @@
+//! Append-only session transcript, Prompt Cache prefix invariance guard,
+//! token-aware semantic compaction, and unbounded-round loop protection.
+//!
+//! Owned by Wave-2 worker `runtime-core`.
+//!
+//! Key invariants:
+//! - Static `system_prompt` and static `tools` definitions are frozen at
+//!   session construction and verified via SHA-256 prefix fingerprinting
+//!   ([`PromptCacheGuard`]).
+//! - Dynamic environment deltas (active sheet, selection, mount manifest,
+//!   active skill catalog/reminders, loop nudges) are appended strictly as
+//!   trailing [`AgentItem::EnvironmentContext`] items, never mutating earlier
+//!   messages.
+//! - Token budgeting drives proactive & reactive compaction:
+//!   1. Provider-native compaction via [`ModelProvider::compact`] (e.g.
+//!      `/responses/compact`);
+//!   2. Model-driven semantic summarization via [`ModelProvider::stream_round`]
+//!      preserving verified column mappings, delivered export files, unresolved
+//!      discrepancies, and the active user goal;
+//!   3. Deterministic structural fallback that preserves every
+//!      `ToolCall` <-> `ToolOutput` pairing.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::ops::Range;
+
+use serde_json::Value as JsonValue;
+use sha2::{Digest, Sha256};
+
+use super::protocol::{
+    AgentItem, CompactionMode, ExportedFileRecord, ItemId, ModelProviderConfig, TokenUsage,
+    TurnId, WorkbookRevision,
+};
+use super::traits::{
+    CancelToken, CompactionRequest, CompactionResponse, ModelProvider, ProviderEvent,
+    ProviderRequest, ProviderToolCall, ToolDefinition, WorkbookEnvSnapshot,
+};
+
+// ============================================================================
+// Canonical Hashing & Fingerprinting Helpers
+// ============================================================================
+
+/// Top-level timing metadata keys ignored when fingerprinting tool outputs so
+/// wall-clock jitter never masks an identical stuck loop, while preserving any
+/// user data named `elapsed_ms` nested inside `"value"`.
+const TOP_LEVEL_VOLATILE_OBS_KEYS: &[&str] = &[
+    "elapsed_ms",
+    "host_elapsed_ms",
+    "timestamp_ms",
+    "duration_ms",
+];
+
+fn update_canonical_json(value: &JsonValue, hasher: &mut Sha256, skip_top_level_volatile: bool) {
+    match value {
+        JsonValue::Null => hasher.update([0_u8]),
+        JsonValue::Bool(b) => {
+            hasher.update([1_u8, u8::from(*b)]);
+        }
+        JsonValue::Number(n) => {
+            hasher.update([2_u8]);
+            let repr = n.to_string();
+            hasher.update((repr.len() as u64).to_le_bytes());
+            hasher.update(repr.as_bytes());
+        }
+        JsonValue::String(s) => {
+            hasher.update([3_u8]);
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        JsonValue::Array(elems) => {
+            hasher.update([4_u8]);
+            hasher.update((elems.len() as u64).to_le_bytes());
+            for elem in elems {
+                update_canonical_json(elem, hasher, false);
+            }
+        }
+        JsonValue::Object(map) => {
+            hasher.update([5_u8]);
+            let mut keys: Vec<&str> = map
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !skip_top_level_volatile || !TOP_LEVEL_VOLATILE_OBS_KEYS.contains(k))
+                .collect();
+            keys.sort_unstable();
+            hasher.update((keys.len() as u64).to_le_bytes());
+            for key in keys {
+                hasher.update((key.len() as u64).to_le_bytes());
+                hasher.update(key.as_bytes());
+                update_canonical_json(&map[key], hasher, false);
+            }
+        }
+    }
+}
+
+fn digest_u64(hasher: Sha256) -> u64 {
+    let bytes = hasher.finalize();
+    let mut head = [0_u8; 8];
+    head.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(head)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Computes a deterministic 64-bit hash for any JSON value with sorted object keys.
+#[must_use]
+pub fn hash_canonical_json_value(value: &JsonValue) -> u64 {
+    let mut hasher = Sha256::new();
+    update_canonical_json(value, &mut hasher, false);
+    digest_u64(hasher)
+}
+
+/// Computes a deterministic 64-bit signature for a batch of tool calls
+/// (ignoring ephemeral `call_id`s so identical repeated invocations match).
+#[must_use]
+pub fn hash_tool_batch(calls: &[ProviderToolCall]) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update((calls.len() as u64).to_le_bytes());
+    for call in calls {
+        hasher.update((call.name.len() as u64).to_le_bytes());
+        hasher.update(call.name.as_bytes());
+        update_canonical_json(&call.arguments, &mut hasher, false);
+    }
+    digest_u64(hasher)
+}
+
+/// Computes a deterministic 64-bit signature for one tool observation, stripping
+/// only top-level timing metadata (`elapsed_ms`, `host_elapsed_ms`, etc.).
+#[must_use]
+pub fn hash_single_observation(ok: bool, output: &JsonValue) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update([u8::from(ok)]);
+    update_canonical_json(output, &mut hasher, true);
+    digest_u64(hasher)
+}
+
+/// Computes a combined deterministic 64-bit signature for a batch of tool
+/// observations `(ok, output)`.
+#[must_use]
+pub fn hash_tool_observations(observations: &[(bool, &JsonValue)]) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update((observations.len() as u64).to_le_bytes());
+    for (idx, (ok, output)) in observations.iter().enumerate() {
+        hasher.update((idx as u64).to_le_bytes());
+        hasher.update([u8::from(*ok)]);
+        update_canonical_json(output, &mut hasher, true);
+    }
+    digest_u64(hasher)
+}
+
+fn hash_tool_definitions(tools: &[ToolDefinition]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((tools.len() as u64).to_le_bytes());
+    for def in tools {
+        hasher.update((def.name.len() as u64).to_le_bytes());
+        hasher.update(def.name.as_bytes());
+        hasher.update((def.description.len() as u64).to_le_bytes());
+        hasher.update(def.description.as_bytes());
+        hasher.update([u8::from(def.strict)]);
+        update_canonical_json(&def.parameters, &mut hasher, false);
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn hash_agent_item(item: &AgentItem) -> String {
+    let mut hasher = Sha256::new();
+    match serde_json::to_value(item) {
+        Ok(val) => update_canonical_json(&val, &mut hasher, false),
+        Err(_) => {
+            let fallback = format!("{item:?}");
+            hasher.update(fallback.as_bytes());
+        }
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn hash_item_prefix(item_hashes: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((item_hashes.len() as u64).to_le_bytes());
+    for h in item_hashes {
+        hasher.update(h.as_bytes());
+        hasher.update([0_u8]);
+    }
+    hex::encode(hasher.finalize())
+}
+
+// ============================================================================
+// PromptCacheGuard
+// ============================================================================
+
+/// Cumulative telemetry counters recorded by [`PromptCacheGuard`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PromptCacheTelemetry {
+    pub rounds_checked: u64,
+    pub prefix_hits: u64,
+    pub prefix_breaks: u64,
+    pub static_prefix_violations: u64,
+    pub compaction_resets: u64,
+}
+
+/// Detailed verification verdict returned by [`PromptCacheGuard::verify_prefix_with_tools`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptCacheCheck {
+    pub cache_hit_eligible: bool,
+    pub static_prefix_intact: bool,
+    pub tools_prefix_intact: bool,
+    pub transcript_prefix_intact: bool,
+    pub matched_prefix_items: usize,
+    pub total_items: usize,
+    pub warning: Option<String>,
+}
+
+/// Tracks prefix stability across rounds so regressions that accidentally mutate
+/// `system_prompt`, tool definitions, or earlier cached turns are detected
+/// immediately.
+#[derive(Clone, Debug, Default)]
+pub struct PromptCacheGuard {
+    system_prompt_sha256: String,
+    tools_sha256: Option<String>,
+    last_prefix_len: usize,
+    last_prefix_sha256: String,
+    last_item_hashes: Vec<String>,
+    pending_compaction_reset: bool,
+    telemetry: PromptCacheTelemetry,
+}
+
+impl PromptCacheGuard {
+    #[must_use]
+    pub fn new(system_prompt: &str) -> Self {
+        Self {
+            system_prompt_sha256: sha256_hex(system_prompt.as_bytes()),
+            tools_sha256: None,
+            last_prefix_len: 0,
+            last_prefix_sha256: String::new(),
+            last_item_hashes: Vec::new(),
+            pending_compaction_reset: false,
+            telemetry: PromptCacheTelemetry::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_tools(system_prompt: &str, tools: &[ToolDefinition]) -> Self {
+        let mut guard = Self::new(system_prompt);
+        guard.tools_sha256 = Some(hash_tool_definitions(tools));
+        guard
+    }
+
+    #[must_use]
+    pub fn system_prompt_hash(&self) -> &str {
+        &self.system_prompt_sha256
+    }
+
+    #[must_use]
+    pub fn tools_hash(&self) -> Option<&str> {
+        self.tools_sha256.as_deref()
+    }
+
+    #[must_use]
+    pub fn last_prefix_hash(&self) -> &str {
+        &self.last_prefix_sha256
+    }
+
+    #[must_use]
+    pub fn telemetry(&self) -> PromptCacheTelemetry {
+        self.telemetry
+    }
+
+    /// Marks an intentional compaction boundary so the next verification resets
+    /// the transcript prefix baseline without treating compaction as an
+    /// accidental mid-session prefix mutation. Static `system_prompt` and
+    /// `tools` invariance remain strictly enforced.
+    pub fn note_compaction(&mut self) {
+        self.pending_compaction_reset = true;
+        self.telemetry.compaction_resets = self.telemetry.compaction_resets.saturating_add(1);
+    }
+
+    /// Explicitly asserts that the frozen static prefix (`system_prompt` and
+    /// optional `tools`) has not mutated.
+    pub fn assert_static_prefix(
+        &self,
+        system_prompt: &str,
+        tools: Option<&[ToolDefinition]>,
+    ) -> Result<(), String> {
+        let current_sys = sha256_hex(system_prompt.as_bytes());
+        if !self.system_prompt_sha256.is_empty() && current_sys != self.system_prompt_sha256 {
+            return Err("Prompt Cache 静态 system_prompt 前缀在会话中途发生变化".to_owned());
+        }
+        if let (Some(expected_tools), Some(actual_tools)) = (&self.tools_sha256, tools) {
+            let current_tools = hash_tool_definitions(actual_tools);
+            if current_tools != *expected_tools {
+                return Err("Prompt Cache 静态工具定义列表在会话中途发生变化".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the latest sent prefix and returns `true` when the previous
+    /// static + transcript prefix remained byte-identical (KV cache hit eligible).
+    pub fn verify_prefix(&mut self, system_prompt: &str, items: &[AgentItem]) -> bool {
+        self.verify_prefix_detailed(system_prompt, None, items)
+            .cache_hit_eligible
+    }
+
+    /// Verifies static `system_prompt`, static `tools`, and monotonic
+    /// append-only transcript prefix invariance, updating telemetry counters.
+    pub fn verify_prefix_with_tools(
+        &mut self,
+        system_prompt: &str,
+        tools: &[ToolDefinition],
+        items: &[AgentItem],
+    ) -> PromptCacheCheck {
+        self.verify_prefix_detailed(system_prompt, Some(tools), items)
+    }
+
+    fn verify_prefix_detailed(
+        &mut self,
+        system_prompt: &str,
+        tools: Option<&[ToolDefinition]>,
+        items: &[AgentItem],
+    ) -> PromptCacheCheck {
+        self.telemetry.rounds_checked = self.telemetry.rounds_checked.saturating_add(1);
+
+        let current_sys_hash = sha256_hex(system_prompt.as_bytes());
+        let static_prefix_intact = if self.system_prompt_sha256.is_empty() {
+            self.system_prompt_sha256 = current_sys_hash;
+            true
+        } else {
+            current_sys_hash == self.system_prompt_sha256
+        };
+
+        let tools_prefix_intact = match tools {
+            Some(defs) => {
+                let current_tools_hash = hash_tool_definitions(defs);
+                match &self.tools_sha256 {
+                    Some(expected) => current_tools_hash == *expected,
+                    None => {
+                        self.tools_sha256 = Some(current_tools_hash);
+                        true
+                    }
+                }
+            }
+            None => true,
+        };
+
+        let current_item_hashes: Vec<String> = items.iter().map(hash_agent_item).collect();
+        let compaction_reset = self.pending_compaction_reset;
+        self.pending_compaction_reset = false;
+
+        let mut first_mismatch: Option<usize> = None;
+        let matched_prefix_items = if compaction_reset || self.last_item_hashes.is_empty() {
+            current_item_hashes.len()
+        } else {
+            let mut matched = 0usize;
+            for (idx, prev_hash) in self.last_item_hashes.iter().enumerate() {
+                if current_item_hashes.get(idx) == Some(prev_hash) {
+                    matched += 1;
+                } else {
+                    first_mismatch = Some(idx);
+                    break;
+                }
+            }
+            matched
+        };
+
+        let transcript_prefix_intact = if compaction_reset || self.last_item_hashes.is_empty() {
+            true
+        } else {
+            current_item_hashes.len() >= self.last_item_hashes.len() && first_mismatch.is_none()
+        };
+
+        let mut warnings = Vec::new();
+        if !static_prefix_intact {
+            self.telemetry.static_prefix_violations =
+                self.telemetry.static_prefix_violations.saturating_add(1);
+            warnings.push(
+                "检测到静态 system_prompt 前缀发生变化，已破坏 Prompt Cache 命中".to_owned(),
+            );
+        }
+        if !tools_prefix_intact {
+            self.telemetry.static_prefix_violations =
+                self.telemetry.static_prefix_violations.saturating_add(1);
+            warnings.push("检测到静态工具定义前缀发生变化，已破坏 Prompt Cache 命中".to_owned());
+        }
+        if !transcript_prefix_intact {
+            if let Some(idx) = first_mismatch {
+                warnings.push(format!(
+                    "检测到历史转录前缀在第 {idx} 项发生非单调改动（上次 {} 项，本次 {} 项），已破坏 Prompt Cache 命中",
+                    self.last_item_hashes.len(),
+                    current_item_hashes.len()
+                ));
+            } else {
+                warnings.push(format!(
+                    "检测到历史转录未经压缩即缩短（上次 {} 项，本次 {} 项），已破坏 Prompt Cache 命中",
+                    self.last_item_hashes.len(),
+                    current_item_hashes.len()
+                ));
+            }
+        }
+
+        let cache_hit_eligible =
+            static_prefix_intact && tools_prefix_intact && transcript_prefix_intact;
+        if cache_hit_eligible {
+            self.telemetry.prefix_hits = self.telemetry.prefix_hits.saturating_add(1);
+        } else {
+            self.telemetry.prefix_breaks = self.telemetry.prefix_breaks.saturating_add(1);
+        }
+
+        // Update transcript baseline for subsequent rounds (never overwrite frozen
+        // `system_prompt_sha256` or `tools_sha256`, so static violations remain visible).
+        self.last_prefix_len = current_item_hashes.len();
+        self.last_prefix_sha256 = hash_item_prefix(&current_item_hashes);
+        self.last_item_hashes = current_item_hashes;
+
+        let warning = (!warnings.is_empty()).then(|| warnings.join("；"));
+        PromptCacheCheck {
+            cache_hit_eligible,
+            static_prefix_intact,
+            tools_prefix_intact,
+            transcript_prefix_intact,
+            matched_prefix_items,
+            total_items: items.len(),
+            warning,
+        }
+    }
+}
+
+// ============================================================================
+// SessionTranscript
+// ============================================================================
+
+/// Append-only structured transcript for one [`super::session::AgentSession`].
+///
+/// Intentionally named `SessionTranscript` (with [`Self::append`]) so callers
+/// never collide with CELLAN's M6 `history.push*` undo-stack lexical guard.
+#[derive(Clone, Debug, Default)]
+pub struct SessionTranscript {
+    items: Vec<AgentItem>,
+    next_item_id: ItemId,
+}
+
+impl SessionTranscript {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            next_item_id: 1,
+        }
+    }
+
+    /// Reconstructs a transcript from previously persisted items while advancing
+    /// `next_item_id` past every existing item ID.
+    #[must_use]
+    pub fn from_items(items: Vec<AgentItem>) -> Self {
+        let max_id = items.iter().map(AgentItem::item_id).max().unwrap_or(0);
+        Self {
+            items,
+            next_item_id: max_id.saturating_add(1).max(1),
+        }
+    }
+
+    pub fn allocate_item_id(&mut self) -> ItemId {
+        if self.next_item_id == 0 {
+            self.next_item_id = 1;
+        }
+        let id = self.next_item_id;
+        self.next_item_id = self.next_item_id.saturating_add(1);
+        id
+    }
+
+    pub fn append(&mut self, item: AgentItem) {
+        let floor = item.item_id().saturating_add(1);
+        if self.next_item_id < floor {
+            self.next_item_id = floor;
+        }
+        self.items.push(item);
+    }
+
+    #[must_use]
+    pub fn items(&self) -> &[AgentItem] {
+        &self.items
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn replace_items(&mut self, items: Vec<AgentItem>) {
+        let max_id = items.iter().map(AgentItem::item_id).max().unwrap_or(0);
+        let floor = max_id.saturating_add(1).max(1);
+        if self.next_item_id < floor {
+            self.next_item_id = floor;
+        }
+        self.items = items;
+    }
+
+    /// Returns the most recent primary (non-steered) user goal, falling back to
+    /// the latest user message if all messages were steered.
+    #[must_use]
+    pub fn active_user_goal(&self) -> Option<&str> {
+        self.items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                AgentItem::UserMessage {
+                    text,
+                    steered: false,
+                    ..
+                } if !text.trim().is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .or_else(|| {
+                self.items.iter().rev().find_map(|item| match item {
+                    AgentItem::UserMessage { text, .. } if !text.trim().is_empty() => {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+            })
+    }
+
+    /// Collects all exported files recorded across tool outputs in order.
+    #[must_use]
+    pub fn collected_exported_files(&self) -> Vec<ExportedFileRecord> {
+        let mut exported = Vec::new();
+        for item in &self.items {
+            if let AgentItem::ToolOutput { exported_files, .. } = item {
+                exported.extend(exported_files.iter().cloned());
+            }
+        }
+        exported
+    }
+
+    /// Validates that every `ToolCall` and `ToolOutput` in the transcript has a
+    /// matching partner by `call_id` (and no orphan outputs exist).
+    pub fn validate_tool_pairing(&self) -> Result<(), String> {
+        validate_items_tool_pairing(&self.items)
+    }
+}
+
+/// Validates strict 1:1 `ToolCall` <-> `ToolOutput` pairing across an item slice.
+pub fn validate_items_tool_pairing(items: &[AgentItem]) -> Result<(), String> {
+    let mut call_ids = HashSet::new();
+    let mut output_ids = HashSet::new();
+    for item in items {
+        match item {
+            AgentItem::ToolCall { call_id, .. } => {
+                call_ids.insert(call_id.as_str());
+            }
+            AgentItem::ToolOutput { call_id, .. } => {
+                if !call_ids.contains(call_id.as_str()) {
+                    return Err(format!("存在缺少前置 ToolCall 的孤立 ToolOutput: {call_id}"));
+                }
+                output_ids.insert(call_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    for call_id in call_ids {
+        if !output_ids.contains(call_id) {
+            return Err(format!("存在缺少 ToolOutput 配对的 ToolCall: {call_id}"));
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// TurnLoopGuard (Unbounded-Round Circuit Breaker)
+// ============================================================================
+
+/// Default thresholds for [`TurnLoopGuard`]. No fixed round cap exists.
+const DEFAULT_MAX_CONSECUTIVE_PARSE_ERRORS: usize = 4;
+const DEFAULT_TOOL_ERROR_NUDGE_STREAK: usize = 3;
+const DEFAULT_MAX_CONSECUTIVE_TOOL_ERRORS: usize = 6;
+const DEFAULT_EXACT_LOOP_NUDGE_REPEATS: usize = 4;
+const DEFAULT_EXACT_LOOP_STOP_AFTER_NUDGE: usize = 2;
+const DEFAULT_PING_PONG_WINDOW: usize = 6;
+const DEFAULT_RECENT_ROUNDS_CAP: usize = 12;
+
+/// Verdict emitted by [`TurnLoopGuard`] after observing one tool round.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoopCheckVerdict {
+    Continue,
+    Nudge(String),
+    Break(String),
+}
+
+/// Configurable thresholds for [`TurnLoopGuard`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopGuardConfig {
+    pub max_consecutive_parse_errors: usize,
+    pub tool_error_nudge_streak: usize,
+    pub max_consecutive_tool_errors: usize,
+    pub exact_loop_nudge_repeats: usize,
+    pub exact_loop_stop_after_nudge: usize,
+    pub ping_pong_window: usize,
+    pub recent_rounds_cap: usize,
+}
+
+impl Default for LoopGuardConfig {
+    fn default() -> Self {
+        Self {
+            max_consecutive_parse_errors: DEFAULT_MAX_CONSECUTIVE_PARSE_ERRORS,
+            tool_error_nudge_streak: DEFAULT_TOOL_ERROR_NUDGE_STREAK,
+            max_consecutive_tool_errors: DEFAULT_MAX_CONSECUTIVE_TOOL_ERRORS,
+            exact_loop_nudge_repeats: DEFAULT_EXACT_LOOP_NUDGE_REPEATS,
+            exact_loop_stop_after_nudge: DEFAULT_EXACT_LOOP_STOP_AFTER_NUDGE,
+            ping_pong_window: DEFAULT_PING_PONG_WINDOW,
+            recent_rounds_cap: DEFAULT_RECENT_ROUNDS_CAP,
+        }
+    }
+}
+
+/// Unbounded-round loop, parse-error, and ping-pong circuit breaker.
+#[derive(Clone, Debug)]
+pub struct TurnLoopGuard {
+    config: LoopGuardConfig,
+    consecutive_parse_errors: usize,
+    consecutive_tool_errors: usize,
+    recent_signatures: VecDeque<(u64, u64, bool)>,
+    loop_nudged: bool,
+    rounds_since_nudge: usize,
+}
+
+impl Default for TurnLoopGuard {
+    fn default() -> Self {
+        Self::with_config(LoopGuardConfig::default())
+    }
+}
+
+impl TurnLoopGuard {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_config(config: LoopGuardConfig) -> Self {
+        Self {
+            config,
+            consecutive_parse_errors: 0,
+            consecutive_tool_errors: 0,
+            recent_signatures: VecDeque::new(),
+            loop_nudged: false,
+            rounds_since_nudge: 0,
+        }
+    }
+
+    pub fn reset_parse_errors(&mut self) {
+        self.consecutive_parse_errors = 0;
+    }
+
+    pub fn record_parse_error(&mut self) -> Result<(), String> {
+        self.consecutive_parse_errors = self.consecutive_parse_errors.saturating_add(1);
+        if self.consecutive_parse_errors >= self.config.max_consecutive_parse_errors {
+            Err(format!(
+                "连续 {} 轮工具调用格式解析失败，已自动中止以防死循环。",
+                self.config.max_consecutive_parse_errors
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    #[must_use]
+    pub fn consecutive_parse_errors(&self) -> usize {
+        self.consecutive_parse_errors
+    }
+
+    #[must_use]
+    pub fn consecutive_tool_errors(&self) -> usize {
+        self.consecutive_tool_errors
+    }
+
+    fn is_repeating_tail(&self, repeats: usize) -> bool {
+        let n = self.recent_signatures.len();
+        if repeats == 0 || n < repeats {
+            return false;
+        }
+        let last = self.recent_signatures[n - 1];
+        self.recent_signatures
+            .iter()
+            .skip(n - repeats)
+            .all(|entry| entry.0 == last.0 && entry.1 == last.1)
+    }
+
+    fn is_ping_pong_tail(&self) -> bool {
+        let window = self.config.ping_pong_window;
+        let n = self.recent_signatures.len();
+        if window < 4 || n < window {
+            return false;
+        }
+        let start = n - window;
+        let a = self.recent_signatures[start];
+        let b = self.recent_signatures[start + 1];
+        if a.0 == b.0 && a.1 == b.1 {
+            return false;
+        }
+        for offset in 0..window {
+            let entry = self.recent_signatures[start + offset];
+            if entry.2 {
+                return false;
+            }
+            let expected = if offset % 2 == 0 { a } else { b };
+            if entry.0 != expected.0 || entry.1 != expected.1 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn observe_round(
+        &mut self,
+        calls: &[ProviderToolCall],
+        all_failed: bool,
+        mutated_workbook: bool,
+        obs_signature: u64,
+    ) -> LoopCheckVerdict {
+        self.consecutive_parse_errors = 0;
+
+        if all_failed {
+            self.consecutive_tool_errors = self.consecutive_tool_errors.saturating_add(1);
+        } else {
+            self.consecutive_tool_errors = 0;
+        }
+
+        if self.consecutive_tool_errors >= self.config.max_consecutive_tool_errors {
+            return LoopCheckVerdict::Break(format!(
+                "连续 {} 轮工具执行均报错且未恢复，已自动中止以防死循环。",
+                self.config.max_consecutive_tool_errors
+            ));
+        }
+
+        let batch_sig = hash_tool_batch(calls);
+        let fp = (batch_sig, obs_signature, mutated_workbook);
+        let prev = self.recent_signatures.back().copied();
+        self.recent_signatures.push_back(fp);
+        let cap = self.config.recent_rounds_cap.max(self.config.ping_pong_window);
+        while self.recent_signatures.len() > cap {
+            self.recent_signatures.pop_front();
+        }
+
+        if self.loop_nudged {
+            self.rounds_since_nudge = self.rounds_since_nudge.saturating_add(1);
+            let same_as_prev = prev.is_some_and(|p| p.0 == fp.0 && p.1 == fp.1);
+            if mutated_workbook && !same_as_prev {
+                self.loop_nudged = false;
+                self.rounds_since_nudge = 0;
+                return LoopCheckVerdict::Continue;
+            }
+            let still_repeating =
+                self.is_repeating_tail(self.config.exact_loop_stop_after_nudge)
+                    || self.is_ping_pong_tail();
+            if self.rounds_since_nudge >= self.config.exact_loop_stop_after_nudge
+                && still_repeating
+            {
+                return LoopCheckVerdict::Break(
+                    "检测到 AI 在纠偏后仍连续重复相同无进展操作，已自动中止以防死循环。".to_owned(),
+                );
+            }
+            if self.rounds_since_nudge >= 2 && !same_as_prev && !still_repeating && !all_failed {
+                self.loop_nudged = false;
+                self.rounds_since_nudge = 0;
+            }
+            return LoopCheckVerdict::Continue;
+        }
+
+        if self.is_repeating_tail(self.config.exact_loop_nudge_repeats) || self.is_ping_pong_tail()
+        {
+            self.loop_nudged = true;
+            self.rounds_since_nudge = 0;
+            return LoopCheckVerdict::Nudge(
+                "[程序提示] 检测到最近多轮在重复相同或交替工具调用且结果无变化。请勿继续重复查询，请直接基于已有信息执行下一步操作或向用户汇总结果。".to_owned(),
+            );
+        }
+
+        if self.consecutive_tool_errors == self.config.tool_error_nudge_streak {
+            return LoopCheckVerdict::Nudge(
+                "[程序提示] 已连续多轮工具执行报错，请先核对工作表名、单元格坐标或参数格式后再试；若确实受阻，请直接向用户说明原因。".to_owned(),
+            );
+        }
+
+        LoopCheckVerdict::Continue
+    }
+}
+
+// ============================================================================
+// ContextManager (Token Budgeting, Environment Deltas & 3-Tier Compaction)
+// ============================================================================
+
+/// Options passed to [`ContextManager::maybe_compact`].
+#[derive(Clone, Debug)]
+pub struct CompactionOptions<'a> {
+    pub config: &'a ModelProviderConfig,
+    pub system_prompt: &'a str,
+    pub tools: &'a [ToolDefinition],
+    pub previous_response_id: Option<&'a str>,
+    pub custom_instructions: Option<&'a str>,
+    pub force: bool,
+    pub keep_recent_override: Option<usize>,
+    /// When `true` (e.g. reactive HTTP 400 context overflow on ChatCompletions
+    /// without a `/responses/compact` endpoint), skip remote/LLM compaction
+    /// calls and fold locally with [`CompactionMode::DeterministicFallback`]
+    /// so we do not send another overflowing completion request.
+    pub deterministic_only: bool,
+}
+
+/// Summary returned when [`ContextManager::maybe_compact`] compacts a transcript.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactionOutcome {
+    pub mode: CompactionMode,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    pub compacted_items: usize,
+    pub summary_item: AgentItem,
+    pub usage: TokenUsage,
+}
+
+/// Token estimator and compaction coordinator for [`SessionTranscript`].
+#[derive(Clone, Debug)]
+pub struct ContextManager {
+    pub max_context_tokens: usize,
+    pub compact_trigger_ratio_pct: usize,
+    pub keep_recent_items: usize,
+}
+
+impl Default for ContextManager {
+    fn default() -> Self {
+        Self {
+            max_context_tokens: 128_000,
+            compact_trigger_ratio_pct: 75,
+            keep_recent_items: 12,
+        }
+    }
+}
+
+impl ContextManager {
+    #[must_use]
+    pub fn new(max_context_tokens: usize) -> Self {
+        Self {
+            max_context_tokens: max_context_tokens.max(1_024),
+            ..Self::default()
+        }
+    }
+
+    /// Conservative token estimate for a string accounting for ASCII (~4 bytes/token)
+    /// and CJK/non-ASCII density (~1 token/char).
+    #[must_use]
+    pub fn estimate_text_tokens(text: &str) -> usize {
+        let mut ascii_bytes = 0usize;
+        let mut non_ascii_chars = 0usize;
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                ascii_bytes += 1;
+            } else {
+                non_ascii_chars += 1;
+            }
+        }
+        ascii_bytes.div_ceil(4).saturating_add(non_ascii_chars)
+    }
+
+    /// Estimates token weight of a single [`AgentItem`] including structural overhead.
+    #[must_use]
+    pub fn estimate_item_tokens(item: &AgentItem) -> usize {
+        const ITEM_OVERHEAD: usize = 10;
+        let body = match item {
+            AgentItem::UserMessage {
+                text, attachments, ..
+            } => {
+                let mut t = Self::estimate_text_tokens(text);
+                for a in attachments {
+                    t = t.saturating_add(Self::estimate_text_tokens(a));
+                }
+                t
+            }
+            AgentItem::EnvironmentContext { content, .. } => Self::estimate_text_tokens(content),
+            AgentItem::Reasoning {
+                summary,
+                raw_content,
+                encrypted_content,
+                ..
+            } => {
+                let mut t = Self::estimate_text_tokens(summary);
+                if let Some(raw) = raw_content {
+                    t = t.saturating_add(Self::estimate_text_tokens(raw));
+                }
+                if let Some(enc) = encrypted_content {
+                    t = t.saturating_add(enc.len().div_ceil(4));
+                }
+                t
+            }
+            AgentItem::AssistantMessage { text, .. } => Self::estimate_text_tokens(text),
+            AgentItem::ToolCall {
+                call_id,
+                name,
+                arguments,
+                ..
+            } => {
+                let args_str = serde_json::to_string(arguments).unwrap_or_default();
+                Self::estimate_text_tokens(call_id)
+                    .saturating_add(Self::estimate_text_tokens(name))
+                    .saturating_add(Self::estimate_text_tokens(&args_str))
+            }
+            AgentItem::ToolOutput {
+                call_id,
+                tool_name,
+                output,
+                summary,
+                exported_files,
+                ..
+            } => {
+                let out_str = serde_json::to_string(output).unwrap_or_default();
+                let mut t = Self::estimate_text_tokens(call_id)
+                    .saturating_add(Self::estimate_text_tokens(tool_name))
+                    .saturating_add(Self::estimate_text_tokens(summary))
+                    .saturating_add(Self::estimate_text_tokens(&out_str));
+                for file in exported_files {
+                    t = t
+                        .saturating_add(Self::estimate_text_tokens(&file.display_name))
+                        .saturating_add(Self::estimate_text_tokens(&file.virtual_path));
+                }
+                t
+            }
+            AgentItem::CompactionSummary { summary_text, .. } => {
+                Self::estimate_text_tokens(summary_text)
+            }
+        };
+        body.saturating_add(ITEM_OVERHEAD)
+    }
+
+    /// Conservative token estimate accounting for ASCII and CJK UTF-8 density.
+    #[must_use]
+    pub fn estimate_tokens(&self, system_prompt: &str, items: &[AgentItem]) -> usize {
+        self.estimate_tokens_with_tools(system_prompt, &[], items)
+    }
+
+    /// Conservative token estimate including static `tools` JSON schemas.
+    #[must_use]
+    pub fn estimate_tokens_with_tools(
+        &self,
+        system_prompt: &str,
+        tools: &[ToolDefinition],
+        items: &[AgentItem],
+    ) -> usize {
+        let mut total = Self::estimate_text_tokens(system_prompt);
+        for def in tools {
+            total = total
+                .saturating_add(Self::estimate_text_tokens(&def.name))
+                .saturating_add(Self::estimate_text_tokens(&def.description))
+                .saturating_add(
+                    serde_json::to_string(&def.parameters)
+                        .map_or(0, |s| Self::estimate_text_tokens(&s)),
+                )
+                .saturating_add(8);
+        }
+        for item in items {
+            total = total.saturating_add(Self::estimate_item_tokens(item));
+        }
+        total
+    }
+
+    #[must_use]
+    pub fn compaction_threshold(&self) -> usize {
+        self.max_context_tokens
+            .saturating_mul(self.compact_trigger_ratio_pct)
+            / 100
+    }
+
+    #[must_use]
+    pub fn needs_compaction(&self, system_prompt: &str, items: &[AgentItem]) -> bool {
+        self.estimate_tokens(system_prompt, items) >= self.compaction_threshold()
+    }
+
+    #[must_use]
+    pub fn needs_compaction_with_tools(
+        &self,
+        system_prompt: &str,
+        tools: &[ToolDefinition],
+        items: &[AgentItem],
+    ) -> bool {
+        self.estimate_tokens_with_tools(system_prompt, tools, items) >= self.compaction_threshold()
+    }
+
+    /// Formats a trailing [`AgentItem::EnvironmentContext`] snapshot without
+    /// mutating the immutable system prompt prefix.
+    #[must_use]
+    pub fn build_environment_item(
+        &self,
+        item_id: ItemId,
+        turn_id: TurnId,
+        env: &WorkbookEnvSnapshot,
+        extra_notes: &[String],
+    ) -> AgentItem {
+        let mut lines = Vec::new();
+        let wb_label = env.workbook_name.as_deref().unwrap_or("未命名工作簿");
+        lines.push(format!(
+            "[工作簿环境快照] 工作簿: {wb_label} | 活动工作表: {} | 选区: {} | 工作表数: {} | 版本: ({}, {}, {})",
+            env.active_sheet_name,
+            env.selection_a1,
+            env.sheet_metas.len(),
+            env.revision.doc_uid,
+            env.revision.revision_gen,
+            env.revision.wb_epoch
+        ));
+
+        let mut flags = Vec::new();
+        if env.date_1904 {
+            flags.push("1904日期系统");
+        }
+        if env.calc_pending {
+            flags.push("存在待重算公式");
+        }
+        if env.in_collab_room {
+            flags.push(if env.collab_room_lost {
+                "协作房间断线"
+            } else {
+                "协作房间在线"
+            });
+        }
+        if env.has_private_parts {
+            flags.push("含受保护私有扩展部件");
+        }
+        if !flags.is_empty() {
+            lines.push(format!("状态标记: {}", flags.join(" / ")));
+        }
+
+        if !env.sheet_metas.is_empty() {
+            let mut sheet_parts = Vec::with_capacity(env.sheet_metas.len().min(24));
+            for meta in env.sheet_metas.iter().take(24) {
+                let mut desc = meta.name.clone();
+                let mut tags = Vec::new();
+                if meta.hidden {
+                    tags.push("隐藏");
+                }
+                if meta.protected {
+                    tags.push("保护");
+                }
+                if let Some((r1, c1, r2, c2)) = meta.used_bounds {
+                    tags.push("有数据");
+                    desc.push_str(&format!(
+                        "[R{}C{}:R{}C{}]",
+                        r1.saturating_add(1),
+                        c1.saturating_add(1),
+                        r2.saturating_add(1),
+                        c2.saturating_add(1)
+                    ));
+                }
+                if !tags.is_empty() {
+                    desc.push_str(&format!("({})", tags.join(",")));
+                }
+                sheet_parts.push(desc);
+            }
+            if env.sheet_metas.len() > 24 {
+                sheet_parts.push(format!("…共{}张表", env.sheet_metas.len()));
+            }
+            lines.push(format!("工作表列表: {}", sheet_parts.join(", ")));
+        }
+
+        for note in extra_notes {
+            let trimmed = note.trim();
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_owned());
+            }
+        }
+
+        AgentItem::EnvironmentContext {
+            id: item_id,
+            turn_id,
+            content: lines.join("\n"),
+            revision: Some(env.revision),
+        }
+    }
+
+    /// Builds a compact environment delta item ONLY when semantic workbook
+    /// environment state changed relative to `previous` (`doc_uid`, active sheet,
+    /// selection, sheet names/identities/hidden/protected flags, collaboration
+    /// status, `has_private_parts`) or when `extra_notes` are non-empty.
+    ///
+    /// Pure cell-edit revision ticks (`revision_gen`, `wb_epoch`, `cell_rev`,
+    /// `coord_rev`, `used_bounds`) do NOT emit trailing `EnvironmentContext`
+    /// items so prompt-cache prefixes stay clean and Chat Completions tool
+    /// rounds end cleanly on the `tool` observation.
+    #[must_use]
+    pub fn build_environment_delta_item(
+        &self,
+        item_id: ItemId,
+        turn_id: TurnId,
+        previous: Option<&WorkbookEnvSnapshot>,
+        current: &WorkbookEnvSnapshot,
+        extra_notes: &[String],
+    ) -> Option<AgentItem> {
+        let Some(prev) = previous else {
+            return Some(self.build_environment_item(item_id, turn_id, current, extra_notes));
+        };
+        let mut delta_lines = Vec::new();
+        if prev.revision.doc_uid != current.revision.doc_uid {
+            delta_lines.push(format!(
+                "工作簿切换: doc_uid {} -> {}",
+                prev.revision.doc_uid, current.revision.doc_uid
+            ));
+        }
+        if prev.active_sheet_name != current.active_sheet_name
+            || prev.active_sheet_identity != current.active_sheet_identity
+        {
+            delta_lines.push(format!(
+                "活动工作表切换: {} -> {}",
+                prev.active_sheet_name, current.active_sheet_name
+            ));
+        }
+        if prev.selection_a1 != current.selection_a1 || prev.selection_rect != current.selection_rect
+        {
+            delta_lines.push(format!(
+                "选区变更: {} -> {}",
+                prev.selection_a1, current.selection_a1
+            ));
+        }
+        let prev_sheets_semantic: Vec<(u64, &str, bool, bool)> = prev
+            .sheet_metas
+            .iter()
+            .map(|m| (m.identity, m.name.as_str(), m.hidden, m.protected))
+            .collect();
+        let curr_sheets_semantic: Vec<(u64, &str, bool, bool)> = current
+            .sheet_metas
+            .iter()
+            .map(|m| (m.identity, m.name.as_str(), m.hidden, m.protected))
+            .collect();
+        if prev_sheets_semantic != curr_sheets_semantic {
+            let names: Vec<&str> = current
+                .sheet_metas
+                .iter()
+                .take(24)
+                .map(|m| m.name.as_str())
+                .collect();
+            delta_lines.push(format!(
+                "工作表结构变更({}张): {}",
+                current.sheet_metas.len(),
+                names.join(", ")
+            ));
+        }
+        if prev.in_collab_room != current.in_collab_room
+            || prev.collab_room_lost != current.collab_room_lost
+        {
+            delta_lines.push(format!(
+                "协作状态变更: in_room={} lost={}",
+                current.in_collab_room, current.collab_room_lost
+            ));
+        }
+        if prev.has_private_parts != current.has_private_parts {
+            delta_lines.push(format!(
+                "原生扩展部件状态变更: has_private_parts={}",
+                current.has_private_parts
+            ));
+        }
+        for note in extra_notes {
+            let trimmed = note.trim();
+            if !trimmed.is_empty() {
+                delta_lines.push(trimmed.to_owned());
+            }
+        }
+        if delta_lines.is_empty() {
+            return None;
+        }
+        let content = format!("[工作簿环境增量]\n{}", delta_lines.join("\n"));
+        Some(AgentItem::EnvironmentContext {
+            id: item_id,
+            turn_id,
+            content,
+            revision: Some(current.revision),
+        })
+    }
+
+    /// Token-aware 3-tier compaction coordinator:
+    /// 1. Provider-native compaction (`ModelProvider::compact`, e.g., `/responses/compact`);
+    /// 2. Model-driven semantic summarization prompt via `ModelProvider::stream_round`;
+    /// 3. Deterministic structural fold fallback preserving every `ToolCall` <-> `ToolOutput` pair.
+    pub fn maybe_compact(
+        &self,
+        transcript: &mut SessionTranscript,
+        provider: &dyn ModelProvider,
+        opts: CompactionOptions<'_>,
+        cancel: &CancelToken,
+    ) -> Result<Option<CompactionOutcome>, String> {
+        cancel.check()?;
+        let tokens_before =
+            self.estimate_tokens_with_tools(opts.system_prompt, opts.tools, transcript.items());
+        if !opts.force && tokens_before < self.compaction_threshold() {
+            return Ok(None);
+        }
+
+        let keep_recent = opts.keep_recent_override.unwrap_or(self.keep_recent_items);
+        let split_idx = choose_safe_compaction_split(transcript.items(), keep_recent, opts.force);
+        if split_idx == 0 {
+            return Ok(None);
+        }
+
+        let older = transcript.items()[..split_idx].to_vec();
+        let recent = transcript.items()[split_idx..].to_vec();
+        let compacted_count = older.len();
+
+        let semantic_instructions = build_semantic_compaction_instructions(opts.custom_instructions);
+
+        let mut selected: Option<CompactionResponse> = None;
+        if !opts.deterministic_only {
+            // Tier 1: Provider-native compaction (remote `/responses/compact` or provider-handled).
+            let compact_req = CompactionRequest {
+                config: opts.config.clone(),
+                system_prompt: opts.system_prompt.to_owned(),
+                items: older.clone(),
+                previous_response_id: opts.previous_response_id.map(str::to_owned),
+                custom_instructions: Some(semantic_instructions.clone()),
+            };
+
+            if let Ok(resp) = provider.compact(compact_req, cancel.clone()) {
+                let has_replacement = resp
+                    .replacement_items
+                    .as_ref()
+                    .is_some_and(|r| !r.is_empty());
+                if has_replacement || !resp.summary_text.trim().is_empty() {
+                    selected = Some(resp);
+                }
+            }
+            cancel.check()?;
+
+            // Tier 2: Model-driven semantic summarization prompt via `stream_round`.
+            if selected.is_none() {
+                if let Ok(Some(resp)) = run_local_llm_compaction(
+                    provider,
+                    opts.config,
+                    &older,
+                    &semantic_instructions,
+                    cancel,
+                ) {
+                    selected = Some(resp);
+                }
+                cancel.check()?;
+            }
+        }
+
+        // Tier 3: Deterministic structured fold fallback.
+        let response = selected.unwrap_or_else(|| CompactionResponse {
+            mode: CompactionMode::DeterministicFallback,
+            summary_text: build_deterministic_summary(&older),
+            replacement_items: None,
+            usage: TokenUsage::default(),
+        });
+
+        let summary_id = transcript.allocate_item_id();
+        let mut new_items = Vec::new();
+        let mut mode = response.mode;
+
+        if let Some(mut repl) = response.replacement_items.filter(|r| !r.is_empty()) {
+            // Ensure replacement items preserve valid ToolCall <-> ToolOutput pairing;
+            // if server returned an unpaired slice, fall back to summary text only.
+            if validate_items_tool_pairing(&repl).is_ok() {
+                let has_summary_item = repl
+                    .iter()
+                    .any(|it| matches!(it, AgentItem::CompactionSummary { .. }));
+                if !has_summary_item {
+                    let preview = if response.summary_text.trim().is_empty() {
+                        build_deterministic_summary(&older)
+                    } else {
+                        response.summary_text.clone()
+                    };
+                    new_items.push(AgentItem::CompactionSummary {
+                        id: summary_id,
+                        summary_text: preview,
+                        compacted_items: compacted_count,
+                        estimated_tokens_before: tokens_before,
+                        estimated_tokens_after: 0,
+                        mode,
+                    });
+                }
+                new_items.append(&mut repl);
+            } else {
+                let fallback_text = if response.summary_text.trim().is_empty() {
+                    mode = CompactionMode::DeterministicFallback;
+                    build_deterministic_summary(&older)
+                } else {
+                    response.summary_text.clone()
+                };
+                new_items.push(AgentItem::CompactionSummary {
+                    id: summary_id,
+                    summary_text: fallback_text,
+                    compacted_items: compacted_count,
+                    estimated_tokens_before: tokens_before,
+                    estimated_tokens_after: 0,
+                    mode,
+                });
+            }
+        } else {
+            let summary_text = if response.summary_text.trim().is_empty() {
+                mode = CompactionMode::DeterministicFallback;
+                build_deterministic_summary(&older)
+            } else {
+                response.summary_text.clone()
+            };
+            new_items.push(AgentItem::CompactionSummary {
+                id: summary_id,
+                summary_text,
+                compacted_items: compacted_count,
+                estimated_tokens_before: tokens_before,
+                estimated_tokens_after: 0,
+                mode,
+            });
+        }
+
+        new_items.extend(recent);
+
+        let tokens_after =
+            self.estimate_tokens_with_tools(opts.system_prompt, opts.tools, &new_items);
+
+        // Stamp final `estimated_tokens_after` on the leading CompactionSummary item.
+        let mut emitted_summary_item = None;
+        for item in &mut new_items {
+            if let AgentItem::CompactionSummary {
+                estimated_tokens_after,
+                ..
+            } = item
+            {
+                *estimated_tokens_after = tokens_after;
+                emitted_summary_item = Some(item.clone());
+                break;
+            }
+        }
+
+        let summary_item = emitted_summary_item.unwrap_or_else(|| AgentItem::CompactionSummary {
+            id: summary_id,
+            summary_text: response.summary_text.clone(),
+            compacted_items: compacted_count,
+            estimated_tokens_before: tokens_before,
+            estimated_tokens_after: tokens_after,
+            mode,
+        });
+
+        transcript.replace_items(new_items);
+
+        Ok(Some(CompactionOutcome {
+            mode,
+            tokens_before,
+            tokens_after,
+            compacted_items: compacted_count,
+            summary_item,
+            usage: response.usage,
+        }))
+    }
+
+    /// Runs remote -> local LLM -> deterministic fallback compaction over `transcript`.
+    pub fn compact_transcript(
+        &self,
+        transcript: &mut SessionTranscript,
+        provider: &dyn ModelProvider,
+        system_prompt: &str,
+        _revision: Option<WorkbookRevision>,
+        cancel: &CancelToken,
+    ) -> Result<CompactionResponse, String> {
+        let default_cfg = ModelProviderConfig::default();
+        let outcome = self.maybe_compact(
+            transcript,
+            provider,
+            CompactionOptions {
+                config: &default_cfg,
+                system_prompt,
+                tools: &[],
+                previous_response_id: None,
+                custom_instructions: None,
+                force: true,
+                keep_recent_override: None,
+                deterministic_only: false,
+            },
+            cancel,
+        )?;
+        match outcome {
+            Some(done) => {
+                let summary_text = match &done.summary_item {
+                    AgentItem::CompactionSummary { summary_text, .. } => summary_text.clone(),
+                    _ => String::new(),
+                };
+                Ok(CompactionResponse {
+                    mode: done.mode,
+                    summary_text,
+                    replacement_items: None,
+                    usage: done.usage,
+                })
+            }
+            None => Ok(CompactionResponse {
+                mode: CompactionMode::DeterministicFallback,
+                summary_text: String::new(),
+                replacement_items: None,
+                usage: TokenUsage::default(),
+            }),
+        }
+    }
+}
+
+// ============================================================================
+// Compaction Helpers (Atomic Tool Pairing + Semantic & Deterministic Folding)
+// ============================================================================
+
+/// Partitions `items` into indivisible ranges so no `ToolCall` is ever split
+/// away from its matching `ToolOutput`s (or preceding `Reasoning` / `AssistantMessage`).
+fn partition_atomic_groups(items: &[AgentItem]) -> Vec<Range<usize>> {
+    let mut groups = Vec::new();
+    let mut i = 0usize;
+    let n = items.len();
+    while i < n {
+        let start = i;
+        let mut open_calls: HashSet<&str> = HashSet::new();
+
+        // Optional Reasoning + AssistantMessage preamble that leads directly into a ToolCall.
+        if matches!(items[i], AgentItem::Reasoning { .. }) {
+            i += 1;
+            if i < n && matches!(items[i], AgentItem::AssistantMessage { .. }) {
+                i += 1;
+            }
+        } else if matches!(items[i], AgentItem::AssistantMessage { .. }) {
+            i += 1;
+        }
+
+        if i < n && matches!(items[i], AgentItem::ToolCall { .. }) {
+            while i < n {
+                if let AgentItem::ToolCall { call_id, .. } = &items[i] {
+                    open_calls.insert(call_id.as_str());
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            // Consume matching ToolOutputs (and any interleaved items until every open call closes).
+            while i < n && !open_calls.is_empty() {
+                match &items[i] {
+                    AgentItem::ToolOutput { call_id, .. } => {
+                        open_calls.remove(call_id.as_str());
+                        i += 1;
+                    }
+                    AgentItem::ToolCall { call_id, .. } => {
+                        open_calls.insert(call_id.as_str());
+                        i += 1;
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+            groups.push(start..i);
+            continue;
+        }
+
+        if i == start {
+            i += 1;
+        }
+        groups.push(start..i);
+    }
+    groups
+}
+
+fn choose_safe_compaction_split(items: &[AgentItem], keep_recent_items: usize, force: bool) -> usize {
+    if items.len() <= 1 {
+        return 0;
+    }
+    let groups = partition_atomic_groups(items);
+    if groups.len() <= 1 {
+        return 0;
+    }
+
+    let mut kept_items = 0usize;
+    let mut first_kept_group = groups.len();
+    for (g_idx, range) in groups.iter().enumerate().rev() {
+        let group_len = range.end - range.start;
+        if kept_items > 0 && kept_items.saturating_add(group_len) > keep_recent_items {
+            break;
+        }
+        kept_items = kept_items.saturating_add(group_len);
+        first_kept_group = g_idx;
+        if kept_items >= keep_recent_items {
+            break;
+        }
+    }
+
+    if first_kept_group == 0 {
+        if force && groups.len() >= 2 {
+            // Forced compaction (e.g. context overflow): compact at least the oldest
+            // atomic group while keeping the latest atomic group intact.
+            first_kept_group = groups.len().saturating_sub(1);
+        } else {
+            return 0;
+        }
+    }
+
+    let mut split_idx = groups[first_kept_group].start;
+
+    // Paranoid check: ensure `items[split_idx..]` has no orphan ToolOutput referencing
+    // a ToolCall before `split_idx`. If found, move `split_idx` leftwards to that call's group.
+    loop {
+        let recent_calls: HashSet<&str> = items[split_idx..]
+            .iter()
+            .filter_map(|it| match it {
+                AgentItem::ToolCall { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let has_orphan_output = items[split_idx..].iter().any(|it| match it {
+            AgentItem::ToolOutput { call_id, .. } => !recent_calls.contains(call_id.as_str()),
+            _ => false,
+        });
+        if !has_orphan_output || first_kept_group == 0 {
+            break;
+        }
+        first_kept_group -= 1;
+        split_idx = groups[first_kept_group].start;
+    }
+
+    split_idx
+}
+
+fn build_semantic_compaction_instructions(custom_instructions: Option<&str>) -> String {
+    let mut prompt = String::from(
+        "请将以下较早的电子表格协作对话历史压缩为简洁、高保真的中文工作摘要（用于继续当前任务）。\n\
+         必须严格保留以下事实（不要编造，未发生则省略）：\n\
+         1. 当前用户核心目标与中途纠偏指令（Steer）；\n\
+         2. 已验证的工作表结构、列映射关系、口径与关键定位坐标；\n\
+         3. 已提交的工作簿修改摘要、撤销编号（undo_ids）及已交付的导出文件路径（/output 虚拟路径与文件名）；\n\
+         4. 尚未解决的差异项、报错原因、被用户拒绝的操作及拒绝理由（Deny reason）；\n\
+         5. 下一步待执行计划。",
+    );
+    if let Some(extra) = custom_instructions {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            prompt.push_str("\n额外压缩要求：\n");
+            prompt.push_str(trimmed);
+        }
+    }
+    prompt
+}
+
+fn run_local_llm_compaction(
+    provider: &dyn ModelProvider,
+    config: &ModelProviderConfig,
+    older_items: &[AgentItem],
+    semantic_instructions: &str,
+    cancel: &CancelToken,
+) -> Result<Option<CompactionResponse>, String> {
+    let digest = render_items_for_summarization(older_items, 24_000);
+    let user_prompt = format!("{semantic_instructions}\n\n--- 待压缩历史记录 ---\n{digest}");
+    let req = ProviderRequest {
+        config: config.clone(),
+        wire_api: config.wire_api,
+        system_prompt:
+            "你是电子表格 AI 执行层的上下文压缩器。只输出结构化摘要文本，不调用任何工具。"
+                .to_owned(),
+        items: vec![AgentItem::UserMessage {
+            id: 1,
+            text: user_prompt,
+            attachments: Vec::new(),
+            steered: false,
+        }],
+        tools: Vec::new(),
+        parallel_tool_calls: false,
+        previous_response_id: None,
+        prompt_cache_key: None,
+    };
+
+    let mut final_text = String::new();
+    let mut streamed_text = String::new();
+    let mut usage = TokenUsage::default();
+    let mut failed = false;
+
+    let res = provider.stream_round(req, cancel.clone(), &mut |ev| match ev {
+        ProviderEvent::TextDelta(delta) => streamed_text.push_str(&delta),
+        ProviderEvent::Completed {
+            visible_text,
+            usage: round_usage,
+            ..
+        } => {
+            final_text = visible_text;
+            usage = round_usage;
+        }
+        ProviderEvent::ContextOverflow(_) | ProviderEvent::Failed(_) => {
+            failed = true;
+        }
+        ProviderEvent::ResponseStarted { .. }
+        | ProviderEvent::ReasoningDelta(_)
+        | ProviderEvent::ToolCallDelta { .. } => {}
+    });
+
+    if res.is_err() || failed {
+        return Ok(None);
+    }
+    let summary = if !final_text.trim().is_empty() {
+        final_text.trim().to_owned()
+    } else {
+        streamed_text.trim().to_owned()
+    };
+    if summary.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(CompactionResponse {
+        mode: CompactionMode::LocalLlm,
+        summary_text: summary,
+        replacement_items: None,
+        usage,
+    }))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+fn render_items_for_summarization(items: &[AgentItem], max_chars: usize) -> String {
+    let mut out = String::new();
+    for item in items {
+        let line = match item {
+            AgentItem::UserMessage { text, steered, .. } => {
+                let tag = if *steered { "用户中途纠偏" } else { "用户目标" };
+                format!("[{tag}] {}\n", truncate_chars(text.trim(), 600))
+            }
+            AgentItem::EnvironmentContext { content, .. } => {
+                format!("[环境] {}\n", truncate_chars(content.trim(), 400))
+            }
+            AgentItem::AssistantMessage { text, .. } => {
+                format!("[助手] {}\n", truncate_chars(text.trim(), 500))
+            }
+            AgentItem::ToolCall {
+                name, arguments, ..
+            } => {
+                let args = serde_json::to_string(arguments).unwrap_or_default();
+                format!("[工具调用:{name}] {}\n", truncate_chars(&args, 300))
+            }
+            AgentItem::ToolOutput {
+                tool_name,
+                ok,
+                summary,
+                output,
+                is_denied,
+                undo_ids,
+                exported_files,
+                ..
+            } => {
+                let status = if *is_denied {
+                    "已拒绝"
+                } else if *ok {
+                    "成功"
+                } else {
+                    "失败"
+                };
+                let payload = serde_json::to_string(output).unwrap_or_default();
+                let mut extra = String::new();
+                if !undo_ids.is_empty() {
+                    extra.push_str(&format!(" undo_ids={undo_ids:?}"));
+                }
+                if !exported_files.is_empty() {
+                    let files: Vec<&str> = exported_files
+                        .iter()
+                        .map(|f| f.virtual_path.as_str())
+                        .collect();
+                    extra.push_str(&format!(" exports={files:?}"));
+                }
+                format!(
+                    "[工具结果:{tool_name}:{status}]{extra} {} | {}\n",
+                    truncate_chars(summary.trim(), 240),
+                    truncate_chars(&payload, 360)
+                )
+            }
+            AgentItem::CompactionSummary { summary_text, .. } => {
+                format!("[既有摘要] {}\n", truncate_chars(summary_text.trim(), 800))
+            }
+            AgentItem::Reasoning { .. } => continue,
+        };
+        if out.len().saturating_add(line.len()) > max_chars {
+            out.push_str("…(更早明细已截断)\n");
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+/// Builds a deterministic structured summary preserving user goal, steers,
+/// column mappings/keys found in outputs, committed edits, exported files,
+/// approval denials, and unresolved errors.
+#[must_use]
+pub fn build_deterministic_summary(older_items: &[AgentItem]) -> String {
+    let mut prior_summaries = Vec::new();
+    let mut user_goals = Vec::new();
+    let mut steers = Vec::new();
+    let mut latest_env: Option<String> = None;
+    let mut verified_mappings = Vec::new();
+    let mut committed_actions = Vec::new();
+    let mut exported_files: Vec<String> = Vec::new();
+    let mut unresolved_issues = Vec::new();
+    let mut tool_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+
+    for item in older_items {
+        match item {
+            AgentItem::CompactionSummary { summary_text, .. } => {
+                let trimmed = summary_text.trim();
+                if !trimmed.is_empty() {
+                    prior_summaries.push(truncate_chars(trimmed, 600));
+                }
+            }
+            AgentItem::UserMessage { text, steered, .. } => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if *steered {
+                    steers.push(truncate_chars(trimmed, 240));
+                } else {
+                    user_goals.push(truncate_chars(trimmed, 300));
+                }
+            }
+            AgentItem::EnvironmentContext { content, .. } => {
+                let first_line = content.lines().next().unwrap_or(content).trim();
+                if !first_line.is_empty() {
+                    latest_env = Some(truncate_chars(first_line, 240));
+                }
+            }
+            AgentItem::ToolOutput {
+                tool_name,
+                ok,
+                output,
+                summary,
+                is_denied,
+                undo_ids,
+                exported_files: files,
+                ..
+            } => {
+                let entry = tool_counts.entry(tool_name.clone()).or_insert((0, 0));
+                if *ok {
+                    entry.0 += 1;
+                } else {
+                    entry.1 += 1;
+                }
+
+                // Extract column mapping / reconciliation hints if present in structured JSON.
+                if let Some(obj) = output.as_object() {
+                    for key in ["column_mapping", "mappings", "columns", "headers", "matched_keys"] {
+                        if let Some(val) = obj.get(key) {
+                            let s = serde_json::to_string(val).unwrap_or_default();
+                            if !s.is_empty() && verified_mappings.len() < 8 {
+                                verified_mappings.push(format!(
+                                    "{tool_name}.{key}={}",
+                                    truncate_chars(&s, 200)
+                                ));
+                            }
+                        }
+                    }
+                    for key in ["discrepancies", "unmatched", "differences", "missing"] {
+                        if let Some(val) = obj.get(key)
+                            && !val.is_null()
+                            && val != &JsonValue::Array(Vec::new())
+                            && val != &JsonValue::from(0)
+                            && unresolved_issues.len() < 10
+                        {
+                            let s = serde_json::to_string(val).unwrap_or_default();
+                            unresolved_issues.push(format!(
+                                "差异({tool_name}.{key}): {}",
+                                truncate_chars(&s, 200)
+                            ));
+                        }
+                    }
+                }
+
+                if !undo_ids.is_empty() {
+                    committed_actions.push(format!(
+                        "{tool_name}: {} (undo_ids={undo_ids:?})",
+                        truncate_chars(summary.trim(), 160)
+                    ));
+                }
+                for f in files {
+                    exported_files.push(format!(
+                        "{} ({}, {} bytes)",
+                        f.virtual_path, f.display_name, f.bytes_written
+                    ));
+                }
+                if *is_denied {
+                    let reason = output
+                        .get("reason")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or(summary.as_str());
+                    unresolved_issues.push(format!(
+                        "用户拒绝 {tool_name}: {}",
+                        truncate_chars(reason.trim(), 200)
+                    ));
+                } else if !*ok {
+                    let err = output
+                        .get("error")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or(summary.as_str());
+                    unresolved_issues.push(format!(
+                        "工具失败 {tool_name}: {}",
+                        truncate_chars(err.trim(), 200)
+                    ));
+                }
+            }
+            AgentItem::AssistantMessage { .. }
+            | AgentItem::ToolCall { .. }
+            | AgentItem::Reasoning { .. } => {}
+        }
+    }
+
+    let mut sections = Vec::new();
+    sections.push(format!(
+        "[确定性上下文折叠摘要 | 已折叠 {} 条历史记录]",
+        older_items.len()
+    ));
+
+    if let Some(prev) = prior_summaries.last() {
+        sections.push(format!("先前摘要:\n{prev}"));
+    }
+    if let Some(goal) = user_goals.last() {
+        sections.push(format!("当前用户目标: {goal}"));
+    }
+    if !steers.is_empty() {
+        sections.push(format!("中途纠偏指令: {}", steers.join(" ; ")));
+    }
+    if let Some(env) = latest_env {
+        sections.push(format!("最近环境状态: {env}"));
+    }
+    if !verified_mappings.is_empty() {
+        sections.push(format!("已确认列映射/结构:\n- {}", verified_mappings.join("\n- ")));
+    }
+    if !committed_actions.is_empty() {
+        sections.push(format!("已提交写入:\n- {}", committed_actions.join("\n- ")));
+    }
+    if !exported_files.is_empty() {
+        sections.push(format!("已交付导出文件:\n- {}", exported_files.join("\n- ")));
+    }
+    if !unresolved_issues.is_empty() {
+        sections.push(format!("未解决差异/报错/拒绝:\n- {}", unresolved_issues.join("\n- ")));
+    }
+    if !tool_counts.is_empty() {
+        let stats: Vec<String> = tool_counts
+            .into_iter()
+            .map(|(name, (ok, err))| format!("{name}(成功:{ok},失败:{err})"))
+            .collect();
+        sections.push(format!("历史工具调用统计: {}", stats.join(", ")));
+    }
+
+    sections.join("\n")
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_runtime::protocol::{ToolSource, WireApi};
+    use crate::ai_runtime::traits::SheetMetaSnapshot;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockCompactionProvider {
+        remote_response: Option<Result<CompactionResponse, String>>,
+        stream_summary: Option<String>,
+        compact_calls: AtomicUsize,
+        stream_calls: AtomicUsize,
+    }
+
+    impl ModelProvider for MockCompactionProvider {
+        fn stream_round(
+            &self,
+            _req: ProviderRequest,
+            _cancel: CancelToken,
+            on_event: &mut dyn FnMut(ProviderEvent),
+        ) -> Result<(), String> {
+            self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(text) = &self.stream_summary {
+                on_event(ProviderEvent::TextDelta(text.clone()));
+                on_event(ProviderEvent::Completed {
+                    response_id: Some("resp-compact".to_owned()),
+                    visible_text: text.clone(),
+                    reasoning: None,
+                    encrypted_reasoning: None,
+                    tool_calls: Vec::new(),
+                    parse_errors: Vec::new(),
+                    finish_reason: Some("stop".to_owned()),
+                    usage: TokenUsage {
+                        input_tokens: 100,
+                        cached_input_tokens: 0,
+                        output_tokens: 40,
+                        reasoning_tokens: 0,
+                        total_tokens: 140,
+                    },
+                });
+                Ok(())
+            } else {
+                Err("stream unavailable".to_owned())
+            }
+        }
+
+        fn supports_remote_compaction(&self, config: &ModelProviderConfig) -> bool {
+            matches!(config.wire_api, WireApi::Responses)
+        }
+
+        fn compact(
+            &self,
+            _req: CompactionRequest,
+            _cancel: CancelToken,
+        ) -> Result<CompactionResponse, String> {
+            self.compact_calls.fetch_add(1, Ordering::SeqCst);
+            match &self.remote_response {
+                Some(Ok(resp)) => Ok(resp.clone()),
+                Some(Err(err)) => Err(err.clone()),
+                None => Err("remote compact unsupported".to_owned()),
+            }
+        }
+    }
+
+    fn sample_tools() -> Vec<ToolDefinition> {
+        vec![
+            ToolDefinition {
+                name: "apply_workbook_patch".to_owned(),
+                description: "Apply patch".to_owned(),
+                parameters: serde_json::json!({"type": "object", "properties": {"ops": {"type": "array"}}}),
+                strict: false,
+            },
+            ToolDefinition {
+                name: "inspect_sheet".to_owned(),
+                description: "Inspect sheet".to_owned(),
+                parameters: serde_json::json!({"type": "object", "properties": {"sheet": {"type": "string"}}}),
+                strict: false,
+            },
+        ]
+    }
+
+    fn sample_transcript_with_pairs() -> SessionTranscript {
+        let mut tr = SessionTranscript::new();
+        let id = tr.allocate_item_id();
+        tr.append(AgentItem::UserMessage {
+            id,
+            text: "请核对客户应收台账并导出差异清单".to_owned(),
+            attachments: vec!["/mnt/ledger.xlsx".to_owned()],
+            steered: false,
+        });
+        for round in 1..=6_u64 {
+            let call_id = format!("call_{round}");
+            let cid = tr.allocate_item_id();
+            tr.append(AgentItem::ToolCall {
+                id: cid,
+                call_id: call_id.clone(),
+                name: "inspect_sheet".to_owned(),
+                arguments: serde_json::json!({"sheet": format!("Sheet{round}"), "range": "A1:F50"}),
+                source: ToolSource::Native,
+            });
+            let oid = tr.allocate_item_id();
+            let exported = if round == 2 {
+                vec![ExportedFileRecord {
+                    host_path: PathBuf::from("C:/out/diff.xlsx"),
+                    display_name: "diff.xlsx".to_owned(),
+                    virtual_path: "/output/diff.xlsx".to_owned(),
+                    bytes_written: 4096,
+                }]
+            } else {
+                Vec::new()
+            };
+            let output = if round == 1 {
+                serde_json::json!({
+                    "ok": true,
+                    "column_mapping": {"客户名称": "B", "金额": "E"},
+                    "payload": "x".repeat(400)
+                })
+            } else if round == 3 {
+                serde_json::json!({
+                    "ok": false,
+                    "discrepancies": ["INV-009 差额 12.50"],
+                    "error": "sheet locked"
+                })
+            } else {
+                serde_json::json!({"ok": true, "rows": 50, "payload": "y".repeat(300)})
+            };
+            tr.append(AgentItem::ToolOutput {
+                id: oid,
+                call_id,
+                tool_name: "inspect_sheet".to_owned(),
+                ok: round != 3,
+                output,
+                summary: format!("round {round} done"),
+                is_denied: false,
+                duration_ms: 0,
+                undo_ids: if round == 2 { vec![101] } else { Vec::new() },
+                exported_files: exported,
+            });
+        }
+        tr
+    }
+
+    #[test]
+    fn prompt_cache_guard_enforces_static_prefix_and_monotonic_tail() {
+        let tools = sample_tools();
+        let sys = "You are CELLAN static system prompt.";
+        let mut guard = PromptCacheGuard::with_tools(sys, &tools);
+
+        let mut tr = SessionTranscript::new();
+        let id1 = tr.allocate_item_id();
+        tr.append(AgentItem::UserMessage {
+            id: id1,
+            text: "查看表一".to_owned(),
+            attachments: Vec::new(),
+            steered: false,
+        });
+
+        let c1 = guard.verify_prefix_with_tools(sys, &tools, tr.items());
+        assert!(c1.cache_hit_eligible);
+        assert!(c1.warning.is_none());
+
+        // Appending dynamic EnvironmentContext at the tail preserves prefix cache hit.
+        let id2 = tr.allocate_item_id();
+        tr.append(AgentItem::EnvironmentContext {
+            id: id2,
+            turn_id: 1,
+            content: "[工作簿环境增量] 选区变更: A1 -> B5".to_owned(),
+            revision: Some(WorkbookRevision::new(1, 2, 1)),
+        });
+        let c2 = guard.verify_prefix_with_tools(sys, &tools, tr.items());
+        assert!(c2.cache_hit_eligible);
+        assert!(c2.static_prefix_intact);
+        assert!(c2.tools_prefix_intact);
+        assert!(c2.transcript_prefix_intact);
+        assert_eq!(c2.matched_prefix_items, 1);
+
+        // Mutating static system prompt MUST be flagged immediately.
+        let c3 = guard.verify_prefix_with_tools("MUTATED system prompt", &tools, tr.items());
+        assert!(!c3.cache_hit_eligible);
+        assert!(!c3.static_prefix_intact);
+        assert!(c3.warning.as_deref().unwrap_or("").contains("system_prompt"));
+        assert!(guard.assert_static_prefix("MUTATED system prompt", Some(&tools)).is_err());
+
+        // Mutating tool definitions MUST be flagged immediately.
+        let mut altered_tools = tools.clone();
+        altered_tools[0].description = "Changed description".to_owned();
+        let c4 = guard.verify_prefix_with_tools(sys, &altered_tools, tr.items());
+        assert!(!c4.cache_hit_eligible);
+        assert!(!c4.tools_prefix_intact);
+        assert!(c4.warning.as_deref().unwrap_or("").contains("工具定义"));
+
+        // Mutating an earlier transcript item breaks prefix invariance.
+        let mut broken = tr.items().to_vec();
+        if let AgentItem::UserMessage { text, .. } = &mut broken[0] {
+            *text = "被篡改的历史消息".to_owned();
+        }
+        let c5 = guard.verify_prefix_with_tools(sys, &tools, &broken);
+        assert!(!c5.cache_hit_eligible);
+        assert!(!c5.transcript_prefix_intact);
+        assert_eq!(c5.matched_prefix_items, 0);
+
+        // Explicit compaction reset allows shortened transcript without false transcript alarm.
+        guard.note_compaction();
+        let c6 = guard.verify_prefix_with_tools(sys, &tools, &tr.items()[1..]);
+        assert!(c6.cache_hit_eligible);
+        assert_eq!(guard.telemetry().compaction_resets, 1);
+    }
+
+    #[test]
+    fn context_manager_supports_remote_semantic_and_deterministic_compaction() {
+        let cancel = CancelToken::new();
+        let cfg = ModelProviderConfig {
+            wire_api: WireApi::Responses,
+            max_context_tokens: 512,
+            ..ModelProviderConfig::default()
+        };
+        let mgr = ContextManager {
+            max_context_tokens: 512,
+            compact_trigger_ratio_pct: 50,
+            keep_recent_items: 4,
+        };
+
+        // 1. Remote `/responses/compact` path
+        let mut tr1 = sample_transcript_with_pairs();
+        let remote_provider = MockCompactionProvider {
+            remote_response: Some(Ok(CompactionResponse {
+                mode: CompactionMode::RemoteResponses,
+                summary_text: "远端压缩摘要：已确认客户列B、金额列E，已导出 /output/diff.xlsx".to_owned(),
+                replacement_items: None,
+                usage: TokenUsage {
+                    input_tokens: 200,
+                    cached_input_tokens: 100,
+                    output_tokens: 30,
+                    reasoning_tokens: 0,
+                    total_tokens: 230,
+                },
+            })),
+            stream_summary: None,
+            compact_calls: AtomicUsize::new(0),
+            stream_calls: AtomicUsize::new(0),
+        };
+        let out1 = mgr
+            .maybe_compact(
+                &mut tr1,
+                &remote_provider,
+                CompactionOptions {
+                    config: &cfg,
+                    system_prompt: "static",
+                    tools: &[],
+                    previous_response_id: Some("resp-1"),
+                    custom_instructions: None,
+                    force: false,
+                    keep_recent_override: None,
+                    deterministic_only: false,
+                },
+                &cancel,
+            )
+            .unwrap()
+            .expect("should trigger compaction");
+        assert_eq!(out1.mode, CompactionMode::RemoteResponses);
+        assert!(out1.tokens_after < out1.tokens_before);
+        assert!(tr1.validate_tool_pairing().is_ok());
+        assert_eq!(remote_provider.compact_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(remote_provider.stream_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Local LLM semantic summarization fallback when remote compact fails
+        let mut tr2 = sample_transcript_with_pairs();
+        let local_llm_provider = MockCompactionProvider {
+            remote_response: Some(Err("404 not found".to_owned())),
+            stream_summary: Some(
+                "本地语义摘要：目标核对客户应收台账；列映射 客户名称=B、金额=E；已导出 /output/diff.xlsx；未解决 INV-009 差额 12.50"
+                    .to_owned(),
+            ),
+            compact_calls: AtomicUsize::new(0),
+            stream_calls: AtomicUsize::new(0),
+        };
+        let out2 = mgr
+            .maybe_compact(
+                &mut tr2,
+                &local_llm_provider,
+                CompactionOptions {
+                    config: &cfg,
+                    system_prompt: "static",
+                    tools: &[],
+                    previous_response_id: None,
+                    custom_instructions: Some("保留发票号"),
+                    force: false,
+                    keep_recent_override: None,
+                    deterministic_only: false,
+                },
+                &cancel,
+            )
+            .unwrap()
+            .expect("should trigger local llm compaction");
+        assert_eq!(out2.mode, CompactionMode::LocalLlm);
+        assert!(tr2.validate_tool_pairing().is_ok());
+        assert_eq!(local_llm_provider.stream_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Deterministic structured fold fallback when both remote and stream fail
+        let mut tr3 = sample_transcript_with_pairs();
+        let offline_provider = MockCompactionProvider {
+            remote_response: None,
+            stream_summary: None,
+            compact_calls: AtomicUsize::new(0),
+            stream_calls: AtomicUsize::new(0),
+        };
+        let out3 = mgr
+            .maybe_compact(
+                &mut tr3,
+                &offline_provider,
+                CompactionOptions {
+                    config: &cfg,
+                    system_prompt: "static",
+                    tools: &[],
+                    previous_response_id: None,
+                    custom_instructions: None,
+                    force: false,
+                    keep_recent_override: None,
+                    deterministic_only: false,
+                },
+                &cancel,
+            )
+            .unwrap()
+            .expect("should trigger deterministic compaction");
+        assert_eq!(out3.mode, CompactionMode::DeterministicFallback);
+        assert!(tr3.validate_tool_pairing().is_ok());
+        let AgentItem::CompactionSummary { summary_text, .. } = &tr3.items()[0] else {
+            panic!("first item must be CompactionSummary");
+        };
+        assert!(summary_text.contains("客户应收台账"));
+        assert!(summary_text.contains("/output/diff.xlsx"));
+        assert!(summary_text.contains("column_mapping"));
+        assert!(summary_text.contains("INV-009"));
+    }
+
+    #[test]
+    fn turn_loop_guard_detects_exact_repeat_ping_pong_and_error_streaks() {
+        let call_a = vec![ProviderToolCall {
+            call_id: "c1".to_owned(),
+            name: "inspect_sheet".to_owned(),
+            arguments: serde_json::json!({"range": "A1:C10", "sheet": "Sheet1"}),
+        }];
+        // Same arguments with reversed key order + different call_id must hash identically!
+        let call_a_reordered = vec![ProviderToolCall {
+            call_id: "c99".to_owned(),
+            name: "inspect_sheet".to_owned(),
+            arguments: serde_json::json!({"sheet": "Sheet1", "range": "A1:C10"}),
+        }];
+        assert_eq!(hash_tool_batch(&call_a), hash_tool_batch(&call_a_reordered));
+
+        // Top-level elapsed_ms is ignored, while nested user data inside value is hashed!
+        let obs1 = serde_json::json!({"ok": true, "elapsed_ms": 12, "value": {"elapsed_ms": 100}});
+        let obs2 = serde_json::json!({"ok": true, "elapsed_ms": 999, "value": {"elapsed_ms": 100}});
+        let obs3 = serde_json::json!({"ok": true, "elapsed_ms": 999, "value": {"elapsed_ms": 200}});
+        assert_eq!(
+            hash_single_observation(true, &obs1),
+            hash_single_observation(true, &obs2)
+        );
+        assert_ne!(
+            hash_single_observation(true, &obs2),
+            hash_single_observation(true, &obs3)
+        );
+
+        // Exact repeat: 4th round nudges, 2 more identical rounds break.
+        let mut guard = TurnLoopGuard::new();
+        let obs_sig = hash_single_observation(true, &obs1);
+        for _ in 0..3 {
+            assert_eq!(
+                guard.observe_round(&call_a, false, false, obs_sig),
+                LoopCheckVerdict::Continue
+            );
+        }
+        assert!(matches!(
+            guard.observe_round(&call_a_reordered, false, false, obs_sig),
+            LoopCheckVerdict::Nudge(_)
+        ));
+        assert_eq!(
+            guard.observe_round(&call_a, false, false, obs_sig),
+            LoopCheckVerdict::Continue
+        );
+        assert!(matches!(
+            guard.observe_round(&call_a, false, false, obs_sig),
+            LoopCheckVerdict::Break(_)
+        ));
+
+        // Ping-pong A-B-A-B-A-B nudges on 6th round.
+        let call_b = vec![ProviderToolCall {
+            call_id: "b1".to_owned(),
+            name: "search_cells".to_owned(),
+            arguments: serde_json::json!({"query": "total"}),
+        }];
+        let mut pp = TurnLoopGuard::new();
+        let obs_b = hash_single_observation(true, &obs3);
+        for step in 0..5 {
+            let verdict = if step % 2 == 0 {
+                pp.observe_round(&call_a, false, false, obs_sig)
+            } else {
+                pp.observe_round(&call_b, false, false, obs_b)
+            };
+            assert_eq!(verdict, LoopCheckVerdict::Continue);
+        }
+        assert!(matches!(
+            pp.observe_round(&call_b, false, false, obs_b),
+            LoopCheckVerdict::Nudge(_)
+        ));
+
+        // Consecutive parse errors break on 4th error.
+        let mut parse_guard = TurnLoopGuard::new();
+        assert!(parse_guard.record_parse_error().is_ok());
+        assert!(parse_guard.record_parse_error().is_ok());
+        assert!(parse_guard.record_parse_error().is_ok());
+        assert!(parse_guard.record_parse_error().is_err());
+
+        // Consecutive tool error streak nudges at 3, breaks at 6.
+        let mut err_guard = TurnLoopGuard::new();
+        for step in 1..=6_u64 {
+            let unique_call = vec![ProviderToolCall {
+                call_id: format!("e{step}"),
+                name: "apply_workbook_patch".to_owned(),
+                arguments: serde_json::json!({"step": step}),
+            }];
+            let verdict = err_guard.observe_round(&unique_call, true, false, step);
+            match step {
+                3 => assert!(matches!(verdict, LoopCheckVerdict::Nudge(_))),
+                6 => assert!(matches!(verdict, LoopCheckVerdict::Break(_))),
+                _ => assert_eq!(verdict, LoopCheckVerdict::Continue),
+            }
+        }
+    }
+
+    #[test]
+    fn environment_delta_emits_only_when_changed() {
+        let mgr = ContextManager::default();
+        let env1 = WorkbookEnvSnapshot {
+            revision: WorkbookRevision::new(7, 1, 1),
+            workbook_name: Some("账簿.xlsx".to_owned()),
+            active_sheet_idx: 0,
+            active_sheet_name: "Sheet1".to_owned(),
+            active_sheet_identity: 10,
+            selection_rect: (0, 0, 0, 0),
+            selection_a1: "A1".to_owned(),
+            sheet_metas: vec![SheetMetaSnapshot {
+                index: 0,
+                identity: 10,
+                name: "Sheet1".to_owned(),
+                hidden: false,
+                protected: false,
+                used_bounds: Some((0, 0, 9, 4)),
+                cell_rev: 1,
+                coord_rev: 1,
+            }],
+            ..WorkbookEnvSnapshot::default()
+        };
+        assert!(mgr.build_environment_delta_item(1, 1, None, &env1, &[]).is_some());
+        assert!(mgr
+            .build_environment_delta_item(2, 1, Some(&env1), &env1, &[])
+            .is_none());
+
+        let mut env2 = env1.clone();
+        env2.selection_a1 = "B2:D8".to_owned();
+        let delta = mgr
+            .build_environment_delta_item(3, 2, Some(&env1), &env2, &[])
+            .expect("selection change should emit delta");
+        let AgentItem::EnvironmentContext { content, .. } = delta else {
+            panic!("expected EnvironmentContext");
+        };
+        assert!(content.contains("A1 -> B2:D8"));
+
+        // Pure cell-write revision ticks (revision_gen, wb_epoch, cell_rev, used_bounds)
+        // must NOT emit noisy trailing EnvironmentContext messages.
+        let mut env_rev_only = env2.clone();
+        env_rev_only.revision.revision_gen += 5;
+        env_rev_only.revision.wb_epoch += 1;
+        env_rev_only.sheet_metas.push(crate::ai_runtime::traits::SheetMetaSnapshot {
+            index: 0,
+            identity: 10,
+            name: "Sheet1".to_owned(),
+            hidden: false,
+            protected: false,
+            used_bounds: Some((0, 0, 10, 4)),
+            cell_rev: 1,
+            coord_rev: 1,
+        });
+        let mut env_rev_only_after = env_rev_only.clone();
+        env_rev_only_after.revision.revision_gen += 1;
+        env_rev_only_after.sheet_metas[0].cell_rev += 7;
+        env_rev_only_after.sheet_metas[0].used_bounds = Some((0, 0, 20, 4));
+        assert!(
+            mgr.build_environment_delta_item(4, 2, Some(&env_rev_only), &env_rev_only_after, &[])
+                .is_none(),
+            "pure cell revision / used_bounds ticks must not emit EnvironmentContext delta"
+        );
+
+        // Semantic sheet change (e.g., protection flag or sheet rename) MUST still emit a delta.
+        let mut env_protected = env_rev_only_after.clone();
+        env_protected.sheet_metas[0].protected = true;
+        assert!(
+            mgr.build_environment_delta_item(5, 2, Some(&env_rev_only_after), &env_protected, &[])
+                .is_some(),
+            "semantic sheet metadata change must emit EnvironmentContext delta"
+        );
+    }
+}

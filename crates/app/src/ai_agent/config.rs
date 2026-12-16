@@ -1,3 +1,5 @@
+use crate::ai_runtime::protocol::{ApprovalPolicy, ModelProviderConfig, ReasoningEffort, WireApi};
+use crate::ai_runtime::traits::{McpServerConfig, SandboxBackendKind};
 use crate::update;
 use std::path::{Path, PathBuf};
 
@@ -73,6 +75,15 @@ impl AiExecutionMode {
     }
 
     #[must_use]
+    pub const fn to_approval_policy(self) -> ApprovalPolicy {
+        match self {
+            Self::Confirm => ApprovalPolicy::AskEveryMutation,
+            Self::Auto => ApprovalPolicy::OnRequest,
+            Self::Turbo => ApprovalPolicy::Never,
+        }
+    }
+
+    #[must_use]
     #[allow(dead_code)]
     pub const fn switch_status_text(self) -> &'static str {
         match self {
@@ -97,10 +108,25 @@ pub struct AiConfig {
     pub execution_mode: AiExecutionMode,
     pub native_tools: bool,
     pub allow_unframed_text: bool,
+    /// Wire protocol dialect: `Auto` (default) / `Responses` / `ChatCompletions`.
+    pub wire_api: WireApi,
+    /// Optional reasoning effort level (`None` = 默认/由模型决定).
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Python sandbox execution engine: `Monty` (default) / `OsPython`.
+    pub code_backend: SandboxBackendKind,
+    /// Optional explicit path to `python.exe` when `OsPython` backend is selected.
+    pub python_exe_path: String,
+    /// Automatically fall back to built-in Monty sandbox when OS Python is unavailable.
+    pub fallback_to_monty: bool,
+    /// Persist JSONL rollout logs for session audit and recovery (`TestEnv`-isolated).
+    pub enable_rollout: bool,
+    /// Configured external stdio MCP servers.
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 impl std::fmt::Debug for AiConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mcp_names: Vec<&str> = self.mcp_servers.iter().map(|s| s.name.as_str()).collect();
         f.debug_struct("AiConfig")
             .field("provider_id", &self.provider_id)
             .field("display_name", &self.display_name)
@@ -117,6 +143,13 @@ impl std::fmt::Debug for AiConfig {
             .field("execution_mode", &self.execution_mode)
             .field("native_tools", &self.native_tools)
             .field("allow_unframed_text", &self.allow_unframed_text)
+            .field("wire_api", &self.wire_api)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("code_backend", &self.code_backend)
+            .field("python_exe_path", &self.python_exe_path)
+            .field("fallback_to_monty", &self.fallback_to_monty)
+            .field("enable_rollout", &self.enable_rollout)
+            .field("mcp_servers", &mcp_names)
             .finish()
     }
 }
@@ -134,7 +167,46 @@ impl Default for AiConfig {
             execution_mode: AiExecutionMode::Confirm,
             native_tools: true,
             allow_unframed_text: false,
+            wire_api: WireApi::Auto,
+            reasoning_effort: None,
+            code_backend: SandboxBackendKind::Monty,
+            python_exe_path: String::new(),
+            fallback_to_monty: true,
+            enable_rollout: true,
+            mcp_servers: Vec::new(),
         }
+    }
+}
+
+pub(crate) const fn wire_api_as_str(wire: WireApi) -> &'static str {
+    match wire {
+        WireApi::Auto => "auto",
+        WireApi::Responses => "responses",
+        WireApi::ChatCompletions => "chat_completions",
+    }
+}
+
+pub(crate) fn wire_api_from_str(raw: &str) -> Option<WireApi> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(WireApi::Auto),
+        "responses" => Some(WireApi::Responses),
+        "chat_completions" | "chat" => Some(WireApi::ChatCompletions),
+        _ => None,
+    }
+}
+
+pub(crate) const fn code_backend_as_str(kind: SandboxBackendKind) -> &'static str {
+    match kind {
+        SandboxBackendKind::Monty => "monty",
+        SandboxBackendKind::OsPython => "os_python",
+    }
+}
+
+pub(crate) fn code_backend_from_str(raw: &str) -> Option<SandboxBackendKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "monty" => Some(SandboxBackendKind::Monty),
+        "os_python" | "ospython" | "python" => Some(SandboxBackendKind::OsPython),
+        _ => None,
     }
 }
 
@@ -154,6 +226,22 @@ impl AiConfig {
         !self.api_key.trim().is_empty()
     }
 
+    pub fn to_provider_config(&self) -> ModelProviderConfig {
+        ModelProviderConfig {
+            provider_id: self.provider_id.clone(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            model: self.model.clone(),
+            wire_api: self.wire_api,
+            reasoning_effort: self.reasoning_effort,
+            trusted_lan_endpoint: self.trusted_lan_endpoint.clone(),
+            native_tools: self.native_tools,
+            allow_unframed_text: self.allow_unframed_text,
+            ..ModelProviderConfig::default()
+        }
+    }
+
+    #[cfg(test)]
     pub fn load_from(path: &Path) -> Self {
         Self::read_config(path).0
     }
@@ -215,6 +303,39 @@ impl AiConfig {
                 "model" if !v.is_empty() => cfg.model = v.to_string(),
                 "native_tools" => cfg.native_tools = v != "0",
                 "allow_unframed_text" => cfg.allow_unframed_text = v == "1",
+                "wire_api" => {
+                    if let Some(wire) = wire_api_from_str(v) {
+                        cfg.wire_api = wire;
+                    }
+                }
+                "reasoning_effort" => {
+                    let lower = v.to_ascii_lowercase();
+                    if lower.is_empty() || lower == "default" {
+                        cfg.reasoning_effort = None;
+                    } else if let Some(effort) = ReasoningEffort::parse_str(&lower) {
+                        cfg.reasoning_effort = Some(effort);
+                    }
+                }
+                "code_backend" => {
+                    if let Some(kind) = code_backend_from_str(v) {
+                        cfg.code_backend = kind;
+                    }
+                }
+                "enable_os_python" => {
+                    cfg.code_backend = if v == "1" || v.eq_ignore_ascii_case("true") {
+                        SandboxBackendKind::OsPython
+                    } else {
+                        SandboxBackendKind::Monty
+                    };
+                }
+                "python_exe_path" => cfg.python_exe_path = v.to_string(),
+                "fallback_to_monty" => cfg.fallback_to_monty = v != "0",
+                "enable_rollout" => cfg.enable_rollout = v != "0",
+                "mcp_servers_json" if !v.is_empty() => {
+                    if let Ok(parsed) = serde_json::from_str::<Vec<McpServerConfig>>(v) {
+                        cfg.mcp_servers = parsed;
+                    }
+                }
                 _ => {}
             }
         }
@@ -233,6 +354,7 @@ impl AiConfig {
         (cfg, String::new())
     }
 
+    #[cfg(test)]
     pub fn load() -> Self {
         Self::load_with_notice().0
     }
@@ -307,8 +429,18 @@ impl AiConfig {
                 })
                 .collect::<String>()
         } else {
+            let mcp_json = if self.mcp_servers.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&self.mcp_servers)
+                    .map(|s| clean_line(&s))
+                    .unwrap_or_default()
+            };
+            let reasoning_effort_str = self
+                .reasoning_effort
+                .map_or("default", ReasoningEffort::as_wire_str);
             format!(
-                "provider_id={}\ndisplay_name={}\nbase_url={}\napi_key={}\nmodel={}\ntrusted_lan_endpoint={}\nconfirm_blank_writes={}\nexecution_mode={}\nnative_tools={}\nallow_unframed_text={}\n",
+                "provider_id={}\ndisplay_name={}\nbase_url={}\napi_key={}\nmodel={}\ntrusted_lan_endpoint={}\nconfirm_blank_writes={}\nexecution_mode={}\nnative_tools={}\nallow_unframed_text={}\nwire_api={}\nreasoning_effort={}\ncode_backend={}\npython_exe_path={}\nfallback_to_monty={}\nenable_rollout={}\nmcp_servers_json={}\n",
                 clean_line(&self.provider_id),
                 clean_line(&self.display_name),
                 clean_line(&self.base_url),
@@ -319,6 +451,13 @@ impl AiConfig {
                 persisted_mode.persisted_mode().as_str(),
                 u8::from(self.native_tools),
                 u8::from(self.allow_unframed_text),
+                wire_api_as_str(self.wire_api),
+                reasoning_effort_str,
+                code_backend_as_str(self.code_backend),
+                clean_line(&self.python_exe_path),
+                u8::from(self.fallback_to_monty),
+                u8::from(self.enable_rollout),
+                mcp_json,
             )
         };
         let file_name = path
@@ -346,6 +485,7 @@ impl AiConfig {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn save_to(&self, path: &Path) {
         let _ = self.try_save_to(path);
     }
@@ -405,6 +545,7 @@ pub(super) struct ParsedUrl {
     pub(super) https: bool,
     pub(super) host: String,
     pub(super) port: u16,
+    #[allow(dead_code)]
     pub(super) base_path: String,
     pub(super) pin_private_dns: bool,
 }
@@ -527,5 +668,116 @@ pub(super) fn is_private_ip(host: &str) -> bool {
         Ok(std::net::IpAddr::V4(ip)) => ip.is_private(),
         Ok(std::net::IpAddr::V6(ip)) => ip.is_unique_local(),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_effort_all_8_modes_roundtrip_and_legacy_compat() {
+        let env = crate::test_env::TestEnv::new("ai-cfg-reasoning-effort");
+        let path = env.path("ai.ini");
+
+        // Verify enum metadata & parsing invariants across all 7 explicit variants.
+        assert_eq!(ReasoningEffort::ALL.len(), 7);
+        assert_eq!(ReasoningEffort::display_label_for(None), "默认");
+        assert_eq!(ReasoningEffort::parse_str(""), None);
+        assert_eq!(ReasoningEffort::parse_str("default"), None);
+        assert_eq!(ReasoningEffort::parse_str("bogus"), None);
+
+        let expected_wires = [
+            (ReasoningEffort::None, "none", false),
+            (ReasoningEffort::Minimal, "minimal", true),
+            (ReasoningEffort::Low, "low", true),
+            (ReasoningEffort::Medium, "medium", true),
+            (ReasoningEffort::High, "high", true),
+            (ReasoningEffort::XHigh, "xhigh", true),
+            (ReasoningEffort::Max, "max", true),
+        ];
+        for (variant, wire, thinking) in expected_wires {
+            assert_eq!(variant.as_wire_str(), wire);
+            assert_eq!(variant.to_string(), wire);
+            assert_eq!(ReasoningEffort::parse_str(wire), Some(variant));
+            assert_eq!(
+                ReasoningEffort::parse_str(&wire.to_ascii_uppercase()),
+                Some(variant)
+            );
+            assert_eq!(variant.enables_thinking(), thinking);
+            assert!(!variant.display_label().is_empty());
+            assert_eq!(
+                ReasoningEffort::display_label_for(Some(variant)),
+                variant.display_label()
+            );
+            let encoded = serde_json::to_string(&variant).unwrap();
+            assert_eq!(encoded, format!("\"{wire}\""));
+            let decoded: ReasoningEffort = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, variant);
+        }
+
+        // Roundtrip all 8 modes (`None` + 7 variants) through ai.ini while
+        // preserving Turbo non-persistence.
+        let mut all_modes: Vec<Option<ReasoningEffort>> = vec![None];
+        all_modes.extend(ReasoningEffort::ALL.into_iter().map(Some));
+        assert_eq!(all_modes.len(), 8);
+
+        for mode in all_modes {
+            let cfg = AiConfig {
+                provider_id: "effort-test".into(),
+                display_name: "思考强度测试".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: String::new(),
+                model: "gpt-5-codex".into(),
+                execution_mode: AiExecutionMode::Turbo,
+                wire_api: WireApi::Responses,
+                reasoning_effort: mode,
+                ..AiConfig::default()
+            };
+            cfg.try_save_to_with_persisted_mode(&path, AiExecutionMode::Confirm)
+                .unwrap();
+
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let expected_line = format!(
+                "reasoning_effort={}",
+                mode.map_or("default", ReasoningEffort::as_wire_str)
+            );
+            assert!(
+                raw.lines().any(|line| line == expected_line),
+                "expected `{expected_line}` in ai.ini:\n{raw}"
+            );
+            assert!(
+                !raw.contains("execution_mode=turbo"),
+                "Turbo mode must never persist to ai.ini:\n{raw}"
+            );
+
+            let loaded = AiConfig::load_from(&path);
+            assert_eq!(loaded.reasoning_effort, mode);
+            assert_eq!(loaded.execution_mode, AiExecutionMode::Confirm);
+            assert_eq!(loaded.to_provider_config().reasoning_effort, mode);
+        }
+
+        // Legacy ai.ini without `reasoning_effort` key defaults to `None`.
+        std::fs::write(
+            &path,
+            "provider_id=legacy\nbase_url=https://api.openai.com/v1\nmodel=gpt-5\nexecution_mode=auto\n",
+        )
+        .unwrap();
+        let legacy = AiConfig::load_from(&path);
+        assert_eq!(legacy.reasoning_effort, None);
+        assert_eq!(legacy.execution_mode, AiExecutionMode::Auto);
+
+        // Explicit empty or unrecognized value degrades safely to `None`, while mixed-case parses.
+        std::fs::write(&path, "reasoning_effort=\n").unwrap();
+        assert_eq!(AiConfig::load_from(&path).reasoning_effort, None);
+
+        std::fs::write(&path, "reasoning_effort=future_unknown\n").unwrap();
+        assert_eq!(AiConfig::load_from(&path).reasoning_effort, None);
+
+        std::fs::write(&path, "reasoning_effort=XHIGH\n").unwrap();
+        assert_eq!(
+            AiConfig::load_from(&path).reasoning_effort,
+            Some(ReasoningEffort::XHigh)
+        );
     }
 }

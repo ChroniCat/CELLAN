@@ -20,7 +20,6 @@ impl WorkbookBridge {
         let data = if source.path.is_some() {
             return self.parsed_attachment(source, batch, snapshot, fresh);
         } else {
-            self.prepare_workbook_call("wb_read_range")?;
             if self.working_wb.load_incomplete
                 || self.working_wb.calc_pending
                 || !self.cell_edits.is_empty()

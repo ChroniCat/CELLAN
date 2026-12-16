@@ -3,7 +3,6 @@ pub(crate) mod combine;
 mod layout;
 pub(crate) mod ledger;
 pub(crate) mod plan;
-pub(crate) mod repair;
 mod reconcile;
 mod settlement;
 
@@ -482,18 +481,6 @@ impl Receipt {
         if self.calls > 0 && !self.stale {
             self.review += 1;
             self.stale = true;
-        }
-    }
-
-    pub(crate) fn accumulate(&mut self, receipt: &Value) {
-        let count = |key: &str| receipt[key].as_u64().unwrap_or_default();
-        self.stale |= receipt["stale"] == true;
-        self.calls += count("calls");
-        self.compared += count("compared");
-        self.issues += count("issues");
-        self.review += count("needs_review");
-        if self.example.is_none() && receipt["first_issue"].is_object() {
-            self.example = Some(receipt["first_issue"].clone());
         }
     }
 

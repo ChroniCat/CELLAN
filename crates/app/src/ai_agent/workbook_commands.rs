@@ -55,32 +55,6 @@ impl StructureReceipt {
     }
 }
 
-fn definition(name: &str, description: &str, extra: JsonValue, required: &[&str]) -> JsonValue {
-    let mut props = json!({
-        "sheet":{"type":"string","description":"工作表名称"},
-        "range":{"type":"string","description":"包含两端的 A1 地址范围，如 B2:F200"}
-    });
-    for (k, v) in extra.as_object().expect("tool properties").iter() {
-        props[k] = v.clone();
-    }
-    let fields: Vec<_> = ["sheet", "range"]
-        .into_iter()
-        .chain(required.iter().copied())
-        .collect();
-    json!({"type":"function","function":{"name":name,"description":description,"parameters":{
-        "type":"object","properties":props,"required":fields,"additionalProperties":false
-    }}})
-}
-
-pub(super) fn definitions() -> Vec<JsonValue> {
-    let mut out = analysis_objects::definitions();
-    out.extend(rules::definitions());
-    out.push(definition("edit_structure", "插入或删除整行/整列。用范围的行或列跨度确定数量，如 B3:B4 指第 3、4 行。公式及引用随之调整。", json!({
-        "operation":{"type":"string","enum":["insert_rows","delete_rows","insert_columns","delete_columns"]}
-    }), &["operation"]));
-    out
-}
-
 fn text<'a>(args: &'a JsonValue, field: &str) -> Result<&'a str, String> {
     args.get(field)
         .and_then(JsonValue::as_str)

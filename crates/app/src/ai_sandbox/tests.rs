@@ -428,8 +428,14 @@ print(f"processed {len(inserted)} images")
     chat.app.answer_ai_confirmation(true, &chat.ctx);
     let (req2_stream, req2_body) = chat.next_request_no_auto_confirm(25);
 
-    // Inspect tool observation sent back to LLM
-    let obs_msg = req2_body["messages"].as_array().unwrap().last().unwrap();
+    // Inspect tool observation sent back to LLM (a trailing EnvironmentContext delta may follow after sheet creation)
+    let obs_msg = req2_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .expect("tool observation message");
     assert_eq!(obs_msg["role"], "tool");
     let obs: JsonValue = serde_json::from_str(obs_msg["content"].as_str().unwrap()).unwrap();
     assert_eq!(obs["ok"], true, "run_python observation failed: {obs}");
@@ -617,6 +623,7 @@ fn e2e_scenario2_multi_file_xlsx_csv_decimal_aggregation_and_formula_recalc() {
         reasoning: String::new(),
         reasoning_open: false,
         tool_logs: Vec::new(),
+        timeline: Vec::new(),
         error: None,
         undo_ids: Vec::new(),
         exported_files: Vec::new(),
@@ -1300,7 +1307,8 @@ fn security_confirmation_stale_revision_and_session_mount_lifecycle() {
         .ai
         .set_sandbox_output_dir(chat.app.doc_uid, Some(dir_out.clone()));
 
-    // 1. Rejecting confirmation card leaves workbook & output dir 100% untouched
+    // 1. Rejecting confirmation card leaves workbook & output dir 100% untouched,
+    //    and non-fatal Deny continues the turn so the model receives structured denial feedback.
     chat.app.start_ai_prompt("运行脚本".into());
     let (s1, _) = chat.next_request_no_auto_confirm(10);
     respond_sse(
@@ -1313,11 +1321,29 @@ fn security_confirmation_stale_revision_and_session_mount_lifecycle() {
     chat.poll_until(10, |app| app.ai.pending_python.is_some());
     assert!(chat.app.ai.pending_python.is_some());
     chat.app.answer_ai_confirmation(false, &chat.ctx);
-    assert!(!chat.app.ai.busy);
+    assert!(chat.app.ai.busy, "non-fatal Deny must keep turn active");
+    let (s1_followup, body1_followup) = chat.next_request_no_auto_confirm(10);
+    let deny_msg = body1_followup["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .expect("denial tool observation");
+    let deny_obs: JsonValue =
+        serde_json::from_str(deny_msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(deny_obs["ok"], false, "denied script must report ok=false: {deny_obs}");
+    assert_eq!(deny_obs["denied"], true, "denied script must flag denied=true: {deny_obs}");
+    respond_sse(
+        s1_followup,
+        json!({"choices": [{"delta": {"content": "已取消本次脚本执行，工作簿与导出目录未修改。"}}]}),
+    );
+    chat.poll_until(10, |app| !app.ai.busy);
     assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Empty);
     assert!(!dir_out.join("nope.xlsx").exists());
+    assert!(!chat.app.undo.can_undo());
 
-    // 2. Workbook mutation while confirmation card is open blocks execution
+    // 2. Workbook mutation while confirmation card is open blocks execution (stale revision)
     chat.app.start_ai_prompt("再次运行脚本".into());
     let (s2, _) = chat.next_request_no_auto_confirm(10);
     respond_sse(
@@ -1335,8 +1361,25 @@ fn security_confirmation_stale_revision_and_session_mount_lifecycle() {
     );
     chat.app.doc_gen += 1;
     chat.app.answer_ai_confirmation(true, &chat.ctx);
-    assert!(!chat.app.ai.busy);
+    let (s2_followup, body2_followup) = chat.next_request_no_auto_confirm(10);
+    let stale_msg = body2_followup["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .expect("stale revision tool observation");
+    let stale_obs: JsonValue =
+        serde_json::from_str(stale_msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(stale_obs["ok"], false, "{stale_obs}");
+    assert_eq!(stale_obs["error_code"], "stale_revision", "{stale_obs}");
+    respond_sse(
+        s2_followup,
+        json!({"choices": [{"delta": {"content": "检测到工作簿已变更，未写入 B1。"}}]}),
+    );
+    chat.poll_until(10, |app| !app.ai.busy);
     assert_eq!(chat.app.wb.sheet(0).value(0, 1), Value::Empty);
+    assert!(!chat.app.undo.can_undo());
 
     // 3. Workbook mutation while sandbox is executing in background cancels commit cleanly
     chat.app.start_ai_prompt("长循环期间修改工作簿".into());
@@ -1345,12 +1388,23 @@ fn security_confirmation_stale_revision_and_session_mount_lifecycle() {
         s3,
         run_python_tool_event(
             "长耗时脚本",
-            "wb_set_cell(1, 3, 'race_write')\nwhile True:\n    pass\n",
+            "wb_set_cell(1, 3, 'race_write')\nfor _ in range(1200):\n    wb_read_range(None, 'A1:A1')\n",
         ),
     );
     chat.poll_until(10, |app| app.ai.pending_python.is_some());
     chat.app.answer_ai_confirmation(true, &chat.ctx);
-    chat.app.poll_ai(&chat.ctx);
+    // Wait until the first host call (`wb_set_cell`) emits SandboxProgress, proving the
+    // sandbox has already captured `expected_rev` & snapshot and is actively executing.
+    let progress_deadline = Instant::now() + Duration::from_secs(10);
+    while chat.app.ai.status_hint != "长耗时脚本" {
+        chat.app.poll_ai(&chat.ctx);
+        assert!(
+            Instant::now() < progress_deadline,
+            "sandbox did not emit mid-run progress: status={}",
+            chat.app.ai.status_hint
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     // Simulate user editing a cell while Python subprocess is still running
     chat.app.wb.sheet_mut(0).set(
         6,
@@ -1361,19 +1415,31 @@ fn security_confirmation_stale_revision_and_session_mount_lifecycle() {
         },
     );
     chat.app.doc_gen += 1;
-    chat.poll_until(5, |app| !app.ai.busy);
-    assert_eq!(chat.app.wb.sheet(0).value(0, 2), Value::Empty);
+    let (s3_followup, body3_followup) = chat.next_request_no_auto_confirm(15);
+    let race_msg = body3_followup["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .expect("commit rejection tool observation");
+    let race_obs: JsonValue =
+        serde_json::from_str(race_msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(race_obs["ok"], false, "mid-run mutation must block commit: {race_obs}");
     assert!(
-        chat.app
-            .ai
-            .messages
-            .last()
-            .unwrap()
-            .error
-            .as_deref()
+        race_obs["error"]
+            .as_str()
             .unwrap_or("")
-            .contains("变更")
+            .contains("变更"),
+        "expected stale commit error mentioning 变更: {race_obs}"
     );
+    respond_sse(
+        s3_followup,
+        json!({"choices": [{"delta": {"content": "运行期间工作簿已变更，已取消写入 C1。"}}]}),
+    );
+    chat.poll_until(10, |app| !app.ai.busy);
+    assert_eq!(chat.app.wb.sheet(0).value(0, 2), Value::Empty);
+    assert!(!chat.app.undo.can_undo());
 
     // 4. Mounts clear on「新对话」(`clear_conversation`)
     assert_eq!(chat.app.ai.sandbox_mounts.len(), 1);
@@ -1779,7 +1845,13 @@ a3 = wb_insert_image(2, 2, "/input/alpha.png", fit="embed")
     chat.poll_until(10, |app| app.ai.pending_python.is_some());
     chat.app.answer_ai_confirmation(true, &chat.ctx);
     let (req2, req2_body) = chat.next_request_no_auto_confirm(25);
-    let obs_msg = req2_body["messages"].as_array().unwrap().last().unwrap();
+    let obs_msg = req2_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .expect("tool observation message");
     let obs: JsonValue = serde_json::from_str(obs_msg["content"].as_str().unwrap()).unwrap();
     assert_eq!(obs["ok"], true, "embed run failed: {obs}");
     assert_eq!(obs["value"]["a1"]["fit"], "embed");
@@ -4021,6 +4093,7 @@ fn wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo() {
         reasoning: String::new(),
         reasoning_open: false,
         tool_logs: Vec::new(),
+        timeline: Vec::new(),
         error: None,
         undo_ids: Vec::new(),
         exported_files: Vec::new(),

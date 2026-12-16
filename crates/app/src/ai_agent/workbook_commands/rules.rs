@@ -1,47 +1,12 @@
-use super::{JsonValue, Region, SheetApp, definition, json, text};
+use super::{JsonValue, Region, SheetApp, text};
+#[cfg(test)]
+use super::json;
 use sheetcore::{
     Sheet,
     cf::{CfKind, Cfvo},
     dv::{DataValidation, DvKind, DvOp},
     sort_filter::{CmpOp, Criterion, Filter},
 };
-
-pub(super) fn definitions() -> Vec<JsonValue> {
-    let string = json!({"type":"string"});
-    vec![
-        definition(
-            "set_filter",
-            "按绝对列字母设置筛选。range 含表头。操作 values、compare、clear_column 保留其他列筛选，remove 关闭整个范围的筛选。",
-            json!({
-                "operation":{"type":"string","enum":["values","compare","clear_column","remove"]},
-                "column":string,"values":{"type":"array","items":string},
-                "operator":{"type":"string","enum":["equal","not_equal","greater","greater_equal","less","less_equal","contains","begins","ends","between"]},
-                "value":string,"second":string
-            }),
-            &["operation"],
-        ),
-        definition(
-            "set_conditional_format",
-            "在指定区域添加三色刻度、数据条，或精确移除区域内的规则。颜色为 #RRGGBB。",
-            json!({
-                "operation":{"type":"string","enum":["color_scale","data_bar","clear"]},
-                "low_color":string,"mid_color":string,"high_color":string
-            }),
-            &["operation"],
-        ),
-        definition(
-            "set_validation",
-            "设置或移除范围的数据验证。formula1/2 使用 Excel 公式、引用或常量；list 可用 items 表示静态选项。",
-            json!({
-                "kind":{"type":"string","enum":["list","whole","decimal","date","time","textLength","custom","clear"]},
-                "operator":{"type":"string","enum":["between","notBetween","equal","notEqual","greaterThan","lessThan","greaterThanOrEqual","lessThanOrEqual"]},
-                "formula1":string,"formula2":string,"items":{"type":"array","items":string},
-                "allow_blank":{"type":"boolean"},"multi_select":{"type":"boolean"}
-            }),
-            &["kind"],
-        ),
-    ]
-}
 
 pub(super) enum RulePlan {
     Filter(Option<Filter>),
