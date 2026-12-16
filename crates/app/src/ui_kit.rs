@@ -3094,6 +3094,38 @@ fn set_text_edit_cursor(ctx: &egui::Context, id: egui::Id, primary: usize, secon
     egui::TextEdit::store_state(ctx, id, st);
 }
 
+/// 聚焦输入框并全选现有文本（供查找对话框重开等需要即刻覆盖原内容的场景使用）。
+///
+/// 重建干净的 `TextEditState`（保留撤销栈但清零可能残留的 `ime_enabled` 与横向滚动偏移），
+/// 避免 egui 0.31 在 `gained_focus` 时因残留 IME 状态把全选范围折叠为单光标。
+pub(crate) fn focus_and_select_all_text_edit(
+    ctx: &egui::Context,
+    response: &Response,
+    text: &str,
+) {
+    let char_len = text.chars().count();
+    let mut st = egui::text_edit::TextEditState::default();
+    if let Some(prev) = egui::TextEdit::load_state(ctx, response.id) {
+        st.set_undoer(prev.undoer());
+    }
+    let range = if char_len == 0 {
+        egui::text::CCursorRange::one(egui::text::CCursor::new(0))
+    } else {
+        egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(char_len),
+        )
+    };
+    st.cursor.set_char_range(Some(range));
+    egui::TextEdit::store_state(ctx, response.id, st);
+    let sel_cache_key = response.id.with("ui_kit_text_ctx_last_sel");
+    ctx.data_mut(|d| {
+        d.insert_temp(sel_cache_key, (char_len > 0).then_some((0usize, char_len)));
+    });
+    response.request_focus();
+    ctx.request_repaint();
+}
+
 fn text_ctx_menu_row(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> Response {
     let pal = crate::theme::palette();
     let fg = if enabled {
