@@ -40,8 +40,115 @@ impl RichRun {
             && self.vert_align == 0
             && self.color.is_none()
             && self.size.is_none()
-            && self.font.is_none()
+            && self.font.as_deref().is_none_or(str::is_empty)
     }
+}
+
+/// Effective font point size of a [`CellStyle`] (`style.size == 0.0` means unspecified default 11pt).
+#[inline]
+pub fn effective_style_size(style: &crate::style::CellStyle) -> f32 {
+    if style.size.is_finite() && style.size > 0.0 {
+        style.size
+    } else {
+        11.0
+    }
+}
+
+/// Resolve a rich-text run against the owning cell's base [`CellStyle`] using OOXML / Excel
+/// inheritance semantics:
+/// - A run without `<rPr>` (`run.is_plain()`) inherits all font properties from `style`.
+/// - A run with explicit `<rPr>` (`!run.is_plain()`) owns its `bold`, `italic`, `underline`,
+///   `strikethrough`, and `vert_align` flags (so a non-bold run inside a bold cell stays regular),
+///   while omitted `color` / `size` / `font` fall back to `style`.
+pub fn resolved_run(run: &RichRun, style: &crate::style::CellStyle) -> RichRun {
+    let mut out = run.clone();
+    if run.is_plain() {
+        out.bold = style.bold;
+        out.italic = style.italic;
+        out.underline = style.underline || style.double_underline || style.accounting_underline;
+        out.strikethrough = style.strikethrough;
+        out.vert_align = style.vert_align;
+    }
+    if out.color.is_none() {
+        out.color = Some(style.color);
+    }
+    if out.size.is_none() {
+        out.size = Some(effective_style_size(style));
+    }
+    if out.font.as_deref().is_none_or(str::is_empty) {
+        out.font = Some(style.font.clone());
+    }
+    out
+}
+
+/// Whether a cell's base style carries any boolean/vertical-align font flag that an empty `<rPr>`
+/// (`RichRun::is_plain`) would implicitly inherit.
+#[inline]
+pub fn style_has_inheritable_flags(style: &crate::style::CellStyle) -> bool {
+    style.bold
+        || style.italic
+        || style.underline
+        || style.double_underline
+        || style.accounting_underline
+        || style.strikethrough
+        || style.vert_align != 0
+}
+
+/// Materialize a starting [`RichRun`] from a cell's [`CellStyle`] when beginning partial rich-text
+/// formatting. Default cells stay `RichRun::plain`; styled cells preserve all base attributes and
+/// materialize `size` whenever boolean flags exist so clearing a flag on part of the text still
+/// produces an explicit `<rPr>` in OOXML instead of falling back to `is_plain()` inheritance.
+pub fn base_run_from_style(
+    text: impl Into<String>,
+    style: &crate::style::CellStyle,
+) -> RichRun {
+    let default_st = crate::style::CellStyle::default_dark();
+    let has_flags = style_has_inheritable_flags(style);
+    let eff_size = effective_style_size(style);
+    let color = (style.color != default_st.color).then_some(style.color);
+    let font = (!style.font.is_empty()).then(|| style.font.clone());
+    let size = if has_flags || (eff_size - default_st.size).abs() > 0.01 {
+        Some(eff_size)
+    } else {
+        None
+    };
+    RichRun {
+        text: text.into(),
+        bold: style.bold,
+        italic: style.italic,
+        underline: style.underline || style.double_underline || style.accounting_underline,
+        strikethrough: style.strikethrough,
+        vert_align: style.vert_align,
+        color,
+        size,
+        font,
+    }
+}
+
+/// Ensure a run remains non-plain (`!run.is_plain()`) when `style` carries inheritable boolean
+/// flags, so clearing e.g. `bold` on part of a bold cell persists explicitly through OOXML and
+/// renders un-bolded instead of inheriting `style.bold`.
+pub fn ensure_explicit_against_style(run: &mut RichRun, style: &crate::style::CellStyle) {
+    if run.is_plain() && style_has_inheritable_flags(style) {
+        run.size = Some(effective_style_size(style));
+    }
+}
+
+/// True when every run resolves identically to the owning cell's base [`CellStyle`], meaning
+/// storing `Sheet.rich` is redundant.
+pub fn runs_match_cell_style(runs: &[RichRun], style: &crate::style::CellStyle) -> bool {
+    let base = resolved_run(&RichRun::plain(""), style);
+    runs.iter().all(|r| {
+        let rr = resolved_run(r, style);
+        rr.bold == base.bold
+            && rr.italic == base.italic
+            && rr.underline == base.underline
+            && rr.strikethrough == base.strikethrough
+            && rr.vert_align == base.vert_align
+            && rr.color == base.color
+            && rr.size.zip(base.size).is_none_or(|(a, b)| (a - b).abs() <= 0.01)
+            && rr.font == base.font
+    })
 }
 
 pub fn runs_text(runs: &[RichRun]) -> String {
@@ -60,44 +167,45 @@ fn color_hex(c: [u8; 3]) -> String {
 
 /// 生成 `<is>…</is>`（不含外层 c 元素）
 pub fn runs_to_inline(runs: &[RichRun]) -> String {
+    if runs.iter().all(|r| r.is_plain()) {
+        // 全普通时写一个 <t> 就够，省字节
+        return format!("<is><t xml:space=\"preserve\">{}</t></is>", esc(&runs_text(runs)));
+    }
     let mut out = String::from("<is>");
     for r in runs {
         out.push_str("<r>");
         let mut props = String::new();
+        // Follow ECMA-376 CT_RPrElt child order: rFont, b, i, strike, color, sz, u, vertAlign.
+        if let Some(f) = r.font.as_deref().filter(|f| !f.is_empty()) {
+            props.push_str(&format!("<rFont val=\"{}\"/>", esc(f).replace('"', "&quot;")));
+        }
         if r.bold {
             props.push_str("<b/>");
         }
         if r.italic {
             props.push_str("<i/>");
         }
-        if r.underline {
-            props.push_str("<u/>");
-        }
         if r.strikethrough {
             props.push_str("<strike/>");
+        }
+        if let Some(c) = r.color {
+            props.push_str(&format!("<color rgb=\"{}\"/>", color_hex(c)));
+        }
+        if let Some(sz) = r.size.filter(|v| v.is_finite() && *v > 0.0) {
+            props.push_str(&format!("<sz val=\"{sz}\"/>"));
+        }
+        if r.underline {
+            props.push_str("<u/>");
         }
         match r.vert_align {
             1 => props.push_str("<vertAlign val=\"superscript\"/>"),
             2 => props.push_str("<vertAlign val=\"subscript\"/>"),
             _ => {}
         }
-        if let Some(c) = r.color {
-            props.push_str(&format!("<color rgb=\"{}\"/>", color_hex(c)));
-        }
-        if let Some(sz) = r.size {
-            props.push_str(&format!("<sz val=\"{sz}\"/>"));
-        }
-        if let Some(f) = &r.font {
-            props.push_str(&format!("<rFont val=\"{}\"/>", esc(f).replace('"', "&quot;")));
-        }
         if !props.is_empty() {
             out.push_str(&format!("<rPr>{props}</rPr>"));
         }
         out.push_str(&format!("<t xml:space=\"preserve\">{}</t></r>", esc(&r.text)));
-    }
-    if runs.iter().all(|r| r.is_plain()) {
-        // 全普通时写一个 <t> 就够，省字节
-        return format!("<is><t xml:space=\"preserve\">{}</t></is>", esc(&runs_text(runs)));
     }
     out.push_str("</is>");
     out
@@ -126,15 +234,11 @@ pub fn parse_inline(xml: &str) -> Option<Vec<RichRun>> {
                         let rest = &pr[p + 12..];
                         let q = rest.find('"')?;
                         let hex = &rest[..q];
-                        let hex = hex.strip_prefix("FF").filter(|h| h.len() == 6).unwrap_or(hex);
-                        if hex.len() >= 6 {
-                            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                            let b2 = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                            Some([r, g, b2])
-                        } else {
-                            None
-                        }
+                        let rgb = hex.get(hex.len().checked_sub(6)?..)?;
+                        let r = u8::from_str_radix(&rgb[0..2], 16).ok()?;
+                        let g = u8::from_str_radix(&rgb[2..4], 16).ok()?;
+                        let b2 = u8::from_str_radix(&rgb[4..6], 16).ok()?;
+                        Some([r, g, b2])
                     });
                 let size = pr.find("<sz val=\"").and_then(|p| {
                     let rest = &pr[p + 9..];
@@ -359,6 +463,164 @@ mod tests {
         let out = patch_sheet_rich(xml, &map);
         assert!(out.contains(r#"<c r="A1" s="3" t="inlineStr"><is><t xml:space="preserve">hi</t></is>"#));
         assert!(out.contains("<c r=\"B1\"/>"));
+    }
+
+    #[test]
+    fn resolved_run_and_base_run_preserve_partial_unbold_and_mixed_fonts_across_xlsx_roundtrip() {
+        use crate::model::{Cell, Value, Workbook};
+        use crate::style::CellStyle;
+
+        // 1. Styled cell (bold/italic/underline/strikethrough/16pt/宋体/red): partially override second half.
+        let styled = CellStyle {
+            bold: true,
+            italic: true,
+            underline: true,
+            strikethrough: true,
+            size: 16.0,
+            font: "宋体".into(),
+            color: [200, 0, 0],
+            ..CellStyle::default()
+        };
+        let mut runs1 = vec![base_run_from_style("第一段第二段", &styled)];
+        assert!(runs_match_cell_style(&runs1, &styled));
+        apply_range(&mut runs1, 3, 6, &|r| {
+            r.bold = false;
+            r.italic = false;
+            r.underline = false;
+            r.strikethrough = false;
+            r.font = Some("黑体".into());
+            r.size = Some(10.0);
+            r.color = Some([0, 0, 255]);
+            ensure_explicit_against_style(r, &styled);
+        });
+        assert!(!runs_match_cell_style(&runs1, &styled));
+        assert_eq!(runs1.len(), 2);
+        let r0 = resolved_run(&runs1[0], &styled);
+        let r1 = resolved_run(&runs1[1], &styled);
+        assert!(r0.bold && r0.italic && r0.underline && r0.strikethrough);
+        assert_eq!(r0.size, Some(16.0));
+        assert_eq!(r0.font.as_deref(), Some("宋体"));
+        assert_eq!(r0.color, Some([200, 0, 0]));
+        assert!(!r1.bold && !r1.italic && !r1.underline && !r1.strikethrough);
+        assert_eq!(r1.size, Some(10.0));
+        assert_eq!(r1.font.as_deref(), Some("黑体"));
+        assert_eq!(r1.color, Some([0, 0, 255]));
+
+        // 2. Bold-only default-size cell: clearing bold on part must stay explicit (<rPr><sz .../></rPr>).
+        let bold_only = CellStyle {
+            bold: true,
+            ..CellStyle::default()
+        };
+        let mut runs2 = vec![base_run_from_style("加粗普通", &bold_only)];
+        apply_range(&mut runs2, 2, 4, &|r| {
+            r.bold = false;
+            ensure_explicit_against_style(r, &bold_only);
+        });
+        assert_eq!(runs2.len(), 2);
+        assert!(!runs2[1].is_plain(), "un-bolded run must emit <rPr> to avoid inheriting cell bold");
+        let xml2 = runs_to_inline(&runs2);
+        assert!(xml2.contains("<rPr><sz val=\"11\"/></rPr>"), "unexpected xml: {xml2}");
+        let back2 = parse_inline(&xml2).expect("parse inline back");
+        assert_eq!(back2.len(), 2);
+        assert!(resolved_run(&back2[0], &bold_only).bold);
+        assert!(!resolved_run(&back2[1], &bold_only).bold);
+
+        // 3. Empty font must not emit <rFont val=""/> and <rPr> child order must follow ECMA-376.
+        let ordered_runs = vec![
+            RichRun {
+                text: "序".into(),
+                bold: true,
+                italic: true,
+                underline: true,
+                strikethrough: true,
+                vert_align: 1,
+                color: Some([0x12, 0x34, 0x56]),
+                size: Some(18.0),
+                font: Some("楷体".into()),
+            },
+            RichRun {
+                text: "空".into(),
+                bold: false,
+                italic: false,
+                underline: false,
+                strikethrough: false,
+                vert_align: 0,
+                color: None,
+                size: Some(12.0),
+                font: Some(String::new()),
+            },
+        ];
+        let ordered_xml = runs_to_inline(&ordered_runs);
+        assert!(!ordered_xml.contains("<rFont val=\"\"/>"), "empty rFont must be omitted: {ordered_xml}");
+        let idx_font = ordered_xml.find("<rFont").unwrap();
+        let idx_b = ordered_xml.find("<b/>").unwrap();
+        let idx_i = ordered_xml.find("<i/>").unwrap();
+        let idx_strike = ordered_xml.find("<strike/>").unwrap();
+        let idx_color = ordered_xml.find("<color").unwrap();
+        let idx_sz = ordered_xml.find("<sz").unwrap();
+        let idx_u = ordered_xml.find("<u/>").unwrap();
+        let idx_va = ordered_xml.find("<vertAlign").unwrap();
+        assert!(
+            idx_font < idx_b
+                && idx_b < idx_i
+                && idx_i < idx_strike
+                && idx_strike < idx_color
+                && idx_color < idx_sz
+                && idx_sz < idx_u
+                && idx_u < idx_va,
+            "invalid ECMA-376 rPr child order: {ordered_xml}"
+        );
+
+        // 4. Full XLSX save/load roundtrip preserves partial un-bold & mixed fonts without unifying.
+        let mut wb = Workbook::new_blank();
+        let sid1 = wb.styles.intern(styled.clone());
+        let sid2 = wb.styles.intern(bold_only.clone());
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("第一段第二段".into()), formula: None });
+            sh.set_style(0, 0, sid1);
+            sh.rich.insert((0, 0), runs1);
+            sh.set(1, 0, Cell { value: Value::Text("加粗普通".into()), formula: None });
+            sh.set_style(1, 0, sid2);
+            sh.rich.insert((1, 0), runs2);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "cellan_richtext_roundtrip_{}_{}.xlsx",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        crate::xlsx::save(&path, &wb).expect("save xlsx");
+        let loaded = crate::xlsx::load(&path).expect("load xlsx");
+        let sh = loaded.sheet(0);
+        let st_a1 = loaded.styles.get(sh.style_of(0, 0));
+        let st_a2 = loaded.styles.get(sh.style_of(1, 0));
+        let got1 = sh.rich.get(&(0, 0)).expect("A1 rich runs after roundtrip");
+        assert_eq!(got1.len(), 2);
+        let lr0 = resolved_run(&got1[0], st_a1);
+        let lr1 = resolved_run(&got1[1], st_a1);
+        assert!(lr0.bold && lr0.italic && lr0.underline && lr0.strikethrough);
+        assert_eq!(lr0.size, Some(16.0));
+        assert_eq!(lr0.font.as_deref(), Some("宋体"));
+        assert_eq!(lr0.color, Some([200, 0, 0]));
+        assert!(!lr1.bold && !lr1.italic && !lr1.underline && !lr1.strikethrough);
+        assert_eq!(lr1.size, Some(10.0));
+        assert_eq!(lr1.font.as_deref(), Some("黑体"));
+        assert_eq!(lr1.color, Some([0, 0, 255]));
+
+        let got2 = sh.rich.get(&(1, 0)).expect("A2 rich runs after roundtrip");
+        assert_eq!(got2.len(), 2);
+        assert!(resolved_run(&got2[0], st_a2).bold);
+        assert!(!resolved_run(&got2[1], st_a2).bold);
     }
 }
 

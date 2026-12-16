@@ -118,17 +118,63 @@ impl SheetApp {
                 }
             }
             "Font" => {
-                st.text = Some(if cur.font.is_empty() {
-                    "默认".to_string()
+                if self.is_inline_rich_editing() {
+                    let (ist, mixed) = self.ribbon_font_style_and_mixed();
+                    st.text = Some(if mixed.font {
+                        String::new()
+                    } else if ist.font.is_empty() {
+                        "默认".to_string()
+                    } else {
+                        ist.font
+                    });
                 } else {
-                    cur.font.clone()
-                })
+                    st.text = Some(if cur.font.is_empty() {
+                        "默认".to_string()
+                    } else {
+                        cur.font.clone()
+                    });
+                }
             }
-            "FontSize" => st.text = Some(size_text(cur.size)),
-            "Bold" => st.checked = cur.bold,
-            "Italic" => st.checked = cur.italic,
-            "Underline" => st.checked = cur.underline,
-            "StrikeThrough" => st.checked = cur.strikethrough,
+            "FontSize" => {
+                if self.is_inline_rich_editing() {
+                    let (ist, mixed) = self.ribbon_font_style_and_mixed();
+                    st.text = Some(if mixed.size {
+                        String::new()
+                    } else {
+                        size_text(ist.size)
+                    });
+                } else {
+                    st.text = Some(size_text(cur.size));
+                }
+            }
+            "Bold" => {
+                st.checked = if self.is_inline_rich_editing() {
+                    self.ribbon_font_style_and_mixed().0.bold
+                } else {
+                    cur.bold
+                };
+            }
+            "Italic" => {
+                st.checked = if self.is_inline_rich_editing() {
+                    self.ribbon_font_style_and_mixed().0.italic
+                } else {
+                    cur.italic
+                };
+            }
+            "Underline" => {
+                st.checked = if self.is_inline_rich_editing() {
+                    self.ribbon_font_style_and_mixed().0.underline
+                } else {
+                    cur.underline
+                };
+            }
+            "StrikeThrough" => {
+                st.checked = if self.is_inline_rich_editing() {
+                    self.ribbon_font_style_and_mixed().0.strikethrough
+                } else {
+                    cur.strikethrough
+                };
+            }
             "AlignTop" => st.checked = cur.valign == 1,
             "AlignMiddle" => st.checked = cur.valign == 2,
             "AlignBottom" => st.checked = cur.valign == 3,
@@ -942,31 +988,49 @@ impl SheetApp {
                 };
             }
             "GrowFont" | "FontGrow" => {
+                if self.apply_inline_grow_shrink_font(1.0) {
+                    return;
+                }
                 let cur = self.current_style();
                 let s2 = (cur.size + 1.0).min(72.0);
                 self.apply_style(move |s| s.size = s2);
             }
             "ShrinkFont" | "FontShrink" => {
+                if self.apply_inline_grow_shrink_font(-1.0) {
+                    return;
+                }
                 let cur = self.current_style();
                 let s2 = (cur.size - 1.0).max(6.0);
                 self.apply_style(move |s| s.size = s2);
             }
             "Bold" => {
+                if self.apply_inline_toggle_flag(crate::rich_edit::InlineFlag::Bold) {
+                    return;
+                }
                 let v = !self.current_style().bold;
                 self.apply_style(move |s| s.bold = v);
                 self.set_repeat_action(crate::RepeatAction::RibbonCmd("Bold".into()));
             }
             "Italic" => {
+                if self.apply_inline_toggle_flag(crate::rich_edit::InlineFlag::Italic) {
+                    return;
+                }
                 let v = !self.current_style().italic;
                 self.apply_style(move |s| s.italic = v);
                 self.set_repeat_action(crate::RepeatAction::RibbonCmd("Italic".into()));
             }
             "Underline" => {
+                if self.apply_inline_toggle_flag(crate::rich_edit::InlineFlag::Underline) {
+                    return;
+                }
                 let v = !self.current_style().underline;
                 self.apply_style(move |s| { s.underline = v; s.double_underline = false; s.accounting_underline = false; });
                 self.set_repeat_action(crate::RepeatAction::RibbonCmd("Underline".into()));
             }
             "StrikeThrough" => {
+                if self.apply_inline_toggle_flag(crate::rich_edit::InlineFlag::StrikeThrough) {
+                    return;
+                }
                 let v = !self.current_style().strikethrough;
                 self.apply_style(move |s| s.strikethrough = v);
                 self.set_repeat_action(crate::RepeatAction::RibbonCmd("StrikeThrough".into()));
@@ -1097,7 +1161,13 @@ impl SheetApp {
             "CellStyles" => self.open_format_dialog(),
             "FormatDialogLauncher" | "FormatNumberDialog" => self.open_format_dialog_on_tab(0),
             "FormatAlignDialog" => self.open_format_dialog_on_tab(1),
-            "FormatFontDialog" => self.open_format_dialog_on_tab(2),
+            "FormatFontDialog" => {
+                if self.is_inline_rich_editing() {
+                    self.open_inline_format_font_dialog();
+                } else {
+                    self.open_format_dialog_on_tab(2);
+                }
+            }
             "FormatFillDialog" => self.open_format_dialog_on_tab(4),
             "FormatCellsDialog" => self.open_format_dialog(),
             "InsertRow" => {
@@ -1732,7 +1802,15 @@ impl SheetApp {
                 self.zh_convert(false, sheetcore::zhconv::Variant::Generic)
             }
             "RichText" => {
+                if self.editing.is_some() && !self.finish_pending_edit() {
+                    return;
+                }
                 let (r, c) = self.sel;
+                let cell_st = self
+                    .wb
+                    .styles
+                    .get(self.wb.sheet(self.sheet_idx).style_of(r, c))
+                    .clone();
                 let runs = self
                     .wb
                     .sheet(self.sheet_idx)
@@ -1741,7 +1819,7 @@ impl SheetApp {
                     .cloned()
                     .unwrap_or_else(|| {
                         let t = self.wb.display_cell(self.sheet_idx, r, c);
-                        vec![sheetcore::richtext::RichRun::plain(t)]
+                        vec![sheetcore::richtext::base_run_from_style(t, &cell_st)]
                     });
                 self.dialogs.cell_sheet.rich_dlg = Some(crate::RichDlg {
                     doc_uid: self.doc_uid,
@@ -1750,8 +1828,9 @@ impl SheetApp {
                     c,
                     runs,
                     sel: (0, 0),
-                    color: [0, 0, 0],
-                    size: 0.0,
+                    color: cell_st.color,
+                    size: sheetcore::richtext::effective_style_size(&cell_st),
+                    font: cell_st.font,
                 });
             }
             "ProtectSheet" => self.open_protect_sheet_dialog(),
@@ -2191,6 +2270,9 @@ impl SheetApp {
 
             "Noop" => {}
             "DoubleUnderline" => {
+                if self.apply_inline_toggle_flag(crate::rich_edit::InlineFlag::Underline) {
+                    return;
+                }
                 let on = !self.current_style().double_underline;
                 self.apply_style(move |s| {
                     s.accounting_underline = false;

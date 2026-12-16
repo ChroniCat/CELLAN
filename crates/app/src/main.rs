@@ -567,6 +567,10 @@ pub(crate) struct EditState {
     rich: std::cell::RefCell<Option<Vec<sheetcore::richtext::RichRun>>>,
     rich_color: [u8; 3],
     rich_format_changed: bool,
+    /// 光标折叠（无文本选区）时用户通过功能区/快捷键设定的待输入字形，下一段键入文字将沿用此格式而不统一整格。
+    typing_style: Option<sheetcore::richtext::RichRun>,
+    /// 浮动选区格式条的屏幕矩形，供网格手势过滤避免误提交编辑。
+    selection_format_rect: Option<egui::Rect>,
     spot: EditSpot,
     /// 离开公式栏时只提交有变化的公式。校验失败重新编辑之前会清除此一次性请求。
     skip_unchanged_formula: bool,
@@ -639,6 +643,8 @@ impl EditState {
             rich: Default::default(),
             rich_color: [0; 3],
             rich_format_changed: false,
+            typing_style: None,
+            selection_format_rect: None,
             complete_idx: 0,
             alt_frame: u64::MAX,
             caret,
@@ -995,6 +1001,7 @@ pub(crate) struct RichDlg {
     sel: (usize, usize),
     color: [u8; 3],
     size: f32,
+    font: String,
 }
 
 /// 工作表保护对话框
@@ -2925,6 +2932,7 @@ impl SheetApp {
             dialogs: DialogsState {
                 format: FormatDialogState {
                     fmt_dlg: false,
+                    rich_edit_mode: false,
                     fmt_merge_pending: None,
                     fmt_state: FmtState::default(),
                     fmt_orig: FmtState::default(),
@@ -8580,6 +8588,9 @@ impl SheetApp {
 
         // 阶段 1：编辑态专用按键（在 TextEdit 处理 IME 前先过护栏）
         if self.editing.is_some() {
+            if self.inline_chrome_owns_keyboard(ctx) {
+                return;
+            }
             match key_dispatch::classify_editing_key(&dispatch_ctx, &snap) {
                 EditKeyIntent::Escape => {
                     if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx)) {
@@ -8646,6 +8657,15 @@ impl SheetApp {
                         if self.editing.is_none() && self.editor.dv_alert.is_none() {
                             self.flash_fill_from_shortcut();
                         }
+                    }
+                }
+                EditKeyIntent::OpenFormatFont => {
+                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx)) {
+                        ctx.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::COMMAND, Key::Num1);
+                            i.consume_key(egui::Modifiers::CTRL, Key::Num1);
+                        });
+                        self.open_inline_format_font_dialog();
                     }
                 }
                 EditKeyIntent::None => {}
