@@ -5702,3 +5702,94 @@ fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
     guest4.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn in_cell_rich_edit_collab_tcp_sync_preserves_multi_font_runs() {
+    use crate::ribbon::ui::CompactRibbonHost;
+    use sheetcore::richtext::{resolved_run, runs_text};
+    use sheetcore::style::CellStyle;
+
+    let env = crate::test_env::TestEnv::new("in-cell-rich-collab-sync");
+    let baseline = |wb: &mut sheetcore::Workbook| {
+        wb.sheet_mut(0).set(
+            1,
+            1,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text("单价：100元".into()),
+                formula: None,
+            },
+        );
+    };
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
+    let ctx = eframe::egui::Context::default();
+
+    // Guest enters inline edit on B2 (1, 1) and applies two distinct font/size/color/style runs via Ribbon.
+    guest.sel = (1, 1);
+    guest.sel_end = (1, 1);
+    guest.begin_edit(None);
+    until(&mut host, &mut guest, |_, g| g.editing.is_some());
+
+    guest.editing.as_mut().unwrap().text_selection = Some((0, 3)); // "单价："
+    guest.compact_set_font("黑体".into());
+    guest.compact_set_font_size(18.0);
+    guest.ribbon_action("Bold", &ctx);
+    guest.apply_font_color([220, 38, 38]);
+
+    guest.editing.as_mut().unwrap().text_selection = Some((3, 7)); // "100元"
+    guest.compact_set_font("宋体".into());
+    guest.compact_set_font_size(9.0);
+    guest.ribbon_action("Italic", &ctx);
+    guest.apply_font_color([0, 102, 204]);
+
+    assert!(guest.commit_edit(None), "guest rich edit commit failed: {}", guest.status);
+
+    let has_expected_rich = |app: &SheetApp| -> bool {
+        let sh = app.wb.sheet(0);
+        let st = app.wb.styles.get(sh.style_of(1, 1));
+        if st.bold || st.italic || !st.font.is_empty() || (st.size - CellStyle::default_dark().size).abs() > 0.01 {
+            return false;
+        }
+        let Some(runs) = sh.rich.get(&(1, 1)) else {
+            return false;
+        };
+        if runs.len() != 2 || runs_text(runs) != "单价：100元" {
+            return false;
+        }
+        let r0 = resolved_run(&runs[0], st);
+        let r1 = resolved_run(&runs[1], st);
+        r0.text == "单价："
+            && r0.bold
+            && !r0.italic
+            && r0.font.as_deref() == Some("黑体")
+            && r0.size == Some(18.0)
+            && r0.color == Some([220, 38, 38])
+            && r1.text == "100元"
+            && !r1.bold
+            && r1.italic
+            && r1.font.as_deref() == Some("宋体")
+            && r1.size == Some(9.0)
+            && r1.color == Some([0, 102, 204])
+    };
+
+    until(&mut host, &mut guest, |h, g| {
+        has_expected_rich(h) && has_expected_rich(g)
+    });
+
+    // Undo on guest reverts both peers back to plain text without rich runs.
+    assert!(guest.apply_undo(false), "guest undo failed: {}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).rich.get(&(1, 1)).is_none()
+            && g.wb.sheet(0).rich.get(&(1, 1)).is_none()
+            && h.wb.sheet(0).value(1, 1) == sheetcore::Value::Text("单价：100元".into())
+            && g.wb.sheet(0).value(1, 1) == sheetcore::Value::Text("单价：100元".into())
+    });
+
+    // Redo on guest restores both runs identically across both peers.
+    assert!(guest.apply_undo(true), "guest redo failed: {}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        has_expected_rich(h) && has_expected_rich(g)
+    });
+
+    guest.leave_session();
+    host.leave_session();
+}

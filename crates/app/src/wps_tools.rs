@@ -69,8 +69,11 @@ impl SheetApp {
         self.set_repeat_action(crate::RepeatAction::FillColor(rgb));
     }
 
-    /// 立即套用字体颜色并记忆
+    /// 立即套用字体颜色并记忆（格内/编辑栏编辑中时仅作用于所选文字或待输入样式，不统一整格）
     pub(crate) fn apply_font_color(&mut self, rgb: [u8; 3]) {
+        if self.apply_inline_font_color(rgb) {
+            return;
+        }
         self.clipboard.last_font_color = rgb;
         self.push_recent_color(rgb);
         self.apply_style(move |s| s.color = rgb);

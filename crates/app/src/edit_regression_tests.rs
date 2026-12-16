@@ -23399,3 +23399,576 @@ fn ctx_head_wps_copied_axis_freeze_sort_filter_and_collab_sync() {
     assert_eq!(host.doc_gen, gen_before);
     assert!(host.status.contains("协作"));
 }
+
+#[test]
+fn in_cell_ribbon_font_size_color_and_style_edits_only_selected_text_never_unifies_cell() {
+    use crate::ribbon::ui::CompactRibbonHost;
+    use sheetcore::richtext::{resolved_run, runs_text};
+    use sheetcore::style::CellStyle;
+
+    let env = crate::test_env::TestEnv::new("in-cell-ribbon-rich-edit");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.wb.sheet_mut(0).set(0, 0, text("标题：重要通知（正文）"));
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    app.begin_edit(None);
+    ui_frame(&mut app, &ctx, vec![]);
+    let select_grid = |app: &mut SheetApp, ctx: &egui::Context, start: usize, end: usize| {
+        let ed = app.editing.as_mut().expect("must stay in cell edit mode");
+        ed.selection_override = Some((start, end));
+        ui_frame(app, ctx, vec![]);
+        assert_eq!(
+            app.editing.as_ref().unwrap().text_selection,
+            Some((start, end)),
+            "selection must stick across frame"
+        );
+    };
+
+    // 1. Select "重要" (chars 3..5) and format via Ribbon controls (font, size, B/I/U/S, color, grow/shrink).
+    select_grid(&mut app, &ctx, 3, 5);
+    app.compact_set_font("黑体".into());
+    app.compact_set_font_size(18.0);
+    app.ribbon_action("Bold", &ctx);
+    app.ribbon_action("Italic", &ctx);
+    app.ribbon_action("Underline", &ctx);
+    app.ribbon_action("StrikeThrough", &ctx);
+    app.apply_font_color([220, 38, 38]);
+
+    assert!(app.editing.is_some(), "ribbon font edits must not commit or exit edit mode");
+    let default_st = CellStyle::default_dark();
+    let cell_st_mid = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).clone();
+    assert_eq!(cell_st_mid.font, default_st.font, "cell-level font must remain untouched");
+    assert_eq!(cell_st_mid.size, default_st.size, "cell-level size must remain untouched");
+    assert!(!cell_st_mid.bold && !cell_st_mid.italic && !cell_st_mid.underline && !cell_st_mid.strikethrough);
+    assert_eq!(cell_st_mid.color, default_st.color, "cell-level color must remain untouched");
+
+    assert_eq!(app.ctl_state("Font").text.as_deref(), Some("黑体"));
+    assert_eq!(app.ctl_state("FontSize").text.as_deref(), Some("18"));
+    assert!(app.ctl_state("Bold").checked);
+    assert!(app.ctl_state("Italic").checked);
+    assert!(app.ctl_state("Underline").checked);
+    assert!(app.ctl_state("StrikeThrough").checked);
+
+    // GrowFont (18 -> 19) and ShrinkFont (19 -> 18) apply only to the selected substring.
+    app.ribbon_action("GrowFont", &ctx);
+    assert_eq!(app.ctl_state("FontSize").text.as_deref(), Some("19"));
+    app.ribbon_action("ShrinkFont", &ctx);
+    assert_eq!(app.ctl_state("FontSize").text.as_deref(), Some("18"));
+
+    // 2. Select "通知" (chars 5..7) and give it completely different font, size, and color.
+    select_grid(&mut app, &ctx, 5, 7);
+    app.compact_set_font("宋体".into());
+    app.compact_set_font_size(9.0);
+    app.apply_font_color([0, 102, 204]);
+    assert_eq!(app.ctl_state("Font").text.as_deref(), Some("宋体"));
+    assert_eq!(app.ctl_state("FontSize").text.as_deref(), Some("9"));
+    assert!(!app.ctl_state("Bold").checked);
+
+    // 3. Selecting across "重要通知" (chars 3..7) reports mixed blank font/size & unchecked bold.
+    select_grid(&mut app, &ctx, 3, 7);
+    assert_eq!(app.ctl_state("Font").text.as_deref(), Some(""));
+    assert_eq!(app.ctl_state("FontSize").text.as_deref(), Some(""));
+    assert!(!app.ctl_state("Bold").checked);
+
+    // 4. Commit and verify 4 distinct runs + untouched cell style.
+    assert!(app.commit_edit(None), "{}", app.status);
+    assert!(app.editing.is_none());
+    let cell_st_after = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).clone();
+    assert_eq!(cell_st_after.font, default_st.font);
+    assert_eq!(cell_st_after.size, default_st.size);
+    assert!(!cell_st_after.bold);
+    assert_eq!(cell_st_after.color, default_st.color);
+
+    let runs = app
+        .wb
+        .sheet(0)
+        .rich
+        .get(&(0, 0))
+        .expect("committed cell must carry rich runs")
+        .clone();
+    assert_eq!(runs_text(&runs), "标题：重要通知（正文）");
+    assert_eq!(runs.len(), 4, "expected 4 distinct runs, got {runs:?}");
+    let r0 = resolved_run(&runs[0], &cell_st_after);
+    let r1 = resolved_run(&runs[1], &cell_st_after);
+    let r2 = resolved_run(&runs[2], &cell_st_after);
+    let r3 = resolved_run(&runs[3], &cell_st_after);
+    assert_eq!(r0.text, "标题：");
+    assert!(!r0.bold && r0.size == Some(11.0) && r0.color == Some(default_st.color));
+    assert_eq!(r1.text, "重要");
+    assert!(r1.bold && r1.italic && r1.underline && r1.strikethrough);
+    assert_eq!(r1.font.as_deref(), Some("黑体"));
+    assert_eq!(r1.size, Some(18.0));
+    assert_eq!(r1.color, Some([220, 38, 38]));
+    assert_eq!(r2.text, "通知");
+    assert!(!r2.bold && !r2.italic && !r2.underline && !r2.strikethrough);
+    assert_eq!(r2.font.as_deref(), Some("宋体"));
+    assert_eq!(r2.size, Some(9.0));
+    assert_eq!(r2.color, Some([0, 102, 204]));
+    assert_eq!(r3.text, "（正文）");
+    assert!(!r3.bold && r3.size == Some(11.0) && r3.color == Some(default_st.color));
+
+    // 5. Undo / Redo roundtrip.
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).rich.get(&(0, 0)).is_none());
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("标题：重要通知（正文）".into()));
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 0)), Some(&runs));
+
+    // 6. XLSX save/load roundtrip preserves all 4 runs.
+    let path = env.path("ribbon-rich.xlsx");
+    sheetcore::xlsx::save(&path, &app.wb).unwrap();
+    let loaded = sheetcore::xlsx::load(&path).unwrap();
+    let got = loaded.sheet(0).rich.get(&(0, 0)).expect("loaded rich runs");
+    assert_eq!(got.len(), 4);
+    assert_eq!(got[1].font.as_deref(), Some("黑体"));
+    assert_eq!(got[1].size, Some(18.0));
+    assert_eq!(got[1].color, Some([220, 38, 38]));
+    assert!(got[1].bold && got[1].italic && got[1].underline && got[1].strikethrough);
+    assert_eq!(got[2].font.as_deref(), Some("宋体"));
+    assert_eq!(got[2].size, Some(9.0));
+    assert_eq!(got[2].color, Some([0, 102, 204]));
+    assert!(!got[2].bold);
+}
+
+#[test]
+fn in_cell_typing_style_and_formula_bar_partial_format_keep_distinct_runs() {
+    use crate::ribbon::ui::CompactRibbonHost;
+    use sheetcore::richtext::{resolved_run, runs_text};
+
+    let _env = crate::test_env::TestEnv::new("in-cell-typing-and-fx-rich");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // Part A: Collapsed-caret typing style in grid editor must not unify previously typed text.
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.begin_edit(None);
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("单价：".into())]);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "单价：");
+
+    // Change Ribbon font/size/bold/color at collapsed caret (no selection).
+    app.compact_set_font("黑体".into());
+    app.compact_set_font_size(16.0);
+    app.ribbon_action("Bold", &ctx);
+    app.apply_font_color([220, 38, 38]);
+    assert!(app.editing.as_ref().unwrap().typing_style.is_some());
+    assert_eq!(app.ctl_state("Font").text.as_deref(), Some("黑体"));
+    assert_eq!(app.ctl_state("FontSize").text.as_deref(), Some("16"));
+    assert!(app.ctl_state("Bold").checked);
+
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("99元".into())]);
+
+    // Switch typing style again before typing third segment.
+    app.compact_set_font("宋体".into());
+    app.compact_set_font_size(10.0);
+    app.ribbon_action("Bold", &ctx); // toggles bold OFF
+    app.apply_font_color([0, 0, 200]);
+    assert!(!app.ctl_state("Bold").checked);
+
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("（含税）".into())]);
+    assert!(app.commit_edit(None), "{}", app.status);
+
+    let st_a1 = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).clone();
+    let runs_a1 = app
+        .wb
+        .sheet(0)
+        .rich
+        .get(&(0, 0))
+        .expect("A1 must have 3 typed rich runs");
+    assert_eq!(runs_text(runs_a1), "单价：99元（含税）");
+    assert_eq!(runs_a1.len(), 3, "expected 3 typed runs, got {runs_a1:?}");
+    let t0 = resolved_run(&runs_a1[0], &st_a1);
+    let t1 = resolved_run(&runs_a1[1], &st_a1);
+    let t2 = resolved_run(&runs_a1[2], &st_a1);
+    assert_eq!(t0.text, "单价：");
+    assert!(!t0.bold && t0.size == Some(11.0) && t0.color == Some(st_a1.color));
+    assert_eq!(t1.text, "99元");
+    assert!(t1.bold && t1.font.as_deref() == Some("黑体") && t1.size == Some(16.0) && t1.color == Some([220, 38, 38]));
+    assert_eq!(t2.text, "（含税）");
+    assert!(!t2.bold && t2.font.as_deref() == Some("宋体") && t2.size == Some(10.0) && t2.color == Some([0, 0, 200]));
+
+    // Part B: Formula bar partial selection formatting + Undo/Redo.
+    app.wb.sheet_mut(0).set(0, 1, text("合计：100元"));
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    app.begin_edit_at(None, EditSpot::FormulaBar);
+    ui_frame(&mut app, &ctx, vec![]);
+    app.editing.as_mut().unwrap().selection_override = Some((3, 6));
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.editing.as_ref().unwrap().text_selection, Some((3, 6)));
+
+    app.compact_set_font("楷体".into());
+    app.compact_set_font_size(22.0);
+    app.ribbon_action("Bold", &ctx);
+    app.apply_font_color([0, 140, 60]);
+    assert!(app.commit_edit(None), "{}", app.status);
+
+    let runs_b1 = app
+        .wb
+        .sheet(0)
+        .rich
+        .get(&(0, 1))
+        .expect("B1 must keep formula-bar rich runs")
+        .clone();
+    assert_eq!(runs_b1.len(), 3, "expected 3 runs in B1, got {runs_b1:?}");
+    assert_eq!(runs_b1[0].text, "合计：");
+    assert!(!runs_b1[0].bold);
+    assert_eq!(runs_b1[1].text, "100");
+    assert!(runs_b1[1].bold);
+    assert_eq!(runs_b1[1].font.as_deref(), Some("楷体"));
+    assert_eq!(runs_b1[1].size, Some(22.0));
+    assert_eq!(runs_b1[1].color, Some([0, 140, 60]));
+    assert_eq!(runs_b1[2].text, "元");
+    assert!(!runs_b1[2].bold);
+
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).rich.get(&(0, 1)).is_none());
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 1)), Some(&runs_b1));
+}
+
+#[test]
+fn styled_cell_partial_override_multiline_render_and_ctrl1_font_dialog() {
+    use sheetcore::richtext::resolved_run;
+    use sheetcore::style::CellStyle;
+
+    let env = crate::test_env::TestEnv::new("styled-multiline-ctrl1-rich");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+
+    let styled = CellStyle {
+        bold: true,
+        italic: true,
+        underline: true,
+        strikethrough: true,
+        size: 16.0,
+        font: "宋体".into(),
+        color: [200, 0, 0],
+        wrap: true,
+        ..CellStyle::default()
+    };
+    let sid = app.wb.styles.intern(styled.clone());
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, text("第一行标题\n第二行明细"));
+        sh.set_style(0, 0, sid);
+        sh.rows.set(0, 68.0);
+        sh.cols.set(0, 180.0);
+    }
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // Select line 2 ("第二行明细", char range 6..11) in grid editor.
+    app.begin_edit(None);
+    ui_frame(&mut app, &ctx, vec![]);
+    app.editing.as_mut().unwrap().selection_override = Some((6, 11));
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.editing.as_ref().unwrap().text_selection, Some((6, 11)));
+
+    // Ctrl+1 opens font-only inline Format Cells dialog without cancelling editing.
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key {
+            key: egui::Key::Num1,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        }],
+    );
+    assert!(app.dialogs.format.fmt_dlg, "Ctrl+1 must open Format Cells dialog during inline edit");
+    assert!(app.dialogs.format.rich_edit_mode, "Format Cells dialog must enter rich_edit_mode");
+    assert_eq!(app.dialogs.format.fmt_tab, 2, "Format Cells dialog must open directly on Font tab");
+    assert!(app.editing.is_some(), "Ctrl+1 must not exit cell editing");
+
+    // Pressing Escape while inline Format Cells dialog is open closes ONLY the dialog, keeping editing active!
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
+    assert!(!app.dialogs.format.fmt_dlg, "Escape must close inline Format Cells dialog");
+    assert!(!app.dialogs.format.rich_edit_mode);
+    assert!(app.editing.is_some(), "Escape on Format Cells dialog must not cancel cell edit");
+
+    // Re-open via Ribbon FormatFontDialog and override line 2 to un-bold/un-italic/un-underline/un-strike 黑体 10pt blue.
+    app.ribbon_action("FormatFontDialog", &ctx);
+    assert!(app.dialogs.format.fmt_dlg && app.dialogs.format.rich_edit_mode);
+    app.dialogs.format.fmt_state.font = "黑体".into();
+    app.dialogs.format.fmt_state.size = 10.0;
+    app.dialogs.format.fmt_state.bold = false;
+    app.dialogs.format.fmt_state.italic = false;
+    app.dialogs.format.fmt_state.underline = false;
+    app.dialogs.format.fmt_state.strikethrough = false;
+    app.dialogs.format.fmt_state.color = [0, 0, 255];
+    app.dialogs.format.fmt_touched.font = true;
+    app.dialogs.format.fmt_touched.size = true;
+    app.dialogs.format.fmt_touched.bold = true;
+    app.dialogs.format.fmt_touched.italic = true;
+    app.dialogs.format.fmt_touched.underline = true;
+    app.dialogs.format.fmt_touched.strikethrough = true;
+    app.dialogs.format.fmt_touched.color = true;
+    app.apply_inline_format_font_dialog();
+    assert!(!app.dialogs.format.fmt_dlg && !app.dialogs.format.rich_edit_mode);
+    assert!(app.editing.is_some());
+
+    assert!(app.commit_edit(None), "{}", app.status);
+    let cell_st = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).clone();
+    let runs = app
+        .wb
+        .sheet(0)
+        .rich
+        .get(&(0, 0))
+        .expect("styled multiline cell must preserve rich runs");
+    assert_eq!(runs.len(), 2, "expected 2 runs across lines, got {runs:?}");
+    let line1 = resolved_run(&runs[0], &cell_st);
+    let line2 = resolved_run(&runs[1], &cell_st);
+    assert!(line1.bold && line1.italic && line1.underline && line1.strikethrough);
+    assert_eq!(line1.font.as_deref(), Some("宋体"));
+    assert_eq!(line1.size, Some(16.0));
+    assert_eq!(line1.color, Some([200, 0, 0]));
+    assert!(!line2.bold && !line2.italic && !line2.underline && !line2.strikethrough);
+    assert_eq!(line2.font.as_deref(), Some("黑体"));
+    assert_eq!(line2.size, Some(10.0));
+    assert_eq!(line2.color, Some([0, 0, 255]));
+
+    // 1. Verify retained grid renderer produces PreparedText::Rich with distinct per-run sections and no cell-wide underline/strike.
+    ui_frame(&mut app, &ctx, vec![]);
+    let prepared = app
+        .caches
+        .cf_inputs
+        .grid
+        .cells
+        .get(&(0, 0))
+        .expect("A1 must be prepared in retained grid cache");
+    match &prepared.text {
+        grid_render_cache::PreparedText::Rich {
+            galley,
+            underline,
+            strikethrough,
+            ..
+        } => {
+            assert_eq!(*underline, 0, "rich text must not force cell-wide underline");
+            assert!(!*strikethrough, "rich text must not force cell-wide strikethrough");
+            assert!(galley.job.sections.len() >= 2, "expected >= 2 rich sections");
+            let s0 = &galley.job.sections[0].format;
+            let s1 = &galley.job.sections[1].format;
+            assert!(s0.font_id.size > s1.font_id.size + 3.0, "line 1 font must render larger than line 2");
+            assert_ne!(s0.color, s1.color, "line 1 and line 2 must render distinct colors");
+            assert_ne!(s0.underline, egui::Stroke::NONE, "line 1 must keep underline");
+            assert_eq!(s1.underline, egui::Stroke::NONE, "line 2 must clear underline");
+            assert_ne!(s0.strikethrough, egui::Stroke::NONE, "line 1 must keep strikethrough");
+            assert_eq!(s1.strikethrough, egui::Stroke::NONE, "line 2 must clear strikethrough");
+        }
+        other => panic!("expected PreparedText::Rich for multiline rich cell, got {:?}", std::mem::discriminant(other)),
+    }
+
+    // 2. Verify direct paint_cell path (grid/cells.rs) also renders multiline rich text with distinct sections.
+    let direct_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                let mut dump = Vec::new();
+                app.paint_cell(
+                    painter,
+                    egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(180.0, 68.0)),
+                    0,
+                    0,
+                    None,
+                    None,
+                    false,
+                    &mut dump,
+                );
+            });
+        },
+    );
+    fn find_rich_galley(shape: &egui::Shape) -> Option<std::sync::Arc<egui::Galley>> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text().contains("第一行标题") => Some(t.galley.clone()),
+            egui::Shape::Vec(v) => v.iter().find_map(find_rich_galley),
+            _ => None,
+        }
+    }
+    let direct_galley = direct_out
+        .shapes
+        .iter()
+        .find_map(|cs| find_rich_galley(&cs.shape))
+        .expect("paint_cell must render multiline rich galley");
+    assert!(direct_galley.job.sections.len() >= 2, "paint_cell must preserve rich sections on multiline cells");
+    let ds0 = &direct_galley.job.sections[0].format;
+    let ds1 = &direct_galley.job.sections[1].format;
+    assert!(ds0.font_id.size > ds1.font_id.size + 3.0);
+    assert_ne!(ds0.color, ds1.color);
+    assert_ne!(ds0.underline, egui::Stroke::NONE);
+    assert_eq!(ds1.underline, egui::Stroke::NONE);
+
+    // 3. XLSX roundtrip preserves line 1 and line 2 distinct overrides.
+    let path = env.path("multiline-rich.xlsx");
+    sheetcore::xlsx::save(&path, &app.wb).unwrap();
+    let loaded = sheetcore::xlsx::load(&path).unwrap();
+    let lsh = loaded.sheet(0);
+    let lst = loaded.styles.get(lsh.style_of(0, 0));
+    let lruns = lsh.rich.get(&(0, 0)).expect("loaded multiline rich runs");
+    assert_eq!(lruns.len(), 2);
+    let lr0 = resolved_run(&lruns[0], lst);
+    let lr1 = resolved_run(&lruns[1], lst);
+    assert!(lr0.bold && lr0.font.as_deref() == Some("宋体") && lr0.size == Some(16.0));
+    assert!(!lr1.bold && lr1.font.as_deref() == Some("黑体") && lr1.size == Some(10.0) && lr1.color == Some([0, 0, 255]));
+}
+
+#[test]
+fn in_cell_rich_edit_protection_rejection_and_rich_dialog_font_size_selection() {
+    use sheetcore::protection::{ProtPerms, SheetProtection};
+    use sheetcore::style::CellStyle;
+
+    let _env = crate::test_env::TestEnv::new("rich-prot-and-dlg");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+
+    // Part A: Sheet protection denying FormatCells rejects inline rich formatting with zero side effects.
+    let unlocked = CellStyle {
+        locked: false,
+        ..CellStyle::default()
+    };
+    let unlocked_sid = app.wb.styles.intern(unlocked);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, text("受保护内容"));
+        sh.set_style(0, 0, unlocked_sid);
+        let mut prot = SheetProtection::new_with_password("");
+        prot.perms = ProtPerms::select_only(); // format_cells == false
+        sh.protection = Some(prot);
+    }
+    app.wb.dirty = false;
+    let gen_before = app.doc_gen;
+    let undo_before = app.undo.depth();
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.begin_edit(None);
+    ui_frame(&mut app, &ctx, vec![]);
+    app.editing.as_mut().unwrap().selection_override = Some((1, 3));
+    ui_frame(&mut app, &ctx, vec![]);
+    app.apply_font_color([220, 0, 0]);
+    assert!(app.editing.as_ref().unwrap().rich_format_changed);
+    assert!(!app.commit_edit(None), "protected sheet denying FormatCells must reject rich format commit");
+    assert!(app.status.contains("受保护"), "unexpected status: {}", app.status);
+    assert!(app.wb.sheet(0).rich.get(&(0, 0)).is_none());
+    assert_eq!(app.undo.depth(), undo_before);
+    assert_eq!(app.doc_gen, gen_before);
+    assert!(!app.wb.dirty);
+    app.editing = None;
+
+    // Part B: RichDlg allows font family + size < 11pt (8pt vs 20pt) without clamping to 11pt or unifying runs.
+    app.wb.sheet_mut(0).protection = None;
+    app.wb.sheet_mut(0).set(0, 1, text("大号小号"));
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    app.ribbon_action("RichText", &ctx);
+    assert!(app.dialogs.cell_sheet.rich_dlg.is_some());
+
+    let run_out = |app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0))),
+            ..Default::default()
+        };
+        input.events = events;
+        let mut frame = eframe::Frame::_new_kittest();
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame))
+    };
+    fn find_label_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    }
+
+    // Two frames so egui::Window finishes its initial sizing pass and paints all widgets.
+    let _ = run_out(&mut app, &ctx, vec![]);
+    let out1 = run_out(&mut app, &ctx, vec![]);
+    let apply_size_pos = find_label_center(&out1.shapes, "应用字号").expect("应用字号 button");
+    let font_menu_pos = find_label_center(&out1.shapes, "默认（思源黑体）").expect("font menu button");
+
+    let select_rich_dlg = |ctx: &egui::Context, start: usize, end: usize| {
+        let id = egui::Id::new("rich_dlg_text_edit");
+        let mut st = egui::TextEdit::load_state(ctx, id).expect("rich_dlg_text_edit state");
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(start),
+            egui::text::CCursor::new(end),
+        )));
+        st.store(ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+    };
+
+    // Apply 20pt + 楷体 to "大号" (0..2) via real RichDlg selection + clicks.
+    select_rich_dlg(&ctx, 0, 2);
+    ui_frame(&mut app, &ctx, vec![]);
+    if let Some(d) = app.dialogs.cell_sheet.rich_dlg.as_mut() {
+        d.size = 20.0;
+    }
+    click(&mut app, &ctx, apply_size_pos);
+    ui_frame(&mut app, &ctx, vec![]);
+    // Open font dropdown and pick "楷体" while selection persists across focus loss.
+    click(&mut app, &ctx, font_menu_pos);
+    let _ = run_out(&mut app, &ctx, vec![]);
+    let out_menu = run_out(&mut app, &ctx, vec![]);
+    let kaiti_pos = find_label_center(&out_menu.shapes, "楷体").expect("楷体 menu item");
+    click(&mut app, &ctx, kaiti_pos);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // Apply 8pt (< 11pt!) to "小号" (2..4) via real RichDlg selection + click.
+    // Re-read button positions because switching the font label to "楷体" and preview to 20pt reflows the dialog.
+    select_rich_dlg(&ctx, 2, 4);
+    let out2 = run_out(&mut app, &ctx, vec![]);
+    let apply_size_pos2 = find_label_center(&out2.shapes, "应用字号").expect("应用字号 button after reflow");
+    if let Some(d) = app.dialogs.cell_sheet.rich_dlg.as_mut() {
+        d.size = 8.0;
+    }
+    click(&mut app, &ctx, apply_size_pos2);
+    let out3 = run_out(&mut app, &ctx, vec![]);
+    let ok_pos2 = find_label_center(&out3.shapes, "确定").expect("确定 button after reflow");
+
+    // Confirm RichDlg via real "确定" click.
+    click(&mut app, &ctx, ok_pos2);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.dialogs.cell_sheet.rich_dlg.is_none(), "OK must close RichDlg");
+
+    let runs = app
+        .wb
+        .sheet(0)
+        .rich
+        .get(&(0, 1))
+        .expect("RichDlg must commit rich runs")
+        .clone();
+    assert_eq!(runs.len(), 2, "expected 2 runs from RichDlg, got {runs:?}");
+    assert_eq!(runs[0].text, "大号");
+    assert_eq!(runs[0].font.as_deref(), Some("楷体"));
+    assert_eq!(runs[0].size, Some(20.0));
+    assert_eq!(runs[1].text, "小号");
+    assert_eq!(runs[1].size, Some(8.0), "RichDlg must allow font sizes smaller than 11pt");
+
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).rich.get(&(0, 1)).is_none());
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 1)), Some(&runs));
+}
