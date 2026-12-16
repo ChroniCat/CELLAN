@@ -10,7 +10,23 @@ use std::{collections::{HashMap, HashSet}, io::Write, path::{Path, PathBuf}};
 pub(super) struct PreparedBase {
     pub path: PathBuf,
     pub removed_pivot_parts: HashSet<String>,
+    pub modified_parts: HashSet<String>,
     temporary: bool,
+}
+
+impl PreparedBase {
+    /// When `PreparedBase` owns a temporary archive in `%TEMP%`, try to move it O(1) to `dst`
+    /// instead of copying 350+ MiB a second time.
+    pub(super) fn try_move_into(&mut self, dst: &Path) -> bool {
+        if !self.temporary {
+            return false;
+        }
+        if std::fs::rename(&self.path, dst).is_ok() {
+            self.temporary = false;
+            return true;
+        }
+        false
+    }
 }
 
 impl Drop for PreparedBase {
@@ -79,7 +95,12 @@ pub(super) fn rewrite_pivot_source(xml: &[u8], changes: &[(String, Option<String
 /// private raw-copy package with only workbook metadata and deleted sheet parts
 /// changed. No source file is ever modified here.
 pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<PreparedBase> {
-    let original = || PreparedBase { path: base.into(), removed_pivot_parts: HashSet::new(), temporary: false };
+    let original = || PreparedBase {
+        path: base.into(),
+        removed_pivot_parts: HashSet::new(),
+        modified_parts: HashSet::new(),
+        temporary: false,
+    };
     if !base.exists() {
         return Ok(original());
     }
@@ -92,9 +113,39 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         }
     }
     let owned = super::pivots::strip_plan(base, wb.pivot_session.token(), &extra_removed)?;
-    let xml = owned.replacements.get("xl/workbook.xml").cloned()
-        .or_else(|| crate::fixups::read_part_file(base, "xl/workbook.xml"))
-        .context("读取基准工作簿目录失败")?;
+    // Single ZIP open on `base` to inspect workbook manifest & relationships (instead of 2-3 separate opens).
+    let (xml, rels_from_base, part_names_from_base, targets) = {
+        let mut zip = zip::ZipArchive::new(std::io::BufReader::with_capacity(
+            64 * 1024,
+            std::fs::File::open(base)?,
+        ))?;
+        let wb_bytes = match owned.replacements.get("xl/workbook.xml") {
+            Some(b) => b.clone(),
+            None => {
+                let mut e = zip
+                    .by_name("xl/workbook.xml")
+                    .context("读取基准工作簿目录失败")?;
+                crate::fixups::read_zip_entry_limited(&mut e, crate::fixups::MAX_SHEET_PART_BYTES)
+                    .context("读取基准工作簿目录失败")?
+            }
+        };
+        let rels_bytes = match owned.replacements.get("xl/_rels/workbook.xml.rels") {
+            Some(b) => Some(b.clone()),
+            None => zip.by_name("xl/_rels/workbook.xml.rels").ok().and_then(|mut e| {
+                crate::fixups::read_zip_entry_limited(&mut e, crate::fixups::MAX_SHEET_PART_BYTES).ok()
+            }),
+        };
+        let wb_text = crate::xlsx::patch_xml_text(&wb_bytes, "xl/workbook.xml").ok();
+        let rels_text = rels_bytes
+            .as_deref()
+            .and_then(|b| crate::xlsx::patch_xml_text(b, "xl/_rels/workbook.xml.rels").ok());
+        let targets =
+            crate::patch::sheet_targets_xml(wb_text.as_deref(), rels_text.as_deref());
+        let names: HashSet<String> = (0..zip.len())
+            .filter_map(|i| zip.name_for_index(i).map(str::to_owned))
+            .collect();
+        (wb_bytes, rels_bytes, names, targets)
+    };
     let mut reader = Reader::from_reader(xml.as_slice());
     let mut old = Vec::new();
     loop {
@@ -106,7 +157,6 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
             _ => {}
         }
     }
-    let targets = crate::patch::sheet_targets(base)?;
     let old_names: Vec<String> = old.iter().map(|e| attr(e, "name").unwrap_or_default()).collect();
     let mut used = HashSet::new();
     let mut selected = Vec::new(); // (old index, final index, renamed tag)
@@ -155,9 +205,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     // Include new sheets in the prepared manifest, not only in umya's output.
     // Otherwise localSheetId values refer to a shorter list here, and restoring
     // the original workbook skeleton would drop the new sheets/relationships.
-    let rels = owned.replacements.get("xl/_rels/workbook.xml.rels").cloned()
-        .or_else(|| crate::fixups::read_part_file(base, "xl/_rels/workbook.xml.rels"))
-        .context("读取基准工作簿关系失败")?;
+    let rels = rels_from_base.context("读取基准工作簿关系失败")?;
     let mut relationship_ids = HashSet::new();
     let mut reader = Reader::from_reader(rels.as_slice());
     loop {
@@ -169,7 +217,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
             _ => {}
         }
     }
-    let mut part_names: HashSet<String> = crate::fixups::parts(base).into_iter().collect();
+    let mut part_names = part_names_from_base;
     let mut sheet_id = old.iter().filter_map(|e| attr(e, "sheetId")?.parse::<u64>().ok()).max().unwrap_or(0);
     let mut manifest = Vec::new();
     let mut added = Vec::new(); // (part, relationship)
@@ -290,8 +338,16 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     let path = std::env::temp_dir().join(format!(
         "cellan-base-{}-{seq}.xlsx", std::process::id()));
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
-    let prepared = PreparedBase { path, removed_pivot_parts: owned.removed, temporary: true };
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(base)?)?;
+    let mut prepared = PreparedBase {
+        path,
+        removed_pivot_parts: owned.removed,
+        modified_parts: HashSet::new(),
+        temporary: true,
+    };
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::with_capacity(
+        64 * 1024,
+        std::fs::File::open(base)?,
+    ))?;
     let mut out = zip::ZipWriter::new(std::io::BufWriter::with_capacity(256 * 1024, file));
     for i in 0..zip.len() {
         let name = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
@@ -308,14 +364,16 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
             _ => pivot.as_ref().or_else(|| owned.replacements.get(&name)),
         };
         if let Some(bytes) = replacement {
-            out.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated))?;
+            prepared.modified_parts.insert(name.clone());
+            out.start_file(&name, crate::patch::zip_options_for_part(&name, Some(2)))?;
             out.write_all(bytes)?;
         } else {
             out.raw_copy_file(zip.by_index_raw(i)?)?;
         }
     }
     for (part, _) in added {
-        out.start_file(part, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated))?;
+        prepared.modified_parts.insert(part.clone());
+        out.start_file(&part, crate::patch::zip_options_for_part(&part, Some(2)))?;
         out.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/></worksheet>")?;
     }
     out.finish()?;

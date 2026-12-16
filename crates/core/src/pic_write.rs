@@ -426,14 +426,9 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
         return Ok(());
     }
     let targets = crate::patch::sheet_targets(path)?;
-    // Open the archive central directory ONCE for O(1) part checks across all sheets & pictures.
-    let disk_parts: std::collections::HashSet<String> = std::fs::File::open(path)
-        .ok()
-        .and_then(|f| zip::ZipArchive::new(f).ok())
-        .map(|z| z.file_names().map(str::to_owned).collect())
-        .unwrap_or_default();
+    // 阶段感知部件清单：复用 STAGE_ZIP（支持虚拟只读基准），避免重复打开 350+ MiB 压缩包。
     let existing_parts: std::collections::HashSet<String> =
-        crate::fixups::entries_of(path).into_iter().collect();
+        crate::patch::stage_entries(path).into_iter().collect();
     let mut added_parts: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut additions: Vec<(String, Vec<u8>)> = Vec::new();
     let mut patch: Vec<(String, String)> = Vec::new();
@@ -446,12 +441,12 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
             continue;
         }
         let Some(sheet_part) = targets.get(&sheet.name).cloned() else { continue };
-        let sheet_bytes = crate::fixups::read_part_file(path,&sheet_part).ok_or_else(|| anyhow::anyhow!("缺少工作表 {sheet_part}"))?;
+        let sheet_bytes = crate::patch::stage_read_part(path,&sheet_part).ok_or_else(|| anyhow::anyhow!("缺少工作表 {sheet_part}"))?;
         let sheet_xml = crate::xlsx::patch_xml_text(&sheet_bytes,&sheet_part)?;
         let (draw_part, draw_rels, rid) =
             crate::textbox::ensure_drawing(path, &sheet_part, &sheet_xml, &mut next)?;
         let existing = if rid.is_none() {
-            let bytes = crate::fixups::read_part_file(path, &draw_part)
+            let bytes = crate::patch::stage_read_part(path, &draw_part)
                 .ok_or_else(|| anyhow::anyhow!("无法读取原有绘图 {draw_part}"))?;
             crate::xlsx::patch_xml_text(&bytes, &draw_part)?.into_owned()
         } else {
@@ -461,7 +456,7 @@ xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
 xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"></xdr:wsDr>"
                     .to_string()
         };
-        let old_rels = if disk_parts.contains(&draw_rels) {
+        let old_rels = if existing_parts.contains(&draw_rels) {
             crate::textbox::drawing_relationships(path,&draw_rels)?
         } else { empty_rels() };
         let mut rels = keep_other_rels(&old_rels)?;
@@ -499,11 +494,11 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                 exts.push(ext);
             }
             if let Some(pos) = existing_pics.iter().position(|(ep, er, eo, raw)| {
+                if ep != &media || *er != pic.rect || *eo != pic.off {
+                    return false;
+                }
                 let (erot, ecrop) = crate::pic::parse_pic_transform(raw);
-                ep == &media
-                    && *er == pic.rect
-                    && *eo == pic.off
-                    && (erot - pic.rot_deg).abs() < 0.05
+                (erot - pic.rot_deg).abs() < 0.05
                     && ecrop
                         .iter()
                         .zip(pic.crop.iter())
@@ -518,9 +513,9 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
             }
         }
         let body = rewrite_drawing(&existing, &anchors);
-        if disk_parts.contains(&draw_part) {
+        if existing_parts.contains(&draw_part) {
             crate::textbox::patch_sheet_drawing(&mut patch, &draw_part, body);
-            if disk_parts.contains(&draw_rels) {
+            if existing_parts.contains(&draw_rels) {
                 patch.push((draw_rels.clone(), rels));
             } else {
                 additions.push((draw_rels.clone(), rels.into_bytes()));
@@ -535,7 +530,7 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
             let target = format!("../{}", draw_part.strip_prefix("xl/").unwrap_or(&draw_part));
             let srels = crate::textbox::add_drawing_relationship(
                 &crate::textbox::drawing_relationships(path,&srels_name)?, &rid, &target)?;
-            if disk_parts.contains(&srels_name) {
+            if existing_parts.contains(&srels_name) {
                 patch.push((srels_name, srels));
             } else {
                 additions.push((srels_name, srels.into_bytes()));
