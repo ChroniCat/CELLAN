@@ -1060,6 +1060,8 @@ impl ChromeState {
 /// 8a. 单元格格式对话框状态。
 pub(crate) struct FormatDialogState {
     pub(crate) fmt_dlg: bool,
+    /// 为 true 时，单元格格式对话框处于「格内/编辑栏所选文字字体」模式：仅展示并应用字体页签到当前编辑会话，不改整格样式。
+    pub(crate) rich_edit_mode: bool,
     pub(crate) fmt_merge_pending: Option<bool>,
     pub(crate) fmt_state: FmtState,
     pub(crate) fmt_orig: FmtState,
@@ -1351,6 +1353,7 @@ impl DialogsState {
         self.what_if.dtable_dlg = false;
 
         self.format.fmt_dlg = false;
+        self.format.rich_edit_mode = false;
         self.format.fmt_merge_pending = None;
 
         self.page_setup.page_setup_open = false;
