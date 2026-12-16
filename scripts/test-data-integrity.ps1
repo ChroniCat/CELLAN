@@ -417,6 +417,9 @@ try {
         "backup::recovery_wal::tests::encode_wal_frame_rejects_non_finite_style_instead_of_writing_empty_json",
         "backup::recovery_wal::tests::append_wal_frame_truncates_partial_write_so_subsequent_frames_remain_replayable",
         "formula::calc_sheet_tests::dynamic_spill_pass0_local_convergence_preserves_row_major_priority_over_later_anchor",
+        "formula::calc_sheet_tests::unicode_symbol_and_curly_quote_identifiers_match_excel_lexer_and_roundtrip",
+        "formula::deps::tests::open_cached_plan_reuses_cache_for_curly_quote_identifiers_instead_of_full_recalc",
+        "refs::cell_shift_tests::shift_preserves_curly_quote_and_question_mark_identifiers",
         "undo::array_edit_tests::data_table_undo_redo_preserves_peer_arrays_on_collab_conflict_and_sheet_mismatch",
         "undo::array_edit_tests::multisheet_cow_batch_surviving_live_sheet_notes_replay_after_promotion_and_sheet_delete")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(

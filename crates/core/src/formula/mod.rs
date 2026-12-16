@@ -290,6 +290,42 @@ pub(super) fn checked_array_len(rows: usize, cols: usize, max_cells: usize) -> R
     Ok(total)
 }
 
+/// Non-ASCII characters allowed at the start of an Excel formula identifier / defined name.
+///
+/// Excel (and WPS) treat non-ASCII letters, CJK/Unicode punctuation (such as curly quotes
+/// `“”`/`‘’`, `。`, `、`, `【】`), and symbols/emoji as valid name tokens, while excluding
+/// whitespace, control/zero-width format characters, and fullwidth ASCII delimiters/operators
+/// (`U+FF01..=U+FF5E` mapped to their ASCII counterparts).
+#[inline]
+pub fn is_unicode_ident_start(ch: char) -> bool {
+    if ch.is_whitespace() || ch.is_control() {
+        return false;
+    }
+    if matches!(ch, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{FEFF}') {
+        return false;
+    }
+    let cp = ch as u32;
+    if (0xFF01..=0xFF5E).contains(&cp) {
+        let ascii = (cp - 0xFEE0) as u8;
+        return ascii.is_ascii_alphabetic() || matches!(ascii, b'_' | b'\\');
+    }
+    true
+}
+
+/// Non-ASCII characters allowed inside an Excel formula identifier / defined name.
+#[inline]
+pub fn is_unicode_ident_continue(ch: char) -> bool {
+    if ch.is_whitespace() || ch.is_control() {
+        return false;
+    }
+    let cp = ch as u32;
+    if (0xFF01..=0xFF5E).contains(&cp) {
+        let ascii = (cp - 0xFEE0) as u8;
+        return ascii.is_ascii_alphanumeric() || matches!(ascii, b'_' | b'.' | b'\\' | b'?');
+    }
+    true
+}
+
 fn lex(src: &str) -> Result<Vec<Tok>, ErrKind> {
     if src.len() > MAX_FORMULA_BYTES {
         return Err(ErrKind::Value);
@@ -522,20 +558,31 @@ fn lex(src: &str) -> Result<Vec<Tok>, ErrKind> {
                     } else {
                         src[i..].chars().next().ok_or(ErrKind::Value)?
                     };
-                    if ch0.is_alphabetic() || matches!(ch0, '_' | '$' | '\\') {
+                    if ch0 == '\u{3000}' {
+                        i += ch0.len_utf8();
+                        continue;
+                    }
+                    let ident_start = if b0 < 0x80 {
+                        b0.is_ascii_alphabetic() || matches!(b0, b'_' | b'$' | b'\\')
+                    } else {
+                        is_unicode_ident_start(ch0)
+                    };
+                    if ident_start {
                         let start = i;
                         i += ch0.len_utf8();
                         while i < bytes.len() {
                             let nb = bytes[i];
                             if nb < 0x80 {
-                                if nb.is_ascii_alphanumeric() || matches!(nb, b'_' | b'.' | b'$' | b'\\') {
+                                if nb.is_ascii_alphanumeric()
+                                    || matches!(nb, b'_' | b'.' | b'$' | b'\\' | b'?')
+                                {
                                     i += 1;
                                 } else {
                                     break;
                                 }
                             } else {
                                 let ch = src[i..].chars().next().unwrap();
-                                if ch.is_alphanumeric() {
+                                if is_unicode_ident_continue(ch) {
                                     i += ch.len_utf8();
                                 } else {
                                     break;
@@ -20679,10 +20726,17 @@ fn format_sheet_name_for_ref(sheet: &str) -> String {
         }
     };
     let plain = !sheet.is_empty()
-        && !sheet.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '.')
-        && sheet
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c > '\u{7f}')
+        && sheet.chars().next().is_some_and(|c| {
+            c.is_ascii_alphabetic()
+                || c == '_'
+                || (c > '\u{7f}' && is_unicode_ident_start(c))
+        })
+        && sheet.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || c == '_'
+                || c == '.'
+                || (c > '\u{7f}' && is_unicode_ident_continue(c))
+        })
         && !sheet.eq_ignore_ascii_case("TRUE")
         && !sheet.eq_ignore_ascii_case("FALSE")
         && parse_a1(sheet).is_none()
@@ -26274,5 +26328,96 @@ mod calc_sheet_tests {
         assert_eq!(wb.sheet(0).value(0, 3), crate::Value::Error(ErrKind::Spill));
         assert_eq!(wb.sheet(0).value(0, 4), crate::Value::Error(ErrKind::Spill));
         assert_eq!(wb.sheet(0).value(399, 6), crate::Value::Number(2.0));
+    }
+
+    #[test]
+    fn unicode_symbol_and_curly_quote_identifiers_match_excel_lexer_and_roundtrip() {
+        let f = |s: &str| Cell {
+            value: crate::Value::Empty,
+            formula: Some(s.into()),
+        };
+
+        let mut wb = Workbook::new_blank();
+        // A1:A3 = keys, F1:F3 = quantities (row 3 has zero quantity to exercise TRUE branch)
+        wb.sheet_mut(0).set(0, 0, Cell { value: crate::Value::Text("K1".into()), formula: None });
+        wb.sheet_mut(0).set(1, 0, Cell { value: crate::Value::Text("K2".into()), formula: None });
+        wb.sheet_mut(0).set(2, 0, Cell { value: crate::Value::Text("K3".into()), formula: None });
+        wb.sheet_mut(0).set(0, 5, Cell { value: crate::Value::Number(200.0), formula: None });
+        wb.sheet_mut(0).set(1, 5, Cell { value: crate::Value::Number(500.0), formula: None });
+        wb.sheet_mut(0).set(2, 5, Cell { value: crate::Value::Number(0.0), formula: None });
+
+        // Real-world Excel/WPS pattern: accidental Chinese curly right quotes `””` inside IF
+        wb.sheet_mut(0).set(0, 1, f("=IF(SUMIF(A:A,A1,F:F)=0,\u{201D}\u{201D},IF(SUMIF(A:A,A1,F:F)<400,20,40))"));
+        wb.sheet_mut(0).set(1, 1, f("=IF(SUMIF(A:A,A2,F:F)=0,\u{201D}\u{201D},IF(SUMIF(A:A,A2,F:F)<400,20,40))"));
+        wb.sheet_mut(0).set(2, 1, f("=IF(SUMIF(A:A,A3,F:F)=0,\u{201D}\u{201D},IF(SUMIF(A:A,A3,F:F)<400,20,40))"));
+        // Cascade via SUMIFS and arithmetic
+        wb.sheet_mut(0).set(0, 2, f("=IF(B1=40,1.5,1)"));
+        wb.sheet_mut(0).set(1, 2, f("=IF(B2=40,1.5,1)"));
+        wb.sheet_mut(0).set(0, 3, f("=SUMIFS(C1:C2,A1:A2,\"K2\")"));
+        // Other Excel-accepted Unicode punctuation/symbols & ASCII `?` inside identifier
+        wb.sheet_mut(0).set(3, 1, f("=IF(FALSE,\u{201C}\u{201D},11)"));
+        wb.sheet_mut(0).set(4, 1, f("=IF(FALSE,\u{2018}\u{2019},12)"));
+        wb.sheet_mut(0).set(5, 1, f("=IF(FALSE,\u{3002}\u{3001},13)"));
+        wb.sheet_mut(0).set(6, 1, f("=IF(FALSE,\u{3010}\u{3011},14)"));
+        wb.sheet_mut(0).set(7, 1, f("=IF(FALSE,\u{2103}\u{00B0},15)"));
+        wb.sheet_mut(0).set(8, 1, f("=IF(FALSE,\u{1F600}\u{1F600},16)"));
+        wb.sheet_mut(0).set(9, 1, f("=IF(FALSE,a?b,17)"));
+        wb.sheet_mut(0).set(10, 1, f("=IF(TRUE,a?b,17)"));
+        // Ideographic fullwidth space U+3000 is whitespace (like Excel & WPS)
+        wb.sheet_mut(0).set(11, 1, f("=1\u{3000}+2"));
+        wb.sheet_mut(0).set(12, 1, f("=IF(TRUE,\u{3000},42)"));
+        // Standalone `?` and fullwidth ASCII delimiters `（`, `，` remain syntax errors (#VALUE!)
+        wb.sheet_mut(0).set(13, 1, f("=IF(FALSE,?,42)"));
+        wb.sheet_mut(0).set(14, 1, f("=IF(FALSE,\u{FF08},42)"));
+        wb.sheet_mut(0).set(15, 1, f("=SUM(A1\u{FF0C}A2)"));
+
+        recalc_all_force(&mut wb);
+
+        assert_eq!(wb.sheet(0).value(0, 1), crate::Value::Number(20.0));
+        assert_eq!(wb.sheet(0).value(1, 1), crate::Value::Number(40.0));
+        assert_eq!(wb.sheet(0).value(2, 1), crate::Value::Error(ErrKind::Name));
+        assert_eq!(wb.sheet(0).value(0, 2), crate::Value::Number(1.0));
+        assert_eq!(wb.sheet(0).value(1, 2), crate::Value::Number(1.5));
+        assert_eq!(wb.sheet(0).value(0, 3), crate::Value::Number(1.5));
+        assert_eq!(wb.sheet(0).value(3, 1), crate::Value::Number(11.0));
+        assert_eq!(wb.sheet(0).value(4, 1), crate::Value::Number(12.0));
+        assert_eq!(wb.sheet(0).value(5, 1), crate::Value::Number(13.0));
+        assert_eq!(wb.sheet(0).value(6, 1), crate::Value::Number(14.0));
+        assert_eq!(wb.sheet(0).value(7, 1), crate::Value::Number(15.0));
+        assert_eq!(wb.sheet(0).value(8, 1), crate::Value::Number(16.0));
+        assert_eq!(wb.sheet(0).value(9, 1), crate::Value::Number(17.0));
+        assert_eq!(wb.sheet(0).value(10, 1), crate::Value::Error(ErrKind::Name));
+        assert_eq!(wb.sheet(0).value(11, 1), crate::Value::Number(3.0));
+        assert_eq!(wb.sheet(0).value(12, 1), crate::Value::Number(0.0));
+        assert_eq!(wb.sheet(0).value(13, 1), crate::Value::Error(ErrKind::Value));
+        assert_eq!(wb.sheet(0).value(14, 1), crate::Value::Error(ErrKind::Value));
+        assert_eq!(wb.sheet(0).value(15, 1), crate::Value::Error(ErrKind::Value));
+
+        // When a defined name actually uses `””`, evaluating the TRUE branch resolves it.
+        wb.names.push(("\u{201D}\u{201D}".into(), None, "=123".into()));
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(2, 1), crate::Value::Number(123.0));
+        wb.names.pop();
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(2, 1), crate::Value::Error(ErrKind::Name));
+
+        // Sheet-name quoting aligns with lexer rules: fullwidth parens/comma/space require quotes,
+        // while curly quotes/CJK period are valid unquoted sheet identifiers.
+        assert_eq!(format_sheet_name_for_ref("表\u{FF08}1\u{FF09}"), "'表\u{FF08}1\u{FF09}'");
+        assert_eq!(format_sheet_name_for_ref("表\u{FF0C}1"), "'表\u{FF0C}1'");
+        assert_eq!(format_sheet_name_for_ref("表\u{3000}1"), "'表\u{3000}1'");
+        assert_eq!(format_sheet_name_for_ref("表\u{201D}1"), "表\u{201D}1");
+        assert_eq!(format_sheet_name_for_ref("表\u{3002}1"), "表\u{3002}1");
+
+        // OOXML save/load round-trip preserves curly-quote formulas and evaluates identically.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("unicode_ident_roundtrip.xlsx");
+        crate::xlsx::save(&path, &wb).expect("save");
+        let (mut reloaded, diag) = crate::xlsx::load_diag(&path).expect("load_diag");
+        assert!(!diag.has_fatal(), "unexpected fatal diag: {:?}", diag.problems);
+        recalc_all_force(&mut reloaded);
+        assert_eq!(reloaded.sheet(0).value(0, 1), crate::Value::Number(20.0));
+        assert_eq!(reloaded.sheet(0).value(1, 1), crate::Value::Number(40.0));
+        assert_eq!(reloaded.sheet(0).value(2, 1), crate::Value::Error(ErrKind::Name));
     }
 }

@@ -6853,6 +6853,26 @@ mod tests {
     }
 
     #[test]
+    fn open_cached_plan_reuses_cache_for_curly_quote_identifiers_instead_of_full_recalc() {
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("K1".into()), formula: None });
+        wb.sheet_mut(0).set(0, 5, Cell { value: Value::Number(200.0), formula: None });
+        wb.sheet_mut(0).set(
+            0,
+            1,
+            Cell {
+                value: Value::Number(20.0),
+                formula: Some(
+                    "=IF(SUMIF(A:A,A1,F:F)=0,\u{201D}\u{201D},IF(SUMIF(A:A,A1,F:F)<400,20,40))"
+                        .into(),
+                ),
+            },
+        );
+        let (_, plan) = Deps::plan_loaded_formula_cache(&wb, vec![]);
+        assert_eq!(plan, OpenRecalc::Reuse);
+    }
+
+    #[test]
     fn cow_make_mut_update_preserves_shared_snapshot() {
         let mut wb = Workbook::new_blank();
         formula(&mut wb, 0, 0, 1, "=A1+1");
