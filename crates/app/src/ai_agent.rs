@@ -407,6 +407,18 @@ pub(crate) struct AiPendingPreview {
     pub cells: Vec<(u32, u32, String, String)>,
 }
 
+impl From<&crate::ai_runtime::patch::SheetPatchPreview> for AiPendingPreview {
+    fn from(sheet: &crate::ai_runtime::patch::SheetPatchPreview) -> Self {
+        Self {
+            sheet_idx: sheet.sheet_idx,
+            rects: sheet.rects.clone(),
+            cells: sheet.cells.iter()
+                .map(|c| (c.row, c.col, c.before.clone(), c.after.clone()))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingPythonConfirm {
     pub summary: String,
@@ -621,6 +633,7 @@ pub struct AiState {
     structure_receipt: Option<workbook_commands::StructureReceipt>,
     pub(super) pending_canvas_room_tx: Option<u64>,
     pub(crate) pending_preview: Option<Arc<AiPendingPreview>>,
+    pending_preview_index: usize,
     /// 当前会话用户显式授权的只读挂载目录列表（映射为 /input、/input_2…）
     pub sandbox_mounts: Vec<std::path::PathBuf>,
     /// 挂载条目元数据缓存（避免 UI 每帧查询文件系统）
@@ -683,6 +696,8 @@ pub struct AiState {
     runtime_session_cfg_sig: Option<turn::RuntimeSessionCfgSig>,
     runtime_turn_view: Option<turn::AiView>,
     runtime_turn_reads: Vec<turn::RuntimeReadObs>,
+    runtime_read_fence: Option<(u64, u64)>,
+    runtime_stop_after_receipt: bool,
     pub(super) runtime_active_turn_id: Option<crate::ai_runtime::protocol::TurnId>,
     pub(super) runtime_streaming_assistant_item_id: Option<crate::ai_runtime::protocol::ItemId>,
     pub(super) runtime_turn_calls: std::collections::HashMap<String, (String, JsonValue)>,
@@ -953,6 +968,7 @@ impl Default for AiState {
             structure_receipt: None,
             pending_canvas_room_tx: None,
             pending_preview: None,
+            pending_preview_index: 0,
             sandbox_mounts: Vec::new(),
             sandbox_mount_meta: std::collections::HashMap::new(),
             sandbox_output_dir: None,
@@ -992,6 +1008,8 @@ impl Default for AiState {
             runtime_session_cfg_sig: None,
             runtime_turn_view: None,
             runtime_turn_reads: Vec::new(),
+            runtime_read_fence: None,
+            runtime_stop_after_receipt: false,
             runtime_active_turn_id: None,
             runtime_streaming_assistant_item_id: None,
             runtime_turn_calls: std::collections::HashMap::new(),
@@ -1020,6 +1038,44 @@ impl Drop for AiState {
 }
 
 impl AiState {
+    fn select_approval_preview(&mut self, index: usize) {
+        if let Some(sheet) = self.pending_approval.as_ref()
+            .and_then(|req| req.preview.as_ref())
+            .and_then(|preview| preview.sheet_previews.get(index))
+        {
+            self.pending_preview = Some(Arc::new(AiPendingPreview::from(sheet)));
+            self.pending_preview_index = index;
+        }
+    }
+
+    fn draw_approval_pages(&mut self, ui: &mut egui::Ui) {
+        let Some(preview) = self.pending_approval.as_ref().and_then(|req| req.preview.as_ref()) else {
+            return;
+        };
+        let current = self.pending_preview_index;
+        let count = preview.sheet_previews.len();
+        if count <= 1 || current >= count {
+            return;
+        }
+        let mut selected = current;
+        ui.horizontal_wrapped(|ui| {
+            if ui_kit::secondary_button(ui, crate::i18n::pick("上一项", "Prev")).clicked() {
+                selected = (current + count - 1) % count;
+            }
+            ui.label(format!("{} / {count}", current + 1));
+            if ui_kit::secondary_button(ui, crate::i18n::pick("下一项", "Next")).clicked() {
+                selected = (current + 1) % count;
+            }
+        });
+        let sheet = &preview.sheet_previews[selected];
+        ui.add(egui::Label::new(egui::RichText::new(&sheet.sheet_name).strong()).wrap());
+        if current != selected {
+            self.select_approval_preview(selected);
+            ui.ctx().request_repaint();
+        }
+    }
+
+
     #[allow(dead_code)]
     pub(crate) fn sandbox_virtual_path(idx: usize) -> String {
         if idx == 0 {
@@ -1199,6 +1255,8 @@ impl AiState {
         self.runtime_session_cfg_sig = None;
         self.runtime_turn_view = None;
         self.runtime_turn_reads.clear();
+        self.runtime_read_fence = None;
+        self.runtime_stop_after_receipt = false;
         self.runtime_active_turn_id = None;
         self.runtime_turn_calls.clear();
         self.runtime_buffered_room_text.clear();
@@ -1225,6 +1283,7 @@ impl AiState {
         self.confirmation_label = None;
         self.pending_python = None;
         self.pending_preview = None;
+        self.pending_preview_index = 0;
         self.pending_command_revision = None;
         self.pending_object = None;
         self.structure_receipt = None;
@@ -1315,7 +1374,7 @@ mod verification;
 pub(crate) use sheet_results::AiToolOutput;
 use sheet_results::{AiCalcBase, AiToolCalculation, CalcPoll, WorkbookToolView, WrittenCells};
 
-fn checked_address(address: &str) -> Option<(u32, u32)> {
+pub(crate) fn checked_address(address: &str) -> Option<(u32, u32)> {
     let address = address.trim().strip_prefix('$').unwrap_or(address.trim());
     let letters = address.bytes().take_while(u8::is_ascii_alphabetic).count();
     if !(1..=3).contains(&letters) {
@@ -1673,7 +1732,7 @@ impl SheetApp {
             name if workbook_commands::TOOLS.contains(&name) =>
                 self.ai_workbook_command(name, &tc.arguments).into(),
             "manage_sheet" => self.tool_manage_sheet(&tc.arguments).into(),
-            "data_operation" => self.tool_data_operation(&tc.arguments, checkpoint, ctx),
+            "data_operation" => self.tool_data_operation(&tc.arguments),
             "inspect_comments" => self.tool_inspect_comments(&tc.arguments).into(),
             "manage_comments" => self.tool_manage_comments(&tc.arguments).into(),
             "run_python" => self.tool_run_python_sync(&tc.arguments).into(),
@@ -2881,16 +2940,16 @@ impl SheetApp {
         }
     }
 
-    fn tool_data_operation(
-        &mut self,
-        args: &JsonValue,
-        undo_checkpoint: u64,
-        _ctx: &egui::Context,
-    ) -> AiToolOutput {
+    fn tool_data_operation(&mut self, args: &JsonValue) -> AiToolOutput {
         let Some(si) = self.resolve_sheet_index(args.get("sheet").and_then(|v| v.as_str())) else {
             return ("数据操作失败".into(), json!({"ok": false, "error": "未找到工作表"})).into();
         };
         let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        let reorder = matches!(op, "sort_asc" | "sort_desc" | "deduplicate");
+        if reorder && self.tasks.reorder.is_some() {
+            return ("数据操作未执行".into(), json!({"ok": false, "error": "正在计算上一项数据操作，请稍候"})).into();
+        }
+        let queued_before = self.last_forward_paste_tx();
         let requested = match args.get("range") {
             Some(range) => match range.as_str().and_then(checked_ai_range) {
                 Some(rect) => rect,
@@ -2946,14 +3005,16 @@ impl SheetApp {
         };
 
         let span = range_label((r1, c1), (r2, c2));
-        if self.tasks.reorder.is_some() {
+        if reorder && self.tasks.reorder.is_some() {
             return AiToolOutput::Reordering {
-                sheet_id: self.wb.sheet(si).identity,
                 op_desc: label.to_string(),
                 range_lbl: span,
-                undo_checkpoint,
-                before_gen: generation,
             };
+        }
+        if reorder && let Some(id) = self.last_forward_paste_tx()
+            && queued_before != Some(id)
+        {
+            return (format!("{label} {span}"), json!({"pending_room_tx": id})).into();
         }
         let noop_ok = self.doc_gen == generation
             && (self.status.starts_with("已按") || self.status == "没有重复行");
@@ -4075,6 +4136,7 @@ impl SheetApp {
                                                     } else {
                                                         self.ai.persisted_exec_mode
                                                     };
+                                                    self.update_runtime_approval_policy(next.execution_mode);
                                                     self.ai.cfg = next;
                                                     self.ai.draft_mode_explicitly_set = false;
                                                     match self
@@ -4413,7 +4475,9 @@ impl SheetApp {
                                                         });
                                                 });
                                         }
-                                    } else if let Some(diff) = self.ai.pending_preview.as_ref() {
+                                    } else if self.ai.pending_preview.is_some() {
+                                        self.ai.draw_approval_pages(ui);
+                                        let diff = self.ai.pending_preview.as_ref().expect("active preview");
                                         ui.label(
                                             egui::RichText::new(format!(
                                                 "预览明细 · {} 条示例{}",
@@ -4435,7 +4499,7 @@ impl SheetApp {
                                             .show(ui, |ui| {
                                                 ui.set_width((ui.available_width() - 2.0).max(60.0));
                                                 egui::ScrollArea::both()
-                                                    .id_salt("ai_diff_table")
+                                                    .id_salt(("ai_diff_table", self.ai.pending_preview_index))
                                                     .max_height(preview_cap_h)
                                                     .auto_shrink([false, true])
                                                     .show_rows(
@@ -4520,7 +4584,7 @@ impl SheetApp {
                                     ui.painter().rect_filled(cdiv, 0.0, card_border);
                                     let allow_quick_auto =
                                         self.pending_confirmation_allows_auto() && !is_high_risk;
-                                    if let Some(req) = self.ai.pending_approval.clone() {
+                                    if let Some(req) = self.ai.pending_approval.as_ref() {
                                         ui_kit::compact_text_input(
                                             ui,
                                             Some(egui::Id::new("ai_deny_reason_input")),
@@ -4542,7 +4606,7 @@ impl SheetApp {
                                                     crate::ai_runtime::protocol::ApprovalDecision::Approve,
                                                 );
                                             }
-                                            if let Some(rule) = req.suggested_session_rule
+                                            if let Some(rule) = req.suggested_session_rule.clone()
                                                 && ui_kit::secondary_button(
                                                     ui,
                                                     crate::i18n::pick(
@@ -5457,11 +5521,19 @@ impl SheetApp {
                                                     }
                                                 }
                                             };
-                                            let open_id = egui::Id::new(("ai_tools_open", idx));
+                                            let msg = &self.ai.messages[idx];
+                                            let compact_timeline = !(is_last && self.ai.busy)
+                                                && msg.error.is_none()
+                                                && !msg.content.is_empty()
+                                                && err_count == 0
+                                                && completed_action_timeline(msg);
+                                            let open_id = egui::Id::new(("ai_tools_open", idx, compact_timeline));
                                             let default_tools_open = (self.ai.busy
                                                 && is_last
                                                 && self.ai.messages[idx].content.is_empty())
-                                                || err_count > 0;
+                                                || err_count > 0
+                                                || (compact_timeline && msg.timeline.iter()
+                                                    .any(|e| e.user_toggled && e.expanded));
                                             let tools_open = ui.ctx().data(|d| {
                                                 d.get_temp::<bool>(open_id)
                                                     .unwrap_or(default_tools_open)
@@ -5527,6 +5599,7 @@ impl SheetApp {
                                                     msg.error.as_ref().map(String::len),
                                                 )
                                                     .hash(&mut h);
+                                                compact_timeline.hash(&mut h);
                                                 for entry in &msg.timeline {
                                                     entry.expanded.hash(&mut h);
                                                     match &entry.kind {
@@ -5859,17 +5932,8 @@ impl SheetApp {
                                                         );
                                                     }
 
-                                                    // b) 执行时间线（新版按时间交错呈现思考/工具/技能/插话/拒审/压缩；旧纯日志消息保留折叠子卡片）
-                                                    if has_timeline {
-                                                        toggled_timeline_idx = draw_ai_timeline_list(
-                                                            ui,
-                                                            idx,
-                                                            &msg.timeline,
-                                                            inner_card_w,
-                                                            pal,
-                                                            anim_t,
-                                                        );
-                                                    } else if !msg.tool_logs.is_empty() {
+                                                    // 简单的成功回合共享摘要行，展开后仍显示完整的按时间排序的记录。
+                                                    if !msg.tool_logs.is_empty() && (!has_timeline || compact_timeline) {
                                                         let any_err = err_count > 0;
                                                         let tools_running = is_last
                                                             && ai_busy
@@ -6074,7 +6138,7 @@ impl SheetApp {
                                                                     tresp.on_hover_text(&hdr_lbl);
                                                                 }
 
-                                                                if tools_open {
+                                                                if tools_open && !has_timeline {
                                                                     let (tdiv, _) = ui
                                                                         .allocate_exact_size(
                                                                             Vec2::new(sub_w, 1.0),
@@ -6155,6 +6219,17 @@ impl SheetApp {
                                                                     }
                                                                 }
                                                             });
+                                                    }
+
+                                                    if has_timeline && (!compact_timeline || tools_open) {
+                                                        toggled_timeline_idx = draw_ai_timeline_list(
+                                                            ui,
+                                                            idx,
+                                                            &msg.timeline,
+                                                            inner_card_w,
+                                                            pal,
+                                                            anim_t,
+                                                        );
                                                     }
 
                                                     // c) 助手 Markdown 正文阅读流
@@ -7077,6 +7152,24 @@ impl SheetApp {
             self.start_ai_prompt_with_wire(display, wire);
         }
     }
+}
+
+fn completed_action_timeline(msg: &AiMessage) -> bool {
+    if msg.tool_logs.len() < 2 {
+        return false;
+    }
+    let mut successful_actions = 0;
+    for entry in &msg.timeline {
+        match &entry.kind {
+            AiTimelineKind::Reasoning { live: false, .. } => {}
+            AiTimelineKind::ToolCall { status: AiTimelineToolStatus::Ok, .. } => {
+                successful_actions += 1;
+            }
+            // Always surface errors, ongoing work and interleaved notes or decisions.
+            _ => return false,
+        }
+    }
+    successful_actions == msg.tool_logs.len()
 }
 
 fn classify_tool_log(log: &str) -> (Icon, bool) {
@@ -9410,6 +9503,48 @@ mod grouped_undo_tests {
             composer_box_top
         );
         drop(env);
+    }
+
+    #[test]
+    fn completed_action_summary_expands_to_structured_timeline_and_collapses_again() {
+        let env = crate::test_env::TestEnv::new("ai_timeline_summary");
+        env.sc("SC_AI_DEMO", "1");
+        env.sc("SC_SHOT", "1");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+            ..Default::default()
+        };
+        fn find(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().contains(text) => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+                _ => None,
+            }
+        }
+        for open in [false, true, false] {
+            let _ = ctx.run(raw.clone(), |ctx| app.draw_ai_panel(ctx));
+            let out = ctx.run(raw.clone(), |ctx| app.draw_ai_panel(ctx));
+            let locate = |text| out.shapes.iter().find_map(|s| find(&s.shape, text));
+            assert_eq!(locate("读取工作簿概览").is_some(), open);
+            assert_eq!(locate("思考过程 · 第 1 轮").is_some(), open);
+            assert!(locate("Q1 部门营收与毛利率汇总").is_some());
+            let pos = locate("已完成 3 项表格操作").expect("summary must stay clickable");
+            for pressed in [true, false] {
+                let mut click = raw.clone();
+                click.events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                let _ = ctx.run(click, |ctx| app.draw_ai_panel(ctx));
+            }
+        }
     }
 
     #[test]

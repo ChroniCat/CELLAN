@@ -157,7 +157,10 @@ pub(super) fn exported_records_from_created(
 }
 
 /// Wraps a non-empty [`StagedWorkbookPatch`] inside [`StagedSandboxPatchBox`].
-pub(super) fn box_staged_patch(patch: StagedWorkbookPatch) -> Option<StagedSandboxPatchBox> {
+pub(super) fn box_staged_patch(
+    patch: StagedWorkbookPatch,
+    snapshot: &Workbook,
+) -> Option<StagedSandboxPatchBox> {
     if patch.is_empty() {
         return None;
     }
@@ -166,6 +169,7 @@ pub(super) fn box_staged_patch(patch: StagedWorkbookPatch) -> Option<StagedSandb
     Some(StagedSandboxPatchBox::new(
         summary_lines,
         requires_room_receipt,
+        patch.overwritten_non_blank_cells(snapshot),
         patch,
     ))
 }
@@ -285,6 +289,60 @@ impl<'a> GuardedSandboxHost<'a> {
 
     pub(super) fn bridge(&self) -> &WorkbookBridge {
         &self.bridge
+    }
+
+    pub(super) fn record_reads(
+        &self,
+        host: &dyn WorkbookHostPort,
+        revision: WorkbookRevision,
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        // The UI retains 64 observations. A 65th makes it fence the whole revision.
+        let reads: Vec<_> = self.bridge.range_reads().take(65).collect();
+        if reads.is_empty() || cancel.is_cancelled() {
+            return Ok(());
+        }
+        host.record_sandbox_reads(revision, reads, cancel)
+    }
+
+    /// A failed observation invalidates both the response and staged edits.
+    /// Create-only files have already reached disk and must remain in the receipt.
+    pub(super) fn rejected_reads(
+        self,
+        revision: WorkbookRevision,
+        error: String,
+        session_reset: bool,
+    ) -> Result<SliceAttemptOutcome, String> {
+        let exported_files = exported_records_from_created(
+            self.bridge.output_root(),
+            self.bridge.exported_files(),
+        );
+        if exported_files.is_empty() {
+            return Err(error);
+        }
+        Ok(SliceAttemptOutcome {
+            exec: CodeExecOutcome {
+                ok: false,
+                value: JsonValue::Null,
+                stdout: String::new(),
+                error: Some(error),
+                error_code: Some("read_validation_failed".to_owned()),
+                steering_hint: Some("已生成导出文件，暂存修改未提交。请先核对文件，不要重复导出。".to_owned()),
+                elapsed_ms: self.progress.snapshot().elapsed_ms,
+                host_elapsed_ms: 0,
+                session_reset,
+                staged_patch: None,
+                exported_files,
+                slice_report: None,
+                extra_metadata: json!({"check_partial_effects": true}),
+            },
+            snapshot_revision: Some(revision),
+            peak_memory_bytes: 0,
+            image_payload_bytes: self.bridge.image_payload_bytes(),
+            cells_written: 0,
+            images_inserted: 0,
+            host_calls: self.bridge.stats().host_calls,
+        })
     }
 
     pub(super) fn into_bridge(self) -> WorkbookBridge {
@@ -540,6 +598,10 @@ impl InternalizedSliceRunner {
             .max_memory_bytes
             .unwrap_or_else(|| SandboxLimits::default().max_process_memory_bytes);
 
+        let mut expected_revision = match req.expected_revision {
+            Some(rev) => rev,
+            None => host.current_revision()?,
+        };
         let mut cursor = 0usize;
         let mut next_batch_size = validated.cap;
         let mut batches_completed = 0usize;
@@ -625,6 +687,7 @@ impl InternalizedSliceRunner {
                 req.code
             );
             let slice_req = CodeExecRequest {
+                expected_revision: Some(expected_revision),
                 code: injected_code,
                 summary: format!("{} · {}", slice_label, req.summary),
                 backend: req.backend,
@@ -726,9 +789,19 @@ impl InternalizedSliceRunner {
                 // Commit staged workbook patch transactionally before advancing cursor.
                 let mut slice_mutated = false;
                 if let Some(patch_box) = attempt.exec.staged_patch.take() {
+                    if !req.allow_workbook_writes || validated.spec.mode != SliceMode::Workbook
+                        || attempt.snapshot_revision != Some(expected_revision)
+                    {
+                        let err = format!("第 {batch_num} 批未获写入授权或工作簿已变更，已停止提交");
+                        push_failure(err.clone());
+                        last_error = Some(err);
+                        last_error_code = Some("commit_rejected".to_owned());
+                        check_partial_effects = cursor > 0 || !all_exports.is_empty();
+                        break;
+                    }
                     match host.commit_staged_sandbox_patch(
                         patch_box,
-                        attempt.snapshot_revision,
+                        Some(expected_revision),
                         cancel,
                     ) {
                         Ok(mut receipt) => {
@@ -758,6 +831,8 @@ impl InternalizedSliceRunner {
                                 check_partial_effects = cursor > 0;
                                 break;
                             }
+                            // Only our own confirmed transaction can move the approval fence.
+                            expected_revision = receipt.revision_after;
                             slice_mutated = receipt.mutated_workbook;
                             committed_undo_ids.extend(receipt.undo_ids);
                         }
@@ -1078,7 +1153,7 @@ impl MontyBackend {
             None
         };
 
-        let snapshot = host.capture_sandbox_snapshot(true, cancel)?;
+        let snapshot = req.capture_snapshot(host, cancel)?;
         let snapshot_revision = snapshot.revision;
         let wb = workbook_from_snapshot(&snapshot)?;
         let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
@@ -1243,6 +1318,12 @@ impl MontyBackend {
             run_sandbox_subprocess(&cfg, &mut guarded_host, &sbx_cancel)
         };
 
+        if let Err(err) = guarded_host.record_reads(host, snapshot_revision, cancel) {
+            if req.warm_session && run_res.is_ok() {
+                self.reject_last_exec();
+            }
+            return guarded_host.rejected_reads(snapshot_revision, err, session_reset);
+        }
         let bridge = guarded_host.into_bridge();
         match run_res {
             Ok(SandboxResult {
@@ -1263,7 +1344,7 @@ impl MontyBackend {
                 let exported_files =
                     exported_records_from_created(output_root.as_deref(), &created_files);
                 let patch = bridge.into_patch();
-                let staged_patch = box_staged_patch(patch);
+                let staged_patch = box_staged_patch(patch, wb);
 
                 let extra_metadata = json!({
                     "backend": "monty",
@@ -1774,6 +1855,8 @@ mod tests {
         rev_gen: AtomicUsize,
         commit_count: AtomicUsize,
         next_undo_id: AtomicUsize,
+        reads: Mutex<Vec<(usize, crate::ai_runtime::patch::CellRect, u64)>>,
+        reject_reads: bool,
     }
 
     impl MockWorkbookHost {
@@ -1792,6 +1875,8 @@ mod tests {
                 rev_gen: AtomicUsize::new(1),
                 commit_count: AtomicUsize::new(0),
                 next_undo_id: AtomicUsize::new(100),
+                reads: Mutex::new(Vec::new()),
+                reject_reads: false,
             }
         }
 
@@ -1856,6 +1941,20 @@ mod tests {
             Ok(SandboxSnapshot::new(rev, true, 0, wb))
         }
 
+        fn record_sandbox_reads(
+            &self,
+            revision: WorkbookRevision,
+            reads: Vec<(usize, crate::ai_runtime::patch::CellRect, u64)>,
+            _cancel: &CancelToken,
+        ) -> Result<(), String> {
+            assert_eq!(revision, self.current_revision()?);
+            if self.reject_reads {
+                return Err("工作簿已变更".to_owned());
+            }
+            self.reads.lock().unwrap().extend(reads);
+            Ok(())
+        }
+
         fn commit_staged_sandbox_patch(
             &self,
             patch: StagedSandboxPatchBox,
@@ -1899,6 +1998,7 @@ mod tests {
 
     fn base_req(code: &str) -> CodeExecRequest {
         CodeExecRequest {
+            expected_revision: None,
             code: code.to_owned(),
             summary: "unit test".to_owned(),
             backend: SandboxBackendKind::Monty,
@@ -1944,6 +2044,9 @@ mod tests {
         assert_eq!(res1.value, json!(200));
         assert!(res1.stdout.contains("sum= 200"));
         assert!(res1.staged_patch.is_none());
+        let rect = (0, 0, 2, 1);
+        let hash = crate::ai_agent::python_range_hash(&host.wb.lock().unwrap(), 0, rect);
+        assert_eq!(*host.reads.lock().unwrap(), vec![(0, rect, hash)]);
         assert!(!events.is_empty());
         assert!(backend.has_warm_session());
 
@@ -2027,6 +2130,39 @@ mod tests {
         assert!(!progress_log.is_empty());
         assert_eq!(progress_log.last().unwrap().slice_completed, Some(5));
         assert_eq!(progress_log.last().unwrap().slice_total, Some(5));
+    }
+
+    #[test]
+    fn sliced_workbook_execution_rejects_intervening_edits() {
+        let _env = TestEnv::new("monty-slice-stale");
+        let host = MockWorkbookHost::new_with_sample();
+        let backend = MontyBackend::new();
+        let cancel = CancelToken::new();
+        let mut req = base_req(
+            "edits = [{'row': i + 4, 'col': 1, 'value': i} for i in range(batch_start, batch_end)]\nwb_set_cells(edits, sheet='Sales')",
+        );
+        req.expected_revision = Some(host.current_revision().unwrap());
+        req.slice = Some(SliceSpec {
+            total: 5,
+            batch_size: 2,
+            mode: SliceMode::Workbook,
+            unit: Some("rows".to_owned()),
+            bytes_per_item: 0,
+        });
+        let mut changed = false;
+        let outcome = backend.execute(req, &host, &cancel, &mut |_| {
+            if host.commits() == 1 && !changed {
+                host.rev_gen.fetch_add(1, Ordering::SeqCst);
+                changed = true;
+            }
+        }).unwrap();
+        assert!(changed && !outcome.ok);
+        assert!(outcome.error.unwrap().contains("工作簿已变更"));
+        assert_eq!(host.commits(), 1);
+        let report = outcome.slice_report.unwrap();
+        assert_eq!(report["completed"], json!(2));
+        assert_eq!(report["committed_undo_ids"], json!([100]));
+        assert_eq!(report["check_partial_effects"], json!(true));
     }
 
     #[test]
@@ -2252,5 +2388,19 @@ mod tests {
             .preflight_with_context(&bad_sheet, &["Sales".to_owned()], &cancel)
             .expect_err("missing sheet must fail contextual preflight");
         assert!(sheet_err.contains("wb_sheets"), "unexpected err: {sheet_err}");
+
+        // A concurrent edit after dispatch invalidates the script result, not its export receipt.
+        let mut host = host;
+        host.reject_reads = true;
+        let mut req = base_req(
+            "wb_read_range('Sales', 'A1:B3')\nwb_set_cell(4, 1, 'stale')\nexport_new_xlsx('audit.xlsx', {'S': [['x']]})",
+        );
+        req.allow_disk_exports = true;
+        req.output_dir = Some(env.path("output"));
+        let rejected = monty.execute(req, &host, &cancel, &mut |_| {}).unwrap();
+        assert!(!rejected.ok && rejected.staged_patch.is_none());
+        assert_eq!(rejected.error_code.as_deref(), Some("read_validation_failed"));
+        assert_eq!(rejected.exported_files.len(), 1);
+        assert!(rejected.exported_files[0].host_path.is_file());
     }
 }

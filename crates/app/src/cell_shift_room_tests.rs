@@ -2801,10 +2801,15 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
         ("no-overlay", None),
     ];
 
-    for (label, maybe_ov) in modes {
+    // First joins of a saved clean file buffer the complete introduction.
+    // Reconnecting to the same room enters the snapshot immediately. Both
+    // guests have the saved file that provides the legacy layout baseline.
+    for (label, maybe_ov, first_join) in modes.into_iter().flat_map(|(name, overlay)| {
+        [(name, overlay.clone(), true), (name, overlay, false)]
+    }) {
         let (port, _srv) = spawn_silent_listener();
         let mut guest = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
-        guest.wb.path = Some(env.path(&format!("r1_cross_{label}.xlsx")));
+        guest.wb.path = Some(env.path(&format!("r1_cross_{label}_{first_join}.xlsx")));
         seed_phase7_r1_baseline(&mut guest.wb);
         guest.net = Some(
             crate::net::join(
@@ -2818,6 +2823,13 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
         );
         guest.doc.collab.peer = Some(Peer::new(2));
         guest.undo.set_site(2);
+
+        // Simulate the transport binding the connection before Welcome.
+        let room = "phase7-snapshot";
+        *guest.net.as_ref().unwrap().save_receipt_room().lock().unwrap() = room.into();
+        if !first_join {
+            guest.doc.collab.shift_intro.room_id = room.into();
+        }
 
         // Frame 1: Welcome + StructuralHistory arrive BEFORE SnapshotDone.
         {
@@ -2834,7 +2846,17 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
             )]));
         }
         tick_ui_frame(&mut guest);
-        assert!(guest.doc.collab.in_snapshot, "{label}: still in snapshot on frame 1");
+        if first_join {
+            let intro = &guest.net.as_ref().unwrap().takeover.intro;
+            assert!(matches!(intro.as_slice(), [
+                crate::net::NetEvent::Welcome { .. },
+                crate::net::NetEvent::StructuralHistory(_),
+            ]), "{label}: first file join buffers both events");
+            assert!(!guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot,
+                "{label}: a partial snapshot cannot replace the open file");
+        } else {
+            assert!(guest.doc.collab.in_snapshot, "{label}: still in snapshot on frame 1");
+        }
         assert_eq!(
             guest.wb.sheet(0).tables[0].range,
             (0, 0, 1, 1),
@@ -2860,6 +2882,8 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
         }
         tick_ui_frame(&mut guest);
         assert!(guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot, "{label}: snapshot settled");
+        assert!(guest.net.as_ref().unwrap().takeover.intro.is_empty());
+        assert!(!guest.wb.sheet(0).tables.is_empty(), "{label}: file table retained, first_join={first_join}");
         assert_eq!(
             guest.wb.sheet(0).tables[0].range,
             (1, 0, 2, 1),
@@ -4254,8 +4278,13 @@ fn room_image_catalog_converges_when_selector_changes_after_late_join() {
         selected(h, "ID_first") && selected(g, "ID_first")
     });
     let mut late = late_join(&env, &guest, |_| {});
+    // A visible image does not prove that the rest of the catalog has
+    // arrived. Both must converge before the selector changes on the guest.
     until(&mut host, &mut late, |_, l| {
-        l.doc.collab.joined_doc && selected(l, "ID_first")
+        l.doc.collab.joined_doc
+            && !l.doc.collab.in_snapshot
+            && selected(l, "ID_first")
+            && l.wb.cell_image_catalog.contains("ID_second")
     });
     assert!(late.wb.cell_image_catalog.contains("ID_second"));
     guest.sel = (6, 3);
