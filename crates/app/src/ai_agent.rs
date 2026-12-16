@@ -43,7 +43,10 @@ use std::sync::{mpsc, Arc};
 const ERROR_DETAILS_MARKER: &str = "\n技术详情：";
 
 pub(crate) fn split_ai_error(err: &str) -> (&str, Option<&str>) {
-    match err.split_once(ERROR_DETAILS_MARKER) {
+    let split = err
+        .split_once(ERROR_DETAILS_MARKER)
+        .or_else(|| err.split_once("\n[详情] "));
+    match split {
         Some((summary, details)) => {
             let summary = summary.trim();
             let details = details.trim();
@@ -76,6 +79,302 @@ pub struct AiExportedFile {
     pub bytes_written: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AiTimelineToolStatus {
+    Running,
+    Ok,
+    Error,
+    Denied,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AiTimelineKind {
+    /// Per-round reasoning node keyed by runtime `item_id`.
+    Reasoning {
+        item_id: u64,
+        round: usize,
+        text: String,
+        /// `true` while this reasoning item is actively streaming.
+        live: bool,
+    },
+    /// Tool execution node keyed by `call_id` (`Running` -> `Ok` / `Error` / `Denied`).
+    ToolCall {
+        call_id: String,
+        tool_name: String,
+        title: String,
+        arguments_json: String,
+        python_code: Option<String>,
+        python_meta: Option<String>,
+        status: AiTimelineToolStatus,
+        output_summary: String,
+        output_detail: String,
+        duration_ms: u64,
+        live_progress: Option<String>,
+    },
+    /// Dedicated timeline node when `load_skill` completes successfully.
+    SkillLoaded {
+        call_id: String,
+        skill_id: String,
+        skill_name: String,
+        description: String,
+        instructions_preview: String,
+        duration_ms: u64,
+    },
+    /// Mid-turn user steering instruction injected via `EventMsg::SteerApplied`.
+    Steer {
+        item_id: u64,
+        text: String,
+        attachments: Vec<String>,
+    },
+    /// Dedicated amber/warning node emitted when an approval request is denied.
+    ApprovalDenied {
+        call_id: String,
+        tool_name: String,
+        reason: String,
+    },
+    /// Context compaction summary divider/card (`EventMsg::Compacted`).
+    Compacted {
+        mode_label: String,
+        before_items: usize,
+        after_items: usize,
+        before_tokens: usize,
+        after_tokens: usize,
+        summary_preview: Option<String>,
+    },
+    /// Intermediate assistant prose emitted prior to a subsequent tool call round.
+    AssistantNote {
+        item_id: u64,
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiTimelineEntry {
+    pub kind: AiTimelineKind,
+    pub expanded: bool,
+    pub user_toggled: bool,
+}
+
+impl AiTimelineEntry {
+    pub fn new(kind: AiTimelineKind, expanded: bool) -> Self {
+        Self {
+            kind,
+            expanded,
+            user_toggled: false,
+        }
+    }
+}
+
+pub(super) fn truncate_timeline_text(raw: &str, max_chars: usize) -> String {
+    let total = raw.chars().count();
+    if total <= max_chars {
+        return raw.to_owned();
+    }
+    let kept: String = raw.chars().take(max_chars).collect();
+    format!("{kept}\n…（已截断，共 {total} 字符）")
+}
+
+pub(super) fn format_timeline_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms} ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{}m{}s", ms / 60_000, (ms % 60_000) / 1_000)
+    }
+}
+
+pub(super) fn summarize_tool_call_title(tool_name: &str, args: &JsonValue) -> String {
+    let summary_arg = args
+        .get("summary")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match tool_name {
+        "run_python" => summary_arg.map_or_else(
+            || "执行 Python 脚本".to_owned(),
+            |s| format!("Python · {s}"),
+        ),
+        "load_skill" => {
+            let sid = args
+                .get("skill_id")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            sid.map_or_else(
+                || "加载领域技能".to_owned(),
+                |id| format!("加载技能 · {id}"),
+            )
+        }
+        "list_skills" => "查询可用技能列表".to_owned(),
+        "inspect_workbook" => "查看工作簿概览".to_owned(),
+        "read_range" => {
+            let sheet = args.get("sheet").and_then(JsonValue::as_str).unwrap_or("");
+            let range = args.get("range").and_then(JsonValue::as_str).unwrap_or("");
+            match (sheet.is_empty(), range.is_empty()) {
+                (false, false) => format!("读取 {sheet}!{range}"),
+                (true, false) => format!("读取区域 {range}"),
+                (false, true) => format!("读取工作表 {sheet}"),
+                (true, true) => "读取单元格区域".to_owned(),
+            }
+        }
+        "search_cells" => {
+            let q = args
+                .get("query")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            q.map_or_else(|| "搜索单元格".to_owned(), |v| format!("搜索「{v}」"))
+        }
+        "eval_preview" => "公式试算预览".to_owned(),
+        "apply_workbook_patch" => summary_arg.unwrap_or("应用工作簿变更").to_owned(),
+        "set_cells" => "写入单元格".to_owned(),
+        "fill_formula_range" => {
+            let range = args.get("range").and_then(JsonValue::as_str).unwrap_or("");
+            if range.is_empty() {
+                "填充公式区域".to_owned()
+            } else {
+                format!("填充公式 {range}")
+            }
+        }
+        "style_range" => {
+            let range = args.get("range").and_then(JsonValue::as_str).unwrap_or("");
+            if range.is_empty() {
+                "设置单元格样式".to_owned()
+            } else {
+                format!("设置样式 {range}")
+            }
+        }
+        "manage_sheet" => "调整工作表".to_owned(),
+        "manage_comments" => "管理批注".to_owned(),
+        "manage_chart" => "管理图表".to_owned(),
+        "manage_pivot" => "管理透视表".to_owned(),
+        "manage_rules" => "管理筛选与规则".to_owned(),
+        "data_operation" => "执行数据操作".to_owned(),
+        "structural_edit" => "调整行列结构".to_owned(),
+        _ => summary_arg.unwrap_or(tool_name).to_owned(),
+    }
+}
+
+pub(super) fn extract_tool_call_arguments(
+    tool_name: &str,
+    args: &JsonValue,
+) -> (String, Option<String>, Option<String>) {
+    if tool_name == "run_python" {
+        let python_code = args
+            .get("code")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| truncate_timeline_text(s, 16_000));
+        let python_meta = args.as_object().and_then(|obj| {
+            let mut rest = serde_json::Map::new();
+            for (k, v) in obj {
+                if k != "code" {
+                    rest.insert(k.clone(), v.clone());
+                }
+            }
+            if rest.is_empty() {
+                None
+            } else {
+                serde_json::to_string_pretty(&JsonValue::Object(rest))
+                    .ok()
+                    .map(|s| truncate_timeline_text(&s, 4_000))
+            }
+        });
+        let full = serde_json::to_string_pretty(args)
+            .map(|s| truncate_timeline_text(&s, 16_000))
+            .unwrap_or_default();
+        return (full, python_code, python_meta);
+    }
+    let full = serde_json::to_string_pretty(args)
+        .map(|s| truncate_timeline_text(&s, 8_000))
+        .unwrap_or_default();
+    (full, None, None)
+}
+
+pub(super) fn format_tool_output_detail(output: &JsonValue) -> String {
+    match output {
+        JsonValue::Null => String::new(),
+        JsonValue::String(s) => truncate_timeline_text(s, 8_000),
+        JsonValue::Object(map) => {
+            let mut sections: Vec<String> = Vec::new();
+            let mut consumed = [false; 3]; // error, hint, stdout
+            if let Some(err) = map
+                .get("error")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sections.push(format!("错误：{err}"));
+                consumed[0] = true;
+            }
+            if let Some(hint) = map
+                .get("hint")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sections.push(format!("建议：{hint}"));
+                consumed[1] = true;
+            }
+            if let Some(stdout) = map
+                .get("stdout")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                sections.push(format!("stdout:\n{}", stdout.trim_end()));
+                consumed[2] = true;
+            }
+            let mut rest = serde_json::Map::new();
+            for (k, v) in map {
+                if (k == "error" && consumed[0])
+                    || (k == "hint" && consumed[1])
+                    || (k == "stdout" && consumed[2])
+                {
+                    continue;
+                }
+                rest.insert(k.clone(), v.clone());
+            }
+            if !rest.is_empty()
+                && let Ok(pretty) = serde_json::to_string_pretty(&JsonValue::Object(rest))
+            {
+                sections.push(pretty);
+            }
+            truncate_timeline_text(&sections.join("\n\n"), 8_000)
+        }
+        other => serde_json::to_string_pretty(other)
+            .map(|s| truncate_timeline_text(&s, 8_000))
+            .unwrap_or_default(),
+    }
+}
+
+pub(super) fn build_tool_call_timeline_entry(
+    call_id: String,
+    tool_name: String,
+    arguments: &JsonValue,
+    status: AiTimelineToolStatus,
+) -> AiTimelineEntry {
+    let title = summarize_tool_call_title(&tool_name, arguments);
+    let (arguments_json, python_code, python_meta) =
+        extract_tool_call_arguments(&tool_name, arguments);
+    AiTimelineEntry::new(
+        AiTimelineKind::ToolCall {
+            call_id,
+            tool_name,
+            title,
+            arguments_json,
+            python_code,
+            python_meta,
+            status,
+            output_summary: String::new(),
+            output_detail: String::new(),
+            duration_ms: 0,
+            live_progress: None,
+        },
+        false,
+    )
+}
+
 #[derive(Clone, Debug)]
 pub struct AiMessage {
     pub role: AiRole,
@@ -83,6 +382,7 @@ pub struct AiMessage {
     pub reasoning: String,
     pub reasoning_open: bool,
     pub tool_logs: Vec<String>,
+    pub timeline: Vec<AiTimelineEntry>,
     pub error: Option<String>,
     pub undo_ids: Vec<u64>,
     pub exported_files: Vec<AiExportedFile>,
@@ -359,6 +659,7 @@ pub struct AiState {
     runtime_turn_view: Option<turn::AiView>,
     runtime_turn_reads: Vec<turn::RuntimeReadObs>,
     pub(super) runtime_active_turn_id: Option<crate::ai_runtime::protocol::TurnId>,
+    pub(super) runtime_streaming_assistant_item_id: Option<crate::ai_runtime::protocol::ItemId>,
     pub(super) runtime_turn_calls: std::collections::HashMap<String, (String, JsonValue)>,
     pub(super) runtime_buffered_room_text: String,
     pub(super) runtime_sandbox_running: bool,
@@ -392,6 +693,7 @@ fn demo_ai_messages() -> Vec<AiMessage> {
                 reasoning: String::new(),
                 reasoning_open: false,
                 tool_logs: Vec::new(),
+                timeline: Vec::new(),
                 error: None,
                 undo_ids: Vec::new(),
                 exported_files: Vec::new(),
@@ -424,6 +726,65 @@ fn demo_ai_messages() -> Vec<AiMessage> {
                     "Fill formulas Sheet1!E2:E5 (=IF(C2=0,0,(C2-D2)/C2))".into(),
                     "Highlight Sheet1!A4:E4 (Gross Margin < 25%)".into(),
                 ],
+                timeline: vec![
+                    AiTimelineEntry::new(
+                        AiTimelineKind::Reasoning {
+                            item_id: 1,
+                            round: 1,
+                            text: "Inspected workbook structure and Sheet1!A1:E12; confirmed Revenue in column C and COGS in column D.\nApplied =IF(C2=0,0,(C2-D2)/C2) for safe margin calculation, =SUM(C2:C4) for totals, and red alert fill for margins < 25%.".into(),
+                            live: false,
+                        },
+                        false,
+                    ),
+                    AiTimelineEntry::new(
+                        AiTimelineKind::ToolCall {
+                            call_id: "demo_1".into(),
+                            tool_name: "read_range".into(),
+                            title: "Read workbook overview and Sheet1!A1:E12".into(),
+                            arguments_json: "{\"sheet\":\"Sheet1\",\"range\":\"A1:E12\"}".into(),
+                            python_code: None,
+                            python_meta: None,
+                            status: AiTimelineToolStatus::Ok,
+                            output_summary: "Read workbook overview and Sheet1!A1:E12".into(),
+                            output_detail: "{\"ok\": true, \"rows\": 12}".into(),
+                            duration_ms: 42,
+                            live_progress: None,
+                        },
+                        false,
+                    ),
+                    AiTimelineEntry::new(
+                        AiTimelineKind::ToolCall {
+                            call_id: "demo_2".into(),
+                            tool_name: "fill_formula_range".into(),
+                            title: "Fill formulas Sheet1!E2:E5 (=IF(C2=0,0,(C2-D2)/C2))".into(),
+                            arguments_json: "{\"range\":\"E2:E5\",\"formula\":\"=IF(C2=0,0,(C2-D2)/C2)\"}".into(),
+                            python_code: None,
+                            python_meta: None,
+                            status: AiTimelineToolStatus::Ok,
+                            output_summary: "Fill formulas Sheet1!E2:E5 (=IF(C2=0,0,(C2-D2)/C2))".into(),
+                            output_detail: "{\"ok\": true, \"cells_written\": 4}".into(),
+                            duration_ms: 18,
+                            live_progress: None,
+                        },
+                        false,
+                    ),
+                    AiTimelineEntry::new(
+                        AiTimelineKind::ToolCall {
+                            call_id: "demo_3".into(),
+                            tool_name: "style_range".into(),
+                            title: "Highlight Sheet1!A4:E4 (Gross Margin < 25%)".into(),
+                            arguments_json: "{\"range\":\"A4:E4\",\"fill_hex\":\"#FEE2E2\"}".into(),
+                            python_code: None,
+                            python_meta: None,
+                            status: AiTimelineToolStatus::Ok,
+                            output_summary: "Highlight Sheet1!A4:E4 (Gross Margin < 25%)".into(),
+                            output_detail: "{\"ok\": true}".into(),
+                            duration_ms: 12,
+                            live_progress: None,
+                        },
+                        false,
+                    ),
+                ],
                 error: None,
                 undo_ids: vec![1],
                 exported_files: Vec::new(),
@@ -438,6 +799,7 @@ fn demo_ai_messages() -> Vec<AiMessage> {
             reasoning: String::new(),
             reasoning_open: false,
             tool_logs: Vec::new(),
+            timeline: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
             exported_files: Vec::new(),
@@ -469,6 +831,65 @@ fn demo_ai_messages() -> Vec<AiMessage> {
                 "读取工作簿概览与 Sheet1!A1:E12".into(),
                 "填充公式 Sheet1!E2:E5（=IF(C2=0,0,(C2-D2)/C2)）".into(),
                 "高亮 Sheet1!A4:E4（毛利率 < 25% 标红）".into(),
+            ],
+            timeline: vec![
+                AiTimelineEntry::new(
+                    AiTimelineKind::Reasoning {
+                        item_id: 1,
+                        round: 1,
+                        text: "先读取工作簿结构与 Sheet1!A1:E12，确认营收在 C 列、成本在 D 列。\n毛利率采用 =IF(C2=0,0,(C2-D2)/C2) 避免除零错误，再用 =SUM(C2:C4) 汇总并标红毛利率低于 25% 的西北区。".into(),
+                        live: false,
+                    },
+                    false,
+                ),
+                AiTimelineEntry::new(
+                    AiTimelineKind::ToolCall {
+                        call_id: "demo_1".into(),
+                        tool_name: "read_range".into(),
+                        title: "读取工作簿概览与 Sheet1!A1:E12".into(),
+                        arguments_json: "{\"sheet\":\"Sheet1\",\"range\":\"A1:E12\"}".into(),
+                        python_code: None,
+                        python_meta: None,
+                        status: AiTimelineToolStatus::Ok,
+                        output_summary: "读取工作簿概览与 Sheet1!A1:E12".into(),
+                        output_detail: "{\"ok\": true, \"rows\": 12}".into(),
+                        duration_ms: 42,
+                        live_progress: None,
+                    },
+                    false,
+                ),
+                AiTimelineEntry::new(
+                    AiTimelineKind::ToolCall {
+                        call_id: "demo_2".into(),
+                        tool_name: "fill_formula_range".into(),
+                        title: "填充公式 Sheet1!E2:E5（=IF(C2=0,0,(C2-D2)/C2)）".into(),
+                        arguments_json: "{\"range\":\"E2:E5\",\"formula\":\"=IF(C2=0,0,(C2-D2)/C2)\"}".into(),
+                        python_code: None,
+                        python_meta: None,
+                        status: AiTimelineToolStatus::Ok,
+                        output_summary: "填充公式 Sheet1!E2:E5（=IF(C2=0,0,(C2-D2)/C2)）".into(),
+                        output_detail: "{\"ok\": true, \"cells_written\": 4}".into(),
+                        duration_ms: 18,
+                        live_progress: None,
+                    },
+                    false,
+                ),
+                AiTimelineEntry::new(
+                    AiTimelineKind::ToolCall {
+                        call_id: "demo_3".into(),
+                        tool_name: "style_range".into(),
+                        title: "高亮 Sheet1!A4:E4（毛利率 < 25% 标红）".into(),
+                        arguments_json: "{\"range\":\"A4:E4\",\"fill_hex\":\"#FEE2E2\"}".into(),
+                        python_code: None,
+                        python_meta: None,
+                        status: AiTimelineToolStatus::Ok,
+                        output_summary: "高亮 Sheet1!A4:E4（毛利率 < 25% 标红）".into(),
+                        output_detail: "{\"ok\": true}".into(),
+                        duration_ms: 12,
+                        live_progress: None,
+                    },
+                    false,
+                ),
             ],
             error: None,
             undo_ids: vec![1],
@@ -541,6 +962,7 @@ impl Default for AiState {
             runtime_turn_view: None,
             runtime_turn_reads: Vec::new(),
             runtime_active_turn_id: None,
+            runtime_streaming_assistant_item_id: None,
             runtime_turn_calls: std::collections::HashMap::new(),
             runtime_buffered_room_text: String::new(),
             runtime_sandbox_running: false,
@@ -2860,7 +3282,7 @@ impl SheetApp {
 
                 // 2a. 可折叠模型设置卡片
                 if self.ai.settings_open && !self.ai.busy {
-                    let settings_max_h = (body_rect.height() * 0.84).clamp(156.0, 640.0);
+                    let settings_max_h = (body_rect.height() * 0.84).clamp(156.0, 680.0);
                     egui::Frame::NONE
                         .inner_margin(egui::Margin {
                             left: 10,
@@ -3242,6 +3664,109 @@ impl SheetApp {
                                                     }
                                                 }
                                             });
+                                            // 推理/思考强度选择（None = 默认 + 7 档 ReasoningEffort）
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.label(
+                                                    egui::RichText::new(crate::i18n::pick(
+                                                        "思考强度",
+                                                        "Reasoning Effort",
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(pal.text_weak),
+                                                );
+                                                let effort_opts: &[(
+                                                    Option<crate::ai_runtime::ReasoningEffort>,
+                                                    &str,
+                                                )] = if crate::i18n::is_en() {
+                                                    &[
+                                                        (None, "Default (model decided)"),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::None),
+                                                            "Off (none)",
+                                                        ),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::Minimal),
+                                                            "Minimal (minimal)",
+                                                        ),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::Low),
+                                                            "Low (low)",
+                                                        ),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::Medium),
+                                                            "Medium (medium)",
+                                                        ),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::High),
+                                                            "High (high)",
+                                                        ),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::XHigh),
+                                                            "Extra High (xhigh)",
+                                                        ),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::Max),
+                                                            "Max (max)",
+                                                        ),
+                                                    ]
+                                                } else {
+                                                    &[
+                                                        (None, "默认（由模型决定）"),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::None),
+                                                            "关闭 (none)",
+                                                        ),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::Minimal),
+                                                            "极低 (minimal)",
+                                                        ),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::Low),
+                                                            "低 (low)",
+                                                        ),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::Medium),
+                                                            "中 (medium)",
+                                                        ),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::High),
+                                                            "高 (high)",
+                                                        ),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::XHigh),
+                                                            "超高 (xhigh)",
+                                                        ),
+                                                        (
+                                                            Some(crate::ai_runtime::ReasoningEffort::Max),
+                                                            "最大 (max)",
+                                                        ),
+                                                    ]
+                                                };
+                                                let combo_w = ui.available_width().max(120.0);
+                                                ui_kit::combo_box(
+                                                    ui,
+                                                    "ai_reasoning_effort_combo",
+                                                    &mut self.ai.draft_cfg.reasoning_effort,
+                                                    effort_opts,
+                                                    combo_w,
+                                                );
+                                            });
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(crate::i18n::pick(
+                                                        "兼容 Responses API 思维摘要与 DeepSeek 思考模式",
+                                                        "Supports Responses API reasoning summaries & DeepSeek thinking",
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(pal.text_muted),
+                                                )
+                                                .wrap(),
+                                            )
+                                            .on_hover_text(crate::i18n::pick(
+                                                "不支持推理强度或思维摘要参数的接口将自动降级重试，不影响正常对话。",
+                                                "Endpoints that do not support reasoning effort or summaries degrade automatically.",
+                                            ));
                                             // Python 执行引擎选择（内置 Monty / 本机 Python OS 沙箱）
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
@@ -4813,11 +5338,96 @@ impl SheetApp {
                                                     tools_open,
                                                     err_details_open,
                                                     msg.tool_logs.len(),
+                                                    msg.timeline.len(),
                                                     err_count,
                                                     msg.exported_files.len(),
                                                     msg.error.as_ref().map(String::len),
                                                 )
                                                     .hash(&mut h);
+                                                for entry in &msg.timeline {
+                                                    entry.expanded.hash(&mut h);
+                                                    match &entry.kind {
+                                                        AiTimelineKind::Reasoning {
+                                                            round,
+                                                            text,
+                                                            live,
+                                                            ..
+                                                        } => {
+                                                            (0u8, *round, text.len(), *live)
+                                                                .hash(&mut h);
+                                                        }
+                                                        AiTimelineKind::ToolCall {
+                                                            status,
+                                                            output_summary,
+                                                            output_detail,
+                                                            duration_ms,
+                                                            live_progress,
+                                                            ..
+                                                        } => {
+                                                            (
+                                                                1u8,
+                                                                *status,
+                                                                output_summary.len(),
+                                                                output_detail.len(),
+                                                                *duration_ms,
+                                                                live_progress
+                                                                    .as_ref()
+                                                                    .map(String::len),
+                                                            )
+                                                                .hash(&mut h);
+                                                        }
+                                                        AiTimelineKind::SkillLoaded {
+                                                            skill_name,
+                                                            duration_ms,
+                                                            ..
+                                                        } => {
+                                                            (2u8, skill_name.len(), *duration_ms)
+                                                                .hash(&mut h);
+                                                        }
+                                                        AiTimelineKind::Steer {
+                                                            text,
+                                                            attachments,
+                                                            ..
+                                                        } => {
+                                                            (3u8, text.len(), attachments.len())
+                                                                .hash(&mut h);
+                                                        }
+                                                        AiTimelineKind::ApprovalDenied {
+                                                            tool_name,
+                                                            reason,
+                                                            ..
+                                                        } => {
+                                                            (4u8, tool_name.len(), reason.len())
+                                                                .hash(&mut h);
+                                                        }
+                                                        AiTimelineKind::Compacted {
+                                                            before_items,
+                                                            after_items,
+                                                            before_tokens,
+                                                            after_tokens,
+                                                            summary_preview,
+                                                            ..
+                                                        } => {
+                                                            (
+                                                                5u8,
+                                                                *before_items,
+                                                                *after_items,
+                                                                *before_tokens,
+                                                                *after_tokens,
+                                                                summary_preview
+                                                                    .as_ref()
+                                                                    .map(String::len),
+                                                            )
+                                                                .hash(&mut h);
+                                                        }
+                                                        AiTimelineKind::AssistantNote {
+                                                            text,
+                                                            ..
+                                                        } => {
+                                                            (6u8, text.len()).hash(&mut h);
+                                                        }
+                                                    }
+                                                }
                                                 (
                                                     can_retry,
                                                     can_undo,
@@ -4857,13 +5467,15 @@ impl SheetApp {
                                                 ..
                                             } = &mut self.ai;
                                             let msg = &messages[idx];
-                                            let has_reason = !msg.reasoning.is_empty();
+                                            let has_timeline = !msg.timeline.is_empty();
+                                            let has_reason = !has_timeline && !msg.reasoning.is_empty();
                                             let reason_open = msg.reasoning_open;
                                             let ai_busy = *busy;
                                             let has_confirm = confirmation_label.is_some();
                                             let sandbox_running = *runtime_sandbox_running;
                                             let live_status = status_hint.as_str();
                                             let mut toggle_reason = false;
+                                            let mut toggled_timeline_idx: Option<usize> = None;
 
                                             // 助手回复卡片：纯白轻阴影独立卡片 + 紧凑头部（内嵌思考折叠胶囊）+ 嵌入式工具子卡片 + 底部动作条
                                             let inner_card_w = (avail_msg_w - 24.0).max(80.0);
@@ -5065,8 +5677,18 @@ impl SheetApp {
                                                         );
                                                     }
 
-                                                    // b) 嵌入式工具执行子卡片（准确反映运行中/失败/完成三态，默认折叠为单行状态条）
-                                                    if !msg.tool_logs.is_empty() {
+                                                    // b) 执行时间线（新版按时间交错呈现思考/工具/技能/插话/拒审/压缩；旧纯日志消息保留折叠子卡片）
+                                                    if has_timeline {
+                                                        toggled_timeline_idx = draw_ai_timeline_list(
+                                                            ui,
+                                                            idx,
+                                                            &msg.timeline,
+                                                            inner_card_w,
+                                                            pal,
+                                                            anim_t,
+                                                            elide_cache,
+                                                        );
+                                                    } else if !msg.tool_logs.is_empty() {
                                                         let err_count = msg
                                                             .tool_logs
                                                             .iter()
@@ -5962,6 +6584,16 @@ impl SheetApp {
                                             );
                                             if toggle_reason {
                                                 messages[idx].reasoning_open = !reason_open;
+                                                card_heights.remove(&idx);
+                                            }
+                                            if let Some(ti) = toggled_timeline_idx
+                                                && let Some(entry) =
+                                                    messages[idx].timeline.get_mut(ti)
+                                            {
+                                                entry.expanded = !entry.expanded;
+                                                entry.user_toggled = true;
+                                                card_heights.remove(&idx);
+                                                ui.ctx().request_repaint();
                                             }
                                         }
                                     }
@@ -7297,6 +7929,868 @@ fn ai_quick_action_chip(
     resp.on_hover_text(tip)
 }
 
+fn icon_for_tool_name(tool_name: &str, summary: &str) -> Icon {
+    match tool_name {
+        "run_python" => Icon::Code,
+        "load_skill" | "list_skills" => Icon::FnBook,
+        "inspect_workbook" | "read_range" | "manage_sheet" => Icon::Sheet,
+        "search_cells" => Icon::Find,
+        "eval_preview" | "fill_formula_range" => Icon::Fx,
+        "set_cells" | "apply_workbook_patch" => Icon::PasteValues123,
+        "style_range" => Icon::Brush,
+        "manage_comments" => Icon::Comment,
+        "manage_chart" => Icon::Chart,
+        "manage_pivot" => Icon::Pivot,
+        "manage_rules" => Icon::Filter,
+        "structural_edit" => Icon::InsertCell,
+        _ => classify_tool_log(summary).0,
+    }
+}
+
+fn draw_timeline_mono_box(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    text: &str,
+    max_height: f32,
+    pal: crate::theme::ThemePalette,
+) {
+    let is_long = text.lines().count() > 8 || text.len() > 480;
+    egui::Frame::NONE
+        .fill(pal.grid_bg)
+        .stroke(Stroke::new(1.0_f32, pal.card_border))
+        .corner_radius(f32::from(crate::tokens::surface::CONTROL_R))
+        .inner_margin(egui::Margin::symmetric(7, 5))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(48.0));
+            if is_long {
+                egui::ScrollArea::vertical()
+                    .id_salt(id_salt)
+                    .max_height(max_height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text)
+                                    .font(FontId::monospace(11.0))
+                                    .color(pal.text),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                    });
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text)
+                            .font(FontId::monospace(11.0))
+                            .color(pal.text),
+                    )
+                    .selectable(true)
+                    .wrap(),
+                );
+            }
+        });
+}
+
+fn draw_ai_timeline_list(
+    ui: &mut egui::Ui,
+    msg_idx: usize,
+    timeline: &[AiTimelineEntry],
+    inner_card_w: f32,
+    pal: crate::theme::ThemePalette,
+    anim_t: f64,
+    elide_cache: &mut std::collections::HashMap<(u32, u32, String), (String, bool)>,
+) -> Option<usize> {
+    let mut toggled: Option<usize> = None;
+    let sub_w = (inner_card_w - 18.0).max(60.0);
+    for (ti, entry) in timeline.iter().enumerate() {
+        match &entry.kind {
+            AiTimelineKind::Reasoning {
+                item_id,
+                round,
+                text,
+                live,
+            } => {
+                let border_col = if *live {
+                    pal.accent_border()
+                } else {
+                    pal.chrome_separator()
+                };
+                let frame_resp = egui::Frame::NONE
+                    .fill(pal.surface_subtle())
+                    .stroke(Stroke::new(1.0_f32, border_col))
+                    .corner_radius(f32::from(crate::tokens::surface::PILL_R))
+                    .inner_margin(egui::Margin {
+                        left: 10,
+                        right: 8,
+                        top: 4,
+                        bottom: 4,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(sub_w);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let (hdr, resp) =
+                            ui.allocate_exact_size(Vec2::new(sub_w, 20.0), Sense::click());
+                        let hover_t = ui_kit::anim_bool(
+                            ui.ctx(),
+                            egui::Id::new(("ai_tl_reason_hdr", msg_idx, ti)),
+                            resp.hovered(),
+                            0.10,
+                        );
+                        if hover_t > 0.01 {
+                            ui.painter().rect_filled(
+                                hdr,
+                                4.0,
+                                ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hover_t),
+                            );
+                        }
+                        let left_c = egui::pos2(hdr.left() + 7.0, hdr.center().y);
+                        if *live {
+                            paint_tiny_spinner(ui.painter(), left_c, pal.accent, anim_t);
+                        } else {
+                            ui_icons::draw(
+                                ui.painter(),
+                                Rect::from_center_size(left_c, Vec2::splat(12.0)),
+                                Icon::AiSparkle,
+                                pal.text_weak,
+                            );
+                        }
+                        let char_count = text.chars().count();
+                        let lbl = if crate::i18n::is_en() {
+                            if *live {
+                                if char_count > 0 {
+                                    format!("Thinking · Round {round} (~{char_count} chars)")
+                                } else {
+                                    format!("Thinking · Round {round}")
+                                }
+                            } else {
+                                format!("Reasoning · Round {round} (~{char_count} chars)")
+                            }
+                        } else if *live {
+                            if char_count > 0 {
+                                format!("正在思考 · 第 {round} 轮（约 {char_count} 字）")
+                            } else {
+                                format!("正在思考 · 第 {round} 轮")
+                            }
+                        } else {
+                            format!("思考过程 · 第 {round} 轮（约 {char_count} 字）")
+                        };
+                        let hdr_fg = if *live {
+                            pal.accent
+                        } else {
+                            ui_kit::lerp_color(pal.text_weak, pal.text, hover_t)
+                        };
+                        let hdr_font = ui_kit::medium_in(ui.ctx(), 11.0);
+                        let (fit, clipped) = elide_to_width(
+                            ui.painter(),
+                            &lbl,
+                            hdr_font.clone(),
+                            (sub_w - 32.0).max(40.0),
+                        );
+                        ui.painter().text(
+                            egui::pos2(hdr.left() + 18.0, hdr.center().y),
+                            Align2::LEFT_CENTER,
+                            &fit,
+                            hdr_font,
+                            hdr_fg,
+                        );
+                        let caret_pos = egui::pos2(hdr.right() - 7.0, hdr.center().y);
+                        if entry.expanded {
+                            ui_kit::caret(ui, caret_pos, hdr_fg);
+                        } else {
+                            ui_kit::caret_right(ui, caret_pos, hdr_fg);
+                        }
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            toggled = Some(ti);
+                        }
+                        if clipped {
+                            resp.on_hover_text(&lbl);
+                        }
+                        if entry.expanded {
+                            let (div, _) =
+                                ui.allocate_exact_size(Vec2::new(sub_w, 1.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(div, 0.0, pal.chrome_separator());
+                            if text.is_empty() && *live {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(crate::i18n::pick(
+                                            "正在推演思路…",
+                                            "Thinking…",
+                                        ))
+                                        .size(12.0)
+                                        .color(pal.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            } else if text.lines().count() > 6 || char_count > 320 {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("ai_tl_reason_scroll", msg_idx, ti, *item_id))
+                                    .max_height(150.0)
+                                    .stick_to_bottom(*live)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        render_streaming_text_blocks(
+                                            ui,
+                                            text.as_str(),
+                                            12.0,
+                                            pal.text_weak,
+                                        );
+                                    });
+                            } else {
+                                render_streaming_text_blocks(
+                                    ui,
+                                    text.as_str(),
+                                    12.0,
+                                    pal.text_weak,
+                                );
+                            }
+                        }
+                    });
+                if entry.expanded || *live {
+                    let r = frame_resp.response.rect;
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(
+                            egui::pos2(r.left() + 2.0, r.top() + 5.0),
+                            egui::pos2(r.left() + 4.5, r.bottom() - 5.0),
+                        ),
+                        1.2,
+                        pal.accent_border(),
+                    );
+                }
+            }
+            AiTimelineKind::ToolCall {
+                call_id,
+                tool_name,
+                title,
+                arguments_json,
+                python_code,
+                python_meta,
+                status,
+                output_summary,
+                output_detail,
+                duration_ms,
+                live_progress,
+            } => {
+                let (fill, stroke) = match status {
+                    AiTimelineToolStatus::Running => (pal.info_bg, pal.accent_border()),
+                    AiTimelineToolStatus::Ok => (pal.surface_subtle(), pal.chrome_separator()),
+                    AiTimelineToolStatus::Error => (pal.err_bg, pal.err_border()),
+                    AiTimelineToolStatus::Denied => (pal.warn_bg, pal.warn_border()),
+                };
+                egui::Frame::NONE
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, stroke))
+                    .corner_radius(f32::from(crate::tokens::surface::PILL_R))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(sub_w);
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        let primary_txt = match status {
+                            AiTimelineToolStatus::Running => live_progress
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(title.as_str()),
+                            _ => {
+                                if !output_summary.trim().is_empty() {
+                                    output_summary.as_str()
+                                } else {
+                                    title.as_str()
+                                }
+                            }
+                        };
+                        let (hdr, resp) =
+                            ui.allocate_exact_size(Vec2::new(sub_w, 22.0), Sense::click());
+                        let hover_t = ui_kit::anim_bool(
+                            ui.ctx(),
+                            egui::Id::new(("ai_tl_tool_hdr", msg_idx, ti)),
+                            resp.hovered(),
+                            0.10,
+                        );
+                        if hover_t > 0.01 {
+                            ui.painter().rect_filled(
+                                hdr,
+                                4.0,
+                                ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hover_t),
+                            );
+                        }
+                        let st_c = egui::pos2(hdr.left() + 7.0, hdr.center().y);
+                        match status {
+                            AiTimelineToolStatus::Running => {
+                                paint_tiny_spinner(ui.painter(), st_c, pal.accent, anim_t);
+                            }
+                            AiTimelineToolStatus::Ok => {
+                                paint_tiny_check(ui.painter(), st_c, pal.accent);
+                            }
+                            AiTimelineToolStatus::Error => {
+                                ui_icons::draw(
+                                    ui.painter(),
+                                    Rect::from_center_size(st_c, Vec2::splat(12.0)),
+                                    Icon::InvalidCircle,
+                                    pal.err_fg,
+                                );
+                            }
+                            AiTimelineToolStatus::Denied => {
+                                paint_tiny_warn_triangle(ui.painter(), st_c, pal.warn_fg);
+                            }
+                        }
+                        let icon_col = match status {
+                            AiTimelineToolStatus::Error => pal.err_fg,
+                            AiTimelineToolStatus::Denied => pal.warn_fg,
+                            _ => pal.text_weak,
+                        };
+                        let tool_ic_c = egui::pos2(hdr.left() + 21.0, hdr.center().y);
+                        ui_icons::draw_excel(
+                            ui.painter(),
+                            Rect::from_center_size(tool_ic_c, Vec2::splat(12.0)),
+                            icon_for_tool_name(tool_name, primary_txt),
+                            icon_col,
+                            true,
+                        );
+                        let dur_label = if *duration_ms > 0
+                            || *status != AiTimelineToolStatus::Running
+                        {
+                            Some(format_timeline_duration_ms(*duration_ms))
+                        } else {
+                            None
+                        };
+                        let dur_font = FontId::monospace(10.0);
+                        let dur_w = if let Some(ref d) = dur_label {
+                            let w = ui
+                                .painter()
+                                .layout_no_wrap(d.clone(), dur_font.clone(), Color32::PLACEHOLDER)
+                                .size()
+                                .x;
+                            ui.painter().text(
+                                egui::pos2(hdr.right() - 16.0, hdr.center().y),
+                                Align2::RIGHT_CENTER,
+                                d,
+                                dur_font,
+                                pal.text_muted,
+                            );
+                            w + 8.0
+                        } else {
+                            0.0
+                        };
+                        let caret_col = match status {
+                            AiTimelineToolStatus::Error => pal.err_fg,
+                            AiTimelineToolStatus::Denied => pal.warn_fg,
+                            _ => pal.text_weak,
+                        };
+                        let caret_pos = egui::pos2(hdr.right() - 7.0, hdr.center().y);
+                        if entry.expanded {
+                            ui_kit::caret(ui, caret_pos, caret_col);
+                        } else {
+                            ui_kit::caret_right(ui, caret_pos, caret_col);
+                        }
+                        let max_txt_w = (sub_w - 32.0 - dur_w - 18.0).max(36.0);
+                        let width_key = (max_txt_w * 2.0).round() as u32;
+                        let cache_key = (120u32, width_key, primary_txt.to_owned());
+                        let (shown, clipped) = if let Some(hit) = elide_cache.get(&cache_key) {
+                            hit.clone()
+                        } else {
+                            if elide_cache.len() >= 2048 {
+                                elide_cache.clear();
+                            }
+                            let computed = elide_to_width(
+                                ui.painter(),
+                                primary_txt,
+                                FontId::proportional(12.0),
+                                max_txt_w,
+                            );
+                            elide_cache.insert(cache_key, computed.clone());
+                            computed
+                        };
+                        let title_fg = match status {
+                            AiTimelineToolStatus::Error => pal.err_fg,
+                            AiTimelineToolStatus::Denied => pal.warn_fg,
+                            AiTimelineToolStatus::Running => pal.accent,
+                            AiTimelineToolStatus::Ok => pal.text,
+                        };
+                        ui.painter().text(
+                            egui::pos2(hdr.left() + 31.0, hdr.center().y),
+                            Align2::LEFT_CENTER,
+                            shown,
+                            FontId::proportional(12.0),
+                            title_fg,
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            toggled = Some(ti);
+                        }
+                        if clipped {
+                            resp.on_hover_text(primary_txt);
+                        }
+                        if entry.expanded {
+                            let (div, _) =
+                                ui.allocate_exact_size(Vec2::new(sub_w, 1.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(div, 0.0, pal.chrome_separator());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                                ui.label(
+                                    egui::RichText::new(tool_name)
+                                        .font(FontId::monospace(11.0))
+                                        .color(pal.text_weak),
+                                );
+                                let (st_txt, st_col) = match status {
+                                    AiTimelineToolStatus::Running => {
+                                        (crate::i18n::pick("执行中", "Running"), pal.accent)
+                                    }
+                                    AiTimelineToolStatus::Ok => {
+                                        (crate::i18n::pick("已完成", "OK"), pal.brand_ink())
+                                    }
+                                    AiTimelineToolStatus::Error => {
+                                        (crate::i18n::pick("执行失败", "Error"), pal.err_fg)
+                                    }
+                                    AiTimelineToolStatus::Denied => {
+                                        (crate::i18n::pick("已拒绝", "Denied"), pal.warn_fg)
+                                    }
+                                };
+                                ui.label(egui::RichText::new(st_txt).size(11.0).color(st_col));
+                                ui.label(
+                                    egui::RichText::new(format!("耗时 {duration_ms} ms"))
+                                        .size(11.0)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                            if tool_name == "run_python"
+                                && let Some(code) = python_code.as_deref()
+                            {
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::pick(
+                                        "Python 代码",
+                                        "Python Code",
+                                    ))
+                                    .font(ui_kit::medium_in(ui.ctx(), 11.0))
+                                    .color(pal.text_weak),
+                                );
+                                draw_timeline_mono_box(
+                                    ui,
+                                    ("ai_tl_py_code", msg_idx, ti, call_id),
+                                    code,
+                                    160.0,
+                                    pal,
+                                );
+                                if let Some(meta) = python_meta.as_deref() {
+                                    ui.label(
+                                        egui::RichText::new(crate::i18n::pick(
+                                            "调用参数",
+                                            "Arguments",
+                                        ))
+                                        .font(ui_kit::medium_in(ui.ctx(), 11.0))
+                                        .color(pal.text_weak),
+                                    );
+                                    draw_timeline_mono_box(
+                                        ui,
+                                        ("ai_tl_py_meta", msg_idx, ti, call_id),
+                                        meta,
+                                        90.0,
+                                        pal,
+                                    );
+                                }
+                            } else if !arguments_json.is_empty()
+                                && arguments_json != "{}"
+                                && arguments_json != "null"
+                            {
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::pick(
+                                        "调用入参",
+                                        "Arguments",
+                                    ))
+                                    .font(ui_kit::medium_in(ui.ctx(), 11.0))
+                                    .color(pal.text_weak),
+                                );
+                                draw_timeline_mono_box(
+                                    ui,
+                                    ("ai_tl_args", msg_idx, ti, call_id),
+                                    arguments_json,
+                                    120.0,
+                                    pal,
+                                );
+                            }
+                            if !output_detail.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::pick(
+                                        "返回结果",
+                                        "Result",
+                                    ))
+                                    .font(ui_kit::medium_in(ui.ctx(), 11.0))
+                                    .color(pal.text_weak),
+                                );
+                                draw_timeline_mono_box(
+                                    ui,
+                                    ("ai_tl_out", msg_idx, ti, call_id),
+                                    output_detail,
+                                    160.0,
+                                    pal,
+                                );
+                            }
+                        }
+                    });
+            }
+            AiTimelineKind::SkillLoaded {
+                call_id,
+                skill_id,
+                skill_name,
+                description,
+                instructions_preview,
+                duration_ms,
+            } => {
+                egui::Frame::NONE
+                    .fill(pal.info_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.accent_border()))
+                    .corner_radius(f32::from(crate::tokens::surface::PILL_R))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(sub_w);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let (hdr, resp) =
+                            ui.allocate_exact_size(Vec2::new(sub_w, 22.0), Sense::click());
+                        let hover_t = ui_kit::anim_bool(
+                            ui.ctx(),
+                            egui::Id::new(("ai_tl_skill_hdr", msg_idx, ti)),
+                            resp.hovered(),
+                            0.10,
+                        );
+                        if hover_t > 0.01 {
+                            ui.painter().rect_filled(
+                                hdr,
+                                4.0,
+                                ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hover_t),
+                            );
+                        }
+                        ui_icons::draw(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                egui::pos2(hdr.left() + 8.0, hdr.center().y),
+                                Vec2::splat(12.0),
+                            ),
+                            Icon::FnBook,
+                            pal.brand_ink(),
+                        );
+                        let dur_txt = format_timeline_duration_ms(*duration_ms);
+                        let dur_font = FontId::monospace(10.0);
+                        let dur_w = ui
+                            .painter()
+                            .layout_no_wrap(dur_txt.clone(), dur_font.clone(), Color32::PLACEHOLDER)
+                            .size()
+                            .x
+                            + 8.0;
+                        ui.painter().text(
+                            egui::pos2(hdr.right() - 16.0, hdr.center().y),
+                            Align2::RIGHT_CENTER,
+                            &dur_txt,
+                            dur_font,
+                            pal.text_muted,
+                        );
+                        let caret_pos = egui::pos2(hdr.right() - 7.0, hdr.center().y);
+                        if entry.expanded {
+                            ui_kit::caret(ui, caret_pos, pal.brand_ink());
+                        } else {
+                            ui_kit::caret_right(ui, caret_pos, pal.brand_ink());
+                        }
+                        let title = if crate::i18n::is_en() {
+                            format!("Loaded Skill · {skill_name}")
+                        } else {
+                            format!("已加载技能 · {skill_name}")
+                        };
+                        let hdr_font = ui_kit::medium_in(ui.ctx(), 12.0);
+                        let (fit, clipped) = elide_to_width(
+                            ui.painter(),
+                            &title,
+                            hdr_font.clone(),
+                            (sub_w - 22.0 - dur_w - 18.0).max(40.0),
+                        );
+                        ui.painter().text(
+                            egui::pos2(hdr.left() + 20.0, hdr.center().y),
+                            Align2::LEFT_CENTER,
+                            &fit,
+                            hdr_font,
+                            pal.brand_ink(),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            toggled = Some(ti);
+                        }
+                        if clipped {
+                            resp.on_hover_text(&title);
+                        }
+                        if entry.expanded {
+                            let (div, _) =
+                                ui.allocate_exact_size(Vec2::new(sub_w, 1.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(div, 0.0, pal.chrome_separator());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                                ui.label(
+                                    egui::RichText::new(skill_id)
+                                        .font(FontId::monospace(11.0))
+                                        .color(pal.text_weak),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("耗时 {duration_ms} ms"))
+                                        .size(11.0)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                            if !description.trim().is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(description)
+                                            .size(12.0)
+                                            .color(pal.text),
+                                    )
+                                    .selectable(true)
+                                    .wrap(),
+                                );
+                            }
+                            if !instructions_preview.trim().is_empty() {
+                                draw_timeline_mono_box(
+                                    ui,
+                                    ("ai_tl_skill_prev", msg_idx, ti, call_id),
+                                    instructions_preview,
+                                    130.0,
+                                    pal,
+                                );
+                            }
+                        }
+                    });
+            }
+            AiTimelineKind::Steer {
+                text, attachments, ..
+            } => {
+                let st_resp = egui::Frame::NONE
+                    .fill(pal.accent_tint)
+                    .stroke(Stroke::new(1.0_f32, pal.accent_border()))
+                    .corner_radius(f32::from(crate::tokens::surface::PILL_R))
+                    .inner_margin(egui::Margin {
+                        left: 11,
+                        right: 8,
+                        top: 5,
+                        bottom: 5,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width((inner_card_w - 21.0).max(60.0));
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (ir, _) =
+                                ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                            ui_icons::draw(ui.painter(), ir, Icon::CommentNext, pal.brand_ink());
+                            ui.label(
+                                egui::RichText::new(crate::i18n::pick("插话纠偏", "Steer"))
+                                    .font(ui_kit::medium_in(ui.ctx(), 11.0))
+                                    .color(pal.brand_ink()),
+                            );
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text).size(12.0).color(pal.text),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                        if !attachments.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "附带：{}",
+                                        attachments.join("、")
+                                    ))
+                                    .size(11.0)
+                                    .color(pal.text_weak),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+                let r = st_resp.response.rect;
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        egui::pos2(r.left() + 1.0, r.top() + 4.0),
+                        egui::pos2(r.left() + 4.0, r.bottom() - 4.0),
+                    ),
+                    1.5,
+                    pal.accent,
+                );
+            }
+            AiTimelineKind::ApprovalDenied {
+                tool_name, reason, ..
+            } => {
+                let deny_resp = egui::Frame::NONE
+                    .fill(pal.warn_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.warn_border()))
+                    .corner_radius(f32::from(crate::tokens::surface::PILL_R))
+                    .inner_margin(egui::Margin {
+                        left: 11,
+                        right: 8,
+                        top: 5,
+                        bottom: 5,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width((inner_card_w - 21.0).max(60.0));
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let (ir, _) =
+                                ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                            paint_tiny_warn_triangle(ui.painter(), ir.center(), pal.warn_fg);
+                            ui.label(
+                                egui::RichText::new(format!("审批已拒绝 · {tool_name}"))
+                                    .font(ui_kit::medium_in(ui.ctx(), 12.0))
+                                    .color(pal.warn_fg),
+                            );
+                        });
+                        if !reason.trim().is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("原因：{reason}"))
+                                        .size(12.0)
+                                        .color(pal.text),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(crate::i18n::pick(
+                                    "已将拒绝原因反馈给 AI，继续调整方案",
+                                    "Denial feedback sent to agent; continuing turn",
+                                ))
+                                .size(11.0)
+                                .color(pal.text_weak),
+                            )
+                            .wrap(),
+                        );
+                    });
+                let r = deny_resp.response.rect;
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        egui::pos2(r.left() + 1.0, r.top() + 4.0),
+                        egui::pos2(r.left() + 4.0, r.bottom() - 4.0),
+                    ),
+                    1.5,
+                    pal.warn_fg,
+                );
+            }
+            AiTimelineKind::Compacted {
+                mode_label,
+                before_items,
+                after_items,
+                before_tokens,
+                after_tokens,
+                summary_preview,
+            } => {
+                let has_preview = summary_preview
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                egui::Frame::NONE
+                    .fill(pal.surface_subtle())
+                    .stroke(Stroke::new(1.0_f32, pal.chrome_separator()))
+                    .corner_radius(f32::from(crate::tokens::surface::PILL_R))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(sub_w);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let sense = if has_preview {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        };
+                        let (hdr, resp) = ui.allocate_exact_size(Vec2::new(sub_w, 20.0), sense);
+                        if has_preview && resp.hovered() {
+                            ui.painter().rect_filled(hdr, 4.0, pal.hover);
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        ui_icons::draw(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                egui::pos2(hdr.left() + 8.0, hdr.center().y),
+                                Vec2::splat(12.0),
+                            ),
+                            Icon::Consolidate,
+                            pal.text_weak,
+                        );
+                        let lbl = format!(
+                            "上下文已压缩 · {mode_label} · {before_items}→{after_items} 条 · {before_tokens}→{after_tokens} tokens"
+                        );
+                        let font = FontId::proportional(11.0);
+                        let (fit, clipped) = elide_to_width(
+                            ui.painter(),
+                            &lbl,
+                            font.clone(),
+                            (sub_w - if has_preview { 34.0 } else { 22.0 }).max(40.0),
+                        );
+                        ui.painter().text(
+                            egui::pos2(hdr.left() + 20.0, hdr.center().y),
+                            Align2::LEFT_CENTER,
+                            &fit,
+                            font,
+                            pal.text_weak,
+                        );
+                        if has_preview {
+                            let caret_pos = egui::pos2(hdr.right() - 7.0, hdr.center().y);
+                            if entry.expanded {
+                                ui_kit::caret(ui, caret_pos, pal.text_weak);
+                            } else {
+                                ui_kit::caret_right(ui, caret_pos, pal.text_weak);
+                            }
+                            if resp.clicked() {
+                                toggled = Some(ti);
+                            }
+                        }
+                        if clipped {
+                            resp.on_hover_text(&lbl);
+                        }
+                        if entry.expanded
+                            && let Some(preview) = summary_preview.as_deref()
+                            && !preview.trim().is_empty()
+                        {
+                            let (div, _) =
+                                ui.allocate_exact_size(Vec2::new(sub_w, 1.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(div, 0.0, pal.chrome_separator());
+                            draw_timeline_mono_box(
+                                ui,
+                                ("ai_tl_compact_prev", msg_idx, ti),
+                                preview,
+                                120.0,
+                                pal,
+                            );
+                        }
+                    });
+            }
+            AiTimelineKind::AssistantNote { text, .. } => {
+                if !text.trim().is_empty() {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin {
+                            left: 2,
+                            right: 2,
+                            top: 2,
+                            bottom: 2,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width((inner_card_w - 6.0).max(60.0));
+                            render_streaming_text_blocks(ui, text.as_str(), 12.0, pal.text);
+                        });
+                }
+            }
+        }
+    }
+    toggled
+}
+
 fn draw_ai_tool_step(
     ui: &mut egui::Ui,
     step_id: egui::Id,
@@ -7376,7 +8870,7 @@ mod grouped_undo_tests {
         app.ai.bound_doc_uid = Some(app.doc_uid);
         app.ai.messages.push(AiMessage {
             role: AiRole::Assistant, content: String::new(), reasoning: String::new(),
-            reasoning_open: false, tool_logs: Vec::new(), error: None, undo_ids: Vec::new(),
+            reasoning_open: false, tool_logs: Vec::new(), timeline: Vec::new(), error: None, undo_ids: Vec::new(),
             exported_files: Vec::new(),
         });
         let tool = ToolCallSpec { name: "set_cells".into(), arguments: json!({
@@ -7505,6 +8999,7 @@ mod grouped_undo_tests {
             reasoning: String::new(),
             reasoning_open: false,
             tool_logs: Vec::new(),
+            timeline: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
             exported_files: Vec::new(),
@@ -7558,6 +9053,7 @@ mod grouped_undo_tests {
                 reasoning: String::new(),
                 reasoning_open: false,
                 tool_logs: Vec::new(),
+                timeline: Vec::new(),
                 error: None,
                 undo_ids: Vec::new(),
                 exported_files: Vec::new(),
@@ -8041,6 +9537,7 @@ mod grouped_undo_tests {
             reasoning: String::new(),
             reasoning_open: false,
             tool_logs: Vec::new(),
+            timeline: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
             exported_files: Vec::new(),
@@ -8707,6 +10204,7 @@ mod grouped_undo_tests {
             reasoning: String::new(),
             reasoning_open: false,
             tool_logs: Vec::new(),
+            timeline: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
             exported_files: Vec::new(),
@@ -8952,6 +10450,7 @@ mod grouped_undo_tests {
                 reasoning: String::new(),
                 reasoning_open: false,
                 tool_logs: Vec::new(),
+                timeline: Vec::new(),
                 error: None,
                 undo_ids: Vec::new(),
                 exported_files: Vec::new(),
@@ -8962,6 +10461,7 @@ mod grouped_undo_tests {
                 reasoning: String::new(),
                 reasoning_open: false,
                 tool_logs: Vec::new(),
+                timeline: Vec::new(),
                 error: None,
                 undo_ids: vec![1],
                 exported_files: Vec::new(),
@@ -8972,6 +10472,7 @@ mod grouped_undo_tests {
                 reasoning: String::new(),
                 reasoning_open: false,
                 tool_logs: Vec::new(),
+                timeline: Vec::new(),
                 error: None,
                 undo_ids: Vec::new(),
                 exported_files: Vec::new(),
@@ -8982,6 +10483,7 @@ mod grouped_undo_tests {
                 reasoning: String::new(),
                 reasoning_open: false,
                 tool_logs: Vec::new(),
+                timeline: Vec::new(),
                 error: None,
                 undo_ids: vec![2],
                 exported_files: Vec::new(),
@@ -9142,6 +10644,7 @@ mod grouped_undo_tests {
             reasoning: String::new(),
             reasoning_open: false,
             tool_logs: Vec::new(),
+            timeline: Vec::new(),
             error: Some(err_404),
             undo_ids: Vec::new(),
             exported_files: Vec::new(),
@@ -9439,6 +10942,7 @@ mod grouped_undo_tests {
             reasoning: String::new(),
             reasoning_open: false,
             tool_logs: Vec::new(),
+            timeline: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
             exported_files: Vec::new(),
@@ -9456,6 +10960,7 @@ mod grouped_undo_tests {
             reasoning: String::new(),
             reasoning_open: false,
             tool_logs: Vec::new(),
+            timeline: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
             exported_files: Vec::new(),
@@ -9473,6 +10978,7 @@ mod grouped_undo_tests {
             reasoning: String::new(),
             reasoning_open: false,
             tool_logs: Vec::new(),
+            timeline: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
             exported_files: Vec::new(),
@@ -9504,5 +11010,552 @@ mod grouped_undo_tests {
         // `undo_last_ai_change` finds the latest edited turn (Turn 2, despite Turn 3 being last)
         app.undo_last_ai_change();
         assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+    }
+
+    #[test]
+    fn ai_ux_settings_reasoning_effort_selector_and_persist() {
+        use crate::ai_runtime::ReasoningEffort;
+
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                    _ => {}
+                }
+            }
+        }
+        fn find_last_text_center(
+            shapes: &[egui::epaint::Shape],
+            needle: &str,
+            exact: bool,
+            out: &mut Option<egui::Pos2>,
+        ) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => {
+                        let matched = if exact {
+                            ts.galley.job.text == needle
+                        } else {
+                            ts.galley.job.text.contains(needle)
+                        };
+                        if matched {
+                            *out = Some(ts.visual_bounding_rect().center());
+                        }
+                    }
+                    egui::epaint::Shape::Vec(inner) => {
+                        find_last_text_center(inner, needle, exact, out)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fn click_at(
+            ctx: &egui::Context,
+            app: &mut SheetApp,
+            raw: &egui::RawInput,
+            pos: egui::Pos2,
+        ) {
+            for pressed in [true, false] {
+                let mut click = raw.clone();
+                click.events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                let _ = ctx.run(click, |ctx| app.draw_ai_panel(ctx));
+            }
+        }
+
+        let _env = crate::test_env::TestEnv::new("ai_ux_settings_reasoning_effort");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.open = true;
+        app.ai.cfg.api_key = "test-effort-key".into();
+        app.ai.settings_open = true;
+        app.ai.draft_cfg = app.ai.cfg.clone();
+        assert_eq!(app.ai.cfg.reasoning_effort, None);
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        let render = |app: &mut SheetApp| -> (Vec<String>, egui::FullOutput) {
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(ctx.run(raw.clone(), |ctx| app.draw_ai_panel(ctx)));
+            }
+            let out = out.unwrap();
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
+            }
+            (texts, out)
+        };
+
+        // 1) Initial settings render shows 「思考强度」, default option, and compatibility hint.
+        let (texts, out) = render(&mut app);
+        let joined = texts.join("\n");
+        assert!(joined.contains("思考强度"), "{joined}");
+        assert!(joined.contains("默认（由模型决定）"), "{joined}");
+        assert!(
+            joined.contains("Responses API 思维摘要") && joined.contains("DeepSeek 思考模式"),
+            "missing compatibility hint:\n{joined}"
+        );
+
+        // 2) Open combo box and verify all 8 choices render cleanly.
+        let mut trigger_pos = None;
+        for cs in &out.shapes {
+            find_last_text_center(
+                std::slice::from_ref(&cs.shape),
+                "默认（由模型决定）",
+                true,
+                &mut trigger_pos,
+            );
+        }
+        let trigger_pos = trigger_pos.expect("reasoning_effort combo trigger should render");
+        click_at(&ctx, &mut app, &raw, trigger_pos);
+
+        let (pop_texts, pop_out) = render(&mut app);
+        let pop_joined = pop_texts.join("\n");
+        for expected in [
+            "默认（由模型决定）",
+            "关闭 (none)",
+            "极低 (minimal)",
+            "低 (low)",
+            "中 (medium)",
+            "高 (high)",
+            "超高 (xhigh)",
+            "最大 (max)",
+        ] {
+            assert!(
+                pop_joined.contains(expected),
+                "missing option `{expected}` in combo popup:\n{pop_joined}"
+            );
+        }
+
+        // 3) Select `关闭 (none)` -> `超高 (xhigh)` -> `最大 (max)` via real combo clicks.
+        let pick_option = |app: &mut SheetApp,
+                           trigger_label: &str,
+                           option_label: &str,
+                           already_open: bool,
+                           initial_out: Option<egui::FullOutput>| {
+            let popup_out = if already_open {
+                initial_out.unwrap()
+            } else {
+                let (_, cur_out) = {
+                    let mut out = None;
+                    for _ in 0..2 {
+                        out = Some(ctx.run(raw.clone(), |ctx| app.draw_ai_panel(ctx)));
+                    }
+                    ((), out.unwrap())
+                };
+                let mut tpos = None;
+                for cs in &cur_out.shapes {
+                    find_last_text_center(
+                        std::slice::from_ref(&cs.shape),
+                        trigger_label,
+                        true,
+                        &mut tpos,
+                    );
+                }
+                let tpos = tpos.unwrap_or_else(|| panic!("trigger `{trigger_label}` not found"));
+                click_at(&ctx, app, &raw, tpos);
+                let mut out = None;
+                for _ in 0..2 {
+                    out = Some(ctx.run(raw.clone(), |ctx| app.draw_ai_panel(ctx)));
+                }
+                out.unwrap()
+            };
+            let mut opt_pos = None;
+            for cs in &popup_out.shapes {
+                find_last_text_center(
+                    std::slice::from_ref(&cs.shape),
+                    option_label,
+                    true,
+                    &mut opt_pos,
+                );
+            }
+            let opt_pos = opt_pos.unwrap_or_else(|| panic!("option `{option_label}` not found"));
+            click_at(&ctx, app, &raw, opt_pos);
+        };
+
+        pick_option(&mut app, "默认（由模型决定）", "关闭 (none)", true, Some(pop_out));
+        assert_eq!(app.ai.draft_cfg.reasoning_effort, Some(ReasoningEffort::None));
+
+        pick_option(&mut app, "关闭 (none)", "超高 (xhigh)", false, None);
+        assert_eq!(app.ai.draft_cfg.reasoning_effort, Some(ReasoningEffort::XHigh));
+
+        pick_option(&mut app, "超高 (xhigh)", "最大 (max)", false, None);
+        assert_eq!(app.ai.draft_cfg.reasoning_effort, Some(ReasoningEffort::Max));
+
+        // 4) Save Settings persists `max` to isolated ai.ini and closes Settings.
+        let (_, pre_save_out) = render(&mut app);
+        let mut save_pos = None;
+        for cs in &pre_save_out.shapes {
+            find_last_text_center(
+                std::slice::from_ref(&cs.shape),
+                "保存设置",
+                true,
+                &mut save_pos,
+            );
+        }
+        click_at(&ctx, &mut app, &raw, save_pos.expect("保存设置 button"));
+        assert!(!app.ai.settings_open);
+        assert_eq!(app.ai.cfg.reasoning_effort, Some(ReasoningEffort::Max));
+        assert_eq!(AiConfig::load().reasoning_effort, Some(ReasoningEffort::Max));
+
+        // 5) Reset Defaults restores draft to `None` and saving persists `default`.
+        app.ai.settings_open = true;
+        app.ai.draft_cfg = app.ai.cfg.clone();
+        let (_, reset_view_out) = render(&mut app);
+        let mut reset_pos = None;
+        for cs in &reset_view_out.shapes {
+            find_last_text_center(
+                std::slice::from_ref(&cs.shape),
+                "恢复默认",
+                true,
+                &mut reset_pos,
+            );
+        }
+        click_at(&ctx, &mut app, &raw, reset_pos.expect("恢复默认 button"));
+        assert_eq!(app.ai.draft_cfg.reasoning_effort, None);
+        app.ai.draft_cfg.api_key = "test-effort-key".into();
+        let (_, save_default_out) = render(&mut app);
+        let mut save2_pos = None;
+        for cs in &save_default_out.shapes {
+            find_last_text_center(
+                std::slice::from_ref(&cs.shape),
+                "保存设置",
+                true,
+                &mut save2_pos,
+            );
+        }
+        click_at(&ctx, &mut app, &raw, save2_pos.expect("保存设置 button"));
+        assert_eq!(app.ai.cfg.reasoning_effort, None);
+        assert_eq!(AiConfig::load().reasoning_effort, None);
+    }
+
+    #[test]
+    fn ai_ux_interleaved_timeline_reasoning_lifecycle_tool_details_and_events() {
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                    _ => {}
+                }
+            }
+        }
+        fn find_text_center(
+            shapes: &[egui::epaint::Shape],
+            needle: &str,
+            out: &mut Option<egui::Pos2>,
+        ) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => {
+                        if ts.galley.job.text.contains(needle) && out.is_none() {
+                            *out = Some(ts.visual_bounding_rect().center());
+                        }
+                    }
+                    egui::epaint::Shape::Vec(inner) => find_text_center(inner, needle, out),
+                    _ => {}
+                }
+            }
+        }
+        fn click_at(
+            ctx: &egui::Context,
+            app: &mut SheetApp,
+            raw: &egui::RawInput,
+            pos: egui::Pos2,
+        ) {
+            for pressed in [true, false] {
+                let mut click = raw.clone();
+                click.events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                let _ = ctx.run(click, |ctx| app.draw_ai_panel(ctx));
+            }
+        }
+
+        let _env = crate::test_env::TestEnv::new("ai_ux_interleaved_timeline");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.open = true;
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+
+        let render = |app: &mut SheetApp| -> (String, egui::FullOutput) {
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(ctx.run(raw.clone(), |ctx| app.draw_ai_panel(ctx)));
+            }
+            let out = out.unwrap();
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
+            }
+            (texts.join("\n"), out)
+        };
+
+        // Phase 1: Live streaming reasoning is auto-expanded.
+        app.ai.busy = true;
+        app.ai.messages.push(AiMessage {
+            role: AiRole::Assistant,
+            content: String::new(),
+            reasoning: "先检查营收表结构与成本列".into(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            timeline: vec![AiTimelineEntry::new(
+                AiTimelineKind::Reasoning {
+                    item_id: 101,
+                    round: 1,
+                    text: "先检查营收表结构与成本列".into(),
+                    live: true,
+                },
+                true,
+            )],
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+        let (live_joined, _) = render(&mut app);
+        assert!(live_joined.contains("正在思考 · 第 1 轮"), "{live_joined}");
+        assert!(
+            live_joined.contains("先检查营收表结构与成本列"),
+            "live reasoning must auto-expand:\n{live_joined}"
+        );
+
+        // Phase 2: Completing reasoning auto-collapses when `!user_toggled`, then manual click
+        // sets `user_toggled = true`, invalidates `card_heights`, and stays expanded.
+        app.ai.busy = false;
+        {
+            let entry = &mut app.ai.messages[0].timeline[0];
+            if let AiTimelineKind::Reasoning { live, .. } = &mut entry.kind {
+                *live = false;
+            }
+            if !entry.user_toggled {
+                entry.expanded = false;
+            }
+        }
+        let (done_joined, done_out) = render(&mut app);
+        assert!(done_joined.contains("思考过程 · 第 1 轮（约 12 字）"), "{done_joined}");
+        assert!(
+            !done_joined.contains("先检查营收表结构与成本列"),
+            "completed reasoning must auto-collapse when not user_toggled:\n{done_joined}"
+        );
+        let mut reason_hdr_pos = None;
+        for cs in &done_out.shapes {
+            find_text_center(
+                std::slice::from_ref(&cs.shape),
+                "思考过程 · 第 1 轮",
+                &mut reason_hdr_pos,
+            );
+        }
+        click_at(&ctx, &mut app, &raw, reason_hdr_pos.expect("reasoning header"));
+        assert!(app.ai.messages[0].timeline[0].expanded);
+        assert!(app.ai.messages[0].timeline[0].user_toggled);
+        assert!(
+            !app.ai.card_heights.contains_key(&0),
+            "toggling a timeline node must invalidate cached card height"
+        );
+        let (reopened_joined, _) = render(&mut app);
+        assert!(reopened_joined.contains("先检查营收表结构与成本列"), "{reopened_joined}");
+
+        // Phase 3: Rich interleaved card with all 7 timeline kinds + cached final Markdown.
+        app.ai.messages.clear();
+        app.ai.card_heights.clear();
+        app.ai.messages.push(AiMessage {
+            role: AiRole::Assistant,
+            content: "## 最终结论\n\n核算已完成，合计 **128** 元。".into(),
+            reasoning: "第一轮分析数据区域".into(),
+            reasoning_open: false,
+            tool_logs: vec!["Python 核算汇总完成".into()],
+            timeline: vec![
+                AiTimelineEntry::new(
+                    AiTimelineKind::Reasoning {
+                        item_id: 201,
+                        round: 1,
+                        text: "第一轮分析数据区域".into(),
+                        live: false,
+                    },
+                    false,
+                ),
+                AiTimelineEntry::new(
+                    AiTimelineKind::AssistantNote {
+                        item_id: 202,
+                        text: "先运行 Python 脚本核算差异。".into(),
+                    },
+                    true,
+                ),
+                AiTimelineEntry::new(
+                    AiTimelineKind::ToolCall {
+                        call_id: "call_py_ui".into(),
+                        tool_name: "run_python".into(),
+                        title: "Python · 核算汇总".into(),
+                        arguments_json: "{\"code\":\"total = 100 + 28\\nprint(total)\",\"summary\":\"核算汇总\"}".into(),
+                        python_code: Some("total = 100 + 28\nprint(total)".into()),
+                        python_meta: Some("{\n  \"summary\": \"核算汇总\"\n}".into()),
+                        status: AiTimelineToolStatus::Ok,
+                        output_summary: "Python 核算汇总完成".into(),
+                        output_detail: "stdout:\n128\n\n{\n  \"ok\": true\n}".into(),
+                        duration_ms: 128,
+                        live_progress: None,
+                    },
+                    false,
+                ),
+                AiTimelineEntry::new(
+                    AiTimelineKind::SkillLoaded {
+                        call_id: "call_skill_ui".into(),
+                        skill_id: "ledger_reconcile".into(),
+                        skill_name: "账表核销".into(),
+                        description: "多表逐笔核销与差异追踪规范".into(),
+                        instructions_preview: "优先使用 reconcile_ledgers 执行分次付款核销".into(),
+                        duration_ms: 9,
+                    },
+                    false,
+                ),
+                AiTimelineEntry::new(
+                    AiTimelineKind::Steer {
+                        item_id: 205,
+                        text: "请只核对华东区并保留明细".into(),
+                        attachments: vec!["/input/east.csv".into()],
+                    },
+                    false,
+                ),
+                AiTimelineEntry::new(
+                    AiTimelineKind::ApprovalDenied {
+                        call_id: "call_deny_ui".into(),
+                        tool_name: "set_cells".into(),
+                        reason: "不要改动原表第一行".into(),
+                    },
+                    false,
+                ),
+                AiTimelineEntry::new(
+                    AiTimelineKind::Compacted {
+                        mode_label: "语义摘要".into(),
+                        before_items: 18,
+                        after_items: 5,
+                        before_tokens: 9600,
+                        after_tokens: 2400,
+                        summary_preview: Some("已保留华东区核销关键结果与未收齐订单摘要".into()),
+                    },
+                    false,
+                ),
+            ],
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+
+        let (collapsed_joined, collapsed_out) = render(&mut app);
+        for must_show in [
+            "思考过程 · 第 1 轮",
+            "先运行 Python 脚本核算差异。",
+            "Python 核算汇总完成",
+            "128 ms",
+            "已加载技能 · 账表核销",
+            "9 ms",
+            "插话纠偏",
+            "请只核对华东区并保留明细",
+            "审批已拒绝 · set_cells",
+            "不要改动原表第一行",
+            "上下文已压缩",
+            "最终结论",
+        ] {
+            assert!(
+                collapsed_joined.contains(must_show),
+                "collapsed timeline missing `{must_show}`:\n{collapsed_joined}"
+            );
+        }
+        assert!(
+            !collapsed_joined.contains("total = 100 + 28")
+                && !collapsed_joined.contains("优先使用 reconcile_ledgers")
+                && !collapsed_joined.contains("已保留华东区核销关键结果"),
+            "expandable timeline payloads must start collapsed:\n{collapsed_joined}"
+        );
+
+        // Expand ToolCall -> shows Python code, args metadata, output detail, and duration_ms.
+        let mut py_pos = None;
+        for cs in &collapsed_out.shapes {
+            find_text_center(
+                std::slice::from_ref(&cs.shape),
+                "Python 核算汇总完成",
+                &mut py_pos,
+            );
+        }
+        click_at(&ctx, &mut app, &raw, py_pos.expect("run_python timeline row"));
+        assert!(app.ai.messages[0].timeline[2].expanded);
+        let (py_joined, py_out) = render(&mut app);
+        for detail in [
+            "Python 代码",
+            "total = 100 + 28",
+            "调用参数",
+            "返回结果",
+            "128",
+            "耗时 128 ms",
+        ] {
+            assert!(
+                py_joined.contains(detail),
+                "expanded run_python missing `{detail}`:\n{py_joined}"
+            );
+        }
+
+        // Expand SkillLoaded -> shows description & instructions preview.
+        let mut skill_pos = None;
+        for cs in &py_out.shapes {
+            find_text_center(
+                std::slice::from_ref(&cs.shape),
+                "已加载技能 · 账表核销",
+                &mut skill_pos,
+            );
+        }
+        click_at(&ctx, &mut app, &raw, skill_pos.expect("SkillLoaded row"));
+        assert!(app.ai.messages[0].timeline[3].expanded);
+        let (skill_joined, skill_out) = render(&mut app);
+        assert!(skill_joined.contains("多表逐笔核销与差异追踪规范"), "{skill_joined}");
+        assert!(skill_joined.contains("优先使用 reconcile_ledgers"), "{skill_joined}");
+
+        // Expand Compacted -> shows summary preview.
+        let mut compact_pos = None;
+        for cs in &skill_out.shapes {
+            find_text_center(
+                std::slice::from_ref(&cs.shape),
+                "上下文已压缩",
+                &mut compact_pos,
+            );
+        }
+        click_at(&ctx, &mut app, &raw, compact_pos.expect("Compacted row"));
+        assert!(app.ai.messages[0].timeline[6].expanded);
+        let (compact_joined, _) = render(&mut app);
+        assert!(
+            compact_joined.contains("已保留华东区核销关键结果与未收齐订单摘要"),
+            "{compact_joined}"
+        );
+        assert!(
+            compact_joined.contains("最终结论") && compact_joined.contains("128"),
+            "final Markdown answer must stay visible alongside expanded timeline nodes:\n{compact_joined}"
+        );
     }
 }

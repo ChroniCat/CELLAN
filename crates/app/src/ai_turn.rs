@@ -625,11 +625,13 @@ impl SheetApp {
                 reasoning: String::new(),
                 reasoning_open: false,
                 tool_logs: Vec::new(),
+                timeline: Vec::new(),
                 error: None,
                 undo_ids: Vec::new(),
                 exported_files: Vec::new(),
             });
         }
+        self.ai.runtime_streaming_assistant_item_id = None;
         self.ai.scroll_bottom = true;
         self.ai.stick_bottom_active = true;
     }
@@ -666,6 +668,7 @@ impl SheetApp {
             last.error = None;
         }
         self.ai.runtime_turn_view = Some(self.ai_view_now());
+        self.ai.runtime_streaming_assistant_item_id = None;
         self.ai.busy = true;
         self.ai.scroll_bottom = true;
         self.ai.stick_bottom_active = true;
@@ -1889,6 +1892,221 @@ fn merge_exported_records(
     }
 }
 
+fn compaction_mode_label(mode: CompactionMode) -> &'static str {
+    match mode {
+        CompactionMode::RemoteResponses => "远端压缩",
+        CompactionMode::LocalLlm => "语义摘要",
+        CompactionMode::DeterministicFallback => "结构折叠",
+    }
+}
+
+fn has_later_turn_work(items: &[AgentItem], idx: usize) -> bool {
+    for later in &items[idx + 1..] {
+        match later {
+            AgentItem::UserMessage { steered: false, .. } => return false,
+            AgentItem::ToolCall { .. }
+            | AgentItem::ToolOutput { .. }
+            | AgentItem::Reasoning { .. }
+            | AgentItem::AssistantMessage { .. }
+            | AgentItem::CompactionSummary { .. }
+            | AgentItem::UserMessage { steered: true, .. } => return true,
+            AgentItem::EnvironmentContext { .. } => {}
+        }
+    }
+    false
+}
+
+fn invalidate_last_card_height(ai: &mut AiState) {
+    if let Some(last_idx) = ai.messages.len().checked_sub(1) {
+        ai.card_heights.remove(&last_idx);
+    }
+}
+
+fn finalize_live_reasoning_in_msg(msg: &mut AiMessage) {
+    for entry in &mut msg.timeline {
+        if let AiTimelineKind::Reasoning { live, .. } = &mut entry.kind
+            && *live
+        {
+            *live = false;
+            if !entry.user_toggled {
+                entry.expanded = false;
+            }
+        }
+    }
+}
+
+fn promote_streaming_assistant_note(ai: &mut AiState, suppress_live_prose: bool) {
+    if suppress_live_prose {
+        ai.runtime_streaming_assistant_item_id = None;
+        return;
+    }
+    let Some(item_id) = ai.runtime_streaming_assistant_item_id.take() else {
+        return;
+    };
+    let promoted = if let Some(last) = ai.messages.last_mut()
+        && last.role == AiRole::Assistant
+        && !last.content.trim().is_empty()
+    {
+        let text = std::mem::take(&mut last.content);
+        last.timeline
+            .push(AiTimelineEntry::new(AiTimelineKind::AssistantNote { item_id, text }, true));
+        true
+    } else {
+        false
+    };
+    if promoted {
+        invalidate_last_card_height(ai);
+    }
+}
+
+fn apply_tool_output_to_timeline(
+    msg: &mut AiMessage,
+    item: &AgentItem,
+    call_lookup: &std::collections::HashMap<String, (String, JsonValue)>,
+) {
+    let AgentItem::ToolOutput {
+        call_id,
+        tool_name,
+        ok,
+        output,
+        summary,
+        is_denied,
+        duration_ms,
+        ..
+    } = item
+    else {
+        return;
+    };
+
+    if let Some((skill_id, skill_name, desc)) = item.loaded_skill_info() {
+        let instructions_preview = output
+            .get("skill")
+            .and_then(|s| s.get("instructions"))
+            .and_then(JsonValue::as_str)
+            .map(|raw| truncate_timeline_text(raw.trim(), 1_200))
+            .unwrap_or_default();
+        let skill_entry = AiTimelineEntry::new(
+            AiTimelineKind::SkillLoaded {
+                call_id: call_id.clone(),
+                skill_id: skill_id.to_owned(),
+                skill_name: skill_name.to_owned(),
+                description: desc.to_owned(),
+                instructions_preview,
+                duration_ms: *duration_ms,
+            },
+            false,
+        );
+        if let Some(pos) = msg.timeline.iter().rposition(|e| {
+            matches!(&e.kind, AiTimelineKind::ToolCall { call_id: cid, .. } if cid == call_id)
+        }) {
+            msg.timeline[pos] = skill_entry;
+        } else {
+            msg.timeline.push(skill_entry);
+        }
+        return;
+    }
+
+    let status = if *is_denied {
+        AiTimelineToolStatus::Denied
+    } else if *ok {
+        AiTimelineToolStatus::Ok
+    } else {
+        AiTimelineToolStatus::Error
+    };
+    let output_summary = if !summary.trim().is_empty() {
+        summary.clone()
+    } else if *is_denied {
+        format!("已拒绝：{tool_name}")
+    } else {
+        format!("{tool_name} {}", if *ok { "完成" } else { "失败" })
+    };
+    let output_detail = format_tool_output_detail(output);
+
+    if let Some(entry) = msg.timeline.iter_mut().rev().find(|e| {
+        matches!(&e.kind, AiTimelineKind::ToolCall { call_id: cid, .. } if cid == call_id)
+    }) {
+        if let AiTimelineKind::ToolCall {
+            status: st,
+            output_summary: os,
+            output_detail: od,
+            duration_ms: dms,
+            live_progress,
+            ..
+        } = &mut entry.kind
+        {
+            *st = status;
+            *os = output_summary;
+            *od = output_detail;
+            *dms = *duration_ms;
+            *live_progress = None;
+        }
+    } else {
+        let fallback_args = call_lookup
+            .get(call_id)
+            .map(|(_, args)| args)
+            .cloned()
+            .unwrap_or(JsonValue::Null);
+        let mut entry = build_tool_call_timeline_entry(
+            call_id.clone(),
+            tool_name.clone(),
+            &fallback_args,
+            status,
+        );
+        if let AiTimelineKind::ToolCall {
+            output_summary: os,
+            output_detail: od,
+            duration_ms: dms,
+            ..
+        } = &mut entry.kind
+        {
+            *os = output_summary;
+            *od = output_detail;
+            *dms = *duration_ms;
+        }
+        msg.timeline.push(entry);
+    }
+
+    if *is_denied {
+        let already_recorded = msg.timeline.iter().any(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::ApprovalDenied { call_id: cid, .. } if cid == call_id
+            )
+        });
+        if !already_recorded {
+            let reason = item
+                .denial_reason()
+                .map(str::to_owned)
+                .unwrap_or_default();
+            msg.timeline.push(AiTimelineEntry::new(
+                AiTimelineKind::ApprovalDenied {
+                    call_id: call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    reason,
+                },
+                false,
+            ));
+        }
+    }
+}
+
+fn ensure_trailing_assistant(messages: &mut Vec<AiMessage>) -> &mut AiMessage {
+    if !messages.last().is_some_and(|m| m.role == AiRole::Assistant) {
+        messages.push(AiMessage {
+            role: AiRole::Assistant,
+            content: String::new(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            timeline: Vec::new(),
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+    }
+    messages.last_mut().expect("trailing assistant message")
+}
+
 impl SheetApp {
     fn runtime_session_cfg_sig(&self) -> RuntimeSessionCfgSig {
         (
@@ -1904,6 +2122,7 @@ impl SheetApp {
 
     pub(crate) fn reset_ai_runtime_session(&mut self) {
         self.ai.stop_runtime_resources();
+        self.ai.runtime_streaming_assistant_item_id = None;
         self.ai.runtime_stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
     }
 
@@ -2289,15 +2508,28 @@ impl SheetApp {
         self.ai.bound_doc_uid = Some(self.doc_uid);
 
         // Replay visible conversation timeline items into `self.ai.messages`.
-        for item in resumed.transcript.items() {
+        let items = resumed.transcript.items();
+        let mut replay_calls: std::collections::HashMap<String, (String, JsonValue)> =
+            std::collections::HashMap::new();
+        for (idx, item) in items.iter().enumerate() {
             match item {
-                AgentItem::UserMessage { text, steered, .. } => {
+                AgentItem::UserMessage {
+                    id,
+                    text,
+                    attachments,
+                    steered,
+                } => {
                     if *steered {
-                        if let Some(last) = self.ai.messages.last_mut()
-                            && last.role == AiRole::Assistant
-                        {
-                            last.tool_logs.push(format!("用户插话：{text}"));
-                        }
+                        let last = ensure_trailing_assistant(&mut self.ai.messages);
+                        last.tool_logs.push(format!("用户插话：{text}"));
+                        last.timeline.push(AiTimelineEntry::new(
+                            AiTimelineKind::Steer {
+                                item_id: *id,
+                                text: text.clone(),
+                                attachments: attachments.clone(),
+                            },
+                            false,
+                        ));
                     } else {
                         self.ai.messages.push(AiMessage {
                             role: AiRole::User,
@@ -2305,6 +2537,7 @@ impl SheetApp {
                             reasoning: String::new(),
                             reasoning_open: false,
                             tool_logs: Vec::new(),
+                            timeline: Vec::new(),
                             error: None,
                             undo_ids: Vec::new(),
                             exported_files: Vec::new(),
@@ -2312,99 +2545,121 @@ impl SheetApp {
                     }
                 }
                 AgentItem::Reasoning {
+                    id,
                     raw_content,
                     summary,
                     ..
                 } => {
-                    let r_text = raw_content.as_deref().unwrap_or(summary);
+                    let r_text = raw_content
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(summary);
                     if !r_text.is_empty() {
-                        if !self
-                            .ai
-                            .messages
-                            .last()
-                            .is_some_and(|m| m.role == AiRole::Assistant)
-                        {
-                            self.ai.messages.push(AiMessage {
-                                role: AiRole::Assistant,
-                                content: String::new(),
-                                reasoning: String::new(),
-                                reasoning_open: false,
-                                tool_logs: Vec::new(),
-                                error: None,
-                                undo_ids: Vec::new(),
-                                exported_files: Vec::new(),
-                            });
+                        let last = ensure_trailing_assistant(&mut self.ai.messages);
+                        if !last.reasoning.is_empty() {
+                            last.reasoning.push('\n');
                         }
-                        if let Some(last) = self.ai.messages.last_mut() {
-                            if !last.reasoning.is_empty() {
-                                last.reasoning.push('\n');
-                            }
-                            last.reasoning.push_str(r_text);
-                        }
+                        last.reasoning.push_str(r_text);
+                        let round = last
+                            .timeline
+                            .iter()
+                            .filter(|e| matches!(e.kind, AiTimelineKind::Reasoning { .. }))
+                            .count()
+                            + 1;
+                        last.timeline.push(AiTimelineEntry::new(
+                            AiTimelineKind::Reasoning {
+                                item_id: *id,
+                                round,
+                                text: r_text.to_owned(),
+                                live: false,
+                            },
+                            false,
+                        ));
                     }
                 }
-                AgentItem::AssistantMessage { text, .. } => {
-                    if self
-                        .ai
-                        .messages
-                        .last()
-                        .is_some_and(|m| m.role == AiRole::Assistant)
-                    {
-                        if let Some(last) = self.ai.messages.last_mut() {
-                            last.content = text.clone();
-                        }
+                AgentItem::AssistantMessage { id, text, .. } => {
+                    if !text.is_empty() && has_later_turn_work(items, idx) {
+                        let last = ensure_trailing_assistant(&mut self.ai.messages);
+                        last.timeline.push(AiTimelineEntry::new(
+                            AiTimelineKind::AssistantNote {
+                                item_id: *id,
+                                text: text.clone(),
+                            },
+                            true,
+                        ));
                     } else {
-                        self.ai.messages.push(AiMessage {
-                            role: AiRole::Assistant,
-                            content: text.clone(),
-                            reasoning: String::new(),
-                            reasoning_open: false,
-                            tool_logs: Vec::new(),
-                            error: None,
-                            undo_ids: Vec::new(),
-                            exported_files: Vec::new(),
-                        });
+                        let last = ensure_trailing_assistant(&mut self.ai.messages);
+                        last.content = text.clone();
                     }
+                }
+                AgentItem::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                    ..
+                } => {
+                    replay_calls.insert(call_id.clone(), (name.clone(), arguments.clone()));
+                    let last = ensure_trailing_assistant(&mut self.ai.messages);
+                    last.timeline.push(build_tool_call_timeline_entry(
+                        call_id.clone(),
+                        name.clone(),
+                        arguments,
+                        AiTimelineToolStatus::Running,
+                    ));
                 }
                 AgentItem::ToolOutput {
                     summary,
+                    undo_ids,
                     exported_files,
                     ..
                 } => {
-                    if !self
-                        .ai
-                        .messages
-                        .last()
-                        .is_some_and(|m| m.role == AiRole::Assistant)
-                    {
-                        self.ai.messages.push(AiMessage {
-                            role: AiRole::Assistant,
-                            content: String::new(),
-                            reasoning: String::new(),
-                            reasoning_open: false,
-                            tool_logs: Vec::new(),
-                            error: None,
-                            undo_ids: Vec::new(),
-                            exported_files: Vec::new(),
-                        });
+                    let last = ensure_trailing_assistant(&mut self.ai.messages);
+                    if !summary.is_empty() {
+                        last.tool_logs.push(summary.clone());
                     }
-                    if let Some(last) = self.ai.messages.last_mut() {
-                        if !summary.is_empty() {
-                            last.tool_logs.push(summary.clone());
-                        }
-                        merge_exported_records(&mut last.exported_files, exported_files);
-                    }
+                    push_unique_undo_ids(&mut last.undo_ids, undo_ids);
+                    merge_exported_records(&mut last.exported_files, exported_files);
+                    apply_tool_output_to_timeline(last, item, &replay_calls);
                 }
                 AgentItem::CompactionSummary {
+                    summary_text,
+                    compacted_items,
                     estimated_tokens_before,
                     estimated_tokens_after,
+                    mode,
                     ..
                 } => {
+                    let mode_lbl = compaction_mode_label(*mode);
                     self.ai.last_compaction_notice = Some(format!(
                         "已恢复压缩上下文（{estimated_tokens_before} -> {estimated_tokens_after} tokens）"
                     ));
+                    if !self.ai.messages.is_empty() {
+                        let last = ensure_trailing_assistant(&mut self.ai.messages);
+                        let preview = (!summary_text.trim().is_empty())
+                            .then(|| truncate_timeline_text(summary_text.trim(), 600));
+                        last.timeline.push(AiTimelineEntry::new(
+                            AiTimelineKind::Compacted {
+                                mode_label: mode_lbl.to_owned(),
+                                before_items: *compacted_items,
+                                after_items: 1,
+                                before_tokens: *estimated_tokens_before,
+                                after_tokens: *estimated_tokens_after,
+                                summary_preview: preview,
+                            },
+                            false,
+                        ));
+                    }
                 }
-                AgentItem::EnvironmentContext { .. } | AgentItem::ToolCall { .. } => {}
+                AgentItem::EnvironmentContext { .. } => {}
+            }
+        }
+        for msg in &mut self.ai.messages {
+            for entry in &mut msg.timeline {
+                if let AiTimelineKind::ToolCall { status, .. } = &mut entry.kind
+                    && *status == AiTimelineToolStatus::Running
+                {
+                    *status = AiTimelineToolStatus::Error;
+                }
             }
         }
 
@@ -5560,13 +5815,23 @@ impl SheetApp {
         }
         if disconnected {
             self.ai.runtime_session = None;
+            self.ai.runtime_streaming_assistant_item_id = None;
             if self.ai.busy {
                 self.ai.busy = false;
                 let msg = "AI 会话运行线程意外退出，已保留已收到的内容。".to_owned();
                 self.ai.status_hint = msg.clone();
                 if let Some(last) = self.ai.messages.last_mut() {
+                    finalize_live_reasoning_in_msg(last);
+                    for entry in &mut last.timeline {
+                        if let AiTimelineKind::ToolCall { status, .. } = &mut entry.kind
+                            && *status == AiTimelineToolStatus::Running
+                        {
+                            *status = AiTimelineToolStatus::Error;
+                        }
+                    }
                     last.error = Some(msg);
                 }
+                invalidate_last_card_height(&mut self.ai);
             }
         }
         if events.is_empty() {
@@ -5583,6 +5848,7 @@ impl SheetApp {
                 }
                 EventMsg::TurnStarted { turn_id, .. } => {
                     self.ai.runtime_active_turn_id = Some(turn_id);
+                    self.ai.runtime_streaming_assistant_item_id = None;
                     self.ai.runtime_turn_calls.clear();
                     self.ai.runtime_buffered_room_text.clear();
                     self.ai.busy = true;
@@ -5596,6 +5862,7 @@ impl SheetApp {
                         arguments,
                         ..
                     } => {
+                        promote_streaming_assistant_note(&mut self.ai, suppress_live_prose);
                         self.ai.runtime_buffered_room_text.clear();
                         if name == "run_python" {
                             self.ai.runtime_sandbox_running = true;
@@ -5603,23 +5870,120 @@ impl SheetApp {
                         self.ai.status_hint = format!("正在执行工具：{name}…");
                         self.ai
                             .runtime_turn_calls
-                            .insert(call_id, (name, arguments));
+                            .insert(call_id.clone(), (name.clone(), arguments.clone()));
+                        if let Some(last) = self.ai.messages.last_mut()
+                            && last.role == AiRole::Assistant
+                        {
+                            finalize_live_reasoning_in_msg(last);
+                            let exists = last.timeline.iter().any(|e| {
+                                matches!(
+                                    &e.kind,
+                                    AiTimelineKind::ToolCall { call_id: cid, .. } if cid == &call_id
+                                )
+                            });
+                            if !exists {
+                                last.timeline.push(build_tool_call_timeline_entry(
+                                    call_id,
+                                    name,
+                                    &arguments,
+                                    AiTimelineToolStatus::Running,
+                                ));
+                            }
+                        }
+                        invalidate_last_card_height(&mut self.ai);
                     }
-                    AgentItem::Reasoning { .. } => {
+                    AgentItem::Reasoning { id, .. } => {
+                        promote_streaming_assistant_note(&mut self.ai, suppress_live_prose);
                         self.ai.status_hint = "正在思考分析…".into();
+                        if let Some(last) = self.ai.messages.last_mut()
+                            && last.role == AiRole::Assistant
+                        {
+                            finalize_live_reasoning_in_msg(last);
+                            let exists = last.timeline.iter().any(|e| {
+                                matches!(
+                                    &e.kind,
+                                    AiTimelineKind::Reasoning { item_id, .. } if *item_id == id
+                                )
+                            });
+                            if !exists {
+                                let round = last
+                                    .timeline
+                                    .iter()
+                                    .filter(|e| matches!(e.kind, AiTimelineKind::Reasoning { .. }))
+                                    .count()
+                                    + 1;
+                                last.timeline.push(AiTimelineEntry::new(
+                                    AiTimelineKind::Reasoning {
+                                        item_id: id,
+                                        round,
+                                        text: String::new(),
+                                        live: true,
+                                    },
+                                    true,
+                                ));
+                            }
+                        }
+                        invalidate_last_card_height(&mut self.ai);
                     }
-                    AgentItem::AssistantMessage { .. } => {
+                    AgentItem::AssistantMessage { id, .. } => {
+                        self.ai.runtime_streaming_assistant_item_id = Some(id);
                         self.ai.status_hint = "正在生成回复…".into();
+                        if let Some(last) = self.ai.messages.last_mut()
+                            && last.role == AiRole::Assistant
+                        {
+                            finalize_live_reasoning_in_msg(last);
+                        }
                     }
                     _ => {}
                 },
-                EventMsg::ItemDelta { channel, delta, .. } => match channel {
+                EventMsg::ItemDelta {
+                    item_id,
+                    channel,
+                    delta,
+                    ..
+                } => match channel {
                     DeltaChannel::Reasoning => {
-                        if let Some(last) = self.ai.messages.last_mut() {
+                        if let Some(last) = self.ai.messages.last_mut()
+                            && last.role == AiRole::Assistant
+                        {
                             last.reasoning.push_str(&delta);
+                            if let Some(entry) = last.timeline.iter_mut().rev().find(|e| {
+                                matches!(
+                                    &e.kind,
+                                    AiTimelineKind::Reasoning { item_id: rid, .. } if *rid == item_id
+                                )
+                            }) {
+                                if let AiTimelineKind::Reasoning { text, live, .. } =
+                                    &mut entry.kind
+                                {
+                                    text.push_str(&delta);
+                                    *live = true;
+                                }
+                                if !entry.user_toggled {
+                                    entry.expanded = true;
+                                }
+                            } else {
+                                let round = last
+                                    .timeline
+                                    .iter()
+                                    .filter(|e| matches!(e.kind, AiTimelineKind::Reasoning { .. }))
+                                    .count()
+                                    + 1;
+                                last.timeline.push(AiTimelineEntry::new(
+                                    AiTimelineKind::Reasoning {
+                                        item_id,
+                                        round,
+                                        text: delta,
+                                        live: true,
+                                    },
+                                    true,
+                                ));
+                            }
                         }
+                        invalidate_last_card_height(&mut self.ai);
                     }
                     DeltaChannel::AssistantText => {
+                        self.ai.runtime_streaming_assistant_item_id = Some(item_id);
                         if suppress_live_prose {
                             self.ai.runtime_buffered_room_text.push_str(&delta);
                         } else if let Some(last) = self.ai.messages.last_mut() {
@@ -5632,17 +5996,69 @@ impl SheetApp {
                 },
                 EventMsg::ItemCompleted { item, .. } => match item {
                     AgentItem::Reasoning {
+                        id,
                         raw_content,
                         summary,
                         ..
                     } => {
+                        let completed_text = raw_content
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&summary);
                         if let Some(last) = self.ai.messages.last_mut()
-                            && last.reasoning.is_empty()
+                            && last.role == AiRole::Assistant
                         {
-                            last.reasoning = raw_content.unwrap_or(summary);
+                            if last.reasoning.is_empty() && !completed_text.is_empty() {
+                                last.reasoning = completed_text.to_owned();
+                            }
+                            if let Some(pos) = last.timeline.iter().rposition(|e| {
+                                matches!(
+                                    &e.kind,
+                                    AiTimelineKind::Reasoning { item_id, .. } if *item_id == id
+                                )
+                            }) {
+                                let should_remove = {
+                                    let entry = &mut last.timeline[pos];
+                                    if let AiTimelineKind::Reasoning { text, live, .. } =
+                                        &mut entry.kind
+                                    {
+                                        if text.is_empty() && !completed_text.is_empty() {
+                                            *text = completed_text.to_owned();
+                                        }
+                                        *live = false;
+                                        if !entry.user_toggled {
+                                            entry.expanded = false;
+                                        }
+                                        text.trim().is_empty()
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if should_remove {
+                                    last.timeline.remove(pos);
+                                }
+                            } else if !completed_text.is_empty() {
+                                let round = last
+                                    .timeline
+                                    .iter()
+                                    .filter(|e| matches!(e.kind, AiTimelineKind::Reasoning { .. }))
+                                    .count()
+                                    + 1;
+                                last.timeline.push(AiTimelineEntry::new(
+                                    AiTimelineKind::Reasoning {
+                                        item_id: id,
+                                        round,
+                                        text: completed_text.to_owned(),
+                                        live: false,
+                                    },
+                                    false,
+                                ));
+                            }
                         }
+                        invalidate_last_card_height(&mut self.ai);
                     }
-                    AgentItem::AssistantMessage { text, .. } => {
+                    AgentItem::AssistantMessage { id, text, .. } => {
+                        self.ai.runtime_streaming_assistant_item_id = Some(id);
                         if suppress_live_prose {
                             self.ai.runtime_buffered_room_text = text;
                         } else if let Some(last) = self.ai.messages.last_mut()
@@ -5652,30 +6068,48 @@ impl SheetApp {
                             last.content = text;
                         }
                     }
-                    AgentItem::ToolOutput {
-                        tool_name,
-                        ok,
-                        summary,
-                        is_denied,
-                        undo_ids,
-                        exported_files,
-                        ..
-                    } => {
-                        if tool_name == "run_python" {
+                    item @ AgentItem::ToolOutput { .. } => {
+                        let (tool_name_str, ok, summary_str, is_denied, undo_ids, exported_files) =
+                            match &item {
+                                AgentItem::ToolOutput {
+                                    tool_name,
+                                    ok,
+                                    summary,
+                                    is_denied,
+                                    undo_ids,
+                                    exported_files,
+                                    ..
+                                } => (
+                                    tool_name.as_str(),
+                                    *ok,
+                                    summary.as_str(),
+                                    *is_denied,
+                                    undo_ids.as_slice(),
+                                    exported_files.as_slice(),
+                                ),
+                                _ => unreachable!(),
+                            };
+                        if tool_name_str == "run_python" {
                             self.ai.runtime_sandbox_running = false;
                         }
                         if let Some(last) = self.ai.messages.last_mut() {
                             let line = if is_denied {
-                                format!("已拒绝：{summary}")
-                            } else if !summary.trim().is_empty() {
-                                summary
+                                format!("已拒绝：{summary_str}")
+                            } else if !summary_str.trim().is_empty() {
+                                summary_str.to_owned()
                             } else {
-                                format!("{} {}", tool_name, if ok { "完成" } else { "失败" })
+                                format!("{tool_name_str} {}", if ok { "完成" } else { "失败" })
                             };
                             last.tool_logs.push(line);
-                            push_unique_undo_ids(&mut last.undo_ids, &undo_ids);
-                            merge_exported_records(&mut last.exported_files, &exported_files);
+                            push_unique_undo_ids(&mut last.undo_ids, undo_ids);
+                            merge_exported_records(&mut last.exported_files, exported_files);
+                            apply_tool_output_to_timeline(
+                                last,
+                                &item,
+                                &self.ai.runtime_turn_calls,
+                            );
                         }
+                        invalidate_last_card_height(&mut self.ai);
                         self.ai.round = self.ai.round.saturating_add(1);
                         self.ai.status_hint = format!("第 {} 轮推理中…", self.ai.round);
                     }
@@ -5708,7 +6142,12 @@ impl SheetApp {
                     self.ai.deny_reason_draft.clear();
                     self.ai.status_hint = "正在等待你确认操作".into();
                 }
-                EventMsg::ApprovalResolved { decision, .. } => {
+                EventMsg::ApprovalResolved {
+                    call_id,
+                    tool_name,
+                    decision,
+                    ..
+                } => {
                     self.ai.pending_approval = None;
                     self.ai.confirmation_label = None;
                     self.ai.pending_python = None;
@@ -5719,13 +6158,71 @@ impl SheetApp {
                         .as_ref()
                         .map(|o| o.approval_store().len())
                         .unwrap_or(0);
-                    if matches!(decision, ApprovalDecision::Deny { .. }) {
+                    if let ApprovalDecision::Deny { reason } = decision {
                         self.ai.pending_preview = None;
                         self.ai.status_hint = "已拒绝本次操作，AI 正在调整方案…".into();
+                        if let Some(last) = self.ai.messages.last_mut()
+                            && last.role == AiRole::Assistant
+                        {
+                            if let Some(entry) = last.timeline.iter_mut().rev().find(|e| {
+                                matches!(
+                                    &e.kind,
+                                    AiTimelineKind::ToolCall { call_id: cid, .. } if cid == &call_id
+                                )
+                            }) && let AiTimelineKind::ToolCall { status, .. } = &mut entry.kind
+                            {
+                                *status = AiTimelineToolStatus::Denied;
+                            }
+                            let already_recorded = last.timeline.iter().any(|e| {
+                                matches!(
+                                    &e.kind,
+                                    AiTimelineKind::ApprovalDenied { call_id: cid, .. } if cid == &call_id
+                                )
+                            });
+                            if !already_recorded {
+                                last.timeline.push(AiTimelineEntry::new(
+                                    AiTimelineKind::ApprovalDenied {
+                                        call_id,
+                                        tool_name,
+                                        reason,
+                                    },
+                                    false,
+                                ));
+                            }
+                        }
+                        invalidate_last_card_height(&mut self.ai);
                     }
                 }
-                EventMsg::SteerApplied { .. } => {
+                EventMsg::SteerApplied {
+                    item_id,
+                    text,
+                    attachments,
+                    ..
+                } => {
+                    promote_streaming_assistant_note(&mut self.ai, suppress_live_prose);
                     self.ai.status_hint = "已接收补充指令，正在调整方案…".into();
+                    if let Some(last) = self.ai.messages.last_mut()
+                        && last.role == AiRole::Assistant
+                    {
+                        finalize_live_reasoning_in_msg(last);
+                        let exists = last.timeline.iter().any(|e| {
+                            matches!(
+                                &e.kind,
+                                AiTimelineKind::Steer { item_id: sid, .. } if *sid == item_id
+                            )
+                        });
+                        if !exists {
+                            last.timeline.push(AiTimelineEntry::new(
+                                AiTimelineKind::Steer {
+                                    item_id,
+                                    text,
+                                    attachments,
+                                },
+                                false,
+                            ));
+                        }
+                    }
+                    invalidate_last_card_height(&mut self.ai);
                 }
                 EventMsg::TurnDiffUpdated {
                     preview,
@@ -5741,6 +6238,7 @@ impl SheetApp {
                     }
                 }
                 EventMsg::SandboxProgress {
+                    call_id,
                     elapsed_ms,
                     cells_written,
                     images_inserted,
@@ -5750,8 +6248,8 @@ impl SheetApp {
                     ..
                 } => {
                     self.ai.runtime_sandbox_running = true;
-                    if !label.trim().is_empty() {
-                        self.ai.status_hint = label;
+                    let progress_text = if !label.trim().is_empty() {
+                        label
                     } else {
                         let snap = crate::ai_sandbox::SandboxProgressSnapshot {
                             elapsed_ms,
@@ -5760,27 +6258,83 @@ impl SheetApp {
                             files_exported,
                             host_calls,
                         };
-                        self.ai.status_hint = format_sandbox_progress(&snap);
+                        format_sandbox_progress(&snap)
+                    };
+                    self.ai.status_hint = progress_text.clone();
+                    if let Some(last) = self.ai.messages.last_mut()
+                        && last.role == AiRole::Assistant
+                    {
+                        let target_idx = last
+                            .timeline
+                            .iter()
+                            .rposition(|e| {
+                                matches!(
+                                    &e.kind,
+                                    AiTimelineKind::ToolCall { call_id: cid, .. } if !call_id.is_empty() && cid == &call_id
+                                )
+                            })
+                            .or_else(|| {
+                                last.timeline.iter().rposition(|e| {
+                                    matches!(
+                                        &e.kind,
+                                        AiTimelineKind::ToolCall {
+                                            tool_name,
+                                            status: AiTimelineToolStatus::Running,
+                                            ..
+                                        } if tool_name == "run_python"
+                                    )
+                                })
+                            });
+                        if let Some(ti) = target_idx
+                            && let AiTimelineKind::ToolCall {
+                                duration_ms,
+                                live_progress,
+                                ..
+                            } = &mut last.timeline[ti].kind
+                        {
+                            *duration_ms = elapsed_ms;
+                            *live_progress = Some(progress_text);
+                        }
                     }
+                    invalidate_last_card_height(&mut self.ai);
                 }
                 EventMsg::Compacted {
                     mode,
+                    before_items,
+                    after_items,
                     before_tokens,
                     after_tokens,
                     summary_preview,
                     ..
                 } => {
-                    let mode_lbl = match mode {
-                        CompactionMode::RemoteResponses => "远端压缩",
-                        CompactionMode::LocalLlm => "语义摘要",
-                        CompactionMode::DeterministicFallback => "结构折叠",
-                    };
+                    promote_streaming_assistant_note(&mut self.ai, suppress_live_prose);
+                    let mode_lbl = compaction_mode_label(mode);
                     self.ai.last_compaction_notice = Some(format!(
                         "上下文已压缩（{mode_lbl}：{before_tokens} -> {after_tokens} tokens）"
                     ));
-                    self.ai.status_hint = summary_preview
+                    let clean_preview = summary_preview
                         .filter(|s| !s.trim().is_empty())
+                        .map(|s| truncate_timeline_text(s.trim(), 1_200));
+                    self.ai.status_hint = clean_preview
+                        .clone()
                         .unwrap_or_else(|| "已完成上下文压缩".into());
+                    if let Some(last) = self.ai.messages.last_mut()
+                        && last.role == AiRole::Assistant
+                    {
+                        finalize_live_reasoning_in_msg(last);
+                        last.timeline.push(AiTimelineEntry::new(
+                            AiTimelineKind::Compacted {
+                                mode_label: mode_lbl.to_owned(),
+                                before_items,
+                                after_items,
+                                before_tokens,
+                                after_tokens,
+                                summary_preview: clean_preview,
+                            },
+                            false,
+                        ));
+                    }
+                    invalidate_last_card_height(&mut self.ai);
                 }
                 EventMsg::TokenUsageUpdated { usage, .. } => {
                     self.ai.token_usage = usage;
@@ -5819,6 +6373,7 @@ impl SheetApp {
                     self.ai.busy = false;
                     self.ai.runtime_sandbox_running = false;
                     self.ai.runtime_active_turn_id = None;
+                    self.ai.runtime_streaming_assistant_item_id = None;
                     self.ai.runtime_turn_view = None;
                     self.ai.runtime_turn_reads.clear();
                     self.ai.pending_approval = None;
@@ -5835,6 +6390,18 @@ impl SheetApp {
                         .unwrap_or(0);
                     let buffered = std::mem::take(&mut self.ai.runtime_buffered_room_text);
                     if let Some(last) = self.ai.messages.last_mut() {
+                        finalize_live_reasoning_in_msg(last);
+                        for entry in &mut last.timeline {
+                            if let AiTimelineKind::ToolCall { status: st, .. } = &mut entry.kind
+                                && *st == AiTimelineToolStatus::Running
+                            {
+                                *st = if matches!(status, TurnEndStatus::Completed) {
+                                    AiTimelineToolStatus::Ok
+                                } else {
+                                    AiTimelineToolStatus::Error
+                                };
+                            }
+                        }
                         push_unique_undo_ids(&mut last.undo_ids, &undo_ids);
                         merge_exported_records(&mut last.exported_files, &exported_files);
                         match &status {
@@ -5884,6 +6451,7 @@ impl SheetApp {
                             }
                         }
                     }
+                    invalidate_last_card_height(&mut self.ai);
                     self.ai.rollouts_scanned_doc = None;
                     self.refresh_ai_rollouts();
                 }
@@ -6147,6 +6715,7 @@ mod tests {
                     reasoning: String::new(),
                     reasoning_open: false,
                     tool_logs: Vec::new(),
+                    timeline: Vec::new(),
                     error: None,
                     undo_ids: Vec::new(),
                     exported_files: Vec::new(),

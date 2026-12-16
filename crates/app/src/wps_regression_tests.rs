@@ -3993,6 +3993,7 @@ fn comments_phase2_ai_agent_inspect_and_manage_comments_with_confirmation_and_un
         reasoning: String::new(),
         reasoning_open: false,
         tool_logs: Vec::new(),
+        timeline: Vec::new(),
         error: None,
         undo_ids: Vec::new(),
         exported_files: Vec::new(),

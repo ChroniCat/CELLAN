@@ -2557,3 +2557,399 @@ fn codex_internalized_slice_batching_and_rollout_resume_e2e() {
         "刚才共分 5 批写入了 10 行。"
     );
 }
+
+#[test]
+fn codex_reasoning_effort_and_interleaved_timeline_e2e() {
+    use crate::ai_runtime::protocol::{ApprovalDecision, ReasoningEffort, WireApi};
+
+    let mut chat = Conversation::new();
+    chat.app.ai.cfg.wire_api = WireApi::Responses;
+    chat.app.ai.cfg.reasoning_effort = Some(ReasoningEffort::High);
+    chat.app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+    chat.app.ai.cfg.confirm_blank_writes = true;
+    chat.app.ai.cfg.enable_rollout = true;
+
+    chat.app
+        .start_ai_prompt("先用 Python 验算 12+30，再加载核销技能并写表".into());
+
+    // Round 1: Verify Responses API payload carries `reasoning: {effort: "high", summary: "auto"}`
+    // and `include: ["reasoning.encrypted_content"]`, then stream reasoning + note + `run_python`.
+    let (stream1, path1, req1) = chat.request_no_auto_confirm();
+    assert_eq!(path1, "/v1/responses");
+    assert_eq!(req1["reasoning"]["effort"], "high", "{req1}");
+    assert_eq!(req1["reasoning"]["summary"], "auto", "{req1}");
+    assert!(
+        req1["include"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == "reasoning.encrypted_content")),
+        "high reasoning effort must request encrypted_content: {req1}"
+    );
+
+    let py_args = json!({
+        "summary": "计算 12+30",
+        "allow_workbook_writes": false,
+        "code": "total = 12 + 30\nprint('SUM=', total)\ntotal"
+    })
+    .to_string();
+    respond_responses_sse(
+        stream1,
+        &[
+            (
+                "response.created",
+                json!({"type": "response.created", "response": {"id": "resp_tl_1"}}),
+            ),
+            (
+                "response.reasoning_summary_text.delta",
+                json!({"type": "response.reasoning_summary_text.delta", "delta": "第一轮思考：先在沙箱运行 Python 验算 12+30。"}),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "type": "reasoning",
+                        "id": "rs_tl_1",
+                        "summary": [{"type": "summary_text", "text": "第一轮思考：先在沙箱运行 Python 验算 12+30。"}],
+                        "encrypted_content": "enc_tl_r1"
+                    }
+                }),
+            ),
+            (
+                "response.output_text.delta",
+                json!({"type": "response.output_text.delta", "delta": "我先运行 Python 沙箱核算结果。"}),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 1,
+                    "item": {
+                        "type": "function_call",
+                        "id": "fc_tl_py",
+                        "call_id": "call_tl_py",
+                        "name": "run_python",
+                        "arguments": py_args
+                    }
+                }),
+            ),
+            (
+                "response.completed",
+                json!({"type": "response.completed", "response": {"id": "resp_tl_1"}}),
+            ),
+        ],
+    );
+
+    chat.poll_until(|app| app.ai.pending_approval.is_some());
+    assert_eq!(
+        chat.app.ai.pending_approval.as_ref().unwrap().tool_name,
+        "run_python"
+    );
+    // Approve `run_python` and queue a mid-turn steer right after.
+    chat.app
+        .resolve_ai_approval(ApprovalDecision::Approve, &chat.ctx);
+    chat.app
+        .steer_ai_turn("加载账表核销技能后再决定写入位置".into());
+
+    // Round 2: Model sees Python stdout (`SUM= 42`) + Steer, then calls `load_skill` + `set_cells`.
+    let (stream2, path2, req2) = chat.request_no_auto_confirm();
+    assert_eq!(path2, "/v1/responses");
+    let req2_str = req2.to_string();
+    assert!(req2_str.contains("SUM= 42"), "missing python stdout in req2: {req2_str}");
+    assert!(
+        req2_str.contains("加载账表核销技能后再决定写入位置"),
+        "missing steer text in req2: {req2_str}"
+    );
+
+    let skill_args = json!({"skill_id": "ledger_reconcile"}).to_string();
+    let set_args = json!({"edits": [{"cell": "A1", "value": 42}]}).to_string();
+    respond_responses_sse(
+        stream2,
+        &[
+            (
+                "response.created",
+                json!({"type": "response.created", "response": {"id": "resp_tl_2"}}),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "type": "function_call",
+                        "id": "fc_tl_skill",
+                        "call_id": "call_tl_skill",
+                        "name": "load_skill",
+                        "arguments": skill_args
+                    }
+                }),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 1,
+                    "item": {
+                        "type": "function_call",
+                        "id": "fc_tl_deny",
+                        "call_id": "call_tl_deny",
+                        "name": "set_cells",
+                        "arguments": set_args
+                    }
+                }),
+            ),
+            (
+                "response.completed",
+                json!({"type": "response.completed", "response": {"id": "resp_tl_2"}}),
+            ),
+        ],
+    );
+
+    // `load_skill` auto-runs (read-only); `set_cells` pauses for approval -> Deny with reason!
+    chat.poll_until(|app| app.ai.pending_approval.is_some());
+    assert_eq!(
+        chat.app.ai.pending_approval.as_ref().unwrap().tool_name,
+        "set_cells"
+    );
+    chat.app.resolve_ai_approval(
+        ApprovalDecision::Deny {
+            reason: "不要写入 A1，只汇报计算结果".into(),
+        },
+        &chat.ctx,
+    );
+    assert!(chat.app.ai.busy, "denying approval must keep turn active");
+
+    // Round 3: Trigger reactive context overflow -> `/v1/responses/compact` -> `Compacted` node!
+    let (mut stream3, path3, req3) = chat.request_no_auto_confirm();
+    assert_eq!(path3, "/v1/responses");
+    assert!(
+        req3.to_string().contains("不要写入 A1，只汇报计算结果"),
+        "denial reason must be fed back to model: {req3}"
+    );
+    let overflow_body = r#"{"error":{"message":"maximum context length exceeded"}}"#;
+    write!(
+        stream3,
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        overflow_body.len(),
+        overflow_body
+    )
+    .unwrap();
+
+    let (mut compact_stream, compact_path, _compact_req) = chat.request_no_auto_confirm();
+    assert_eq!(compact_path, "/v1/responses/compact");
+    let compact_payload = json!({
+        "id": "resp_tl_cmp",
+        "object": "response.compaction",
+        "output": [
+            {
+                "type": "compaction",
+                "summary": "已压缩前期计算与拒绝反馈上下文，保留结果 42",
+                "encrypted_content": "cmp_enc_tl_1"
+            }
+        ],
+        "usage": {
+            "input_tokens": 900,
+            "output_tokens": 60,
+            "total_tokens": 960
+        }
+    })
+    .to_string();
+    write!(
+        compact_stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        compact_payload.len(),
+        compact_payload
+    )
+    .unwrap();
+
+    // Round 4: Post-compaction retry streams Round 2 reasoning + final answer.
+    let (stream4, path4, req4) = chat.request_no_auto_confirm();
+    assert_eq!(path4, "/v1/responses");
+    assert_eq!(req4["reasoning"]["effort"], "high", "{req4}");
+    respond_responses_sse(
+        stream4,
+        &[
+            (
+                "response.created",
+                json!({"type": "response.created", "response": {"id": "resp_tl_4"}}),
+            ),
+            (
+                "response.reasoning_summary_text.delta",
+                json!({"type": "response.reasoning_summary_text.delta", "delta": "第二轮思考：已遵守拒绝反馈，仅回报 12+30=42。"}),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "type": "reasoning",
+                        "id": "rs_tl_2",
+                        "summary": [{"type": "summary_text", "text": "第二轮思考：已遵守拒绝反馈，仅回报 12+30=42。"}],
+                        "encrypted_content": "enc_tl_r2"
+                    }
+                }),
+            ),
+            (
+                "response.output_text.delta",
+                json!({"type": "response.output_text.delta", "delta": "验算结果 12 + 30 = 42，已按要求未写入 A1。"}),
+            ),
+            (
+                "response.completed",
+                json!({"type": "response.completed", "response": {"id": "resp_tl_4"}}),
+            ),
+        ],
+    );
+
+    chat.poll_until(|app| !app.ai.busy);
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Empty);
+
+    let last = chat.app.ai.messages.last().expect("assistant message");
+    assert!(last.error.is_none(), "unexpected error: {:?}", last.error);
+    assert_eq!(last.content, "验算结果 12 + 30 = 42，已按要求未写入 A1。");
+
+    let tl = &last.timeline;
+    let idx_r1 = tl
+        .iter()
+        .position(|e| {
+            !e.expanded
+                && matches!(
+                    &e.kind,
+                    AiTimelineKind::Reasoning {
+                        round: 1,
+                        live: false,
+                        text,
+                        ..
+                    } if text.contains("第一轮思考")
+                )
+        })
+        .unwrap_or_else(|| panic!("missing auto-collapsed Reasoning round 1: {tl:#?}"));
+    let idx_note = tl
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::AssistantNote { text, .. } if text.contains("先运行 Python 沙箱")
+            )
+        })
+        .unwrap_or_else(|| panic!("missing AssistantNote: {tl:#?}"));
+    let idx_py = tl
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::ToolCall {
+                    tool_name,
+                    status: AiTimelineToolStatus::Ok,
+                    python_code: Some(code),
+                    output_detail,
+                    ..
+                } if tool_name == "run_python"
+                    && code.contains("total = 12 + 30")
+                    && output_detail.contains("SUM= 42")
+            )
+        })
+        .unwrap_or_else(|| panic!("missing completed run_python ToolCall: {tl:#?}"));
+    let idx_steer = tl
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::Steer { text, .. } if text.contains("加载账表核销技能后再决定写入位置")
+            )
+        })
+        .unwrap_or_else(|| panic!("missing Steer node: {tl:#?}"));
+    let idx_skill = tl
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::SkillLoaded {
+                    skill_id,
+                    skill_name,
+                    ..
+                } if skill_id == "ledger_reconcile" && !skill_name.is_empty()
+            )
+        })
+        .unwrap_or_else(|| panic!("missing SkillLoaded node: {tl:#?}"));
+    let idx_denied = tl
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::ApprovalDenied {
+                    tool_name,
+                    reason,
+                    ..
+                } if tool_name == "set_cells" && reason.contains("不要写入 A1")
+            )
+        })
+        .unwrap_or_else(|| panic!("missing ApprovalDenied node: {tl:#?}"));
+    let idx_compact = tl
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::Compacted {
+                    mode_label,
+                    summary_preview: Some(prev),
+                    ..
+                } if mode_label == "远端压缩" && prev.contains("已压缩前期计算与拒绝反馈上下文")
+            )
+        })
+        .unwrap_or_else(|| panic!("missing Compacted node: {tl:#?}"));
+    let idx_r2 = tl
+        .iter()
+        .position(|e| {
+            !e.expanded
+                && matches!(
+                    &e.kind,
+                    AiTimelineKind::Reasoning {
+                        round: 2,
+                        live: false,
+                        text,
+                        ..
+                    } if text.contains("第二轮思考")
+                )
+        })
+        .unwrap_or_else(|| panic!("missing auto-collapsed Reasoning round 2: {tl:#?}"));
+
+    assert!(
+        idx_r1 < idx_note
+            && idx_note < idx_py
+            && idx_py < idx_steer
+            && idx_steer < idx_skill
+            && idx_skill < idx_denied
+            && idx_denied < idx_compact
+            && idx_compact < idx_r2,
+        "timeline nodes out of chronological order: r1={idx_r1}, note={idx_note}, py={idx_py}, steer={idx_steer}, skill={idx_skill}, denied={idx_denied}, compact={idx_compact}, r2={idx_r2}\n{tl:#?}"
+    );
+
+    // Rollout resume reconstructs final answer and post-compaction timeline nodes cleanly.
+    let rollouts = chat.app.list_ai_rollouts();
+    assert!(!rollouts.is_empty(), "expected persisted rollout file");
+    chat.app.new_ai_chat();
+    chat.app.resume_ai_rollout(&rollouts[0]).unwrap();
+    let resumed_assistant = chat
+        .app
+        .ai
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == AiRole::Assistant)
+        .expect("resumed assistant message");
+    assert_eq!(
+        resumed_assistant.content,
+        "验算结果 12 + 30 = 42，已按要求未写入 A1。"
+    );
+    assert!(
+        resumed_assistant.timeline.iter().any(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::Reasoning { text, live: false, .. } if text.contains("第二轮思考")
+            )
+        }),
+        "resumed timeline should restore Reasoning item: {:#?}",
+        resumed_assistant.timeline
+    );
+}

@@ -532,6 +532,7 @@ fn python_late_exports_and_large_results_keep_original_receipt() {
         reasoning: String::new(),
         reasoning_open: false,
         tool_logs: Vec::new(),
+        timeline: Vec::new(),
         error: None,
         undo_ids: Vec::new(),
         exported_files: Vec::new(),

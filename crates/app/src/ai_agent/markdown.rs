@@ -3809,6 +3809,7 @@ let x = 1;\n\
             reasoning: String::new(),
             reasoning_open: false,
             tool_logs: Vec::new(),
+            timeline: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
             exported_files: Vec::new(),
