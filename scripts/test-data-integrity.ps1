@@ -421,7 +421,13 @@ try {
         "formula::deps::tests::open_cached_plan_reuses_cache_for_curly_quote_identifiers_instead_of_full_recalc",
         "refs::cell_shift_tests::shift_preserves_curly_quote_and_question_mark_identifiers",
         "undo::array_edit_tests::data_table_undo_redo_preserves_peer_arrays_on_collab_conflict_and_sheet_mismatch",
-        "undo::array_edit_tests::multisheet_cow_batch_surviving_live_sheet_notes_replay_after_promotion_and_sheet_delete")
+        "undo::array_edit_tests::multisheet_cow_batch_surviving_live_sheet_notes_replay_after_promotion_and_sheet_delete",
+        "sync::tests::gen9_media_channel_binary_codec_json_fallback_and_validation_bounds",
+        "pic::tests::valid_media_part_rejects_traversal_and_control_chars",
+        "pic::tests::media_zip_source_batches_plain_and_encrypted_ole_with_bounds",
+        "cell_shift_patch::overlay::pivot_overlay_tests::gen9_lightweight_media_manifest_handles_1024_pics_over_24mb_dispimg_and_save_guard",
+        "cell_shift_patch::overlay::pivot_overlay_tests::gen9_deferred_overlay_shared_drive_zero_dirty_and_hydrate_manifest_flow",
+        "cell_shift_patch::overlay::pivot_overlay_tests::gen9_manifest_finalization_is_idempotent_and_never_resurrects_oversized_in_memory_part")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",
@@ -1434,7 +1440,27 @@ try {
         "net::integrity_tests::host_periodic_lease_loop_evicts_expired_snapshot_cache_entries",
         "small_dialogs::what_if_formula::tests::async_consolidate_scenario_and_data_table_respect_cell_editing_and_sheet_switch_guards",
         "validation::tests::local_subtotal_validation_refreshes_on_row_hide_and_cell_fn_tracks_workbook",
-        "print_studio::tests::parked_tab_png_export_error_attaches_notice_to_owning_tab_only")
+        "print_studio::tests::parked_tab_png_export_error_attaches_notice_to_owning_tab_only",
+        "collab_media::tests::bounded_lru_respects_bytes_and_entry_caps_and_mru_order",
+        "collab_media::tests::disk_cache_is_test_env_isolated_verifies_sha_and_evicts_lru",
+        "collab_media::tests::host_catalog_enforces_whitelist_and_rate_limit",
+        "collab_media::tests::host_seeder_batches_same_archive_parts_into_single_read",
+        "collab_media::tests::reassembler_verifies_sha_order_bounds_and_conn_gen_fencing",
+        "collab_media::tests::scheduler_prioritizes_viewport_dedups_digests_and_fences_conn_gen",
+        "collab_media::tests::scheduler_expires_stalled_in_flight_requests_with_retry_and_permanent_fail",
+        "net::cell_shift::shift_journal_tests::prepared_overlay_concurrent_waiters_share_hydrated_media_manifest_without_none_race",
+        "collaboration::collab_media_room_tests::collab_media_660_pictures_over_24mb_remote_invite_sync_and_save_as",
+        "collaboration::collab_media_room_tests::collab_media_shared_drive_zero_transfer_and_incremental_new_picture_pull",
+        "collaboration::collab_media_room_tests::collab_media_shared_drive_rev2_same_name_part_refreshes_stale_rev1_guest",
+        "collaboration::collab_media_room_tests::collab_media_viewport_first_priority_and_img_cache_never_poisoned_while_loading",
+        "collaboration::collab_media_room_tests::collab_media_hash_dedup_and_test_env_disk_cache_hit_on_reconnect",
+        "collaboration::collab_media_room_tests::collab_media_live_edits_converge_under_heavy_media_transfer_and_pivot_sync_zero_ui_io",
+        "collaboration::collab_media_room_tests::collab_media_save_as_completeness_guard_and_failover_strip_guard",
+        "collaboration::collab_media_room_tests::collab_media_host_security_whitelist_and_rate_limit_over_tcp",
+        "collaboration::collab_media_room_tests::collab_media_m9_lifecycle_cancel_stale_conn_gen_parked_backfill_and_zero_leaks",
+        "collaboration::collab_media_room_tests::collab_media_gen9_gen8_interop_and_gen7_reject",
+        "collaboration::collab_media_room_tests::collab_media_dispimg_cell_images_backfill_and_shared_drive_zero_transfer",
+        "collaboration::collab_media_room_tests::collab_media_dispimg_viewport_invalidation_notice_isolation_and_failed_save_guard")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

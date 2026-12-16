@@ -273,10 +273,56 @@ fn encode_legacy_overlay_part(
     Some(sheetcore::wire::prepare_payload(&line, true))
 }
 
+/// Asynchronous host-side media digest index completion latch for zero-I/O seeded overlays.
+pub(super) struct PendingMediaIndex {
+    done: Mutex<Option<BTreeMap<String, sheetcore::pic::MediaDigest>>>,
+    cvar: std::sync::Condvar,
+}
+
+impl PendingMediaIndex {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(None),
+            cvar: std::sync::Condvar::new(),
+        })
+    }
+
+    pub(super) fn resolve(&self, digests: BTreeMap<String, sheetcore::pic::MediaDigest>) {
+        let mut g = lock_unpoison(&self.done);
+        if g.is_none() {
+            *g = Some(digests);
+            self.cvar.notify_all();
+        }
+    }
+
+    pub(super) fn wait_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Option<BTreeMap<String, sheetcore::pic::MediaDigest>> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut g = lock_unpoison(&self.done);
+        loop {
+            if let Some(digests) = g.as_ref() {
+                return Some(digests.clone());
+            }
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let (next, _) = self
+                .cvar
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+        }
+    }
+}
+
 pub(super) struct PreparedOverlayIntro {
     pub(super) key: OverlayCacheKey,
     pub(super) has_cell_images: bool,
     pub(super) legacy_v190_err: Option<&'static str>,
+    pending_media_index: Option<Arc<PendingMediaIndex>>,
     body: Mutex<PreparedOverlayBody>,
     #[cfg(test)]
     encode_calls: AtomicU64,
@@ -286,12 +332,21 @@ pub(super) struct PreparedOverlayIntro {
 
 impl PreparedOverlayIntro {
     pub(super) fn from_overlay(key: OverlayCacheKey, overlay: CellShiftOverlay) -> Self {
+        Self::from_overlay_with_media_index(key, overlay, None)
+    }
+
+    pub(super) fn from_overlay_with_media_index(
+        key: OverlayCacheKey,
+        overlay: CellShiftOverlay,
+        pending_media_index: Option<Arc<PendingMediaIndex>>,
+    ) -> Self {
         let has_cell_images = overlay.has_cell_images();
         let legacy_v190_err = overlay.check_legacy_v190_compatibility().err();
         Self {
             key,
             has_cell_images,
             legacy_v190_err,
+            pending_media_index,
             body: Mutex::new(PreparedOverlayBody::Pending(Box::new(overlay))),
             #[cfg(test)]
             encode_calls: AtomicU64::new(0),
@@ -304,103 +359,132 @@ impl PreparedOverlayIntro {
         &self,
         use_compact_v8: bool,
     ) -> Option<Arc<[Arc<sheetcore::wire::PreparedPayload>]>> {
-        let mut guard = lock_unpoison(&self.body);
-        if let PreparedOverlayBody::Encoded(parts_opt) = &mut *guard {
-            let parts = parts_opt.as_mut()?;
-            if use_compact_v8 {
-                return Some(Arc::clone(&parts.compact_v8));
-            }
-            if let Some(legacy) = &parts.legacy_hex {
-                return Some(Arc::clone(legacy));
-            }
-            #[cfg(test)]
-            self.legacy_encode_calls.fetch_add(1, Ordering::AcqRel);
-            let mut legacy_frames = Vec::with_capacity(parts.compact_v8.len());
-            let mut total_raw_bytes = 0usize;
-            for frame in parts.compact_v8.iter() {
-                let raw_compact = frame.decode_compact_bytes()?;
-                let Msg::CellShiftOverlayPart {
-                    seq,
-                    index,
-                    last,
-                    raw_data,
-                    ..
-                } = sheetcore::sync::decode_msg_compact(&raw_compact)?
-                else {
-                    return None;
-                };
-                total_raw_bytes = total_raw_bytes.saturating_add(raw_data.len());
-                legacy_frames.push(encode_legacy_overlay_part(seq, index, last, &raw_data)?);
-            }
-            if total_raw_bytes >= 256 * 1024 {
-                crate::recalc_sched::collect_current_thread_heap();
-            }
-            let legacy = Arc::<[Arc<sheetcore::wire::PreparedPayload>]>::from(legacy_frames);
-            parts.legacy_hex = Some(Arc::clone(&legacy));
-            return Some(legacy);
-        }
-        let prev = std::mem::replace(&mut *guard, PreparedOverlayBody::Encoded(None));
-        let PreparedOverlayBody::Pending(overlay) = prev else {
-            return None;
-        };
-        #[cfg(test)]
-        self.encode_calls.fetch_add(1, Ordering::AcqRel);
-        let encoded = (|| {
-            let bytes = serde_json::to_vec(&*overlay).ok()?;
-            let byte_len = bytes.len();
-            let chunks = bytes.chunks(sheetcore::sync::MAX_COMPACT_OVERLAY_PART_BYTES);
-            let parts = chunks.len();
-            if parts > 4096 {
-                return None;
-            }
-            let mut compact_frames = Vec::with_capacity(parts);
-            let mut legacy_frames = (!use_compact_v8).then(|| Vec::with_capacity(parts));
-            #[cfg(test)]
-            if !use_compact_v8 {
+        loop {
+            let mut guard = lock_unpoison(&self.body);
+            if let PreparedOverlayBody::Encoded(parts_opt) = &mut *guard {
+                let parts = parts_opt.as_mut()?;
+                if use_compact_v8 {
+                    return Some(Arc::clone(&parts.compact_v8));
+                }
+                if let Some(legacy) = &parts.legacy_hex {
+                    return Some(Arc::clone(legacy));
+                }
+                #[cfg(test)]
                 self.legacy_encode_calls.fetch_add(1, Ordering::AcqRel);
+                let mut legacy_frames = Vec::with_capacity(parts.compact_v8.len());
+                let mut total_raw_bytes = 0usize;
+                for frame in parts.compact_v8.iter() {
+                    let raw_compact = frame.decode_compact_bytes()?;
+                    let Msg::CellShiftOverlayPart {
+                        seq,
+                        index,
+                        last,
+                        raw_data,
+                        ..
+                    } = sheetcore::sync::decode_msg_compact(&raw_compact)?
+                    else {
+                        return None;
+                    };
+                    total_raw_bytes = total_raw_bytes.saturating_add(raw_data.len());
+                    legacy_frames.push(encode_legacy_overlay_part(seq, index, last, &raw_data)?);
+                }
+                if total_raw_bytes >= 256 * 1024 {
+                    crate::recalc_sched::collect_current_thread_heap();
+                }
+                let legacy = Arc::<[Arc<sheetcore::wire::PreparedPayload>]>::from(legacy_frames);
+                parts.legacy_hex = Some(Arc::clone(&legacy));
+                return Some(legacy);
             }
-            for (n, buf) in chunks.enumerate() {
-                let index = n as u32;
-                let last = n + 1 == parts;
-                let raw_compact = sheetcore::sync::encode_overlay_part_compact(
-                    self.key.coord_ack_seq,
-                    index,
-                    last,
-                    buf,
-                );
-                compact_frames.push(sheetcore::wire::prepare_compact_payload_with_codec(
-                    raw_compact,
-                    sheetcore::wire::WireCompression::Lz4,
-                ));
-                if let Some(legacy) = legacy_frames.as_mut() {
-                    legacy.push(encode_legacy_overlay_part(
+            let needs_media_wait = match &*guard {
+                PreparedOverlayBody::Pending(overlay) => overlay.has_unresolved_media_manifest(),
+                PreparedOverlayBody::Encoded(_) => unreachable!(),
+            };
+            let mut awaited_digests: Option<BTreeMap<String, sheetcore::pic::MediaDigest>> = None;
+            if needs_media_wait && let Some(pending_idx) = &self.pending_media_index {
+                let pending_idx = Arc::clone(pending_idx);
+                // Release `self.body` WITHOUT mutating it so concurrent joiners also wait
+                // on `pending_idx` or reuse the encoded cache instead of seeing `Encoded(None)`.
+                drop(guard);
+                let digests = pending_idx
+                    .wait_timeout(Duration::from_secs(15))
+                    .unwrap_or_default();
+                guard = lock_unpoison(&self.body);
+                if matches!(&*guard, PreparedOverlayBody::Encoded(_)) {
+                    drop(guard);
+                    continue;
+                }
+                awaited_digests = Some(digests);
+            }
+            let prev = std::mem::replace(&mut *guard, PreparedOverlayBody::Encoded(None));
+            let PreparedOverlayBody::Pending(mut overlay) = prev else {
+                return None;
+            };
+            if overlay.has_unresolved_media_manifest() {
+                if let Some(digests) = awaited_digests {
+                    overlay.hydrate_media_manifest(&digests, true);
+                } else {
+                    overlay.hydrate_media_manifest(&BTreeMap::new(), true);
+                }
+            }
+            #[cfg(test)]
+            self.encode_calls.fetch_add(1, Ordering::AcqRel);
+            let encoded = (|| {
+                let bytes = serde_json::to_vec(&*overlay).ok()?;
+                let byte_len = bytes.len();
+                let chunks = bytes.chunks(sheetcore::sync::MAX_COMPACT_OVERLAY_PART_BYTES);
+                let parts = chunks.len();
+                if parts > 4096 {
+                    return None;
+                }
+                let mut compact_frames = Vec::with_capacity(parts);
+                let mut legacy_frames = (!use_compact_v8).then(|| Vec::with_capacity(parts));
+                #[cfg(test)]
+                if !use_compact_v8 {
+                    self.legacy_encode_calls.fetch_add(1, Ordering::AcqRel);
+                }
+                for (n, buf) in chunks.enumerate() {
+                    let index = n as u32;
+                    let last = n + 1 == parts;
+                    let raw_compact = sheetcore::sync::encode_overlay_part_compact(
                         self.key.coord_ack_seq,
                         index,
                         last,
                         buf,
-                    )?);
+                    );
+                    compact_frames.push(sheetcore::wire::prepare_compact_payload_with_codec(
+                        raw_compact,
+                        sheetcore::wire::WireCompression::Lz4,
+                    ));
+                    if let Some(legacy) = legacy_frames.as_mut() {
+                        legacy.push(encode_legacy_overlay_part(
+                            self.key.coord_ack_seq,
+                            index,
+                            last,
+                            buf,
+                        )?);
+                    }
                 }
-            }
-            drop(bytes);
-            drop(overlay);
-            if byte_len >= 256 * 1024 {
-                crate::recalc_sched::collect_current_thread_heap();
-            }
-            Some(EncodedOverlayParts {
-                compact_v8: Arc::<[Arc<sheetcore::wire::PreparedPayload>]>::from(compact_frames),
-                legacy_hex: legacy_frames
-                    .map(Arc::<[Arc<sheetcore::wire::PreparedPayload>]>::from),
-            })
-        })();
-        let result = encoded.as_ref().and_then(|parts| {
-            if use_compact_v8 {
-                Some(Arc::clone(&parts.compact_v8))
-            } else {
-                parts.legacy_hex.as_ref().map(Arc::clone)
-            }
-        });
-        *guard = PreparedOverlayBody::Encoded(encoded);
-        result
+                drop(bytes);
+                drop(overlay);
+                if byte_len >= 256 * 1024 {
+                    crate::recalc_sched::collect_current_thread_heap();
+                }
+                Some(EncodedOverlayParts {
+                    compact_v8: Arc::<[Arc<sheetcore::wire::PreparedPayload>]>::from(compact_frames),
+                    legacy_hex: legacy_frames
+                        .map(Arc::<[Arc<sheetcore::wire::PreparedPayload>]>::from),
+                })
+            })();
+            let result = encoded.as_ref().and_then(|parts| {
+                if use_compact_v8 {
+                    Some(Arc::clone(&parts.compact_v8))
+                } else {
+                    parts.legacy_hex.as_ref().map(Arc::clone)
+                }
+            });
+            *guard = PreparedOverlayBody::Encoded(encoded);
+            return result;
+        }
     }
 
     #[cfg(test)]
@@ -461,6 +545,8 @@ impl InFlightOverlayCapture {
 pub(super) struct OverlayCacheState {
     cached: Option<Arc<PreparedOverlayIntro>>,
     in_flight: Option<Arc<InFlightOverlayCapture>>,
+    legacy_cached: Option<Arc<PreparedOverlayIntro>>,
+    legacy_in_flight: Option<Arc<InFlightOverlayCapture>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1523,7 +1609,11 @@ impl CellShiftHost {
         {
             let mut cache = lock_unpoison(&self.overlay_cache);
             cache.cached = None;
+            cache.legacy_cached = None;
             if let Some(flight) = cache.in_flight.take() {
+                flight.resolve(Err("宿主已关闭".into()));
+            }
+            if let Some(flight) = cache.legacy_in_flight.take() {
                 flight.resolve(Err("宿主已关闭".into()));
             }
         }
@@ -1544,6 +1634,28 @@ impl CellShiftHost {
         overlay: CellShiftOverlay,
         workbook: &sheetcore::Workbook,
     ) {
+        self.store_seeded_overlay_with_media(
+            overlay_rev,
+            save_gen,
+            overlay_tag,
+            overlay,
+            None,
+            None,
+            workbook,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn store_seeded_overlay_with_media(
+        &self,
+        overlay_rev: u64,
+        save_gen: u64,
+        overlay_tag: u64,
+        overlay: CellShiftOverlay,
+        pending_media_index: Option<Arc<PendingMediaIndex>>,
+        legacy_overlay: Option<CellShiftOverlay>,
+        workbook: &sheetcore::Workbook,
+    ) {
         let fp = workbook_overlay_fingerprint(workbook, workbook.calc_manual);
         let uncacheable = fp.is_none();
         self.app_overlay_uncacheable
@@ -1553,7 +1665,11 @@ impl CellShiftHost {
             self.cached_overlay_tag.store(0, Ordering::Release);
             let mut cache = lock_unpoison(&self.overlay_cache);
             cache.cached = None;
+            cache.legacy_cached = None;
             if let Some(flight) = cache.in_flight.take() {
+                flight.resolve(Err("房间持续更新，请稍后重试".into()));
+            }
+            if let Some(flight) = cache.legacy_in_flight.take() {
                 flight.resolve(Err("房间持续更新，请稍后重试".into()));
             }
             return;
@@ -1566,11 +1682,21 @@ impl CellShiftHost {
             app_overlay_rev,
             coord_ack_seq,
         };
-        let prepared = Arc::new(PreparedOverlayIntro::from_overlay(key, overlay));
+        let prepared = Arc::new(PreparedOverlayIntro::from_overlay_with_media_index(
+            key,
+            overlay,
+            pending_media_index,
+        ));
+        let legacy_prepared = legacy_overlay
+            .map(|ov| Arc::new(PreparedOverlayIntro::from_overlay(key, ov)));
         let mut cache = lock_unpoison(&self.overlay_cache);
         cache.cached = Some(prepared);
+        cache.legacy_cached = legacy_prepared;
         self.cached_overlay_tag.store(overlay_tag, Ordering::Release);
         if let Some(flight) = cache.in_flight.take() {
+            flight.resolve(Err("房间持续更新，请稍后重试".into()));
+        }
+        if let Some(flight) = cache.legacy_in_flight.take() {
             flight.resolve(Err("房间持续更新，请稍后重试".into()));
         }
     }
@@ -1589,7 +1715,11 @@ impl CellShiftHost {
             self.cached_overlay_tag.store(0, Ordering::Release);
             let mut cache = lock_unpoison(&self.overlay_cache);
             cache.cached = None;
+            cache.legacy_cached = None;
             if let Some(flight) = cache.in_flight.take() {
+                flight.resolve(Err("房间持续更新，请稍后重试".into()));
+            }
+            if let Some(flight) = cache.legacy_in_flight.take() {
                 flight.resolve(Err("房间持续更新，请稍后重试".into()));
             }
             return;
@@ -1605,8 +1735,12 @@ impl CellShiftHost {
         let prepared = Arc::new(PreparedOverlayIntro::from_overlay(key, overlay));
         let mut cache = lock_unpoison(&self.overlay_cache);
         cache.cached = Some(prepared);
+        cache.legacy_cached = None;
         self.cached_overlay_tag.store(overlay_tag, Ordering::Release);
         if let Some(flight) = cache.in_flight.take() {
+            flight.resolve(Err("房间持续更新，请稍后重试".into()));
+        }
+        if let Some(flight) = cache.legacy_in_flight.take() {
             flight.resolve(Err("房间持续更新，请稍后重试".into()));
         }
     }
@@ -1646,6 +1780,7 @@ impl CellShiftHost {
             {
                 let mut cache = lock_unpoison(&self.overlay_cache);
                 cache.cached = None;
+                cache.legacy_cached = None;
             }
             if !is_capture_point {
                 self.app_overlay_rev.fetch_add(1, Ordering::AcqRel);
@@ -1693,12 +1828,17 @@ impl CellShiftHost {
                     .cached
                     .as_ref()
                     .is_none_or(|c| c.key.overlay_rev != wm_ov || c.key.save_gen != save_gen)
+                    && cache
+                        .legacy_cached
+                        .as_ref()
+                        .is_none_or(|c| c.key.overlay_rev != wm_ov || c.key.save_gen != save_gen)
             };
             if !suppress_bump {
                 self.cached_overlay_tag.store(0, Ordering::Release);
                 {
                     let mut cache = lock_unpoison(&self.overlay_cache);
                     cache.cached = None;
+                    cache.legacy_cached = None;
                 }
                 self.app_overlay_rev.fetch_add(1, Ordering::AcqRel);
             }
@@ -3980,6 +4120,7 @@ impl CellShiftHost {
                 return Err("该房间已使用局部插删，请升级客户端后加入".into());
             }
             let supports_current_overlay = caps.supports_current_overlay();
+            let want_media_channel = caps.supports_media_channel();
             let (key, overlay_tag) = self.current_overlay_key_and_tag(coord_ack_seq);
             let has_app = self.has_app.load(Ordering::Acquire);
             let app_tracks = self.app_tracks_overlay.load(Ordering::Acquire);
@@ -3997,8 +4138,20 @@ impl CellShiftHost {
                 Ok(())
             };
 
+            let read_cached = || -> Option<Arc<PreparedOverlayIntro>> {
+                let cache = lock_unpoison(&self.overlay_cache);
+                if want_media_channel {
+                    cache.cached.clone()
+                } else {
+                    cache
+                        .legacy_cached
+                        .clone()
+                        .or_else(|| (!has_app).then(|| cache.cached.clone()).flatten())
+                }
+            };
+
             if !has_app {
-                let cached = lock_unpoison(&self.overlay_cache).cached.clone();
+                let cached = read_cached();
                 let seed_fresh = cached.as_ref().is_some_and(|c| c.key == key);
                 if seq == 0 || !caps.cell_shifts || seed_fresh {
                     let mut intro = ShiftIntro {
@@ -4016,7 +4169,7 @@ impl CellShiftHost {
                     return Ok((order, intro));
                 }
             } else if app_tracks && !uncacheable {
-                let cached = lock_unpoison(&self.overlay_cache).cached.clone();
+                let cached = read_cached();
                 if let Some(prepared) = cached.filter(|c| c.key == key) {
                     check_prepared(&prepared)?;
                     #[cfg(test)]
@@ -4043,11 +4196,16 @@ impl CellShiftHost {
             }
             let role = {
                 let mut cache = lock_unpoison(&self.overlay_cache);
-                if let Some(existing) = cache.in_flight.as_ref().filter(|f| f.key == key) {
+                let slot = if want_media_channel {
+                    &mut cache.in_flight
+                } else {
+                    &mut cache.legacy_in_flight
+                };
+                if let Some(existing) = slot.as_ref().filter(|f| f.key == key) {
                     CaptureRole::Follower(existing.clone())
                 } else {
                     let flight = InFlightOverlayCapture::new(key);
-                    cache.in_flight = Some(flight.clone());
+                    *slot = Some(flight.clone());
                     CaptureRole::Leader(flight)
                 }
             };
@@ -4082,6 +4240,7 @@ impl CellShiftHost {
                 CaptureRole::Leader(flight) => {
                     struct FlightCleanup<'b> {
                         cache: &'b Mutex<OverlayCacheState>,
+                        want_media_channel: bool,
                         flight: Arc<InFlightOverlayCapture>,
                         resolved: bool,
                     }
@@ -4089,11 +4248,16 @@ impl CellShiftHost {
                         fn drop(&mut self) {
                             if !self.resolved {
                                 let mut c = lock_unpoison(self.cache);
-                                if c.in_flight
+                                let slot = if self.want_media_channel {
+                                    &mut c.in_flight
+                                } else {
+                                    &mut c.legacy_in_flight
+                                };
+                                if slot
                                     .as_ref()
                                     .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
                                 {
-                                    c.in_flight = None;
+                                    *slot = None;
                                 }
                                 self.flight.resolve(Err("无法取得宿主元数据快照，请重试".into()));
                             }
@@ -4102,16 +4266,27 @@ impl CellShiftHost {
 
                     let mut cleanup = FlightCleanup {
                         cache: &self.overlay_cache,
+                        want_media_channel,
                         flight: flight.clone(),
                         resolved: false,
                     };
                     let (tx, rx) = channel();
                     #[cfg(test)]
                     self.overlay_capture_requests.fetch_add(1, Ordering::AcqRel);
-                    if self.events.send(NetEvent::CaptureCellShiftOverlay(tx)).is_err() {
+                    let cap_event = if want_media_channel {
+                        NetEvent::CaptureCellShiftOverlay(tx)
+                    } else {
+                        NetEvent::CaptureLegacyInlineOverlay(tx)
+                    };
+                    if self.events.send(cap_event).is_err() {
                         let mut c = lock_unpoison(&self.overlay_cache);
-                        if c.in_flight.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flight)) {
-                            c.in_flight = None;
+                        let slot = if want_media_channel {
+                            &mut c.in_flight
+                        } else {
+                            &mut c.legacy_in_flight
+                        };
+                        if slot.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+                            *slot = None;
                         }
                         drop(c);
                         flight.resolve(Err("宿主已关闭".into()));
@@ -4123,8 +4298,13 @@ impl CellShiftHost {
                         Ok(ov) => ov,
                         Err(_) => {
                             let mut c = lock_unpoison(&self.overlay_cache);
-                            if c.in_flight.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flight)) {
-                                c.in_flight = None;
+                            let slot = if want_media_channel {
+                                &mut c.in_flight
+                            } else {
+                                &mut c.legacy_in_flight
+                            };
+                            if slot.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+                                *slot = None;
                             }
                             drop(c);
                             let err: String = "无法取得宿主元数据快照，请重试".into();
@@ -4139,15 +4319,24 @@ impl CellShiftHost {
                     let (cur_key, cur_tag) = self.current_overlay_key_and_tag(cur_coord_ack_seq);
                     {
                         let mut c = lock_unpoison(&self.overlay_cache);
-                        if c.in_flight.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flight)) {
-                            c.in_flight = None;
+                        let slot = if want_media_channel {
+                            &mut c.in_flight
+                        } else {
+                            &mut c.legacy_in_flight
+                        };
+                        if slot.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+                            *slot = None;
                         }
                         if cur_key == key
                             && cur_tag == overlay_tag
                             && self.app_tracks_overlay.load(Ordering::Acquire)
                             && !self.app_overlay_uncacheable.load(Ordering::Acquire)
                         {
-                            c.cached = Some(prepared.clone());
+                            if want_media_channel {
+                                c.cached = Some(prepared.clone());
+                            } else {
+                                c.legacy_cached = Some(prepared.clone());
+                            }
                             self.cached_overlay_tag.store(cur_tag, Ordering::Release);
                         }
                     }
@@ -5767,5 +5956,83 @@ mod shift_journal_tests {
 
         drop(guest);
         drop(host);
+    }
+
+    #[test]
+    fn prepared_overlay_concurrent_waiters_share_hydrated_media_manifest_without_none_race() {
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+            rect: (0, 0, 2, 2),
+            off: [0; 4],
+            part: "xl/media/concurrent_pic.png".into(),
+            data: None,
+            ext: "png".into(),
+            name: "并发图片".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        let overlay = CellShiftOverlay::capture_deferred_media(&wb, &BTreeMap::new());
+        assert!(overlay.has_unresolved_media_manifest());
+        let pending_idx = PendingMediaIndex::new();
+        let key = OverlayCacheKey {
+            overlay_rev: 1,
+            coord_ack_seq: 0,
+            save_gen: 0,
+            app_overlay_rev: 0,
+        };
+        let prepared = Arc::new(PreparedOverlayIntro::from_overlay_with_media_index(
+            key,
+            overlay,
+            Some(Arc::clone(&pending_idx)),
+        ));
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let p = Arc::clone(&prepared);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                p.encoded_parts(true)
+            }));
+        }
+        barrier.wait();
+        // Let all 3 joiners enter `encoded_parts` and block on `pending_idx` concurrently.
+        std::thread::sleep(Duration::from_millis(25));
+        let mut digests = BTreeMap::new();
+        let digest = sheetcore::pic::MediaDigest::of_bytes(b"concurrent-image-bytes");
+        digests.insert("xl/media/concurrent_pic.png".to_string(), digest);
+        pending_idx.resolve(digests);
+
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("worker join").expect("concurrent joiner must NOT get None"))
+            .collect();
+        assert_eq!(results.len(), 3);
+        assert!(Arc::ptr_eq(&results[0], &results[1]));
+        assert!(Arc::ptr_eq(&results[0], &results[2]));
+        assert_eq!(
+            prepared.encode_calls(),
+            1,
+            "concurrent waiters must serialize the hydrated overlay exactly once"
+        );
+        // Decode the compact overlay parts and verify the media manifest was hydrated.
+        let mut raw_json = Vec::new();
+        for frame in results[0].iter() {
+            let raw_compact = frame.decode_compact_bytes().expect("compact bytes");
+            let Msg::CellShiftOverlayPart { raw_data, .. } =
+                sheetcore::sync::decode_msg_compact(&raw_compact).expect("decode overlay part")
+            else {
+                panic!("expected CellShiftOverlayPart");
+            };
+            raw_json.extend_from_slice(&raw_data);
+        }
+        let decoded: CellShiftOverlay =
+            serde_json::from_slice(&raw_json).expect("decode hydrated overlay");
+        let manifest = decoded
+            .picture_media_manifest()
+            .expect("hydrated manifest must be present");
+        assert_eq!(manifest.len(), 1);
+        assert_eq!(manifest[0].sha256, digest.sha256);
     }
 }

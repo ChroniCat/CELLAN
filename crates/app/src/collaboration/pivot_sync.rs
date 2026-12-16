@@ -184,10 +184,9 @@ impl SheetApp {
             let st = (sid != 0).then(|| self.wb.styles.get(sid).clone());
             styles.push((si, r, c, st));
         }
-        let fresh_overlay = Some(sheetcore::cell_shift_patch::CellShiftOverlay::capture(
-            &self.wb,
-        ));
-        net.sync_host_pivot_recompute_cells(ops, styles, fresh_overlay);
+        // Never capture `CellShiftOverlay` synchronously on UI thread (avoids ZIP/Base64 stall);
+        // `sync_host_pivot_recompute_cells` bumps `overlay_rev` and invalidates the overlay cache.
+        net.sync_host_pivot_recompute_cells(ops, styles, None);
     }
 
     /// Sync `last_source_rev` & `pivot_ui.last_auto_check_rev` for every pivot in `self.wb`
@@ -298,14 +297,11 @@ impl SheetApp {
             let changes_sheets = patch.changes_sheets();
             let has_recompute = !patch.recompute_targets.is_empty();
             let patch_arc = Arc::new(patch);
-            let fresh_overlay = Some(sheetcore::cell_shift_patch::CellShiftOverlay::capture(
-                &self.wb,
-            ));
             let res = self
                 .net
                 .as_ref()
                 .unwrap()
-                .commit_host_pivot_sync(id, patch_arc.clone(), fresh_overlay);
+                .commit_host_pivot_sync(id, patch_arc.clone(), None);
             match res {
                 Ok((first_ts, seq)) => {
                     self.stamp_pivot_sync_peer_ops(site, first_ts, &patch_arc);
@@ -803,13 +799,8 @@ impl SheetApp {
         if self.net.as_ref().is_some_and(|n| n.hosting) {
             if !patch.recompute_targets.is_empty() && !apply_res.touched_cells.is_empty() {
                 self.sync_host_recomputed_pivot_cells(site, &apply_res.touched_cells);
-            } else {
-                let fresh_overlay = Some(sheetcore::cell_shift_patch::CellShiftOverlay::capture(
-                    &self.wb,
-                ));
-                if let Some(net) = &self.net {
-                    net.sync_host_pivot_recompute_cells(Vec::new(), Vec::new(), fresh_overlay);
-                }
+            } else if let Some(net) = &self.net {
+                net.sync_host_pivot_recompute_cells(Vec::new(), Vec::new(), None);
             }
         }
 

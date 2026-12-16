@@ -315,6 +315,205 @@ pub fn read_part(path: &Path, part: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Content-addressed SHA-256 digest and exact uncompressed byte length of a media asset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MediaDigest {
+    pub sha256: [u8; 32],
+    pub byte_len: u64,
+}
+
+impl MediaDigest {
+    /// Compute the SHA-256 digest and byte length of an in-memory byte slice.
+    pub fn of_bytes(bytes: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            sha256: Sha256::digest(bytes).into(),
+            byte_len: bytes.len() as u64,
+        }
+    }
+}
+
+/// Validate that a ZIP media part name is bounded, relative, and free of path traversal or control bytes.
+pub fn valid_media_part(part: &str) -> bool {
+    !part.is_empty()
+        && part.len() <= crate::sync::MAX_SHORT_TEXT
+        && !part.starts_with('/')
+        && !part.starts_with('\\')
+        && !part.contains('\\')
+        && !part.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && part
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Reusable single-open OOXML ZIP archive for batch-indexing or batch-reading media parts
+/// across plain `.xlsx`/`.xlsm` files, decrypted temp files, and once-decrypted encrypted OLE workbooks.
+pub enum MediaZipSource {
+    File(zip::ZipArchive<std::fs::File>),
+    Memory(zip::ZipArchive<std::io::Cursor<Vec<u8>>>),
+}
+
+fn index_zip_entry<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    part: &str,
+    max_bytes: u64,
+    scratch: &mut [u8],
+) -> Option<MediaDigest> {
+    use sha2::{Digest, Sha256};
+    let entry = zip.by_name(part).ok()?;
+    if entry.size() == 0 || entry.size() > max_bytes {
+        return None;
+    }
+    let mut limited = entry.take(max_bytes.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    loop {
+        let n = limited.read(scratch).ok()?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return None;
+        }
+        hasher.update(&scratch[..n]);
+    }
+    if total == 0 {
+        return None;
+    }
+    Some(MediaDigest {
+        sha256: hasher.finalize().into(),
+        byte_len: total,
+    })
+}
+
+fn read_zip_entry<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    part: &str,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let max_u64 = max_bytes as u64;
+    let entry = zip.by_name(part).ok()?;
+    if entry.size() == 0 || entry.size() > max_u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((entry.size() as usize).min(256 * 1024));
+    entry.take(max_u64.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() || buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+impl MediaZipSource {
+    /// Open a plain OOXML `.xlsx`/`.xlsm` ZIP archive once.
+    pub fn open_file(path: &Path) -> Option<Self> {
+        let file = std::fs::File::open(path).ok()?;
+        let zip = zip::ZipArchive::new(file).ok()?;
+        Some(Self::File(zip))
+    }
+
+    /// Decrypt a password-protected OLE OOXML workbook once into memory for batch media reads.
+    pub fn open_encrypted_ole(path: &Path, password: &str) -> Option<Self> {
+        let decrypted = crate::crypto::decrypt(path, password).ok()?;
+        let zip = zip::ZipArchive::new(std::io::Cursor::new(decrypted)).ok()?;
+        Some(Self::Memory(zip))
+    }
+
+    /// Open a plain ZIP archive at `path`, falling back once to OLE decryption if `password` is provided.
+    pub fn open_path_with_optional_password(path: &Path, password: Option<&str>) -> Option<Self> {
+        if let Some(plain) = Self::open_file(path) {
+            return Some(plain);
+        }
+        let pw = password?;
+        Self::open_encrypted_ole(path, pw)
+    }
+
+    /// Collect all entry names present in this archive's central directory without decompressing payloads.
+    pub fn part_names(&self) -> std::collections::HashSet<String> {
+        match self {
+            Self::File(z) => z.file_names().map(str::to_owned).collect(),
+            Self::Memory(z) => z.file_names().map(str::to_owned).collect(),
+        }
+    }
+
+    /// Check whether `part` exists in this archive.
+    pub fn has_part(&mut self, part: &str) -> bool {
+        match self {
+            Self::File(z) => z.by_name(part).is_ok(),
+            Self::Memory(z) => z.by_name(part).is_ok(),
+        }
+    }
+
+    /// Stream-hash a single media part in O(1) RAM (zip-bomb bounded by `max_bytes`).
+    pub fn index_part(&mut self, part: &str, max_bytes: u64) -> Option<MediaDigest> {
+        let mut scratch = vec![0u8; 64 * 1024];
+        match self {
+            Self::File(z) => index_zip_entry(z, part, max_bytes, &mut scratch),
+            Self::Memory(z) => index_zip_entry(z, part, max_bytes, &mut scratch),
+        }
+    }
+
+    /// Batch-index multiple media parts in a single open archive with one reused 64 KiB streaming buffer.
+    pub fn index_parts<I, S>(
+        &mut self,
+        parts: I,
+        max_bytes: u64,
+    ) -> std::collections::BTreeMap<String, MediaDigest>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut out = std::collections::BTreeMap::new();
+        let mut scratch = vec![0u8; 64 * 1024];
+        for p in parts {
+            let key = p.as_ref();
+            if out.contains_key(key) {
+                continue;
+            }
+            let digest = match self {
+                Self::File(z) => index_zip_entry(z, key, max_bytes, &mut scratch),
+                Self::Memory(z) => index_zip_entry(z, key, max_bytes, &mut scratch),
+            };
+            if let Some(d) = digest {
+                out.insert(key.to_owned(), d);
+            }
+        }
+        out
+    }
+
+    /// Read one media part bounded by `max_bytes` from this already-open archive.
+    pub fn read_part(&mut self, part: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        match self {
+            Self::File(z) => read_zip_entry(z, part, max_bytes),
+            Self::Memory(z) => read_zip_entry(z, part, max_bytes),
+        }
+    }
+
+    /// Read a batch of unique media parts bounded by `max_bytes` each from this already-open archive.
+    pub fn read_parts_batch<I, S>(
+        &mut self,
+        parts: I,
+        max_bytes: usize,
+    ) -> std::collections::BTreeMap<String, Vec<u8>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut out = std::collections::BTreeMap::new();
+        for p in parts {
+            let key = p.as_ref();
+            if out.contains_key(key) {
+                continue;
+            }
+            if let Some(bytes) = self.read_part(key, max_bytes) {
+                out.insert(key.to_owned(), bytes);
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +538,81 @@ mod tests {
     fn ignores_charts() {
         let xml = r#"<xdr:wsDr><xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:row>0</xdr:row></xdr:from><xdr:graphicFrame><c:chart r:id="rId9"/></xdr:graphicFrame></xdr:twoCellAnchor></xdr:wsDr>"#;
         assert!(parse_drawing(xml).is_empty());
+    }
+
+    #[test]
+    fn valid_media_part_rejects_traversal_and_control_chars() {
+        assert!(valid_media_part("xl/media/image1.png"));
+        assert!(valid_media_part("xl/media/sc0123456789abcdef.jpeg"));
+        assert!(!valid_media_part(""));
+        assert!(!valid_media_part("/xl/media/image1.png"));
+        assert!(!valid_media_part("xl/../etc/passwd"));
+        assert!(!valid_media_part("xl/./media/image1.png"));
+        assert!(!valid_media_part("xl\\media\\image1.png"));
+        assert!(!valid_media_part("xl/media/\0evil.png"));
+        assert!(!valid_media_part(&"a".repeat(crate::sync::MAX_SHORT_TEXT + 1)));
+    }
+
+    #[test]
+    fn media_zip_source_batches_plain_and_encrypted_ole_with_bounds() {
+        let sample_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let mut second_png = sample_png.clone();
+        second_png.extend_from_slice(b"extra");
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain_path = dir.path().join("plain_batch.xlsx");
+        let enc_path = dir.path().join("enc_batch.xlsx");
+
+        let mut wb = crate::model::Workbook::new_blank();
+        let part1 = crate::pic_write::memory_part(&sample_png, "png");
+        let part2 = crate::pic_write::memory_part(&second_png, "png");
+        wb.sheets[0].pictures.push(Picture {
+            rect: (0, 0, 2, 2),
+            part: part1.clone(),
+            data: Some(std::sync::Arc::new(sample_png.clone())),
+            ..Picture::default()
+        });
+        wb.sheets[0].pictures.push(Picture {
+            rect: (3, 0, 5, 2),
+            part: part2.clone(),
+            data: Some(std::sync::Arc::new(second_png.clone())),
+            ..Picture::default()
+        });
+        wb.sheets[0].pictures_dirty = true;
+        crate::xlsx::save_atomic(&plain_path, &wb).unwrap();
+
+        let loaded_plain = crate::xlsx::load(&plain_path).unwrap();
+        assert!(loaded_plain.sheets[0].pictures.iter().all(|p| p.data.is_none()));
+        let mut src = loaded_plain.open_media_zip_source().expect("plain zip source");
+        let indexed = src.index_parts([&part1, &part2, &part1], crate::sync::MAX_MEDIA_ASSET_BYTES);
+        assert_eq!(indexed.len(), 2);
+        assert_eq!(indexed[&part1], MediaDigest::of_bytes(&sample_png));
+        assert_eq!(indexed[&part2], MediaDigest::of_bytes(&second_png));
+        // Bounds check: max_bytes smaller than image size omits entry
+        assert!(src.index_part(&part1, 10).is_none());
+        assert!(src.read_part(&part1, 10).is_none());
+        let batch = src.read_parts_batch([&part1, &part2], crate::sync::MAX_MEDIA_ASSET_BYTES as usize);
+        assert_eq!(batch[&part1], sample_png);
+        assert_eq!(batch[&part2], second_png);
+
+        // Encrypted OLE workbook: single-decrypt batch indexing & reading
+        wb.encryption = Some(crate::crypto::EncryptionSettings::new("secret-pw"));
+        crate::xlsx::save_atomic(&enc_path, &wb).unwrap();
+        let loaded_enc = crate::xlsx::load_with_password(&enc_path, "secret-pw").unwrap();
+        assert!(loaded_enc.sheets[0].pictures.iter().all(|p| p.data.is_none()));
+        let enc_digests = loaded_enc.index_picture_media_digests();
+        assert_eq!(enc_digests.len(), 2);
+        assert_eq!(enc_digests[&part1], MediaDigest::of_bytes(&sample_png));
+        assert_eq!(enc_digests[&part2], MediaDigest::of_bytes(&second_png));
+        assert_eq!(
+            loaded_enc.read_picture_bytes(&loaded_enc.sheets[0].pictures[0]),
+            Some(sample_png)
+        );
     }
 }

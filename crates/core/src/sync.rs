@@ -45,6 +45,52 @@ mod opt_arc_str_serde {
     }
 }
 
+/// Strict 64-char ASCII hex serializer/deserializer for 32-byte SHA-256 digests in JSON payloads.
+pub(crate) mod hex32_serde {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn encode_hex32(bytes: &[u8; 32]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut s = String::with_capacity(64);
+        for &b in bytes {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        s
+    }
+
+    pub fn decode_hex32(s: &str) -> Option<[u8; 32]> {
+        let b = s.as_bytes();
+        if b.len() != 64 {
+            return None;
+        }
+        let nibble = |c: u8| -> Option<u8> {
+            match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            }
+        };
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            let hi = nibble(b[i * 2])?;
+            let lo = nibble(b[i * 2 + 1])?;
+            out[i] = (hi << 4) | lo;
+        }
+        Some(out)
+    }
+
+    pub fn serialize<S: Serializer>(v: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&encode_hex32(v))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+        let text = std::borrow::Cow::<'de, str>::deserialize(d)?;
+        decode_hex32(&text).ok_or_else(|| D::Error::custom("expected 64-character hex SHA-256 digest"))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum ValueWire {
     Empty,
@@ -1560,12 +1606,13 @@ pub const fn remap_sheet_index_reorder(sheet: usize, from: usize, to: usize) -> 
 /// - Gen 4：全员工作表协同事务代际（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
 /// - Gen 5：全员画布对象协同事务代际（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
 /// - Gen 6：全员工作表筛选、平权元数据及可撤销结构事务（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
-/// - Gen 7（`N - 1`）：整笔协作事务同步显式动态数组声明；
-/// - Gen 8（`N`）：v3 LZ4 线缆压缩、二进制覆盖分片/样式调色板/批量合并快照、紧凑 UTF-16 代理对编码。
-pub const PROTOCOL_GEN_CURRENT: u16 = 8;
+/// - Gen 7：整笔协作事务同步显式动态数组声明（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
+/// - Gen 8（`N - 1`）：v3 LZ4 线缆压缩、二进制覆盖分片/样式调色板/批量合并快照、紧凑 UTF-16 代理对编码；
+/// - Gen 9（`N`）：独立低优先级二进制分片媒体通道（内容寻址 SHA-256 按需拉取 + 后台回填，取代快照内联 Base64 图片）。
+pub const PROTOCOL_GEN_CURRENT: u16 = 9;
 
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
-pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 7;
+pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 8;
 
 /// 引入全员工作表协同事务（`RoomTxPatch::SheetTab`）的协议代际。
 pub const PROTOCOL_GEN_SHEET_TAB_TX: u16 = 4;
@@ -1584,6 +1631,9 @@ pub const PROTOCOL_GEN_DYNAMIC_ARRAY_TX: u16 = 7;
 
 /// 引入 v8 高性能紧凑二进制帧（`0x0A..=0x0E`、UTF-16 `value_tag = 6`）、v3 LZ4 线缆压缩与批量合并快照的协议代际。
 pub const PROTOCOL_GEN_COMPACT_PERF_V8: u16 = 8;
+
+/// 引入独立低优先级二进制分片媒体通道（`Msg::MediaGet`/`MediaChunk`/`MediaError`/`MediaCancel`、`0x0F..=0x12`）与轻量级图片/单元格图片摘要清单的协议代际。
+pub const PROTOCOL_GEN_MEDIA_CHANNEL: u16 = 9;
 
 /// 未携带 `protocol_gen` 字段的 v1.99 过渡客户端（已宣告 `reorder_tx: true`）映射到的代际号。
 pub const PROTOCOL_GEN_LEGACY_TRANSITION: u16 = 2;
@@ -2136,6 +2186,16 @@ impl ProtocolCapabilities {
     }
 
     #[inline]
+    pub const fn supports_media_channel(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_MEDIA_CHANNEL
+    }
+
+    #[inline]
+    pub const fn supports_compact_media_v9(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_MEDIA_CHANNEL && self.uses_compact_v3()
+    }
+
+    #[inline]
     pub const fn uses_compact_v3(&self) -> bool {
         self.binary_v3 && self.compact_v3
     }
@@ -2236,6 +2296,47 @@ impl OoxmlChartSaveReceipt {
                         && !part.is_empty()
                         && part.len() <= MAX_SHORT_TEXT
                 })
+    }
+}
+
+/// 宿主对媒体分片请求（`Msg::MediaGet`）的结构化错误码。
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MediaErrorCode {
+    /// 请求摘要不在当前协作房间的有效媒体白名单中（越权/未知摘要拒绝）
+    Unauthorized = 1,
+    /// 白名单已登记，但底层源文件或媒体部件已缺失
+    NotFound = 2,
+    /// 媒体资源体积超过单图硬上限（`MAX_MEDIA_ASSET_BYTES`）
+    TooLarge = 3,
+    /// 宿主当前媒体服务并发繁忙，客户端可退避重试
+    Busy = 4,
+    /// 宿主读取磁盘或解密加密容器时发生 I/O 错误
+    IoError = 5,
+}
+
+impl MediaErrorCode {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Unauthorized),
+            2 => Some(Self::NotFound),
+            3 => Some(Self::TooLarge),
+            4 => Some(Self::Busy),
+            5 => Some(Self::IoError),
+            _ => None,
+        }
+    }
+
+    /// True for transient host errors (`Busy`, `IoError`) that a guest scheduler may retry with backoff.
+    #[inline]
+    pub const fn is_retryable(self) -> bool {
+        matches!(self, Self::Busy | Self::IoError)
     }
 }
 
@@ -2693,6 +2794,46 @@ pub enum Msg {
         site: u32,
         seq: u64,
     },
+    /// Gen 9 访客按内容 SHA-256 摘要按需拉取房间媒体资源（独立低优先级二进制通道）。
+    MediaGet {
+        site: u32,
+        req_id: u64,
+        #[serde(with = "hex32_serde")]
+        sha256: [u8; 32],
+        #[serde(default)]
+        offset: u64,
+        /// 本次最多拉取的字节数（0 表示拉取直至资源末尾，由宿主按 `MEDIA_CHUNK_DEFAULT_BYTES` 分片回传）。
+        #[serde(default)]
+        max_bytes: u32,
+        /// 优先级：`0 = 后台回填`、`1 = 视口优先`、`2 = 另存为/导出紧急补齐`。
+        #[serde(default)]
+        priority: u8,
+    },
+    /// Gen 9 宿主单播下发的二进制媒体分片（`compact_v3` 下走 `0x10` 原生二进制，免 Base64 与二次压缩）。
+    MediaChunk {
+        req_id: u64,
+        #[serde(with = "hex32_serde")]
+        sha256: [u8; 32],
+        offset: u64,
+        total: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        data_b64: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        raw_data: Vec<u8>,
+        done: bool,
+    },
+    /// Gen 9 宿主对无效/未授权/不可读媒体请求的结构化错误回执。
+    MediaError {
+        req_id: u64,
+        #[serde(with = "hex32_serde")]
+        sha256: [u8; 32],
+        code: MediaErrorCode,
+    },
+    /// Gen 9 访客取消在途媒体拉取请求（`req_id == 0` 表示取消该站点全部在途请求）。
+    MediaCancel {
+        site: u32,
+        req_id: u64,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -2729,6 +2870,47 @@ pub const MAX_THREAD_ENTRY_ID_BYTES: usize = 64;
 pub const MAX_THREAD_TIMESTAMP_BYTES: usize = 64;
 /// 单条 `RoomTxPatch` / 大型元数据 JSON 载荷的安全上限（严格低于 `MAX_PLAIN_LINE - 1024`）。
 pub const MAX_ROOM_TX_WIRE_JSON_BYTES: usize = 48 * 1024 * 1024 - 2048;
+/// Gen 9 二进制媒体通道默认分片大小（128 KiB：兼顾局域网吞吐与高优先级编辑帧抢占延迟）。
+pub const MEDIA_CHUNK_DEFAULT_BYTES: usize = 128 * 1024;
+/// Gen 9 二进制媒体通道单分片原始字节硬上限（256 KiB）。
+pub const MAX_MEDIA_CHUNK_BYTES: usize = 256 * 1024;
+/// Gen 9 媒体分片非紧凑 JSON Base64 回退长度硬上限。
+pub const MAX_MEDIA_CHUNK_B64_BYTES: usize = MAX_MEDIA_CHUNK_BYTES.div_ceil(3) * 4 + 16;
+/// Gen 9 单个媒体资源字节体积硬上限（64 MiB，与 `cell_images::SIZE_LIMIT` 对齐；整簿无总体积上限）。
+pub const MAX_MEDIA_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+/// Gen 9 媒体拉取优先级常量。
+pub const MEDIA_PRIO_BACKGROUND: u8 = 0;
+pub const MEDIA_PRIO_VIEWPORT: u8 = 1;
+pub const MEDIA_PRIO_URGENT: u8 = 2;
+pub const MAX_MEDIA_PRIORITY: u8 = MEDIA_PRIO_URGENT;
+
+/// 解码 `Msg::MediaChunk` 的原始字节载荷（优先原生 `raw_data`，回退解码 `data_b64`）。
+pub fn decode_media_chunk_payload<'a>(
+    raw_data: &'a [u8],
+    data_b64: &str,
+) -> Option<std::borrow::Cow<'a, [u8]>> {
+    if !raw_data.is_empty() {
+        if !data_b64.is_empty() || raw_data.len() > MAX_MEDIA_CHUNK_BYTES {
+            return None;
+        }
+        return Some(std::borrow::Cow::Borrowed(raw_data));
+    }
+    if data_b64.is_empty() {
+        return Some(std::borrow::Cow::Borrowed(&[]));
+    }
+    if data_b64.len() > MAX_MEDIA_CHUNK_B64_BYTES {
+        return None;
+    }
+    let decoded = <base64::engine::GeneralPurpose as base64::Engine>::decode(
+        &base64::engine::general_purpose::STANDARD,
+        data_b64.as_bytes(),
+    )
+    .ok()?;
+    if decoded.len() > MAX_MEDIA_CHUNK_BYTES {
+        return None;
+    }
+    Some(std::borrow::Cow::Owned(decoded))
+}
 
 #[inline]
 pub fn thread_entry_valid(e: &crate::notes::ThreadEntry) -> bool {
@@ -3043,6 +3225,9 @@ impl Msg {
             | Msg::AuditModeRejected { .. }
             | Msg::RangeUnlockResult { .. } => {
                 return Err("访客不能发送主持人权威回执");
+            }
+            Msg::MediaChunk { .. } | Msg::MediaError { .. } => {
+                return Err("访客不能发送宿主媒体响应帧");
             }
             Msg::Op(op) => op.ts <= limit,
             Msg::Ops { ops } => ops.iter().all(|op| op.ts <= limit),
@@ -3361,6 +3546,49 @@ impl Msg {
                     && title.len() <= MAX_SHORT_TEXT
                     && reason.len() <= MAX_SHORT_TEXT
             }
+            Msg::MediaGet {
+                req_id,
+                offset,
+                max_bytes,
+                priority,
+                ..
+            } => {
+                *req_id > 0
+                    && *offset <= MAX_MEDIA_ASSET_BYTES
+                    && u64::from(*max_bytes) <= MAX_MEDIA_ASSET_BYTES
+                    && offset
+                        .checked_add(u64::from(*max_bytes))
+                        .is_some_and(|end| end <= MAX_MEDIA_ASSET_BYTES)
+                    && *priority <= MAX_MEDIA_PRIORITY
+            }
+            Msg::MediaChunk {
+                req_id,
+                offset,
+                total,
+                data_b64,
+                raw_data,
+                done,
+                ..
+            } => {
+                *req_id > 0
+                    && *total > 0
+                    && *total <= MAX_MEDIA_ASSET_BYTES
+                    && *offset <= *total
+                    && raw_data.len() <= MAX_MEDIA_CHUNK_BYTES
+                    && data_b64.len() <= MAX_MEDIA_CHUNK_B64_BYTES
+                    && (raw_data.is_empty() || data_b64.is_empty())
+                    && match decode_media_chunk_payload(raw_data, data_b64) {
+                        Some(payload) => {
+                            (!payload.is_empty() || (*done && *offset == *total))
+                                && offset
+                                    .checked_add(payload.len() as u64)
+                                    .is_some_and(|end| end <= *total)
+                        }
+                        None => false,
+                    }
+            }
+            Msg::MediaError { req_id, .. } => *req_id > 0,
+            Msg::MediaCancel { .. } => true,
             Msg::HostClosing { session, .. } => session.len() <= MAX_SHORT_TEXT,
             Msg::Challenge { .. }
             | Msg::ChallengeSalt { .. }
@@ -3390,6 +3618,10 @@ impl Msg {
 //   0x0C = Msg::StylePaletteRefs（Gen 8 共享调色板引用分片）
 //   0x0D = Msg::MergeSnapshot（Gen 8 批量合并区域快照）
 //   0x0E = Msg::MergeOp（Gen 8 实时合并操作）
+//   0x0F = Msg::MediaGet（Gen 9 二进制媒体按需拉取请求）
+//   0x10 = Msg::MediaChunk（Gen 9 原生二进制媒体分片，免 Base64）
+//   0x11 = Msg::MediaError（Gen 9 宿主媒体错误回执）
+//   0x12 = Msg::MediaCancel（Gen 9 访客取消在途媒体请求）
 // ---------------------------------------------------------------------------
 
 pub const COMPACT_TAG_JSON: u8 = 0x00;
@@ -3407,6 +3639,10 @@ pub const COMPACT_TAG_STYLE_PALETTE_DEF: u8 = 0x0B;
 pub const COMPACT_TAG_STYLE_PALETTE_REFS: u8 = 0x0C;
 pub const COMPACT_TAG_MERGE_SNAPSHOT: u8 = 0x0D;
 pub const COMPACT_TAG_MERGE_OP: u8 = 0x0E;
+pub const COMPACT_TAG_MEDIA_GET: u8 = 0x0F;
+pub const COMPACT_TAG_MEDIA_CHUNK: u8 = 0x10;
+pub const COMPACT_TAG_MEDIA_ERROR: u8 = 0x11;
+pub const COMPACT_TAG_MEDIA_CANCEL: u8 = 0x12;
 
 pub(crate) const MAX_COMPACT_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COMPACT_PALETTE_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -3528,6 +3764,16 @@ fn read_rgb<'a>(cur: &mut &'a [u8]) -> Option<[u8; 3]> {
     let (head, rest) = cur.split_at(3);
     *cur = rest;
     Some([head[0], head[1], head[2]])
+}
+
+#[inline]
+fn read_fixed_32<'a>(cur: &mut &'a [u8]) -> Option<[u8; 32]> {
+    if cur.len() < 32 {
+        return None;
+    }
+    let (head, rest) = cur.split_at(32);
+    *cur = rest;
+    head.try_into().ok()
 }
 
 #[inline]
@@ -4138,6 +4384,70 @@ pub fn peek_compact_update_slice_target(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((from_site, to_site))
 }
 
+/// 直接编码 Gen 9 紧凑二进制 `MediaGet`（`COMPACT_TAG_MEDIA_GET = 0x0F`，固定 58 字节）。
+pub fn encode_media_get_compact(
+    site: u32,
+    req_id: u64,
+    sha256: &[u8; 32],
+    offset: u64,
+    max_bytes: u32,
+    priority: u8,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(58);
+    out.push(COMPACT_TAG_MEDIA_GET);
+    out.extend_from_slice(&site.to_le_bytes());
+    out.extend_from_slice(&req_id.to_le_bytes());
+    out.extend_from_slice(sha256);
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&max_bytes.to_le_bytes());
+    out.push(priority);
+    out
+}
+
+/// 直接编码 Gen 9 原生二进制 `MediaChunk`（`COMPACT_TAG_MEDIA_CHUNK = 0x10`，62B 头 + 原始字节，零 Base64）。
+pub fn encode_media_chunk_compact(
+    req_id: u64,
+    sha256: &[u8; 32],
+    offset: u64,
+    total: u64,
+    raw: &[u8],
+    done: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(62 + raw.len());
+    out.push(COMPACT_TAG_MEDIA_CHUNK);
+    out.extend_from_slice(&req_id.to_le_bytes());
+    out.extend_from_slice(sha256);
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&total.to_le_bytes());
+    out.push(u8::from(done));
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(raw);
+    out
+}
+
+/// 直接编码 Gen 9 紧凑二进制 `MediaError`（`COMPACT_TAG_MEDIA_ERROR = 0x11`，固定 42 字节）。
+pub fn encode_media_error_compact(
+    req_id: u64,
+    sha256: &[u8; 32],
+    code: MediaErrorCode,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(42);
+    out.push(COMPACT_TAG_MEDIA_ERROR);
+    out.extend_from_slice(&req_id.to_le_bytes());
+    out.extend_from_slice(sha256);
+    out.push(code.as_u8());
+    out
+}
+
+/// 直接编码 Gen 9 紧凑二进制 `MediaCancel`（`COMPACT_TAG_MEDIA_CANCEL = 0x12`，固定 13 字节）。
+pub fn encode_media_cancel_compact(site: u32, req_id: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13);
+    out.push(COMPACT_TAG_MEDIA_CANCEL);
+    out.extend_from_slice(&site.to_le_bytes());
+    out.extend_from_slice(&req_id.to_le_bytes());
+    out
+}
+
 /// 按目标对端代际将任意 `Msg` 编码为紧凑二进制内层帧并写入 `out`：
 /// - `allow_v8 == true`：启用 Gen 8 紧凑扩展（`value_tag = 6` UTF-16 代理对、`0x0E` MergeOp、二进制 `CellShiftOverlayPart` 走 `0x0A`）；
 /// - `allow_v8 == false`：对 Gen 7 共享消息（含 `CellShiftOverlayPart` 与 `MergeOp`）严格保持 `0x00..=0x09` 线缆兼容，不发出 `0x0A`/`0x0E`（仅 Gen 8 专用消息 `StylePaletteDef`/`StylePaletteRefs`/`MergeSnapshot` 走 `0x0B..=0x0D`）。
@@ -4350,6 +4660,49 @@ pub fn encode_msg_compact_for_gen_into(msg: &Msg, allow_v8: bool, out: &mut Vec<
                 out.push(COMPACT_TAG_JSON);
                 let _ = serde_json::to_writer(&mut *out, msg);
             }
+        }
+        Msg::MediaGet {
+            site,
+            req_id,
+            sha256,
+            offset,
+            max_bytes,
+            priority,
+        } => {
+            *out = encode_media_get_compact(*site, *req_id, sha256, *offset, *max_bytes, *priority);
+        }
+        Msg::MediaChunk {
+            req_id,
+            sha256,
+            offset,
+            total,
+            data_b64,
+            raw_data,
+            done,
+        } => {
+            if !raw_data.is_empty() || data_b64.is_empty() {
+                *out = encode_media_chunk_compact(*req_id, sha256, *offset, *total, raw_data, *done);
+            } else if let Ok(decoded) =
+                <base64::engine::GeneralPurpose as base64::Engine>::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    data_b64.as_bytes(),
+                )
+            {
+                *out = encode_media_chunk_compact(*req_id, sha256, *offset, *total, &decoded, *done);
+            } else {
+                out.push(COMPACT_TAG_JSON);
+                let _ = serde_json::to_writer(&mut *out, msg);
+            }
+        }
+        Msg::MediaError {
+            req_id,
+            sha256,
+            code,
+        } => {
+            *out = encode_media_error_compact(*req_id, sha256, *code);
+        }
+        Msg::MediaCancel { site, req_id } => {
+            *out = encode_media_cancel_compact(*site, *req_id);
         }
         _ => {
             out.push(COMPACT_TAG_JSON);
@@ -4639,6 +4992,95 @@ pub fn decode_msg_compact(bytes: &[u8]) -> Option<Msg> {
                 c2,
                 on: on_b != 0,
             })
+        }
+        COMPACT_TAG_MEDIA_GET => {
+            if cur.len() != 57 {
+                return None;
+            }
+            let site = read_u32(&mut cur)?;
+            let req_id = read_u64(&mut cur)?;
+            let sha256 = read_fixed_32(&mut cur)?;
+            let offset = read_u64(&mut cur)?;
+            let max_bytes = read_u32(&mut cur)?;
+            let priority = read_u8(&mut cur)?;
+            if req_id == 0
+                || priority > MAX_MEDIA_PRIORITY
+                || offset > MAX_MEDIA_ASSET_BYTES
+                || u64::from(max_bytes) > MAX_MEDIA_ASSET_BYTES
+                || offset
+                    .checked_add(u64::from(max_bytes))
+                    .is_none_or(|end| end > MAX_MEDIA_ASSET_BYTES)
+            {
+                return None;
+            }
+            Some(Msg::MediaGet {
+                site,
+                req_id,
+                sha256,
+                offset,
+                max_bytes,
+                priority,
+            })
+        }
+        COMPACT_TAG_MEDIA_CHUNK => {
+            if cur.len() < 61 {
+                return None;
+            }
+            let req_id = read_u64(&mut cur)?;
+            let sha256 = read_fixed_32(&mut cur)?;
+            let offset = read_u64(&mut cur)?;
+            let total = read_u64(&mut cur)?;
+            let done_b = read_u8(&mut cur)?;
+            if req_id == 0 || done_b > 1 || total == 0 || total > MAX_MEDIA_ASSET_BYTES || offset > total {
+                return None;
+            }
+            let done = done_b != 0;
+            let raw_bytes = read_bytes(&mut cur, MAX_MEDIA_CHUNK_BYTES)?;
+            if !cur.is_empty() {
+                return None;
+            }
+            if raw_bytes.is_empty() && !(done && offset == total) {
+                return None;
+            }
+            if offset
+                .checked_add(raw_bytes.len() as u64)
+                .is_none_or(|end| end > total)
+            {
+                return None;
+            }
+            Some(Msg::MediaChunk {
+                req_id,
+                sha256,
+                offset,
+                total,
+                data_b64: String::new(),
+                raw_data: raw_bytes.to_vec(),
+                done,
+            })
+        }
+        COMPACT_TAG_MEDIA_ERROR => {
+            if cur.len() != 41 {
+                return None;
+            }
+            let req_id = read_u64(&mut cur)?;
+            let sha256 = read_fixed_32(&mut cur)?;
+            let code = MediaErrorCode::from_u8(read_u8(&mut cur)?)?;
+            if req_id == 0 {
+                return None;
+            }
+            Some(Msg::MediaError {
+                req_id,
+                sha256,
+                code,
+            })
+        }
+        COMPACT_TAG_MEDIA_CANCEL => {
+            if cur.len() != 12 {
+                return None;
+            }
+            let site = read_u32(&mut cur)?;
+            let req_id = read_u64(&mut cur)?;
+            Some(Msg::MediaCancel { site, req_id })
         }
         _ => None,
     }
@@ -8891,13 +9333,14 @@ mod tests {
     #[test]
     fn protocol_generation_negotiation_matrix_and_copy() {
         // Window invariant: current generation N supports N and N - 1.
-        assert_eq!(PROTOCOL_GEN_CURRENT, 8);
-        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 7);
+        assert_eq!(PROTOCOL_GEN_CURRENT, 9);
+        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 8);
         assert_eq!(PROTOCOL_GEN_CANVAS_OBJECT_TX, 5);
         assert_eq!(PROTOCOL_GEN_SHEET_FILTER_SYNC, 6);
         assert_eq!(PROTOCOL_GEN_PEER_EQ_META, 6);
         assert_eq!(PROTOCOL_GEN_DYNAMIC_ARRAY_TX, 7);
         assert_eq!(PROTOCOL_GEN_COMPACT_PERF_V8, 8);
+        assert_eq!(PROTOCOL_GEN_MEDIA_CHANNEL, 9);
         assert_eq!(PROTOCOL_GEN_CURRENT - PROTOCOL_GEN_MIN_SUPPORTED, 1);
 
         // N <-> N: Compatible, no denial, no upgrade notice.
@@ -8915,8 +9358,8 @@ mod tests {
         assert!(same.upgrade_notice(ProtocolRole::Host, Some("张三")).is_none());
         assert!(same.upgrade_notice(ProtocolRole::Guest, None).is_none());
 
-        // N <-> N - 1 (Gen 7): UpgradeRecommended, allowed with clear Chinese guidance.
-        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 6);
+        // N <-> N - 1 (Gen 8): UpgradeRecommended, allowed with clear Chinese guidance.
+        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 7);
         assert_eq!(
             prev,
             ProtocolNegotiation::UpgradeRecommended {
@@ -8928,9 +9371,9 @@ mod tests {
         assert!(prev.is_upgrade_recommended() && prev.is_allowed() && !prev.is_rejected());
         assert!(prev.denial_message(ProtocolRole::Host).is_none());
         let host_notice = prev.upgrade_notice(ProtocolRole::Host, Some("李四")).unwrap();
-        assert!(host_notice.contains("李四") && host_notice.contains("第 7 代") && host_notice.contains("升级"));
+        assert!(host_notice.contains("李四") && host_notice.contains("第 8 代") && host_notice.contains("升级"));
         let guest_notice = prev.upgrade_notice(ProtocolRole::Guest, None).unwrap();
-        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 7 代") && guest_notice.contains("升级"));
+        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 8 代") && guest_notice.contains("升级"));
 
         // N <-> N + 1 (future peer that still accepts N): UpgradeRecommended.
         let next = negotiate_with_current(PROTOCOL_GEN_CURRENT + 1, PROTOCOL_GEN_CURRENT);
@@ -8938,7 +9381,11 @@ mod tests {
         let guest_upgrade_self = next.upgrade_notice(ProtocolRole::Guest, None).unwrap();
         assert!(guest_upgrade_self.contains("新版协作协议") && guest_upgrade_self.contains("升级本机"));
 
-        // N <-> Gen 6 / Gen 5 / Gen 4 / Gen 3 / Gen 2 (< N - 1): RejectedTooOld for both Host and Guest.
+        // N <-> Gen 7 / Gen 6 / Gen 5 / Gen 4 / Gen 3 / Gen 2 (< N - 1): RejectedTooOld for both Host and Guest.
+        let gen7 = negotiate_with_current(7, 6);
+        assert!(gen7.is_rejected() && !gen7.is_allowed());
+        assert!(gen7.denial_message(ProtocolRole::Host).unwrap().contains("升级客户端"));
+        assert!(gen7.denial_message(ProtocolRole::Guest).unwrap().contains("升级宿主"));
         let gen6 = negotiate_with_current(6, 5);
         assert!(gen6.is_rejected() && !gen6.is_allowed());
         assert!(gen6.denial_message(ProtocolRole::Host).unwrap().contains("升级客户端"));
@@ -8973,7 +9420,7 @@ mod tests {
         assert!(gen0.is_rejected());
         assert!(gen0.denial_message(ProtocolRole::Guest).unwrap().contains("升级宿主"));
 
-        // N <-> Future Gen 10 requiring min Gen 9 (> N): RejectedTooOld pointing at local upgrade.
+        // N <-> Future Gen 11 requiring min Gen 10 (> N): RejectedTooOld pointing at local upgrade.
         let future_too_new = negotiate_with_current(PROTOCOL_GEN_CURRENT + 2, PROTOCOL_GEN_CURRENT + 1);
         assert_eq!(
             future_too_new,
@@ -8988,7 +9435,7 @@ mod tests {
         let host_too_old = future_too_new.denial_message(ProtocolRole::Host).unwrap();
         assert!(host_too_old.contains("升级宿主") && host_too_old.contains("低于对方最低要求"));
 
-        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=8, min=10): rejected as local below min.
+        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=9, min=11): rejected as local below min.
         let corrupt = negotiate_with_current(PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_CURRENT + 2);
         assert!(corrupt.is_rejected());
         assert!(corrupt.denial_message(ProtocolRole::Guest).unwrap().contains("升级客户端"));
@@ -8996,23 +9443,23 @@ mod tests {
 
     #[test]
     fn protocol_handshake_messages_effective_capabilities_and_registry_completeness() {
-        // 1. Minimal Gen 8 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
-        //    plus Gen 4..8 capabilities, while preserving optional transport negotiation (binary_v3 / compact_v3).
-        let minimal_gen8_text: Msg = serde_json::from_str(
-            r#"{"t":"Hello","site":2,"name":"Gen8Text","doc":"d","proof":"p","protocol_gen":8,"min_protocol_gen":7,"binary_v3":false,"compact_v3":false}"#,
+        // 1. Minimal Gen 9 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
+        //    plus Gen 4..9 capabilities, while preserving optional transport negotiation (binary_v3 / compact_v3).
+        let minimal_gen9_text: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":2,"name":"Gen9Text","doc":"d","proof":"p","protocol_gen":9,"min_protocol_gen":8,"binary_v3":false,"compact_v3":false}"#,
         )
         .unwrap();
-        assert_eq!(minimal_gen8_text.effective_protocol_gen(), Some(8));
-        assert_eq!(minimal_gen8_text.effective_min_protocol_gen(), Some(7));
+        assert_eq!(minimal_gen9_text.effective_protocol_gen(), Some(9));
+        assert_eq!(minimal_gen9_text.effective_min_protocol_gen(), Some(8));
         assert_eq!(
-            minimal_gen8_text.negotiate_protocol(),
+            minimal_gen9_text.negotiate_protocol(),
             Some(ProtocolNegotiation::Compatible {
-                local_gen: 8,
-                peer_gen: 8,
+                local_gen: 9,
+                peer_gen: 9,
             })
         );
-        let caps = minimal_gen8_text.effective_capabilities().unwrap();
-        assert_eq!(caps.protocol_gen, 8);
+        let caps = minimal_gen9_text.effective_capabilities().unwrap();
+        assert_eq!(caps.protocol_gen, 9);
         assert!(caps.reorder_tx && caps.cell_shifts && caps.room_tx && caps.full_tx_overlay);
         assert!(caps.conditional_paste && caps.table_image_sync && caps.overlay_unicode_labels);
         assert!(caps.pivot_sync && caps.validation_sync && caps.table_filter_sync);
@@ -9024,27 +9471,40 @@ mod tests {
         assert!(caps.supports_peer_eq_meta());
         assert!(caps.supports_dynamic_array_tx());
         assert!(caps.supports_merge_snapshot());
+        assert!(caps.supports_media_channel());
         assert!(!caps.binary_v3 && !caps.compact_v3 && !caps.uses_compact_v3());
-        assert!(!caps.supports_lz4_v3() && !caps.supports_compact_perf_v8());
+        assert!(!caps.supports_lz4_v3() && !caps.supports_compact_perf_v8() && !caps.supports_compact_media_v9());
 
-        // Gen 8 with binary_v3 only -> LZ4 enabled, compact_perf_v8 disabled.
-        let gen8_bin = ProtocolCapabilities::current_with_transport(true, false);
-        assert!(gen8_bin.supports_lz4_v3() && !gen8_bin.supports_compact_perf_v8() && gen8_bin.supports_merge_snapshot());
-        // Gen 8 with binary_v3 + compact_v3 -> all v8 transport features enabled.
-        let gen8_compact = ProtocolCapabilities::current_with_transport(true, true);
-        assert!(gen8_compact.supports_lz4_v3() && gen8_compact.supports_compact_perf_v8() && gen8_compact.supports_merge_snapshot());
+        // Gen 9 with binary_v3 only -> LZ4 & media_channel enabled, compact_perf_v8 / compact_media_v9 disabled.
+        let gen9_bin = ProtocolCapabilities::current_with_transport(true, false);
+        assert!(
+            gen9_bin.supports_lz4_v3()
+                && !gen9_bin.supports_compact_perf_v8()
+                && gen9_bin.supports_merge_snapshot()
+                && gen9_bin.supports_media_channel()
+                && !gen9_bin.supports_compact_media_v9()
+        );
+        // Gen 9 with binary_v3 + compact_v3 -> all v8/v9 transport features enabled.
+        let gen9_compact = ProtocolCapabilities::current_with_transport(true, true);
+        assert!(
+            gen9_compact.supports_lz4_v3()
+                && gen9_compact.supports_compact_perf_v8()
+                && gen9_compact.supports_merge_snapshot()
+                && gen9_compact.supports_media_channel()
+                && gen9_compact.supports_compact_media_v9()
+        );
 
-        // 2. Both directions preserve Gen 7 (N - 1) features with UpgradeRecommended and disable Gen 8 wire features.
+        // 2. Both directions preserve Gen 8 (N - 1) features with UpgradeRecommended and disable Gen 9 media channel.
         for kind in ["Hello", "Welcome"] {
             let mut wire = serde_json::json!({
-                "t": kind, "site": 3, "doc": "d", "protocol_gen": 7, "min_protocol_gen": 6,
+                "t": kind, "site": 3, "doc": "d", "protocol_gen": 8, "min_protocol_gen": 7,
                 "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true, "full_tx_overlay": true,
                 "conditional_paste": true, "table_image_sync": true, "sort_permutation": true,
                 "palette_styles": true, "pivot_sync": true, "validation_sync": true,
                 "table_filter_sync": true, "binary_v3": true, "compact_v3": true,
             });
             if kind == "Hello" {
-                wire["name"] = "Gen7".into();
+                wire["name"] = "Gen8".into();
                 wire["proof"] = "p".into();
                 wire["overlay_unicode_labels"] = true.into();
             } else {
@@ -9053,15 +9513,16 @@ mod tests {
                 wire["structural_ack"] = true.into();
                 wire["thread_changes"] = true.into();
             }
-            let gen7: Msg = serde_json::from_value(wire.clone()).unwrap();
-            assert!(gen7.negotiate_protocol().unwrap().is_upgrade_recommended());
-            let caps7 = gen7.effective_capabilities().unwrap();
-            assert_eq!(caps7.protocol_gen, 7);
-            assert!(caps7.supports_sheet_tab_tx() && caps7.supports_canvas_object_tx());
-            assert!(caps7.supports_full_reorder_tx() && caps7.supports_sheet_filter_sync());
-            assert!(caps7.supports_peer_eq_meta() && caps7.supports_dynamic_array_tx());
-            assert!(caps7.binary_v3 && caps7.uses_compact_v3());
-            assert!(!caps7.supports_lz4_v3() && !caps7.supports_compact_perf_v8() && !caps7.supports_merge_snapshot());
+            let gen8: Msg = serde_json::from_value(wire.clone()).unwrap();
+            assert!(gen8.negotiate_protocol().unwrap().is_upgrade_recommended());
+            let caps8 = gen8.effective_capabilities().unwrap();
+            assert_eq!(caps8.protocol_gen, 8);
+            assert!(caps8.supports_sheet_tab_tx() && caps8.supports_canvas_object_tx());
+            assert!(caps8.supports_full_reorder_tx() && caps8.supports_sheet_filter_sync());
+            assert!(caps8.supports_peer_eq_meta() && caps8.supports_dynamic_array_tx());
+            assert!(caps8.binary_v3 && caps8.uses_compact_v3());
+            assert!(caps8.supports_lz4_v3() && caps8.supports_compact_perf_v8() && caps8.supports_merge_snapshot());
+            assert!(!caps8.supports_media_channel() && !caps8.supports_compact_media_v9());
 
             for missing in ["table_filter_sync", "room_tx", "conditional_paste"] {
                 let mut partial = wire.clone();
@@ -9073,11 +9534,23 @@ mod tests {
                 assert_eq!(limited.supports_peer_eq_meta(), missing != "room_tx");
                 assert_eq!(limited.supports_full_reorder_tx(), missing == "table_filter_sync");
                 assert!(limited.supports_dynamic_array_tx());
-                assert!(!limited.supports_compact_perf_v8());
+                assert!(!limited.supports_media_channel());
             }
         }
 
-        // Gen 6 fields remain readable for diagnosis, but Gen 6 is now below the [7, 8] window.
+        // Gen 7 fields remain readable for diagnosis, but Gen 7 is now below the [8, 9] window.
+        let legacy_gen7: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":3,"name":"Gen7","doc":"d","proof":"p","protocol_gen":7,"min_protocol_gen":6,"reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":true,"binary_v3":true,"compact_v3":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_gen7.effective_protocol_gen(), Some(7));
+        assert!(legacy_gen7.negotiate_protocol().unwrap().is_rejected());
+        let caps7 = legacy_gen7.effective_capabilities().unwrap();
+        assert_eq!(caps7.protocol_gen, 7);
+        assert!(caps7.supports_dynamic_array_tx());
+        assert!(!caps7.supports_lz4_v3() && !caps7.supports_compact_perf_v8() && !caps7.supports_media_channel());
+
+        // Gen 6 fields remain readable for diagnosis, but Gen 6 is now below the [8, 9] window.
         let legacy_gen6: Msg = serde_json::from_str(
             r#"{"t":"Hello","site":3,"name":"Gen6","doc":"d","proof":"p","protocol_gen":6,"min_protocol_gen":5,"reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":false,"binary_v3":true,"compact_v3":false}"#,
         )
@@ -10734,5 +11207,245 @@ mod tests {
             }
             other => panic!("expected CellShiftOverlayPart, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn gen9_media_channel_binary_codec_json_fallback_and_validation_bounds() {
+        let sha: [u8; 32] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+            0x70, 0x80, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+            0x66, 0x77, 0x88, 0x99,
+        ];
+
+        // 1. MediaGet compact (0x0F, exact 58 B) & JSON roundtrip
+        let get = Msg::MediaGet {
+            site: 7,
+            req_id: 42,
+            sha256: sha,
+            offset: 131_072,
+            max_bytes: 262_144,
+            priority: MEDIA_PRIO_VIEWPORT,
+        };
+        assert!(get.is_within_limits());
+        assert!(get.validate_guest_write(0).is_ok());
+        let bin_get = encode_msg_compact_v8(&get);
+        assert_eq!(bin_get.len(), 58);
+        assert_eq!(bin_get[0], COMPACT_TAG_MEDIA_GET);
+        match decode_msg_compact(&bin_get) {
+            Some(Msg::MediaGet {
+                site,
+                req_id,
+                sha256,
+                offset,
+                max_bytes,
+                priority,
+            }) => {
+                assert_eq!((site, req_id, offset, max_bytes, priority), (7, 42, 131_072, 262_144, MEDIA_PRIO_VIEWPORT));
+                assert_eq!(sha256, sha);
+            }
+            other => panic!("expected MediaGet, got {other:?}"),
+        }
+        let json_get = serde_json::to_string(&get).unwrap();
+        assert!(json_get.contains("0123456789abcdef1020304050607080aabbccddeeff00112233445566778899"));
+        let json_get_dec: Msg = serde_json::from_str(&json_get).unwrap();
+        assert!(json_get_dec.is_within_limits());
+
+        // 2. MediaChunk compact (0x10, 62 B header + payload) & JSON base64 fallback
+        let payload = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42];
+        let chunk = Msg::MediaChunk {
+            req_id: 42,
+            sha256: sha,
+            offset: 0,
+            total: payload.len() as u64,
+            data_b64: String::new(),
+            raw_data: payload.clone(),
+            done: true,
+        };
+        assert!(chunk.is_within_limits());
+        assert!(chunk.validate_guest_write(0).is_err(), "guest must never send MediaChunk");
+        let bin_chunk = encode_msg_compact_v8(&chunk);
+        assert_eq!(bin_chunk.len(), 62 + payload.len());
+        assert_eq!(bin_chunk[0], COMPACT_TAG_MEDIA_CHUNK);
+        match decode_msg_compact(&bin_chunk) {
+            Some(Msg::MediaChunk {
+                req_id,
+                sha256,
+                offset,
+                total,
+                data_b64,
+                raw_data,
+                done,
+            }) => {
+                assert_eq!((req_id, offset, total, done), (42, 0, 5, true));
+                assert_eq!(sha256, sha);
+                assert!(data_b64.is_empty());
+                assert_eq!(raw_data, payload);
+            }
+            other => panic!("expected MediaChunk, got {other:?}"),
+        }
+
+        // JSON base64 MediaChunk converts cleanly into compact 0x10 and decodes via helper
+        let b64_chunk = Msg::MediaChunk {
+            req_id: 99,
+            sha256: sha,
+            offset: 0,
+            total: 5,
+            data_b64: <base64::engine::GeneralPurpose as base64::Engine>::encode(
+                &base64::engine::general_purpose::STANDARD,
+                &payload,
+            ),
+            raw_data: Vec::new(),
+            done: true,
+        };
+        assert!(b64_chunk.is_within_limits());
+        assert_eq!(
+            decode_media_chunk_payload(&[], match &b64_chunk {
+                Msg::MediaChunk { data_b64, .. } => data_b64,
+                _ => unreachable!(),
+            })
+            .unwrap()
+            .as_ref(),
+            payload.as_slice()
+        );
+        let transcoded = encode_msg_compact_v8(&b64_chunk);
+        assert_eq!(transcoded[0], COMPACT_TAG_MEDIA_CHUNK);
+        assert!(matches!(
+            decode_msg_compact(&transcoded),
+            Some(Msg::MediaChunk { req_id: 99, ref raw_data, ref data_b64, done: true, .. })
+                if raw_data == &payload && data_b64.is_empty()
+        ));
+
+        // 3. MediaError (0x11, exact 42 B) & MediaCancel (0x12, exact 13 B)
+        for code in [
+            MediaErrorCode::Unauthorized,
+            MediaErrorCode::NotFound,
+            MediaErrorCode::TooLarge,
+            MediaErrorCode::Busy,
+            MediaErrorCode::IoError,
+        ] {
+            let err = Msg::MediaError {
+                req_id: 42,
+                sha256: sha,
+                code,
+            };
+            assert!(err.is_within_limits());
+            assert!(err.validate_guest_write(0).is_err(), "guest must never send MediaError");
+            let bin = encode_msg_compact_v8(&err);
+            assert_eq!(bin.len(), 42);
+            assert_eq!(bin[0], COMPACT_TAG_MEDIA_ERROR);
+            assert!(matches!(
+                decode_msg_compact(&bin),
+                Some(Msg::MediaError { req_id: 42, sha256: s, code: c }) if s == sha && c == code
+            ));
+            assert_eq!(code.is_retryable(), matches!(code, MediaErrorCode::Busy | MediaErrorCode::IoError));
+        }
+
+        let cancel_all = Msg::MediaCancel { site: 7, req_id: 0 };
+        assert!(cancel_all.is_within_limits());
+        assert!(cancel_all.validate_guest_write(0).is_ok());
+        let bin_cancel = encode_msg_compact_v8(&cancel_all);
+        assert_eq!(bin_cancel.len(), 13);
+        assert_eq!(bin_cancel[0], COMPACT_TAG_MEDIA_CANCEL);
+        assert!(matches!(
+            decode_msg_compact(&bin_cancel),
+            Some(Msg::MediaCancel { site: 7, req_id: 0 })
+        ));
+
+        // 4. Bounds & corruption rejection
+        assert!(!Msg::MediaGet {
+            site: 1,
+            req_id: 0,
+            sha256: sha,
+            offset: 0,
+            max_bytes: 0,
+            priority: 0,
+        }
+        .is_within_limits());
+        assert!(!Msg::MediaGet {
+            site: 1,
+            req_id: 1,
+            sha256: sha,
+            offset: 0,
+            max_bytes: 0,
+            priority: MAX_MEDIA_PRIORITY + 1,
+        }
+        .is_within_limits());
+        assert!(!Msg::MediaGet {
+            site: 1,
+            req_id: 1,
+            sha256: sha,
+            offset: MAX_MEDIA_ASSET_BYTES,
+            max_bytes: 1,
+            priority: 0,
+        }
+        .is_within_limits());
+        assert!(!Msg::MediaChunk {
+            req_id: 1,
+            sha256: sha,
+            offset: 0,
+            total: MAX_MEDIA_ASSET_BYTES + 1,
+            data_b64: String::new(),
+            raw_data: vec![1],
+            done: false,
+        }
+        .is_within_limits());
+        assert!(!Msg::MediaChunk {
+            req_id: 1,
+            sha256: sha,
+            offset: 0,
+            total: MAX_MEDIA_CHUNK_BYTES as u64 + 10,
+            data_b64: String::new(),
+            raw_data: vec![1; MAX_MEDIA_CHUNK_BYTES + 1],
+            done: false,
+        }
+        .is_within_limits());
+        assert!(!Msg::MediaChunk {
+            req_id: 1,
+            sha256: sha,
+            offset: 4,
+            total: 5,
+            data_b64: String::new(),
+            raw_data: vec![1, 2],
+            done: true,
+        }
+        .is_within_limits());
+        assert!(!Msg::MediaChunk {
+            req_id: 1,
+            sha256: sha,
+            offset: 0,
+            total: 5,
+            data_b64: String::new(),
+            raw_data: Vec::new(),
+            done: false,
+        }
+        .is_within_limits());
+        assert!(!Msg::MediaError {
+            req_id: 0,
+            sha256: sha,
+            code: MediaErrorCode::NotFound,
+        }
+        .is_within_limits());
+
+        // Corrupt compact binary frames must decode as None
+        let mut bad_get_trailing = bin_get.clone();
+        bad_get_trailing.push(0);
+        assert!(decode_msg_compact(&bad_get_trailing).is_none());
+        let mut bad_get_prio = bin_get.clone();
+        bad_get_prio[57] = 9;
+        assert!(decode_msg_compact(&bad_get_prio).is_none());
+        let mut bad_chunk_done = bin_chunk.clone();
+        bad_chunk_done[57] = 2;
+        assert!(decode_msg_compact(&bad_chunk_done).is_none());
+        let mut bad_chunk_overflow = encode_media_chunk_compact(1, &sha, 4, 5, &[1, 2], true);
+        assert!(decode_msg_compact(&bad_chunk_overflow).is_none());
+        bad_chunk_overflow.truncate(20);
+        assert!(decode_msg_compact(&bad_chunk_overflow).is_none());
+        let mut bad_err_code = encode_media_error_compact(1, &sha, MediaErrorCode::NotFound);
+        bad_err_code[41] = 99;
+        assert!(decode_msg_compact(&bad_err_code).is_none());
+        assert!(serde_json::from_str::<Msg>(
+            r#"{"t":"MediaError","req_id":1,"sha256":"short","code":"NotFound"}"#
+        )
+        .is_err());
     }
 }

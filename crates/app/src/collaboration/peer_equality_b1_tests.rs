@@ -1942,7 +1942,7 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
     };
 
     // 1. Gen 5 & Gen 6 are outside the Gen 8/7 window. A full Gen 7 peer can participate throughout.
-    for retired_gen in [5u16, 6] {
+    for retired_gen in [5u16, 6, 7] {
         let (_, _, retired) = wait_hs(
             &mut host,
             &mut guest6,
@@ -1951,14 +1951,15 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
         assert_eq!(retired["t"], "Denied", "{retired}");
         assert!(retired["reason"].as_str().unwrap_or("").contains("升级客户端"));
     }
+    let min_gen = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
     let (_gen7_stream, _, full) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(6, 7, true)));
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(6, min_gen, true)));
     assert_eq!(full["t"], "Welcome", "{full}");
     assert!(host.net.as_ref().unwrap().supports_peer_eq_meta());
 
-    // A Gen 7 peer without RoomTx may join only before the room has used peer-equality metadata.
+    // A N-1 peer without RoomTx may join only before the room has used peer-equality metadata.
     let (limited_stream, _limited_sess, welcome) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(3, 7, false)));
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(3, min_gen, false)));
     assert_eq!(welcome["t"], "Welcome", "limited Gen 7 peer should join: {welcome}");
     poll_until(
         &mut [&mut host, &mut guest6],
@@ -2035,9 +2036,9 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
         |p| p[0].wb.sheet(0).row_levels.get(&1) == Some(&1),
     );
 
-    // 4. Reject both a limited Gen 7 rejoin and a retired Gen 6 peer.
+    // 4. Reject both a limited N-1 rejoin and a retired Gen 6 peer.
     let (_, _, limited) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(5, 7, false)));
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(5, min_gen, false)));
     assert_eq!(limited["t"], "Denied", "{limited}");
     assert!(limited["reason"].as_str().unwrap_or("").contains("工作表元数据"));
     let (_late_s, _late_sess, denied) =

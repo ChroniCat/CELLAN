@@ -5,7 +5,8 @@ mod merge_history;
 mod overlay;
 use merge_history::MergeHistory;
 pub use overlay::{
-    CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay, OverlayFilter,
+    CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay, MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES,
+    MAX_OVERLAY_PICTURES_PER_SHEET, OverlayCellImageMeta, OverlayFilter, OverlayMediaEntry,
     OverlayScenario as PortableScenario,
 };
 pub(crate) use conditional_paste::{runs_match_value, valid_cell, valid_style};

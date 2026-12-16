@@ -426,6 +426,15 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
         return Ok(());
     }
     let targets = crate::patch::sheet_targets(path)?;
+    // Open the archive central directory ONCE for O(1) part checks across all sheets & pictures.
+    let disk_parts: std::collections::HashSet<String> = std::fs::File::open(path)
+        .ok()
+        .and_then(|f| zip::ZipArchive::new(f).ok())
+        .map(|z| z.file_names().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let existing_parts: std::collections::HashSet<String> =
+        crate::fixups::entries_of(path).into_iter().collect();
+    let mut added_parts: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut additions: Vec<(String, Vec<u8>)> = Vec::new();
     let mut patch: Vec<(String, String)> = Vec::new();
     let mut exts: Vec<String> = Vec::new();
@@ -452,7 +461,7 @@ xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
 xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"></xdr:wsDr>"
                     .to_string()
         };
-        let old_rels = if crate::textbox::has_part(path,&draw_rels) {
+        let old_rels = if disk_parts.contains(&draw_rels) {
             crate::textbox::drawing_relationships(path,&draw_rels)?
         } else { empty_rels() };
         let mut rels = keep_other_rels(&old_rels)?;
@@ -463,11 +472,16 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
             let rid_i = format!("rIdPic{}", i + 1);
             let media = if let Some(data) = pic.data.as_ref() {
                 let part = memory_part(data, &pic.ext);
-                if !crate::textbox::has_part(path, &part) && !additions.iter().any(|(name, _)| name == &part) {
+                if !existing_parts.contains(&part) && added_parts.insert(part.clone()) {
                     additions.push((part.clone(), data.as_ref().clone()));
                 }
                 part
             } else {
+                anyhow::ensure!(
+                    existing_parts.contains(&pic.part) || added_parts.contains(&pic.part),
+                    "图片资源尚未下载完成或原包缺失（{}），无法保存",
+                    pic.part
+                );
                 pic.part.clone()
             };
             let fname = media.rsplit('/').next().unwrap_or("image1.png");
@@ -504,9 +518,9 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
             }
         }
         let body = rewrite_drawing(&existing, &anchors);
-        if crate::textbox::has_part(path, &draw_part) {
+        if disk_parts.contains(&draw_part) {
             crate::textbox::patch_sheet_drawing(&mut patch, &draw_part, body);
-            if crate::textbox::has_part(path, &draw_rels) {
+            if disk_parts.contains(&draw_rels) {
                 patch.push((draw_rels.clone(), rels));
             } else {
                 additions.push((draw_rels.clone(), rels.into_bytes()));
@@ -521,7 +535,7 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
             let target = format!("../{}", draw_part.strip_prefix("xl/").unwrap_or(&draw_part));
             let srels = crate::textbox::add_drawing_relationship(
                 &crate::textbox::drawing_relationships(path,&srels_name)?, &rid, &target)?;
-            if crate::textbox::has_part(path, &srels_name) {
+            if disk_parts.contains(&srels_name) {
                 patch.push((srels_name, srels));
             } else {
                 additions.push((srels_name, srels.into_bytes()));

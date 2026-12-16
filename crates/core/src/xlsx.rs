@@ -7008,7 +7008,7 @@ fresh_sheet_flags!(s, streamed;
     rich_dirty = !streamed && !s.rich.is_empty(),
     sparklines_dirty = !s.sparklines.is_empty(),
     textboxes_dirty = !s.textboxes.is_empty(),
-    pictures_dirty = s.pictures_dirty || s.pictures.iter().any(|p| p.data.is_some()),
+    pictures_dirty = s.pictures_dirty || !s.pictures.is_empty(),
     hyperlinks_dirty = s.hyperlinks_dirty || !s.hyperlinks.is_empty(),
 );
 

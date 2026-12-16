@@ -1007,7 +1007,7 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
     };
 
     // 1. Even complete Gen 4..6 handshakes are outside the Gen 8/7 window.
-    for generation in [4, 5, 6] {
+    for generation in [4, 5, 6, 7] {
         let jh = std::thread::spawn({
             let f = handshake.clone();
             move || f(10, generation, true)
@@ -1018,10 +1018,11 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
         assert!(denied["reason"].as_str().unwrap_or("").contains("升级客户端"));
     }
 
-    // 2. A regular Gen 7 member supports SheetFilter. A second peer lacks table_filter_sync.
+    // 2. A regular N-1 member supports SheetFilter. A second peer lacks table_filter_sync.
+    let min_gen = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
     let jh_full = std::thread::spawn({
         let f = handshake.clone();
-        move || f(13, 7, true)
+        move || f(13, min_gen, true)
     });
     poll_until(&mut [&mut host, &mut guest6], "wait full Gen 7 join", |_| jh_full.is_finished());
     let (_gen7_stream, full) = jh_full.join().unwrap();
@@ -1029,7 +1030,7 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
     assert!(host.net.as_ref().unwrap().supports_sheet_filter_sync());
     let jh = std::thread::spawn({
         let f = handshake.clone();
-        move || f(11, 7, false)
+        move || f(11, min_gen, false)
     });
     poll_until(&mut [&mut host, &mut guest6], "wait limited Gen 7 join", |_| jh.is_finished());
     let (limited_stream, welcome) = jh.join().unwrap();
@@ -1081,8 +1082,8 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
         },
     );
 
-    // 4. Once the room has used SheetFilter, the limited Gen 7 peer must upgrade to rejoin.
-    let jh_rejoin = std::thread::spawn(move || handshake(12, 7, false));
+    // 4. Once the room has used SheetFilter, the limited N-1 peer must upgrade to rejoin.
+    let jh_rejoin = std::thread::spawn(move || handshake(12, min_gen, false));
     poll_until(
         &mut [&mut host, &mut guest6],
         "wait limited Gen 7 rejoin denial",

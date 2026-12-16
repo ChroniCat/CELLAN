@@ -43,6 +43,11 @@ pub(super) struct ImgCache {
 }
 
 impl ImgCache {
+    #[cfg(test)]
+    pub(crate) fn has_failed_entries_for_test(&self) -> bool {
+        self.entries.values().any(|v| v.is_none())
+    }
+
     #[inline]
     pub(super) fn bucket_dim(px: f32) -> u32 {
         let p = px.ceil().max(64.0) as u32;

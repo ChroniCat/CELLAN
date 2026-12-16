@@ -1144,17 +1144,18 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     }
     let (mut host, mut guest6, port1) = connect_room(wb1, "b2-interop-1.xlsx", None);
 
+    let min_gen = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
     let (_gen7_stream, _, full) = wait_hs(
         &mut host,
         &mut guest6,
-        std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 6, 7, true)),
+        std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 6, min_gen, true)),
     );
     assert_eq!(full["t"], "Welcome", "{full}");
     assert!(host.net.as_ref().unwrap().supports_peer_eq_meta());
     let (limited_stream, _sess, welcome) = wait_hs(
         &mut host,
         &mut guest6,
-        std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 3, 7, false)),
+        std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 3, min_gen, false)),
     );
     assert_eq!(welcome["t"], "Welcome", "limited Gen 7 peer joins cleanly: {welcome}");
     poll_until(
@@ -1217,7 +1218,7 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     let (_, _, limited1) = wait_hs(
         &mut host,
         &mut guest6,
-        std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 5, 7, false)),
+        std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 5, min_gen, false)),
     );
     assert_eq!(limited1["t"], "Denied", "{limited1}");
     assert!(limited1["reason"].as_str().unwrap_or("").contains("升级客户端"));
@@ -1273,14 +1274,14 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     let (_, _, limited2) = wait_hs(
         &mut host2,
         &mut guest2,
-        std::thread::spawn(move || handshake_peer(port2, "b2-interop-2.xlsx", 7, 7, false)),
+        std::thread::spawn(move || handshake_peer(port2, "b2-interop-2.xlsx", 7, min_gen, false)),
     );
     assert_eq!(limited2["t"], "Denied", "{limited2}");
     assert!(limited2["reason"].as_str().unwrap_or("").contains("升级客户端"));
     let (_late_gen7, _, supported) = wait_hs(
         &mut host2,
         &mut guest2,
-        std::thread::spawn(move || handshake_peer(port2, "b2-interop-2.xlsx", 8, 7, true)),
+        std::thread::spawn(move || handshake_peer(port2, "b2-interop-2.xlsx", 8, min_gen, true)),
     );
     assert_eq!(supported["t"], "Welcome", "{supported}");
 
@@ -1318,8 +1319,8 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
 #[test]
 fn b2_zero_host_only_functional_edit_restrictions_sweep() {
     // 1. Protocol generation advances independently from the overlay format.
-    assert_eq!(sheetcore::sync::PROTOCOL_GEN_CURRENT, 8);
-    assert_eq!(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 7);
+    assert_eq!(sheetcore::sync::PROTOCOL_GEN_CURRENT, 9);
+    assert_eq!(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 8);
     assert_eq!(
         sheetcore::cell_shift_patch::CURRENT_OVERLAY_FORMAT_VERSION,
         1

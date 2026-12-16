@@ -4001,7 +4001,17 @@ fn single_file_guest_save_as_preserves_long_chinese_table_columns_and_pictures()
     guest.join_shared();
 
     let deadline = Instant::now() + Duration::from_secs(6);
-    while (!guest.doc.collab.joined_doc || guest.wb.sheet(0).tables.is_empty()) && Instant::now() < deadline {
+    while (!guest.doc.collab.joined_doc
+        || guest.wb.sheet(0).tables.is_empty()
+        || guest.doc.collab.media.has_pending()
+        || guest
+            .wb
+            .sheet(0)
+            .pictures
+            .first()
+            .is_none_or(|p| p.data.is_none()))
+        && Instant::now() < deadline
+    {
         host.poll_net();
         guest.poll_net();
         std::thread::sleep(Duration::from_millis(5));
@@ -4597,7 +4607,17 @@ fn encrypted_workbook_and_large_picture_sync_and_oversize_warns_guest() {
     guest1.dialogs.collab_chart_app.join_addr = session_lock::format_share_invite_message("encrypted_pic.xlsx", &a1.unwrap(), &s1);
     guest1.join_shared();
     let d1 = Instant::now() + Duration::from_secs(6);
-    while (!guest1.doc.collab.joined_doc || guest1.wb.sheet(0).pictures.is_empty()) && Instant::now() < d1 {
+    while (!guest1.doc.collab.joined_doc
+        || guest1.wb.sheet(0).pictures.is_empty()
+        || guest1.doc.collab.media.has_pending()
+        || guest1
+            .wb
+            .sheet(0)
+            .pictures
+            .first()
+            .is_none_or(|p| p.data.is_none()))
+        && Instant::now() < d1
+    {
         host1.poll_net();
         guest1.poll_net();
         std::thread::sleep(Duration::from_millis(5));
@@ -4643,7 +4663,17 @@ fn encrypted_workbook_and_large_picture_sync_and_oversize_warns_guest() {
     guest2.dialogs.collab_chart_app.join_addr = session_lock::format_share_invite_message("big_pic_225.xlsx", &a2.unwrap(), &s2);
     guest2.join_shared();
     let d2 = Instant::now() + Duration::from_secs(8);
-    while (!guest2.doc.collab.joined_doc || guest2.wb.sheet(0).pictures.is_empty()) && Instant::now() < d2 {
+    while (!guest2.doc.collab.joined_doc
+        || guest2.wb.sheet(0).pictures.is_empty()
+        || guest2.doc.collab.media.has_pending()
+        || guest2
+            .wb
+            .sheet(0)
+            .pictures
+            .first()
+            .is_none_or(|p| p.data.is_none()))
+        && Instant::now() < d2
+    {
         host2.poll_net();
         guest2.poll_net();
         std::thread::sleep(Duration::from_millis(5));
@@ -4660,7 +4690,7 @@ fn encrypted_workbook_and_large_picture_sync_and_oversize_warns_guest() {
     guest2.leave_session();
     host2.leave_session();
 
-    // 3. 超过 8 MiB 硬上限的图片：不再静默丢失，记录 skipped_pictures 并在访客端弹出显式警告横幅
+    // 3. 旧内联通道 8 MiB 与 Gen 9 媒体通道 64 MiB 硬上限：超限图片不再静默丢失，记录 skipped_pictures 并向访客弹出显式警告横幅
     let mut huge_wb = Workbook::new_blank();
     huge_wb.sheets[0].pictures.push(sheetcore::pic::Picture {
         rect: (0, 0, 2, 2),
@@ -4674,6 +4704,12 @@ fn encrypted_workbook_and_large_picture_sync_and_oversize_warns_guest() {
     });
     let huge_overlay = sheetcore::cell_shift_patch::CellShiftOverlay::capture(&huge_wb);
     assert_eq!(huge_overlay.skipped_pictures(), 1);
+    huge_wb.sheets[0].pictures[0].data = Some(std::sync::Arc::new(vec![
+        0u8;
+        sheetcore::sync::MAX_MEDIA_ASSET_BYTES
+            as usize
+            + 1
+    ]));
 
     let mut host3 = app();
     host3.workspace.has_open_workbook = true;
