@@ -780,6 +780,11 @@ pub struct McpToolSpec {
     pub read_only_hint: bool,
     #[serde(default)]
     pub destructive_hint: bool,
+    /// True only when the user explicitly configured the MCP server with
+    /// `McpServerConfig::default_read_only == true`. Untrusted servers cannot
+    /// skip approval solely by self-declaring `annotations.readOnlyHint: true`.
+    #[serde(default)]
+    pub server_default_read_only: bool,
 }
 
 /// Normalized result returned by an MCP `tools/call` invocation.

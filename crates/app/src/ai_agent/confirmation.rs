@@ -153,7 +153,6 @@ fn reorder_preview(
 
 pub(super) struct BackgroundDiff {
     pub rx: mpsc::Receiver<Result<AiPendingPreview, String>>,
-    pub label: String,
     pub revision: (u64, u64, u64),
 }
 
@@ -193,6 +192,7 @@ impl SheetApp {
     /// under `mode` (`Confirm` / `Auto` / `Turbo`).
     ///
     /// Note: callers still validate and normalize arguments even when this returns `false`.
+    #[cfg(test)]
     pub(crate) fn ai_call_requires_confirmation_in_mode(
         &self,
         call: &ToolCallSpec,
@@ -233,6 +233,7 @@ impl SheetApp {
         }
     }
 
+    #[cfg(test)]
     fn ai_call_bulk_overwrites_existing(&self, call: &ToolCallSpec) -> bool {
         let requested_sheet = call.arguments.get("sheet").and_then(JsonValue::as_str);
         let Some(index) = self.resolve_sheet_index(requested_sheet) else {
@@ -318,6 +319,7 @@ impl SheetApp {
         })
     }
 
+    #[cfg(test)]
     fn ai_comment_call_deletes_existing(&self, call: &ToolCallSpec) -> bool {
         let Some(ops) = call.arguments.get("ops").and_then(JsonValue::as_array) else {
             return false;
@@ -351,7 +353,7 @@ impl SheetApp {
     pub(super) fn start_reorder_diff(
         &self,
         call: &ToolCallSpec,
-        label: &str,
+        _label: &str,
         ctx: &egui::Context,
     ) -> Option<BackgroundDiff> {
         let args = &call.arguments;
@@ -383,10 +385,10 @@ impl SheetApp {
         }
         Some(BackgroundDiff {
             rx,
-            label: label.to_owned(),
             revision: self.ai_calc_revision(),
         })
     }
+    #[cfg(test)]
     pub(crate) fn stage_ai_confirmation(
         &self,
         call: &mut ToolCallSpec,

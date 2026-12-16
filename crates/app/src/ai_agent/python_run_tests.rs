@@ -456,10 +456,9 @@ fn python_room_sheet_local_rejection_skips_dependent_write() {
     let ctx = egui::Context::default();
     let (_host, guest) = crate::data_reorder::sort_apps_with_baseline(&env, |_| {});
     let TestDriver {
-        mut app,
+        app: mut guest,
         harness,
     } = TestDriver::room(guest, &ctx);
-    let mut guest = app;
     let original = guest.wb.sheet(0).value(0, 0);
 
     let rejected = harness.run_python(

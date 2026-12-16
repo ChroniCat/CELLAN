@@ -236,6 +236,7 @@ impl AiConfig {
         }
     }
 
+    #[cfg(test)]
     pub fn load_from(path: &Path) -> Self {
         Self::read_config(path).0
     }
@@ -340,6 +341,7 @@ impl AiConfig {
         (cfg, String::new())
     }
 
+    #[cfg(test)]
     pub fn load() -> Self {
         Self::load_with_notice().0
     }
@@ -466,6 +468,7 @@ impl AiConfig {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn save_to(&self, path: &Path) {
         let _ = self.try_save_to(path);
     }
@@ -525,6 +528,7 @@ pub(super) struct ParsedUrl {
     pub(super) https: bool,
     pub(super) host: String,
     pub(super) port: u16,
+    #[allow(dead_code)]
     pub(super) base_path: String,
     pub(super) pin_private_dns: bool,
 }

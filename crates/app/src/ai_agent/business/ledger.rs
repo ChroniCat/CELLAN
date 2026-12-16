@@ -217,6 +217,7 @@ impl Ledger {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn finish(
         self,
         mode: &str,

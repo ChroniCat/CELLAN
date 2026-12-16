@@ -174,7 +174,8 @@ fn is_stream_options_rejected(status: u32, body: &str) -> bool {
 /// Classifies an HTTP status code + error body snippet into a [`ProviderError`].
 #[must_use]
 pub fn classify_http_status(status: u32, body: &str) -> ProviderError {
-    let preview: String = body.trim().chars().take(180).collect();
+    let redacted_body = super::rollout::redact_secrets_in_text(body.trim());
+    let preview: String = redacted_body.chars().take(180).collect();
     let detail = |note: Option<&str>| -> String {
         match (note, preview.is_empty()) {
             (Some(n), true) => format!("HTTP {status}（{n}）"),
@@ -756,15 +757,11 @@ pub fn build_responses_request_body(req: &ProviderRequest) -> JsonValue {
         );
     }
     body.insert("stream".to_owned(), json!(true));
-    if let Some(prev_id) = req
-        .previous_response_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        body.insert("previous_response_id".to_owned(), json!(prev_id.trim()));
-    } else {
-        body.insert("store".to_owned(), json!(false));
-    }
+    // Stateless full-transcript Responses API requests always set `store: false`
+    // (paired with `prompt_cache_key` + `reasoning.encrypted_content`). Never emit
+    // `previous_response_id` alongside `store: false` / full transcript `items`,
+    // otherwise Round 2+ breaks with HTTP 400/404 ("Previous response not found").
+    body.insert("store".to_owned(), json!(false));
     if let Some(cache_key) = req
         .prompt_cache_key
         .as_deref()
@@ -808,10 +805,11 @@ pub fn build_responses_compact_body(req: &CompactionRequest) -> JsonValue {
         "input".to_owned(),
         JsonValue::Array(serialize_responses_input(&req.items)),
     );
-    if let Some(prev_id) = req
-        .previous_response_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
+    if req.items.is_empty()
+        && let Some(prev_id) = req
+            .previous_response_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
     {
         body.insert("previous_response_id".to_owned(), json!(prev_id.trim()));
     }
@@ -4009,7 +4007,7 @@ impl HttpModelProvider {
             items,
             tools: Vec::new(),
             parallel_tool_calls: false,
-            previous_response_id: req.previous_response_id.clone(),
+            previous_response_id: None,
             prompt_cache_key: None,
         };
 
@@ -5372,5 +5370,48 @@ mod tests {
             redirect.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn responses_api_stateless_mode_always_sets_store_false_and_redacts_http_error_secrets() {
+        let cfg = loopback_config(8080, "/v1/responses", WireApi::Responses);
+        let req = ProviderRequest {
+            config: cfg,
+            wire_api: WireApi::Responses,
+            system_prompt: "static prompt".to_owned(),
+            items: vec![AgentItem::UserMessage {
+                id: 1,
+                text: "round 2".to_owned(),
+                attachments: Vec::new(),
+                steered: false,
+            }],
+            tools: Vec::new(),
+            parallel_tool_calls: false,
+            // Even if a caller populates previous_response_id, full-transcript
+            // stateless mode MUST keep store=false and omit previous_response_id.
+            previous_response_id: Some("resp_unstored_123".to_owned()),
+            prompt_cache_key: Some("cellan-sess-1".to_owned()),
+        };
+        let body = build_responses_request_body(&req);
+        assert_eq!(body["store"], json!(false));
+        assert!(
+            body.get("previous_response_id").is_none(),
+            "stateless full-transcript request must never emit previous_response_id: {body}"
+        );
+        assert_eq!(body["prompt_cache_key"], json!("cellan-sess-1"));
+
+        // HTTP error classification must redact echoed API keys, Bearer/Basic tokens, and URL creds.
+        let err = classify_http_status(
+            401,
+            "Invalid API key sk-proj-supersecretkey123456 with Bearer tok_secret_987654321 at https://alice:topsecret@proxy.internal/v1",
+        );
+        let msg = err.to_string();
+        for leaked in ["supersecretkey123456", "tok_secret_987654321", "alice:topsecret"] {
+            assert!(
+                !msg.contains(leaked),
+                "classify_http_status leaked secret `{leaked}`: {msg}"
+            );
+        }
+        assert!(msg.contains("[REDACTED]"), "expected redaction marker: {msg}");
     }
 }

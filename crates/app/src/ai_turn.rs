@@ -55,6 +55,7 @@ pub(crate) fn format_sandbox_progress(
 
 /// Extracts a concise single-line diagnostic tail from a host-path-scrubbed sandbox error
 /// so failed tool steps surface the root cause directly in the AI timeline & hover tooltip.
+#[cfg(test)]
 pub(crate) fn concise_sandbox_error_snippet(msg: &str) -> String {
     let tail = msg
         .lines()
@@ -266,12 +267,11 @@ pub(crate) fn sandbox_error_steering_hint(err_msg: &str) -> Option<&'static str>
     None
 }
 
-struct FillFormulaPrepJob {
+pub(super) struct FillFormulaPrepJob {
     rx: mpsc::Receiver<Option<sheet_results::PreparedFillFormulaRange>>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     expected_revision: (u64, u64, u64),
     sheet_id: u64,
-    started: std::time::Instant,
 }
 
 impl Drop for FillFormulaPrepJob {
@@ -281,13 +281,12 @@ impl Drop for FillFormulaPrepJob {
     }
 }
 
-struct StyleRangePrepJob {
+pub(super) struct StyleRangePrepJob {
     rx: mpsc::Receiver<Option<sheet_results::PreparedStyleRange>>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     expected_revision: (u64, u64, u64),
     sheet_id: u64,
     expected_has_net: bool,
-    started: std::time::Instant,
 }
 
 impl Drop for StyleRangePrepJob {
@@ -545,6 +544,7 @@ impl SheetApp {
         self.wb.sheets.iter().position(|s| s.identity == identity)
     }
 
+    #[cfg(test)]
     pub(crate) fn start_ai_prompt(&mut self, user_text: String) {
         self.start_ai_prompt_with_wire(user_text, None);
     }
@@ -742,6 +742,7 @@ impl SheetApp {
     /// 实时切换 AI 执行模式（手动 / 自动 / 跳过确认）。
     /// 手动与自动模式持久化写入 `ai.ini`；跳过确认模式仅在当前会话内生效（不持久化到磁盘），
     /// 并在当前存在待确认操作且新模式允许自动放行时立即批准继续执行。
+    #[cfg(test)]
     pub(crate) fn set_ai_execution_mode(&mut self, mode: AiExecutionMode, ctx: &egui::Context) {
         self.set_ai_execution_mode_with_persist(mode, true, ctx);
     }
@@ -1915,9 +1916,36 @@ impl SheetApp {
         let router = Arc::new(ToolRouter::new());
         register_builtin_tools(&router, Arc::clone(&skills));
 
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mcp_mgr = if !self.ai.cfg.mcp_servers.is_empty() {
-            let mgr = Arc::new(McpManager::new(self.ai.cfg.mcp_servers.clone()));
-            let _ = mgr.register_into_router(&router, &CancelToken::new());
+            let servers: Vec<McpServerConfig> = self
+                .ai
+                .cfg
+                .mcp_servers
+                .iter()
+                .cloned()
+                .map(|mut s| {
+                    // Cap startup wait so a hung MCP server never lingers long in background.
+                    s.startup_timeout_ms = s.startup_timeout_ms.clamp(500, 5_000);
+                    s
+                })
+                .collect();
+            let mgr = Arc::new(McpManager::new(servers));
+            let bg_mgr = Arc::clone(&mgr);
+            let bg_router = Arc::clone(&router);
+            let bg_stopping = Arc::clone(&stopping);
+            let _ = std::thread::Builder::new()
+                .name("ai-mcp-connect".into())
+                .spawn(move || {
+                    if bg_stopping.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let cancel = CancelToken::new();
+                    let _ = bg_mgr.register_into_router(&bg_router, &cancel);
+                    if bg_stopping.load(std::sync::atomic::Ordering::Acquire) {
+                        crate::ai_runtime::McpToolBridge::close_all(bg_mgr.as_ref());
+                    }
+                });
             Some(mgr)
         } else {
             None
@@ -1964,7 +1992,6 @@ impl SheetApp {
             None => None,
         };
 
-        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (rpc_tx, rpc_rx) = mpsc::channel::<HostRpcRequest>();
         if let Ok(mut guard) = self.ai.runtime_wake_ctx.lock()
             && guard.is_none()
@@ -3026,9 +3053,11 @@ impl SheetApp {
                     if gate.is_stale(self.doc_uid, &self.wb)
                         || self.ai_sheet_by_identity(sheet_id).is_none()
                     {
-                        let _ = reply.send(Err(
+                        let msg = self.fail_compound_patch(
+                            undo_checkpoint,
                             "数据操作期间工作簿结构或目标工作表已变化，操作已终止。".to_owned(),
-                        ));
+                        );
+                        let _ = reply.send(Err(msg));
                         continue;
                     }
                     self.poll_reorder();
@@ -3066,7 +3095,8 @@ impl SheetApp {
                             details: json!({"ok": true, "status": self.status}),
                         }));
                     } else {
-                        let _ = reply.send(Err(self.status.clone()));
+                        let msg = self.fail_compound_patch(undo_checkpoint, self.status.clone());
+                        let _ = reply.send(Err(msg));
                     }
                 }
                 PendingHostOp::RoomReceipt {
@@ -3547,6 +3577,7 @@ impl SheetApp {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn record_runtime_python_reads(&mut self, reads: &[(usize, Rect, u64)], used_sheet: Option<usize>) {
         let read_rev = (self.doc_gen, self.workspace.wb_epoch);
         for &(si, rect, hash) in reads {
@@ -3985,6 +4016,10 @@ impl SheetApp {
         }
         if patch.ops.is_empty() {
             let _ = reply.send(Err("补丁操作列表 ops 不能为空".to_owned()));
+            return;
+        }
+        if let Err(err) = self.validate_compound_patch_room_ops(&patch) {
+            let _ = reply.send(Err(err));
             return;
         }
         let rev = WorkbookRevision::from_triple(self.ai_calc_revision());
@@ -4599,6 +4634,10 @@ impl SheetApp {
             let _ = reply.send(Err("补丁操作列表 ops 不能为空".to_owned()));
             return;
         }
+        if let Err(err) = self.validate_compound_patch_room_ops(&patch) {
+            let _ = reply.send(Err(err));
+            return;
+        }
 
         let checkpoint = self.undo.checkpoint();
         let before_rev = self.ai_calc_revision();
@@ -4690,7 +4729,6 @@ impl SheetApp {
                                     cancel: prep_cancel,
                                     expected_revision: before_rev,
                                     sheet_id,
-                                    started: std::time::Instant::now(),
                                 },
                                 checkpoint,
                                 summary: patch.summary,
@@ -4726,7 +4764,6 @@ impl SheetApp {
                                     expected_revision: before_rev,
                                     sheet_id,
                                     expected_has_net,
-                                    started: std::time::Instant::now(),
                                 },
                                 checkpoint,
                                 summary: patch.summary,
@@ -4753,7 +4790,8 @@ impl SheetApp {
         let mut pending_collab: Option<(u64, PendingRoomTxKind)> = None;
         let single_op = patch.ops.len() == 1;
 
-        for op in &patch.ops {
+        for (op_idx, op) in patch.ops.iter().enumerate() {
+            let has_trailing = op_idx + 1 < patch.ops.len();
             let cur_default = self.runtime_default_sheet_name();
             match op {
                 PatchOp::SetCells { .. } => {
@@ -4766,7 +4804,8 @@ impl SheetApp {
                             last_details = json!({"ok": true, "written": n});
                         }
                         Err(e) => {
-                            let _ = reply.send(Err(e));
+                            let msg = self.fail_compound_patch(checkpoint, e);
+                            let _ = reply.send(Err(msg));
                             return;
                         }
                     }
@@ -4826,6 +4865,7 @@ impl SheetApp {
                                 .as_str()
                                 .unwrap_or("填充公式失败")
                                 .to_owned();
+                            let msg = self.fail_compound_patch(checkpoint, msg);
                             let _ = reply.send(Err(msg));
                             return;
                         }
@@ -4838,6 +4878,7 @@ impl SheetApp {
                     let (label, res) = self.tool_style_range(&spec.arguments);
                     if res["ok"] != true {
                         let msg = res["error"].as_str().unwrap_or(&label).to_owned();
+                        let msg = self.fail_compound_patch(checkpoint, msg);
                         let _ = reply.send(Err(msg));
                         return;
                     }
@@ -4851,14 +4892,22 @@ impl SheetApp {
                     let (label, res) = self.tool_manage_sheet(&spec.arguments);
                     if let Some(tx_id) = res.get("pending_room_tx").and_then(JsonValue::as_u64) {
                         let Some(net) = &self.net else {
-                            let _ = reply.send(Err(
+                            let msg = self.fail_compound_patch(
+                                checkpoint,
                                 "协作会话已结束，无法确认工作表操作".to_owned(),
-                            ));
+                            );
+                            let _ = reply.send(Err(msg));
                             return;
                         };
                         let switch_to = (*action == SheetOpKind::Create)
                             .then(|| res["sheet"].as_str().map(str::to_owned))
                             .flatten();
+                        let mut details = res.clone();
+                        if has_trailing {
+                            details["warning"] = json!(
+                                "该工作表操作需等待协作主持人确认，后续复合步骤未执行，请确认后再单独提交"
+                            );
+                        }
                         self.ai.runtime_pending_room_edits.insert(
                             tx_id,
                             StashedRoomEdit::Room {
@@ -4869,17 +4918,18 @@ impl SheetApp {
                                     rejection: None,
                                 },
                                 summary: patch.summary.clone(),
-                                details: res.clone(),
+                                details: details.clone(),
                                 stats: stats.clone(),
                                 from_sandbox: false,
                             },
                         );
                         pending_collab = Some((tx_id, PendingRoomTxKind::SheetTab));
-                        last_details = res;
+                        last_details = details;
                         break;
                     }
                     if res["ok"] != true {
                         let msg = res["error"].as_str().unwrap_or(&label).to_owned();
+                        let msg = self.fail_compound_patch(checkpoint, msg);
                         let _ = reply.send(Err(msg));
                         return;
                     }
@@ -4907,6 +4957,7 @@ impl SheetApp {
                                     .or_else(|| res["status"].as_str())
                                     .unwrap_or(&label)
                                     .to_owned();
+                                let msg = self.fail_compound_patch(checkpoint, msg);
                                 let _ = reply.send(Err(msg));
                                 return;
                             }
@@ -4975,6 +5026,7 @@ impl SheetApp {
                     let (label, res) = self.tool_manage_comments(&spec.arguments);
                     if res["ok"] != true {
                         let msg = res["error"].as_str().unwrap_or(&label).to_owned();
+                        let msg = self.fail_compound_patch(checkpoint, msg);
                         let _ = reply.send(Err(msg));
                         return;
                     }
@@ -5007,11 +5059,19 @@ impl SheetApp {
                     };
                     if let Some(tx_id) = res.get("pending_room_tx").and_then(JsonValue::as_u64) {
                         let Some(net) = &self.net else {
-                            let _ = reply.send(Err(
+                            let msg = self.fail_compound_patch(
+                                checkpoint,
                                 "协作会话已结束，无法确认画布对象操作".to_owned(),
-                            ));
+                            );
+                            let _ = reply.send(Err(msg));
                             return;
                         };
+                        let mut details = res.clone();
+                        if has_trailing {
+                            details["warning"] = json!(
+                                "画布对象操作需等待协作主持人确认，后续复合步骤未执行，请确认后再单独提交"
+                            );
+                        }
                         self.ai.runtime_pending_room_edits.insert(
                             tx_id,
                             StashedRoomEdit::Room {
@@ -5022,37 +5082,48 @@ impl SheetApp {
                                     rejection: None,
                                 },
                                 summary: patch.summary.clone(),
-                                details: res.clone(),
+                                details: details.clone(),
                                 stats: stats.clone(),
                                 from_sandbox: false,
                             },
                         );
                         pending_collab = Some((tx_id, PendingRoomTxKind::CanvasObjects));
-                        last_details = res;
+                        last_details = details;
                         break;
                     }
                     if res["pending_structure"] == true {
                         let Some(receipt) = self.ai.structure_receipt.clone() else {
-                            let _ = reply.send(Err("无法核对本次结构操作的协作回执".to_owned()));
+                            let msg = self.fail_compound_patch(
+                                checkpoint,
+                                "无法核对本次结构操作的协作回执".to_owned(),
+                            );
+                            let _ = reply.send(Err(msg));
                             return;
                         };
                         let synth_id = self.ai.runtime_next_synth_room_tx;
                         self.ai.runtime_next_synth_room_tx = synth_id.saturating_add(1);
+                        let mut details = res.clone();
+                        if has_trailing {
+                            details["warning"] = json!(
+                                "行列结构操作需等待协作主持人确认，后续复合步骤未执行，请确认后再单独提交"
+                            );
+                        }
                         self.ai.runtime_pending_room_edits.insert(
                             synth_id,
                             StashedRoomEdit::Structure {
                                 receipt,
                                 summary: patch.summary.clone(),
-                                details: res.clone(),
+                                details: details.clone(),
                                 stats: stats.clone(),
                             },
                         );
                         pending_collab = Some((synth_id, PendingRoomTxKind::Structure));
-                        last_details = res;
+                        last_details = details;
                         break;
                     }
                     if res["ok"] != true {
                         let msg = res["error"].as_str().unwrap_or(&label).to_owned();
+                        let msg = self.fail_compound_patch(checkpoint, msg);
                         let _ = reply.send(Err(msg));
                         return;
                     }
@@ -5077,9 +5148,11 @@ impl SheetApp {
                             if let Some(tx_id) = receipt.pending_room_tx {
                                 let (kind, edit) = if receipt.pending_canvas_objects {
                                     let Some(net) = &self.net else {
-                                        let _ = reply.send(Err(
+                                        let msg = self.fail_compound_patch(
+                                            checkpoint,
                                             "协作会话已结束，无法确认图片操作".to_owned(),
-                                        ));
+                                        );
+                                        let _ = reply.send(Err(msg));
                                         return;
                                     };
                                     (
@@ -5099,17 +5172,27 @@ impl SheetApp {
                                         },
                                     )
                                 };
+                                let mut details = json!({
+                                    "ok": true,
+                                    "images_inserted": receipt.stats.images_inserted
+                                });
+                                if has_trailing {
+                                    details["warning"] = json!(
+                                        "插图操作需等待协作主持人确认，后续复合步骤未执行，请确认后再单独提交"
+                                    );
+                                }
                                 self.ai.runtime_pending_room_edits.insert(
                                     tx_id,
                                     StashedRoomEdit::Room {
                                         edit,
                                         summary: patch.summary.clone(),
-                                        details: json!({"ok": true, "images_inserted": receipt.stats.images_inserted}),
+                                        details: details.clone(),
                                         stats: stats.clone(),
                                         from_sandbox: false,
                                     },
                                 );
                                 pending_collab = Some((tx_id, kind));
+                                last_details = details;
                                 break;
                             }
                             last_details = json!({
@@ -5120,7 +5203,8 @@ impl SheetApp {
                             });
                         }
                         Err(err) => {
-                            let _ = reply.send(Err(err));
+                            let msg = self.fail_compound_patch(checkpoint, err);
+                            let _ = reply.send(Err(msg));
                             return;
                         }
                     }
@@ -5150,6 +5234,72 @@ impl SheetApp {
             stats,
             details: last_details,
         }));
+    }
+
+    fn validate_compound_patch_room_ops(&self, patch: &WorkbookPatch) -> Result<(), String> {
+        if patch.ops.len() <= 1 {
+            return Ok(());
+        }
+        if self.net.is_some() || self.doc.collab.room_lost {
+            let has_room_async = patch.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    PatchOp::ManageSheet {
+                        action: SheetOpKind::Create | SheetOpKind::Rename,
+                        ..
+                    } | PatchOp::Structure { .. }
+                        | PatchOp::Chart { .. }
+                        | PatchOp::Pivot { .. }
+                        | PatchOp::InsertImages { .. }
+                )
+            });
+            if has_room_async {
+                return Err(
+                    "协作房间中新建/重命名工作表、插删行列、图表/透视表或插图需单独提交等待主持人确认，不能与其它操作合并在同一补丁中"
+                        .to_owned(),
+                );
+            }
+        }
+        if patch.ops[..patch.ops.len() - 1].iter().any(|op| {
+            matches!(
+                op,
+                PatchOp::DataOperation {
+                    action: DataOpKind::SortAsc | DataOpKind::SortDesc | DataOpKind::Deduplicate,
+                    ..
+                }
+            )
+        }) {
+            return Err(
+                "排序或去重操作可能异步执行，请单独提交或作为复合补丁的最后一步，避免后续步骤被跳过"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    fn fail_compound_patch(&mut self, checkpoint: u64, err: String) -> String {
+        let mut remaining = self.undo.ids_since(checkpoint);
+        if remaining.is_empty() {
+            return err;
+        }
+        if self.net.is_none() && self.undo.prepare_group_undo(&remaining) {
+            while let Some(id) = remaining.last().copied() {
+                if self.undo.next_undo_id() != Some(id) || !self.apply_undo(false) {
+                    break;
+                }
+                remaining.pop();
+            }
+        }
+        self.ai.calc_base = None;
+        self.ai.runtime_python_snapshot = None;
+        if remaining.is_empty() {
+            format!("{err}（已自动回滚前序步骤，工作簿未发生部分修改）")
+        } else {
+            if let Some(last) = self.ai.messages.last_mut() {
+                push_unique_undo_ids(&mut last.undo_ids, &remaining);
+            }
+            format!("{err}（前序步骤已生效，已保留撤销记录可一键撤销）")
+        }
     }
 
     fn build_sandbox_snapshot_now(&mut self) -> Result<SandboxSnapshot, String> {
@@ -7084,6 +7234,104 @@ mod tests {
         MockLlmServer::send_text(s2, "暗号是 ALPHA-7788。");
         poll_until_done(&mut app, &ctx);
         assert_eq!(app.ai.messages.last().unwrap().content, "暗号是 ALPHA-7788。");
+    }
+
+    #[test]
+    fn wave3_compound_patch_rejects_mixed_room_async_ops_and_rolls_back_partial_failure() {
+        let env = crate::test_env::TestEnv::new("wave3_compound_patch_safety");
+        let ctx = egui::Context::default();
+
+        // 1) Local compound patch: op #1 mutates A1, op #2 fails -> op #1 MUST roll back atomically.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+            let harness = RuntimeToolHarness::attach(&mut app, &ctx);
+            let res = harness.run_tool(
+                &mut app,
+                &ctx,
+                "compound_rollback",
+                "apply_workbook_patch",
+                json!({
+                    "summary": "写值并重命名不存在工作表",
+                    "ops": [
+                        { "op": "set_cells", "edits": [{ "cell": "A1", "value": 123 }] },
+                        { "op": "manage_sheet", "action": "rename", "name": "NoSuchSheet", "new_name": "Renamed" }
+                    ]
+                }),
+            );
+            assert!(!res.ok, "compound patch with failing op #2 must fail: {:?}", res.output);
+            assert!(
+                res.output.to_string().contains("已自动回滚"),
+                "error should confirm rollback: {:?}",
+                res.output
+            );
+            assert_eq!(
+                app.wb.sheet(0).value(0, 0),
+                Value::Empty,
+                "op #1 mutation must be rolled back completely"
+            );
+            assert!(
+                !app.undo.can_undo(),
+                "no stray undo entry should remain after atomic rollback"
+            );
+        }
+
+        // 2) Collab room compound patch mixing SetCells + room-async ManageSheet(Create)
+        //    MUST be rejected upfront before mutating any cell or emitting pending room tx.
+        {
+            let (_host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&env, |_| {});
+            let before_a1 = guest.wb.sheet(0).value(0, 0);
+            let before_sheets = guest.wb.sheets.len();
+            assert_ne!(before_a1, Value::Number(77.0));
+            guest.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+            let harness = RuntimeToolHarness::attach(&mut guest, &ctx);
+            let res = harness.run_tool(
+                &mut guest,
+                &ctx,
+                "compound_room_reject",
+                "apply_workbook_patch",
+                json!({
+                    "summary": "协作写值并新建工作表",
+                    "ops": [
+                        { "op": "set_cells", "edits": [{ "cell": "A1", "value": 77 }] },
+                        { "op": "manage_sheet", "action": "create", "name": "NewTab" }
+                    ]
+                }),
+            );
+            assert!(!res.ok, "mixed room-async compound patch must fail upfront: {:?}", res.output);
+            assert!(
+                res.output.to_string().contains("协作房间"),
+                "rejection message should explain collab room restriction: {:?}",
+                res.output
+            );
+            assert_eq!(guest.wb.sheet(0).value(0, 0), before_a1);
+            assert_eq!(guest.wb.sheets.len(), before_sheets);
+            assert!(!guest.undo.can_undo());
+        }
+
+        // 3) Compound patch with trailing ops after SortAsc is rejected upfront so trailing ops
+        //    can never be silently dropped by async reorder.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+            let harness = RuntimeToolHarness::attach(&mut app, &ctx);
+            let res = harness.run_tool(
+                &mut app,
+                &ctx,
+                "compound_sort_trailing",
+                "apply_workbook_patch",
+                json!({
+                    "summary": "排序后追加写入",
+                    "ops": [
+                        { "op": "data_operation", "action": "sort_asc", "range": "A1:A3", "sort_col": "A" },
+                        { "op": "set_cells", "edits": [{ "cell": "B1", "value": 9 }] }
+                    ]
+                }),
+            );
+            assert!(!res.ok, "sort followed by trailing op must be rejected: {:?}", res.output);
+            assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+            assert!(!app.undo.can_undo());
+        }
     }
 }
 

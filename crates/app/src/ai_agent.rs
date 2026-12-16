@@ -6,6 +6,7 @@
 //! 且所有写操作统一接入工作簿撤销栈、保护检查与协作编辑锁。
 
 pub(crate) mod business;
+#[cfg(test)]
 mod checkpoint;
 pub(crate) mod native_plan;
 #[cfg(test)]
@@ -39,7 +40,6 @@ use sheetcore::refs;
 use std::collections::BTreeSet;
 use std::sync::{mpsc, Arc};
 
-const CONTEXT_OVERFLOW_PREFIX: &str = "上下文超出模型窗口上限";
 const ERROR_DETAILS_MARKER: &str = "\n技术详情：";
 
 pub(crate) fn split_ai_error(err: &str) -> (&str, Option<&str>) {
@@ -347,17 +347,17 @@ pub struct AiState {
             )>,
         >,
     >,
-    pub(super) runtime_rpc_rx: Option<mpsc::Receiver<turn::HostRpcRequest>>,
-    pub(super) runtime_pending_host_ops: Vec<turn::PendingHostOp>,
-    pub(super) runtime_pending_room_edits: std::collections::HashMap<u64, turn::StashedRoomEdit>,
-    pub(super) runtime_next_synth_room_tx: u64,
-    pub(super) runtime_orchestrator: Option<Arc<crate::ai_runtime::orchestrator::ToolOrchestrator>>,
-    pub(super) runtime_code_backend: Option<Arc<crate::ai_runtime::sandbox_backend::CompositeCodeBackend>>,
-    pub(super) runtime_mcp_manager: Option<Arc<crate::ai_runtime::mcp::McpManager>>,
-    pub(super) runtime_session_doc_uid: Option<u64>,
-    pub(super) runtime_session_cfg_sig: Option<turn::RuntimeSessionCfgSig>,
-    pub(super) runtime_turn_view: Option<turn::AiView>,
-    pub(super) runtime_turn_reads: Vec<turn::RuntimeReadObs>,
+    runtime_rpc_rx: Option<mpsc::Receiver<turn::HostRpcRequest>>,
+    runtime_pending_host_ops: Vec<turn::PendingHostOp>,
+    runtime_pending_room_edits: std::collections::HashMap<u64, turn::StashedRoomEdit>,
+    runtime_next_synth_room_tx: u64,
+    runtime_orchestrator: Option<Arc<crate::ai_runtime::orchestrator::ToolOrchestrator>>,
+    runtime_code_backend: Option<Arc<crate::ai_runtime::sandbox_backend::CompositeCodeBackend>>,
+    runtime_mcp_manager: Option<Arc<crate::ai_runtime::mcp::McpManager>>,
+    runtime_session_doc_uid: Option<u64>,
+    runtime_session_cfg_sig: Option<turn::RuntimeSessionCfgSig>,
+    runtime_turn_view: Option<turn::AiView>,
+    runtime_turn_reads: Vec<turn::RuntimeReadObs>,
     pub(super) runtime_active_turn_id: Option<crate::ai_runtime::protocol::TurnId>,
     pub(super) runtime_turn_calls: std::collections::HashMap<String, (String, JsonValue)>,
     pub(super) runtime_buffered_room_text: String,
@@ -767,6 +767,7 @@ impl AiState {
     }
 
     /// 生成发送给模型的沙箱权限上下文说明（仅暴露虚拟路径，严禁泄露宿主机绝对路径或真实目录名）。
+    #[cfg(test)]
     pub(crate) fn sandbox_context_prompt(&self) -> String {
         let mut lines = Vec::new();
         let specs = crate::ai_sandbox::mount_specs_from_paths(&self.sandbox_mounts);
@@ -819,110 +820,6 @@ fn folder_display_name(path: &std::path::Path) -> String {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
-}
-
-// =========================================================================
-// 原生流式 HTTP(S) 客户端（Windows 使用 winhttp.dll，免额外 TLS 依赖）
-// =========================================================================
-
-fn is_context_length_http_error(status: u32, body: &str) -> bool {
-    if !matches!(status, 400 | 413 | 422) {
-        return false;
-    }
-    let msg = body.to_ascii_lowercase();
-    [
-        "context_length_exceeded",
-        "maximum context",
-        "context length",
-        "context window",
-        "too many tokens",
-        "prompt is too long",
-        "input is too long",
-        "exceeds the context",
-        "token limit",
-        "tokens exceed",
-        "request too large",
-        "payload too large",
-        "上下文长度",
-        "超出最大上下文",
-        "上下文超长",
-    ]
-    .iter()
-    .any(|term| msg.contains(term))
-}
-
-fn format_http_status_error(status: u32, body: &str) -> String {
-    let preview: String = body.trim().chars().take(180).collect();
-    let detail = |note: Option<&str>| -> String {
-        match (note, preview.is_empty()) {
-            (Some(n), true) => format!("HTTP {status}（{n}）"),
-            (Some(n), false) => format!("HTTP {status}（{n}）：{preview}"),
-            (None, true) => format!("HTTP {status}"),
-            (None, false) => format!("HTTP {status}：{preview}"),
-        }
-    };
-    let attach = |summary: &str, det: String| -> String {
-        format!("{summary}{ERROR_DETAILS_MARKER}{det}")
-    };
-
-    if is_context_length_http_error(status, body) {
-        return attach(
-            &format!(
-                "{CONTEXT_OVERFLOW_PREFIX}，当前对话或选区内容过长，请缩小范围或开启新对话后重试。"
-            ),
-            detail(None),
-        );
-    }
-    if matches!(status, 400 | 422) {
-        let message = body.to_ascii_lowercase();
-        let mentions_tools = ["tools", "tool calling", "tool use", "function calling", "工具调用"]
-            .iter()
-            .any(|term| message.contains(term));
-        let unsupported = [
-            "unsupported",
-            "not supported",
-            "does not support",
-            "unknown parameter",
-            "unrecognized",
-            "not permitted",
-            "extra_forbidden",
-            "不支持",
-        ]
-        .iter()
-        .any(|term| message.contains(term));
-        if mentions_tools && unsupported {
-            return attach(
-                "当前模型接口不支持自动工具调用。可在设置「高级连接设置」中关闭「原生工具调用」，保存后点击重试。",
-                detail(Some("接口不支持 tools")),
-            );
-        }
-    }
-    match status {
-        401 | 403 => attach(
-            "访问密钥验证未通过，请在「设置」中检查访问密钥是否有效或已过期。",
-            detail(None),
-        ),
-        404 => attach(
-            "未找到对应的模型服务，请在「设置」中确认接口地址与模型名称是否正确。",
-            detail(None),
-        ),
-        429 => attach(
-            "当前请求过于频繁或额度已达上限，请稍后重试，或联系管理员核对配额。",
-            detail(None),
-        ),
-        500 => attach(
-            "模型服务内部发生异常，请稍后重试；如持续出现请联系管理员排查。",
-            detail(None),
-        ),
-        502 | 503 | 504 => attach(
-            "模型服务暂时不可用或正在重启，请稍后重试，或联系管理员确认服务状态。",
-            detail(None),
-        ),
-        _ => attach(
-            "模型服务返回了异常响应，请检查设置或稍后重试。",
-            detail(None),
-        ),
-    }
 }
 
 #[path = "ai_turn.rs"]
@@ -1491,6 +1388,7 @@ impl SheetApp {
         (label, result)
     }
 
+    #[cfg(test)]
     pub(crate) fn undo_last_ai_change(&mut self) {
         let Some(msg_idx) = self.ai.messages.iter().rposition(|m| !m.undo_ids.is_empty()) else {
             return;
@@ -1544,6 +1442,7 @@ impl SheetApp {
         self.ai.status_hint = "已撤销本轮记录的表格编辑".into();
     }
 
+    #[cfg(test)]
     fn apply_ai_write_tool(
         &mut self,
         tc: &ToolCallSpec,
@@ -9205,7 +9104,9 @@ mod grouped_undo_tests {
             (400, r#"{"error":{"message":"model does not support tools"}}"#),
             (400, r#"{"error":{"message":"maximum context length exceeded"}}"#),
         ] {
-            let full = format_http_status_error(status, body);
+            let full = crate::ai_runtime::provider::classify_http_status(status, body)
+                .message()
+                .to_owned();
             let (summary, details) = split_ai_error(&full);
             assert!(
                 !summary.contains("HTTP ") && !summary.contains("Base URL") && !summary.contains('{'),
@@ -9217,7 +9118,12 @@ mod grouped_undo_tests {
                 "technical details missing status code: {details}"
             );
         }
-        let err_404 = format_http_status_error(404, r#"{"error":"not_found_detail"}"#);
+        let err_404 = crate::ai_runtime::provider::classify_http_status(
+            404,
+            r#"{"error":"not_found_detail"}"#,
+        )
+        .message()
+        .to_owned();
         assert!(split_ai_error(&err_404).0.contains("接口地址"));
 
         // 3) Render panel: single-cell chip renders `雷达!A1` (NOT `雷达!A1:A1`),

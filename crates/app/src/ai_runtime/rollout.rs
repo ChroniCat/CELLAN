@@ -252,9 +252,120 @@ fn scrub_bearer_tokens(input: &str) -> String {
     out
 }
 
+fn scrub_basic_auth_tokens(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = "basic ";
+    if !lower.contains(needle) {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(needle) {
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        let after_idx = start + needle.len();
+        let after = &input[after_idx..];
+        let tok_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'/' | b'=' | b'-' | b'_'))
+            .count();
+        let prefix_ok = start == 0
+            || !input.as_bytes()[start - 1].is_ascii_alphanumeric();
+        if prefix_ok && tok_len >= 8 {
+            out.push_str("Basic [REDACTED]");
+            cursor = after_idx + tok_len;
+        } else {
+            out.push_str(&input[start..after_idx]);
+            cursor = after_idx;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn scrub_header_secret(input: &str, header_prefix: &str, replacement_prefix: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = header_prefix.to_ascii_lowercase();
+    if !lower.contains(&needle) {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(&needle) {
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        let after_prefix = start + needle.len();
+        let ws_len = input[after_prefix..]
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        let val_start = after_prefix + ws_len;
+        let val_len = input[val_start..]
+            .bytes()
+            .take_while(|b| {
+                !b.is_ascii_whitespace()
+                    && !matches!(*b, b'"' | b'\'' | b',' | b'}' | b';')
+            })
+            .count();
+        if val_len > 0 {
+            out.push_str(replacement_prefix);
+            out.push_str("[REDACTED]");
+            cursor = val_start + val_len;
+        } else {
+            out.push_str(&input[start..val_start]);
+            cursor = val_start;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn scrub_url_credentials(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    if !lower.contains("://") || !input.contains('@') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find("://") {
+        let scheme_end = cursor + rel + 3;
+        out.push_str(&input[cursor..scheme_end]);
+        let rest = &input[scheme_end..];
+        let auth_end = rest
+            .bytes()
+            .take_while(|b| {
+                !b.is_ascii_whitespace()
+                    && !matches!(*b, b'/' | b'?' | b'#' | b'"' | b'\'' | b',' | b'}' | b')')
+            })
+            .count();
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@')
+            && authority[..at_pos].contains(':')
+        {
+            out.push_str("[REDACTED]@");
+            out.push_str(&authority[at_pos + 1..]);
+            cursor = scheme_end + auth_end;
+        } else {
+            cursor = scheme_end;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
 fn scrub_inline_kv_secrets(input: &str) -> String {
     let mut result = input.to_owned();
-    for key in ["api_key=", "apikey=", "password=", "secret="] {
+    for key in [
+        "api_key=",
+        "apikey=",
+        "x-api-key=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "access_token=",
+        "refresh_token=",
+        "token=",
+    ] {
         let lower = result.to_ascii_lowercase();
         if !lower.contains(key) {
             continue;
@@ -263,6 +374,17 @@ fn scrub_inline_kv_secrets(input: &str) -> String {
         let mut cursor = 0usize;
         while let Some(rel) = lower[cursor..].find(key) {
             let start = cursor + rel;
+            // Avoid matching benign counters like `total_tokens=` or `input_tokens=`
+            // (which already end with `s=`, not `token=`), and avoid partial matches
+            // inside identifiers when matching `token=` unless preceded by delimiter.
+            let prev_is_ident = start > 0
+                && (result.as_bytes()[start - 1].is_ascii_alphanumeric()
+                    || result.as_bytes()[start - 1] == b'_');
+            if key == "token=" && prev_is_ident {
+                rebuilt.push_str(&result[cursor..start + key.len()]);
+                cursor = start + key.len();
+                continue;
+            }
             rebuilt.push_str(&result[cursor..start + key.len()]);
             let val_start = start + key.len();
             let val_len = result[val_start..]
@@ -282,13 +404,24 @@ fn scrub_inline_kv_secrets(input: &str) -> String {
     result
 }
 
-fn sanitize_string(raw: &str) -> String {
+/// Redacts API keys, bearer/basic auth headers, inline secret query/header
+/// values, and embedded URL credentials from arbitrary text before persisting
+/// to rollout logs or surfacing upstream error previews.
+#[must_use]
+pub(crate) fn redact_secrets_in_text(raw: &str) -> String {
     let s1 = scrub_bearer_tokens(raw);
-    let s2 = scrub_prefixed_token(&s1, "sk-proj-", 12, "sk-[REDACTED]");
-    let s3 = scrub_prefixed_token(&s2, "sk-", 16, "sk-[REDACTED]");
-    let s4 = scrub_prefixed_token(&s3, "ghp_", 16, "[REDACTED]");
-    let s5 = scrub_prefixed_token(&s4, "AKIA", 14, "[REDACTED]");
-    scrub_inline_kv_secrets(&s5)
+    let s2 = scrub_basic_auth_tokens(&s1);
+    let s3 = scrub_header_secret(&s2, "x-api-key:", "x-api-key: ");
+    let s4 = scrub_url_credentials(&s3);
+    let s5 = scrub_prefixed_token(&s4, "sk-proj-", 12, "sk-[REDACTED]");
+    let s6 = scrub_prefixed_token(&s5, "sk-", 16, "sk-[REDACTED]");
+    let s7 = scrub_prefixed_token(&s6, "ghp_", 16, "[REDACTED]");
+    let s8 = scrub_prefixed_token(&s7, "AKIA", 14, "[REDACTED]");
+    scrub_inline_kv_secrets(&s8)
+}
+
+fn sanitize_string(raw: &str) -> String {
+    redact_secrets_in_text(raw)
 }
 
 fn sanitize_json_value(val: &mut JsonValue) {
@@ -771,31 +904,82 @@ impl Drop for RolloutRecorder {
     }
 }
 
+const MAX_ROLLOUT_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Reads at most `max_bytes` for a single JSONL line without unbounded allocation.
+/// Returns `Ok(None)` at EOF, `Ok(Some(Ok(line)))` for a valid bounded UTF-8 line,
+/// or `Ok(Some(Err(())))` when the line exceeded `max_bytes` or contained invalid UTF-8.
+fn read_bounded_line(
+    reader: &mut BufReader<File>,
+    max_bytes: usize,
+) -> io::Result<Option<Result<String, ()>>> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    let mut saw_any = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        saw_any = true;
+        let nl_pos = available.iter().position(|&b| b == b'\n');
+        let slice = match nl_pos {
+            Some(pos) => &available[..=pos],
+            None => available,
+        };
+        if !oversized {
+            if buf.len().saturating_add(slice.len()) > max_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(slice);
+            }
+        }
+        let consumed = slice.len();
+        reader.consume(consumed);
+        if nl_pos.is_some() {
+            break;
+        }
+    }
+    if !saw_any {
+        return Ok(None);
+    }
+    if oversized {
+        return Ok(Some(Err(())));
+    }
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(Some(Ok(line))),
+        Err(_) => Ok(Some(Err(()))),
+    }
+}
+
 fn load_session_with_diagnostics(path: &Path) -> Result<(Vec<RolloutRecord>, usize), String> {
     let file = File::open(path)
         .map_err(|e| format!("打开会话日志文件失败 {}: {e}", path.display()))?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut records = Vec::new();
     let mut skipped_corrupt = 0usize;
 
-    for line_res in reader.lines() {
-        let line = match line_res {
-            Ok(l) => l,
-            Err(_) => {
+    loop {
+        match read_bounded_line(&mut reader, MAX_ROLLOUT_LINE_BYTES) {
+            Ok(None) => break,
+            Ok(Some(Err(()))) | Err(_) => {
                 skipped_corrupt = skipped_corrupt.saturating_add(1);
                 continue;
             }
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<RolloutRecord>(trimmed) {
-            Ok(rec) if rec.schema_version <= ROLLOUT_SCHEMA_VERSION => {
-                records.push(rec);
-            }
-            _ => {
-                skipped_corrupt = skipped_corrupt.saturating_add(1);
+            Ok(Some(Ok(line))) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<RolloutRecord>(trimmed) {
+                    Ok(rec) if rec.schema_version <= ROLLOUT_SCHEMA_VERSION => {
+                        records.push(rec);
+                    }
+                    _ => {
+                        skipped_corrupt = skipped_corrupt.saturating_add(1);
+                    }
+                }
             }
         }
     }
@@ -1054,5 +1238,40 @@ mod tests {
             policy.max_sessions_per_doc,
             files.len()
         );
+    }
+
+    #[test]
+    fn rollout_redacts_basic_auth_x_api_key_token_url_creds_and_caps_oversized_lines() {
+        let env = TestEnv::new("ai-rollout-p2");
+        let raw = "Authorization: Basic dXNlcjpzZWNyZXRwYXNz x-api-key: live_key_999999 token=tok_abc123456 https://bob:mySecretPw@api.example.com/v1?access_token=xyz98765";
+        let scrubbed = redact_secrets_in_text(raw);
+        for secret in [
+            "dXNlcjpzZWNyZXRwYXNz",
+            "live_key_999999",
+            "tok_abc123456",
+            "bob:mySecretPw",
+            "xyz98765",
+        ] {
+            assert!(
+                !scrubbed.contains(secret),
+                "redact_secrets_in_text leaked `{secret}`: {scrubbed}"
+            );
+        }
+        assert!(scrubbed.contains("Basic [REDACTED]"));
+        assert!(scrubbed.contains("x-api-key: [REDACTED]"));
+        assert!(scrubbed.contains("https://[REDACTED]@api.example.com"));
+
+        // Bounded line reader rejects oversized lines without unbounded buffering
+        // and continues reading valid subsequent lines cleanly.
+        let path = env.path("bounded.jsonl");
+        let big = format!("{{\"oversized\":\"{}\"}}\n{{\"ok\":true}}\n", "a".repeat(200));
+        fs::write(&path, big).unwrap();
+        let file = File::open(&path).unwrap();
+        let mut reader = BufReader::new(file);
+        let first = read_bounded_line(&mut reader, 64).unwrap();
+        assert!(matches!(first, Some(Err(()))), "oversized line must be rejected");
+        let second = read_bounded_line(&mut reader, 64).unwrap();
+        assert_eq!(second.unwrap().unwrap().trim(), "{\"ok\":true}");
+        assert!(read_bounded_line(&mut reader, 64).unwrap().is_none());
     }
 }

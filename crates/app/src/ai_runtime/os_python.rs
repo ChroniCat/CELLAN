@@ -323,6 +323,7 @@ pub fn is_sensitive_env_key(key: &str) -> bool {
         "CREDENTIAL",
         "PRIVATE_KEY",
         "AUTH",
+        "BEARER",
         "PROXY",
         "COOKIE",
         "SESSION",
@@ -349,6 +350,8 @@ pub fn is_sensitive_env_key(key: &str) -> bool {
         "AWS_",
         "GCP_",
         "GOOGLE_",
+        "GITHUB_",
+        "GITLAB_",
         "CELLAN_",
     ];
     SENSITIVE_EXACT_OR_PREFIX
@@ -1724,6 +1727,154 @@ fn convert_child_pipes_to_files(
     }
 }
 
+/// Comprehensive host-path scrubber for `OsPythonBackend` outputs (`stdout`,
+/// `stderr`, `error`, and JSON `value`). Combines `ReadOnlyMounts` scrubbing
+/// with extra host roots (`isolated_dir`, Python executable + install root,
+/// `output_dir`, and host profile env dirs like `USERPROFILE`/`LOCALAPPDATA`/`TEMP`).
+struct OsPythonHostScrubber<'a> {
+    mounts: &'a ReadOnlyMounts,
+    replacements: Vec<(String, &'static str)>,
+}
+
+impl<'a> OsPythonHostScrubber<'a> {
+    fn new(
+        mounts: &'a ReadOnlyMounts,
+        isolated_dir: &Path,
+        runtime_executable: &Path,
+        output_dir: Option<&Path>,
+    ) -> Self {
+        let mut pairs: Vec<(String, &'static str)> = Vec::new();
+        Self::push_path_variants(&mut pairs, isolated_dir, "/sandbox_tmp");
+        Self::push_path_variants(&mut pairs, runtime_executable, "<python>");
+        if let Some(py_root) = runtime_executable.parent()
+            && py_root.components().count() >= 2
+        {
+            Self::push_path_variants(&mut pairs, py_root, "<python_root>");
+        }
+        if let Some(out_dir) = output_dir {
+            Self::push_path_variants(&mut pairs, out_dir, "/output");
+        }
+        for env_key in [
+            "LOCALAPPDATA",
+            "APPDATA",
+            "USERPROFILE",
+            "HOME",
+            "TEMP",
+            "TMP",
+        ] {
+            if let Some(val) = std::env::var_os(env_key) {
+                let path = PathBuf::from(val);
+                if path.components().count() >= 2 {
+                    Self::push_path_variants(&mut pairs, &path, "<host_dir>");
+                }
+            }
+        }
+        // Longest prefixes first so specific dirs win over broader profile roots.
+        pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        pairs.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+        Self {
+            mounts,
+            replacements: pairs,
+        }
+    }
+
+    fn push_path_variants(
+        dst: &mut Vec<(String, &'static str)>,
+        path: &Path,
+        replacement: &'static str,
+    ) {
+        let mut candidates = vec![path.to_path_buf()];
+        if let Ok(canon) = fs::canonicalize(path)
+            && canon != path
+        {
+            candidates.push(canon);
+        }
+        for cand in candidates {
+            let raw = cand.to_string_lossy().into_owned();
+            let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+            let trimmed = stripped.trim_end_matches(['\\', '/']);
+            if trimmed.len() < 4 {
+                continue;
+            }
+            dst.push((trimmed.to_owned(), replacement));
+            let forward = trimmed.replace('\\', "/");
+            if forward != trimmed {
+                dst.push((forward, replacement));
+            }
+            let double_bs = trimmed.replace('\\', r"\\");
+            if double_bs != trimmed {
+                dst.push((double_bs, replacement));
+            }
+            if raw.starts_with(r"\\?\") {
+                let verbatim = raw.trim_end_matches(['\\', '/']);
+                if verbatim.len() >= 6 {
+                    dst.push((verbatim.to_owned(), replacement));
+                }
+            }
+        }
+    }
+
+    fn scrub_extra_only(&self, input: &str) -> String {
+        if input.is_empty() || self.replacements.is_empty() {
+            return input.to_owned();
+        }
+        let mut current = input.to_owned();
+        for (needle, replacement) in &self.replacements {
+            let needle_lower = needle.to_ascii_lowercase();
+            let cur_lower = current.to_ascii_lowercase();
+            if !cur_lower.contains(&needle_lower) {
+                continue;
+            }
+            let mut rebuilt = String::with_capacity(current.len());
+            let mut cursor = 0usize;
+            while let Some(rel) = cur_lower[cursor..].find(&needle_lower) {
+                let start = cursor + rel;
+                rebuilt.push_str(&current[cursor..start]);
+                rebuilt.push_str(replacement);
+                cursor = start + needle_lower.len();
+            }
+            rebuilt.push_str(&current[cursor..]);
+            current = rebuilt;
+        }
+        current
+    }
+
+    fn scrub_str(&self, raw: &str) -> String {
+        let mount_cleaned = self.mounts.sanitize_error(raw);
+        self.scrub_extra_only(&mount_cleaned)
+    }
+
+    fn scrub_json(&self, val: &mut JsonValue) {
+        sanitize_json_with_mounts(val, self.mounts);
+        self.scrub_json_extra(val);
+    }
+
+    fn scrub_json_extra(&self, val: &mut JsonValue) {
+        match val {
+            JsonValue::String(s) => {
+                let cleaned = self.scrub_extra_only(s);
+                if cleaned != *s {
+                    *s = cleaned;
+                }
+            }
+            JsonValue::Array(items) => {
+                for item in items.iter_mut() {
+                    self.scrub_json_extra(item);
+                }
+            }
+            JsonValue::Object(map) => {
+                let old_map = std::mem::take(map);
+                for (k, mut v) in old_map {
+                    let clean_k = self.scrub_extra_only(&k);
+                    self.scrub_json_extra(&mut v);
+                    map.insert(clean_k, v);
+                }
+            }
+            JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
+        }
+    }
+}
+
 fn capture_bounded_stderr(mut stderr: fs::File) -> String {
     let mut captured = Vec::new();
     let mut chunk = [0u8; 2048];
@@ -1998,7 +2149,13 @@ impl OsPythonBackend {
         let captured_stderr = stderr_handle
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
-        let sanitized_stderr = mounts.sanitize_error(&captured_stderr);
+        let scrubber = OsPythonHostScrubber::new(
+            &mounts,
+            isolated_dir.path(),
+            &runtime.executable,
+            req.output_dir.as_deref(),
+        );
+        let sanitized_stderr = scrubber.scrub_str(&captured_stderr);
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let bridge = guarded_host.into_bridge();
@@ -2112,14 +2269,16 @@ impl OsPythonBackend {
         }
 
         match protocol_res {
-            Ok(outcome) if outcome.ok => {
+            Ok(mut outcome) if outcome.ok => {
+                scrubber.scrub_json(&mut outcome.value);
+                let stdout = scrubber.scrub_str(&outcome.stdout);
                 let patch = bridge.into_patch();
                 let staged_patch = box_staged_patch(patch);
                 Ok(SliceAttemptOutcome {
                     exec: CodeExecOutcome {
                         ok: true,
                         value: outcome.value,
-                        stdout: outcome.stdout,
+                        stdout,
                         error: None,
                         error_code: None,
                         steering_hint: None,
@@ -2148,9 +2307,11 @@ impl OsPythonBackend {
                 })
             }
             Ok(outcome) => {
-                let message = outcome
+                let raw_message = outcome
                     .error
                     .unwrap_or_else(|| "Python 脚本运行出错".to_owned());
+                let message = scrubber.scrub_str(&raw_message);
+                let stdout = scrubber.scrub_str(&outcome.stdout);
                 let err_code = if outcome.error_type.as_deref() == Some("MemoryError") {
                     "memory_limit"
                 } else if is_image_limit_error(&message) {
@@ -2162,7 +2323,7 @@ impl OsPythonBackend {
                     exec: CodeExecOutcome {
                         ok: false,
                         value: JsonValue::Null,
-                        stdout: outcome.stdout,
+                        stdout,
                         error: Some(message),
                         error_code: Some(err_code.to_owned()),
                         steering_hint: Some(
@@ -2199,6 +2360,7 @@ impl OsPythonBackend {
                 } else if let Some(code) = exit_code {
                     detail.push_str(&format!(" (exit code {code})"));
                 }
+                let detail = scrubber.scrub_str(&detail);
                 let is_oom_stderr = sanitized_stderr.to_ascii_lowercase().contains("memoryerror")
                     || (max_mem > 0 && peak_mem.saturating_mul(4) >= max_mem.saturating_mul(3));
                 Ok(SliceAttemptOutcome {
@@ -2281,10 +2443,8 @@ impl CodeExecutionBackend for OsPythonBackend {
     fn capabilities_summary(&self) -> String {
         match &self.detected {
             Some(rt) => format!(
-                "Windows OS-sandboxed Python {} ({}, source={}; Restricted Token + Job Object + WorkbookBridge IPC)",
-                rt.version,
-                rt.executable.display(),
-                rt.source
+                "Windows OS-sandboxed Python {} (source={}; Restricted Token + Job Object + WorkbookBridge IPC)",
+                rt.version, rt.source
             ),
             None => "Windows OS-sandboxed Python (unavailable)".to_owned(),
         }
@@ -2758,5 +2918,70 @@ print('ospy-ok', total)
             input_dir.join("note.txt").display()
         ));
         assert!(!scrubbed.contains("secret_folder_xyz"), "leaked: {scrubbed}");
+    }
+
+    #[test]
+    fn os_python_capabilities_and_scrubber_never_leak_host_paths() {
+        let env = TestEnv::new("os-python-scrub");
+        let fake_py_root = env.path(r"Users\secret_alice\Python312");
+        let fake_py_exe = fake_py_root.join("python.exe");
+        let iso_dir = env.path("iso_work_999");
+        let out_dir = env.path("export_vault_777");
+        fs::create_dir_all(&fake_py_root).unwrap();
+        fs::create_dir_all(&iso_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(&fake_py_exe, b"stub").unwrap();
+
+        // 1. capabilities_summary MUST NOT leak runtime.executable or username.
+        let backend = OsPythonBackend {
+            config: OsPythonConfig::default(),
+            detected: Some(DetectedPythonRuntime {
+                executable: fake_py_exe.clone(),
+                version: "3.12.4".to_owned(),
+                source: "configured".to_owned(),
+            }),
+        };
+        let caps = backend.capabilities_summary();
+        assert!(caps.contains("3.12.4"), "caps={caps}");
+        assert!(caps.contains("configured"), "caps={caps}");
+        assert!(
+            !caps.contains("secret_alice") && !caps.contains("python.exe"),
+            "capabilities_summary leaked host executable path: {caps}"
+        );
+
+        // 2. OsPythonHostScrubber scrubs isolated_dir, python exe/root, output_dir, and profile dirs
+        //    across stdout/stderr/traceback strings and nested JSON values.
+        let mounts = ReadOnlyMounts::from_specs(&[]).unwrap();
+        let scrubber = OsPythonHostScrubber::new(&mounts, &iso_dir, &fake_py_exe, Some(&out_dir));
+        let raw_tb = format!(
+            "Traceback:\n  File \"{}\\Lib\\json\\__init__.py\", line 1\n  exe={}\n  tmp={}\n  out={}",
+            fake_py_root.display(),
+            fake_py_exe.display(),
+            iso_dir.join("scratch.py").display(),
+            out_dir.join("r.xlsx").display().to_string().replace('\\', "/"),
+        );
+        let scrubbed_tb = scrubber.scrub_str(&raw_tb);
+        for secret in ["secret_alice", "iso_work_999", "export_vault_777", "python.exe"] {
+            assert!(
+                !scrubbed_tb.contains(secret),
+                "scrubber leaked `{secret}` in traceback: {scrubbed_tb}"
+            );
+        }
+        assert!(scrubbed_tb.contains("<python_root>"));
+        assert!(scrubbed_tb.contains("/sandbox_tmp"));
+        assert!(scrubbed_tb.contains("/output"));
+
+        let mut val = json!({
+            "path": fake_py_exe.to_string_lossy(),
+            "nested": [iso_dir.to_string_lossy(), out_dir.to_string_lossy()]
+        });
+        scrubber.scrub_json(&mut val);
+        let val_str = val.to_string();
+        for secret in ["secret_alice", "iso_work_999", "export_vault_777"] {
+            assert!(
+                !val_str.contains(secret),
+                "scrubber leaked `{secret}` in JSON value: {val_str}"
+            );
+        }
     }
 }

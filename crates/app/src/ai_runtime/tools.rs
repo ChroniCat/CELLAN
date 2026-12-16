@@ -30,11 +30,11 @@ use super::patch::{
     PivotOpSpec, SheetOpKind, StructureOpKind, StylePatch, ValidationSpec, WorkbookPatch,
 };
 use super::protocol::{
-    ApprovalPolicy, ApprovalRule, RiskLevel, ToolSource, WorkbookRevision,
+    ApprovalPolicy, ApprovalRule, ExportedFileRecord, RiskLevel, ToolSource, WorkbookRevision,
 };
 use super::skills::SkillRegistry;
 use super::traits::{
-    ApprovalRequirement, CancelToken, CodeExecRequest, McpToolBridge, McpToolSpec, ReadQuery,
+    ApprovalRequirement, CancelToken, CodeExecRequest, McpToolBridge, ReadQuery,
     SandboxBackendKind, SliceMode, SliceSpec, ToolDefinition, ToolExecutionContext,
     ToolExecutionResult, ToolInvocation, ToolRuntime,
 };
@@ -107,10 +107,10 @@ impl ToolRouter {
             if spec.qualified_name.trim().is_empty() {
                 continue;
             }
-            self.register(Arc::new(BridgedMcpTool {
+            self.register(Arc::new(super::mcp::McpToolAdapter::new(
                 spec,
-                bridge: Arc::clone(&bridge),
-            }));
+                Arc::clone(&bridge),
+            )));
             count += 1;
         }
         Ok(count)
@@ -125,91 +125,6 @@ impl ToolRouter {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-}
-
-struct BridgedMcpTool {
-    spec: McpToolSpec,
-    bridge: Arc<dyn McpToolBridge>,
-}
-
-impl ToolRuntime for BridgedMcpTool {
-    fn name(&self) -> &str {
-        &self.spec.qualified_name
-    }
-
-    fn source(&self) -> ToolSource {
-        ToolSource::Mcp {
-            server: self.spec.server_name.clone(),
-        }
-    }
-
-    fn definition(&self) -> ToolDefinition {
-        let parameters = if self.spec.input_schema.is_object() {
-            self.spec.input_schema.clone()
-        } else {
-            json!({ "type": "object", "properties": {} })
-        };
-        ToolDefinition {
-            name: self.spec.qualified_name.clone(),
-            description: self.spec.description.clone(),
-            parameters,
-            strict: false,
-        }
-    }
-
-    fn is_read_only(&self) -> bool {
-        self.spec.read_only_hint && !self.spec.destructive_hint
-    }
-
-    fn assess_approval(
-        &self,
-        _invocation: &ToolInvocation,
-        ctx: &ToolExecutionContext<'_>,
-    ) -> Result<ApprovalRequirement, String> {
-        if self.is_read_only() || ctx.approval_policy == ApprovalPolicy::Never {
-            return Ok(ApprovalRequirement::Approved);
-        }
-        Ok(ApprovalRequirement::NeedsApproval {
-            risk: RiskLevel::DestructiveOrExternal,
-            summary: format!(
-                "调用外部 MCP 工具 {}/{}",
-                self.spec.server_name, self.spec.tool_name
-            ),
-            detail: (!self.spec.description.trim().is_empty())
-                .then(|| self.spec.description.clone()),
-            suggested_rule: Some(ApprovalRule::ToolName {
-                tool: self.spec.qualified_name.clone(),
-            }),
-            preview: None,
-            captured_revision: None,
-        })
-    }
-
-    fn execute(
-        &self,
-        invocation: &ToolInvocation,
-        ctx: &ToolExecutionContext<'_>,
-    ) -> Result<ToolExecutionResult, String> {
-        let call_res = self.bridge.call_tool(
-            &self.spec.server_name,
-            &self.spec.tool_name,
-            invocation.arguments.clone(),
-            ctx.cancel,
-        )?;
-        Ok(ToolExecutionResult {
-            ok: !call_res.is_error,
-            output: call_res.content,
-            summary: if call_res.text_summary.trim().is_empty() {
-                format!("MCP {} 执行完成", self.spec.qualified_name)
-            } else {
-                call_res.text_summary
-            },
-            undo_ids: Vec::new(),
-            exported_files: Vec::new(),
-            mutated_workbook: false,
-            warnings: Vec::new(),
-        })
     }
 }
 
@@ -1173,7 +1088,13 @@ fn assess_workbook_patch(
     let detail = (!detail_parts.is_empty()).then(|| detail_parts.join("；"));
 
     let categories: BTreeSet<&'static str> = patch.ops.iter().map(PatchOp::category_name).collect();
-    let suggested_rule = if categories.len() == 1 && risk < RiskLevel::DestructiveOrExternal {
+    // Never suggest a blanket session rule for destructive operations or writes
+    // requiring explicit private-parts consent.
+    let allow_session_rule =
+        risk < RiskLevel::DestructiveOrExternal && !preview.requires_private_parts_consent;
+    let suggested_rule = if !allow_session_rule {
+        None
+    } else if categories.len() == 1 {
         categories
             .into_iter()
             .next()
@@ -1671,9 +1592,7 @@ impl ToolRuntime for RunPythonTool {
                 output_dir: dir.to_path_buf(),
             })
         } else if req.backend == SandboxBackendKind::OsPython {
-            Some(ApprovalRule::Custom {
-                key: "run_python:os_python".to_owned(),
-            })
+            None
         } else if req.allow_workbook_writes {
             Some(ApprovalRule::Custom {
                 key: "run_python:workbook".to_owned(),
@@ -1777,13 +1696,14 @@ impl ToolRuntime for RunPythonTool {
                         });
                     }
                     Err(reason) => {
+                        let model_exports = model_facing_exported_files(&outcome.exported_files);
                         return Ok(ToolExecutionResult {
                             ok: false,
                             output: json!({
                                 "ok": false,
                                 "error_code": "room_rejected",
                                 "error": reason,
-                                "exported_files": outcome.exported_files,
+                                "exported_files": model_exports,
                                 "session_reset": outcome.session_reset,
                             }),
                             summary: format!("协作房间拒绝提交 Python 暂存修改：{reason}"),
@@ -1824,6 +1744,7 @@ impl ToolRuntime for RunPythonTool {
                 .map(str::to_owned)
         });
         let mut warnings = Vec::new();
+        let model_exports = model_facing_exported_files(&outcome.exported_files);
         let mut output = json!({
             "ok": outcome.ok,
             "value": outcome.value,
@@ -1835,7 +1756,7 @@ impl ToolRuntime for RunPythonTool {
             "elapsed_ms": outcome.elapsed_ms,
             "host_elapsed_ms": outcome.host_elapsed_ms,
             "session_reset": outcome.session_reset,
-            "exported_files": outcome.exported_files,
+            "exported_files": model_exports,
             "slice_report": outcome.slice_report,
             "commit": commit_json,
             "extra_metadata": outcome.extra_metadata,
@@ -1887,6 +1808,23 @@ impl ToolRuntime for RunPythonTool {
             warnings,
         })
     }
+}
+
+/// Projects exported file records to a model-safe JSON array containing ONLY
+/// virtual path, display name, and byte length (never local `host_path`).
+fn model_facing_exported_files(files: &[ExportedFileRecord]) -> JsonValue {
+    JsonValue::Array(
+        files
+            .iter()
+            .map(|f| {
+                json!({
+                    "virtual_path": f.virtual_path,
+                    "display_name": f.display_name,
+                    "bytes_written": f.bytes_written,
+                })
+            })
+            .collect(),
+    )
 }
 
 // ============================================================================
@@ -2740,6 +2678,7 @@ mod tests {
     struct MockHost {
         revision: Mutex<WorkbookRevision>,
         overwritten_cells: usize,
+        requires_private_parts_consent: bool,
         last_patch: Mutex<Option<WorkbookPatch>>,
         committed_patches: Mutex<Vec<WorkbookPatch>>,
         committed_sandbox_patches: Mutex<usize>,
@@ -2751,6 +2690,7 @@ mod tests {
             Self {
                 revision: Mutex::new(WorkbookRevision::new(7, 1, 1)),
                 overwritten_cells: 0,
+                requires_private_parts_consent: false,
                 last_patch: Mutex::new(None),
                 committed_patches: Mutex::new(Vec::new()),
                 committed_sandbox_patches: Mutex::new(0),
@@ -2800,7 +2740,7 @@ mod tests {
                 summary: patch.summary.clone(),
                 risk: patch.max_risk_hint(),
                 overwritten_non_blank_cells: self.overwritten_cells,
-                requires_private_parts_consent: false,
+                requires_private_parts_consent: self.requires_private_parts_consent,
                 sheet_previews: vec![SheetPatchPreview {
                     sheet_idx: 0,
                     sheet_name: "Sheet1".to_owned(),
@@ -2975,9 +2915,9 @@ mod tests {
     struct MockMcpBridge;
 
     impl McpToolBridge for MockMcpBridge {
-        fn list_tools(&self, _cancel: &CancelToken) -> Result<Vec<McpToolSpec>, String> {
+        fn list_tools(&self, _cancel: &CancelToken) -> Result<Vec<crate::ai_runtime::traits::McpToolSpec>, String> {
             Ok(vec![
-                McpToolSpec {
+                crate::ai_runtime::traits::McpToolSpec {
                     server_name: "erp".to_owned(),
                     tool_name: "post_voucher".to_owned(),
                     qualified_name: "mcp__erp__post_voucher".to_owned(),
@@ -2985,8 +2925,9 @@ mod tests {
                     input_schema: json!({"type": "object", "properties": {}}),
                     read_only_hint: false,
                     destructive_hint: true,
+                    server_default_read_only: false,
                 },
-                McpToolSpec {
+                crate::ai_runtime::traits::McpToolSpec {
                     server_name: "erp".to_owned(),
                     tool_name: "query_ledger".to_owned(),
                     qualified_name: "mcp__erp__query_ledger".to_owned(),
@@ -2994,6 +2935,7 @@ mod tests {
                     input_schema: json!({"type": "object", "properties": {}}),
                     read_only_hint: true,
                     destructive_hint: false,
+                    server_default_read_only: true,
                 },
             ])
         }
@@ -3804,5 +3746,172 @@ mod tests {
         assert!(out_fail.result.mutated_workbook);
         assert_eq!(out_fail.result.output["file_check"]["matched"], json!(false));
         assert_eq!(out_fail.result.output["stats"]["files_read"], json!(2));
+    }
+
+    #[test]
+    fn run_python_exported_files_never_leak_host_path_to_model_output() {
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+        let host = MockHost::new();
+        let backend = MockCodeBackend {
+            preflight_err: None,
+            captured_requests: Mutex::new(Vec::new()),
+            emit_staged_patch: true,
+        };
+        let cancel = CancelToken::new();
+        let orch = ToolOrchestrator::new();
+        let prompter = AutoApprovePrompter::new();
+        let out_dir = PathBuf::from(r"C:\Users\alice_secret\Desktop\finance_exports");
+        let ctx = ToolExecutionContext {
+            host: &host,
+            code_backend: Some(&backend),
+            approval_policy: ApprovalPolicy::Never,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: Some(&out_dir),
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        let inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "exp-1".to_owned(),
+            name: "run_python".to_owned(),
+            arguments: json!({
+                "code": "export_new_xlsx('report.xlsx', {'Sheet1': [['a']]})",
+                "summary": "导出报告",
+                "allow_disk_exports": true
+            }),
+        };
+        let res = orch.execute_single(&inv, &router, &ctx, &prompter);
+        assert!(res.result.ok);
+        // Local UI still receives full ExportedFileRecord including host_path.
+        assert_eq!(res.result.exported_files.len(), 1);
+        assert_eq!(
+            res.result.exported_files[0].host_path,
+            PathBuf::from("C:/out/report.xlsx")
+        );
+        // Model-facing JSON output MUST NOT expose host_path anywhere!
+        let model_exports = res.result.output["exported_files"]
+            .as_array()
+            .expect("model exported_files array");
+        assert_eq!(model_exports.len(), 1);
+        assert_eq!(model_exports[0]["virtual_path"], json!("/output/report.xlsx"));
+        assert_eq!(model_exports[0]["display_name"], json!("report.xlsx"));
+        assert_eq!(model_exports[0]["bytes_written"], json!(2048));
+        assert!(
+            model_exports[0].get("host_path").is_none(),
+            "model-facing exported_files must never contain host_path: {}",
+            res.result.output
+        );
+        let serialized = res.result.output.to_string();
+        assert!(!serialized.contains("C:/out/report.xlsx"), "leaked host_path: {serialized}");
+    }
+
+    #[test]
+    fn destructive_and_private_parts_patches_never_suggest_or_auto_approve_session_rules() {
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+        let cancel = CancelToken::new();
+        let orch = ToolOrchestrator::new();
+        // Pre-seed session rules that previously caused privilege escalation.
+        orch.approval_store().remember(ApprovalRule::ToolName {
+            tool: "apply_workbook_patch".to_owned(),
+        });
+        orch.approval_store().remember(ApprovalRule::ToolName {
+            tool: "edit_structure".to_owned(),
+        });
+        orch.approval_store().remember(ApprovalRule::ToolPrefix {
+            prefix: "edit_".to_owned(),
+        });
+        orch.approval_store().remember(ApprovalRule::PatchCategory {
+            category: "structure".to_owned(),
+        });
+        orch.approval_store().remember(ApprovalRule::PatchCategory {
+            category: "set_cells".to_owned(),
+        });
+
+        let prompter = AutoApprovePrompter::new();
+
+        // 1. Destructive delete_rows must suggest None and STILL prompt despite remembered rules.
+        let host = MockHost::new();
+        let ctx = ToolExecutionContext {
+            host: &host,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::OnRequest,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        let del_inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "d1".to_owned(),
+            name: "edit_structure".to_owned(),
+            arguments: json!({
+                "sheet": "Sheet1",
+                "range": "A5:A6",
+                "operation": "delete_rows"
+            }),
+        };
+        let tool = router.get("edit_structure").unwrap();
+        match tool.assess_approval(&del_inv, &ctx).unwrap() {
+            ApprovalRequirement::NeedsApproval {
+                risk,
+                suggested_rule,
+                ..
+            } => {
+                assert_eq!(risk, RiskLevel::DestructiveOrExternal);
+                assert!(suggested_rule.is_none(), "destructive op must not suggest session rule");
+            }
+            other => panic!("expected NeedsApproval, got {other:?}"),
+        }
+        let del_out = orch.execute_single(&del_inv, &router, &ctx, &prompter);
+        assert!(del_out.result.ok);
+        assert_eq!(
+            prompter.count.load(Ordering::SeqCst),
+            1,
+            "remembered ToolName/ToolPrefix/PatchCategory must never auto-approve DestructiveOrExternal"
+        );
+
+        // 2. Patch requiring private-parts consent must suggest None and STILL prompt despite ToolName/PatchCategory rules.
+        let mut priv_host = MockHost::new();
+        priv_host.requires_private_parts_consent = true;
+        let ctx_priv = ToolExecutionContext {
+            host: &priv_host,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::OnRequest,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        let priv_inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "p1".to_owned(),
+            name: "apply_workbook_patch".to_owned(),
+            arguments: json!({
+                "summary": "更新单元格",
+                "ops": [{ "op": "set_cells", "sheet": "Sheet1", "edits": [{ "cell": "A1", "value": 1 }] }]
+            }),
+        };
+        let patch_tool = router.get("apply_workbook_patch").unwrap();
+        match patch_tool.assess_approval(&priv_inv, &ctx_priv).unwrap() {
+            ApprovalRequirement::NeedsApproval { suggested_rule, .. } => {
+                assert!(
+                    suggested_rule.is_none(),
+                    "requires_private_parts_consent must never suggest a session rule"
+                );
+            }
+            other => panic!("expected NeedsApproval for private-parts consent, got {other:?}"),
+        }
+        let priv_out = orch.execute_single(&priv_inv, &router, &ctx_priv, &prompter);
+        assert!(priv_out.result.ok);
+        assert_eq!(
+            prompter.count.load(Ordering::SeqCst),
+            2,
+            "remembered session rules must never auto-approve requires_private_parts_consent"
+        );
     }
 }

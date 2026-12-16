@@ -113,7 +113,7 @@ impl Drop for AiToolCalculation {
 
 pub(super) enum CalcPoll {
     Pending(Option<(usize, usize)>),
-    Ready(String, JsonValue),
+    Ready(#[allow(dead_code)] String, JsonValue),
     Failed(String),
 }
 
@@ -1002,6 +1002,7 @@ pub(super) struct WorkbookToolView<'a> {
     pub sheet_idx: usize,
 }
 
+#[allow(dead_code)]
 pub(crate) struct SheetBandSearchCache {
     pub identity: u64,
     pub snapshot: sheetcore::model::Sheet,
@@ -1207,6 +1208,7 @@ impl WorkbookToolView<'_> {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn tool_search_cells(&self, args: &JsonValue) -> (String, JsonValue) {
         self.tool_search_cells_cached(args).0
     }

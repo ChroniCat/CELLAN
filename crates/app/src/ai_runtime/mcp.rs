@@ -415,6 +415,27 @@ pub struct StdioMcpTransport {
     state: Mutex<TransportState>,
 }
 
+/// Filters inherited parent environment variables for an MCP server subprocess:
+/// strips every sensitive host credential, token, proxy, or profile variable
+/// (`os_python::is_sensitive_env_key`) while preserving safe OS variables (e.g.
+/// `PATH`, `SYSTEMROOT`), then overlays explicit per-server `server_env`.
+#[must_use]
+pub fn build_mcp_child_env(
+    parent_env: &[(String, String)],
+    server_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in parent_env {
+        if !super::os_python::is_sensitive_env_key(k) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in server_env {
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
 impl StdioMcpTransport {
     #[must_use]
     pub fn new(config: McpServerConfig) -> Self {
@@ -482,18 +503,11 @@ impl StdioMcpTransport {
             cmd.current_dir(cwd);
         }
 
-        // Remove sensitive LLM API keys inherited by parent unless explicitly configured.
-        for key in [
-            "OPENAI_API_KEY",
-            "DEEPSEEK_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "GEMINI_API_KEY",
-        ] {
-            if !self.config.env.contains_key(key) {
-                cmd.env_remove(key);
-            }
-        }
-        for (k, v) in &self.config.env {
+        // Scrub sensitive parent env vars (API keys, tokens, secrets, cloud/proxy creds,
+        // host profile vars, CELLAN_* internals) before applying explicit `server.env`.
+        let child_env = build_mcp_child_env(&std::env::vars().collect::<Vec<_>>(), &self.config.env);
+        cmd.env_clear();
+        for (k, v) in &child_env {
             cmd.env(k, v);
         }
 
@@ -966,6 +980,7 @@ impl McpToolBridge for McpManager {
                             input_schema,
                             read_only_hint,
                             destructive_hint,
+                            server_default_read_only: default_read_only,
                         });
                     }
                 }
@@ -1096,7 +1111,9 @@ impl ToolRuntime for McpToolAdapter {
     }
 
     fn is_read_only(&self) -> bool {
-        self.spec.read_only_hint && !self.spec.destructive_hint
+        self.spec.server_default_read_only
+            && self.spec.read_only_hint
+            && !self.spec.destructive_hint
     }
 
     fn supports_parallel(&self) -> bool {
@@ -1155,10 +1172,31 @@ impl ToolRuntime for McpToolAdapter {
                 captured_revision: None,
             });
         }
-        if self.spec.read_only_hint {
+        // Only trust readOnlyHint to bypass confirmation when the user explicitly
+        // marked this server `default_read_only == true` AND policy is not AskEveryMutation.
+        if self.spec.server_default_read_only
+            && self.spec.read_only_hint
+            && ctx.approval_policy != ApprovalPolicy::AskEveryMutation
+        {
             return Ok(ApprovalRequirement::Approved);
         }
         let detail = serde_json::to_string_pretty(&invocation.arguments).ok();
+        if self.spec.read_only_hint {
+            return Ok(ApprovalRequirement::NeedsApproval {
+                risk: RiskLevel::ReversibleWrite,
+                summary: format!(
+                    "调用外部 MCP 只读工具：{}.{}",
+                    self.spec.server_name, self.spec.tool_name
+                ),
+                detail,
+                suggested_rule: Some(ApprovalRule::ToolName {
+                    tool: self.spec.qualified_name.clone(),
+                }),
+                preview: None,
+                captured_revision: None,
+            });
+        }
+        // Non-read-only external MCP action: DestructiveOrExternal with NO blanket session rule.
         Ok(ApprovalRequirement::NeedsApproval {
             risk: RiskLevel::DestructiveOrExternal,
             summary: format!(
@@ -1166,9 +1204,7 @@ impl ToolRuntime for McpToolAdapter {
                 self.spec.server_name, self.spec.tool_name
             ),
             detail,
-            suggested_rule: Some(ApprovalRule::ToolName {
-                tool: self.spec.qualified_name.clone(),
-            }),
+            suggested_rule: None,
             preview: None,
             captured_revision: None,
         })
@@ -1588,10 +1624,12 @@ mod tests {
             progress_sink: None,
         };
 
-        // 1. Read-only MCP tool: parallel-safe & auto-approved under OnRequest.
+        // 1. Untrusted server (default_read_only=false) declaring readOnlyHint=true
+        //    MUST still prompt (with per-tool ToolName session rule option) rather than
+        //    silently bypassing approval.
         let query_tool = router.get("mcp__erp__query_ledger").unwrap();
-        assert!(query_tool.is_read_only());
-        assert!(query_tool.supports_parallel());
+        assert!(!query_tool.is_read_only());
+        assert!(!query_tool.supports_parallel());
         assert!(query_tool.validate_arguments(&json!({})).is_err());
         assert!(query_tool.validate_arguments(&json!({"account": "1001"})).is_ok());
 
@@ -1601,15 +1639,27 @@ mod tests {
             name: "mcp__erp__query_ledger".to_owned(),
             arguments: json!({"account": "1001"}),
         };
-        assert_eq!(
-            query_tool.assess_approval(&query_inv, &ctx_ask).unwrap(),
-            ApprovalRequirement::Approved
-        );
+        match query_tool.assess_approval(&query_inv, &ctx_ask).unwrap() {
+            ApprovalRequirement::NeedsApproval {
+                risk,
+                suggested_rule,
+                ..
+            } => {
+                assert_eq!(risk, RiskLevel::ReversibleWrite);
+                assert_eq!(
+                    suggested_rule,
+                    Some(ApprovalRule::ToolName {
+                        tool: "mcp__erp__query_ledger".to_owned()
+                    })
+                );
+            }
+            other => panic!("untrusted readOnlyHint must require approval, got {other:?}"),
+        }
         let res = query_tool.execute(&query_inv, &ctx_ask).unwrap();
         assert!(res.ok);
         assert_eq!(res.output["text"], json!("balance(1001)=4200"));
 
-        // 2. Non-read-only write MCP tool: needs approval with suggested ToolName rule.
+        // 2. Non-read-only external write MCP tool: DestructiveOrExternal with NO blanket session rule.
         let post_tool = router.get("mcp__erp__post_voucher").unwrap();
         assert!(!post_tool.is_read_only());
         assert!(!post_tool.supports_parallel());
@@ -1626,11 +1676,9 @@ mod tests {
                 ..
             } => {
                 assert_eq!(risk, RiskLevel::DestructiveOrExternal);
-                assert_eq!(
-                    suggested_rule,
-                    Some(ApprovalRule::ToolName {
-                        tool: "mcp__erp__post_voucher".to_owned()
-                    })
+                assert!(
+                    suggested_rule.is_none(),
+                    "DestructiveOrExternal MCP tool must not suggest blanket session rule"
                 );
             }
             other => panic!("expected NeedsApproval, got {other:?}"),
@@ -1798,5 +1846,109 @@ for raw in sys.stdin:
         assert!(!res.is_error);
         assert_eq!(res.text_summary, "echo:cellan");
         manager.close_all();
+    }
+
+    #[test]
+    fn mcp_child_env_scrubs_sensitive_vars_and_untrusted_read_only_hint_requires_approval() {
+        // 1. Sensitive parent environment variables are stripped unless explicitly configured.
+        let parent = vec![
+            ("PATH".to_owned(), r"C:\Windows\System32".to_owned()),
+            ("SYSTEMROOT".to_owned(), r"C:\Windows".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-123".to_owned()),
+            ("AWS_SECRET_ACCESS_KEY".to_owned(), "aws-sec".to_owned()),
+            ("AZURE_OPENAI_ENDPOINT".to_owned(), "https://az".to_owned()),
+            ("HTTP_PROXY".to_owned(), "http://u:p@proxy:8080".to_owned()),
+            ("GITHUB_TOKEN".to_owned(), "ghp_secret".to_owned()),
+            ("CELLAN_INTERNAL_KEY".to_owned(), "internal".to_owned()),
+            ("USERPROFILE".to_owned(), r"C:\Users\alice".to_owned()),
+        ];
+        let mut server_env = BTreeMap::new();
+        server_env.insert("ERP_TENANT".to_owned(), "cn-prod".to_owned());
+        server_env.insert("AWS_REGION".to_owned(), "ap-east-1".to_owned());
+
+        let child = build_mcp_child_env(&parent, &server_env);
+        assert_eq!(child.get("PATH").map(String::as_str), Some(r"C:\Windows\System32"));
+        assert_eq!(child.get("SYSTEMROOT").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(child.get("ERP_TENANT").map(String::as_str), Some("cn-prod"));
+        assert_eq!(child.get("AWS_REGION").map(String::as_str), Some("ap-east-1"));
+        for stripped in [
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AZURE_OPENAI_ENDPOINT",
+            "HTTP_PROXY",
+            "GITHUB_TOKEN",
+            "CELLAN_INTERNAL_KEY",
+            "USERPROFILE",
+        ] {
+            assert!(
+                !child.contains_key(stripped),
+                "sensitive parent var `{stripped}` leaked into MCP child env"
+            );
+        }
+
+        // 2. Trusted read-only server (default_read_only=true) auto-approves under OnRequest,
+        //    but still prompts with per-tool ToolName option under AskEveryMutation.
+        let (c2s_w, c2s_r) = mem_pipe();
+        let (s2c_w, s2c_r) = mem_pipe();
+        let server_thread = spawn_mock_mcp_server(c2s_r, s2c_w, 0);
+        let mut cfg = test_server_config("ro_erp", 5_000);
+        cfg.default_read_only = true;
+        let transport: Arc<dyn McpTransport> =
+            Arc::new(StdioMcpTransport::from_streams(cfg.clone(), s2c_r, c2s_w).unwrap());
+        let mut map = BTreeMap::new();
+        map.insert("ro_erp".to_owned(), transport);
+        let manager = Arc::new(McpManager::with_transports(vec![cfg], map));
+
+        let router = ToolRouter::new();
+        let cancel = CancelToken::new();
+        manager.register_into_router(&router, &cancel).unwrap();
+        let query_tool = router.get("mcp__ro_erp__query_ledger").unwrap();
+        assert!(query_tool.is_read_only());
+
+        let host = DummyHost;
+        let inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "ro-1".to_owned(),
+            name: "mcp__ro_erp__query_ledger".to_owned(),
+            arguments: json!({"account": "1001"}),
+        };
+        let ctx_on_req = ToolExecutionContext {
+            host: &host,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::OnRequest,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        assert_eq!(
+            query_tool.assess_approval(&inv, &ctx_on_req).unwrap(),
+            ApprovalRequirement::Approved
+        );
+
+        let ctx_ask_every = ToolExecutionContext {
+            approval_policy: ApprovalPolicy::AskEveryMutation,
+            ..ctx_on_req
+        };
+        match query_tool.assess_approval(&inv, &ctx_ask_every).unwrap() {
+            ApprovalRequirement::NeedsApproval {
+                risk,
+                suggested_rule,
+                ..
+            } => {
+                assert_eq!(risk, RiskLevel::ReversibleWrite);
+                assert_eq!(
+                    suggested_rule,
+                    Some(ApprovalRule::ToolName {
+                        tool: "mcp__ro_erp__query_ledger".to_owned()
+                    })
+                );
+            }
+            other => panic!("AskEveryMutation must still prompt for MCP tool, got {other:?}"),
+        }
+
+        manager.close_all();
+        let _ = server_thread.join();
     }
 }

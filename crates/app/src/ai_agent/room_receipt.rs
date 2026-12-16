@@ -1,6 +1,6 @@
 /// Image edits use the conditional paste queue. Sheet edits are sent directly
 /// and only acquire a history entry when the local replica applies the host echo.
-pub(super) enum RoomEdit {
+pub(in crate::ai_agent) enum RoomEdit {
     Image {
         switch_to: Option<u64>,
     },

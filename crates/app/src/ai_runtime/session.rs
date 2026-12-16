@@ -583,7 +583,6 @@ struct SessionWorker {
     last_turn_id: TurnId,
     last_config: Option<TurnConfig>,
     last_env: Option<WorkbookEnvSnapshot>,
-    previous_response_id: Option<String>,
     meta_recorded: bool,
     catalog_advertised_for: Option<Vec<String>>,
     sandbox_caps_advertised: bool,
@@ -614,7 +613,6 @@ impl SessionWorker {
             last_turn_id: next_turn_id.saturating_sub(1),
             last_config: None,
             last_env: None,
-            previous_response_id: None,
             meta_recorded: false,
             catalog_advertised_for: None,
             sandbox_caps_advertised: false,
@@ -784,7 +782,7 @@ impl SessionWorker {
                 config: &config.provider,
                 system_prompt: &self.deps.system_prompt,
                 tools,
-                previous_response_id: self.previous_response_id.as_deref(),
+                previous_response_id: None,
                 custom_instructions,
                 force,
                 keep_recent_override,
@@ -795,7 +793,6 @@ impl SessionWorker {
 
         if let Some(done) = outcome {
             self.cache_guard.note_compaction();
-            self.previous_response_id = None;
 
             let summary_preview = match &done.summary_item {
                 AgentItem::CompactionSummary { summary_text, .. } => {
@@ -1164,11 +1161,10 @@ impl SessionWorker {
                 items: self.transcript.items().to_vec(),
                 tools: tools.clone(),
                 parallel_tool_calls: config.enable_parallel_reads,
-                previous_response_id: self.previous_response_id.clone(),
+                previous_response_id: None,
                 prompt_cache_key: Some(format!("cellan-{}", self.session_id)),
             };
 
-            let mut round_response_id: Option<String> = None;
             let mut reasoning_item_id: Option<ItemId> = None;
             let mut assistant_item_id: Option<ItemId> = None;
             let mut completed_payload: Option<CompletedRound> = None;
@@ -1182,11 +1178,7 @@ impl SessionWorker {
                 req,
                 cancel.clone(),
                 &mut |ev| match ev {
-                    ProviderEvent::ResponseStarted { response_id } => {
-                        if response_id.is_some() {
-                            round_response_id = response_id;
-                        }
-                    }
+                    ProviderEvent::ResponseStarted { .. } => {}
                     ProviderEvent::ReasoningDelta(delta) => {
                         if delta.is_empty() {
                             return;
@@ -1390,7 +1382,7 @@ impl SessionWorker {
                 break TurnEndStatus::Failed { message: msg };
             };
 
-            // 6. Commit usage, response chain ID, reasoning, and assistant message.
+            // 6. Commit usage, reasoning, and assistant message (stateless full-transcript mode).
             turn_usage.accumulate(completed.usage);
             self.emitter.emit(
                 Some(turn_id),
@@ -1399,9 +1391,6 @@ impl SessionWorker {
                     usage: turn_usage,
                 },
             );
-            if let Some(rid) = completed.response_id.or(round_response_id) {
-                self.previous_response_id = Some(rid);
-            }
 
             if completed.reasoning.is_some() || completed.encrypted_reasoning.is_some() {
                 let id = match reasoning_item_id {
@@ -3105,6 +3094,94 @@ mod tests {
             "Op::RetryTurn must preserve the exact SessionTranscript without duplicating UserMessage"
         );
 
+        handle.stop_and_join();
+    }
+
+    #[test]
+    fn stateless_responses_session_never_chains_previous_response_id_across_rounds() {
+        let seen_prev_ids: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen1 = Arc::clone(&seen_prev_ids);
+        let seen2 = Arc::clone(&seen_prev_ids);
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Box::new(move |req, _cancel, emit| {
+                seen1
+                    .lock()
+                    .unwrap()
+                    .push(req.previous_response_id.clone());
+                emit(ProviderEvent::ResponseStarted {
+                    response_id: Some("resp_stateless_1".to_owned()),
+                });
+                emit(ProviderEvent::Completed {
+                    response_id: Some("resp_stateless_1".to_owned()),
+                    visible_text: String::new(),
+                    reasoning: None,
+                    encrypted_reasoning: Some("enc_round_1".to_owned()),
+                    tool_calls: vec![ProviderToolCall {
+                        call_id: "c1".to_owned(),
+                        name: "mock_read".to_owned(),
+                        arguments: json!({}),
+                    }],
+                    parse_errors: Vec::new(),
+                    usage: TokenUsage::default(),
+                    finish_reason: Some("tool_calls".to_owned()),
+                });
+                Ok(())
+            }),
+            Box::new(move |req, _cancel, emit| {
+                seen2
+                    .lock()
+                    .unwrap()
+                    .push(req.previous_response_id.clone());
+                emit(ProviderEvent::Completed {
+                    response_id: Some("resp_stateless_2".to_owned()),
+                    visible_text: "完成".to_owned(),
+                    reasoning: None,
+                    encrypted_reasoning: None,
+                    tool_calls: Vec::new(),
+                    parse_errors: Vec::new(),
+                    usage: TokenUsage::default(),
+                    finish_reason: Some("stop".to_owned()),
+                });
+                Ok(())
+            }),
+        ]));
+
+        let router = Arc::new(ToolRouter::new());
+        router.register(Arc::new(MockReadTool {
+            delay_ms: 0,
+            on_start: None,
+        }));
+        let host = Arc::new(MockHost::new());
+        let handle = AgentSession::spawn(
+            "stateless-resp-check".to_owned(),
+            base_deps(provider, host, router, None),
+        );
+
+        let mut cfg = TurnConfig {
+            approval_policy: ApprovalPolicy::Never,
+            ..TurnConfig::default()
+        };
+        cfg.provider.wire_api = WireApi::Responses;
+        handle
+            .submit(Op::SubmitTurn {
+                turn_id: Some(1),
+                input: UserInput {
+                    display_text: "读取数据".to_owned(),
+                    wire_text: "读取数据".to_owned(),
+                    ..UserInput::default()
+                },
+                config: cfg,
+            })
+            .unwrap();
+        let _ = drain_until_turn_completed(&handle);
+
+        let recorded = seen_prev_ids.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            recorded.iter().all(Option::is_none),
+            "stateless full-transcript rounds must never pass previous_response_id: {recorded:?}"
+        );
         handle.stop_and_join();
     }
 }

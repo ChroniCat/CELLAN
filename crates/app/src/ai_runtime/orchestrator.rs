@@ -103,6 +103,12 @@ impl SessionApprovalStore {
     }
 
     /// Checks whether a tool invocation is covered by any stored session rule.
+    ///
+    /// Security invariant: `ToolName`, `ToolPrefix`, `PatchCategory`,
+    /// `WorkbookSheetWrites`, and `Custom` rules NEVER auto-approve
+    /// `RiskLevel::DestructiveOrExternal` operations. Only an explicitly scoped
+    /// `ApprovalRule::SandboxExportDir` rule can auto-approve create-only
+    /// `/output` exports to that exact authorized directory.
     #[must_use]
     pub fn is_tool_approved(
         &self,
@@ -112,19 +118,25 @@ impl SessionApprovalStore {
     ) -> bool {
         let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
         if let Some(rule) = suggested {
-            // Sheet-scoped write rules explicitly cover non-destructive mutations only.
-            let allowed_for_risk = !matches!(rule, ApprovalRule::WorkbookSheetWrites { .. })
-                || risk < RiskLevel::DestructiveOrExternal;
+            let allowed_for_risk = match rule {
+                ApprovalRule::SandboxExportDir { .. } => true,
+                ApprovalRule::WorkbookSheetWrites { .. }
+                | ApprovalRule::PatchCategory { .. }
+                | ApprovalRule::ToolName { .. }
+                | ApprovalRule::ToolPrefix { .. }
+                | ApprovalRule::Custom { .. } => risk < RiskLevel::DestructiveOrExternal,
+            };
             if allowed_for_risk && guard.contains(rule) {
                 return true;
             }
         }
+        if risk >= RiskLevel::DestructiveOrExternal {
+            return false;
+        }
         guard.iter().any(|stored| match stored {
             ApprovalRule::ToolName { tool } => tool == tool_name,
             ApprovalRule::ToolPrefix { prefix } => tool_name.starts_with(prefix),
-            ApprovalRule::PatchCategory { category } => {
-                category == tool_name && risk < RiskLevel::DestructiveOrExternal
-            }
+            ApprovalRule::PatchCategory { category } => category == tool_name,
             _ => false,
         })
     }
@@ -407,10 +419,16 @@ impl ToolOrchestrator {
                 captured_revision,
             } => {
                 revision_to_verify = captured_revision;
+                let requires_private_parts_consent = preview
+                    .as_ref()
+                    .is_some_and(|p| p.requires_private_parts_consent);
                 let auto_approved = ctx.approval_policy == ApprovalPolicy::Never
-                    || self
-                        .approvals
-                        .is_tool_approved(&inv.name, suggested_rule.as_ref(), risk);
+                    || (!requires_private_parts_consent
+                        && self.approvals.is_tool_approved(
+                            &inv.name,
+                            suggested_rule.as_ref(),
+                            risk,
+                        ));
 
                 if !auto_approved {
                     if ctx.cancel.is_cancelled() {
@@ -1311,11 +1329,22 @@ mod tests {
             "sheet write rule must never auto-approve destructive operations"
         );
 
-        assert!(store.is_tool_approved(
-            "mcp__erp__query_invoices",
-            None,
-            RiskLevel::DestructiveOrExternal
-        ));
+        assert!(
+            store.is_tool_approved(
+                "mcp__erp__query_invoices",
+                None,
+                RiskLevel::ReversibleWrite
+            ),
+            "prefix rule may cover non-destructive tools"
+        );
+        assert!(
+            !store.is_tool_approved(
+                "mcp__erp__query_invoices",
+                None,
+                RiskLevel::DestructiveOrExternal
+            ),
+            "ToolPrefix rule must NEVER auto-approve DestructiveOrExternal operations"
+        );
         assert!(store.matches_rule(&ApprovalRule::ToolName {
             tool: "mcp__erp__query_invoices".to_owned(),
         }));

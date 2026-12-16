@@ -210,10 +210,6 @@ impl StagedWorkbookPatch {
                 .any(|edits| edits.values().any(|e| e.embed_image_id.is_some()))
     }
 
-    pub(crate) fn discard_sheet_switch(&mut self) {
-        self.final_active_sheet = None;
-    }
-
     pub(crate) fn requested_sheet_switch(&self) -> bool {
         self.final_active_sheet.is_some()
     }
@@ -889,10 +885,12 @@ impl StagedWorkbookPatch {
 
 mod business;
 mod ledgers;
-pub(crate) use ledgers::EXTENSIONS as BUSINESS_EXTENSIONS;
 mod job_rules;
 mod reuse;
-pub(crate) use job_rules::{JobPolicy, reusable_field_name};
+#[cfg(test)]
+pub(crate) use job_rules::JobPolicy;
+#[cfg(not(test))]
+use job_rules::JobPolicy;
 mod file_workflow;
 
 #[cfg(test)]
@@ -902,13 +900,7 @@ mod image_batch_tests;
 /// against a private CoW workbook snapshot and stages every mutation cleanly.
 pub struct WorkbookBridge {
     working_wb: Workbook,
-    // File-only scripts never request a workbook. A read-only snapshot is moved
-    // back to the turn cache, never cloned or shared with a mutable script.
-    snapshot_request: Option<Box<dyn FnOnce() -> Option<Box<Workbook>> + Send>>,
-    snapshot_reusable: bool,
     range_reads: BTreeMap<(usize, (u32, u32, u32, u32)), u64>,
-    read_tabs: bool,
-    export_events: Option<std::sync::mpsc::Sender<(PathBuf, CreatedOutputFile)>>,
     active_sheet_idx: usize,
     orig_sheet_ids: Vec<u64>,
     mounts: ReadOnlyMounts,
@@ -985,20 +977,6 @@ impl WorkbookBridge {
         working_wb
     }
 
-    pub(crate) fn deferred(
-        active_sheet_idx: usize,
-        input_mounts: &[MountSpec],
-        output_dir: Option<OutputDirSpec>,
-        request: impl FnOnce() -> Option<Box<Workbook>> + Send + 'static,
-    ) -> Result<Self, GuardError> {
-        let mounts = ReadOnlyMounts::from_specs(input_mounts)?;
-        let output = output_dir.map(CreateOnlyOutputDir::new).transpose()?;
-        let mut bridge = Self::with_snapshot(Workbook::new_blank(), 0, mounts, output)?;
-        bridge.active_sheet_idx = active_sheet_idx;
-        bridge.snapshot_request = Some(Box::new(request));
-        Ok(bridge)
-    }
-
     fn with_snapshot(
         working_wb: Workbook,
         active_sheet_idx: usize,
@@ -1013,11 +991,7 @@ impl WorkbookBridge {
         };
         Ok(Self {
             working_wb,
-            snapshot_request: None,
-            snapshot_reusable: false,
             range_reads: Default::default(),
-            read_tabs: false,
-            export_events: None,
             active_sheet_idx,
             orig_sheet_ids,
             mounts,
@@ -1044,43 +1018,15 @@ impl WorkbookBridge {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn with_job_policy(mut self, policy: JobPolicy) -> Self {
         self.job_policy = policy;
         self
     }
 
-    pub(crate) fn with_export_events(mut self, tx: std::sync::mpsc::Sender<(PathBuf, CreatedOutputFile)>) -> Self {
-        self.export_events = Some(tx);
-        self
-    }
-
-    fn prepare_workbook_call(&mut self, name: &str) -> Result<(), HostResponse> {
-        if let Some(request) = self.snapshot_request.take() {
-            let Some(snapshot) = request() else {
-                // A cancelled UI request must never fall back to a blank workbook.
-                self.snapshot_request = Some(Box::new(|| None));
-                return Err(HostResponse::runtime_error("workbook snapshot unavailable"));
-            };
-            self.working_wb = *snapshot;
-            self.orig_sheet_ids = self.working_wb.sheets.iter().map(|s| s.identity).collect();
-            self.snapshot_reusable = true;
-        }
-        self.snapshot_reusable &= matches!(name,
-            "wb_read_range" | "wb_sheets" | "export_filtered_xlsx" | "export_sheet_image");
-        Ok(())
-    }
-
-    pub(crate) fn take_read_only_snapshot(&mut self) -> Option<Box<Workbook>> {
-        std::mem::take(&mut self.snapshot_reusable)
-            .then(|| Box::new(std::mem::replace(&mut self.working_wb, Workbook::new_blank())))
-    }
-
+    #[cfg(test)]
     pub(crate) fn range_reads(&self) -> impl Iterator<Item = (usize, (u32, u32, u32, u32), u64)> + '_ {
         self.range_reads.iter().map(|(&(si, rect), &hash)| (si, rect, hash))
-    }
-
-    pub(crate) fn read_tabs(&self) -> bool {
-        self.read_tabs
     }
 
     pub(crate) fn output_root(&self) -> Option<&std::path::Path> {
@@ -1540,7 +1486,6 @@ impl WorkbookBridge {
     }
 
     fn op_wb_sheets(&mut self) -> HostResponse {
-        self.read_tabs = true;
         let names: Vec<&str> = self
             .working_wb
             .sheets
@@ -2712,13 +2657,6 @@ impl SandboxHost for WorkbookBridge {
         {
             return HostResponse::permission_error(reason);
         }
-        if (req.name.starts_with("wb_")
-            || matches!(req.name.as_str(), "export_filtered_xlsx" | "export_sheet_image"))
-            && let Err(err) = self.prepare_workbook_call(&req.name)
-        {
-            return err;
-        }
-        let before = self.exported_files().len();
         let response = match req.name.as_str() {
             "list_files" | "list_files_page" => self.op_list_files(&req),
             "plan_image_batches" | "verify_files" => self.op_file_workflow(&req),
@@ -2762,11 +2700,6 @@ impl SandboxHost for WorkbookBridge {
             && let Some(path) = req.arg_str(0, "virtual_path")
         {
             self.file_usage.record_read(path);
-        }
-        if let (Some(tx), Some(root)) = (&self.export_events, self.output_root()) {
-            for output in &self.exported_files()[before..] {
-                let _ = tx.send((root.to_owned(), output.clone()));
-            }
         }
         response
     }
