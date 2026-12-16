@@ -629,6 +629,7 @@ impl SheetApp {
                 target_sheets.clone().any(|si| self.wb.sheet(si).rich.contains_key(&(r, c))));
             let mut style_update: Option<(u16, sheetcore::style::CellStyle)> = None;
             let mut has_ext_formula = false;
+            let cell_st_for_rich = self.wb.styles.get(old_sid_for_fmt).clone();
             let cell = if let Some(mut text) = normalized_formula {
                 // 跨工作簿引用（点选或手输 `[货柜跟踪表.xlsx]Sheet1!$A:$A`）：
                 // 优先绑定已打开标签页并登记外部链接，再折回 Excel 标准的 `[N]` 形式
@@ -651,7 +652,7 @@ impl SheetApp {
                 Cell { value: Value::Text(text.as_str().into()), formula: Some(text.as_str().into()) }
             } else {
                 let (mut val, mut st_upd) = self.parse_input_for_cell(self.sheet_idx, r, c, &ed.buf);
-                if ed.rich.borrow().as_ref().is_some_and(|runs| runs.iter().any(|r| !r.is_plain()))
+                if ed.resolved_runs(&ed.buf, &cell_st_for_rich).is_some()
                     && !ed.buf.is_empty() && !matches!(val, Value::Text(_)) {
                     val = Value::Text(ed.buf.as_str().into());
                     st_upd = None;
@@ -803,19 +804,30 @@ impl SheetApp {
                 .then(|| self.wb.capture_legacy_arrays_canonical(self.sheet_idx))
                 .flatten();
 
-            let next_runs = if cell.formula.is_none() && let Value::Text(text) = &cell.value {
-                ed.resolved_runs(text)
-            } else { None };
+            let next_runs_for = |si: usize| -> Option<Vec<sheetcore::richtext::RichRun>> {
+                if cell.formula.is_none()
+                    && let Value::Text(text) = &cell.value
+                {
+                    let st = style_update
+                        .as_ref()
+                        .map(|(_, s)| s)
+                        .unwrap_or_else(|| self.wb.styles.get(self.wb.sheet(si).style_of(r, c)));
+                    ed.resolved_runs(text, st)
+                } else {
+                    None
+                }
+            };
             let mut rich_changes = Vec::new();
             if rich_edit {
                 for si in std::iter::once(self.sheet_idx).chain(extra_sheets.iter().copied()) {
+                    let next_runs = next_runs_for(si);
                     let sheet = self.wb.sheet(si);
                     let previous = sheet.rich.get(&(r, c));
                     if previous != next_runs.as_ref() {
                         rich_changes.push(sheetcore::tx::CellRichDelta {
                             sheet: si, row: r, col: c,
                             before_cell: sheet.authored_input(r, c).map(|v| v.into_owned()).unwrap_or_default(),
-                            after_cell: cell.clone(), before_runs: previous.cloned(), after_runs: next_runs.clone(),
+                            after_cell: cell.clone(), before_runs: previous.cloned(), after_runs: next_runs,
                         });
                     }
                 }
@@ -1317,7 +1329,8 @@ impl SheetApp {
         } else {
             self.formula_input_at(ar, ac, effective_buf)
         };
-        let fill_runs = normalized_formula.is_none().then(|| ed.resolved_runs(&ed.buf)).flatten();
+        let anchor_style = self.wb.styles.get(self.wb.sheet(si).style_of(ar, ac)).clone();
+        let fill_runs = normalized_formula.is_none().then(|| ed.resolved_runs(&ed.buf, &anchor_style)).flatten();
         let source = self.wb.sheet(si);
         let possible_rich = fill_runs.is_some()
             || (!source.rich.is_empty() && keys.iter().any(|key| source.rich.contains_key(key)));
@@ -1362,7 +1375,13 @@ impl SheetApp {
                 }
                 let (value, style) = parse_literal(self, r, c);
                 let runs = match value {
-                    Value::Text(t) if fill_runs.is_some() => ed.resolved_runs(&t),
+                    Value::Text(t) if fill_runs.is_some() => {
+                        let dst_st = style
+                            .as_ref()
+                            .map(|(_, s)| s)
+                            .unwrap_or_else(|| self.wb.styles.get(self.wb.sheet(si).style_of(r, c)));
+                        ed.resolved_runs(&t, dst_st)
+                    }
                     _ => None,
                 };
                 style.is_some() || self.wb.sheet(si).rich.get(&(r, c)) != runs.as_ref()
@@ -1850,17 +1869,19 @@ impl SheetApp {
                 }
             }
             if let Some(before) = &before_rich {
+                let dst_style = self.wb.styles.get(self.wb.sheet(si).style_of(r, c)).clone();
                 let sh = self.wb.sheet_mut(si);
                 let previous = before.rich.get(&(r,c));
                 let cell = sh.authored_input(r, c).map(|v| v.into_owned()).unwrap_or_default();
                 let after_runs = match &cell.value {
-                    Value::Text(t) if cell.formula.is_none() && fill_runs.is_some() => ed.resolved_runs(t),
+                    Value::Text(t) if cell.formula.is_none() && fill_runs.is_some() => ed.resolved_runs(t, &dst_style),
                     _ => None,
                 };
                 if previous != after_runs.as_ref() {
                     if let Some(runs) = &after_runs { sh.rich.insert((r,c),runs.clone()); }
                     else { sh.rich.remove(&(r,c)); }
                     sh.rich_dirty = true;
+                    sh.bump_display_style_revision();
                     rich_changes.push(sheetcore::tx::CellRichDelta {
                         sheet:si,row:r,col:c,before_cell:before.authored_input(r, c).map(|v| v.into_owned()).unwrap_or_default(),
                         after_cell:cell,before_runs:previous.cloned(),after_runs,

@@ -436,7 +436,8 @@ try {
         "pic::tests::media_zip_source_batches_plain_and_encrypted_ole_with_bounds",
         "cell_shift_patch::overlay::pivot_overlay_tests::gen9_lightweight_media_manifest_handles_1024_pics_over_24mb_dispimg_and_save_guard",
         "cell_shift_patch::overlay::pivot_overlay_tests::gen9_deferred_overlay_shared_drive_zero_dirty_and_hydrate_manifest_flow",
-        "cell_shift_patch::overlay::pivot_overlay_tests::gen9_manifest_finalization_is_idempotent_and_never_resurrects_oversized_in_memory_part")
+        "cell_shift_patch::overlay::pivot_overlay_tests::gen9_manifest_finalization_is_idempotent_and_never_resurrects_oversized_in_memory_part",
+        "richtext::tests::resolved_run_and_base_run_preserve_partial_unbold_and_mixed_fonts_across_xlsx_roundtrip")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",
@@ -657,6 +658,9 @@ try {
         "ui_kit::checkmark::tests::tristate_marks_use_the_active_theme_ink",
         "ui_kit::state_tests::widget_surfaces_match_on_startup_and_theme_switch",
         "ui_kit::state_tests::search_enter_is_consumed_once_and_respects_shift_and_ime",
+        "ui_kit::state_tests::singleline_keyboard_paste_strips_line_breaks_without_mutating_other_targets",
+        "find_replace::tests::copy_cell_ctrl_f_ctrl_v_pastes_clean_query_and_matches_cell",
+        "find_replace::tests::ctrl_f_reopen_keeps_and_selects_previous_query_for_immediate_replace",
         "command_palette::tests::command_palette_ime_commit_does_not_run_or_move_the_selection",
         "pivot_ui::grid_filter::tests::rule_dialog_footer_routes_apply_cancel_clear_and_invalid_input",
         "pivot_ui::fields::tests::pivot_reorder_menu_disables_edges_and_returns_insertion_slots",
@@ -1350,6 +1354,12 @@ try {
         "wps_chrome::sheet_tab_tests::doc_tab_double_click_inline_renames_untitled_and_respects_ime_escape_and_blur",
         "wps_chrome::sheet_tab_tests::doc_tab_double_click_renames_saved_file_on_disk_and_blocks_conflicts_and_collab",
         "wps_chrome::sheet_tab_tests::doc_tab_double_click_rename_keeps_accesskit_focus_valid_for_unnamed_and_saved_tabs",
+        "doc_tab_menu::tests::doc_tab_menu_enablement_reflects_saved_untitled_pinned_and_collab_states",
+        "doc_tab_menu::tests::strip_menu_respects_reopen_save_all_and_close_all_enablement",
+        "wps_chrome::sheet_tab_tests::doc_tab_right_click_opens_wps_menu_supports_keyboard_submenus_copy_rename_and_strip_menu",
+        "wps_chrome::sheet_tab_tests::doc_tab_pin_protects_batch_close_respects_drag_boundary_and_middle_click",
+        "wps_chrome::sheet_tab_tests::doc_tab_batch_close_prompts_dirty_tabs_sequentially_and_cancel_aborts_queue",
+        "wps_chrome::sheet_tab_tests::doc_tab_reopen_closed_ctrl_shift_t_save_all_and_reload_from_disk",
         "frame_pipeline::tests::dangling_accesskit_focus_guard_prevents_tree_validation_panic",
         "clipboard::regression_tests::paste_values_visible_skips_filter_manual_rows_hidden_cols_preserves_styles_and_roundtrips",
         "clipboard::regression_tests::paste_values_visible_rejections_noop_and_protection_preserve_redo_and_skip_hidden_locks",
@@ -1527,7 +1537,12 @@ try {
         "collaboration::collab_media_room_tests::collab_media_dispimg_viewport_invalidation_notice_isolation_and_failed_save_guard",
         "document_tests::sharing_fixes_tests::guest_delegated_save_everyday_edits_undo_redo_and_xlsx_roundtrip",
         "document_tests::sharing_fixes_tests::guest_delegated_save_large_multiframe_outbox_drain_and_immediate_ctrl_s",
-        "document_tests::sharing_fixes_tests::guest_delegated_save_m10_negative_guards_unsynced_local_and_stale_receipts")
+        "document_tests::sharing_fixes_tests::guest_delegated_save_m10_negative_guards_unsynced_local_and_stale_receipts",
+        "edit_regression_tests::in_cell_ribbon_font_size_color_and_style_edits_only_selected_text_never_unifies_cell",
+        "edit_regression_tests::in_cell_typing_style_and_formula_bar_partial_format_keep_distinct_runs",
+        "edit_regression_tests::styled_cell_partial_override_multiline_render_and_ctrl1_font_dialog",
+        "edit_regression_tests::in_cell_rich_edit_protection_rejection_and_rich_dialog_font_size_selection",
+        "data_reorder::cell_shift_room_tests::in_cell_rich_edit_collab_tcp_sync_preserves_multi_font_runs")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

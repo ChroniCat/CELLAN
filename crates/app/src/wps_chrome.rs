@@ -1718,6 +1718,471 @@ mod sheet_tab_tests {
         }
         crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
     }
+
+    fn pointer_click_events(pos: egui::Pos2, button: egui::PointerButton) -> [Vec<egui::Event>; 2] {
+        [
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed: true,
+                    button,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed: false,
+                    button,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ]
+    }
+
+    fn key_tap(key: Key) -> Vec<egui::Event> {
+        vec![
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn find_menu_text_center(out: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+        out.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(t) if t.galley.job.text == label && t.pos.y >= ui_kit::TITLE_H => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+    }
+
+    fn copied_text(out: &egui::FullOutput) -> Option<String> {
+        out.platform_output.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(s) => Some(s.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn doc_tab_right_click_opens_wps_menu_supports_keyboard_submenus_copy_rename_and_strip_menu() {
+        let env = crate::test_env::TestEnv::new("doc-tab-ctx-menu-ux");
+        env.sc("SC_AUTO_SHARE", "0");
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+
+        let alpha_path = env.root().join("Alpha.xlsx");
+        let beta_path = env.root().join("Beta.xlsx");
+        sheetcore::xlsx::save_atomic(&alpha_path, &sheetcore::Workbook::new_blank()).unwrap();
+        sheetcore::xlsx::save_atomic(&beta_path, &sheetcore::Workbook::new_blank()).unwrap();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.wb = sheetcore::xlsx::load(&alpha_path).unwrap();
+        let alpha_uid = app.tab_uid(0).unwrap();
+        app.open_in_new_tab(PathBuf::new());
+        app.wb = sheetcore::xlsx::load(&beta_path).unwrap();
+        let beta_uid = app.tab_uid(1).unwrap();
+        app.open_in_new_tab(PathBuf::new());
+        let untitled_uid = app.tab_uid(2).unwrap();
+        assert_eq!(app.workspace.active_tab, 2);
+
+        let mut t = 0.0_f64;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let mut ef_frame = eframe::Frame::_new_kittest();
+        let mut run_full = |app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            t += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    time: Some(t),
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(app, ctx, &mut ef_frame),
+            )
+        };
+        let right_click = |run: &mut dyn FnMut(&mut SheetApp, Vec<egui::Event>) -> egui::FullOutput,
+                           app: &mut SheetApp,
+                           pos: egui::Pos2|
+         -> egui::FullOutput {
+            let [down, up] = pointer_click_events(pos, egui::PointerButton::Secondary);
+            let _ = run(app, down);
+            let _ = run(app, up);
+            run(app, vec![])
+        };
+        let left_click = |run: &mut dyn FnMut(&mut SheetApp, Vec<egui::Event>) -> egui::FullOutput,
+                          app: &mut SheetApp,
+                          pos: egui::Pos2|
+         -> egui::FullOutput {
+            let [down, up] = pointer_click_events(pos, egui::PointerButton::Primary);
+            let _ = run(app, down);
+            run(app, up)
+        };
+
+        let _ = run_full(&mut app, vec![]);
+        let _ = run_full(&mut app, vec![]);
+
+        // 1. Right-click inactive saved tab Alpha -> opens menu with AccessKit MenuItems, copy path works without switching active tab or leaking click to grid
+        app.sel = (0, 0);
+        let alpha_pos = ctx.read_response(egui::Id::new(("wps_doctab", alpha_uid))).unwrap().rect.center();
+        let menu_out = right_click(&mut run_full, &mut app, alpha_pos);
+        assert_eq!(
+            app.workspace.doc_tab_menu.as_ref().map(|m| m.target),
+            Some(crate::doc_tab_menu::DocTabMenuTarget::Tab(alpha_uid))
+        );
+        let ak = menu_out.platform_output.accesskit_update.as_ref().expect("AccessKit update");
+        assert!(
+            ak.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label() == Some("复制文件路径")),
+            "AccessKit should expose Copy File Path menu item"
+        );
+        let copy_path_pos = find_menu_text_center(&menu_out, "复制文件路径").expect("Copy File Path row visible");
+        let click_out = left_click(&mut run_full, &mut app, copy_path_pos);
+        assert!(app.workspace.doc_tab_menu.is_none());
+        assert_eq!(copied_text(&click_out), Some(alpha_path.display().to_string()));
+        assert_eq!(app.workspace.active_tab, 2, "copying path from inactive tab should not switch active tab");
+        assert_eq!(app.sel, (0, 0), "clicking menu item over grid must not leak click into cells");
+
+        // 2. Right-click untitled tab -> copy file name works, copy file path disabled
+        let untitled_pos = ctx.read_response(egui::Id::new(("wps_doctab", untitled_uid))).unwrap().rect.center();
+        let u_out = right_click(&mut run_full, &mut app, untitled_pos);
+        assert_eq!(
+            app.workspace.doc_tab_menu.as_ref().map(|m| m.target),
+            Some(crate::doc_tab_menu::DocTabMenuTarget::Tab(untitled_uid)),
+            "right-clicking untitled tab should open its context menu (untitled_pos={untitled_pos:?}, status={:?})",
+            app.status
+        );
+        let snap_u = app.build_doc_tab_menu_snapshot(crate::doc_tab_menu::DocTabMenuTarget::Tab(untitled_uid));
+        assert!(!snap_u.has_path);
+        let copy_name_pos = find_menu_text_center(&u_out, "复制文件名").expect("Copy File Name visible");
+        let name_out = left_click(&mut run_full, &mut app, copy_name_pos);
+        assert_eq!(copied_text(&name_out).as_deref(), Some("未命名"));
+
+        // 3. Right-click Beta -> keyboard navigation opens cascading submenu "导出与更多", Esc closes submenu first, second Esc closes root
+        let beta_pos = ctx.read_response(egui::Id::new(("wps_doctab", beta_uid))).unwrap().rect.center();
+        let _ = right_click(&mut run_full, &mut app, beta_pos);
+        let snap_b = app.build_doc_tab_menu_snapshot(crate::doc_tab_menu::DocTabMenuTarget::Tab(beta_uid));
+        let rows_b = crate::doc_tab_menu::build_doc_tab_menu_rows(&snap_b);
+        let export_idx = rows_b
+            .iter()
+            .position(|r| r.label == "导出与更多")
+            .expect("Export & More submenu row");
+        app.workspace.doc_tab_menu.as_mut().unwrap().key = export_idx;
+        let sub_out = run_full(&mut app, key_tap(Key::ArrowRight));
+        assert_eq!(app.workspace.doc_tab_menu.as_ref().and_then(|m| m.sub), Some(export_idx));
+        assert!(find_menu_text_center(&sub_out, "复制所在文件夹路径").is_some());
+        assert!(find_menu_text_center(&sub_out, "文档信息与属性…").is_some());
+        let _ = run_full(&mut app, key_tap(Key::Escape));
+        assert!(app.workspace.doc_tab_menu.is_some(), "first Esc closes submenu only");
+        assert!(app.workspace.doc_tab_menu.as_ref().unwrap().sub.is_none());
+        let _ = run_full(&mut app, key_tap(Key::Escape));
+        assert!(app.workspace.doc_tab_menu.is_none(), "second Esc closes root menu");
+
+        // 4. Right-click Alpha -> click "重命名" activates Alpha and enters inline rename cleanly with AccessKit focus
+        let alpha_pos2 = ctx.read_response(egui::Id::new(("wps_doctab", alpha_uid))).unwrap().rect.center();
+        let ren_menu = right_click(&mut run_full, &mut app, alpha_pos2);
+        let ren_pos = find_menu_text_center(&ren_menu, "重命名").expect("Rename row visible");
+        let _ = left_click(&mut run_full, &mut app, ren_pos);
+        assert_eq!(app.workspace.active_tab, 0);
+        assert_eq!(app.workspace.doc_tab_rename.as_ref().map(|r| r.doc_uid), Some(alpha_uid));
+        assert_eq!(app.workspace.doc_tab_rename.as_ref().unwrap().draft, "Alpha");
+        let _ = run_full(&mut app, key_tap(Key::Escape));
+        assert!(app.workspace.doc_tab_rename.is_none());
+
+        // 5. Right-click empty tab strip -> opens Strip menu, outside click dismisses immediately
+        let strip_pos = ctx.read_response(egui::Id::new("title_drag")).unwrap().rect.center();
+        let strip_out = right_click(&mut run_full, &mut app, strip_pos);
+        assert_eq!(
+            app.workspace.doc_tab_menu.as_ref().map(|m| m.target),
+            Some(crate::doc_tab_menu::DocTabMenuTarget::Strip)
+        );
+        assert!(find_menu_text_center(&strip_out, "新建空白标签页").is_some());
+        assert!(find_menu_text_center(&strip_out, "关闭全部标签页").is_some());
+        let _ = left_click(&mut run_full, &mut app, egui::pos2(900.0, 500.0));
+        assert!(app.workspace.doc_tab_menu.is_none(), "clicking outside strip menu must dismiss immediately");
+    }
+
+    #[test]
+    fn doc_tab_pin_protects_batch_close_respects_drag_boundary_and_middle_click() {
+        let _env = crate::test_env::TestEnv::new("doc-tab-pin-batch-close");
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.wb.draft_title = Some("A".into());
+        let _uid_a = app.tab_uid(0).unwrap();
+        app.open_in_new_tab(PathBuf::new());
+        app.wb.draft_title = Some("B".into());
+        let uid_b = app.tab_uid(1).unwrap();
+        app.open_in_new_tab(PathBuf::new());
+        app.wb.draft_title = Some("C".into());
+        let uid_c = app.tab_uid(2).unwrap();
+        app.open_in_new_tab(PathBuf::new());
+        app.wb.draft_title = Some("D".into());
+        let uid_d = app.tab_uid(3).unwrap();
+        app.switch_tab(2); // C active
+
+        let mut t = 0.0_f64;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let mut draw = |app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            t += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    time: Some(t),
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_wps_title_bar(ctx),
+            )
+        };
+        let tab_names = |app: &SheetApp| (0..app.workspace.tabs.len()).map(|i| app.tab_title(i)).collect::<Vec<_>>();
+        let tab_pos = |uid: u64| ctx.read_response(egui::Id::new(("wps_doctab", uid))).unwrap().rect.center();
+
+        let _ = draw(&mut app, vec![]);
+        assert_eq!(tab_names(&app), ["A", "B", "C", "D"]);
+
+        // 1. Right-click C -> Pin Tab -> moves C to index 0, hides close ×, keeps C active
+        let [rd, ru] = pointer_click_events(tab_pos(uid_c), egui::PointerButton::Secondary);
+        let _ = draw(&mut app, rd);
+        let _ = draw(&mut app, ru);
+        let m_out = draw(&mut app, vec![]);
+        let pin_pos = find_menu_text_center(&m_out, "固定标签页").expect("Pin Tab row");
+        let [ld, lu] = pointer_click_events(pin_pos, egui::PointerButton::Primary);
+        let _ = draw(&mut app, ld);
+        let _ = draw(&mut app, lu);
+        let _ = draw(&mut app, vec![]);
+        let _ = draw(&mut app, vec![]);
+        assert_eq!(tab_names(&app), ["C", "A", "B", "D"]);
+        assert!(app.is_doc_tab_pinned(uid_c));
+        assert_eq!(app.workspace.active_tab, 0);
+        assert_eq!(app.doc_uid, uid_c);
+        assert!(ctx.read_response(egui::Id::new(("wps_doctabx", uid_c))).is_none(), "pinned tab hides close button");
+
+        // 2. Middle-click pinned C is ignored; middle-click unpinned D closes D
+        for _ in 0..10 { let _ = draw(&mut app, vec![]); }
+        let [mc_d, mc_u] = pointer_click_events(tab_pos(uid_c), egui::PointerButton::Middle);
+        let _ = draw(&mut app, mc_d);
+        let _ = draw(&mut app, mc_u);
+        assert_eq!(tab_names(&app), ["C", "A", "B", "D"], "middle-click must not close pinned tab");
+
+        let [md_d, md_u] = pointer_click_events(tab_pos(uid_d), egui::PointerButton::Middle);
+        let _ = draw(&mut app, md_d);
+        let _ = draw(&mut app, md_u);
+        assert_eq!(tab_names(&app), ["C", "A", "B"], "middle-click closes unpinned tab");
+
+        // 3. Reordering unpinned B to slot 0 clamps behind pinned prefix -> [C, B, A]
+        assert!(app.move_tab(2, 0));
+        assert_eq!(tab_names(&app), ["C", "B", "A"], "unpinned tab cannot cross ahead of pinned tab");
+        assert!(!app.move_tab(0, 2), "single pinned tab cannot move into unpinned region");
+
+        // 4. New Blank Tab right of B inserts at index 2 -> [C, B, 未命名, A]
+        app.open_new_tab_right_of(uid_b);
+        let new_uid = app.doc_uid;
+        assert_eq!(tab_names(&app), ["C", "B", "未命名", "A"]);
+
+        // 5. Close Tabs to the Left of 未命名 closes B while protecting pinned C -> [C, 未命名, A]
+        app.request_close_tabs_batch(crate::doc_io::tabs::BatchCloseKind::Left(new_uid));
+        assert_eq!(tab_names(&app), ["C", "未命名", "A"]);
+
+        // 6. Close Tabs to the Right of 未命名 closes A -> [C, 未命名]
+        app.request_close_tabs_batch(crate::doc_io::tabs::BatchCloseKind::Right(new_uid));
+        assert_eq!(tab_names(&app), ["C", "未命名"]);
+
+        // 7. Close Other Tabs keeping A2 closes 未命名 while protecting pinned C
+        app.open_in_new_tab(PathBuf::new());
+        app.wb.draft_title = Some("F".into());
+        let uid_f = app.tab_uid(app.workspace.active_tab).unwrap();
+        assert_eq!(tab_names(&app), ["C", "未命名", "F"]);
+        app.request_close_tabs_batch(crate::doc_io::tabs::BatchCloseKind::Other(uid_f));
+        assert_eq!(tab_names(&app), ["C", "F"]);
+
+        // 8. Close All Tabs closes unpinned F while protecting pinned C -> [C]
+        app.request_close_tabs_batch(crate::doc_io::tabs::BatchCloseKind::All);
+        assert_eq!(tab_names(&app), ["C"]);
+        assert!(app.is_doc_tab_pinned(uid_c));
+
+        // 9. Unpin C restores normal close button
+        assert!(!app.toggle_pin_doc_tab(uid_c));
+        assert!(!app.is_doc_tab_pinned(uid_c));
+        let _ = draw(&mut app, vec![]);
+        assert!(ctx.read_response(egui::Id::new(("wps_doctabx", uid_c))).is_some());
+    }
+
+    #[test]
+    fn doc_tab_batch_close_prompts_dirty_tabs_sequentially_and_cancel_aborts_queue() {
+        let env = crate::test_env::TestEnv::new("doc-tab-batch-dirty-queue");
+        env.sc("SC_AUTO_SHARE", "0");
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.wb.draft_title = Some("Keep".into());
+        let uid_keep = app.tab_uid(0).unwrap();
+
+        app.open_in_new_tab(PathBuf::new());
+        app.wb.draft_title = Some("Dirty1".into());
+        app.wb.dirty = true;
+        let uid_d1 = app.tab_uid(1).unwrap();
+
+        app.open_in_new_tab(PathBuf::new());
+        app.wb.draft_title = Some("CleanMid".into());
+        let _uid_clean = app.tab_uid(2).unwrap();
+
+        app.open_in_new_tab(PathBuf::new());
+        app.wb.draft_title = Some("Dirty2".into());
+        app.wb.dirty = true;
+        let uid_d2 = app.tab_uid(3).unwrap();
+
+        // Batch close others keeping Keep -> switches to Keep first, pauses at Dirty1
+        app.request_close_tabs_batch(crate::doc_io::tabs::BatchCloseKind::Other(uid_keep));
+        assert_eq!(app.doc_uid, uid_keep);
+        assert_eq!(app.workspace.tab_close_confirm, Some(uid_d1));
+        assert_eq!(app.workspace.tabs.len(), 4);
+
+        // Click "不保存" for Dirty1 in confirmation dialog
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 680.0));
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            app.tab_close_confirm_dialog(ctx);
+        });
+        let out1 = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            app.tab_close_confirm_dialog(ctx);
+        });
+        let dont_save_pos = text_rect(&out1, "不保存").expect("Don't Save button").0.center();
+        for ev in pointer_click_events(dont_save_pos, egui::PointerButton::Primary) {
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(screen), events: ev, ..Default::default() },
+                |ctx| app.tab_close_confirm_dialog(ctx),
+            );
+        }
+        assert!(app.find_tab_by_uid(uid_d1).is_none(), "Dirty1 closed after Don't Save");
+        assert!(app.workspace.tab_close_confirm.is_none());
+
+        // Advance queue -> CleanMid closes automatically and pauses on Dirty2
+        crate::doc_io::save::advance_save_and_exit(&mut app, &ctx);
+        assert_eq!(app.workspace.tabs.len(), 2, "CleanMid should have closed automatically");
+        assert_eq!(app.workspace.tab_close_confirm, Some(uid_d2));
+
+        // Press Escape to cancel Dirty2 -> aborts remaining batch close cleanly, Dirty2 stays open
+        let _ = ctx.run(
+            egui::RawInput { screen_rect: Some(screen), events: key_tap(Key::Escape), ..Default::default() },
+            |ctx| app.tab_close_confirm_dialog(ctx),
+        );
+        assert!(app.workspace.tab_close_confirm.is_none());
+        assert!(app.workspace.batch_close_queue.is_empty());
+        assert!(app.find_tab_by_uid(uid_d2).is_some(), "cancelling must keep Dirty2 open");
+    }
+
+    #[test]
+    fn doc_tab_reopen_closed_ctrl_shift_t_save_all_and_reload_from_disk() {
+        let env = crate::test_env::TestEnv::new("doc-tab-reopen-saveall-reload");
+        env.sc("SC_AUTO_SHARE", "0");
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+
+        let path_a = env.root().join("BookA.xlsx");
+        let path_b = env.root().join("BookB.xlsx");
+        let mut wb_a = sheetcore::Workbook::new_blank();
+        wb_a.sheet_mut(0).set(0, 0, sheetcore::model::Cell { value: sheetcore::model::Value::Text("orig_a".into()), formula: None });
+        sheetcore::xlsx::save_atomic(&path_a, &wb_a).unwrap();
+        let mut wb_b = sheetcore::Workbook::new_blank();
+        wb_b.sheet_mut(0).set(0, 0, sheetcore::model::Cell { value: sheetcore::model::Value::Text("orig_b".into()), formula: None });
+        sheetcore::xlsx::save_atomic(&path_b, &wb_b).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.wb = sheetcore::xlsx::load(&path_a).unwrap();
+        app.wb.sheet_mut(0).set(0, 0, sheetcore::model::Cell { value: sheetcore::model::Value::Text("edited_a".into()), formula: None });
+        app.wb.dirty = true;
+        let uid_a = app.tab_uid(0).unwrap();
+
+        app.open_in_new_tab(PathBuf::new());
+        app.wb = sheetcore::xlsx::load(&path_b).unwrap();
+        app.wb.sheet_mut(0).set(0, 0, sheetcore::model::Cell { value: sheetcore::model::Value::Text("edited_b".into()), formula: None });
+        app.wb.dirty = true;
+        let uid_b = app.tab_uid(1).unwrap();
+
+        // 1. Save All persists both active and parked dirty workbooks asynchronously
+        app.save_all_open_tabs();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.has_pending_save() && std::time::Instant::now() < deadline {
+            app.poll_save();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.poll_save();
+        assert!(!app.has_pending_save(), "all background saves should finish");
+        assert_eq!(app.doc_uid, uid_b, "Save All preserves original active tab");
+        assert!(!app.wb.dirty);
+        assert_eq!(
+            sheetcore::xlsx::load(&path_a).unwrap().sheet(0).value(0, 0),
+            sheetcore::model::Value::Text("edited_a".into())
+        );
+        assert_eq!(
+            sheetcore::xlsx::load(&path_b).unwrap().sheet(0).value(0, 0),
+            sheetcore::model::Value::Text("edited_b".into())
+        );
+
+        // 2. Close BookB -> recorded in recently_closed_tabs -> ReopenClosedTab (Ctrl+Shift+T) restores it
+        let idx_b = app.find_tab_by_uid(uid_b).unwrap();
+        app.request_close_tab(idx_b);
+        assert_eq!(app.workspace.tabs.len(), 1);
+        assert_eq!(app.doc_uid, uid_a);
+        assert_eq!(app.workspace.recently_closed_tabs.back(), Some(&path_b));
+        assert!(app.command_enabled("ReopenClosedTab"));
+        assert!(app.command_exec("ReopenClosedTab", &ctx));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.tasks.open_rx.is_some() && std::time::Instant::now() < deadline {
+            app.poll_open();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.poll_open();
+        assert_eq!(app.workspace.tabs.len(), 2);
+        assert_eq!(app.wb.path.as_deref(), Some(path_b.as_path()));
+        assert_eq!(app.wb.sheet(0).value(0, 0), sheetcore::model::Value::Text("edited_b".into()));
+        let reopened_b_uid = app.doc_uid;
+
+        // 3. Externally update BookB on disk -> Reload from Disk picks up the updated content
+        let mut wb_b2 = sheetcore::Workbook::new_blank();
+        wb_b2.sheet_mut(0).set(0, 0, sheetcore::model::Cell { value: sheetcore::model::Value::Text("disk_updated".into()), formula: None });
+        sheetcore::xlsx::save_atomic(&path_b, &wb_b2).unwrap();
+        assert!(app.reload_doc_tab_from_disk(reopened_b_uid));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.tasks.open_rx.is_some() && std::time::Instant::now() < deadline {
+            app.poll_open();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.poll_open();
+        assert_eq!(app.wb.sheet(0).value(0, 0), sheetcore::model::Value::Text("disk_updated".into()));
+
+        // 4. Reload refuses when workbook has unsaved edits; Open in Independent Window binds to target uid
+        app.wb.dirty = true;
+        assert!(!app.reload_doc_tab_from_disk(app.doc_uid));
+        assert!(app.status.contains("未保存"));
+        app.exec_doc_tab_menu_action(
+            crate::doc_tab_menu::DocTabMenuTarget::Tab(app.doc_uid),
+            crate::doc_tab_menu::DocTabMenuAction::OpenInIndependentWindow,
+            &ctx,
+        );
+        assert_eq!(app.workspace.workbook_windows.len(), 1);
+    }
 }
 
 impl SheetApp {
@@ -2246,8 +2711,14 @@ impl SheetApp {
             anchor.y.clamp(screen.top() + 6.0, (screen.bottom() - 320.0).max(6.0)),
         );
 
+        let inline_font_edit = for_font && self.is_inline_rich_editing();
         let cur_rgb = if for_font {
-            Some(self.current_style().color)
+            if inline_font_edit {
+                let (ist, mixed) = self.ribbon_font_style_and_mixed();
+                (!mixed.color).then_some(ist.color)
+            } else {
+                Some(self.current_style().color)
+            }
         } else {
             self.current_style().fill
         };
@@ -2352,9 +2823,17 @@ impl SheetApp {
         if check_outside_dismiss(ctx, pass_id, &[area_resp.response.rect]) {
             clear_live_style_preview(ctx);
             self.chrome.color_popup = None;
+            if inline_font_edit {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                });
+                self.restore_editor_focus_after_popup();
+            }
             return;
         }
-        sync_color_palette_live_preview(ctx, for_font, hovered_color);
+        if !inline_font_edit {
+            sync_color_palette_live_preview(ctx, for_font, hovered_color);
+        }
     }
 
     /// 带显式 Win11 Mica 半透明开关的顶栏绘制入口（供 `frame_pipeline.rs` 直连；
@@ -2419,12 +2898,14 @@ impl SheetApp {
                         ),
                     ),
                 };
+                let pinned = self.is_doc_tab_pinned(uid);
                 tab_metas.push((
                     uid,
                     title,
                     state,
                     !self.workspace.show_start && i == self.workspace.active_tab,
                     collab,
+                    pinned,
                 ));
             }
         }
@@ -2450,8 +2931,11 @@ impl SheetApp {
         let mut do_switch: Option<usize> = None;
         let mut do_close: Option<usize> = None;
         let mut do_move: Option<(usize, usize)> = None;
+        let mut do_open_tab_menu: Option<(crate::doc_tab_menu::DocTabMenuTarget, egui::Pos2)> =
+            None;
         let mut tear_out = None;
         let mut new_tab = false;
+        let tab_menu_open = self.workspace.doc_tab_menu.is_some();
 
         egui::TopBottomPanel::top("titlebar")
             .show_separator_line(false)
@@ -2593,6 +3077,7 @@ impl SheetApp {
                         state_text: Option<std::sync::Arc<egui::Galley>>,
                         active: bool,
                         collab: crate::collab_session::TabCollabBadge,
+                        pinned: bool,
                         galley: std::sync::Arc<egui::Galley>,
                         tw: f32,
                         slot_x: f32,
@@ -2601,21 +3086,24 @@ impl SheetApp {
                     let mut vis_items: Vec<VisDocTab> = Vec::with_capacity(visible.len());
                     let renaming_uid = active_rename.as_ref().map(|r| r.doc_uid);
                     for i in visible {
-                        let (uid, title, state, active, collab) = &tab_metas[i];
+                        let (uid, title, state, active, collab, pinned) = &tab_metas[i];
                         let is_renaming = renaming_uid == Some(*uid);
                         let font = if *active { ui_kit::medium_in(ctx, ui_kit::T_BODY) } else { FontId::proportional(ui_kit::T_BODY) };
                         let tc = if *active { pal.text } else { pal.text_weak };
                         let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), font.clone(), tc);
+                        let pin_pad = if *pinned { 15.0 } else { 0.0 };
                         let collab_pad = if collab.is_active() { 13.0 } else { 0.0 };
+                        let left_badges_pad = pin_pad + collab_pad;
                         // Reserve space for the filename and close button before adding the label.
                         let state_text = if is_renaming {
                             None
                         } else {
                             state.map(|label| painter.layout_no_wrap(
                                 label.to_owned(), ui_kit::medium_in(ctx, 11.0), pal.warn_fg,
-                            )).filter(|g| width_limit - collab_pad - g.size().x >= 114.0)
+                            )).filter(|g| width_limit - left_badges_pad - g.size().x >= 114.0)
                         };
-                        let padding = 36.0 + collab_pad + match &state_text {
+                        let base_pad = if *pinned { 24.0 } else { 36.0 };
+                        let padding = base_pad + left_badges_pad + match &state_text {
                             Some(g) => g.size().x + 10.0,
                             None if !is_renaming && state.is_some() => 10.0,
                             None => 0.0,
@@ -2627,7 +3115,7 @@ impl SheetApp {
                                 .as_ref()
                                 .map(|r| painter.layout_no_wrap(r.draft.clone(), font, tc).size().x)
                                 .unwrap_or(0.0);
-                            (draft_w + 54.0 + collab_pad)
+                            (draft_w + 54.0 + left_badges_pad)
                                 .clamp(140.0_f32.min(width_limit), width_limit)
                         } else {
                             (galley.size().x + padding).clamp(DOC_TAB_MIN, width_limit)
@@ -2640,6 +3128,7 @@ impl SheetApp {
                             state_text,
                             active: *active,
                             collab: *collab,
+                            pinned: *pinned,
                             galley,
                             tw,
                             slot_x: cur_x,
@@ -2676,7 +3165,7 @@ impl SheetApp {
                     struct TabInteract {
                         uid: u64,
                         tr: egui::Response,
-                        cr: egui::Response,
+                        cr: Option<egui::Response>,
                     }
                     let mut interacts: Vec<TabInteract> = Vec::with_capacity(vis_items.len());
                     let was_dragging = anim.dragged_uid.is_some();
@@ -2689,7 +3178,11 @@ impl SheetApp {
                         );
                         let tab_cy = if item.active { tab.center().y + 0.5 } else { inactive_pill.center().y };
                         let close = Rect::from_center_size(egui::pos2(tab.right() - 13.0, tab_cy), Vec2::splat(20.0));
-                        let tab_hit = Rect::from_min_max(tab.min, egui::pos2(close.left() - 2.0, tab.bottom()));
+                        let tab_hit = if item.pinned {
+                            tab
+                        } else {
+                            Rect::from_min_max(tab.min, egui::pos2(close.left() - 2.0, tab.bottom()))
+                        };
                         let is_self_renaming = renaming_uid == Some(item.uid);
                         let tab_sense = if is_self_renaming {
                             Sense::hover()
@@ -2699,11 +3192,15 @@ impl SheetApp {
                             Sense::click()
                         };
                         let tr = ui.interact(tab_hit, egui::Id::new(("wps_doctab", item.uid)), tab_sense);
-                        let cr = ui.interact(
-                            close,
-                            egui::Id::new(("wps_doctabx", item.uid)),
-                            if was_dragging { Sense::hover() } else { Sense::click() },
-                        );
+                        let cr = if item.pinned {
+                            None
+                        } else {
+                            Some(ui.interact(
+                                close,
+                                egui::Id::new(("wps_doctabx", item.uid)),
+                                if was_dragging { Sense::hover() } else { Sense::click() },
+                            ))
+                        };
                         if can_drag && tr.drag_started_by(egui::PointerButton::Primary) {
                             let start_px = press_origin
                                 .or_else(|| tr.interact_pointer_pos())
@@ -2757,9 +3254,10 @@ impl SheetApp {
                                 }
                                 anim.springs.insert(drag_uid, TabSpring { x: anim.drag_x, v: 0.0 });
                                 const SWAP_HYST: f32 = 2.0;
+                                let dragged_pinned = vis_items[cur_vis_pos].pinned;
                                 let mut pos = cur_vis_pos;
                                 let mut cur_slot_x = vis_items[pos].slot_x;
-                                while pos + 1 < vis_items.len() {
+                                while pos + 1 < vis_items.len() && vis_items[pos + 1].pinned == dragged_pinned {
                                     let step = vis_items[pos + 1].tw + DOC_TAB_GAP;
                                     if anim.drag_x > cur_slot_x + step * 0.5 + SWAP_HYST {
                                         cur_slot_x += step;
@@ -2769,7 +3267,7 @@ impl SheetApp {
                                     }
                                 }
                                 if pos == cur_vis_pos {
-                                    while pos > 0 {
+                                    while pos > 0 && vis_items[pos - 1].pinned == dragged_pinned {
                                         let step = vis_items[pos - 1].tw + DOC_TAB_GAP;
                                         if anim.drag_x < cur_slot_x - step * 0.5 - SWAP_HYST {
                                             cur_slot_x -= step;
@@ -2823,7 +3321,7 @@ impl SheetApp {
                             return (false, 0.0);
                         };
                         let tr = &inter.tr;
-                        let cr = &inter.cr;
+                        let cr = inter.cr.as_ref();
                         let is_self_drag = anim.dragged_uid == Some(item.uid);
                         let lift_t = ui_kit::anim_drag_lift(ctx, egui::Id::new(("wps_doctab_lift", item.uid)), is_self_drag);
                         let visual_x = anim.springs.get(&item.uid).map_or(item.slot_x, |s| s.x);
@@ -2838,8 +3336,12 @@ impl SheetApp {
                         );
                         let tab_cy = if item.active { tab.center().y + 0.5 } else { inactive_pill.center().y };
                         let close = Rect::from_center_size(egui::pos2(tab.right() - 13.0, tab_cy), Vec2::splat(20.0));
-                        let tab_hit = Rect::from_min_max(tab.min, egui::pos2(close.left() - 2.0, tab.bottom()));
-                        let hovered = !is_dragging_any && (tr.hovered() || cr.hovered());
+                        let tab_hit = if item.pinned {
+                            tab
+                        } else {
+                            Rect::from_min_max(tab.min, egui::pos2(close.left() - 2.0, tab.bottom()))
+                        };
+                        let hovered = !is_dragging_any && (tr.hovered() || cr.is_some_and(|c| c.hovered()));
                         let tab_hov = ui_kit::anim_hover(
                             ctx,
                             tr.id.with("hov"),
@@ -2890,32 +3392,42 @@ impl SheetApp {
                             ui_kit::lerp_color(pal.text_weak, pal.text, lift_t * 0.85)
                         };
                         let mut text_left = tab.left() + 12.0;
+                        if item.pinned {
+                            ui_icons::draw_mono(
+                                &painter,
+                                Rect::from_center_size(egui::pos2(text_left + 3.0, tab_cy), Vec2::splat(12.0)),
+                                Icon::Pin,
+                                pal.accent,
+                            );
+                            text_left += 15.0;
+                        }
                         match item.collab {
                             crate::collab_session::TabCollabBadge::Hosting { .. } => {
-                                let dot_c = egui::pos2(tab.left() + 14.0, tab_cy);
+                                let dot_c = egui::pos2(text_left + 2.0, tab_cy);
                                 painter.circle_filled(dot_c, 5.2, pal.accent.gamma_multiply(0.22));
                                 painter.circle_filled(dot_c, 3.1, pal.accent);
                                 text_left += 13.0;
                             }
                             crate::collab_session::TabCollabBadge::Guest { .. } => {
-                                let dot_c = egui::pos2(tab.left() + 14.0, tab_cy);
+                                let dot_c = egui::pos2(text_left + 2.0, tab_cy);
                                 painter.circle_filled(dot_c, 5.2, pal.info_fg.gamma_multiply(0.22));
                                 painter.circle_filled(dot_c, 3.1, pal.info_fg);
                                 text_left += 13.0;
                             }
                             crate::collab_session::TabCollabBadge::Disconnected => {
-                                let dot_c = egui::pos2(tab.left() + 14.0, tab_cy);
+                                let dot_c = egui::pos2(text_left + 2.0, tab_cy);
                                 painter.circle_stroke(dot_c, 3.2, Stroke::new(1.4_f32, pal.warn_fg));
                                 text_left += 13.0;
                             }
                             crate::collab_session::TabCollabBadge::None => {}
                         }
+                        let right_content_edge = if item.pinned { tab.right() - 8.0 } else { close.left() };
                         let is_self_renaming = active_rename
                             .as_ref()
                             .is_some_and(|r| r.doc_uid == item.uid);
                         if is_self_renaming {
                             let edit_left = (text_left - 4.0).max(tab.left() + 6.0);
-                            let edit_right = (close.left() - 4.0).max(edit_left + 32.0);
+                            let edit_right = (right_content_edge - 4.0).max(edit_left + 32.0);
                             let edit_rect = Rect::from_center_size(
                                 egui::pos2((edit_left + edit_right) * 0.5, tab_cy),
                                 Vec2::new(edit_right - edit_left, 22.0),
@@ -3021,53 +3533,80 @@ impl SheetApp {
                             let text_pos = egui::pos2(text_left, tab_cy - item.galley.size().y / 2.0);
                             painter.galley_with_override_text_color(text_pos, item.galley.clone(), text_col);
                             if let Some(label) = &item.state_text {
-                                let pos = egui::pos2(close.left() - label.size().x - 2.0, tab_cy - label.size().y / 2.0);
+                                let pos = egui::pos2(right_content_edge - label.size().x - 2.0, tab_cy - label.size().y / 2.0);
                                 painter.galley(pos, label.clone(), pal.warn_fg);
                             } else if item.state.is_some() {
-                                painter.circle_filled(egui::pos2(close.left() - 6.0, tab_cy), 3.0, pal.warn_fg);
+                                painter.circle_filled(egui::pos2(right_content_edge - 6.0, tab_cy), 3.0, pal.warn_fg);
                             }
                         }
-                        let close_hov = ui_kit::anim_hover(ctx, cr.id.with("hov"), !is_dragging_any && cr.hovered());
-                        let close_fill = if !is_dragging_any && cr.is_pointer_button_down_on() {
-                            pal.pressed
-                        } else {
-                            ui_kit::lerp_color(Color32::TRANSPARENT, hover, close_hov)
-                        };
-                        if close_fill != Color32::TRANSPARENT {
-                            painter.rect_filled(close.shrink(1.5), 9.0, close_fill);
+                        if let Some(cr) = cr {
+                            let close_hov = ui_kit::anim_hover(ctx, cr.id.with("hov"), !is_dragging_any && cr.hovered());
+                            let close_fill = if !is_dragging_any && cr.is_pointer_button_down_on() {
+                                pal.pressed
+                            } else {
+                                ui_kit::lerp_color(Color32::TRANSPARENT, hover, close_hov)
+                            };
+                            if close_fill != Color32::TRANSPARENT {
+                                painter.rect_filled(close.shrink(1.5), 9.0, close_fill);
+                            }
+                            let cc = ui_kit::lerp_color(pal.text_weak, pal.text, close_hov);
+                            ui_icons::draw_mono(
+                                &painter,
+                                Rect::from_center_size(close.center(), Vec2::splat(13.0)),
+                                Icon::Close,
+                                cc,
+                            );
                         }
-                        let cc = ui_kit::lerp_color(pal.text_weak, pal.text, close_hov);
-                        ui_icons::draw_mono(
-                            &painter,
-                            Rect::from_center_size(close.center(), Vec2::splat(13.0)),
-                            Icon::Close,
-                            cc,
-                        );
                         let en = crate::i18n::is_en();
                         let mut tab_tip = document_description(&item.title, item.state);
+                        if item.pinned {
+                            tab_tip.push_str(crate::i18n::pick(" · 已固定", " · Pinned"));
+                        }
                         if let Some(collab_note) = item.collab.tooltip_suffix(en) {
                             tab_tip.push_str(" · ");
                             tab_tip.push_str(&collab_note);
                         }
                         ui_kit::a11y_role(tr, &tab_tip, egui::accesskit::Role::Tab, Some(item.active));
-                        if ui_kit::is_accesskit_active(ctx) {
-                            let close_a11y = if crate::i18n::is_en() {
-                                format!("Close {}", item.title)
-                            } else {
-                                format!("关闭 {}", item.title)
-                            };
-                            ui_kit::a11y_name(cr, &close_a11y, true, None);
+                        if let Some(cr) = cr {
+                            if ui_kit::is_accesskit_active(ctx) {
+                                let close_a11y = if crate::i18n::is_en() {
+                                    format!("Close {}", item.title)
+                                } else {
+                                    format!("关闭 {}", item.title)
+                                };
+                                ui_kit::a11y_name(cr, &close_a11y, true, None);
+                            }
+                            ui_kit::focus_ring(ui, cr, close, 9.0);
                         }
                         if !is_self_renaming {
                             ui_kit::focus_ring(ui, tr, if item.active { tab_hit } else { inactive_pill }, 7.0);
                         }
-                        ui_kit::focus_ring(ui, cr, close, 9.0);
                         if !is_dragging_any && !was_dragging {
-                            if cr
-                                .clone()
-                                .on_hover_text(crate::i18n::pick("关闭此文档 (Ctrl+W)", "Close workbook (Ctrl+W)"))
-                                .clicked()
-                            {
+                            let right_clicked_tab = !is_self_renaming
+                                && !self.chrome.dialog_modal
+                                && !self.can_switch_target_for_formula_ref()
+                                && self.editor.wiz_pick.is_none()
+                                && (tr.secondary_clicked() || cr.is_some_and(|c| c.secondary_clicked()));
+                            let close_clicked = cr.is_some_and(|c| {
+                                if tab_menu_open {
+                                    c.clicked()
+                                } else {
+                                    c.clone()
+                                        .on_hover_text(crate::i18n::pick("关闭此文档 (Ctrl+W)", "Close workbook (Ctrl+W)"))
+                                        .clicked()
+                                }
+                            });
+                            if right_clicked_tab {
+                                let px = tr
+                                    .interact_pointer_pos()
+                                    .or_else(|| cr.and_then(|c| c.interact_pointer_pos()))
+                                    .or(pointer_pos)
+                                    .map_or(tab.left(), |p| p.x);
+                                do_open_tab_menu = Some((
+                                    crate::doc_tab_menu::DocTabMenuTarget::Tab(item.uid),
+                                    egui::pos2(px, rect.bottom()),
+                                ));
+                            } else if close_clicked {
                                 if is_self_renaming {
                                     rename_action = Some(DocTabRenameAction::Cancel);
                                 }
@@ -3082,8 +3621,19 @@ impl SheetApp {
                                         " · Double-click to rename",
                                     ));
                                 }
-                                let tr_tip = tr.clone().on_hover_text(hover_tip);
-                                if tr_tip.double_clicked()
+                                let tr_tip = if tab_menu_open {
+                                    tr.clone()
+                                } else {
+                                    tr.clone().on_hover_text(hover_tip)
+                                };
+                                if !item.pinned
+                                    && tr_tip.middle_clicked()
+                                    && !self.chrome.dialog_modal
+                                    && !self.can_switch_target_for_formula_ref()
+                                    && self.editor.wiz_pick.is_none()
+                                {
+                                    do_close = Some(item.slot_idx);
+                                } else if tr_tip.double_clicked()
                                     && !self.can_switch_target_for_formula_ref()
                                     && self.editor.wiz_pick.is_none()
                                     && !self.chrome.dialog_modal
@@ -3161,8 +3711,11 @@ impl SheetApp {
                                             .max_height(max_h - 12.0)
                                             .auto_shrink([false, true])
                                             .show(ui, |ui| {
-                                                for (i, (_uid, title, state, active, badge)) in tab_metas.iter().enumerate() {
+                                                for (i, (_uid, title, state, active, badge, pinned)) in tab_metas.iter().enumerate() {
                                                     let mut text = document_description(title, *state);
+                                                    if *pinned {
+                                                        text.push_str(crate::i18n::pick(" · 已固定", " · Pinned"));
+                                                    }
                                                     if let Some(suffix) = badge.tooltip_suffix(crate::i18n::is_en()) {
                                                         text.push_str(" · ");
                                                         text.push_str(&suffix);
@@ -3408,15 +3961,29 @@ impl SheetApp {
                     }
                 }
 
-                // 7. 空白拖动条
+                // 7. 空白拖动条（支持右键弹出标签栏菜单）
                 if cur_x < right_limit - 8.0 {
                     let drag = Rect::from_min_max(egui::pos2(cur_x, rect.top() + 5.0), egui::pos2(right_limit, rect.bottom() - 2.0));
                     let dr = ui.interact(drag, egui::Id::new("title_drag"), Sense::click_and_drag());
-                    if dr.drag_started() {
+                    if dr.drag_started_by(egui::PointerButton::Primary) {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
                     if dr.double_clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    if dr.secondary_clicked()
+                        && self.workspace.has_open_workbook
+                        && !self.chrome.dialog_modal
+                        && !self.can_switch_target_for_formula_ref()
+                        && self.editor.wiz_pick.is_none()
+                    {
+                        let px = dr
+                            .interact_pointer_pos()
+                            .map_or(drag.left(), |p| p.x);
+                        do_open_tab_menu = Some((
+                            crate::doc_tab_menu::DocTabMenuTarget::Strip,
+                            egui::pos2(px, rect.bottom()),
+                        ));
                     }
                 }
             });
@@ -3474,34 +4041,352 @@ impl SheetApp {
             self.command_exec("NewTab", ctx);
         }
         if let Some((slot_idx, uid)) = do_start_rename {
-            if self.editing.is_none() || self.finish_pending_edit() {
-                self.workspace.show_start = false;
-                if slot_idx != self.workspace.active_tab {
-                    self.switch_tab(slot_idx);
+            self.start_doc_tab_inline_rename(ctx, slot_idx, uid);
+        }
+        if let Some((target, pos)) = do_open_tab_menu {
+            if let Some(r) = self.workspace.doc_tab_rename.take() {
+                let edit_id = egui::Id::new(("wps_doctab_rename_input", r.doc_uid));
+                ctx.memory_mut(|m| m.surrender_focus(edit_id));
+            }
+            self.chrome.file_menu_open = false;
+            self.interaction.ctx_menu = None;
+            self.chrome.color_popup = None;
+            self.chrome.ribbon_popup = None;
+            self.chrome.ribbon_sub = None;
+            self.workspace.doc_tab_menu = Some(match target {
+                crate::doc_tab_menu::DocTabMenuTarget::Tab(uid) => {
+                    crate::doc_tab_menu::DocTabMenuState::for_tab(uid, pos, ctx.cumulative_pass_nr())
                 }
-                match self.can_rename_doc_tab(uid) {
-                    Ok(()) => {
-                        if let Some(initial) = self.initial_tab_rename_draft(uid) {
-                            // 不要在 TextEdit 还没画出来的这一 pass 调用 request_focus(edit_id)：
-                            // AccessKit 要求本 pass 的 TreeUpdate.focus 必须存在于本 pass 节点表中，
-                            // 否则 Windows 侧 accesskit_consumer::Tree::validate_global 会直接 panic。
-                            // 丢弃本 pass 立即重跑一轮，让本帧就能画出输入框并聚焦全选。
-                            self.workspace.doc_tab_rename =
-                                Some(crate::app_state::DocTabRenameState {
-                                    doc_uid: uid,
-                                    draft: initial,
-                                    error: None,
-                                    request_focus_and_select_all: true,
-                                    opened_pass: ctx.cumulative_pass_nr(),
-                                });
-                            ctx.request_discard("doc_tab_start_rename");
-                            ctx.request_repaint();
-                        }
-                    }
-                    Err(reason) => {
-                        self.status = reason;
+                crate::doc_tab_menu::DocTabMenuTarget::Strip => {
+                    crate::doc_tab_menu::DocTabMenuState::for_strip(pos, ctx.cumulative_pass_nr())
+                }
+            });
+            ctx.request_repaint();
+        }
+        self.draw_doc_tab_context_menu(ctx);
+    }
+
+    fn start_doc_tab_inline_rename(&mut self, ctx: &egui::Context, slot_idx: usize, uid: u64) {
+        if self.editing.is_none() || self.finish_pending_edit() {
+            self.workspace.show_start = false;
+            if slot_idx != self.workspace.active_tab {
+                self.switch_tab(slot_idx);
+            }
+            match self.can_rename_doc_tab(uid) {
+                Ok(()) => {
+                    if let Some(initial) = self.initial_tab_rename_draft(uid) {
+                        // 不要在 TextEdit 还没画出来的这一 pass 调用 request_focus(edit_id)：
+                        // AccessKit 要求本 pass 的 TreeUpdate.focus 必须存在于本 pass 节点表中，
+                        // 否则 Windows 侧 accesskit_consumer::Tree::validate_global 会直接 panic。
+                        // 丢弃本 pass 立即重跑一轮，让本帧就能画出输入框并聚焦全选。
+                        self.workspace.doc_tab_rename =
+                            Some(crate::app_state::DocTabRenameState {
+                                doc_uid: uid,
+                                draft: initial,
+                                error: None,
+                                request_focus_and_select_all: true,
+                                opened_pass: ctx.cumulative_pass_nr(),
+                            });
+                        ctx.request_discard("doc_tab_start_rename");
+                        ctx.request_repaint();
                     }
                 }
+                Err(reason) => {
+                    self.status = reason;
+                }
+            }
+        }
+    }
+
+    /// 渲染并派发 WPS 顶部文档标签页 / 标签栏空白区右键菜单。
+    fn draw_doc_tab_context_menu(&mut self, ctx: &egui::Context) {
+        let should_clear = self.workspace.doc_tab_menu.as_ref().is_some_and(|m| {
+            !self.workspace.has_open_workbook
+                || self.chrome.dialog_modal
+                || self.chrome.file_menu_open
+                || self.interaction.ctx_menu.is_some()
+                || matches!(
+                    m.target,
+                    crate::doc_tab_menu::DocTabMenuTarget::Tab(uid) if self.find_tab_by_uid(uid).is_none()
+                )
+        });
+        if should_clear {
+            self.workspace.doc_tab_menu = None;
+        }
+        let Some(target) = self.workspace.doc_tab_menu.as_ref().map(|m| m.target) else {
+            let mut none_slot = None;
+            let _ = crate::doc_tab_menu::show_doc_tab_context_menu(
+                ctx,
+                &mut none_slot,
+                &crate::doc_tab_menu::DocTabMenuSnapshot::default(),
+            );
+            return;
+        };
+        let snap = self.build_doc_tab_menu_snapshot(target);
+        let mut menu_slot = self.workspace.doc_tab_menu.take();
+        let (chosen, rects) =
+            crate::doc_tab_menu::show_doc_tab_context_menu(ctx, &mut menu_slot, &snap);
+        self.workspace.doc_tab_menu = menu_slot;
+        self.interaction.ctx_rects.extend(rects);
+        if let Some((act_target, act)) = chosen {
+            self.exec_doc_tab_menu_action(act_target, act, ctx);
+        }
+    }
+
+    fn activate_tab_for_menu(&mut self, uid: u64) -> bool {
+        let Some(slot_idx) = self.find_tab_by_uid(uid) else {
+            return false;
+        };
+        self.workspace.show_start = false;
+        if slot_idx != self.workspace.active_tab {
+            self.switch_tab(slot_idx);
+        }
+        self.doc_uid == uid
+    }
+
+    fn exec_doc_tab_menu_action(
+        &mut self,
+        target: crate::doc_tab_menu::DocTabMenuTarget,
+        act: crate::doc_tab_menu::DocTabMenuAction,
+        ctx: &egui::Context,
+    ) {
+        use crate::doc_io::tabs::BatchCloseKind;
+        use crate::doc_tab_menu::{DocTabMenuAction as A, DocTabMenuTarget as T};
+
+        let target_uid = match target {
+            T::Tab(uid) => Some(uid),
+            T::Strip => None,
+        };
+        match act {
+            A::NewBlankTab => {
+                if let Some(uid) = target_uid {
+                    self.open_new_tab_right_of(uid);
+                } else {
+                    self.command_exec("NewTab", ctx);
+                }
+            }
+            A::OpenFile => self.open_dialog(),
+            A::TogglePinTab => {
+                if let Some(uid) = target_uid {
+                    self.toggle_pin_doc_tab(uid);
+                }
+            }
+            A::RenameTab => {
+                if let Some(uid) = target_uid
+                    && let Some(slot_idx) = self.find_tab_by_uid(uid)
+                {
+                    self.start_doc_tab_inline_rename(ctx, slot_idx, uid);
+                }
+            }
+            A::SaveTab => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                {
+                    self.save(false);
+                }
+            }
+            A::SaveAsTab => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                {
+                    self.save(true);
+                }
+            }
+            A::SaveAllTabs => self.save_all_open_tabs(),
+            A::ReloadFromDisk => {
+                if let Some(uid) = target_uid {
+                    self.reload_doc_tab_from_disk(uid);
+                }
+            }
+            A::RevealInExplorer => {
+                if let Some(uid) = target_uid
+                    && let Some(path) = self.doc_tab_file_path(uid)
+                {
+                    crate::ai_agent::reveal_file_in_explorer(&path);
+                    self.status = if crate::i18n::is_en() {
+                        format!("Opened folder for {}", path.display())
+                    } else {
+                        format!("已打开文件所在文件夹：{}", path.display())
+                    };
+                }
+            }
+            A::CopyFilePath => {
+                if let Some(uid) = target_uid
+                    && let Some(path) = self.doc_tab_file_path(uid)
+                {
+                    let text = path.display().to_string();
+                    ctx.copy_text(text.clone());
+                    self.status = if crate::i18n::is_en() {
+                        format!("Copied file path: {text}")
+                    } else {
+                        format!("已复制文件路径：{text}")
+                    };
+                }
+            }
+            A::CopyFileName => {
+                if let Some(uid) = target_uid
+                    && let Some(name) = self.doc_tab_display_name(uid)
+                {
+                    ctx.copy_text(name.clone());
+                    self.status = if crate::i18n::is_en() {
+                        format!("Copied file name: {name}")
+                    } else {
+                        format!("已复制文件名：{name}")
+                    };
+                }
+            }
+            A::CopyFolderPath => {
+                if let Some(uid) = target_uid
+                    && let Some(path) = self.doc_tab_file_path(uid)
+                    && let Some(dir) = path.parent()
+                {
+                    let text = dir.display().to_string();
+                    ctx.copy_text(text.clone());
+                    self.status = if crate::i18n::is_en() {
+                        format!("Copied folder path: {text}")
+                    } else {
+                        format!("已复制文件夹路径：{text}")
+                    };
+                }
+            }
+            A::OpenInIndependentWindow => {
+                if let Some(uid) = target_uid {
+                    self.open_workbook_window(uid);
+                }
+            }
+            A::CompareSideBySide => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                {
+                    self.open_compare();
+                }
+            }
+            A::SpawnNewWindow => match crate::collab_session::spawn_new_window() {
+                Ok(()) => {
+                    self.status =
+                        crate::i18n::pick("已启动新的独立窗口", "Opened a new window").into();
+                }
+                Err(e) => self.set_status_warn(e),
+            },
+            A::ShareCollab => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                {
+                    if self.net.is_none() {
+                        self.start_host();
+                    }
+                    self.dialogs.collab_chart_app.members_open = true;
+                }
+            }
+            A::OpenBackupCenter => {
+                if let Some(uid) = target_uid {
+                    let _ = self.activate_tab_for_menu(uid);
+                }
+                self.open_backup_center(Some(
+                    crate::backup_center::types::BackupCenterTab::CurrentDoc,
+                ));
+            }
+            A::BackupNow => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                {
+                    self.trigger_manual_backup_now(String::new());
+                }
+            }
+            A::OpenVersionHistory => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                    && let Some(path) = self.wb.path.clone()
+                {
+                    self.open_version_history_sidebar(ctx, &path);
+                }
+            }
+            A::EncryptWorkbook => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                {
+                    self.dialogs.security.enc_dlg =
+                        Some((String::new(), String::new(), String::new()));
+                }
+            }
+            A::ProtectSheet => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                {
+                    self.open_protect_sheet_dialog();
+                }
+            }
+            A::OpenAuditLog => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                {
+                    self.open_audit_panel();
+                }
+            }
+            A::PrintPreview => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                {
+                    self.dialogs.page_setup.preview_page = 0;
+                    self.dialogs.page_setup.print_preview = true;
+                }
+            }
+            A::ExportPdf => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                {
+                    self.export_pdf_dialog();
+                }
+            }
+            A::ExportCleanCopy => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                {
+                    self.export_clean_copy_dialog();
+                }
+            }
+            A::ExportCsv => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                {
+                    self.dialogs.data.csv_export_dlg = Some(crate::CsvExportDlg::default());
+                }
+            }
+            A::WorkbookInfo => {
+                if let Some(uid) = target_uid
+                    && self.activate_tab_for_menu(uid)
+                {
+                    self.app.backstage = true;
+                    self.app.backstage_page = 0;
+                }
+            }
+            A::CloseTab => {
+                if let Some(uid) = target_uid
+                    && let Some(slot_idx) = self.find_tab_by_uid(uid)
+                {
+                    self.request_close_tab(slot_idx);
+                }
+            }
+            A::CloseOtherTabs => {
+                if let Some(uid) = target_uid {
+                    self.request_close_tabs_batch(BatchCloseKind::Other(uid));
+                }
+            }
+            A::CloseTabsToLeft => {
+                if let Some(uid) = target_uid {
+                    self.request_close_tabs_batch(BatchCloseKind::Left(uid));
+                }
+            }
+            A::CloseTabsToRight => {
+                if let Some(uid) = target_uid {
+                    self.request_close_tabs_batch(BatchCloseKind::Right(uid));
+                }
+            }
+            A::CloseAllTabs => {
+                self.request_close_tabs_batch(BatchCloseKind::All);
+            }
+            A::ReopenClosedTab => {
+                self.reopen_last_closed_tab();
             }
         }
     }
@@ -4112,7 +4997,24 @@ impl SheetApp {
 
 impl crate::ribbon::ui::CompactRibbonHost for SheetApp {
     fn compact_current_style(&self) -> sheetcore::style::CellStyle {
+        if self.is_inline_rich_editing() {
+            return self.ribbon_font_style_and_mixed().0;
+        }
         self.current_style()
+    }
+
+    fn compact_font_size_mixed(&self) -> (bool, bool) {
+        if self.is_inline_rich_editing() {
+            let (_, m) = self.ribbon_font_style_and_mixed();
+            return (m.font, m.size);
+        }
+        (false, false)
+    }
+
+    fn compact_restore_editor_focus(&mut self) {
+        if self.is_inline_rich_editing() {
+            self.restore_editor_focus_after_popup();
+        }
     }
 
     fn compact_ctl_state(
@@ -4167,10 +5069,16 @@ impl crate::ribbon::ui::CompactRibbonHost for SheetApp {
     }
 
     fn compact_set_font(&mut self, font: String) {
+        if self.apply_inline_font_name(font.clone()) {
+            return;
+        }
         self.apply_style(move |s| s.font = font.clone());
     }
 
     fn compact_set_font_size(&mut self, size: f32) {
+        if self.apply_inline_font_size(size) {
+            return;
+        }
         self.apply_style(move |s| s.size = size);
     }
 }
