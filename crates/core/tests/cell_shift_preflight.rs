@@ -1339,3 +1339,338 @@ fn whole_axis_insert_allows_full_axis_rules_and_non_overflowing_objects_and_boun
     assert_eq!(ok_wb.sheets[0].value(1, 0), Value::Number(1.0));
     assert!(ok_wb.coord_epoch() > ep);
 }
+
+#[test]
+fn edge_pinned_rules_pivot_filter_layout_and_uniform_tail_styles_allow_insert_and_roundtrip() {
+    use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, Dxf};
+    use sheetcore::dv::{DataValidation, DvKind};
+    use sheetcore::external::{Kind as SourceKind, Source};
+    use sheetcore::protection::ProtectedRange;
+    use sheetcore::refs::Axis;
+    use sheetcore::room_tx::AxisStructuralPatch;
+    use sheetcore::sparkline::Sparkline;
+    use sheetcore::structural::Structural;
+    use sheetcore::style::CellStyle;
+    use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+    use sheetcore::transform::CoordTransform;
+    use sheetcore::tx::{TxError, TxIntent, WorkbookTx};
+    use std::io::Read;
+
+    let last_r = MAX_ROWS - 1;
+    let last_c = MAX_COLS - 1;
+
+    // 1. Real-world edge-pinned CF/DV (`A20:A1048576`, `B24:B1048576`, `B2:XFD2`, `A1048576`),
+    //    whole-column & interior-pinned Pivot sources (`A:H`, `A2:H1048576`),
+    //    full-width & bottom-pinned AutoFilter (`A10:XFD50`, `A10:H1048576`),
+    //    edge-pinned ProtectedRanges & PrintArea, full-axis Sparkline & ExternalSource,
+    //    uniform trailing col_styles/row_styles/rows/cols/hidden intervals, and
+    //    uniform/redundant explicit tail styles MUST all allow InsertRows/InsertCols/MultiInsert!
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Data".into();
+    wb.sheets.push(Sheet::new("PivotOut"));
+    let sid0 = wb.sheets[0].identity;
+
+    let mut font_st = CellStyle::default();
+    font_st.bold = true;
+    let bold_sid = wb.styles.intern(font_st);
+    let mut fill_st = CellStyle::default();
+    fill_st.fill = Some([255, 240, 200]);
+    let fill_sid = wb.styles.intern(fill_st);
+
+    {
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, Cell { value: Value::Text("Key".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("Val".into()), formula: None });
+        sh.set(1, 0, Cell { value: Value::Text("A".into()), formula: None });
+        sh.set(1, 1, num(10.0));
+        sh.set(19, 0, Cell { value: Value::Text("Row20".into()), formula: None });
+        sh.set(19, 1, num(20.0));
+
+        // Bottom-pinned, right-pinned, and last-row-only CF & DV rules (real Excel/WPS patterns).
+        sh.cf.dxfs.push(Dxf::default());
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![
+                (19, 0, last_r, 0),      // A20:A1048576 (货柜跟踪表 pattern)
+                (23, 1, last_r, 1),      // B24:B1048576 (汇总附表 pattern)
+                (1, 1, 1, last_c),       // B2:XFD2 (right-pinned row rule)
+                (last_r, 3, last_r, 3),  // D1048576 (pushed off bottom cleanly on InsertRows)
+            ],
+            rules: vec![CfRule {
+                kind: CfKind::CellIs {
+                    op: CfOp::Greater,
+                    a: "0".into(),
+                    b: String::new(),
+                    dxf: 0,
+                },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        sh.dv.push(DataValidation {
+            ranges: vec![(10, 5, last_r, 5), (2, 2, 2, last_c)],
+            kind: DvKind::Any,
+            ..Default::default()
+        });
+
+        // Full-width AutoFilter (`A10:XFD50`) on sheet 0 (汇总附表/货柜跟踪表 pattern).
+        sh.filter = Some(autofilter((9, 0, 49, last_c)));
+
+        // Edge-pinned ProtectedRange & PrintArea.
+        sh.protected_ranges
+            .push(ProtectedRange::new("Cols", vec![(1, 0, last_r, 3), (2, 1, 5, last_c)], ""));
+        sh.page.print_area = Some((0, 0, last_r, 7));
+
+        // Full-axis sparkline data rect (anchor safely at A2).
+        sh.sparklines.push(Sparkline {
+            r: 1,
+            c: 8,
+            source_sheet: None,
+            rect: (0, 1, last_r, 1),
+            ..Default::default()
+        });
+
+        // Trailing uniform col_styles (16..=16383, exact 绩效大表 pattern) & row_styles (500..=last_r).
+        sh.col_styles.set_range(16, last_c, bold_sid);
+        sh.row_styles.set_range(500, last_r, fill_sid);
+
+        // Uniform trailing row heights, col widths, and hidden rows/cols reaching the sheet edge.
+        sh.rows.set_many((last_r - 20..=last_r).map(|r| (r, 28.0)));
+        sh.cols.set_many((16_000..=last_c).map(|c| (c, 96.0)));
+        sh.hidden_rows_user.insert_range(1000, last_r);
+        sh.hidden_cols.insert_range(200, last_c);
+
+        // Redundant explicit style at (last_r, 20) matching row_styles[last_r] (fill_sid),
+        // plus uniform explicit style across rows 100..=last_r on col 2 (outside row_styles? row_styles starts at 500,
+        // so rows 499..=last_r on col 2 share bold_sid explicitly!).
+        sh.set_style(last_r, 20, fill_sid);
+        sh.set_style_rect(499, 2, last_r, 2, bold_sid);
+    }
+
+    // Whole-column PivotTable source (`Data!$A:$H` -> `(0, 0, last_r, 7)`, exact 绩效大表 pattern)
+    // AND interior-pinned PivotTable source (`Data!$A$2:$H$1048576`).
+    let make_pivot = |name: &str, anchor_r: u32, source: (u32, u32, u32, u32)| {
+        let spec2 = PivotSpec2 {
+            source,
+            rows: vec![AxisField::plain(0)],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: PivotLayout::default(),
+        };
+        PivotTableModel::new(name.into(), "Data".into(), Some(sid0), 1, (anchor_r, 0), spec2)
+    };
+    wb.pivots.push(make_pivot("PTWhole", 0, (0, 0, last_r, 7)));
+    wb.pivots.push(make_pivot("PTHeaderRow2", 10, (1, 0, last_r, 7)));
+
+    // Full-axis internal ExternalSource (`Data!$A:$B`).
+    wb.sources.push(Source {
+        name: "SrcWhole".into(),
+        kind: SourceKind::Internal { sheet: "Data".into(), rect: (0, 0, last_r, 1) },
+        at: (0, 10),
+        target_sheet: Some("PivotOut".into()),
+        rows: 2,
+        cols: 2,
+        csv_opts: None,
+    });
+
+    // --- A) Whole-row InsertRows at row 20 (at = 19, n = 1) ---
+    let before_row_ins = wb.clone();
+    let row_op = Structural::InsertRows { at: 19, n: 1 };
+    let patch_row = AxisStructuralPatch::prepare(&wb, 0, row_op.clone())
+        .expect("AxisStructuralPatch::prepare InsertRows(19, 1) must succeed");
+
+    let mut wb_tx = wb.clone();
+    let mut undo = UndoStack::new();
+    let commit = WorkbookTx::execute(&mut wb_tx, TxIntent::from_structural(0, &row_op), (0, 19, 0))
+        .expect("InsertRows(19, 1) must succeed");
+    undo.push_tx(commit);
+
+    // Verify shifted & pinned semantics!
+    assert_eq!(wb_tx.sheets[0].value(20, 0), Value::Text("Row20".into()));
+    assert_eq!(
+        wb_tx.sheets[0].cf.blocks[0].ranges,
+        vec![(20, 0, last_r, 0), (24, 1, last_r, 1), (1, 1, 1, last_c)],
+        "A20:A1048576 -> A21:A1048576, B24:B1048576 -> B25:B1048576, B2:XFD2 unchanged, D1048576 dropped"
+    );
+    assert_eq!(wb_tx.sheets[0].dv[0].ranges, vec![(10, 5, last_r, 5), (2, 2, 2, last_c)]);
+    assert_eq!(wb_tx.pivots.len(), 2, "pivots must NEVER be dropped on InsertRows");
+    assert_eq!(wb_tx.pivots[0].spec.source, (0, 0, last_r, 7));
+    assert_eq!(wb_tx.pivots[1].spec.source, (1, 0, last_r, 7));
+    assert_eq!(wb_tx.sheets[0].filter.as_ref().unwrap().range, (9, 0, 50, last_c));
+    assert_eq!(wb_tx.sheets[0].protected_ranges[0].sqref, vec![(1, 0, last_r, 3), (2, 1, 5, last_c)]);
+    assert_eq!(wb_tx.sheets[0].page.print_area, Some((0, 0, last_r, 7)));
+    assert_eq!(wb_tx.sheets[0].sparklines[0].rect, (0, 1, last_r, 1));
+    assert_eq!(wb_tx.sheets[0].hidden_rows_user.intervals(), &[(1001, last_r)]);
+    assert_eq!(wb_tx.sheets[0].row_styles.get(&last_r), Some(&fill_sid));
+    assert_eq!(wb_tx.sheets[0].style_of(last_r, 2), bold_sid);
+    assert!(matches!(
+        wb_tx.sources[0].kind,
+        SourceKind::Internal { rect: (0, 0, r2, 1), .. } if r2 == last_r
+    ));
+
+    // Offline Undo & Redo must restore exact pre-insert state (including D1048576 CF & row_styles[500]).
+    assert!(undo.undo_workbook(&mut wb_tx, |_, _, _, _| true).is_some());
+    assert_eq!(wb_tx.sheets[0].cf.blocks[0].ranges, before_row_ins.sheets[0].cf.blocks[0].ranges);
+    assert_eq!(wb_tx.sheets[0].row_styles, before_row_ins.sheets[0].row_styles);
+    assert_eq!(wb_tx.sheets[0].hidden_rows_user, before_row_ins.sheets[0].hidden_rows_user);
+    assert!(undo.redo_workbook(&mut wb_tx, |_, _, _, _| true).is_some());
+    assert_eq!(wb_tx.sheets[0].cf.blocks[0].ranges, vec![(20, 0, last_r, 0), (24, 1, last_r, 1), (1, 1, 1, last_c)]);
+
+    // Collab AxisStructuralPatch forward + undo + redo must match bit-for-bit!
+    let mut wb_collab = before_row_ins.clone();
+    assert!(patch_row.apply(&mut wb_collab, true));
+    assert_eq!(wb_collab.sheets[0].cf.blocks[0].ranges, wb_tx.sheets[0].cf.blocks[0].ranges);
+    assert_eq!(wb_collab.pivots[0].spec.source, (0, 0, last_r, 7));
+    assert!(patch_row.apply(&mut wb_collab, false));
+    assert_eq!(wb_collab.sheets[0].cf.blocks[0].ranges, before_row_ins.sheets[0].cf.blocks[0].ranges);
+    assert_eq!(wb_collab.sheets[0].row_styles, before_row_ins.sheets[0].row_styles);
+    assert_eq!(wb_collab.sheets[0].styles, before_row_ins.sheets[0].styles);
+    assert_eq!(wb_collab.sheets[0].hidden_rows_user, before_row_ins.sheets[0].hidden_rows_user);
+    assert!(patch_row.apply(&mut wb_collab, true));
+
+    // --- B) Whole-col InsertCols at col C (at = 2, n = 1) with trailing col_styles 16..=16383,
+    //        full-width AutoFilter, hidden_cols 200..=16383, right-pinned CF/DV/ProtectedRange ---
+    let before_col_ins = wb_tx.clone();
+    let col_op = Structural::InsertCols { at: 2, n: 1 };
+    let patch_col = AxisStructuralPatch::prepare(&wb_tx, 0, col_op.clone())
+        .expect("AxisStructuralPatch::prepare InsertCols(2, 1) must succeed");
+    WorkbookTx::execute(&mut wb_tx, TxIntent::from_structural(0, &col_op), (0, 0, 2))
+        .expect("InsertCols(2, 1) must succeed");
+    assert_eq!(wb_tx.sheets[0].filter.as_ref().unwrap().range, (9, 0, 50, last_c));
+    assert_eq!(wb_tx.sheets[0].col_styles.get(&last_c), Some(&bold_sid));
+    assert_eq!(wb_tx.sheets[0].hidden_cols.intervals(), &[(201, last_c)]);
+    assert_eq!(wb_tx.pivots[0].spec.source, (0, 0, last_r, 8));
+    assert_eq!(wb_tx.sheets[0].cf.blocks[0].ranges[2], (1, 1, 1, last_c));
+    assert_eq!(wb_tx.sheets[0].dv[0].ranges[1], (2, 3, 2, last_c));
+    assert!(patch_col.apply(&mut wb_collab, true));
+    assert_eq!(wb_collab.sheets[0].col_styles, wb_tx.sheets[0].col_styles);
+    assert!(patch_col.apply(&mut wb_collab, false));
+    assert_eq!(wb_collab.sheets[0].col_styles, before_col_ins.sheets[0].col_styles);
+    assert_eq!(wb_collab.sheets[0].styles, before_col_ins.sheets[0].styles);
+    assert_eq!(wb_collab.sheets[0].hidden_cols, before_col_ins.sheets[0].hidden_cols);
+
+    // --- C) MultiInsert (Subtotal path) with bottom-pinned CF/DV + trailing hidden/row_styles + whole-col Pivot ---
+    let mut wb_multi = before_row_ins.clone();
+    let multi_tx = CoordTransform::from_multi_insert(0, Axis::Row, vec![10, 25]);
+    WorkbookTx::execute(&mut wb_multi, TxIntent::Transform(multi_tx), (0, 10, 0))
+        .expect("MultiInsert with edge-pinned CF/DV/Pivot and uniform trailing metadata must succeed");
+    assert_eq!(wb_multi.sheets[0].cf.blocks[0].ranges[0], (20, 0, last_r, 0));
+    assert_eq!(wb_multi.sheets[0].cf.blocks[0].ranges[1], (24, 1, last_r, 1));
+    assert_eq!(wb_multi.sheets[0].hidden_rows_user.intervals(), &[(1002, last_r)]);
+    assert_eq!(wb_multi.pivots[0].spec.source, (0, 0, last_r, 7));
+
+    // --- D) Partial-band CellShift Vertical with uniform explicit style down to row 1_048_575 ---
+    let mut wb_band = Workbook::new_blank();
+    let b_sid = wb_band.styles.intern(CellStyle { bold: true, ..Default::default() });
+    wb_band.sheets[0].set(19, 0, num(42.0));
+    wb_band.sheets[0].set_style_rect(1, 0, last_r, 0, b_sid);
+    let band_op = CellShift::new((19, 0, 19, 0), Shift::Vertical, true);
+    assert_eq!(band_op.preflight(&wb_band, 0), Ok(()));
+    assert!(band_op.apply(&mut wb_band, 0));
+    assert_eq!(wb_band.sheets[0].value(20, 0), Value::Number(42.0));
+    assert_eq!(wb_band.sheets[0].style_of(last_r, 0), b_sid);
+    assert!(wb_band.sheets[0].explicit_style_of(MAX_ROWS, 0).is_none());
+
+    // Distinct isolated style on A1048576 MUST still reject partial CellShift!
+    let i_sid = wb_band.styles.intern(CellStyle { italic: true, ..Default::default() });
+    wb_band.sheets[0].set_style(last_r, 0, i_sid);
+    assert_eq!(band_op.preflight(&wb_band, 0), Err(CellShiftConflict::Overflow));
+
+    // --- E) XLSX Save & Reload with whole-col PivotTable after InsertRows: XML must NEVER write row 1048577! ---
+    let tmp = tempfile::tempdir().unwrap();
+    let base_path = tmp.path().join("whole_col_pivot.xlsx");
+    let mut wb_save = Workbook::new_blank();
+    wb_save.sheets[0].name = "Src".into();
+    wb_save.sheets.push(Sheet::new("Out"));
+    let src_sid = wb_save.sheets[0].identity;
+    wb_save.sheets[0].set(0, 0, Cell { value: Value::Text("Cat".into()), formula: None });
+    wb_save.sheets[0].set(0, 1, Cell { value: Value::Text("Amt".into()), formula: None });
+    wb_save.sheets[0].set(1, 0, Cell { value: Value::Text("X".into()), formula: None });
+    wb_save.sheets[0].set(1, 1, num(5.0));
+    let pt_spec = PivotSpec2 {
+        source: (0, 0, last_r, 1),
+        rows: vec![AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![ValueField {
+            col: 1,
+            agg: Agg::Sum,
+            label: None,
+            show_as: ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: PivotLayout::default(),
+    };
+    wb_save
+        .pivots
+        .push(PivotTableModel::new("PWhole".into(), "Src".into(), Some(src_sid), 1, (0, 0), pt_spec));
+    sheetcore::xlsx::save(&base_path, &wb_save).expect("initial pivot xlsx save");
+
+    let mut wb_reloaded = sheetcore::xlsx::load(&base_path).expect("reload pivot xlsx");
+    assert_eq!(wb_reloaded.pivots[0].spec.source, (0, 0, last_r, 1));
+    WorkbookTx::execute(
+        &mut wb_reloaded,
+        TxIntent::from_structural(0, &Structural::InsertRows { at: 1, n: 1 }),
+        (0, 1, 0),
+    )
+    .expect("InsertRows on reloaded whole-column pivot workbook must succeed");
+    assert_eq!(wb_reloaded.pivots[0].spec.source, (0, 0, last_r, 1));
+
+    let out_path = tmp.path().join("whole_col_pivot_after_insert.xlsx");
+    sheetcore::xlsx::save(&out_path, &wb_reloaded).expect("save after InsertRows must succeed");
+
+    // Inspect raw pivotCacheDefinition XML inside the saved .xlsx to verify valid <= 1048576 ref!
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&out_path).unwrap()).unwrap();
+    let mut saw_cache = false;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).unwrap();
+        if entry.name().starts_with("xl/pivotCache/pivotCacheDefinition") && entry.name().ends_with(".xml") {
+            saw_cache = true;
+            let mut xml = String::new();
+            entry.read_to_string(&mut xml).unwrap();
+            assert!(
+                !xml.contains("1048577"),
+                "pivotCacheDefinition XML must never write out-of-bounds row 1048577: {xml}"
+            );
+            assert!(
+                xml.contains("ref=\"A1:B1048576\""),
+                "pivotCacheDefinition XML must preserve full-column ref A1:B1048576: {xml}"
+            );
+        }
+    }
+    assert!(saw_cache, "expected pivotCacheDefinition XML in saved xlsx");
+
+    let wb_final = sheetcore::xlsx::load(&out_path).expect("reload saved xlsx after InsertRows");
+    assert_eq!(wb_final.pivots[0].spec.source, (0, 0, last_r, 1));
+    assert_eq!(wb_final.sheets[0].value(2, 1), Value::Number(5.0));
+
+    // --- F) Negative guard: bottom-pinned AutoFilter works, but isolated tail row value still rejects! ---
+    let mut wb_af = Workbook::new_blank();
+    wb_af.sheets[0].filter = Some(autofilter((9, 0, last_r, 5)));
+    WorkbookTx::execute(
+        &mut wb_af,
+        TxIntent::from_structural(0, &Structural::InsertRows { at: 2, n: 1 }),
+        (0, 2, 0),
+    )
+    .expect("bottom-pinned row AutoFilter must shift start and keep end pinned");
+    assert_eq!(wb_af.sheets[0].filter.as_ref().unwrap().range, (10, 0, last_r, 5));
+
+    wb_af.sheets[0].set(last_r, 0, num(99.0));
+    assert_eq!(
+        WorkbookTx::execute(
+            &mut wb_af,
+            TxIntent::from_structural(0, &Structural::InsertRows { at: 2, n: 1 }),
+            (0, 2, 0),
+        )
+        .unwrap_err(),
+        TxError::Conflict(CellShiftConflict::Overflow),
+        "real tail cell value at row 1_048_575 must STILL reject with Overflow"
+    );
+}

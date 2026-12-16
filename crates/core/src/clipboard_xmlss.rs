@@ -2584,44 +2584,146 @@ fn normalize_num_format(f: &str) -> String {
 
 // ---------------------------------------------------------------- R1C1 → A1
 
-/// `=RC[-1]+R[1]C[-1]` 以 (row0,col0) 为基准折成 `=A1+A2`
+/// Prepare a workbook formula for cross-workbook XML Spreadsheet (`ss:Formula`) export:
+/// expand existing `[N]` links to readable workbook names and qualify local sheet references
+/// with the source workbook's title so pasting into another workbook (or Excel/WPS) keeps
+/// valid external references instead of broken local sheet names.
+pub fn prepare_formula_for_xmlss<'a>(
+    wb: &crate::model::Workbook,
+    formula: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if !formula.as_bytes().contains(&b'!') {
+        return std::borrow::Cow::Borrowed(formula);
+    }
+    let source_sheets: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+    let source_title = wb.title();
+    let rewritten = crate::refs::rewrite_cross_workbook_qualifiers(
+        formula,
+        &source_sheets,
+        |book| match book {
+            None => {
+                if !source_title.is_empty() {
+                    crate::refs::CrossBookQualifierTarget::ExternalName(source_title.clone())
+                } else {
+                    crate::refs::CrossBookQualifierTarget::KeepOriginal
+                }
+            }
+            Some(tok) => match crate::xlinks::resolve_book(wb, tok) {
+                Some(li) => crate::refs::CrossBookQualifierTarget::ExternalName(
+                    crate::xlinks::label(&wb.links[li]),
+                ),
+                None => crate::refs::CrossBookQualifierTarget::KeepOriginal,
+            },
+        },
+        |unbracketed| crate::xlinks::resolve_book(wb, unbracketed).is_some(),
+    );
+    std::borrow::Cow::Owned(rewritten)
+}
+
+fn push_r1c1_col(out: &mut String, col1: u32, abs: bool, col0: u32) {
+    use std::fmt::Write as _;
+    if abs {
+        let _ = write!(out, "C{col1}");
+    } else if col1 - 1 == col0 {
+        out.push('C');
+    } else {
+        let _ = write!(out, "C[{}]", col1 as i64 - 1 - col0 as i64);
+    }
+}
+
+fn push_r1c1_row(out: &mut String, row1: u32, abs: bool, row0: u32) {
+    use std::fmt::Write as _;
+    if abs {
+        let _ = write!(out, "R{row1}");
+    } else if row1 - 1 == row0 {
+        out.push('R');
+    } else {
+        let _ = write!(out, "R[{}]", row1 as i64 - 1 - row0 as i64);
+    }
+}
+
+fn parse_col_letters(slice: &[u8]) -> Option<u32> {
+    if slice.is_empty() || slice.len() > 3 {
+        return None;
+    }
+    let mut col: u32 = 0;
+    for &cb in slice {
+        if !cb.is_ascii_alphabetic() {
+            return None;
+        }
+        let d = u32::from(cb.to_ascii_uppercase() - b'A') + 1;
+        col = col * 26 + d;
+        if col > 16_384 {
+            return None;
+        }
+    }
+    Some(col)
+}
+
+fn parse_row_digits(slice: &[u8]) -> Option<u32> {
+    if slice.is_empty() || slice.len() > 7 {
+        return None;
+    }
+    let mut row: u32 = 0;
+    for &rb in slice {
+        if !rb.is_ascii_digit() {
+            return None;
+        }
+        row = row.saturating_mul(10).saturating_add(u32::from(rb - b'0'));
+    }
+    (1..=1_048_576).contains(&row).then_some(row)
+}
+
+fn ref_end_boundary_ok(f: &str, bytes: &[u8], k: usize) -> bool {
+    if k >= bytes.len() {
+        true
+    } else if bytes[k] < 0x80 {
+        !(bytes[k].is_ascii_alphanumeric()
+            || matches!(bytes[k], b'_' | b'(' | b'$' | b'!' | b'.'))
+    } else {
+        !f[k..].chars().next().is_some_and(char::is_alphanumeric)
+    }
+}
+
 /// A1 公式 → R1C1（相对当前格）。给“复制到 Excel”的 XML Spreadsheet 用。
 ///
-/// 只改单元格引用，字符串/函数名/数字原样保留；`$` 决定行列是否绝对。
-/// 支持 `Sheet1!A1`、`'参数 表'!A1:B2` 这类带表名的引用。
+/// 只改单元格、整列和整行引用，字符串/单引号表名/方括号工作簿或结构化列名/函数名/数字原样保留；
+/// `$` 决定行列是否绝对。支持 `Sheet1!A1`、`'参数 表'!A1:B2`、`'[Book.xlsx]价格表'!A:B`。
 pub fn a1_to_r1c1(f: &str, row0: u32, col0: u32) -> String {
-    use std::fmt::Write as _;
     let bytes = f.as_bytes();
     let mut out = String::with_capacity(f.len() + 8);
     let mut i = 0usize;
-    let mut in_double = false;
-    let mut in_single = false;
     let mut prev_ident = false;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'"' {
-            in_double = !in_double;
-            out.push('"');
+            let end = crate::refs::quoted_end(bytes, i, b'"');
+            out.push_str(&f[i..end]);
             prev_ident = false;
-            i += 1;
+            i = end;
             continue;
         }
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-            out.push('\'');
+        if b == b'\'' {
+            let end = crate::refs::quoted_end(bytes, i, b'\'');
+            out.push_str(&f[i..end]);
             prev_ident = false;
-            i += 1;
+            i = end;
             continue;
         }
-        if in_double || in_single {
-            if b < 0x80 {
-                out.push(b as char);
+        if b == b'[' {
+            let start = i;
+            let mut depth = 1usize;
+            i += 1;
+            while i < bytes.len() && depth != 0 {
+                match bytes[i] {
+                    b'\'' if i + 1 < bytes.len() => i += 1,
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
                 i += 1;
-            } else {
-                let ch = f[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
             }
+            out.push_str(&f[start..i]);
             prev_ident = false;
             continue;
         }
@@ -2645,44 +2747,70 @@ pub fn a1_to_r1c1(f: &str, row0: u32, col0: u32) -> String {
                     k += 1;
                 }
                 if k > row_start {
-                    let next_ok = if k >= bytes.len() {
-                        true
-                    } else if bytes[k] < 0x80 {
-                        !(bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_' || bytes[k] == b'(')
-                    } else {
-                        !f[k..].chars().next().is_some_and(char::is_alphanumeric)
-                    };
-                    let mut col: u32 = 0;
-                    let mut valid = true;
-                    for &cb in &bytes[letters_start..letters_end] {
-                        let d = u32::from(cb.to_ascii_uppercase() - b'A') + 1;
-                        col = col * 26 + d;
-                        if col > 16_384 {
-                            valid = false;
-                            break;
-                        }
-                    }
-                    let mut row: u32 = 0;
-                    for &rb in &bytes[row_start..k] {
-                        row = row.saturating_mul(10).saturating_add(u32::from(rb - b'0'));
-                    }
-                    if valid && (1..=1_048_576).contains(&row) && next_ok {
-                        if row_abs {
-                            let _ = write!(out, "R{row}");
-                        } else if row - 1 == row0 {
-                            out.push('R');
-                        } else {
-                            let _ = write!(out, "R[{}]", row as i64 - 1 - row0 as i64);
-                        }
-                        if col_abs {
-                            let _ = write!(out, "C{col}");
-                        } else if col - 1 == col0 {
-                            out.push('C');
-                        } else {
-                            let _ = write!(out, "C[{}]", col as i64 - 1 - col0 as i64);
-                        }
+                    if let (Some(col), Some(row)) = (
+                        parse_col_letters(&bytes[letters_start..letters_end]),
+                        parse_row_digits(&bytes[row_start..k]),
+                    ) && ref_end_boundary_ok(f, bytes, k)
+                    {
+                        push_r1c1_row(&mut out, row, row_abs, row0);
+                        push_r1c1_col(&mut out, col, col_abs, col0);
                         prev_ident = true;
                         i = k;
+                        continue;
+                    }
+                } else if !row_abs
+                    && bytes.get(j) == Some(&b':')
+                    && let Some(col1) = parse_col_letters(&bytes[letters_start..letters_end])
+                {
+                    // Whole-column range `[$]COL:[$]COL` -> `C1:C2` / `C[-1]:C`.
+                    let mut m = j + 1;
+                    let col2_abs = bytes.get(m) == Some(&b'$');
+                    if col2_abs {
+                        m += 1;
+                    }
+                    let l2_start = m;
+                    while m < bytes.len() && bytes[m].is_ascii_alphabetic() && m - l2_start < 3 {
+                        m += 1;
+                    }
+                    if let Some(col2) = parse_col_letters(&bytes[l2_start..m])
+                        && ref_end_boundary_ok(f, bytes, m)
+                    {
+                        push_r1c1_col(&mut out, col1, col_abs, col0);
+                        out.push(':');
+                        push_r1c1_col(&mut out, col2, col2_abs, col0);
+                        prev_ident = true;
+                        i = m;
+                        continue;
+                    }
+                }
+            }
+            // Also check `$1:$10` whole-row range starting with `$`.
+            if b == b'$' {
+                let r1_start = i + 1;
+                let mut k = r1_start;
+                while k < bytes.len() && bytes[k].is_ascii_digit() && k - r1_start < 7 {
+                    k += 1;
+                }
+                if bytes.get(k) == Some(&b':')
+                    && let Some(row1) = parse_row_digits(&bytes[r1_start..k])
+                {
+                    let mut m = k + 1;
+                    let row2_abs = bytes.get(m) == Some(&b'$');
+                    if row2_abs {
+                        m += 1;
+                    }
+                    let r2_start = m;
+                    while m < bytes.len() && bytes[m].is_ascii_digit() && m - r2_start < 7 {
+                        m += 1;
+                    }
+                    if let Some(row2) = parse_row_digits(&bytes[r2_start..m])
+                        && ref_end_boundary_ok(f, bytes, m)
+                    {
+                        push_r1c1_row(&mut out, row1, true, row0);
+                        out.push(':');
+                        push_r1c1_row(&mut out, row2, row2_abs, row0);
+                        prev_ident = true;
+                        i = m;
                         continue;
                     }
                 }
@@ -2692,6 +2820,36 @@ pub fn a1_to_r1c1(f: &str, row0: u32, col0: u32) -> String {
             prev_ident = ch.is_alphanumeric() || ch == '_' || ch == '.';
             i = start + ch.len_utf8();
             continue;
+        }
+        if !prev_ident && b.is_ascii_digit() {
+            let r1_start = i;
+            let mut k = i;
+            while k < bytes.len() && bytes[k].is_ascii_digit() && k - r1_start < 7 {
+                k += 1;
+            }
+            if bytes.get(k) == Some(&b':')
+                && let Some(row1) = parse_row_digits(&bytes[r1_start..k])
+            {
+                let mut m = k + 1;
+                let row2_abs = bytes.get(m) == Some(&b'$');
+                if row2_abs {
+                    m += 1;
+                }
+                let r2_start = m;
+                while m < bytes.len() && bytes[m].is_ascii_digit() && m - r2_start < 7 {
+                    m += 1;
+                }
+                if let Some(row2) = parse_row_digits(&bytes[r2_start..m])
+                    && ref_end_boundary_ok(f, bytes, m)
+                {
+                    push_r1c1_row(&mut out, row1, false, row0);
+                    out.push(':');
+                    push_r1c1_row(&mut out, row2, row2_abs, row0);
+                    prev_ident = true;
+                    i = m;
+                    continue;
+                }
+            }
         }
         if b < 0x80 {
             let ch = b as char;
@@ -2708,47 +2866,189 @@ pub fn a1_to_r1c1(f: &str, row0: u32, col0: u32) -> String {
     out
 }
 
+fn try_parse_r1c1_cell(f: &str, bytes: &[u8], i: usize) -> Option<(usize, Part, Part)> {
+    if !matches!(bytes.get(i), Some(b'R' | b'r')) {
+        return None;
+    }
+    let (rend, rpart) = parse_offset_bytes(bytes, i + 1);
+    if !matches!(bytes.get(rend), Some(b'C' | b'c')) {
+        return None;
+    }
+    let (cend, cpart) = parse_offset_bytes(bytes, rend + 1);
+    if !ref_end_boundary_ok(f, bytes, cend) {
+        return None;
+    }
+    Some((cend, rpart, cpart))
+}
+
+fn resolve_r1c1_row(r: &Part, row0: u32) -> Option<u32> {
+    let row = if r.abs { r.n } else { row0 as i64 + r.n + 1 };
+    (1..=1_048_576).contains(&row).then_some(row as u32)
+}
+
+fn resolve_r1c1_col(c: &Part, col0: u32) -> Option<u32> {
+    let col = if c.abs { c.n } else { col0 as i64 + c.n + 1 };
+    (1..=16_384).contains(&col).then_some(col as u32)
+}
+
+fn push_col_a1(out: &mut String, col1: u32, abs: bool) {
+    if abs {
+        out.push('$');
+    }
+    let mut cv = col1;
+    let mut col_buf = [0u8; 4];
+    let mut clen = 0usize;
+    while cv > 0 {
+        col_buf[clen] = b'A' + ((cv - 1) % 26) as u8;
+        clen += 1;
+        cv = (cv - 1) / 26;
+    }
+    for idx in (0..clen).rev() {
+        out.push(col_buf[idx] as char);
+    }
+}
+
+fn push_row_a1(out: &mut String, row1: u32, abs: bool) {
+    use std::fmt::Write as _;
+    if abs {
+        out.push('$');
+    }
+    let _ = write!(out, "{row1}");
+}
+
 pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
     let bytes = f.as_bytes();
     let mut out = String::with_capacity(f.len() + 8);
     let mut i = 0usize;
+    let mut prev_ident = false;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'"' {
+            let end = crate::refs::quoted_end(bytes, i, b'"');
+            out.push_str(&f[i..end]);
+            prev_ident = false;
+            i = end;
+            continue;
+        }
+        if b == b'\'' {
+            let end = crate::refs::quoted_end(bytes, i, b'\'');
+            out.push_str(&f[i..end]);
+            prev_ident = false;
+            i = end;
+            continue;
+        }
+        if b == b'[' {
             let start = i;
+            let mut depth = 1usize;
             i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if bytes.get(i + 1) == Some(&b'"') {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
+            while i < bytes.len() && depth != 0 {
+                match bytes[i] {
+                    b'\'' if i + 1 < bytes.len() => i += 1,
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
                 }
                 i += 1;
             }
             out.push_str(&f[start..i]);
+            prev_ident = false;
             continue;
         }
-        if b == b'R' || b == b'r' {
-            let (rend, rpart) = parse_offset_bytes(bytes, i + 1);
-            if matches!(bytes.get(rend), Some(b'C' | b'c')) {
-                let (cend, cpart) = parse_offset_bytes(bytes, rend + 1);
-                push_a1(&mut out, &rpart, &cpart, row0, col0);
-                i = cend;
+        if !prev_ident && matches!(b, b'R' | b'r') {
+            if let Some((end1, r1, c1)) = try_parse_r1c1_cell(f, bytes, i) {
+                if bytes.get(end1) == Some(&b':')
+                    && let Some((end2, r2, c2)) = try_parse_r1c1_cell(f, bytes, end1 + 1)
+                {
+                    match (
+                        resolve_r1c1_row(&r1, row0),
+                        resolve_r1c1_col(&c1, col0),
+                        resolve_r1c1_row(&r2, row0),
+                        resolve_r1c1_col(&c2, col0),
+                    ) {
+                        (Some(ra), Some(ca), Some(rb), Some(cb)) => {
+                            push_col_a1(&mut out, ca, c1.abs);
+                            push_row_a1(&mut out, ra, r1.abs);
+                            out.push(':');
+                            push_col_a1(&mut out, cb, c2.abs);
+                            push_row_a1(&mut out, rb, r2.abs);
+                        }
+                        _ => out.push_str("#REF!"),
+                    }
+                    prev_ident = true;
+                    i = end2;
+                    continue;
+                }
+                match (resolve_r1c1_row(&r1, row0), resolve_r1c1_col(&c1, col0)) {
+                    (Some(ra), Some(ca)) => {
+                        push_col_a1(&mut out, ca, c1.abs);
+                        push_row_a1(&mut out, ra, r1.abs);
+                    }
+                    _ => out.push_str("#REF!"),
+                }
+                prev_ident = true;
+                i = end1;
                 continue;
             }
-            out.push(b as char);
-            i += 1;
-            continue;
+            // Whole-row range `R1:R10` / `R[-1]:R`.
+            let (rend1, rpart1) = parse_offset_bytes(bytes, i + 1);
+            if bytes.get(rend1) == Some(&b':')
+                && matches!(bytes.get(rend1 + 1), Some(b'R' | b'r'))
+            {
+                let (rend2, rpart2) = parse_offset_bytes(bytes, rend1 + 2);
+                if !matches!(bytes.get(rend2), Some(b'C' | b'c'))
+                    && ref_end_boundary_ok(f, bytes, rend2)
+                {
+                    match (
+                        resolve_r1c1_row(&rpart1, row0),
+                        resolve_r1c1_row(&rpart2, row0),
+                    ) {
+                        (Some(ra), Some(rb)) => {
+                            push_row_a1(&mut out, ra, rpart1.abs);
+                            out.push(':');
+                            push_row_a1(&mut out, rb, rpart2.abs);
+                        }
+                        _ => out.push_str("#REF!"),
+                    }
+                    prev_ident = true;
+                    i = rend2;
+                    continue;
+                }
+            }
+        }
+        if !prev_ident && matches!(b, b'C' | b'c') {
+            // Whole-column range `C1:C2` / `C[-1]:C`.
+            let (cend1, cpart1) = parse_offset_bytes(bytes, i + 1);
+            if bytes.get(cend1) == Some(&b':')
+                && matches!(bytes.get(cend1 + 1), Some(b'C' | b'c'))
+            {
+                let (cend2, cpart2) = parse_offset_bytes(bytes, cend1 + 2);
+                if ref_end_boundary_ok(f, bytes, cend2) {
+                    match (
+                        resolve_r1c1_col(&cpart1, col0),
+                        resolve_r1c1_col(&cpart2, col0),
+                    ) {
+                        (Some(ca), Some(cb)) => {
+                            push_col_a1(&mut out, ca, cpart1.abs);
+                            out.push(':');
+                            push_col_a1(&mut out, cb, cpart2.abs);
+                        }
+                        _ => out.push_str("#REF!"),
+                    }
+                    prev_ident = true;
+                    i = cend2;
+                    continue;
+                }
+            }
         }
         if b < 0x80 {
-            out.push(b as char);
+            let ch = b as char;
+            out.push(ch);
+            prev_ident = ch.is_ascii_alphanumeric() || ch == '_' || ch == '.';
             i += 1;
         } else {
             let ch = f[i..].chars().next().unwrap();
             out.push(ch);
+            prev_ident = ch.is_alphanumeric() || ch == '_' || ch == '.';
             i += ch.len_utf8();
         }
     }
@@ -2794,31 +3094,6 @@ fn parse_offset_bytes(bytes: &[u8], i: usize) -> (usize, Part) {
         return (j, Part { abs: true, n: acc.max(1) });
     }
     (i, Part { abs: false, n: 0 })
-}
-
-/// 绝对行写成 `B$3`（列绝对才是 `$B3`）
-fn push_a1(out: &mut String, r: &Part, c: &Part, row0: u32, col0: u32) {
-    use std::fmt::Write as _;
-    let row = (if r.abs { r.n } else { row0 as i64 + r.n + 1 }).max(1);
-    let col = (if c.abs { c.n } else { col0 as i64 + c.n + 1 }).max(1);
-    if c.abs {
-        out.push('$');
-    }
-    let mut cv = col as u32;
-    let mut col_buf = [0u8; 4];
-    let mut clen = 0usize;
-    while cv > 0 {
-        col_buf[clen] = b'A' + ((cv - 1) % 26) as u8;
-        clen += 1;
-        cv = (cv - 1) / 26;
-    }
-    for idx in (0..clen).rev() {
-        out.push(col_buf[idx] as char);
-    }
-    if r.abs {
-        out.push('$');
-    }
-    let _ = write!(out, "{row}");
 }
 
 #[cfg(test)]
@@ -2932,6 +3207,36 @@ mod tests {
         // 字符串里的 A1 不动；A1:B2 两个端点都转
         assert_eq!(a1_to_r1c1("=\"A1\"&A1", 0, 0), "=\"A1\"&RC");
         assert_eq!(a1_to_r1c1("=A1:B2", 0, 0), "=RC:R[1]C[1]");
+        // Whole-column, whole-row, bracketed book names, and single-quoted RC sheet names
+        assert_eq!(
+            a1_to_r1c1("=VLOOKUP(A50,'[A1.xlsx]价格表'!A:B,2,0)", 49, 1),
+            "=VLOOKUP(RC[-1],'[A1.xlsx]价格表'!C[-1]:C,2,0)"
+        );
+        assert_eq!(
+            a1_to_r1c1("=VLOOKUP(A50,[A1.xlsx]价格表!$A:$B,2,0)", 49, 1),
+            "=VLOOKUP(RC[-1],[A1.xlsx]价格表!C1:C2,2,0)"
+        );
+        assert_eq!(a1_to_r1c1("=SUM(1:10,$2:$5)", 4, 0), "=SUM(R[-4]:R[5],R2:R5)");
+        assert_eq!(
+            r1c1_to_a1("=VLOOKUP(RC[-1],'[RC.xlsx]RC表'!C1:C2,2,0)", 1, 1),
+            "=VLOOKUP(A2,'[RC.xlsx]RC表'!$A:$B,2,0)"
+        );
+        assert_eq!(
+            r1c1_to_a1("=VLOOKUP(RC[-1],'[Book.xlsx]价格表'!C[-1]:C,2,0)", 1, 1),
+            "=VLOOKUP(A2,'[Book.xlsx]价格表'!A:B,2,0)"
+        );
+        assert_eq!(
+            r1c1_to_a1("=SUM(R[-1]:R[1],R1:R10)", 2, 0),
+            "=SUM(2:4,$1:$10)"
+        );
+        assert_eq!(
+            r1c1_to_a1("=VLOOKUP(RC[-1],价格表!R[-48]C[-1]:R[50]C,2,0)", 1, 1),
+            "=VLOOKUP(A2,价格表!#REF!,2,0)"
+        );
+        assert_eq!(
+            r1c1_to_a1("=SEARCH(\"R1C1\",RC[-1])+PRICE(RC[-1])", 0, 1),
+            "=SEARCH(\"R1C1\",A1)+PRICE(A1)"
+        );
     }
 
     #[test]

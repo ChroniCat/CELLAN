@@ -5255,3 +5255,459 @@ fn paste_values_visible_context_menu_strip_and_ribbon_entries_work_with_raw_inpu
     assert!(app.wb.sheet(0).formula_of(2, 2).is_none());
     assert_eq!(app.wb.sheet(0).formula_of(1, 2), Some("=200+2"), "hidden row 1 must remain untouched");
 }
+
+#[test]
+fn filtered_select_all_cross_workbook_paste_preserves_vlookup_links_and_roundtrips() {
+    let env = TestEnv::new("filtered-select-all-cross-book-vlookup");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+
+    let src_path = env.path("报价单 2026.xlsx");
+    app.wb.path = Some(src_path.clone());
+    app.wb.sheets[0].name = "明细".into();
+    let mut prices = Sheet::new("价格表");
+    prices.set(0, 0, Cell { value: Value::Text("品名".into()), formula: None });
+    prices.set(0, 1, Cell { value: Value::Text("单价".into()), formula: None });
+    prices.set(1, 0, Cell { value: Value::Text("苹果".into()), formula: None });
+    prices.set(1, 1, number(12.5));
+    prices.set(2, 0, Cell { value: Value::Text("香蕉".into()), formula: None });
+    prices.set(2, 1, number(6.8));
+    let mut spaced = Sheet::new("价格 表");
+    spaced.set(0, 0, Cell { value: Value::Text("品名".into()), formula: None });
+    spaced.set(0, 1, Cell { value: Value::Text("会员价".into()), formula: None });
+    spaced.set(1, 0, Cell { value: Value::Text("苹果".into()), formula: None });
+    spaced.set(1, 1, number(10.0));
+    spaced.set(2, 0, Cell { value: Value::Text("香蕉".into()), formula: None });
+    spaced.set(2, 1, number(5.5));
+    app.wb.sheets.push(prices);
+    app.wb.sheets.push(spaced);
+
+    // Existing external link `[1]` in Source Book A pointing to an external workbook.
+    let mut ext_link = sheetcore::xlinks::ExternalBook {
+        index: 1,
+        part: "xl/externalLinks/externalLink1.xml".into(),
+        target: "外部价目.xlsx".into(),
+        sheets: vec!["外部报价".into()],
+        refreshed: true,
+        ..Default::default()
+    };
+    ext_link.cache.insert((0, 0, 0), Value::Text("品名".into()));
+    ext_link.cache.insert((0, 0, 1), Value::Text("批发价".into()));
+    ext_link.cache.insert((0, 1, 0), Value::Text("苹果".into()));
+    ext_link.cache.insert((0, 1, 1), Value::Number(9.2));
+    ext_link.cache.insert((0, 2, 0), Value::Text("香蕉".into()));
+    ext_link.cache.insert((0, 2, 1), Value::Number(4.9));
+    app.wb.links.push(ext_link);
+
+    // Build a filtered table on `明细`: header at row 0, rows 1..=48 hidden by AutoFilter,
+    // rows 49 and 79 visible; hidden rows also contain a self-sheet lookup table in H:I.
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("品名".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("绝对VLOOKUP".into()), formula: None });
+        sh.set(0, 2, Cell { value: Value::Text("整列VLOOKUP".into()), formula: None });
+        sh.set(0, 3, Cell { value: Value::Text("空格表VLOOKUP".into()), formula: None });
+        sh.set(0, 4, Cell { value: Value::Text("本表显式VLOOKUP".into()), formula: None });
+        sh.set(0, 5, Cell { value: Value::Text("外部簿VLOOKUP".into()), formula: None });
+        sh.set(0, 6, Cell { value: Value::Text("相对下拉VLOOKUP".into()), formula: None });
+        sh.set(0, 9, Cell { value: Value::Text("本表相对公式".into()), formula: None });
+
+        // Self-sheet lookup table placed in hidden rows H2:I3 (`1..=2`), so filtering hides it.
+        sh.set(1, 7, Cell { value: Value::Text("苹果".into()), formula: None });
+        sh.set(1, 8, number(88.0));
+        sh.set(2, 7, Cell { value: Value::Text("香蕉".into()), formula: None });
+        sh.set(2, 8, number(66.0));
+
+        // Visible row 50 (index 49) & row 80 (index 79).
+        for &(r, item) in &[(49u32, "苹果"), (79u32, "香蕉")] {
+            let r1 = r + 1;
+            let rel_end = r1 + 98;
+            sh.set(r, 0, Cell { value: Value::Text(item.into()), formula: None });
+            sh.set(r, 1, formula(&format!("=VLOOKUP(A{r1},价格表!$A$1:$B$100,2,0)")));
+            sh.set(r, 2, formula(&format!("=VLOOKUP(A{r1},价格表!A:B,2,0)")));
+            sh.set(r, 3, formula(&format!("=VLOOKUP(A{r1},'价格 表'!$A$1:$B$100,2,0)")));
+            sh.set(r, 4, formula(&format!("=VLOOKUP(A{r1},明细!$H$1:$I$100,2,0)")));
+            sh.set(r, 5, formula(&format!("=VLOOKUP(A{r1},[1]外部报价!$A$1:$B$100,2,0)")));
+            sh.set(r, 6, formula(&format!("=VLOOKUP(A{r1},价格表!A{r1}:B{rel_end},2,0)")));
+            sh.set(r, 9, formula(&format!("=A{r1}&\"-OK\"")));
+        }
+        sh.hidden_rows.insert_range(1, 48);
+        sh.hidden_rows.insert_range(50, 78);
+    }
+    sheetcore::formula::recalc_all(&mut app.wb);
+    assert_eq!(app.wb.sheet(0).value(49, 1), Value::Number(12.5));
+    assert_eq!(app.wb.sheet(0).value(49, 5), Value::Number(9.2));
+
+    // User action: Select All (top-left corner / second Ctrl+A) -> Ctrl+C -> New blank workbook -> Ctrl+V.
+    app.sel = (0, 0);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, sheetcore::sync::MAX_COLS - 1);
+    app.clip_copy(false, &ctx);
+    assert!(app.clipboard.clip.as_ref().unwrap().deferred.is_some());
+
+    crate::doc_io::tabs::create_from_template(&mut app, 0);
+    assert_eq!(app.workspace.tabs.len(), 2);
+    assert!(app.is_cross_doc_clip());
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.clip_paste(false, None);
+
+    // Verify row 2 (index 1, from row 50) and row 3 (index 2, from row 80): zero `#REF!`.
+    {
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.value(1, 0), Value::Text("苹果".into()));
+        assert_eq!(sh.value(1, 1), Value::Number(12.5), "cross-sheet absolute VLOOKUP");
+        assert_eq!(sh.value(1, 2), Value::Number(12.5), "cross-sheet whole-column VLOOKUP");
+        assert_eq!(sh.value(1, 3), Value::Number(10.0), "quoted cross-sheet VLOOKUP");
+        assert_eq!(sh.value(1, 4), Value::Number(88.0), "explicit self-sheet VLOOKUP into hidden rows");
+        assert_eq!(sh.value(1, 5), Value::Number(9.2), "existing external link VLOOKUP remapped");
+        assert_eq!(sh.value(1, 6), Value::Number(12.5), "dragged relative range shifted cleanly to A2:B100");
+        assert_eq!(sh.value(1, 9), Value::Text("苹果-OK".into()), "unqualified formula stays local");
+
+        assert_eq!(sh.formula_of(1, 1), Some("=VLOOKUP(A2,'[1]价格表'!$A$1:$B$100,2,0)"));
+        assert_eq!(sh.formula_of(1, 2), Some("=VLOOKUP(A2,'[1]价格表'!A:B,2,0)"));
+        assert_eq!(sh.formula_of(1, 3), Some("=VLOOKUP(A2,'[1]价格 表'!$A$1:$B$100,2,0)"));
+        assert_eq!(sh.formula_of(1, 4), Some("=VLOOKUP(A2,'[1]明细'!$H$1:$I$100,2,0)"));
+        assert_eq!(sh.formula_of(1, 5), Some("=VLOOKUP(A2,'[2]外部报价'!$A$1:$B$100,2,0)"));
+        assert_eq!(sh.formula_of(1, 6), Some("=VLOOKUP(A2,'[1]价格表'!A2:B100,2,0)"));
+        assert_eq!(sh.formula_of(1, 9), Some("=A2&\"-OK\""));
+
+        let shown = sheetcore::xlinks::display_formula(&app.wb, sh.formula_of(1, 1).unwrap());
+        assert_eq!(shown, "=VLOOKUP(A2,'[报价单 2026.xlsx]价格表'!$A$1:$B$100,2,0)");
+
+        // Second visible row (row 80 -> row 3, index 2).
+        assert_eq!(sh.value(2, 0), Value::Text("香蕉".into()));
+        assert_eq!(sh.value(2, 1), Value::Number(6.8));
+        assert_eq!(sh.value(2, 2), Value::Number(6.8));
+        assert_eq!(sh.value(2, 3), Value::Number(5.5));
+        assert_eq!(sh.value(2, 4), Value::Number(66.0));
+        assert_eq!(sh.value(2, 5), Value::Number(4.9));
+        assert_eq!(sh.value(2, 9), Value::Text("香蕉-OK".into()));
+        assert!(sh.get(3, 0).is_none(), "only visible rows should be compacted");
+        assert_eq!(app.wb.links.len(), 2);
+        assert!(app.wb.links[1].part.is_empty(), "imported link must mint a fresh part on save");
+    }
+
+    // Live cross-tab update: edit price in Source Book A and switch back to Book B.
+    crate::doc_io::tabs::switch_tab(&mut app, 0);
+    app.wb.sheet_mut(1).set(1, 1, number(15.25));
+    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    sheetcore::formula::recalc_all(&mut app.wb);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(15.25));
+    assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(15.25));
+
+    // Save & reopen `.xlsx` roundtrip preserves external links and cached values without `#REF!`.
+    let dst_path = env.path("新工作簿.xlsx");
+    sheetcore::xlsx::save_atomic(&dst_path, &app.wb).expect("save pasted workbook");
+    let mut reopened = sheetcore::xlsx::load(&dst_path).expect("reload pasted workbook");
+    assert_eq!(reopened.links.len(), 2);
+    sheetcore::formula::recalc_all(&mut reopened);
+    assert_eq!(reopened.sheet(0).value(1, 1), Value::Number(15.25));
+    assert_eq!(reopened.sheet(0).value(1, 2), Value::Number(15.25));
+    assert_eq!(reopened.sheet(0).value(1, 3), Value::Number(10.0));
+    assert_eq!(reopened.sheet(0).value(1, 4), Value::Number(88.0));
+    assert_eq!(reopened.sheet(0).value(1, 5), Value::Number(9.2));
+
+    // Undo and Redo stay completely clean.
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).get(1, 1).is_none());
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(15.25));
+    assert_eq!(app.wb.sheet(0).value(1, 5), Value::Number(9.2));
+
+    // Unsaved source workbook (`path: None`) also binds cleanly via `doc_uid` and evaluates without `#REF!`.
+    let mut unsaved_app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+    unsaved_app.wb.sheets[0].name = "筛选表".into();
+    let mut lookup = Sheet::new("字典");
+    lookup.set(0, 0, Cell { value: Value::Text("K1".into()), formula: None });
+    lookup.set(0, 1, number(321.0));
+    unsaved_app.wb.sheets.push(lookup);
+    {
+        let sh = unsaved_app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("键".into()), formula: None });
+        sh.set(19, 0, Cell { value: Value::Text("K1".into()), formula: None });
+        sh.set(19, 1, formula("=VLOOKUP(A20,字典!$A$1:$B$10,2,0)"));
+        sh.hidden_rows.insert_range(1, 18);
+    }
+    sheetcore::formula::recalc_all(&mut unsaved_app.wb);
+    unsaved_app.sel = (0, 0);
+    unsaved_app.sel_end = (sheetcore::sync::MAX_ROWS - 1, sheetcore::sync::MAX_COLS - 1);
+    unsaved_app.clip_copy(false, &ctx);
+    crate::doc_io::tabs::create_from_template(&mut unsaved_app, 0);
+    unsaved_app.sel = (0, 0);
+    unsaved_app.sel_end = (0, 0);
+    unsaved_app.clip_paste(false, None);
+    assert_eq!(unsaved_app.wb.sheet(0).value(1, 1), Value::Number(321.0));
+    assert_eq!(
+        unsaved_app.wb.sheet(0).formula_of(1, 1),
+        Some("=VLOOKUP(A2,'[1]字典'!$A$1:$B$10,2,0)")
+    );
+}
+
+#[test]
+fn cross_workbook_paste_special_wps_variants_xmlss_and_guards() {
+    use crate::wps_menus::PasteMode;
+    let env = TestEnv::new("cross-book-special-wps-xmlss-guards");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+
+    let book_a_path = env.path("源表.xlsx");
+    let book_b_path = env.path("目标表.xlsx");
+    app.wb.path = Some(book_a_path.clone());
+    app.wb.sheets[0].name = "数据".into();
+    let mut ref_sh = Sheet::new("单价表");
+    ref_sh.set(0, 0, Cell { value: Value::Text("P1".into()), formula: None });
+    ref_sh.set(0, 1, number(77.5));
+    app.wb.sheets.push(ref_sh);
+
+    // Link `[1]` in Book A points to `book_b_path`, so pasting into Book B unqualifies locally.
+    app.wb.links.push(sheetcore::xlinks::ExternalBook {
+        index: 1,
+        target: "目标表.xlsx".into(),
+        abs: url::Url::from_file_path(&book_b_path).ok().map(|u| u.to_string()),
+        sheets: vec!["本地价".into()],
+        refreshed: true,
+        ..Default::default()
+    });
+
+    // Populate a deferred-sized (520 x 2 = 1040 > 1024) filtered selection with row 0 and row 519 visible.
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("P1".into()), formula: None });
+        sh.set(0, 1, formula("=VLOOKUP(A1,单价表!$A$1:$B$10,2,0)"));
+        sh.set(0, 2, formula("=VLOOKUP(A1,单价表!A:B,2,0)"));
+        sh.set(0, 3, formula("=VLOOKUP(A1,[1]本地价!$A$1:$B$10,2,0)"));
+        sh.set(0, 4, formula("=A1&\"_local\""));
+        sh.set(519, 0, Cell { value: Value::Text("P1".into()), formula: None });
+        sh.set(519, 1, formula("=VLOOKUP(A520,单价表!$A$1:$B$10,2,0)"));
+        sh.hidden_rows.insert_range(1, 518);
+    }
+    sheetcore::formula::recalc_all(&mut app.wb);
+
+    // Select A1:E520 (2 visible rows x 5 cols = 10 cells? No, let's copy full-width rows 0..=519 via cols 0..=600 -> 2*601 > 1024 deferred).
+    app.sel = (0, 0);
+    app.sel_end = (519, 600);
+    app.clip_copy(false, &ctx);
+    assert!(app.clipboard.clip.as_ref().unwrap().deferred.is_some());
+
+    // Capture small filtered XMLSS (only cols 0..=4) for XMLSS roundtrip check before switching tabs.
+    let small_xmlss = crate::office_clipboard::selection_xmlss_filtered(
+        &app.wb,
+        0,
+        (0, 0, 519, 4),
+        &[0, 519],
+    );
+    assert!(
+        small_xmlss.contains("[源表.xlsx]单价表"),
+        "filtered XMLSS must qualify local sheet refs with source workbook name: {small_xmlss}"
+    );
+    assert!(
+        small_xmlss.contains("C[-2]:C[-1]"),
+        "whole-column VLOOKUP A:B must convert to R1C1 columns: {small_xmlss}"
+    );
+
+    // Open Book B (saved path matches Book A's link `[1]`, with local sheet `本地价`).
+    crate::doc_io::tabs::create_from_template(&mut app, 0);
+    app.wb.path = Some(book_b_path);
+    let mut local_prices = Sheet::new("本地价");
+    local_prices.set(0, 0, Cell { value: Value::Text("P1".into()), formula: None });
+    local_prices.set(0, 1, number(999.0));
+    app.wb.sheets.push(local_prices);
+
+    // 1) Protected sheet denial must leave `wb.links` completely empty and sheet untouched.
+    app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.clip_paste(false, None);
+    assert!(app.wb.links.is_empty(), "rejected paste must not mutate wb.links");
+    assert!(app.wb.sheet(0).get(0, 1).is_none());
+    app.wb.sheet_mut(0).protection = None;
+
+    // 2) Paste Values (`values_only = true`) must paste values only and keep `wb.links` empty.
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.clip_paste(true, None);
+    assert!(app.wb.links.is_empty(), "values-only paste must not add external links");
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(77.5));
+    assert!(app.wb.sheet(0).formula_of(0, 1).is_none());
+    app.do_undo(false);
+
+    // 3) Paste Special (Formulas, ps_kind = 2) on cross-doc deferred clip.
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.dialogs.cell_sheet.ps_kind = 2;
+    app.dialogs.cell_sheet.ps_op = 0;
+    app.dialogs.cell_sheet.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_skip_blanks = false;
+    app.paste_special_apply_text(&ctx, None);
+    assert_eq!(app.wb.sheet(0).formula_of(0, 1), Some("=VLOOKUP(A1,'[1]单价表'!$A$1:$B$10,2,0)"));
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(77.5));
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(77.5));
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(999.0), "link to target book unqualifies locally");
+    assert_eq!(app.wb.sheet(0).formula_of(0, 3), Some("=VLOOKUP(A1,本地价!$A$1:$B$10,2,0)"));
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(77.5));
+
+    // 4) WPS Paste Variant (`PasteMode::Formulas`) at row 5.
+    app.sel = (5, 0);
+    app.sel_end = (5, 0);
+    app.apply_wps_paste_variant_rich(PasteMode::Formulas, None, None);
+    assert_eq!(app.wb.sheet(0).formula_of(5, 1), Some("=VLOOKUP(A6,'[1]单价表'!$A$1:$B$10,2,0)"));
+    assert_eq!(app.wb.sheet(0).value(5, 1), Value::Number(77.5));
+    assert_eq!(app.wb.sheet(0).value(5, 2), Value::Number(77.5));
+    assert_eq!(app.wb.sheet(0).value(5, 3), Value::Number(999.0));
+    assert_eq!(app.wb.sheet(0).value(6, 1), Value::Number(77.5));
+
+    // 5) Small filtered XMLSS paste (`parse_sparse` -> `paste_sparse_xmlss_ext`) at row 10
+    //    on a fresh blank tab resolves `[源表.xlsx]` against parked Tab 0 without `#REF!`.
+    crate::doc_io::tabs::create_from_template(&mut app, 0);
+    let parsed_xmlss = sheetcore::clipboard_xmlss::parse_sparse(&small_xmlss).expect("parse filtered XMLSS");
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    assert!(app.paste_sparse_xmlss(&parsed_xmlss));
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(77.5));
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(77.5));
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(77.5));
+    assert_eq!(app.wb.sheet(0).formula_of(0, 1), Some("=VLOOKUP(A1,'[1]单价表'!$A$1:$B$10,2,0)"));
+    assert_eq!(app.wb.sheet(0).formula_of(0, 2), Some("=VLOOKUP(A1,'[1]单价表'!A:B,2,0)"));
+
+    // 6) Unfiltered Select-All cross-workbook paste (routed from full-column shortcut) also qualifies links.
+    crate::doc_io::tabs::switch_tab(&mut app, 0);
+    app.wb.sheet_mut(0).hidden_rows.clear();
+    app.sel = (0, 0);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, sheetcore::sync::MAX_COLS - 1);
+    app.clip_copy(false, &ctx);
+    crate::doc_io::tabs::create_from_template(&mut app, 0);
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.clip_paste(false, None);
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(77.5));
+    assert_eq!(app.wb.sheet(0).value(519, 1), Value::Number(77.5));
+
+    // 7) Purely local formulas pasted across workbooks must NOT allocate any spurious `wb.links`.
+    crate::doc_io::tabs::create_from_template(&mut app, 0);
+    app.wb.sheet_mut(0).set(0, 0, number(21.0));
+    app.wb.sheet_mut(0).set(0, 1, formula("=A1*2"));
+    sheetcore::formula::recalc_all(&mut app.wb);
+    app.sel = (0, 0);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, sheetcore::sync::MAX_COLS - 1);
+    app.clip_copy(false, &ctx);
+    crate::doc_io::tabs::create_from_template(&mut app, 0);
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.clip_paste(false, None);
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(42.0));
+    assert!(app.wb.links.is_empty(), "purely local formulas must not allocate external links");
+}
+
+#[test]
+fn cross_workbook_filtered_paste_syncs_external_links_and_cells_in_collab_room() {
+    use std::time::{Duration, Instant};
+    use sheetcore::sync::Peer;
+
+    let env = TestEnv::new("cross-book-filtered-collab-room");
+    let ctx = egui::Context::default();
+    crate::clear_test_clipboard();
+
+    // Tab 0 on host: filtered source workbook with cross-sheet VLOOKUP.
+    let mut host = SheetApp::new_with_context(&ctx, None);
+    host.workspace.show_start = false;
+    host.workspace.has_open_workbook = true;
+    host.app.my_name = "Host".into();
+    host.wb.path = Some(env.path("源报价.xlsx"));
+    host.wb.sheets[0].name = "明细".into();
+    let mut prices = Sheet::new("价格表");
+    prices.set(0, 0, Cell { value: Value::Text("苹果".into()), formula: None });
+    prices.set(0, 1, number(42.5));
+    host.wb.sheets.push(prices);
+    {
+        let sh = host.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("品名".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("单价".into()), formula: None });
+        sh.set(29, 0, Cell { value: Value::Text("苹果".into()), formula: None });
+        sh.set(29, 1, formula("=VLOOKUP(A30,价格表!$A$1:$B$10,2,0)"));
+        sh.hidden_rows.insert_range(1, 28);
+    }
+    sheetcore::formula::recalc_all(&mut host.wb);
+    host.sel = (0, 0);
+    host.sel_end = (sheetcore::sync::MAX_ROWS - 1, sheetcore::sync::MAX_COLS - 1);
+    host.clip_copy(false, &ctx);
+
+    // Tab 1 on host: new shared room workbook joined by a live Guest peer.
+    crate::doc_io::tabs::create_from_template(&mut host, 0);
+    let (host_net, port) = crate::net::host_for_test(1, "Host", "共享新表.xlsx", "pw123");
+    let mut host_peer = Peer::new(1);
+    host_peer.seed_workbook(&host.wb);
+    host_net.seed_snapshot(
+        &host_peer,
+        &host.wb,
+        sheetcore::sync::Cursor {
+            site: 1,
+            name: "Host".into(),
+            color: 1,
+            sheet: 0,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+    host.net = Some(host_net);
+    host.doc.collab.peer = Some(host_peer);
+    host.doc.collab.joined_doc = true;
+    host.undo.begin_host_history(1);
+
+    let mut guest = SheetApp::new_with_context(&ctx, None);
+    guest.workspace.show_start = false;
+    guest.workspace.has_open_workbook = true;
+    guest.app.my_name = "Guest".into();
+    guest.net = Some(
+        crate::net::join(
+            2,
+            "Guest".into(),
+            "共享新表.xlsx".into(),
+            &format!("127.0.0.1:{port}"),
+            "pw123".into(),
+        )
+        .expect("guest join"),
+    );
+    guest.doc.collab.peer = Some(Peer::new(2));
+    guest.doc.collab.in_snapshot = true;
+    guest.undo.set_site(2);
+
+    let poll_pair = |host: &mut SheetApp, guest: &mut SheetApp, timeout_ms: u64, pred: &dyn Fn(&SheetApp, &SheetApp) -> bool| {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            host.poll_net();
+            guest.poll_net();
+            if pred(host, guest) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out; host_status={}, guest_status={}, guest_val={:?}, guest_links={}",
+                host.status,
+                guest.status,
+                guest.wb.sheet(0).value(1, 1),
+                guest.wb.links.len()
+            );
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    };
+    poll_pair(&mut host, &mut guest, 5000, &|_h, g| !g.doc.collab.in_snapshot && g.doc.collab.joined_doc);
+
+    // Host pastes filtered Select-All clip from parked Tab 0 into shared Tab 1.
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.clip_paste(false, None);
+    assert_eq!(host.wb.sheet(0).value(1, 1), Value::Number(42.5));
+    assert_eq!(host.wb.links.len(), 1);
+
+    // Guest must receive BOTH the external link cache and the rewritten formula, evaluating to 42.5 without `#REF!`.
+    poll_pair(&mut host, &mut guest, 5000, &|_h, g| {
+        g.wb.links.len() == 1
+            && g.wb.sheet(0).formula_of(1, 1) == Some("=VLOOKUP(A2,'[1]价格表'!$A$1:$B$10,2,0)")
+            && g.wb.sheet(0).value(1, 1) == Value::Number(42.5)
+    });
+}

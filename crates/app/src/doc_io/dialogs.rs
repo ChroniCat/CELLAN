@@ -605,6 +605,7 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
         if action == 3 {
             c.workspace.prompt_next_dirty_on_exit = false;
             c.workspace.close_confirmed_uids.remove(&uid);
+            c.workspace.batch_close_queue.clear();
             return;
         }
         c.workspace.save_all_before_exit = exiting;

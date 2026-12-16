@@ -410,10 +410,19 @@ impl CoordParticipant {
             return Err(CellShiftConflict::Overflow);
         }
         let rows = tx.axis() == crate::refs::Axis::Row;
+        let last_valid = tx.axis_limit() - 1;
         let overflows = |pos: u32| pos >= tail_start;
         let rect_overflows = |rect: (u32, u32, u32, u32)| {
             let norm = norm_rect(rect);
             overflows(if rows { norm.2 } else { norm.3 })
+        };
+        let rect_axis_span = |rect: (u32, u32, u32, u32)| {
+            let norm = norm_rect(rect);
+            if rows { (norm.0, norm.2) } else { (norm.1, norm.3) }
+        };
+        let full_axis_rect = |rect: (u32, u32, u32, u32)| {
+            let (lo, hi) = rect_axis_span(rect);
+            lo == 0 && hi == last_valid
         };
         let target_name = sheet.name.as_str();
         let target_sid = sheet.identity;
@@ -424,6 +433,7 @@ impl CoordParticipant {
                     sp.source_sheet
                         .as_deref()
                         .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+                        && !full_axis_rect(sp.rect)
                         && rect_overflows(sp.rect)
                 })
             }),
@@ -439,7 +449,9 @@ impl CoordParticipant {
                 let internal_hit = matches!(
                     &src.kind,
                     crate::external::Kind::Internal { sheet: s, rect }
-                        if s.eq_ignore_ascii_case(target_name) && rect_overflows(*rect)
+                        if s.eq_ignore_ascii_case(target_name)
+                            && !full_axis_rect(*rect)
+                            && rect_overflows(*rect)
                 );
                 target_hit || internal_hit
             }),
@@ -447,8 +459,14 @@ impl CoordParticipant {
                 wb.pivots.iter().any(|p| {
                     let is_src = p.source_sheet_id == Some(target_sid)
                         || p.source_sheet.eq_ignore_ascii_case(target_name);
+                    let (src_lo, src_hi) = rect_axis_span(p.spec.source);
+                    // Whole-axis pivot sources (e.g. `$A:$H`) stay whole-axis on insert,
+                    // and edge-pinned sources (e.g. `$A$2:$H$1048576`) stay pinned when
+                    // inserting strictly inside below the header.
+                    let src_range_pinned_ok = src_hi == last_valid
+                        && (src_lo == 0 || tx.map_index(src_lo) == Some(src_lo));
                     let src_hit = is_src
-                        && (rect_overflows(p.spec.source)
+                        && ((!src_range_pinned_ok && overflows(src_hi))
                             || (!rows
                                 && (p.spec.rows.iter().any(|f| overflows(f.col))
                                     || p.spec.cols.iter().any(|f| overflows(f.col))
@@ -495,16 +513,52 @@ impl CoordParticipant {
             overflows(if rows { norm.2 } else { norm.3 })
         };
 
+        let rect_axis_span = |rect: (u32, u32, u32, u32)| {
+            let norm = norm_rect(rect);
+            if rows { (norm.0, norm.2) } else { (norm.1, norm.3) }
+        };
+        let full_axis_rect = |rect: (u32, u32, u32, u32)| {
+            let (lo, hi) = rect_axis_span(rect);
+            lo == 0 && hi == last_valid
+        };
+        let edge_pinned_rect_overflows = |rect: (u32, u32, u32, u32)| {
+            let (lo, hi) = rect_axis_span(rect);
+            if hi == last_valid && (lo == 0 || !overflows(lo)) {
+                false
+            } else {
+                overflows(hi)
+            }
+        };
+
         match self {
             Self::CellsAndStyles => {
                 let cells_hit = sheet
                     .used_bounds()
                     .is_some_and(|b| overflows(if rows { b.2 } else { b.3 }));
-                let styles_hit = sheet.styles.iter_from(rows, tail_start).next().is_some();
+                let styles_hit = sheet.styles.iter_from(rows, tail_start).any(|(k, &sid)| {
+                    let pos = if rows { k.row } else { k.col };
+                    let after_sid = match insert_pre_image(tx, pos) {
+                        Some(src) => {
+                            if rows {
+                                sheet.style_of(src, k.col)
+                            } else {
+                                sheet.style_of(k.row, src)
+                            }
+                        }
+                        None => {
+                            if rows {
+                                sheet.col_styles.get(&k.col).copied().unwrap_or(0)
+                            } else {
+                                sheet.row_styles.get(&k.row).copied().unwrap_or(0)
+                            }
+                        }
+                    };
+                    sid != after_sid
+                });
                 let axis_styles_hit = if rows {
-                    sheet.row_styles.max_index().is_some_and(overflows)
+                    axis_styles_tail_overflows(&sheet.row_styles, tx, tail_start, last_valid)
                 } else {
-                    sheet.col_styles.max_index().is_some_and(overflows)
+                    axis_styles_tail_overflows(&sheet.col_styles, tx, tail_start, last_valid)
                 };
                 cells_hit || styles_hit || axis_styles_hit
             }
@@ -528,28 +582,16 @@ impl CoordParticipant {
                     })
             }
             Self::Merges => sheet.merges.iter().any(|&m| rect_overflows(m)),
-            Self::ConditionalAndValidation => {
-                let rule_overflows = |&(r1, c1, r2, c2): &(u32, u32, u32, u32)| {
-                    let (lo, hi) = if rows {
-                        (r1.min(r2), r1.max(r2))
-                    } else {
-                        (c1.min(c2), c1.max(c2))
-                    };
-                    // Full-axis CF/DV rules stay full-axis and never overflow.
-                    !(lo == 0 && hi == last_valid) && overflows(hi)
-                };
-                sheet
-                    .cf
-                    .blocks
-                    .iter()
-                    .flat_map(|b| &b.ranges)
-                    .any(rule_overflows)
-                    || sheet.dv.iter().flat_map(|d| &d.ranges).any(rule_overflows)
-            }
+            // Excel & WPS never block whole-axis row/column insertion for CF or DV rules:
+            // full-axis rules remain full-axis, and edge-pinned/trailing rules clamp at
+            // `last_valid` (or drop cleanly if shifted completely past the grid limit).
+            Self::ConditionalAndValidation => false,
             Self::Charts => sheet.charts.iter().any(|ch| rect_overflows(ch.anchor)),
             Self::Sparklines => sheet.sparklines.iter().any(|sp| {
                 overflows(if rows { sp.r } else { sp.c })
-                    || (sp.source_sheet.is_none() && rect_overflows(sp.rect))
+                    || (sp.source_sheet.is_none()
+                        && !full_axis_rect(sp.rect)
+                        && rect_overflows(sp.rect))
             }),
             Self::IgnoredErrors => sheet
                 .ignored_errors
@@ -602,7 +644,14 @@ impl CoordParticipant {
                     })
             }
             Self::AutoFilter => sheet.filters().any(|f| {
-                rect_overflows(f.range)
+                let range_hit = if rows {
+                    edge_pinned_rect_overflows(f.range)
+                } else {
+                    let (lo, hi) = rect_axis_span(f.range);
+                    let pinned_ok = hi == last_valid && (lo == 0 || tx.map_index(lo) == Some(lo));
+                    !pinned_ok && overflows(hi)
+                };
+                range_hit
                     || (!rows
                         && (f.allows.keys().any(|&c| overflows(c))
                             || f.criteria.keys().any(|&c| overflows(c))
@@ -616,7 +665,7 @@ impl CoordParticipant {
                 sheet
                     .protected_ranges
                     .iter()
-                    .any(|pr| pr.sqref.iter().any(|&sq| rect_overflows(sq)))
+                    .any(|pr| pr.sqref.iter().any(|&sq| edge_pinned_rect_overflows(sq)))
                     || sheet.scenarios.iter().any(|sc| {
                         sc.cells
                             .iter()
@@ -630,25 +679,18 @@ impl CoordParticipant {
             }
             Self::LayoutAndPage => {
                 let axis_hit = if rows {
-                    sheet.rows.spans().last().is_some_and(|sp| overflows(sp.end))
-                        || sheet
-                            .hidden_rows
-                            .intervals()
-                            .last()
-                            .is_some_and(|&(_, hi)| overflows(hi))
-                        || sheet
-                            .hidden_rows_user
-                            .intervals()
-                            .last()
-                            .is_some_and(|&(_, hi)| overflows(hi))
+                    axis_sizes_tail_overflows(&sheet.rows, tx, tail_start, last_valid)
+                        || hidden_tail_overflows(&sheet.hidden_rows, tx, tail_start, last_valid)
+                        || hidden_tail_overflows(
+                            &sheet.hidden_rows_user,
+                            tx,
+                            tail_start,
+                            last_valid,
+                        )
                         || sheet.row_levels.keys().any(|&r| overflows(r))
                 } else {
-                    sheet.cols.spans().last().is_some_and(|sp| overflows(sp.end))
-                        || sheet
-                            .hidden_cols
-                            .intervals()
-                            .last()
-                            .is_some_and(|&(_, hi)| overflows(hi))
+                    axis_sizes_tail_overflows(&sheet.cols, tx, tail_start, last_valid)
+                        || hidden_tail_overflows(&sheet.hidden_cols, tx, tail_start, last_valid)
                         || sheet.col_levels.keys().any(|&c| overflows(c))
                 };
                 let freeze_hit = sheet.freeze.is_some_and(|(fr, fc)| {
@@ -677,7 +719,7 @@ impl CoordParticipant {
                         };
                         overflows(a) || overflows(b)
                     });
-                let page_hit = sheet.page.print_area.is_some_and(rect_overflows)
+                let page_hit = sheet.page.print_area.is_some_and(edge_pinned_rect_overflows)
                     || if rows {
                         sheet
                             .page
@@ -1167,6 +1209,122 @@ fn insert_tail_start(tx: &CoordTransform) -> Option<u32> {
         }
         _ => None,
     }
+}
+
+/// Return the smallest pre-image coordinate for `[tail_start, limit)` when NO
+/// newly inserted blank lands inside `[tail_start, limit)`.
+fn uniform_tail_pre_start(tx: &CoordTransform, tail_start: u32) -> Option<u32> {
+    match tx {
+        CoordTransform::AxisShift {
+            at,
+            n,
+            delete: false,
+            band: None,
+            ..
+        } => {
+            if u64::from(*at) + u64::from(*n) <= u64::from(tail_start) {
+                tail_start.checked_sub(*n)
+            } else {
+                None
+            }
+        }
+        CoordTransform::MultiInsert { positions, .. } => {
+            let last_p = *positions.last()?;
+            let k = u32::try_from(positions.len()).ok()?;
+            let last_inserted = u64::from(last_p) + u64::from(k - 1);
+            if last_inserted < u64::from(tail_start) {
+                tail_start.checked_sub(k)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Inverse of `tx.map_index` for non-deleting whole-axis inserts: returns
+/// `Some(src)` iff `tx.map_index(src) == Some(pos)`, or `None` if `pos` is a
+/// newly inserted blank slot.
+fn insert_pre_image(tx: &CoordTransform, pos: u32) -> Option<u32> {
+    match tx {
+        CoordTransform::AxisShift {
+            at,
+            n,
+            delete: false,
+            band: None,
+            ..
+        } => {
+            if pos < *at {
+                Some(pos)
+            } else if u64::from(pos) >= u64::from(*at) + u64::from(*n) {
+                Some(pos - *n)
+            } else {
+                None
+            }
+        }
+        CoordTransform::MultiInsert { positions, .. } => {
+            let (mut lo, mut hi) = (0u32, pos);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let mapped = u64::from(mid) + positions.partition_point(|&p| p <= mid) as u64;
+                if mapped < u64::from(pos) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            (tx.map_index(lo) == Some(pos)).then_some(lo)
+        }
+        _ => None,
+    }
+}
+
+fn axis_styles_tail_overflows(
+    styles: &crate::layout::AxisStyles,
+    tx: &CoordTransform,
+    tail_start: u32,
+    last_valid: u32,
+) -> bool {
+    let Some(last) = styles.spans().last() else {
+        return false;
+    };
+    if last.end < tail_start {
+        return false;
+    }
+    !(last.end == last_valid
+        && uniform_tail_pre_start(tx, tail_start).is_some_and(|pre| last.start <= pre))
+}
+
+fn axis_sizes_tail_overflows(
+    axis: &crate::layout::Axis,
+    tx: &CoordTransform,
+    tail_start: u32,
+    last_valid: u32,
+) -> bool {
+    let Some(last) = axis.spans().last() else {
+        return false;
+    };
+    if last.end < tail_start {
+        return false;
+    }
+    !(last.end == last_valid
+        && uniform_tail_pre_start(tx, tail_start).is_some_and(|pre| last.start <= pre))
+}
+
+fn hidden_tail_overflows(
+    hidden: &crate::layout::HiddenIndices,
+    tx: &CoordTransform,
+    tail_start: u32,
+    last_valid: u32,
+) -> bool {
+    let Some(&(lo, hi)) = hidden.intervals().last() else {
+        return false;
+    };
+    if hi < tail_start {
+        return false;
+    }
+    !(hi == last_valid
+        && uniform_tail_pre_start(tx, tail_start).is_some_and(|pre| lo <= pre))
 }
 
 fn preflight_merges_for_shift(sheet: &Sheet, op: &CellShift) -> Result<(), CellShiftConflict> {

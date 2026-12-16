@@ -30,6 +30,21 @@ const EXIT_RETRY_INTERVAL_MS: u32 = 30;
 pub(crate) const MAX_EXIT_PERSIST_OCCUPIED_CELLS: usize = 50_000;
 const MAX_EXIT_PERSIST_TEXT_AREA: u64 = 100_000;
 
+/// Lightweight source-workbook metadata captured at copy time so cross-workbook pastes
+/// and delayed XMLSS exports can qualify local sheet references and remap existing external
+/// workbook links without pinning uncopied sheets or slabs.
+#[derive(Clone, Debug, Default)]
+pub struct CrossBookSourceMeta {
+    pub path: Option<std::path::PathBuf>,
+    pub draft_title: Option<String>,
+    pub title: String,
+    pub sheets: Vec<String>,
+    pub defined_names: Vec<(String, Option<usize>, String)>,
+    pub links: Vec<sheetcore::xlinks::ExternalBook>,
+    pub link_tab_uids: Vec<(usize, u64)>,
+    pub link_resolved: Vec<(usize, std::path::PathBuf)>,
+}
+
 struct RawSnapshot {
     source: sheetcore::Sheet,
     styles: sheetcore::style::StyleTable,
@@ -43,6 +58,7 @@ pub struct Range {
     visible_rows: Option<Vec<u32>>,
     source_used_bounds: Option<(u32, u32, u32, u32)>,
     source_has_formulas: bool,
+    source_meta: CrossBookSourceMeta,
     cells: OnceLock<Matrix>,
 }
 
@@ -212,6 +228,16 @@ impl Range {
         let source = wb.sheet(si);
         let source_used_bounds = source.used_bounds();
         let source_has_formulas = source.has_formulas();
+        let source_meta = CrossBookSourceMeta {
+            path: wb.path.clone(),
+            draft_title: wb.draft_title.clone(),
+            title: wb.title(),
+            sheets: wb.sheets.iter().map(|s| s.name.clone()).collect(),
+            defined_names: wb.names.clone(),
+            links: wb.links.clone(),
+            link_tab_uids: Vec::new(),
+            link_resolved: Vec::new(),
+        };
         let raw = RawSnapshot {
             source: source.clipboard_snapshot(),
             styles: wb.styles.clone(),
@@ -224,8 +250,24 @@ impl Range {
             visible_rows,
             source_used_bounds,
             source_has_formulas,
+            source_meta,
             cells: Default::default(),
         }
+    }
+
+    /// Attach open-tab / resolved-path bindings for the source workbook's existing external links.
+    pub fn with_link_bindings(
+        mut self,
+        tab_uids: Vec<(usize, u64)>,
+        resolved: Vec<(usize, std::path::PathBuf)>,
+    ) -> Self {
+        self.source_meta.link_tab_uids = tab_uids;
+        self.source_meta.link_resolved = resolved;
+        self
+    }
+
+    pub fn source_meta(&self) -> &CrossBookSourceMeta {
+        &self.source_meta
     }
 
     pub fn is_filtered(&self) -> bool {
@@ -259,6 +301,9 @@ impl Range {
                 cropped_clipboard_sheet(raw.source, self.rect, self.visible_rows.as_deref());
             book.styles = raw.styles;
             book.date_system = raw.date_system;
+            book.path = self.source_meta.path.clone();
+            book.draft_title = self.source_meta.draft_title.clone();
+            book.links = self.source_meta.links.clone();
             book
         })
     }

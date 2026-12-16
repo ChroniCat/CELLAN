@@ -2075,23 +2075,37 @@ impl SheetApp {
             sheetcore::model::Value::Empty
         };
         let sheet_protected = self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p| p.sheet);
+        let rich_edit_mode = self.dialogs.format.rich_edit_mode;
+        if rich_edit_mode {
+            self.dialogs.format.fmt_tab = 2;
+        }
+        let win_title = if rich_edit_mode {
+            tr("设置单元格格式（所选文字字体）", "Format Cells (Selected Text Font)")
+        } else {
+            tr("设置单元格格式", "Format Cells")
+        };
 
-        ui_kit::window(ctx, tr("设置单元格格式", "Format Cells"), 660.0)
+        ui_kit::window(ctx, win_title, 660.0)
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, -12.0])
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                let fmt_tabs = [
-                    tr("数字", "Number"),
-                    tr("对齐", "Alignment"),
-                    tr("字体", "Font"),
-                    tr("边框", "Border"),
-                    tr("填充 / 图案", "Fill / Pattern"),
-                    tr("保护", "Protection"),
-                ];
-                ui_kit::dialog_tabs(ui, &mut self.dialogs.format.fmt_tab, &fmt_tabs);
+                if rich_edit_mode {
+                    let mut font_only_tab = 0u8;
+                    ui_kit::dialog_tabs(ui, &mut font_only_tab, &[tr("字体", "Font")]);
+                } else {
+                    let fmt_tabs = [
+                        tr("数字", "Number"),
+                        tr("对齐", "Alignment"),
+                        tr("字体", "Font"),
+                        tr("边框", "Border"),
+                        tr("填充 / 图案", "Fill / Pattern"),
+                        tr("保护", "Protection"),
+                    ];
+                    ui_kit::dialog_tabs(ui, &mut self.dialogs.format.fmt_tab, &fmt_tabs);
+                }
 
                 let tab = self.dialogs.format.fmt_tab;
                 let category = if tab == 0 { self.dialogs.format.fmt_num_cat } else { 0 };
@@ -4044,9 +4058,16 @@ impl SheetApp {
             });
 
         if apply {
-            self.apply_format_dialog();
+            if rich_edit_mode {
+                self.apply_inline_format_font_dialog();
+            } else {
+                self.apply_format_dialog();
+            }
         } else if cancel || !open {
             self.cancel_format_dialog();
+            if rich_edit_mode {
+                self.restore_editor_focus_after_popup();
+            }
         }
     }
 

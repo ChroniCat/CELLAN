@@ -288,7 +288,7 @@ fn is_dark_charcoal_rgb(rgb: [u8; 3]) -> bool {
 }
 
 #[inline]
-pub(super) fn resolve_cell_text_color(
+pub(crate) fn resolve_cell_text_color(
     base_color: [u8; 3],
     is_link: bool,
     explicit_color: bool,
@@ -1544,15 +1544,30 @@ impl SheetApp {
                     job.halign = job_halign;
                     job.wrap.max_width = if multiline { max_w } else { f32::INFINITY };
                     for run in runs {
+                        let plain = run.is_plain();
+                        let eff_va = if plain { st.vert_align } else { run.vert_align };
                         let base_rsz = (run.size.unwrap_or(st.size) * 4.0 / 3.0 * rc.paint_scale * rc.font_zoom).max(5.0);
-                        let rsz = if run.vert_align != 0 {
+                        let rsz = if eff_va != 0 {
                             (base_rsz * 0.70).max(5.0)
                         } else {
                             base_rsz
                         };
-                        let run_name = run.font.as_deref().unwrap_or(font_name);
-                        let rb = run.bold || st.bold;
-                        let ri = run.italic || italic;
+                        let run_name = run.font.as_deref().filter(|f| !f.is_empty()).unwrap_or(font_name);
+                        let rb = (if plain { st.bold } else { run.bold })
+                            || cf_bold
+                            || table_header
+                            || pivot_vis.is_some_and(|pv| pv.bold);
+                        let ri = (if plain { st.italic } else { run.italic }) || cf_italic;
+                        let ru = if plain {
+                            st.underline && !st.accounting_underline
+                        } else {
+                            run.underline
+                        };
+                        let rstrike = if plain {
+                            st.strikethrough
+                        } else {
+                            run.strikethrough
+                        };
                         let (rfam, rfsz, _) = if rb { bold_font(run_name, rsz) } else { (cell_family(run_name), rsz, false) };
                         let rc_col = run
                             .color
@@ -1567,17 +1582,17 @@ impl SheetApp {
                                 font_id: FontId::new(rfsz, rfam),
                                 color: rc_col,
                                 italics: ri,
-                                underline: if run.underline {
+                                underline: if ru {
                                     Stroke::new(1.0_f32, rc_col)
                                 } else {
                                     Stroke::NONE
                                 },
-                                strikethrough: if run.strikethrough {
+                                strikethrough: if rstrike {
                                     Stroke::new(1.0_f32, rc_col)
                                 } else {
                                     Stroke::NONE
                                 },
-                                valign: match run.vert_align {
+                                valign: match eff_va {
                                     1 => egui::Align::TOP,
                                     2 => egui::Align::BOTTOM,
                                     _ => egui::Align::Center,
@@ -1607,10 +1622,8 @@ impl SheetApp {
                         let c_y = h_rect * 0.5 - gh * 0.5;
                         if multiline { c_y.max(2.0) } else { c_y }
                     };
-                    let fits = underline_code == 0
-                        && !st.strikethrough
-                        && fit_bounds
-                            .contains_rect(galley.mesh_bounds.translate(egui::vec2(x, y)));
+                    let fits = fit_bounds
+                        .contains_rect(galley.mesh_bounds.translate(egui::vec2(x, y)));
                     let spill_lr = if !multiline && !fits && rc.text_spill {
                         depends_on_row_neighbors = true;
                         Self::compute_spill_lr(sh, caches, r, c, align, zoom_scale)
@@ -1623,8 +1636,8 @@ impl SheetApp {
                         color,
                         fits,
                         spill_lr,
-                        underline: underline_code,
-                        strikethrough: st.strikethrough,
+                        underline: 0,
+                        strikethrough: false,
                         multiline,
                     }
                 } else if let Some((left_txt, rep_ch, right_txt)) = acct_split {

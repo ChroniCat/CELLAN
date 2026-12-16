@@ -4,7 +4,7 @@
 use super::*;
 use crate::test_env::TestEnv;
 use ruff_python_ast::{Expr, Stmt};
-use std::cell::RefCell;
+use crate::ai_runtime::{protocol::AgentItem, provider::eval_meter};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -18,6 +18,14 @@ use std::time::{Duration, Instant};
 pub(super) struct Request {
     tokens: Option<u64>,
     request_bytes: usize,
+    response_bytes: usize,
+    provider_ms: u128,
+    first_delta_ms: Option<u128>,
+    input_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    retry: bool,
+    compaction: bool,
     tool_results: usize,
     repair: Option<&'static str>,
     proof: Option<JsonValue>,
@@ -26,126 +34,123 @@ pub(super) struct Request {
 }
 type Meter = Arc<Mutex<Vec<Request>>>;
 
-// Only requests launched with this case's temporary config are metered.
-// Each HTTP stream has a dedicated thread. Ignore usage from unrelated
-// protocol tests and late events from cancelled cases.
-#[allow(dead_code)]
-static ACTIVE: Mutex<Option<(String, Meter)>> = Mutex::new(None);
 static SEQ: AtomicUsize = AtomicUsize::new(0);
-thread_local! {
-    #[allow(dead_code)]
-    static CURRENT: RefCell<Option<(Meter, usize)>> = const { RefCell::new(None) };
-}
 
-// Observe canonical tool messages before a text-only provider folds them into
-// an assistant execution record. HTTP byte counts still use the final body.
-pub(super) fn observations(messages: &[JsonValue]) -> Request {
-    let mut sample = Request::default();
-    if let Some(text) = messages
-        .last()
-        .filter(|m| m["role"] == "user")
-        .and_then(|m| m["content"].as_str())
-        .filter(|t| t.starts_with("[程序提示] 上一轮工具调用解析失败"))
+fn repair_category(text: &str) -> Option<&'static str> {
+    if !text.starts_with("[工具调用格式纠偏]")
+        && !text.starts_with("[程序提示] 上一轮工具调用解析失败")
     {
-        sample.repair = Some(if text.contains("单独提交") {
-            "batch"
-        } else if text.contains("本轮任务不符") {
-            "unexpected_operation"
-        } else if text.contains("folder") || text.contains("表头") || text.contains("来源") {
-            "sources"
-        } else if text.contains("report") {
-            "report"
-        } else {
-            "invalid_call"
-        });
+        return None;
     }
-    let is_env_ctx = |m: &JsonValue| {
-        m["role"] == "user"
-            && m["content"]
-                .as_str()
-                .is_some_and(|t| t.trim_start().starts_with("<environment_context>"))
-    };
-    {
-        for msg in messages
-            .iter()
-            .rev()
-            .skip_while(|m| is_env_ctx(m))
-            .take_while(|m| m["role"] == "tool")
-        {
-            sample.tool_results += 1;
-            let Some(data) = msg["content"]
-                .as_str()
-                .and_then(|s| serde_json::from_str::<JsonValue>(s).ok())
-            else {
-                continue;
-            };
-            if data["ok"] == false {
-                sample.tool_error = true;
-                sample.error_code = data["error_code"]
-                    .as_str()
-                    .filter(|s| {
-                        s.len() <= 64 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-                    })
-                    .map(str::to_owned);
-            }
-            if sample.proof.is_none() {
-                sample.proof = data
-                    .get("ledger_check")
-                    .or_else(|| data.get("combine_check"))
-                    .cloned();
-            }
-        }
-    }
-    sample
-}
-
-#[allow(dead_code)]
-pub(super) fn meter_request(cfg: &AiConfig, mut body: JsonValue, mut sample: Request) -> JsonValue {
-    CURRENT.set(None);
-    let active = ACTIVE.lock().unwrap();
-    let Some((_, meter)) = active.as_ref().filter(|(id, _)| *id == cfg.provider_id) else {
-        return body;
-    };
-    if std::env::var("CELLAN_EVAL_OMIT_USAGE").as_deref() != Ok("1")
-        || cfg.model == "offline-replay"
-    {
-        body["stream_options"] = json!({"include_usage":true});
-    }
-    sample.request_bytes = serde_json::to_vec(&body).expect("serialize request").len();
-    let mut requests = meter.lock().unwrap();
-    CURRENT.set(Some((meter.clone(), requests.len())));
-    requests.push(sample);
-    body
-}
-
-// A provider may send usage in a separate network read after finish_reason.
-// Only metered test streams requesting usage should wait for this trailer.
-#[allow(dead_code)]
-pub(super) fn awaiting_usage() -> bool {
-    CURRENT.with_borrow(|slot| {
-        slot.as_ref().is_some_and(|(meter, index)| {
-            std::env::var("CELLAN_EVAL_OMIT_USAGE").as_deref() != Ok("1")
-                && meter.lock().unwrap()[*index].tokens.is_none()
-        })
+    Some(if text.contains("单独提交") {
+        "batch"
+    } else if text.contains("本轮任务不符") {
+        "unexpected_operation"
+    } else if text.contains("folder") || text.contains("表头") || text.contains("来源") {
+        "sources"
+    } else if text.contains("report") {
+        "report"
+    } else {
+        "invalid_call"
     })
 }
 
-#[allow(dead_code)]
-pub(super) fn meter_response(frame: &JsonValue) {
-    let Some(usage) = frame.get("usage") else {
-        return;
-    };
-    if let Some(total) = usage["total_tokens"].as_u64().or_else(|| {
-        usage["prompt_tokens"]
-            .as_u64()?
-            .checked_add(usage["completion_tokens"].as_u64()?)
-    }) {
-        CURRENT.with_borrow(|slot| {
-            if let Some((meter, index)) = slot {
-                meter.lock().unwrap()[*index].tokens = Some(total);
-            }
-        });
+impl Request {
+    fn observe_result(&mut self, ok: bool, data: &JsonValue) {
+        self.tool_results += 1;
+        if !ok || data["ok"] == false {
+            self.tool_error = true;
+            self.error_code = data["error_code"]
+                .as_str()
+                .filter(|s| {
+                    s.len() <= 64 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                })
+                .map(str::to_owned);
+        }
+        if self.proof.is_none() {
+            self.proof = data
+                .get("ledger_check")
+                .or_else(|| data.get("combine_check"))
+                .cloned();
+        }
     }
+
+    fn from_attempt(
+        attempt: eval_meter::Sample,
+        items: &[AgentItem],
+        seen: &mut std::collections::HashSet<u64>,
+    ) -> Self {
+        let mut sample = Self {
+            tokens: attempt.usage.map(|u| u.total_tokens),
+            input_tokens: attempt.usage.map(|u| u.input_tokens),
+            cached_input_tokens: attempt.usage.map(|u| u.cached_input_tokens),
+            output_tokens: attempt.usage.map(|u| u.output_tokens),
+            request_bytes: attempt.request_bytes,
+            response_bytes: attempt.response_bytes,
+            provider_ms: attempt.elapsed_ms,
+            first_delta_ms: attempt.first_delta_ms,
+            retry: attempt.retry,
+            compaction: attempt.compaction,
+            ..Self::default()
+        };
+        // A repair-only round can append an environment item without an
+        // assistant message. Each tool result still belongs to one request.
+        for item in items.iter().rev() {
+            match item {
+                AgentItem::EnvironmentContext { id, content, .. } => {
+                    if let Some(category) = repair_category(content)
+                        && seen.insert(*id)
+                    {
+                        sample.repair = Some(category);
+                    }
+                }
+                AgentItem::ToolOutput { id, ok, output, .. } => {
+                    if seen.insert(*id) {
+                        sample.observe_result(*ok, output);
+                    }
+                }
+                _ => break,
+            }
+        }
+        sample
+    }
+
+    fn metrics(&self) -> JsonValue {
+        json!({
+            "request_bytes":self.request_bytes, "response_bytes":self.response_bytes,
+            "elapsed_ms":self.provider_ms, "first_delta_ms":self.first_delta_ms,
+            "input_tokens":self.input_tokens, "cached_input_tokens":self.cached_input_tokens,
+            "output_tokens":self.output_tokens, "tokens":self.tokens,
+            "retry":self.retry, "compaction":self.compaction,
+            "tool_results":self.tool_results, "tool_error":self.tool_error,
+            "repair":self.repair,
+        })
+    }
+}
+
+// Independent loopback check using the actual request received by the server.
+fn observations(messages: &[JsonValue]) -> Request {
+    let mut sample = Request::default();
+    for msg in messages.iter().rev() {
+        if msg["role"] == "user"
+            && let Some(text) = msg["content"].as_str()
+        {
+            if text.trim_start().starts_with("<environment_context>") {
+                continue;
+            }
+            sample.repair = repair_category(text);
+            break;
+        }
+        if msg["role"] != "tool" {
+            break;
+        }
+        let output = msg["content"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<JsonValue>(s).ok())
+            .unwrap_or_default();
+        sample.observe_result(true, &output);
+    }
+    sample
 }
 
 fn total_tokens(samples: &[Request]) -> Option<u64> {
@@ -424,78 +429,6 @@ fn score(
 }
 
 #[cfg(test)]
-fn collect_live_rollout_requests(app: &SheetApp) -> Vec<Request> {
-    use crate::ai_runtime::{
-        protocol::{AgentItem, RolloutPayload},
-        rollout::RolloutRecorder,
-    };
-    let mut requests = Vec::new();
-    let Some(path) = app.list_ai_rollouts().into_iter().next() else {
-        return requests;
-    };
-    let Ok(records) = RolloutRecorder::load_session(&path) else {
-        return requests;
-    };
-    let mut current_tool_count = 0usize;
-    let mut current_err = false;
-    let mut current_code = None;
-    let mut current_proof = None;
-    for rec in records {
-        if let RolloutPayload::Item(item) = rec.payload {
-            match item {
-                AgentItem::ToolOutput { output, ok, .. } => {
-                    current_tool_count += 1;
-                    if !ok || output["ok"] == false {
-                        current_err = true;
-                        current_code = output["error_code"]
-                            .as_str()
-                            .map(str::to_owned);
-                    }
-                    if current_proof.is_none() {
-                        current_proof = output
-                            .get("ledger_check")
-                            .or_else(|| output.get("combine_check"))
-                            .cloned();
-                    }
-                }
-                AgentItem::AssistantMessage { .. } => {
-                    requests.push(Request {
-                        tokens: None,
-                        request_bytes: 0,
-                        tool_results: current_tool_count,
-                        repair: None,
-                        proof: current_proof.take(),
-                        tool_error: current_err,
-                        error_code: current_code.take(),
-                    });
-                    current_tool_count = 0;
-                    current_err = false;
-                }
-                _ => {}
-            }
-        }
-    }
-    if current_tool_count > 0 || current_proof.is_some() {
-        requests.push(Request {
-            tokens: None,
-            request_bytes: 0,
-            tool_results: current_tool_count,
-            repair: None,
-            proof: current_proof,
-            tool_error: current_err,
-            error_code: current_code,
-        });
-    }
-    if app.ai.token_usage.total_tokens > 0 && !requests.is_empty() {
-        requests[0].tokens = Some(app.ai.token_usage.total_tokens);
-        for req in requests.iter_mut().skip(1) {
-            req.tokens = Some(0);
-        }
-    }
-    requests
-}
-
-#[cfg(test)]
 fn evaluate(q: Question, live: Option<&AiConfig>) -> JsonValue {
     let env = TestEnv::new("model-eval");
     let ctx = egui::Context::default();
@@ -528,10 +461,15 @@ fn evaluate(q: Question, live: Option<&AiConfig>) -> JsonValue {
     app.ai.cfg.provider_id = id.clone();
     app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
     app.ai.cfg.confirm_blank_writes = true;
-    if live.is_some() {
-        app.ai.cfg.enable_rollout = true;
-    }
+    app.ai.cfg.enable_rollout = false;
     let meter = Meter::default();
+    let replay_checks = Meter::default();
+    let requests = Arc::clone(&meter);
+    let seen = Mutex::new(std::collections::HashSet::new());
+    let _subscription = eval_meter::subscribe(id, Arc::new(move |attempt, items| {
+        let sample = Request::from_attempt(attempt, items, &mut seen.lock().unwrap());
+        requests.lock().unwrap().push(sample);
+    }));
     let timeout = Duration::from_secs(if live.is_some() { 180 } else { 30 });
     let started = Instant::now();
     app.start_ai_prompt(q.prompt().into());
@@ -565,7 +503,7 @@ fn evaluate(q: Question, live: Option<&AiConfig>) -> JsonValue {
         if let Some(listener) = &listener {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    if replay(stream, q, index, &meter).is_err() {
+                    if replay(stream, q, index, &replay_checks).is_err() {
                         failure = Some("invalid_local_request");
                         break;
                     }
@@ -584,11 +522,16 @@ fn evaluate(q: Question, live: Option<&AiConfig>) -> JsonValue {
     if failure.is_some() {
         app.stop_ai_generation()
     }
-    let requests = if live.is_some() && meter.lock().unwrap().is_empty() {
-        collect_live_rollout_requests(&app)
-    } else {
-        std::mem::take(&mut *meter.lock().unwrap())
-    };
+    let requests = std::mem::take(&mut *meter.lock().unwrap());
+    if live.is_none() && failure.is_none() {
+        let received = replay_checks.lock().unwrap();
+        assert_eq!(requests.len(), received.len(), "wire request count");
+        for (sent, received) in requests.iter().zip(received.iter()) {
+            assert_eq!(sent.request_bytes, received.request_bytes, "HTTP body length");
+            assert_eq!(sent.tokens, received.tokens, "delayed usage trailer");
+            assert_eq!(sent.tool_results, received.tool_results, "tool result count");
+        }
+    }
     if live.is_none()
         && failure.is_none()
         && let Some(expected_tokens) = total_tokens(&requests)
@@ -613,6 +556,11 @@ fn evaluate(q: Question, live: Option<&AiConfig>) -> JsonValue {
         "model_calls":requests.len(),"tokens":total_tokens(&requests),"elapsed_ms":elapsed_ms,
         "tool_results":requests.iter().map(|r|r.tool_results).sum::<usize>(),
         "request_bytes":requests.iter().map(|r|r.request_bytes).sum::<usize>(),
+        "response_bytes":requests.iter().map(|r|r.response_bytes).sum::<usize>(),
+        "provider_ms":requests.iter().map(|r|r.provider_ms).sum::<u128>(),
+        "transport_retries":requests.iter().filter(|r|r.retry).count(),
+        "compaction_requests":requests.iter().filter(|r|r.compaction).count(),
+        "attempts":requests.iter().map(Request::metrics).collect::<Vec<_>>(),
         "planning_retries":requests.iter().filter_map(|r|r.repair).collect::<Vec<_>>(),
         "approved_scripts":approvals,"rounds_with_tool_errors":requests.iter().filter(|r|r.tool_error).count(),
         "tool_error_codes":requests.iter().filter_map(|r|r.error_code.as_ref()).collect::<Vec<_>>(),
@@ -655,6 +603,8 @@ fn run_suite(live: Option<&AiConfig>) {
         "mode":mode, "selected_cases":questions.iter().map(|q|q.id()).collect::<Vec<_>>(),
         "comparison":baseline.map(|old|old.compare(&samples)),
         "request_bytes":sum("request_bytes"),"tool_results":sum("tool_results"),
+        "response_bytes":sum("response_bytes"),"provider_ms":sum("provider_ms"),
+        "transport_retries":sum("transport_retries"),"compaction_requests":sum("compaction_requests"),
         "approved_scripts":sum("approved_scripts"),
         "token_source":if live.is_some(){"provider_usage_or_null"}else{"synthetic_usage"},
         "cases":samples.len(),"passed":passed,"failed":samples.len()-passed,
@@ -676,6 +626,50 @@ fn run_suite(live: Option<&AiConfig>) {
             );
         }
     }
+}
+
+#[test]
+fn model_eval_wire_meter_counts_tool_only_repair_rounds_and_missing_usage() {
+    let result = evaluate(Question::Remap, None);
+    assert_eq!(result["passed"], true, "{result}");
+    let calls = result["attempts"].as_array().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(result["tokens"], 90);
+    assert_eq!(result["tool_results"], 2);
+    assert_eq!(calls[1]["tool_error"], true);
+    assert_eq!(calls[2]["tool_error"], false);
+    for call in calls {
+        assert!(call["request_bytes"].as_u64().unwrap() > 0);
+        assert!(call["response_bytes"].as_u64().unwrap() > 0);
+        assert!(call["first_delta_ms"].as_u64().unwrap() <= call["elapsed_ms"].as_u64().unwrap());
+        assert_eq!(call["tokens"], 30);
+        assert_eq!(call["input_tokens"], 25);
+        assert_eq!(call["output_tokens"], 5);
+        assert_eq!(call["retry"], false);
+        assert_eq!(call["compaction"], false);
+    }
+
+    let items = [AgentItem::EnvironmentContext {
+        id: 42,
+        turn_id: 1,
+        content: "[工具调用格式纠偏] 上一轮工具调用解析失败：缺少表头".into(),
+        revision: None,
+    }];
+    let sample = || eval_meter::Sample {
+        request_bytes: 200,
+        response_bytes: 111,
+        elapsed_ms: 9,
+        first_delta_ms: Some(3),
+        compaction: false,
+        retry: false,
+        usage: None,
+    };
+    let mut seen = std::collections::HashSet::new();
+    let first = Request::from_attempt(sample(), &items, &mut seen);
+    let next = Request::from_attempt(sample(), &items, &mut seen);
+    assert_eq!(first.repair, Some("sources"));
+    assert_eq!(next.repair, None);
+    assert_eq!(total_tokens(&[first, next]), None);
 }
 
 #[test]

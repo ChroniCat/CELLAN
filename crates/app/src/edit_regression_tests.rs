@@ -4453,18 +4453,62 @@ fn ctx_head_menu_hides_and_unhides_rows_and_cols() {
 #[test]
 fn ctx_head_menu_rows_are_excel_like() {
     let rows = ctx_head_rows(true);
-    let labels: Vec<&str> = rows.iter().filter(|r| !r.is_sep() && !r.strip).map(|r| r.label.as_ref()).collect();
+    let labels: Vec<&str> = rows
+        .iter()
+        .filter(|r| !r.is_sep() && !r.strip && r.stat_strip.is_none())
+        .map(|r| r.label.as_ref())
+        .collect();
     assert_eq!(
         labels,
         [
-            "剪切", "复制", "粘贴", "选择性粘贴…", "插入", "删除", "清除内容",
-            "列宽…", "最适合的列宽", "隐藏", "取消隐藏", "设置单元格格式…"
+            "剪切",
+            "复制",
+            "粘贴",
+            "选择性粘贴…",
+            "在左侧插入",
+            "在右侧插入",
+            "删除",
+            "清除内容",
+            "列统计",
+            "排序",
+            "筛选",
+            "列宽…",
+            "最适合的列宽",
+            "隐藏",
+            "取消隐藏",
+            "冻结至 A 列",
+            "组合列",
+            "设置单元格格式…"
         ]
     );
-    // 列标用「列宽…/最适合的列宽」，行号用「行高…/最适合的行高」
+    // 列标用「列宽…/最适合的列宽/列统计/在左侧插入/在右侧插入」，行号用「行高…/最适合的行高/行统计/在上方插入/在下方插入」
     let head_rows = ctx_head_rows(false);
-    let row_labels: Vec<&str> = head_rows.iter().map(|r| r.label.as_ref()).collect();
-    assert!(row_labels.contains(&"行高…") && row_labels.contains(&"最适合的行高") && !row_labels.contains(&"列宽…"));
+    let row_labels: Vec<&str> = head_rows
+        .iter()
+        .filter(|r| !r.is_sep() && !r.strip && r.stat_strip.is_none())
+        .map(|r| r.label.as_ref())
+        .collect();
+    assert_eq!(
+        row_labels,
+        [
+            "剪切",
+            "复制",
+            "粘贴",
+            "选择性粘贴…",
+            "在上方插入",
+            "在下方插入",
+            "删除",
+            "清除内容",
+            "行统计",
+            "行高…",
+            "最适合的行高",
+            "隐藏",
+            "取消隐藏",
+            "冻结至第 1 行",
+            "组合行",
+            "设置单元格格式…"
+        ]
+    );
 }
 
 #[test]
@@ -22835,4 +22879,1096 @@ fn formula_bar_qualified_coordinate_pick_keeps_one_sheet_prefix() {
         assert_eq!(app.wb.sheet(0).formula_of(7, 4), Some(original));
         assert_eq!(app.wb.sheet(0).value(7, 4), Value::Number(2.0));
     }
+}
+
+#[test]
+fn ctx_head_wps_directional_insert_and_multi_selection_ops() {
+    let _env = crate::test_env::TestEnv::new("ctx-head-wps-dir-multi");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    for r in 0..8u32 {
+        app.wb.sheet_mut(0).set(r, 0, text(&format!("R{r}")));
+        app.wb.sheet_mut(0).set(r, 1, number((r + 1) as f64 * 10.0));
+    }
+    app.wb.sheet_mut(0).set(0, 3, text("C3"));
+    app.wb.sheet_mut(0).set(0, 5, text("C5"));
+    ui_frame(&mut app, &ctx, vec![]);
+
+    let open_head = |app: &mut SheetApp, ctx: &egui::Context, kind: CtxKind, idx: usize| {
+        app.interaction.ctx_menu = Some(CtxMenuState {
+            pos: egui::pos2(80.0, 60.0),
+            frame: ctx.cumulative_pass_nr(),
+            sub: None,
+            kind,
+            idx,
+            key: 0,
+            sub_key: 0,
+        });
+        ui_frame(app, ctx, vec![]);
+        ui_frame(app, ctx, vec![]);
+    };
+
+    // 1) 行号右键「在下方插入」行内数量框输入 3 + Enter，并 1 步撤销/重做
+    app.sel = (1, 0);
+    app.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    open_head(&mut app, &ctx, CtxKind::Rows, 1);
+    let head_rows = app.head_ctx_menu_rows_at(false, 1);
+    let below_idx = head_rows
+        .iter()
+        .position(|r| r.act == Some(CtxAct::InsertRowsBelow))
+        .expect("行号右键应包含「在下方插入」");
+    let menu_rect = app.interaction.ctx_rects[0];
+    let below_y = ctx_row_top(&head_rows, below_idx, menu_rect.top() + 4.0) + CTX_ROW_H * 0.5;
+    click(&mut app, &ctx, egui::pos2(menu_rect.right() - 50.0, below_y));
+    assert!(app.interaction.ctx_menu.is_some());
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("3".into())]);
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.interaction.ctx_menu.is_none());
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("R1".into()));
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Text("R2".into()));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Text("R2".into()));
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Text("R2".into()));
+    app.do_undo(false);
+
+    // 2) 列标右键「在右侧插入」行内数量框输入 2 + Enter，并 1 步撤销
+    app.sel = (0, 1);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 1);
+    open_head(&mut app, &ctx, CtxKind::Cols, 1);
+    let col_rows = app.head_ctx_menu_rows_at(true, 1);
+    let right_idx = col_rows
+        .iter()
+        .position(|r| r.act == Some(CtxAct::InsertColsRight))
+        .expect("列标右键应包含「在右侧插入」");
+    let col_rect = app.interaction.ctx_rects[0];
+    let right_y = ctx_row_top(&col_rows, right_idx, col_rect.top() + 4.0) + CTX_ROW_H * 0.5;
+    click(&mut app, &ctx, egui::pos2(col_rect.right() - 50.0, right_y));
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("2".into())]);
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.wb.sheet(0).value(0, 5), Value::Text("C3".into()));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("C3".into()));
+
+    // 3) Ctrl 不连续多选：隔行插入空行、多区间隐藏/取消隐藏、多区间组合/取消组合/清除分级显示
+    app.sel = (1, 0);
+    app.sel_end = (2, sheetcore::sync::MAX_COLS - 1);
+    app.doc.view.extra_sel = vec![(5, 0, 5, sheetcore::sync::MAX_COLS - 1)];
+    app.ctx_menu_run(CtxAct::InsertInterleavedRows, 1, &ctx);
+    // 原 R1(1), R2(2), R5(5) 之间各插入空行 -> R1@1, blank@2, R2@3, blank@4, R3@5, R4@6, R5@7
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("R1".into()));
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(3, 0), Value::Text("R2".into()));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Text("R2".into()));
+
+    // 多区间隐藏与取消隐藏行
+    app.sel = (1, 0);
+    app.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    app.doc.view.extra_sel = vec![(4, 0, 5, sheetcore::sync::MAX_COLS - 1)];
+    app.ctx_menu_run(CtxAct::HideRows, 1, &ctx);
+    assert!(app.wb.sheet(0).hidden_rows_user.contains(&1));
+    assert!(!app.wb.sheet(0).hidden_rows_user.contains(&2));
+    assert!(app.wb.sheet(0).hidden_rows_user.contains(&4));
+    assert!(app.wb.sheet(0).hidden_rows_user.contains(&5));
+    app.ctx_menu_run(CtxAct::UnhideRows, 1, &ctx);
+    assert!(app.wb.sheet(0).hidden_rows_user.is_empty());
+
+    // 多区间组合行、取消组合行、清除分级显示
+    app.ctx_menu_run(CtxAct::GroupRows, 1, &ctx);
+    assert_eq!(app.wb.sheet(0).row_levels.get(&1).copied(), Some(1));
+    assert_eq!(app.wb.sheet(0).row_levels.get(&4).copied(), Some(1));
+    assert_eq!(app.wb.sheet(0).row_levels.get(&5).copied(), Some(1));
+    app.ctx_menu_run(CtxAct::ClearOutline, 1, &ctx);
+    assert!(app.wb.sheet(0).row_levels.is_empty());
+
+    // 4) 筛选态多选删行应保留被筛选隐藏的行
+    app.wb.sheet_mut(0).hidden_rows.insert_range(2, 2); // R2 被筛选隐藏
+    app.sel = (1, 0);
+    app.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    app.doc.view.extra_sel.clear();
+    app.ctx_menu_run(CtxAct::DeleteRows, 1, &ctx);
+    // R1 和 R3 被删，R2 应保留下来
+    let col0_texts: Vec<String> = (0..8u32)
+        .filter_map(|r| match app.wb.sheet(0).value(r, 0) {
+            Value::Text(t) => Some(t.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(col0_texts.contains(&"R2".to_string()), "筛选隐藏行 R2 不应被删除: {col0_texts:?}");
+    assert!(!col0_texts.contains(&"R1".to_string()));
+    assert!(!col0_texts.contains(&"R3".to_string()));
+    app.do_undo(false);
+    app.wb.sheet_mut(0).hidden_rows.clear();
+
+    // 5) 多区间删列 & 删除空列（保留跨水平合并的列）
+    app.wb.sheet_mut(0).merge_range(0, 3, 0, 4); // D1:E1 合并，E 列虽无独立值但属于水平合并，不可被当作空列删除
+    app.sel = (0, 2);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 5);
+    app.doc.view.extra_sel.clear();
+    app.ctx_menu_run(CtxAct::DeleteEmptyCols, 2, &ctx);
+    // 只有 C 列(2) 是真正空列；原 D1:E1(3..=4) 左移到 C1:D1(2..=3)，原 F1(5)="C5" 左移到 E1(4)
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Text("C3".into()));
+    assert_eq!(app.wb.sheet(0).value(0, 4), Value::Text("C5".into()));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(0, 5), Value::Text("C5".into()));
+}
+
+#[test]
+fn ctx_head_wps_stats_strip_copy_formulas_protection_and_xlsx_roundtrip() {
+    use crate::ctx_menu_ops::{HeadStatFunc, HeadStatTarget};
+    let env = crate::test_env::TestEnv::new("ctx-head-wps-stats-xlsx");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, text("项目"));
+        sh.set(0, 1, text("一月"));
+        sh.set(0, 2, text("二月"));
+        sh.set(1, 0, text("甲"));
+        sh.set(1, 1, number(10.0));
+        sh.set(1, 2, number(20.0));
+        sh.set(2, 0, text("乙"));
+        sh.set(2, 1, number(30.0));
+        sh.set(2, 2, number(40.0));
+        sh.set(3, 0, text("丙"));
+        sh.set(3, 1, number(50.0));
+        sh.set(3, 2, number(60.0));
+    }
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // 1) 多选 2..4 行时菜单内呈现实时统计条 + 一键复制
+    app.sel = (1, 0);
+    app.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    app.interaction.ctx_menu = Some(CtxMenuState {
+        pos: egui::pos2(80.0, 60.0),
+        frame: ctx.cumulative_pass_nr(),
+        sub: None,
+        kind: CtxKind::Rows,
+        idx: 1,
+        key: 0,
+        sub_key: 0,
+    });
+    ui_frame(&mut app, &ctx, vec![]);
+    let head_rows = app.head_ctx_menu_rows_at(false, 1);
+    let strip = head_rows
+        .iter()
+        .find_map(|r| r.stat_strip.as_ref())
+        .expect("多选行号右键应包含行统计实时预览条");
+    assert!(strip.header_text.contains("3 行"), "header={}", strip.header_text);
+    assert!(
+        strip.chips.iter().any(|(_, disp, raw, _)| raw == "210" && disp.contains("210")),
+        "应实时展示求和 210: {:?}",
+        strip.chips
+    );
+    app.interaction.ctx_menu = None;
+
+    app.ctx_menu_run(CtxAct::HeadCopyStat { is_col: false, bit: 8 }, 1, &ctx);
+    assert!(app.status.contains("210"), "应复制求和 210，实际 status={}", app.status);
+    app.ctx_menu_run(CtxAct::HeadCopyStat { is_col: false, bit: 255 }, 1, &ctx);
+    assert!(app.status.contains("统计"), "status={}", app.status);
+
+    // 2) 不连续多选行 -> 下方插入汇总行（逗号多参 SUM）+ 1 步撤销
+    app.sel = (1, 0);
+    app.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    app.doc.view.extra_sel = vec![(3, 0, 3, sheetcore::sync::MAX_COLS - 1)];
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::InsertSummaryRowBelow, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    assert_eq!(app.wb.sheet(0).value(4, 0), Value::Text("合计".into()));
+    assert_eq!(app.wb.sheet(0).formula_of(4, 1), Some("=SUM(B2,B4)"));
+    assert_eq!(app.wb.sheet(0).value(4, 1), Value::Number(60.0));
+    assert_eq!(app.wb.sheet(0).formula_of(4, 2), Some("=SUM(C2,C4)"));
+    assert_eq!(app.wb.sheet(0).value(4, 2), Value::Number(80.0));
+    assert!(app.wb.styles.get(app.wb.sheet(0).style_of(4, 1)).bold);
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(4, 1), Value::Empty);
+
+    // 3) 筛选态单区间行 -> 下方插入汇总行自动使用 SUBTOTAL(109, ...)
+    app.doc.view.extra_sel.clear();
+    app.wb.sheet_mut(0).hidden_rows.insert_range(2, 2); // 隐藏乙(第3行)
+    app.sel = (1, 0);
+    app.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::InsertSummaryRowBelow, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    assert_eq!(app.wb.sheet(0).formula_of(4, 1), Some("=SUBTOTAL(109,B2:B4)"));
+    assert_eq!(app.wb.sheet(0).value(4, 1), Value::Number(60.0));
+    app.do_undo(false);
+    app.wb.sheet_mut(0).hidden_rows.clear();
+
+    // 4) 右侧添加行汇总（AppendRowSummaryRight，支持 AVERAGE/SUM）
+    app.sel = (1, 0);
+    app.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::AppendRowSummaryRight, HeadStatFunc::Average),
+        1,
+        &ctx,
+    );
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("平均值".into()));
+    assert_eq!(app.wb.sheet(0).formula_of(1, 3), Some("=AVERAGE(B2:C2)"));
+    assert_eq!(app.wb.sheet(0).value(1, 3), Value::Number(15.0));
+    assert_eq!(app.wb.sheet(0).value(3, 3), Value::Number(55.0));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(1, 3), Value::Empty);
+
+    // 5) 列统计：右侧插入汇总列（InsertSummaryColRight MAX）+ 底部添加列汇总（AppendColSummaryBelow SUM）
+    app.sel = (0, 1);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 2);
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::InsertSummaryColRight, HeadStatFunc::Max),
+        1,
+        &ctx,
+    );
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("最大值".into()));
+    assert_eq!(app.wb.sheet(0).formula_of(1, 3), Some("=MAX(B2:C2)"));
+    assert_eq!(app.wb.sheet(0).value(1, 3), Value::Number(20.0));
+
+    app.sel = (0, 1);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 3);
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::AppendColSummaryBelow, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    assert_eq!(app.wb.sheet(0).value(4, 0), Value::Text("合计".into()));
+    assert_eq!(app.wb.sheet(0).formula_of(4, 1), Some("=SUM(B2:B4)"));
+    assert_eq!(app.wb.sheet(0).value(4, 1), Value::Number(90.0));
+    assert_eq!(app.wb.sheet(0).value(4, 3), Value::Number(120.0));
+
+    // 6) 冻结至第 1 行 + 组合行 + XLSX 保存重开往返保真
+    app.ctx_menu_run(CtxAct::FreezeToRow, 0, &ctx);
+    assert_eq!(app.wb.sheet(0).freeze, Some((1, 0)));
+    app.sel = (1, 0);
+    app.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    app.ctx_menu_run(CtxAct::GroupRows, 1, &ctx);
+    let xlsx_path = env.path("head_stats_roundtrip.xlsx");
+    sheetcore::xlsx::save_atomic(&xlsx_path, &app.wb).expect("save xlsx");
+    let mut reloaded = sheetcore::xlsx::load(&xlsx_path).expect("reload xlsx");
+    sheetcore::formula::recalc_all_force(&mut reloaded);
+    assert_eq!(reloaded.sheet(0).formula_of(1, 3), Some("=MAX(B2:C2)"));
+    assert_eq!(reloaded.sheet(0).value(1, 3), Value::Number(20.0));
+    assert_eq!(reloaded.sheet(0).formula_of(4, 1), Some("=SUM(B2:B4)"));
+    assert_eq!(reloaded.sheet(0).value(4, 1), Value::Number(90.0));
+    assert_eq!(reloaded.sheet(0).freeze, Some((1, 0)));
+    assert_eq!(reloaded.sheet(0).row_levels.get(&1).copied(), Some(1));
+
+    // 7) 工作表保护拒写：严格零变更（含 wb.styles、undo、dirty、doc_gen）
+    let mut prot = sheetcore::protection::SheetProtection::default();
+    prot.sheet = true;
+    app.wb.sheet_mut(0).protection = Some(prot);
+    app.wb.dirty = false;
+    let styles_before: Vec<_> = (0..app.wb.styles.len())
+        .map(|i| app.wb.styles.get(i as u16).clone())
+        .collect();
+    let undo_before = app.undo.depth();
+    let gen_before = app.doc_gen;
+    app.sel = (1, 0);
+    app.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::InsertSummaryRowBelow, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    app.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::AppendRowSummaryRight, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    let styles_after: Vec<_> = (0..app.wb.styles.len())
+        .map(|i| app.wb.styles.get(i as u16).clone())
+        .collect();
+    assert_eq!(styles_after, styles_before, "受保护拒写不得污染样式表");
+    assert_eq!(app.undo.depth(), undo_before);
+    assert_eq!(app.doc_gen, gen_before);
+    assert!(!app.wb.dirty);
+}
+
+#[test]
+fn ctx_head_wps_copied_axis_freeze_sort_filter_and_collab_sync() {
+    use crate::ctx_menu_ops::{HeadClipInsertKind, HeadStatFunc, HeadStatTarget};
+    let env = crate::test_env::TestEnv::new("ctx-head-wps-clip-collab");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, text("名称"));
+        sh.set(0, 1, text("数值"));
+        sh.set(0, 2, text("双倍"));
+        sh.set(1, 0, text("B"));
+        sh.set(1, 1, number(20.0));
+        sh.set(1, 2, Cell { value: Value::Empty, formula: Some("=B2*2".into()) });
+        sh.set(2, 0, text("A"));
+        sh.set(2, 1, number(10.0));
+        sh.set(2, 2, Cell { value: Value::Empty, formula: Some("=B3*2".into()) });
+        sh.rows.set(1, 34.0);
+        sh.cols.set(1, 120.0);
+    }
+    sheetcore::formula::recalc_all_force(&mut app.wb);
+
+    // 1) 复制整行 -> 插入已复制的行（公式相对平移、保留行高、1 步撤销）
+    app.sel = (1, 0);
+    app.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    app.clip_copy(false, &ctx);
+    assert_eq!(app.head_clip_insert_kind(false), Some(HeadClipInsertKind::CopiedRows(1)));
+    app.sel = (0, 0);
+    app.sel_end = (0, sheetcore::sync::MAX_COLS - 1);
+    app.ctx_menu_run(CtxAct::InsertCopiedRows, 0, &ctx);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("B".into()));
+    assert_eq!(app.wb.sheet(0).formula_of(0, 2), Some("=B1*2"));
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(40.0));
+    assert!((app.wb.sheet(0).rows.size(0) - 34.0).abs() < 0.01);
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("名称".into()));
+
+    // 2) 同表剪切整行 -> 插入已剪切的行（走原子轴移动并 1 步撤销）
+    app.sel = (2, 0);
+    app.sel_end = (2, sheetcore::sync::MAX_COLS - 1);
+    app.clip_copy(true, &ctx);
+    assert_eq!(app.head_clip_insert_kind(false), Some(HeadClipInsertKind::CutRows(1)));
+    app.sel = (1, 0);
+    app.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    app.ctx_menu_run(CtxAct::InsertCopiedRows, 1, &ctx);
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("A".into()));
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Text("B".into()));
+    assert!(app.clipboard.clip.is_none());
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("B".into()));
+
+    // 2b) 复制整列 -> 插入已复制的列（保留列宽、相对公式平移、1 步撤销）
+    app.sel = (0, 1);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 1);
+    app.clip_copy(false, &ctx);
+    if app.head_clip_insert_kind(true) == Some(HeadClipInsertKind::CopiedCols(1)) {
+        app.sel = (0, 3);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 3);
+        app.ctx_menu_run(CtxAct::InsertCopiedCols, 3, &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("数值".into()));
+        assert_eq!(app.wb.sheet(0).value(1, 3), Value::Number(20.0));
+        assert!((app.wb.sheet(0).cols.size(3) - 120.0).abs() < 0.01);
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Empty);
+    }
+
+    // 3) 列标右键快捷排序 & 筛选 & 冻结/取消冻结
+    // 3a) 单选 B 列相邻有数据时触发 WPS 排序提醒，不贸然破坏相邻列对应关系
+    app.sel = (0, 1);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 1);
+    app.ctx_menu_run(CtxAct::HeadSortAsc, 1, &ctx);
+    assert!(app.dialogs.data.sort_warn_dlg.is_some(), "单列旁有数据时应弹出 WPS 排序提醒");
+    app.dialogs.data.sort_warn_dlg = None;
+
+    // 3b) 选中整表数据列 A:C 后在 B 列右击升序/降序，直接按 B 列排序
+    app.sel = (0, 0);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 2);
+    app.ctx_menu_run(CtxAct::HeadSortAsc, 1, &ctx);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(10.0));
+    assert_eq!(app.wb.sheet(0).value(2, 1), Value::Number(20.0));
+    app.ctx_menu_run(CtxAct::HeadSortDesc, 1, &ctx);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(20.0));
+    app.ctx_menu_run(CtxAct::ToggleFilter, 1, &ctx);
+    assert!(app.wb.sheet(0).ordinary_filter().is_some());
+    app.ctx_menu_run(CtxAct::DisableFilter, 1, &ctx);
+    assert!(app.wb.sheet(0).ordinary_filter().is_none());
+
+    app.ctx_menu_run(CtxAct::FreezeToCol, 1, &ctx);
+    assert_eq!(app.wb.sheet(0).freeze, Some((0, 2)));
+    app.ctx_menu_run(CtxAct::UnfreezePanes, 1, &ctx);
+    assert_eq!(app.wb.sheet(0).freeze, None);
+
+    // 4) 真实 TCP 局域网协作：单区间下方插行、多区间隐/显、冻结、组合、右侧添加行汇总同步一致；
+    //    离线专属原子命令（多区间插入、插入汇总行）在协作房间内干净拒绝且零副作用
+    let path = env.path("head_collab.xlsx");
+    let mut base = Workbook::new_blank();
+    base.sheets[0].set(0, 0, text("项"));
+    base.sheets[0].set(0, 1, text("值"));
+    base.sheets[0].set(1, 0, text("甲"));
+    base.sheets[0].set(1, 1, number(10.0));
+    base.sheets[0].set(2, 0, text("乙"));
+    base.sheets[0].set(2, 1, number(30.0));
+    sheetcore::xlsx::save_atomic(&path, &base).unwrap();
+
+    let (host_net, port) = crate::net::host_for_test(1, "Host", "head_collab.xlsx", "pw");
+    let mut host = SheetApp::new_with_context(&ctx, None);
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    let mut host_peer = sheetcore::sync::Peer::new(1);
+    host_peer.seed_workbook(&host.wb);
+    host_net.seed_snapshot(
+        &host_peer,
+        &host.wb,
+        sheetcore::sync::Cursor {
+            site: 1,
+            name: "Host".into(),
+            color: 1,
+            sheet: 0,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+    host.net = Some(host_net);
+    host.doc.collab.peer = Some(host_peer);
+    host.doc.collab.joined_doc = true;
+
+    let guest_net = crate::net::join(
+        2,
+        "Guest".into(),
+        "head_collab.xlsx".into(),
+        &format!("127.0.0.1:{port}"),
+        "pw".into(),
+    )
+    .unwrap();
+    let mut guest = SheetApp::new_with_context(&ctx, None);
+    guest.wb = sheetcore::xlsx::load(&path).unwrap();
+    guest.doc.collab.shared_client_source = Some((guest.doc_uid, path.clone()));
+    guest.net = Some(guest_net);
+    guest.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
+
+    let pump = |h: &mut SheetApp, g: &mut SheetApp, cond: &dyn Fn(&SheetApp, &SheetApp) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !cond(h, g) && std::time::Instant::now() < deadline {
+            h.poll_net();
+            g.poll_net();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(cond(h, g), "collab convergence timed out");
+    };
+    pump(&mut host, &mut guest, &|_, g| g.doc.collab.joined_doc);
+
+    // 4a) 单区间在下方插入行同步
+    host.sel = (1, 0);
+    host.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    host.ctx_menu_run(CtxAct::InsertRowsBelow, 1, &ctx);
+    pump(&mut host, &mut guest, &|_, g| {
+        g.wb.sheet(0).value(3, 0) == Value::Text("乙".into())
+    });
+
+    // 4b) 冻结与多区间隐藏同步
+    host.ctx_menu_run(CtxAct::FreezeToRow, 0, &ctx);
+    pump(&mut host, &mut guest, &|_, g| g.wb.sheet(0).freeze == Some((1, 0)));
+
+    host.sel = (1, 0);
+    host.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    host.doc.view.extra_sel = vec![(3, 0, 3, sheetcore::sync::MAX_COLS - 1)];
+    host.ctx_menu_run(CtxAct::HideRows, 1, &ctx);
+    pump(&mut host, &mut guest, &|_, g| {
+        g.wb.sheet(0).hidden_rows_user.contains(&1) && g.wb.sheet(0).hidden_rows_user.contains(&3)
+    });
+    host.ctx_menu_run(CtxAct::UnhideRows, 1, &ctx);
+    pump(&mut host, &mut guest, &|_, g| g.wb.sheet(0).hidden_rows_user.is_empty());
+
+    // 4c) 右侧添加行汇总（CellBatchIntent）在协作房间内同步
+    host.doc.view.extra_sel.clear();
+    host.sel = (1, 0);
+    host.sel_end = (3, sheetcore::sync::MAX_COLS - 1);
+    host.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::AppendRowSummaryRight, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    pump(&mut host, &mut guest, &|_, g| {
+        g.wb.sheet(0).formula_of(1, 2) == Some("=SUM(B2:B2)")
+            && g.wb.sheet(0).formula_of(3, 2) == Some("=SUM(B4:B4)")
+    });
+
+    // 4d) 离线专属原子命令（插入汇总行、多区间插入）在协作会话中干净拒绝且零污染
+    let undo_before = host.undo.depth();
+    let gen_before = host.doc_gen;
+    host.ctx_menu_run(
+        CtxAct::HeadStatFormula(HeadStatTarget::InsertSummaryRowBelow, HeadStatFunc::Sum),
+        1,
+        &ctx,
+    );
+    assert_eq!(host.undo.depth(), undo_before);
+    assert_eq!(host.doc_gen, gen_before);
+    assert!(host.status.contains("协作"));
+
+    host.sel = (1, 0);
+    host.sel_end = (1, sheetcore::sync::MAX_COLS - 1);
+    host.doc.view.extra_sel = vec![(3, 0, 3, sheetcore::sync::MAX_COLS - 1)];
+    host.ctx_menu_run(CtxAct::InsertInterleavedRows, 1, &ctx);
+    assert_eq!(host.undo.depth(), undo_before);
+    assert_eq!(host.doc_gen, gen_before);
+    assert!(host.status.contains("协作"));
+}
+
+#[test]
+fn in_cell_ribbon_font_size_color_and_style_edits_only_selected_text_never_unifies_cell() {
+    use crate::ribbon::ui::CompactRibbonHost;
+    use sheetcore::richtext::{resolved_run, runs_text};
+    use sheetcore::style::CellStyle;
+
+    let env = crate::test_env::TestEnv::new("in-cell-ribbon-rich-edit");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.wb.sheet_mut(0).set(0, 0, text("标题：重要通知（正文）"));
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    app.begin_edit(None);
+    ui_frame(&mut app, &ctx, vec![]);
+    let select_grid = |app: &mut SheetApp, ctx: &egui::Context, start: usize, end: usize| {
+        let ed = app.editing.as_mut().expect("must stay in cell edit mode");
+        ed.selection_override = Some((start, end));
+        ui_frame(app, ctx, vec![]);
+        assert_eq!(
+            app.editing.as_ref().unwrap().text_selection,
+            Some((start, end)),
+            "selection must stick across frame"
+        );
+    };
+
+    // 1. Select "重要" (chars 3..5) and format via Ribbon controls (font, size, B/I/U/S, color, grow/shrink).
+    select_grid(&mut app, &ctx, 3, 5);
+    app.compact_set_font("黑体".into());
+    app.compact_set_font_size(18.0);
+    app.ribbon_action("Bold", &ctx);
+    app.ribbon_action("Italic", &ctx);
+    app.ribbon_action("Underline", &ctx);
+    app.ribbon_action("StrikeThrough", &ctx);
+    app.apply_font_color([220, 38, 38]);
+
+    assert!(app.editing.is_some(), "ribbon font edits must not commit or exit edit mode");
+    let default_st = CellStyle::default_dark();
+    let cell_st_mid = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).clone();
+    assert_eq!(cell_st_mid.font, default_st.font, "cell-level font must remain untouched");
+    assert_eq!(cell_st_mid.size, default_st.size, "cell-level size must remain untouched");
+    assert!(!cell_st_mid.bold && !cell_st_mid.italic && !cell_st_mid.underline && !cell_st_mid.strikethrough);
+    assert_eq!(cell_st_mid.color, default_st.color, "cell-level color must remain untouched");
+
+    assert_eq!(app.ctl_state("Font").text.as_deref(), Some("黑体"));
+    assert_eq!(app.ctl_state("FontSize").text.as_deref(), Some("18"));
+    assert!(app.ctl_state("Bold").checked);
+    assert!(app.ctl_state("Italic").checked);
+    assert!(app.ctl_state("Underline").checked);
+    assert!(app.ctl_state("StrikeThrough").checked);
+
+    // GrowFont (18 -> 19) and ShrinkFont (19 -> 18) apply only to the selected substring.
+    app.ribbon_action("GrowFont", &ctx);
+    assert_eq!(app.ctl_state("FontSize").text.as_deref(), Some("19"));
+    app.ribbon_action("ShrinkFont", &ctx);
+    assert_eq!(app.ctl_state("FontSize").text.as_deref(), Some("18"));
+
+    // 2. Select "通知" (chars 5..7) and give it completely different font, size, and color.
+    select_grid(&mut app, &ctx, 5, 7);
+    app.compact_set_font("宋体".into());
+    app.compact_set_font_size(9.0);
+    app.apply_font_color([0, 102, 204]);
+    assert_eq!(app.ctl_state("Font").text.as_deref(), Some("宋体"));
+    assert_eq!(app.ctl_state("FontSize").text.as_deref(), Some("9"));
+    assert!(!app.ctl_state("Bold").checked);
+
+    // 3. Selecting across "重要通知" (chars 3..7) reports mixed blank font/size & unchecked bold.
+    select_grid(&mut app, &ctx, 3, 7);
+    assert_eq!(app.ctl_state("Font").text.as_deref(), Some(""));
+    assert_eq!(app.ctl_state("FontSize").text.as_deref(), Some(""));
+    assert!(!app.ctl_state("Bold").checked);
+
+    // 4. Commit and verify 4 distinct runs + untouched cell style.
+    assert!(app.commit_edit(None), "{}", app.status);
+    assert!(app.editing.is_none());
+    let cell_st_after = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).clone();
+    assert_eq!(cell_st_after.font, default_st.font);
+    assert_eq!(cell_st_after.size, default_st.size);
+    assert!(!cell_st_after.bold);
+    assert_eq!(cell_st_after.color, default_st.color);
+
+    let runs = app
+        .wb
+        .sheet(0)
+        .rich
+        .get(&(0, 0))
+        .expect("committed cell must carry rich runs")
+        .clone();
+    assert_eq!(runs_text(&runs), "标题：重要通知（正文）");
+    assert_eq!(runs.len(), 4, "expected 4 distinct runs, got {runs:?}");
+    let r0 = resolved_run(&runs[0], &cell_st_after);
+    let r1 = resolved_run(&runs[1], &cell_st_after);
+    let r2 = resolved_run(&runs[2], &cell_st_after);
+    let r3 = resolved_run(&runs[3], &cell_st_after);
+    assert_eq!(r0.text, "标题：");
+    assert!(!r0.bold && r0.size == Some(11.0) && r0.color == Some(default_st.color));
+    assert_eq!(r1.text, "重要");
+    assert!(r1.bold && r1.italic && r1.underline && r1.strikethrough);
+    assert_eq!(r1.font.as_deref(), Some("黑体"));
+    assert_eq!(r1.size, Some(18.0));
+    assert_eq!(r1.color, Some([220, 38, 38]));
+    assert_eq!(r2.text, "通知");
+    assert!(!r2.bold && !r2.italic && !r2.underline && !r2.strikethrough);
+    assert_eq!(r2.font.as_deref(), Some("宋体"));
+    assert_eq!(r2.size, Some(9.0));
+    assert_eq!(r2.color, Some([0, 102, 204]));
+    assert_eq!(r3.text, "（正文）");
+    assert!(!r3.bold && r3.size == Some(11.0) && r3.color == Some(default_st.color));
+
+    // 5. Undo / Redo roundtrip.
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).rich.get(&(0, 0)).is_none());
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("标题：重要通知（正文）".into()));
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 0)), Some(&runs));
+
+    // 6. XLSX save/load roundtrip preserves all 4 runs.
+    let path = env.path("ribbon-rich.xlsx");
+    sheetcore::xlsx::save(&path, &app.wb).unwrap();
+    let loaded = sheetcore::xlsx::load(&path).unwrap();
+    let got = loaded.sheet(0).rich.get(&(0, 0)).expect("loaded rich runs");
+    assert_eq!(got.len(), 4);
+    assert_eq!(got[1].font.as_deref(), Some("黑体"));
+    assert_eq!(got[1].size, Some(18.0));
+    assert_eq!(got[1].color, Some([220, 38, 38]));
+    assert!(got[1].bold && got[1].italic && got[1].underline && got[1].strikethrough);
+    assert_eq!(got[2].font.as_deref(), Some("宋体"));
+    assert_eq!(got[2].size, Some(9.0));
+    assert_eq!(got[2].color, Some([0, 102, 204]));
+    assert!(!got[2].bold);
+}
+
+#[test]
+fn in_cell_typing_style_and_formula_bar_partial_format_keep_distinct_runs() {
+    use crate::ribbon::ui::CompactRibbonHost;
+    use sheetcore::richtext::{resolved_run, runs_text};
+
+    let _env = crate::test_env::TestEnv::new("in-cell-typing-and-fx-rich");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // Part A: Collapsed-caret typing style in grid editor must not unify previously typed text.
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.begin_edit(None);
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("单价：".into())]);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "单价：");
+
+    // Change Ribbon font/size/bold/color at collapsed caret (no selection).
+    app.compact_set_font("黑体".into());
+    app.compact_set_font_size(16.0);
+    app.ribbon_action("Bold", &ctx);
+    app.apply_font_color([220, 38, 38]);
+    assert!(app.editing.as_ref().unwrap().typing_style.is_some());
+    assert_eq!(app.ctl_state("Font").text.as_deref(), Some("黑体"));
+    assert_eq!(app.ctl_state("FontSize").text.as_deref(), Some("16"));
+    assert!(app.ctl_state("Bold").checked);
+
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("99元".into())]);
+
+    // Switch typing style again before typing third segment.
+    app.compact_set_font("宋体".into());
+    app.compact_set_font_size(10.0);
+    app.ribbon_action("Bold", &ctx); // toggles bold OFF
+    app.apply_font_color([0, 0, 200]);
+    assert!(!app.ctl_state("Bold").checked);
+
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("（含税）".into())]);
+    assert!(app.commit_edit(None), "{}", app.status);
+
+    let st_a1 = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).clone();
+    let runs_a1 = app
+        .wb
+        .sheet(0)
+        .rich
+        .get(&(0, 0))
+        .expect("A1 must have 3 typed rich runs");
+    assert_eq!(runs_text(runs_a1), "单价：99元（含税）");
+    assert_eq!(runs_a1.len(), 3, "expected 3 typed runs, got {runs_a1:?}");
+    let t0 = resolved_run(&runs_a1[0], &st_a1);
+    let t1 = resolved_run(&runs_a1[1], &st_a1);
+    let t2 = resolved_run(&runs_a1[2], &st_a1);
+    assert_eq!(t0.text, "单价：");
+    assert!(!t0.bold && t0.size == Some(11.0) && t0.color == Some(st_a1.color));
+    assert_eq!(t1.text, "99元");
+    assert!(t1.bold && t1.font.as_deref() == Some("黑体") && t1.size == Some(16.0) && t1.color == Some([220, 38, 38]));
+    assert_eq!(t2.text, "（含税）");
+    assert!(!t2.bold && t2.font.as_deref() == Some("宋体") && t2.size == Some(10.0) && t2.color == Some([0, 0, 200]));
+
+    // Part B: Formula bar partial selection formatting + Undo/Redo.
+    app.wb.sheet_mut(0).set(0, 1, text("合计：100元"));
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    app.begin_edit_at(None, EditSpot::FormulaBar);
+    ui_frame(&mut app, &ctx, vec![]);
+    app.editing.as_mut().unwrap().selection_override = Some((3, 6));
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.editing.as_ref().unwrap().text_selection, Some((3, 6)));
+
+    app.compact_set_font("楷体".into());
+    app.compact_set_font_size(22.0);
+    app.ribbon_action("Bold", &ctx);
+    app.apply_font_color([0, 140, 60]);
+    assert!(app.commit_edit(None), "{}", app.status);
+
+    let runs_b1 = app
+        .wb
+        .sheet(0)
+        .rich
+        .get(&(0, 1))
+        .expect("B1 must keep formula-bar rich runs")
+        .clone();
+    assert_eq!(runs_b1.len(), 3, "expected 3 runs in B1, got {runs_b1:?}");
+    assert_eq!(runs_b1[0].text, "合计：");
+    assert!(!runs_b1[0].bold);
+    assert_eq!(runs_b1[1].text, "100");
+    assert!(runs_b1[1].bold);
+    assert_eq!(runs_b1[1].font.as_deref(), Some("楷体"));
+    assert_eq!(runs_b1[1].size, Some(22.0));
+    assert_eq!(runs_b1[1].color, Some([0, 140, 60]));
+    assert_eq!(runs_b1[2].text, "元");
+    assert!(!runs_b1[2].bold);
+
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).rich.get(&(0, 1)).is_none());
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 1)), Some(&runs_b1));
+}
+
+#[test]
+fn styled_cell_partial_override_multiline_render_and_ctrl1_font_dialog() {
+    use sheetcore::richtext::resolved_run;
+    use sheetcore::style::CellStyle;
+
+    let env = crate::test_env::TestEnv::new("styled-multiline-ctrl1-rich");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+
+    let styled = CellStyle {
+        bold: true,
+        italic: true,
+        underline: true,
+        strikethrough: true,
+        size: 16.0,
+        font: "宋体".into(),
+        color: [200, 0, 0],
+        wrap: true,
+        ..CellStyle::default()
+    };
+    let sid = app.wb.styles.intern(styled.clone());
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, text("第一行标题\n第二行明细"));
+        sh.set_style(0, 0, sid);
+        sh.rows.set(0, 68.0);
+        sh.cols.set(0, 180.0);
+    }
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // Select line 2 ("第二行明细", char range 6..11) in grid editor.
+    app.begin_edit(None);
+    ui_frame(&mut app, &ctx, vec![]);
+    app.editing.as_mut().unwrap().selection_override = Some((6, 11));
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.editing.as_ref().unwrap().text_selection, Some((6, 11)));
+
+    // Ctrl+1 opens font-only inline Format Cells dialog without cancelling editing.
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key {
+            key: egui::Key::Num1,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        }],
+    );
+    assert!(app.dialogs.format.fmt_dlg, "Ctrl+1 must open Format Cells dialog during inline edit");
+    assert!(app.dialogs.format.rich_edit_mode, "Format Cells dialog must enter rich_edit_mode");
+    assert_eq!(app.dialogs.format.fmt_tab, 2, "Format Cells dialog must open directly on Font tab");
+    assert!(app.editing.is_some(), "Ctrl+1 must not exit cell editing");
+
+    // Pressing Escape while inline Format Cells dialog is open closes ONLY the dialog, keeping editing active!
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
+    assert!(!app.dialogs.format.fmt_dlg, "Escape must close inline Format Cells dialog");
+    assert!(!app.dialogs.format.rich_edit_mode);
+    assert!(app.editing.is_some(), "Escape on Format Cells dialog must not cancel cell edit");
+
+    // Re-open via Ribbon FormatFontDialog and override line 2 to un-bold/un-italic/un-underline/un-strike 黑体 10pt blue.
+    app.ribbon_action("FormatFontDialog", &ctx);
+    assert!(app.dialogs.format.fmt_dlg && app.dialogs.format.rich_edit_mode);
+    app.dialogs.format.fmt_state.font = "黑体".into();
+    app.dialogs.format.fmt_state.size = 10.0;
+    app.dialogs.format.fmt_state.bold = false;
+    app.dialogs.format.fmt_state.italic = false;
+    app.dialogs.format.fmt_state.underline = false;
+    app.dialogs.format.fmt_state.strikethrough = false;
+    app.dialogs.format.fmt_state.color = [0, 0, 255];
+    app.dialogs.format.fmt_touched.font = true;
+    app.dialogs.format.fmt_touched.size = true;
+    app.dialogs.format.fmt_touched.bold = true;
+    app.dialogs.format.fmt_touched.italic = true;
+    app.dialogs.format.fmt_touched.underline = true;
+    app.dialogs.format.fmt_touched.strikethrough = true;
+    app.dialogs.format.fmt_touched.color = true;
+    app.apply_inline_format_font_dialog();
+    assert!(!app.dialogs.format.fmt_dlg && !app.dialogs.format.rich_edit_mode);
+    assert!(app.editing.is_some());
+
+    assert!(app.commit_edit(None), "{}", app.status);
+    let cell_st = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).clone();
+    let runs = app
+        .wb
+        .sheet(0)
+        .rich
+        .get(&(0, 0))
+        .expect("styled multiline cell must preserve rich runs");
+    assert_eq!(runs.len(), 2, "expected 2 runs across lines, got {runs:?}");
+    let line1 = resolved_run(&runs[0], &cell_st);
+    let line2 = resolved_run(&runs[1], &cell_st);
+    assert!(line1.bold && line1.italic && line1.underline && line1.strikethrough);
+    assert_eq!(line1.font.as_deref(), Some("宋体"));
+    assert_eq!(line1.size, Some(16.0));
+    assert_eq!(line1.color, Some([200, 0, 0]));
+    assert!(!line2.bold && !line2.italic && !line2.underline && !line2.strikethrough);
+    assert_eq!(line2.font.as_deref(), Some("黑体"));
+    assert_eq!(line2.size, Some(10.0));
+    assert_eq!(line2.color, Some([0, 0, 255]));
+
+    // 1. Verify retained grid renderer produces PreparedText::Rich with distinct per-run sections and no cell-wide underline/strike.
+    ui_frame(&mut app, &ctx, vec![]);
+    let prepared = app
+        .caches
+        .cf_inputs
+        .grid
+        .cells
+        .get(&(0, 0))
+        .expect("A1 must be prepared in retained grid cache");
+    match &prepared.text {
+        grid_render_cache::PreparedText::Rich {
+            galley,
+            underline,
+            strikethrough,
+            ..
+        } => {
+            assert_eq!(*underline, 0, "rich text must not force cell-wide underline");
+            assert!(!*strikethrough, "rich text must not force cell-wide strikethrough");
+            assert!(galley.job.sections.len() >= 2, "expected >= 2 rich sections");
+            let s0 = &galley.job.sections[0].format;
+            let s1 = &galley.job.sections[1].format;
+            assert!(s0.font_id.size > s1.font_id.size + 3.0, "line 1 font must render larger than line 2");
+            assert_ne!(s0.color, s1.color, "line 1 and line 2 must render distinct colors");
+            assert_ne!(s0.underline, egui::Stroke::NONE, "line 1 must keep underline");
+            assert_eq!(s1.underline, egui::Stroke::NONE, "line 2 must clear underline");
+            assert_ne!(s0.strikethrough, egui::Stroke::NONE, "line 1 must keep strikethrough");
+            assert_eq!(s1.strikethrough, egui::Stroke::NONE, "line 2 must clear strikethrough");
+        }
+        other => panic!("expected PreparedText::Rich for multiline rich cell, got {:?}", std::mem::discriminant(other)),
+    }
+
+    // 2. Verify direct paint_cell path (grid/cells.rs) also renders multiline rich text with distinct sections.
+    let direct_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                let mut dump = Vec::new();
+                app.paint_cell(
+                    painter,
+                    egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(180.0, 68.0)),
+                    0,
+                    0,
+                    None,
+                    None,
+                    false,
+                    &mut dump,
+                );
+            });
+        },
+    );
+    fn find_rich_galley(shape: &egui::Shape) -> Option<std::sync::Arc<egui::Galley>> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text().contains("第一行标题") => Some(t.galley.clone()),
+            egui::Shape::Vec(v) => v.iter().find_map(find_rich_galley),
+            _ => None,
+        }
+    }
+    let direct_galley = direct_out
+        .shapes
+        .iter()
+        .find_map(|cs| find_rich_galley(&cs.shape))
+        .expect("paint_cell must render multiline rich galley");
+    assert!(direct_galley.job.sections.len() >= 2, "paint_cell must preserve rich sections on multiline cells");
+    let ds0 = &direct_galley.job.sections[0].format;
+    let ds1 = &direct_galley.job.sections[1].format;
+    assert!(ds0.font_id.size > ds1.font_id.size + 3.0);
+    assert_ne!(ds0.color, ds1.color);
+    assert_ne!(ds0.underline, egui::Stroke::NONE);
+    assert_eq!(ds1.underline, egui::Stroke::NONE);
+
+    // 3. XLSX roundtrip preserves line 1 and line 2 distinct overrides.
+    let path = env.path("multiline-rich.xlsx");
+    sheetcore::xlsx::save(&path, &app.wb).unwrap();
+    let loaded = sheetcore::xlsx::load(&path).unwrap();
+    let lsh = loaded.sheet(0);
+    let lst = loaded.styles.get(lsh.style_of(0, 0));
+    let lruns = lsh.rich.get(&(0, 0)).expect("loaded multiline rich runs");
+    assert_eq!(lruns.len(), 2);
+    let lr0 = resolved_run(&lruns[0], lst);
+    let lr1 = resolved_run(&lruns[1], lst);
+    assert!(lr0.bold && lr0.font.as_deref() == Some("宋体") && lr0.size == Some(16.0));
+    assert!(!lr1.bold && lr1.font.as_deref() == Some("黑体") && lr1.size == Some(10.0) && lr1.color == Some([0, 0, 255]));
+}
+
+#[test]
+fn in_cell_rich_edit_protection_rejection_and_rich_dialog_font_size_selection() {
+    use sheetcore::protection::{ProtPerms, SheetProtection};
+    use sheetcore::style::CellStyle;
+
+    let _env = crate::test_env::TestEnv::new("rich-prot-and-dlg");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+
+    // Part A: Sheet protection denying FormatCells rejects inline rich formatting with zero side effects.
+    let unlocked = CellStyle {
+        locked: false,
+        ..CellStyle::default()
+    };
+    let unlocked_sid = app.wb.styles.intern(unlocked);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, text("受保护内容"));
+        sh.set_style(0, 0, unlocked_sid);
+        let mut prot = SheetProtection::new_with_password("");
+        prot.perms = ProtPerms::select_only(); // format_cells == false
+        sh.protection = Some(prot);
+    }
+    app.wb.dirty = false;
+    let gen_before = app.doc_gen;
+    let undo_before = app.undo.depth();
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.begin_edit(None);
+    ui_frame(&mut app, &ctx, vec![]);
+    app.editing.as_mut().unwrap().selection_override = Some((1, 3));
+    ui_frame(&mut app, &ctx, vec![]);
+    app.apply_font_color([220, 0, 0]);
+    assert!(app.editing.as_ref().unwrap().rich_format_changed);
+    assert!(!app.commit_edit(None), "protected sheet denying FormatCells must reject rich format commit");
+    assert!(app.status.contains("受保护"), "unexpected status: {}", app.status);
+    assert!(app.wb.sheet(0).rich.get(&(0, 0)).is_none());
+    assert_eq!(app.undo.depth(), undo_before);
+    assert_eq!(app.doc_gen, gen_before);
+    assert!(!app.wb.dirty);
+    app.editing = None;
+
+    // Part B: RichDlg allows font family + size < 11pt (8pt vs 20pt) without clamping to 11pt or unifying runs.
+    app.wb.sheet_mut(0).protection = None;
+    app.wb.sheet_mut(0).set(0, 1, text("大号小号"));
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    app.ribbon_action("RichText", &ctx);
+    assert!(app.dialogs.cell_sheet.rich_dlg.is_some());
+
+    let run_out = |app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0))),
+            ..Default::default()
+        };
+        input.events = events;
+        let mut frame = eframe::Frame::_new_kittest();
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame))
+    };
+    fn find_label_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    }
+
+    // Two frames so egui::Window finishes its initial sizing pass and paints all widgets.
+    let _ = run_out(&mut app, &ctx, vec![]);
+    let out1 = run_out(&mut app, &ctx, vec![]);
+    let apply_size_pos = find_label_center(&out1.shapes, "应用字号").expect("应用字号 button");
+    let font_menu_pos = find_label_center(&out1.shapes, "默认（思源黑体）").expect("font menu button");
+
+    let select_rich_dlg = |ctx: &egui::Context, start: usize, end: usize| {
+        let id = egui::Id::new("rich_dlg_text_edit");
+        let mut st = egui::TextEdit::load_state(ctx, id).expect("rich_dlg_text_edit state");
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(start),
+            egui::text::CCursor::new(end),
+        )));
+        st.store(ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+    };
+
+    // Apply 20pt + 楷体 to "大号" (0..2) via real RichDlg selection + clicks.
+    select_rich_dlg(&ctx, 0, 2);
+    ui_frame(&mut app, &ctx, vec![]);
+    if let Some(d) = app.dialogs.cell_sheet.rich_dlg.as_mut() {
+        d.size = 20.0;
+    }
+    click(&mut app, &ctx, apply_size_pos);
+    ui_frame(&mut app, &ctx, vec![]);
+    // Open font dropdown and pick "楷体" while selection persists across focus loss.
+    click(&mut app, &ctx, font_menu_pos);
+    let _ = run_out(&mut app, &ctx, vec![]);
+    let out_menu = run_out(&mut app, &ctx, vec![]);
+    let kaiti_pos = find_label_center(&out_menu.shapes, "楷体").expect("楷体 menu item");
+    click(&mut app, &ctx, kaiti_pos);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // Apply 8pt (< 11pt!) to "小号" (2..4) via real RichDlg selection + click.
+    // Re-read button positions because switching the font label to "楷体" and preview to 20pt reflows the dialog.
+    select_rich_dlg(&ctx, 2, 4);
+    let out2 = run_out(&mut app, &ctx, vec![]);
+    let apply_size_pos2 = find_label_center(&out2.shapes, "应用字号").expect("应用字号 button after reflow");
+    if let Some(d) = app.dialogs.cell_sheet.rich_dlg.as_mut() {
+        d.size = 8.0;
+    }
+    click(&mut app, &ctx, apply_size_pos2);
+    let out3 = run_out(&mut app, &ctx, vec![]);
+    let ok_pos2 = find_label_center(&out3.shapes, "确定").expect("确定 button after reflow");
+
+    // Confirm RichDlg via real "确定" click.
+    click(&mut app, &ctx, ok_pos2);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.dialogs.cell_sheet.rich_dlg.is_none(), "OK must close RichDlg");
+
+    let runs = app
+        .wb
+        .sheet(0)
+        .rich
+        .get(&(0, 1))
+        .expect("RichDlg must commit rich runs")
+        .clone();
+    assert_eq!(runs.len(), 2, "expected 2 runs from RichDlg, got {runs:?}");
+    assert_eq!(runs[0].text, "大号");
+    assert_eq!(runs[0].font.as_deref(), Some("楷体"));
+    assert_eq!(runs[0].size, Some(20.0));
+    assert_eq!(runs[1].text, "小号");
+    assert_eq!(runs[1].size, Some(8.0), "RichDlg must allow font sizes smaller than 11pt");
+
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).rich.get(&(0, 1)).is_none());
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 1)), Some(&runs));
 }
