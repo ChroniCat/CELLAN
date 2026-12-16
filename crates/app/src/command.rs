@@ -141,6 +141,15 @@ pub const COMMANDS: &[Command] = &[
         enabled: |app| !app.workspace.show_start,
     },
     Command {
+        action: "ReopenClosedTab",
+        label: "重新打开关闭的标签页",
+        key: egui::Key::T,
+        shift: true,
+        on_start: true,
+        in_cell_edit: false,
+        enabled: |app| can_shell(app) && !app.workspace.recently_closed_tabs.is_empty(),
+    },
+    Command {
         action: "PrintPreview",
         label: "打印预览",
         key: egui::Key::P,
@@ -316,6 +325,9 @@ impl SheetApp {
             "CloseTab" => {
                 let idx = self.workspace.active_tab;
                 self.request_close_tab(idx);
+            }
+            "ReopenClosedTab" => {
+                self.reopen_last_closed_tab();
             }
             "PrintPreview" => {
                 self.dialogs.page_setup.preview_page = 0;
