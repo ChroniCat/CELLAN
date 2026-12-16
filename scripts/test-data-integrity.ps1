@@ -1053,6 +1053,7 @@ try {
         "ai_runtime::session::tests::multi_round_timeline_event_ordering_and_structured_metadata",
         "ai_agent::grouped_undo_tests::ai_ux_settings_reasoning_effort_selector_and_persist",
         "ai_agent::grouped_undo_tests::ai_ux_interleaved_timeline_reasoning_lifecycle_tool_details_and_events",
+        "ai_agent::grouped_undo_tests::ai_ux_abort_finalizes_live_timeline_without_stranded_spinners",
         "ai_agent::workflow_tests::codex_reasoning_effort_and_interleaved_timeline_e2e",
         "ai_agent::verification::tests::verification_matches_calculated_rows_and_live_picture_anchors",
         "ai_agent::verification::tests::verification_reports_misaligned_images_errors_and_missing_amounts",

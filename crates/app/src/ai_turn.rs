@@ -715,9 +715,12 @@ impl SheetApp {
             if self.ai.busy && self.ai.bound_doc_uid != Some(self.doc_uid) {
                 self.reset_ai_runtime_session();
                 self.ai.busy = false;
+                self.ai.runtime_sandbox_running = false;
+                self.ai.pending_approval = None;
                 self.ai.confirmation_label = None;
                 self.ai.pending_python = None;
                 self.ai.pending_preview = None;
+                finalize_aborted_timeline_in_ai(&mut self.ai);
                 let msg = "活动工作簿已切换，本轮已终止。".to_owned();
                 self.ai.status_hint = msg.clone();
                 if let Some(last) = self.ai.messages.last_mut() {
@@ -1935,6 +1938,44 @@ fn finalize_live_reasoning_in_msg(msg: &mut AiMessage) {
     }
 }
 
+fn finalize_aborted_timeline_in_ai(ai: &mut AiState) {
+    ai.runtime_streaming_assistant_item_id = None;
+    let mut touched = false;
+    if let Some(last) = ai.messages.last_mut()
+        && last.role == AiRole::Assistant
+    {
+        finalize_live_reasoning_in_msg(last);
+        for entry in &mut last.timeline {
+            if let AiTimelineKind::ToolCall {
+                status,
+                live_progress,
+                ..
+            } = &mut entry.kind
+            {
+                if *status == AiTimelineToolStatus::Running {
+                    *status = AiTimelineToolStatus::Error;
+                }
+                *live_progress = None;
+            }
+        }
+        touched = true;
+    }
+    if touched {
+        invalidate_last_card_height(ai);
+    }
+}
+
+fn ensure_assistant_with_compactions<'a>(
+    messages: &'a mut Vec<AiMessage>,
+    pending: &mut Vec<AiTimelineEntry>,
+) -> &'a mut AiMessage {
+    let last = ensure_trailing_assistant(messages);
+    if !pending.is_empty() {
+        last.timeline.append(pending);
+    }
+    last
+}
+
 fn promote_streaming_assistant_note(ai: &mut AiState, suppress_live_prose: bool) {
     if suppress_live_prose {
         ai.runtime_streaming_assistant_item_id = None;
@@ -2421,7 +2462,9 @@ impl SheetApp {
         if self.ai.bound_doc_uid != Some(self.doc_uid) {
             self.reset_ai_runtime_session();
             self.ai.busy = false;
+            self.ai.runtime_sandbox_running = false;
             self.ai.pending_preview = None;
+            finalize_aborted_timeline_in_ai(&mut self.ai);
             let msg = "工作簿在等待确认时已切换，操作已终止。".to_owned();
             self.ai.status_hint = msg.clone();
             if let Some(last) = self.ai.messages.last_mut() {
@@ -2436,6 +2479,8 @@ impl SheetApp {
                 decision,
             }) {
                 self.ai.busy = false;
+                self.ai.runtime_sandbox_running = false;
+                finalize_aborted_timeline_in_ai(&mut self.ai);
                 self.ai.status_hint = err.clone();
                 if let Some(last) = self.ai.messages.last_mut() {
                     last.error = Some(err);
@@ -2511,6 +2556,7 @@ impl SheetApp {
         let items = resumed.transcript.items();
         let mut replay_calls: std::collections::HashMap<String, (String, JsonValue)> =
             std::collections::HashMap::new();
+        let mut pending_compactions: Vec<AiTimelineEntry> = Vec::new();
         for (idx, item) in items.iter().enumerate() {
             match item {
                 AgentItem::UserMessage {
@@ -2520,7 +2566,10 @@ impl SheetApp {
                     steered,
                 } => {
                     if *steered {
-                        let last = ensure_trailing_assistant(&mut self.ai.messages);
+                        let last = ensure_assistant_with_compactions(
+                            &mut self.ai.messages,
+                            &mut pending_compactions,
+                        );
                         last.tool_logs.push(format!("用户插话：{text}"));
                         last.timeline.push(AiTimelineEntry::new(
                             AiTimelineKind::Steer {
@@ -2555,7 +2604,10 @@ impl SheetApp {
                         .filter(|s| !s.is_empty())
                         .unwrap_or(summary);
                     if !r_text.is_empty() {
-                        let last = ensure_trailing_assistant(&mut self.ai.messages);
+                        let last = ensure_assistant_with_compactions(
+                            &mut self.ai.messages,
+                            &mut pending_compactions,
+                        );
                         if !last.reasoning.is_empty() {
                             last.reasoning.push('\n');
                         }
@@ -2579,7 +2631,10 @@ impl SheetApp {
                 }
                 AgentItem::AssistantMessage { id, text, .. } => {
                     if !text.is_empty() && has_later_turn_work(items, idx) {
-                        let last = ensure_trailing_assistant(&mut self.ai.messages);
+                        let last = ensure_assistant_with_compactions(
+                            &mut self.ai.messages,
+                            &mut pending_compactions,
+                        );
                         last.timeline.push(AiTimelineEntry::new(
                             AiTimelineKind::AssistantNote {
                                 item_id: *id,
@@ -2588,7 +2643,10 @@ impl SheetApp {
                             true,
                         ));
                     } else {
-                        let last = ensure_trailing_assistant(&mut self.ai.messages);
+                        let last = ensure_assistant_with_compactions(
+                            &mut self.ai.messages,
+                            &mut pending_compactions,
+                        );
                         last.content = text.clone();
                     }
                 }
@@ -2599,7 +2657,10 @@ impl SheetApp {
                     ..
                 } => {
                     replay_calls.insert(call_id.clone(), (name.clone(), arguments.clone()));
-                    let last = ensure_trailing_assistant(&mut self.ai.messages);
+                    let last = ensure_assistant_with_compactions(
+                        &mut self.ai.messages,
+                        &mut pending_compactions,
+                    );
                     last.timeline.push(build_tool_call_timeline_entry(
                         call_id.clone(),
                         name.clone(),
@@ -2613,7 +2674,10 @@ impl SheetApp {
                     exported_files,
                     ..
                 } => {
-                    let last = ensure_trailing_assistant(&mut self.ai.messages);
+                    let last = ensure_assistant_with_compactions(
+                        &mut self.ai.messages,
+                        &mut pending_compactions,
+                    );
                     if !summary.is_empty() {
                         last.tool_logs.push(summary.clone());
                     }
@@ -2633,32 +2697,48 @@ impl SheetApp {
                     self.ai.last_compaction_notice = Some(format!(
                         "已恢复压缩上下文（{estimated_tokens_before} -> {estimated_tokens_after} tokens）"
                     ));
-                    if !self.ai.messages.is_empty() {
-                        let last = ensure_trailing_assistant(&mut self.ai.messages);
-                        let preview = (!summary_text.trim().is_empty())
-                            .then(|| truncate_timeline_text(summary_text.trim(), 600));
-                        last.timeline.push(AiTimelineEntry::new(
-                            AiTimelineKind::Compacted {
-                                mode_label: mode_lbl.to_owned(),
-                                before_items: *compacted_items,
-                                after_items: 1,
-                                before_tokens: *estimated_tokens_before,
-                                after_tokens: *estimated_tokens_after,
-                                summary_preview: preview,
-                            },
-                            false,
-                        ));
+                    let preview = (!summary_text.trim().is_empty())
+                        .then(|| truncate_timeline_text(summary_text.trim(), 600));
+                    let entry = AiTimelineEntry::new(
+                        AiTimelineKind::Compacted {
+                            mode_label: mode_lbl.to_owned(),
+                            before_items: *compacted_items,
+                            after_items: 1,
+                            before_tokens: *estimated_tokens_before,
+                            after_tokens: *estimated_tokens_after,
+                            summary_preview: preview,
+                        },
+                        false,
+                    );
+                    if let Some(last) = self.ai.messages.last_mut()
+                        && last.role == AiRole::Assistant
+                    {
+                        last.timeline.push(entry);
+                    } else {
+                        pending_compactions.push(entry);
                     }
                 }
                 AgentItem::EnvironmentContext { .. } => {}
             }
         }
+        if !pending_compactions.is_empty() {
+            let _ = ensure_assistant_with_compactions(
+                &mut self.ai.messages,
+                &mut pending_compactions,
+            );
+        }
         for msg in &mut self.ai.messages {
             for entry in &mut msg.timeline {
-                if let AiTimelineKind::ToolCall { status, .. } = &mut entry.kind
-                    && *status == AiTimelineToolStatus::Running
+                if let AiTimelineKind::ToolCall {
+                    status,
+                    live_progress,
+                    ..
+                } = &mut entry.kind
                 {
-                    *status = AiTimelineToolStatus::Error;
+                    if *status == AiTimelineToolStatus::Running {
+                        *status = AiTimelineToolStatus::Error;
+                    }
+                    *live_progress = None;
                 }
             }
         }
@@ -2764,6 +2844,7 @@ impl SheetApp {
         self.ai.runtime_turn_view = None;
         self.ai.runtime_turn_reads.clear();
         self.ai.busy = false;
+        finalize_aborted_timeline_in_ai(&mut self.ai);
         if let Some(last) = self.ai.messages.last_mut()
             && last.role == AiRole::Assistant
             && last.content.is_empty()
@@ -5818,20 +5899,13 @@ impl SheetApp {
             self.ai.runtime_streaming_assistant_item_id = None;
             if self.ai.busy {
                 self.ai.busy = false;
+                self.ai.runtime_sandbox_running = false;
+                finalize_aborted_timeline_in_ai(&mut self.ai);
                 let msg = "AI 会话运行线程意外退出，已保留已收到的内容。".to_owned();
                 self.ai.status_hint = msg.clone();
                 if let Some(last) = self.ai.messages.last_mut() {
-                    finalize_live_reasoning_in_msg(last);
-                    for entry in &mut last.timeline {
-                        if let AiTimelineKind::ToolCall { status, .. } = &mut entry.kind
-                            && *status == AiTimelineToolStatus::Running
-                        {
-                            *status = AiTimelineToolStatus::Error;
-                        }
-                    }
                     last.error = Some(msg);
                 }
-                invalidate_last_card_height(&mut self.ai);
             }
         }
         if events.is_empty() {
@@ -6392,14 +6466,20 @@ impl SheetApp {
                     if let Some(last) = self.ai.messages.last_mut() {
                         finalize_live_reasoning_in_msg(last);
                         for entry in &mut last.timeline {
-                            if let AiTimelineKind::ToolCall { status: st, .. } = &mut entry.kind
-                                && *st == AiTimelineToolStatus::Running
+                            if let AiTimelineKind::ToolCall {
+                                status: st,
+                                live_progress,
+                                ..
+                            } = &mut entry.kind
                             {
-                                *st = if matches!(status, TurnEndStatus::Completed) {
-                                    AiTimelineToolStatus::Ok
-                                } else {
-                                    AiTimelineToolStatus::Error
-                                };
+                                if *st == AiTimelineToolStatus::Running {
+                                    *st = if matches!(status, TurnEndStatus::Completed) {
+                                        AiTimelineToolStatus::Ok
+                                    } else {
+                                        AiTimelineToolStatus::Error
+                                    };
+                                }
+                                *live_progress = None;
                             }
                         }
                         push_unique_undo_ids(&mut last.undo_ids, &undo_ids);

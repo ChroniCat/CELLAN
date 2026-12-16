@@ -2942,14 +2942,42 @@ fn codex_reasoning_effort_and_interleaved_timeline_e2e() {
         resumed_assistant.content,
         "验算结果 12 + 30 = 42，已按要求未写入 A1。"
     );
-    assert!(
-        resumed_assistant.timeline.iter().any(|e| {
+    let resumed_cmp_idx = resumed_assistant
+        .timeline
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                AiTimelineKind::Compacted {
+                    mode_label,
+                    summary_preview: Some(prev),
+                    ..
+                } if mode_label == "远端压缩" && prev.contains("已压缩前期计算与拒绝反馈上下文")
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "resumed timeline must restore leading CompactionSummary as Compacted node: {:#?}",
+                resumed_assistant.timeline
+            )
+        });
+    let resumed_r2_idx = resumed_assistant
+        .timeline
+        .iter()
+        .position(|e| {
             matches!(
                 &e.kind,
                 AiTimelineKind::Reasoning { text, live: false, .. } if text.contains("第二轮思考")
             )
-        }),
-        "resumed timeline should restore Reasoning item: {:#?}",
-        resumed_assistant.timeline
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "resumed timeline should restore Reasoning item: {:#?}",
+                resumed_assistant.timeline
+            )
+        });
+    assert!(
+        resumed_cmp_idx < resumed_r2_idx,
+        "restored Compacted node ({resumed_cmp_idx}) must precede post-compaction Reasoning ({resumed_r2_idx})"
     );
 }

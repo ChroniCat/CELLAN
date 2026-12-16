@@ -11558,4 +11558,206 @@ mod grouped_undo_tests {
             "final Markdown answer must stay visible alongside expanded timeline nodes:\n{compact_joined}"
         );
     }
+
+    #[test]
+    fn ai_ux_abort_finalizes_live_timeline_without_stranded_spinners() {
+        use crate::ai_runtime::protocol::{ApprovalDecision, ApprovalRequest, RiskLevel};
+
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let _env = crate::test_env::TestEnv::new("ai_ux_abort_finalizes_timeline");
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 960.0),
+            )),
+            ..Default::default()
+        };
+
+        let make_live_msg = || AiMessage {
+            role: AiRole::Assistant,
+            content: String::new(),
+            reasoning: "正在分析表格".into(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            timeline: vec![
+                AiTimelineEntry::new(
+                    AiTimelineKind::Reasoning {
+                        item_id: 1,
+                        round: 1,
+                        text: "自动折叠思考".into(),
+                        live: true,
+                    },
+                    true,
+                ),
+                AiTimelineEntry {
+                    kind: AiTimelineKind::Reasoning {
+                        item_id: 2,
+                        round: 2,
+                        text: "用户手动展开保留".into(),
+                        live: true,
+                    },
+                    expanded: true,
+                    user_toggled: true,
+                },
+                AiTimelineEntry::new(
+                    AiTimelineKind::ToolCall {
+                        call_id: "call_live".into(),
+                        tool_name: "run_python".into(),
+                        title: "执行 Python 脚本".into(),
+                        arguments_json: "{}".into(),
+                        python_code: Some("print(1)".into()),
+                        python_meta: None,
+                        status: AiTimelineToolStatus::Running,
+                        output_summary: String::new(),
+                        output_detail: String::new(),
+                        duration_ms: 420,
+                        live_progress: Some("沙箱执行中 (0.4s)…".into()),
+                    },
+                    false,
+                ),
+            ],
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        };
+
+        let assert_finalized = |app: &mut SheetApp, msg_idx: usize, label: &str| {
+            let msg = &app.ai.messages[msg_idx];
+            assert!(
+                app.ai.runtime_streaming_assistant_item_id.is_none(),
+                "{label}: runtime_streaming_assistant_item_id must be cleared"
+            );
+            assert!(
+                !app.ai.card_heights.contains_key(&msg_idx),
+                "{label}: card_heights[{msg_idx}] must be invalidated"
+            );
+            assert!(
+                !msg.timeline[0].expanded
+                    && matches!(
+                        msg.timeline[0].kind,
+                        AiTimelineKind::Reasoning { live: false, .. }
+                    ),
+                "{label}: auto-expanded live reasoning must collapse on abort: {:?}",
+                msg.timeline[0]
+            );
+            assert!(
+                msg.timeline[1].expanded
+                    && matches!(
+                        msg.timeline[1].kind,
+                        AiTimelineKind::Reasoning { live: false, .. }
+                    ),
+                "{label}: user-toggled reasoning must stay expanded while live=false: {:?}",
+                msg.timeline[1]
+            );
+            assert!(
+                matches!(
+                    &msg.timeline[2].kind,
+                    AiTimelineKind::ToolCall {
+                        status: AiTimelineToolStatus::Error,
+                        live_progress: None,
+                        ..
+                    }
+                ),
+                "{label}: running ToolCall must transition to Error and clear live_progress: {:?}",
+                msg.timeline[2]
+            );
+            let out = ctx.run(raw.clone(), |ctx| app.draw_ai_panel(ctx));
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
+            }
+            let joined = texts.join("\n");
+            assert!(
+                !joined.contains("正在思考") && !joined.contains("沙箱执行中"),
+                "{label}: aborted timeline must not render stranded live text:\n{joined}"
+            );
+        };
+
+        // 1) Stop during abandoned initial turn (`messages.len() == 2`, empty content/tool_logs).
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.ai.open = true;
+            app.ai.bound_doc_uid = Some(app.doc_uid);
+            app.ai.busy = true;
+            app.ai.runtime_streaming_assistant_item_id = Some(99);
+            app.ai.messages = vec![
+                AiMessage {
+                    role: AiRole::User,
+                    content: "首轮请求".into(),
+                    reasoning: String::new(),
+                    reasoning_open: false,
+                    tool_logs: Vec::new(),
+                    timeline: Vec::new(),
+                    error: None,
+                    undo_ids: Vec::new(),
+                    exported_files: Vec::new(),
+                },
+                make_live_msg(),
+            ];
+            app.ai.card_heights.insert(1, (123, 200.0));
+            app.stop_ai_generation();
+            assert!(!app.ai.busy);
+            assert_eq!(app.ai.messages[1].content, "已停止生成。");
+            assert_finalized(&mut app, 1, "stop_ai_generation");
+        }
+
+        // 2) Workbook-switch abort in `poll_ai`.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.ai.open = true;
+            app.ensure_ai_runtime_session();
+            app.ai.bound_doc_uid = Some(app.doc_uid);
+            app.ai.busy = true;
+            app.ai.runtime_sandbox_running = true;
+            app.ai.runtime_streaming_assistant_item_id = Some(100);
+            app.ai.messages.push(make_live_msg());
+            app.ai.card_heights.insert(0, (456, 200.0));
+            app.doc_uid = app.doc_uid.wrapping_add(1);
+            app.poll_ai(&ctx);
+            assert!(!app.ai.busy);
+            assert!(!app.ai.runtime_sandbox_running);
+            assert!(app.ai.messages[0].error.is_some());
+            assert_finalized(&mut app, 0, "poll_ai doc_switch");
+        }
+
+        // 3) Workbook-switch abort in `resolve_ai_approval`.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.ai.open = true;
+            app.ai.bound_doc_uid = Some(app.doc_uid);
+            app.ai.busy = true;
+            app.ai.runtime_sandbox_running = true;
+            app.ai.runtime_streaming_assistant_item_id = Some(101);
+            app.ai.pending_approval = Some(ApprovalRequest {
+                approval_id: 7,
+                turn_id: 1,
+                call_id: "call_live".into(),
+                tool_name: "run_python".into(),
+                risk: RiskLevel::ReversibleWrite,
+                summary: "执行脚本".into(),
+                detail: None,
+                suggested_session_rule: None,
+                preview: None,
+                captured_revision: None,
+            });
+            app.ai.messages.push(make_live_msg());
+            app.ai.card_heights.insert(0, (789, 200.0));
+            app.doc_uid = app.doc_uid.wrapping_add(1);
+            app.resolve_ai_approval(ApprovalDecision::Approve, &ctx);
+            assert!(!app.ai.busy);
+            assert!(!app.ai.runtime_sandbox_running);
+            assert!(app.ai.messages[0].error.is_some());
+            assert_finalized(&mut app, 0, "resolve_ai_approval doc_switch");
+        }
+    }
 }
