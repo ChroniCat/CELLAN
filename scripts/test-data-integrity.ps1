@@ -72,6 +72,7 @@ try {
     # Pre-compile all required sheetcore targets in one parallel cargo invocation before running serial batches.
     $corePrebuildArgs = @(
         'test', '--locked', '--offline', '-p', 'sheetcore', '--no-run', '--lib',
+        '--test', 'cell_shift_preflight',
         '--test', 'room_cell_shift',
         '--test', 'audit_extra_dist',
         '--test', 'save_failure_injection',
@@ -441,6 +442,10 @@ try {
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",
         "row_styles_levels_threads_xlsx_roundtrip_undo_and_collab")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "cell_shift_preflight") @(
+        "whole_axis_and_multi_insert_reject_tail_overflow_across_all_participants_without_mutating",
+        "whole_axis_insert_allows_full_axis_rules_and_non_overflowing_objects_and_bounds_physical_mapper",
+        "edge_pinned_rules_pivot_filter_layout_and_uniform_tail_styles_allow_insert_and_roundtrip")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "room_cell_shift") @(
         "room_shift_replays_all_metadata_styles_and_foreign_references_atomically",
         "room_shift_reconnect_uses_current_metadata_local_source_path_and_local_values")
@@ -893,6 +898,7 @@ try {
         "collab_outbox_cross_doc_and_session_isolation",
         "data_reorder::cell_shift_room_tests::room_change_in_place_archives_stale_cell_style_and_merge_edits",
         "data_reorder::cell_shift_room_tests::room_change_in_new_tab_preserves_offline_cell_style_and_merge_edits",
+        "data_reorder::cell_shift_room_tests::edge_pinned_rules_pivot_and_uniform_tail_styles_insert_cleanly_offline_and_in_room",
         "m55_trim_selected_cells_ribbon_e2e_multi_sel_protection_locks_undo_xlsx_and_tcp_outbox",
         "m55_cross_entry_semantic_equivalence_s0_s1_s2_s3_xlsx_and_tcp",
         "m55_cross_entry_rejection_atomicity_protection_format_and_collab_lock",

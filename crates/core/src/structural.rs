@@ -2005,7 +2005,7 @@ impl Sheet {
                 self.layout_dirty = true;
                 return;
             }
-            if let Some(moved) = shift.map_range_bounded(f.range.0, f.range.2) {
+            if let Some(moved) = map_range_with_edge_pin(shift, f.range.0, f.range.2, true, false) {
                 if (f.range.0, f.range.2) != moved {
                     (f.range.0, f.range.2) = moved;
                     self.filter_dirty = true;
@@ -2016,7 +2016,7 @@ impl Sheet {
                 self.filter_dirty = true;
                 self.layout_dirty = true;
             }
-        } else if let Some(moved) = shift.map_range_bounded(f.range.1, f.range.3) {
+        } else if let Some(moved) = map_range_with_edge_pin(shift, f.range.1, f.range.3, true, true) {
             if (f.range.1, f.range.3) != moved {
                 (f.range.1, f.range.3) = moved;
                 self.filter_dirty = true;
@@ -2315,9 +2315,9 @@ impl Sheet {
         let mut page_changed = false;
         if let Some((r1, c1, r2, c2)) = self.page.print_area {
             let next = if rows {
-                shift.map_range_bounded(r1, r2).map(|(a, b)| (a, c1, b, c2))
+                map_range_with_edge_pin(shift, r1, r2, true, false).map(|(a, b)| (a, c1, b, c2))
             } else {
-                shift.map_range_bounded(c1, c2).map(|(a, b)| (r1, a, r2, b))
+                map_range_with_edge_pin(shift, c1, c2, true, false).map(|(a, b)| (r1, a, r2, b))
             };
             if next != self.page.print_area {
                 self.page.print_area = next;
@@ -2438,9 +2438,11 @@ impl Sheet {
                 let mut next_sq = Vec::with_capacity(pr.sqref.len());
                 for &(r1, c1, r2, c2) in &pr.sqref {
                     let mapped = if rows {
-                        shift.map_range_bounded(r1, r2).map(|(nr1, nr2)| (nr1, c1, nr2, c2))
+                        map_range_with_edge_pin(shift, r1, r2, true, false)
+                            .map(|(nr1, nr2)| (nr1, c1, nr2, c2))
                     } else {
-                        shift.map_range_bounded(c1, c2).map(|(nc1, nc2)| (r1, nc1, r2, nc2))
+                        map_range_with_edge_pin(shift, c1, c2, true, false)
+                            .map(|(nc1, nc2)| (r1, nc1, r2, nc2))
                     };
                     if let Some(m) = mapped {
                         if m != (r1, c1, r2, c2) {
@@ -2592,12 +2594,12 @@ impl Sheet {
             if sp.source_sheet.is_none() {
                 let (r1, c1, r2, c2) = sp.rect;
                 if rows {
-                    let Some((nr1, nr2)) = shift.map_range_bounded(r1, r2) else {
+                    let Some((nr1, nr2)) = map_range_with_edge_pin(shift, r1, r2, false, false) else {
                         continue;
                     };
                     sp.rect = (nr1, c1, nr2, c2);
                 } else {
-                    let Some((nc1, nc2)) = shift.map_range_bounded(c1, c2) else {
+                    let Some((nc1, nc2)) = map_range_with_edge_pin(shift, c1, c2, false, false) else {
                         continue;
                     };
                     sp.rect = (r1, nc1, r2, nc2);
@@ -2646,15 +2648,54 @@ fn covers_row_span(ranges: &[(u32, u32, u32, u32)], r1: u32, r2: u32, col: u32) 
     }
 }
 
+/// Map an inclusive 1D range `[a, b]` while preserving full-axis (`0..=max_idx`)
+/// coverage and optionally keeping edge-pinned (`hi == max_idx`) ranges pinned on insert.
+fn map_range_with_edge_pin(
+    shift: &MappedShift,
+    a: u32,
+    b: u32,
+    allow_pinned_insert_end: bool,
+    only_fixed_start_pin: bool,
+) -> Option<(u32, u32)> {
+    let max_idx = shift.axis_limit() - 1;
+    let (lo, hi) = (a.min(b), a.max(b));
+    if lo == 0 && hi == max_idx {
+        return Some((0, max_idx));
+    }
+    if !shift.delete && allow_pinned_insert_end && hi == max_idx {
+        let mapped_lo = shift.map_bounded(lo)?;
+        if !only_fixed_start_pin || mapped_lo == lo {
+            return Some((mapped_lo, max_idx));
+        }
+    }
+    shift.map_range_bounded(lo, hi)
+}
+
 fn shift_rule_ranges(ranges: &mut Vec<(u32, u32, u32, u32)>, shift: &MappedShift) {
     ranges.retain_mut(|(r1, c1, r2, c2)| {
         let (first, last, limit) = match shift.axis {
-            crate::refs::Axis::Row => (r1, r2, 1_048_575),
-            crate::refs::Axis::Col => (c1, c2, 16_383),
+            crate::refs::Axis::Row => (r1, r2, crate::sync::MAX_ROWS - 1),
+            crate::refs::Axis::Col => (c1, c2, crate::sync::MAX_COLS - 1),
         };
+        let (lo, hi) = ((*first).min(*last), (*first).max(*last));
         // A rule covering entire columns/rows continues to cover the entire axis.
-        if *first == 0 && *last == limit { return true; }
-        let Some((a, b)) = shift.map_range_bounded(*first, *last) else {
+        if lo == 0 && hi == limit {
+            *first = 0;
+            *last = limit;
+            return true;
+        }
+        // On insert, Excel & WPS shift the start of CF/DV ranges and clamp the end
+        // to the grid boundary (preserving bottom/right-pinned ranges like `A20:A1048576`).
+        if !shift.delete {
+            let Some(a) = shift.map_bounded(lo) else {
+                return false;
+            };
+            let b = shift.map_bounded(hi).unwrap_or(limit);
+            *first = a;
+            *last = b;
+            return true;
+        }
+        let Some((a, b)) = shift.map_range_bounded(lo, hi) else {
             return false;
         };
         *first = a;

@@ -2706,8 +2706,19 @@ impl AxisStructuralPatch {
             Structural::DeleteCols { at, n } => Some((0, at, MAX_ROWS - 1, at + n - 1)),
             Structural::InsertRows { .. } | Structural::InsertCols { .. } => None,
         };
-        if let Some(drect) = deleted_rect
-            && deleted_slice_union_exceeds_cap(sh, drect, MAX_STRUCTURAL_UNDO_CELLS)
+        let harvest_rect = match op {
+            Structural::DeleteRows { at, n } => Some((at, 0, at + n - 1, MAX_COLS - 1)),
+            Structural::DeleteCols { at, n } => Some((0, at, MAX_ROWS - 1, at + n - 1)),
+            Structural::InsertRows { n, .. } if !sh.styles.is_empty() => {
+                Some((MAX_ROWS - n, 0, MAX_ROWS - 1, MAX_COLS - 1))
+            }
+            Structural::InsertCols { n, .. } if !sh.styles.is_empty() => {
+                Some((0, MAX_COLS - n, MAX_ROWS - 1, MAX_COLS - 1))
+            }
+            Structural::InsertRows { .. } | Structural::InsertCols { .. } => None,
+        };
+        if let Some(hrect) = harvest_rect
+            && deleted_slice_union_exceeds_cap(sh, hrect, MAX_STRUCTURAL_UNDO_CELLS)
         {
             return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
         }
@@ -2838,7 +2849,7 @@ impl AxisStructuralPatch {
             };
 
             if si == sheet
-                && let Some(drect) = deleted_rect
+                && let Some(drect) = harvest_rect
             {
                 let recon_table_fills = match op {
                     Structural::DeleteRows { at, n } => compute_recon_table_fills_for_delete_rows(

@@ -65,12 +65,13 @@ pub(crate) fn remap_source_slice(
     sources: &mut [Source], target: &str, one_sheet: bool, axis: crate::refs::Axis,
     band: Option<(u32, u32)>, map: impl Fn(u32, u32) -> Option<(u32, u32)>,
 ) {
-    let remap = |rect: (u32, u32, u32, u32)| {
+    let remap = |rect: (u32, u32, u32, u32), preserve_full_axis: bool| {
         let (a, b, cross_a, cross_b, limit) = match axis {
             crate::refs::Axis::Row => (rect.0, rect.2, rect.1, rect.3, MAX_SRC_ROWS),
             crate::refs::Axis::Col => (rect.1, rect.3, rect.0, rect.2, MAX_SRC_COLS),
         };
         if band.is_some_and(|(lo, hi)| hi < cross_a || lo > cross_b) { return Some(rect); }
+        if preserve_full_axis && band.is_none() && a == 0 && b == limit - 1 { return Some(rect); }
         let (lo, hi) = map(a, b)?;
         if hi >= limit { return None; }
         if (lo, hi) != (a, b) && band.is_some_and(|(lo, hi)| lo > cross_a || hi < cross_b) {
@@ -86,7 +87,7 @@ pub(crate) fn remap_source_slice(
         if source.target_sheet.as_ref().is_none_or(|name| name.eq_ignore_ascii_case(target)) {
             let (r, c) = source.at;
             let rect = source.destination_rect();
-            let mapped = remap(rect);
+            let mapped = remap(rect, false);
             if mapped != Some(rect) {
                 match mapped {
                     Some((r1, c1, r2, c2)) if r2 - r1 == rect.2 - r && c2 - c1 == rect.3 - c
@@ -100,7 +101,7 @@ pub(crate) fn remap_source_slice(
         }
         if let Kind::Internal { sheet, rect } = &mut source.kind
             && sheet.eq_ignore_ascii_case(target) {
-            if let Some(updated) = remap(*rect) {
+            if let Some(updated) = remap(*rect, true) {
                 *rect = updated;
             } else {
                 source.kind = Kind::Unbound(Box::new(source.kind.clone()));
