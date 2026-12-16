@@ -705,6 +705,53 @@ impl SheetApp {
             let max_dim = ImgCache::bucket_dim(
                 rect.width().max(rect.height()) * ctx.pixels_per_point(),
             );
+            let p2 = painter.with_clip_rect(clip);
+            if data.is_none() {
+                match app.doc.collab.media.part_state(&part) {
+                    crate::collab_media::RemotePartState::Loading(sha) => {
+                        app.doc.collab.media.mark_viewport_digest(sha);
+                        app.pump_guest_media_scheduler(Some(ctx));
+                        let cpal = grid_pal.canvas_ui_palette();
+                        p2.rect_filled(rect, 2.0, cpal.surface_subtle());
+                        p2.rect_stroke(
+                            rect,
+                            2.0,
+                            Stroke::new(1.0_f32, cpal.card_border),
+                            egui::StrokeKind::Inside,
+                        );
+                        if rect.width() >= 60.0 && rect.height() >= 22.0 {
+                            p2.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                "图片加载中…",
+                                FontId::proportional(11.0),
+                                cpal.text_weak,
+                            );
+                        }
+                        return;
+                    }
+                    crate::collab_media::RemotePartState::Failed(_) => {
+                        p2.rect_stroke(
+                            rect,
+                            0.0,
+                            Stroke::new(1.0_f32, grid_pal.canvas_ui_palette().err_fg),
+                            egui::StrokeKind::Inside,
+                        );
+                        if dumping {
+                            dump.push(format!(
+                                "pic-broken {} at=({},{},{},{})",
+                                part,
+                                pic_rect_coords.0,
+                                pic_rect_coords.1,
+                                pic_rect_coords.2,
+                                pic_rect_coords.3
+                            ));
+                        }
+                        return;
+                    }
+                    crate::collab_media::RemotePartState::NotTracked => {}
+                }
+            }
             let wb_tag = app
                 .wb
                 .path
@@ -712,14 +759,16 @@ impl SheetApp {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let key = match data.as_ref() {
-                Some(d) => format!("mem#{}#{}@{max_dim}", part, d.len()),
+                Some(d) => match app.doc.collab.media.digest_for_part(&part) {
+                    Some(sha) => format!("media#{}@{max_dim}", crate::collab_media::digest_hex(&sha)),
+                    None => format!("mem#{}#{}@{max_dim}", part, d.len()),
+                },
                 None => format!("{wb_tag}#{}@{max_dim}", part),
             };
             let tex = match data.as_ref() {
                 Some(d) => app.mem_texture_state(&key, d, max_dim, dumping, ctx),
                 None => app.img_texture_state(&key, &part, max_dim, dumping, ctx),
             };
-            let p2 = painter.with_clip_rect(clip);
             match tex {
                 ImgTexState::Ready(t) => {
                     let u0 = crop[0].clamp(0.0, 0.9);

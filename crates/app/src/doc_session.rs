@@ -741,6 +741,8 @@ pub(crate) struct DocCollabState {
     pub(crate) pending_bg_net_events: Vec<net::NetEvent>,
     /// Only attached to a prefetched frame. Direct drains have no deadline.
     pub(crate) pending_dispatch: Option<(egui::Context, Instant)>,
+    /// 协作二进制媒体通道（浮动图片与单元格图片）按需优先拉取、去重缓存与另存完整性守卫状态。
+    pub(crate) media: crate::collab_media::GuestMediaState,
 }
 
 impl DocCollabState {
@@ -822,6 +824,7 @@ impl DocCollabState {
             failover_retry_at: None,
             pending_bg_net_events: Vec::new(),
             pending_dispatch: None,
+            media: crate::collab_media::GuestMediaState::default(),
         }
     }
 

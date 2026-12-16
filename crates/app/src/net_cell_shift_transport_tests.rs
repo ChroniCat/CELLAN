@@ -54,10 +54,16 @@ fn check(host: &Net) -> Sender<Result<Arc<CellShiftPatch>, String>> {
 }
 
 fn send_overlay(host: &Net, wb: &Workbook) {
-    let NetEvent::CaptureCellShiftOverlay(reply) = wait_event(host, |ev| {
-        matches!(ev, NetEvent::CaptureCellShiftOverlay(_))
-    }) else {
-        unreachable!()
+    let reply = match wait_event(host, |ev| {
+        matches!(
+            ev,
+            NetEvent::CaptureCellShiftOverlay(_) | NetEvent::CaptureLegacyInlineOverlay(_)
+        )
+    }) {
+        NetEvent::CaptureCellShiftOverlay(reply) | NetEvent::CaptureLegacyInlineOverlay(reply) => {
+            reply
+        }
+        _ => unreachable!(),
     };
     reply.send(CellShiftOverlay::capture(wb)).unwrap();
 }

@@ -20,6 +20,10 @@ const MAX_OVERLAY_PICTURE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OVERLAY_TOTAL_PICTURE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_OVERLAY_PICTURE_B64_BYTES: usize = MAX_OVERLAY_PICTURE_BYTES * 4 / 3 + 16;
 const MAX_OVERLAY_TOTAL_PICTURE_B64_BYTES: usize = MAX_OVERLAY_TOTAL_PICTURE_BYTES * 4 / 3 + 1024;
+/// Gen 9 轻量级快照单工作表最多携带的浮动图片元数据条目数。
+pub const MAX_OVERLAY_PICTURES_PER_SHEET: usize = 16_384;
+/// Gen 9 轻量级快照整簿媒体摘要清单（`picture_media_manifest` / `cell_image_metas`）条目数上限。
+pub const MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES: usize = 32_768;
 
 #[inline]
 const fn base64_encoded_len(raw_len: usize) -> usize {
@@ -1071,6 +1075,75 @@ impl PivotGeometry {
     }
 }
 
+enum OverlayCaptureMode<'a> {
+    LegacyInline,
+    DeferredMedia {
+        known_digests: &'a std::collections::BTreeMap<String, crate::pic::MediaDigest>,
+        finalize_missing: bool,
+    },
+}
+
+/// Gen 9+ content-addressed floating-picture media descriptor carried in lightweight overlays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayMediaEntry {
+    pub part: String,
+    #[serde(with = "crate::sync::hex32_serde")]
+    pub sha256: [u8; 32],
+    pub byte_len: u64,
+    /// True when the host's authoritative bytes live in RAM (`pic.data.is_some()`) rather than
+    /// the on-disk base package, preventing shared-drive peers from trusting a stale disk part.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_memory: bool,
+}
+
+impl OverlayMediaEntry {
+    pub fn valid(&self) -> bool {
+        crate::pic::valid_media_part(&self.part)
+            && self.byte_len > 0
+            && self.byte_len <= crate::sync::MAX_MEDIA_ASSET_BYTES
+    }
+}
+
+/// Gen 9+ content-addressed WPS `_xlfn.DISPIMG` cell-image descriptor carried in lightweight overlays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayCellImageMeta {
+    pub id: String,
+    pub ext: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alt: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(with = "crate::sync::hex32_serde")]
+    pub sha256: [u8; 32],
+    pub byte_len: u64,
+}
+
+impl OverlayCellImageMeta {
+    pub fn valid(&self) -> bool {
+        !self.id.is_empty()
+            && self.id.len() <= 32_767
+            && !self.id.chars().any(char::is_control)
+            && !self.ext.is_empty()
+            && self.ext.len() <= 16
+            && self.ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            && self.alt.len() <= crate::sync::MAX_COMPACT_TEXT_BYTES
+            && self.width > 0
+            && self.height > 0
+            && self.byte_len > 0
+            && self.byte_len <= crate::sync::MAX_MEDIA_ASSET_BYTES
+    }
+
+    pub fn to_cell_image(&self, data: std::sync::Arc<Vec<u8>>) -> crate::cell_images::CellImage {
+        crate::cell_images::CellImage {
+            data,
+            ext: self.ext.clone(),
+            alt: self.alt.clone(),
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct OverlayPictureAsset {
     part: String,
@@ -1280,6 +1353,17 @@ pub struct CellShiftOverlay {
     /// Gen 6+ 宿主因 `wb.sources` 超预算或含非法项而有意省略 `full_sources` 时置 true，防止覆盖磁盘副本已有 `wb.sources`。
     #[serde(default, skip_serializing_if = "is_false")]
     full_sources_omitted: bool,
+    /// Gen 9+ 去重后的浮动图片内容摘要清单（`Some` 表示宿主启用独立二进制媒体通道，不内联 `picture_assets`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    picture_media_manifest: Option<Vec<OverlayMediaEntry>>,
+    /// Gen 9+ 去重后的单元格嵌入图片（`_xlfn.DISPIMG`）元数据与内容摘要清单（取代内联 Base64 `cell_images`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cell_image_metas: Option<Vec<OverlayCellImageMeta>>,
+    /// Host-local (non-wire) set of disk-backed picture part names still awaiting background
+    /// digest hydration via [`Self::hydrate_media_manifest`]. Always empty after
+    /// [`Self::capture_for_media_channel`], finalization (`finalize_missing = true`), or deserialization.
+    #[serde(skip)]
+    media_manifest_unresolved: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1735,7 +1819,36 @@ impl CellShiftOverlay {
 
     #[inline]
     pub fn has_cell_images(&self) -> bool {
-        self.cell_images.as_ref().is_some_and(|images| !images.is_empty())
+        self.cell_images
+            .as_ref()
+            .is_some_and(|images| !images.is_empty())
+            || self
+                .cell_image_metas
+                .as_ref()
+                .is_some_and(|metas| !metas.is_empty())
+    }
+
+    #[inline]
+    pub fn uses_media_channel(&self) -> bool {
+        self.picture_media_manifest.is_some()
+    }
+
+    #[inline]
+    pub fn picture_media_manifest(&self) -> Option<&[OverlayMediaEntry]> {
+        self.picture_media_manifest.as_deref()
+    }
+
+    #[inline]
+    pub fn cell_image_metas(&self) -> Option<&[OverlayCellImageMeta]> {
+        self.cell_image_metas.as_deref()
+    }
+
+    /// True when this Gen 9 overlay still references disk-backed picture parts awaiting background
+    /// digest hydration via [`Self::hydrate_media_manifest`]. Always `false` after
+    /// [`Self::capture_for_media_channel`], finalization (`finalize_missing = true`), or deserialization.
+    #[inline]
+    pub fn has_unresolved_media_manifest(&self) -> bool {
+        !self.media_manifest_unresolved.is_empty()
     }
 
     pub fn skipped_pictures(&self) -> u32 {
@@ -1802,7 +1915,16 @@ impl CellShiftOverlay {
                 return Err("工作簿含有较长的可编辑区域名称，请升级客户端后加入，以保留工作表的编辑权限。");
             }
         }
-        if self.skipped_pictures != 0 || self.sheets.iter().any(|s| !s.picture_assets.is_empty()) {
+        if self.skipped_pictures != 0
+            || self.sheets.iter().any(|s| {
+                !s.picture_assets.is_empty()
+                    || s.picture_metas.as_ref().is_some_and(|m| !m.is_empty())
+            })
+            || self
+                .picture_media_manifest
+                .as_ref()
+                .is_some_and(|m| !m.is_empty())
+        {
             return Err("工作簿含有嵌入图片，当前客户端未声明图片同步能力，请升级客户端后加入。");
         }
         Ok(())
@@ -1896,7 +2018,9 @@ impl CellShiftOverlay {
             .saturating_add(self.pivot_shifts.len())
             .saturating_add(self.biff8_row_ops.len())
             .saturating_add(self.external_links.as_ref().map_or(0, Vec::len))
-            .saturating_add(self.full_sources.len());
+            .saturating_add(self.full_sources.len())
+            .saturating_add(self.picture_media_manifest.as_ref().map_or(0, Vec::len))
+            .saturating_add(self.cell_image_metas.as_ref().map_or(0, Vec::len));
 
         let sheet_count = self.sheets.len();
         sheet_count <= crate::sync::MAX_SHEET_INDEX
@@ -1979,7 +2103,7 @@ impl CellShiftOverlay {
                             && p.len() <= crate::sync::MAX_SHORT_TEXT
                     })
                     && s.picture_metas.as_ref().is_none_or(|v| {
-                        v.len() <= MAX_CANVAS_OBJECTS_PER_SHEET
+                        v.len() <= MAX_OVERLAY_PICTURES_PER_SHEET
                             && v.iter().all(PortablePictureMeta::valid)
                     })
                     && s.zoom_scale.is_none_or(|z| (10..=400).contains(&z))
@@ -2044,6 +2168,24 @@ impl CellShiftOverlay {
             })
             && (!self.full_sources_omitted || self.full_sources.is_empty())
             && crate::peer_meta::valid_external_sources_list(&self.full_sources)
+            && self.picture_media_manifest.as_ref().is_none_or(|entries| {
+                entries.len() <= MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES && {
+                    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+                    entries
+                        .iter()
+                        .all(|e| e.valid() && seen.insert(e.part.as_str()))
+                }
+            })
+            && self.cell_image_metas.as_ref().is_none_or(|metas| {
+                self.cell_images.is_none()
+                    && metas.len() <= MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES
+                    && {
+                        let mut seen = std::collections::HashSet::with_capacity(metas.len());
+                        metas
+                            .iter()
+                            .all(|m| m.valid() && seen.insert(m.id.as_str()))
+                    }
+            })
     }
 
     pub fn external_links_omitted(&self) -> bool {
@@ -2054,13 +2196,114 @@ impl CellShiftOverlay {
         self.full_sources_omitted
     }
 
+    /// Legacy Gen 8 / inline-Base64 overlay capture (bounded at 8 MiB/image, 24 MiB total).
+    /// Uses single-open `MediaZipSource` internally instead of reopening the `.xlsx` ZIP per picture.
     pub fn capture(wb: &Workbook) -> Self {
+        Self::capture_inner(wb, OverlayCaptureMode::LegacyInline)
+    }
+
+    /// Gen 9 zero-disk-I/O lightweight overlay capture: emits complete picture & `DISPIMG` metadata
+    /// plus SHA-256 digests from in-memory bytes and `known_digests`, with zero ZIP reads and zero Base64.
+    /// Call [`Self::hydrate_media_manifest`] on a background worker if any disk-backed parts were not
+    /// yet present in `known_digests`.
+    pub fn capture_deferred_media(
+        wb: &Workbook,
+        known_digests: &std::collections::BTreeMap<String, crate::pic::MediaDigest>,
+    ) -> Self {
+        Self::capture_inner(
+            wb,
+            OverlayCaptureMode::DeferredMedia {
+                known_digests,
+                finalize_missing: false,
+            },
+        )
+    }
+
+    /// Gen 9 complete lightweight overlay capture for background snapshot workers & tests:
+    /// batch-indexes disk picture digests in a single ZIP open / OLE decrypt (O(1) streaming RAM),
+    /// emits zero Base64 `picture_assets` / `cell_images`, and marks only truly unreadable or >64 MiB
+    /// images as `skipped_pictures`.
+    pub fn capture_for_media_channel(wb: &Workbook) -> Self {
+        let digests = wb.index_picture_media_digests();
+        Self::capture_inner(
+            wb,
+            OverlayCaptureMode::DeferredMedia {
+                known_digests: &digests,
+                finalize_missing: true,
+            },
+        )
+    }
+
+    /// Fill any unresolved disk-backed entries in `picture_media_manifest` from a precomputed digest
+    /// map before wire transmission. When `finalize_missing` is true, parts that remain missing
+    /// (e.g. deleted/corrupt source file or >64 MiB) are counted in `skipped_pictures` once and cleared
+    /// from the unresolved set so subsequent calls are idempotent and never double-count.
+    pub fn hydrate_media_manifest(
+        &mut self,
+        digests: &std::collections::BTreeMap<String, crate::pic::MediaDigest>,
+        finalize_missing: bool,
+    ) {
+        let Some(manifest) = &mut self.picture_media_manifest else {
+            return;
+        };
+        if self.media_manifest_unresolved.is_empty() {
+            return;
+        }
+        let mut by_part: std::collections::BTreeMap<String, OverlayMediaEntry> = manifest
+            .drain(..)
+            .map(|e| (e.part.clone(), e))
+            .collect();
+        let mut still_unresolved = BTreeSet::new();
+        for part in std::mem::take(&mut self.media_manifest_unresolved) {
+            if by_part.contains_key(&part) {
+                continue;
+            }
+            if let Some(d) = digests.get(&part)
+                && d.byte_len > 0
+                && d.byte_len <= crate::sync::MAX_MEDIA_ASSET_BYTES
+                && crate::pic::valid_media_part(&part)
+                && by_part.len() < MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES
+            {
+                by_part.insert(
+                    part.clone(),
+                    OverlayMediaEntry {
+                        part,
+                        sha256: d.sha256,
+                        byte_len: d.byte_len,
+                        in_memory: false,
+                    },
+                );
+            } else if finalize_missing {
+                let occurrences = self
+                    .sheets
+                    .iter()
+                    .filter_map(|s| s.picture_metas.as_deref())
+                    .flat_map(|metas| metas.iter())
+                    .filter(|m| m.part == part)
+                    .count() as u32;
+                self.skipped_pictures = self.skipped_pictures.saturating_add(occurrences.max(1));
+            } else {
+                still_unresolved.insert(part);
+            }
+        }
+        self.media_manifest_unresolved = still_unresolved;
+        *manifest = by_part.into_values().collect();
+    }
+
+    fn capture_inner(wb: &Workbook, mode: OverlayCaptureMode<'_>) -> Self {
         use crate::participant::CoordParticipant;
 
+        let is_deferred = matches!(mode, OverlayCaptureMode::DeferredMedia { .. });
         let mut total_pic_bytes = 0usize;
         let mut total_pic_b64 = 0usize;
         let mut skipped_pictures = 0u32;
-        let mut encrypted_zip: Option<Option<zip::ZipArchive<std::io::Cursor<Vec<u8>>>>> = None;
+        let mut zip_source: Option<Option<crate::pic::MediaZipSource>> = None;
+        let mut deferred_manifest: std::collections::BTreeMap<String, OverlayMediaEntry> =
+            std::collections::BTreeMap::new();
+        let mut deferred_invalid_parts: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut deferred_unresolved: BTreeSet<String> = BTreeSet::new();
+        let mut pending_disk_counts: HashMap<String, u32> = HashMap::new();
         let (external_links, external_links_omitted) = if wb.links.is_empty() {
             (None, false)
         } else if crate::peer_meta::valid_external_links_list(&wb.links)
@@ -2077,9 +2320,48 @@ impl CellShiftOverlay {
         } else {
             (Vec::new(), true)
         };
+        let (cell_images, cell_image_metas) = if is_deferred {
+            let assets = crate::cell_images::used_assets(wb);
+            let mut ptr_digests: HashMap<(usize, usize), crate::pic::MediaDigest> = HashMap::new();
+            let mut metas = Vec::with_capacity(assets.len());
+            for (id, img) in assets {
+                if metas.len() >= MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES {
+                    break;
+                }
+                if !crate::cell_images::valid_asset(&id, &img)
+                    || (img.data.len() as u64) > crate::sync::MAX_MEDIA_ASSET_BYTES
+                {
+                    continue;
+                }
+                let ptr_key = (std::sync::Arc::as_ptr(&img.data) as usize, img.data.len());
+                let digest = *ptr_digests
+                    .entry(ptr_key)
+                    .or_insert_with(|| crate::pic::MediaDigest::of_bytes(&img.data));
+                let meta = OverlayCellImageMeta {
+                    id,
+                    ext: img.ext,
+                    alt: img.alt,
+                    width: img.width,
+                    height: img.height,
+                    sha256: digest.sha256,
+                    byte_len: digest.byte_len,
+                };
+                if meta.valid() {
+                    metas.push(meta);
+                }
+            }
+            (None, Some(metas))
+        } else {
+            (Some(crate::cell_images::used_assets(wb)), None)
+        };
+        let pic_meta_cap = if is_deferred {
+            MAX_OVERLAY_PICTURES_PER_SHEET
+        } else {
+            MAX_CANVAS_OBJECTS_PER_SHEET
+        };
         let mut overlay = Self {
             format_version: CURRENT_OVERLAY_FORMAT_VERSION,
-            cell_images: Some(crate::cell_images::used_assets(wb)),
+            cell_images,
             sheets: wb
                 .sheets
                 .iter()
@@ -2094,97 +2376,181 @@ impl CellShiftOverlay {
                         None
                     };
                     let mut picture_assets = Vec::new();
-                    for pic in &s.pictures {
-                        let (r1, c1, r2, c2) = pic.rect;
-                        let norm_rect = (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
-                        if !valid_rect(&norm_rect) || pic.part.len() > crate::sync::MAX_SHORT_TEXT {
-                            skipped_pictures = skipped_pictures.saturating_add(1);
-                            continue;
-                        }
-                        let mut raw_bytes: Option<std::borrow::Cow<'_, [u8]>> = pic
-                            .data
-                            .as_deref()
-                            .map(|b| std::borrow::Cow::Borrowed(b.as_slice()))
-                            .or_else(|| {
-                                wb.path
+                    let mut picture_metas = Vec::with_capacity(s.pictures.len().min(pic_meta_cap));
+                    match mode {
+                        OverlayCaptureMode::LegacyInline => {
+                            for pic in &s.pictures {
+                                let (r1, c1, r2, c2) = pic.rect;
+                                let norm_rect =
+                                    (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+                                if !valid_rect(&norm_rect)
+                                    || pic.part.len() > crate::sync::MAX_SHORT_TEXT
+                                {
+                                    skipped_pictures = skipped_pictures.saturating_add(1);
+                                    continue;
+                                }
+                                let raw_bytes: Option<std::borrow::Cow<'_, [u8]>> = pic
+                                    .data
                                     .as_deref()
-                                    .and_then(|p| crate::pic::read_part(p, &pic.part))
-                                    .map(std::borrow::Cow::Owned)
-                            });
-                        // 加密工作簿（OLE 容器）不能直接按普通 ZIP 读取，需用源文件打开密码解密后再提取图片部件
-                        if raw_bytes.is_none() && wb.path.is_some() {
-                            let archive_opt = encrypted_zip.get_or_insert_with(|| {
-                                let path = wb.path.as_deref()?;
-                                let enc = wb
-                                    .source_encryption
-                                    .as_ref()
-                                    .or(wb.encryption.as_ref())?;
-                                let decrypted = crate::crypto::decrypt(path, &enc.password).ok()?;
-                                zip::ZipArchive::new(std::io::Cursor::new(decrypted)).ok()
-                            });
-                            if let Some(archive) = archive_opt.as_mut() {
-                                if let Ok(mut entry) = archive.by_name(&pic.part) {
-                                    let mut buf = Vec::new();
-                                    if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
-                                        raw_bytes = Some(std::borrow::Cow::Owned(buf));
+                                    .map(|b| std::borrow::Cow::Borrowed(b.as_slice()))
+                                    .or_else(|| {
+                                        let src_opt = zip_source
+                                            .get_or_insert_with(|| wb.open_media_zip_source());
+                                        src_opt
+                                            .as_mut()
+                                            .and_then(|src| {
+                                                src.read_part(&pic.part, MAX_OVERLAY_PICTURE_BYTES)
+                                            })
+                                            .map(std::borrow::Cow::Owned)
+                                    });
+                                let Some(bytes) = raw_bytes else {
+                                    skipped_pictures = skipped_pictures.saturating_add(1);
+                                    continue;
+                                };
+                                let encoded_len = base64_encoded_len(bytes.len());
+                                if bytes.is_empty()
+                                    || bytes.len() > MAX_OVERLAY_PICTURE_BYTES
+                                    || encoded_len > MAX_OVERLAY_PICTURE_B64_BYTES
+                                    || total_pic_bytes.saturating_add(bytes.len())
+                                        > MAX_OVERLAY_TOTAL_PICTURE_BYTES
+                                    || total_pic_b64.saturating_add(encoded_len)
+                                        > MAX_OVERLAY_TOTAL_PICTURE_B64_BYTES
+                                {
+                                    skipped_pictures = skipped_pictures.saturating_add(1);
+                                    continue;
+                                }
+                                let ext = if pic.ext.trim().is_empty() {
+                                    "png".to_string()
+                                } else {
+                                    let mut e = pic.ext.trim().to_ascii_lowercase();
+                                    truncate_utf8_bytes(&mut e, 16);
+                                    e
+                                };
+                                let mut pic_name = pic.name.clone();
+                                truncate_utf8_bytes(&mut pic_name, crate::sync::MAX_SHORT_TEXT);
+                                let rot_deg = if pic.rot_deg.is_finite() {
+                                    pic.rot_deg
+                                } else {
+                                    0.0
+                                };
+                                let mut crop = pic.crop;
+                                for v in &mut crop {
+                                    if !v.is_finite() {
+                                        *v = 0.0;
+                                    } else {
+                                        *v = v.clamp(0.0, 0.95);
                                     }
                                 }
+                                let asset = OverlayPictureAsset {
+                                    part: pic.part.clone(),
+                                    rect: norm_rect,
+                                    off: pic.off,
+                                    ext,
+                                    name: pic_name,
+                                    rot_deg,
+                                    crop,
+                                    data_b64: base64::engine::general_purpose::STANDARD
+                                        .encode(bytes.as_ref()),
+                                };
+                                if asset.valid() {
+                                    total_pic_bytes = total_pic_bytes.saturating_add(bytes.len());
+                                    total_pic_b64 =
+                                        total_pic_b64.saturating_add(asset.data_b64.len());
+                                    picture_assets.push(asset);
+                                } else {
+                                    skipped_pictures = skipped_pictures.saturating_add(1);
+                                }
                             }
+                            picture_metas.extend(
+                                s.pictures
+                                    .iter()
+                                    .map(PortablePictureMeta::from_picture)
+                                    .filter(PortablePictureMeta::valid)
+                                    .take(pic_meta_cap),
+                            );
                         }
-                        let Some(bytes) = raw_bytes else {
-                            skipped_pictures = skipped_pictures.saturating_add(1);
-                            continue;
-                        };
-                        let encoded_len = base64_encoded_len(bytes.len());
-                        if bytes.is_empty()
-                            || bytes.len() > MAX_OVERLAY_PICTURE_BYTES
-                            || encoded_len > MAX_OVERLAY_PICTURE_B64_BYTES
-                            || total_pic_bytes.saturating_add(bytes.len())
-                                > MAX_OVERLAY_TOTAL_PICTURE_BYTES
-                            || total_pic_b64.saturating_add(encoded_len)
-                                > MAX_OVERLAY_TOTAL_PICTURE_B64_BYTES
-                        {
-                            skipped_pictures = skipped_pictures.saturating_add(1);
-                            continue;
-                        }
-                        let ext = if pic.ext.trim().is_empty() {
-                            "png".to_string()
-                        } else {
-                            let mut e = pic.ext.trim().to_ascii_lowercase();
-                            truncate_utf8_bytes(&mut e, 16);
-                            e
-                        };
-                        let mut pic_name = pic.name.clone();
-                        truncate_utf8_bytes(&mut pic_name, crate::sync::MAX_SHORT_TEXT);
-                        let rot_deg = if pic.rot_deg.is_finite() {
-                            pic.rot_deg
-                        } else {
-                            0.0
-                        };
-                        let mut crop = pic.crop;
-                        for v in &mut crop {
-                            if !v.is_finite() {
-                                *v = 0.0;
-                            } else {
-                                *v = v.clamp(0.0, 0.95);
+                        OverlayCaptureMode::DeferredMedia {
+                            known_digests,
+                            finalize_missing,
+                        } => {
+                            for pic in &s.pictures {
+                                let meta = PortablePictureMeta::from_picture(pic);
+                                if picture_metas.len() >= pic_meta_cap
+                                    || !meta.valid()
+                                    || !crate::pic::valid_media_part(&meta.part)
+                                {
+                                    skipped_pictures = skipped_pictures.saturating_add(1);
+                                    continue;
+                                }
+                                picture_metas.push(meta);
+                                if let Some(data) = &pic.data {
+                                    if !data.is_empty()
+                                        && (data.len() as u64)
+                                            <= crate::sync::MAX_MEDIA_ASSET_BYTES
+                                    {
+                                        let already_mem = deferred_manifest
+                                            .get(&pic.part)
+                                            .is_some_and(|e| e.in_memory);
+                                        if !already_mem
+                                            && (deferred_manifest.contains_key(&pic.part)
+                                                || deferred_manifest.len()
+                                                    < MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES)
+                                        {
+                                            let d = crate::pic::MediaDigest::of_bytes(data);
+                                            deferred_manifest.insert(
+                                                pic.part.clone(),
+                                                OverlayMediaEntry {
+                                                    part: pic.part.clone(),
+                                                    sha256: d.sha256,
+                                                    byte_len: d.byte_len,
+                                                    in_memory: true,
+                                                },
+                                            );
+                                            deferred_invalid_parts.remove(&pic.part);
+                                            deferred_unresolved.remove(&pic.part);
+                                            pending_disk_counts.remove(&pic.part);
+                                        }
+                                    } else {
+                                        // Oversized (>64 MiB) or empty in-memory image is permanently
+                                        // unservable: count once now and never leave unresolved so
+                                        // `hydrate_media_manifest` cannot resurrect a stale disk digest.
+                                        deferred_invalid_parts.insert(pic.part.clone());
+                                        deferred_unresolved.remove(&pic.part);
+                                        let prior_pending =
+                                            pending_disk_counts.remove(&pic.part).unwrap_or(0);
+                                        skipped_pictures = skipped_pictures
+                                            .saturating_add(1)
+                                            .saturating_add(prior_pending);
+                                    }
+                                } else if !deferred_manifest.contains_key(&pic.part)
+                                    && !deferred_invalid_parts.contains(&pic.part)
+                                {
+                                    if let Some(d) = known_digests.get(&pic.part)
+                                        && d.byte_len > 0
+                                        && d.byte_len <= crate::sync::MAX_MEDIA_ASSET_BYTES
+                                        && deferred_manifest.len()
+                                            < MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES
+                                    {
+                                        deferred_manifest.insert(
+                                            pic.part.clone(),
+                                            OverlayMediaEntry {
+                                                part: pic.part.clone(),
+                                                sha256: d.sha256,
+                                                byte_len: d.byte_len,
+                                                in_memory: false,
+                                            },
+                                        );
+                                    } else if finalize_missing {
+                                        skipped_pictures = skipped_pictures.saturating_add(1);
+                                    } else {
+                                        deferred_unresolved.insert(pic.part.clone());
+                                        *pending_disk_counts.entry(pic.part.clone()).or_insert(0) +=
+                                            1;
+                                    }
+                                } else if deferred_invalid_parts.contains(&pic.part) {
+                                    skipped_pictures = skipped_pictures.saturating_add(1);
+                                }
                             }
-                        }
-                        let asset = OverlayPictureAsset {
-                            part: pic.part.clone(),
-                            rect: norm_rect,
-                            off: pic.off,
-                            ext,
-                            name: pic_name,
-                            rot_deg,
-                            crop,
-                            data_b64: base64::engine::general_purpose::STANDARD.encode(bytes.as_ref()),
-                        };
-                        if asset.valid() {
-                            total_pic_bytes = total_pic_bytes.saturating_add(bytes.len());
-                            total_pic_b64 = total_pic_b64.saturating_add(asset.data_b64.len());
-                            picture_assets.push(asset);
-                        } else {
-                            skipped_pictures = skipped_pictures.saturating_add(1);
                         }
                     }
                     SheetOverlay {
@@ -2250,14 +2616,7 @@ impl CellShiftOverlay {
                             .take(MAX_CANVAS_OBJECTS_PER_SHEET)
                             .cloned()
                             .collect(),
-                        picture_metas: Some(
-                            s.pictures
-                                .iter()
-                                .map(PortablePictureMeta::from_picture)
-                                .filter(PortablePictureMeta::valid)
-                                .take(MAX_CANVAS_OBJECTS_PER_SHEET)
-                                .collect(),
-                        ),
+                        picture_metas: Some(picture_metas),
                         tab_color: s.tab_color,
                         show_gridlines: (!s.show_gridlines).then_some(false),
                         show_headings: (!s.show_headings).then_some(false),
@@ -2314,6 +2673,10 @@ impl CellShiftOverlay {
             links_removed: wb.links_removed,
             full_sources,
             full_sources_omitted,
+            picture_media_manifest: is_deferred
+                .then(|| deferred_manifest.into_values().collect()),
+            cell_image_metas,
+            media_manifest_unresolved: deferred_unresolved,
         };
         let mut ids = HashMap::new();
         for participant in CoordParticipant::ALL {
@@ -2743,7 +3106,27 @@ impl CellShiftOverlay {
         {
             return false;
         }
-        if let Some(assets) = &self.cell_images {
+        if let Some(metas) = &self.cell_image_metas {
+            let meta_by_id: HashMap<&str, &OverlayCellImageMeta> =
+                metas.iter().map(|m| (m.id.as_str(), m)).collect();
+            let prev_len = wb.cell_images.len();
+            wb.cell_images.retain(|id, img| {
+                meta_by_id.get(id.as_str()).is_some_and(|m| {
+                    img.ext == m.ext
+                        && img.alt == m.alt
+                        && img.width == m.width
+                        && img.height == m.height
+                        && img.data.len() as u64 == m.byte_len
+                        && crate::pic::MediaDigest::of_bytes(&img.data).sha256 == m.sha256
+                })
+            });
+            let desired_catalog: std::collections::BTreeSet<String> =
+                wb.cell_images.keys().cloned().collect();
+            if wb.cell_images.len() != prev_len || wb.cell_image_catalog != desired_catalog {
+                wb.cell_image_catalog = desired_catalog;
+                changed = true;
+            }
+        } else if let Some(assets) = &self.cell_images {
             let desired_catalog: std::collections::BTreeSet<String> =
                 assets.keys().cloned().collect();
             if wb.cell_images != *assets || wb.cell_image_catalog != desired_catalog {
@@ -2857,43 +3240,27 @@ impl CellShiftOverlay {
             changed |= sheet_changed;
         }
         if self.has_canvas_objects {
-            let is_disk_backed = !adopt_sheets && wb.path.is_some();
-            let disk_path = is_disk_backed.then(|| wb.path.clone()).flatten();
-            let disk_enc_password = is_disk_backed
-                .then(|| {
-                    wb.source_encryption
-                        .as_ref()
-                        .or(wb.encryption.as_ref())
-                        .map(|e| e.password.clone())
-                })
-                .flatten();
+            let disk_pkg = (!adopt_sheets).then(|| wb.media_package_source()).flatten();
+            let is_disk_backed = disk_pkg.is_some();
             let mut local_package_parts: Option<std::collections::HashSet<String>> = None;
             let mut disk_has_part = |part: &str| -> bool {
                 let parts = local_package_parts.get_or_insert_with(|| {
-                    let mut set = std::collections::HashSet::new();
-                    let Some(path) = disk_path.as_deref() else {
-                        return set;
+                    let Some(pkg) = disk_pkg.as_ref() else {
+                        return std::collections::HashSet::new();
                     };
-                    if let Ok(file) = std::fs::File::open(path)
-                        && let Ok(zip) = zip::ZipArchive::new(file)
-                    {
-                        for name in zip.file_names() {
-                            set.insert(name.to_owned());
-                        }
-                        return set;
-                    }
-                    if let Some(pw) = disk_enc_password.as_deref()
-                        && let Ok(decrypted) = crate::crypto::decrypt(path, pw)
-                        && let Ok(zip) = zip::ZipArchive::new(std::io::Cursor::new(decrypted))
-                    {
-                        for name in zip.file_names() {
-                            set.insert(name.to_owned());
-                        }
-                    }
-                    set
+                    crate::pic::MediaZipSource::open_path_with_optional_password(
+                        &pkg.path,
+                        pkg.enc_password.as_deref(),
+                    )
+                    .map(|src| src.part_names())
+                    .unwrap_or_default()
                 });
                 parts.contains(part)
             };
+            let manifest_by_part: Option<HashMap<&str, &OverlayMediaEntry>> = self
+                .picture_media_manifest
+                .as_deref()
+                .map(|entries| entries.iter().map(|e| (e.part.as_str(), e)).collect());
             let mut charts_to_refresh: Vec<(usize, Vec<usize>)> = Vec::new();
             for (si, (src, dst)) in self.sheets.iter().zip(&mut wb.sheets).enumerate() {
                 // 1. Shapes / TextBoxes full convergence
@@ -3031,9 +3398,58 @@ impl CellShiftOverlay {
                             })
                             .or_insert_with(|| p.data.clone());
                     }
+                    let bytes_match_entry = |bytes: &[u8], entry: &OverlayMediaEntry| -> bool {
+                        bytes.len() as u64 == entry.byte_len
+                            && crate::pic::MediaDigest::of_bytes(bytes).sha256 == entry.sha256
+                    };
                     let mut desired = Vec::with_capacity(want_metas.len());
                     for meta in want_metas {
-                        let resolved_data = if adopt_sheets || !is_disk_backed {
+                        let resolved_data = if let Some(manifest_map) = &manifest_by_part {
+                            if let Some(&entry) = manifest_map.get(meta.part.as_str()) {
+                                if adopt_sheets || !is_disk_backed {
+                                    // Gen 9 blank invite guest: install ALL manifest-backed pictures
+                                    // (`data: None` pending media-channel pull), reusing already-hydrated
+                                    // local `Arc` bytes whenever the SHA-256 & length still match.
+                                    existing_by_part
+                                        .get(&meta.part)
+                                        .and_then(|opt| opt.clone())
+                                        .filter(|b| bytes_match_entry(b, entry))
+                                        .or_else(|| {
+                                            decoded_by_part
+                                                .get(meta.part.as_str())
+                                                .cloned()
+                                                .filter(|b| bytes_match_entry(b, entry))
+                                        })
+                                } else if let Some(existing_arc) = existing_by_part
+                                    .get(&meta.part)
+                                    .and_then(|opt| opt.as_ref())
+                                    .filter(|b| bytes_match_entry(b, entry))
+                                {
+                                    Some(existing_arc.clone())
+                                } else if !decoded_by_part.is_empty()
+                                    && !entry.in_memory
+                                    && disk_has_part(&meta.part)
+                                {
+                                    // Shared-drive disk-backed peer prefers lazy local base part over inline bytes.
+                                    None
+                                } else if let Some(data) = decoded_by_part
+                                    .get(meta.part.as_str())
+                                    .cloned()
+                                    .filter(|b| bytes_match_entry(b, entry))
+                                {
+                                    Some(data)
+                                } else {
+                                    // Either already lazy on local disk or pending media-channel pull:
+                                    // install `data: None` with zero UI-thread SMB/OLE disk I/O.
+                                    None
+                                }
+                            } else if is_disk_backed && disk_has_part(&meta.part) {
+                                None
+                            } else {
+                                // Host marked this part unreadable or >64 MiB (absent from manifest).
+                                continue;
+                            }
+                        } else if adopt_sheets || !is_disk_backed {
                             let bytes = decoded_by_part.get(meta.part.as_str()).cloned().or_else(|| {
                                 existing_by_part
                                     .get(&meta.part)
@@ -3067,7 +3483,8 @@ impl CellShiftOverlay {
                         && dst.pictures.iter().zip(desired.iter()).all(|(cur, want)| {
                             PortablePictureMeta::from_picture(cur)
                                 == PortablePictureMeta::from_picture(want)
-                                && (is_disk_backed || cur.data.is_some() == want.data.is_some())
+                                && ((is_disk_backed && manifest_by_part.is_none())
+                                    || cur.data.is_some() == want.data.is_some())
                         });
                     if !pics_same {
                         dst.pictures = desired;
@@ -4253,5 +4670,295 @@ mod pivot_overlay_tests {
         assert_eq!(guest.sheets[0].hidden_rows.intervals(), &[(1, 2)]);
         assert!(guest.sheets[0].hidden_rows_user.contains(&7));
         assert!(guest.sheets[0].filter_dirty, "in-place advanced hidden_rows update must mark filter_dirty");
+    }
+
+    #[test]
+    fn gen9_lightweight_media_manifest_handles_1024_pics_over_24mb_dispimg_and_save_guard() {
+        use crate::cell_images::CellImage;
+        use crate::pic::{MediaDigest, Picture};
+        use std::sync::Arc;
+
+        // 1. Build a host workbook with 1024 pictures totaling >24 MiB (e.g. 1024 x 32 KiB = 32 MiB)
+        //    plus 2 WPS DISPIMG cell images (sharing one blob to verify dedup).
+        let mut host = make_sales_wb();
+        let mut unique_blobs: Vec<(String, Arc<Vec<u8>>, MediaDigest)> = Vec::new();
+        for i in 0..1024usize {
+            let mut blob = vec![0u8; 32 * 1024];
+            blob[0..8].copy_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+            blob[8..16].copy_from_slice(&(i as u64).to_le_bytes());
+            let arc = Arc::new(blob);
+            let digest = MediaDigest::of_bytes(&arc);
+            let part = format!("xl/media/swatch_{i}.png");
+            host.sheets[0].pictures.push(Picture {
+                rect: (i as u32, 0, i as u32 + 1, 1),
+                off: [0; 4],
+                part: part.clone(),
+                data: Some(arc.clone()),
+                ext: "png".into(),
+                name: format!("Swatch {i}"),
+                rot_deg: 0.0,
+                crop: [0.0; 4],
+            });
+            unique_blobs.push((part, arc, digest));
+        }
+        let sample_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let cell_img_arc = Arc::new(sample_png.clone());
+        let cell_img = CellImage {
+            data: cell_img_arc.clone(),
+            ext: "png".into(),
+            alt: "Logo".into(),
+            width: 32,
+            height: 32,
+        };
+        host.cell_images.insert("ID_SWATCH_1".into(), cell_img.clone());
+        host.cell_image_catalog.insert("ID_SWATCH_1".into());
+        host.cell_images.insert("ID_SWATCH_2".into(), cell_img.clone());
+        host.cell_image_catalog.insert("ID_SWATCH_2".into());
+
+        // Gen 9 lightweight capture carries ZERO inline Base64 bytes and skips 0 pictures!
+        let ov = CellShiftOverlay::capture_for_media_channel(&host);
+        assert!(ov.wire_valid());
+        assert!(ov.uses_media_channel());
+        assert_eq!(ov.skipped_pictures(), 0);
+        assert!(!ov.has_unresolved_media_manifest());
+        assert!(ov.has_cell_images());
+        assert!(ov.cell_images.is_none(), "Gen 9 overlay must omit inline Base64 cell_images");
+        assert!(ov.sheets[0].picture_assets.is_empty(), "Gen 9 overlay must omit inline Base64 picture_assets");
+        assert_eq!(ov.picture_media_manifest().unwrap().len(), 1024);
+        assert_eq!(ov.cell_image_metas().unwrap().len(), 2);
+        assert!(ov.check_legacy_v190_compatibility().is_err());
+
+        let wire = serde_json::to_string(&ov).unwrap();
+        assert!(
+            wire.len() < 1024 * 1024,
+            "1024-picture Gen 9 overlay JSON must stay lightweight (<1 MiB), got {} bytes",
+            wire.len()
+        );
+        let decoded: CellShiftOverlay = serde_json::from_str(&wire).unwrap();
+        assert!(decoded.wire_valid());
+
+        // 2. Blank invite guest adopts all 1024 picture metas with data: None (no drop!),
+        //    save_atomic MUST fail closed until hydrated, and passes verify_saved_package once hydrated.
+        let mut guest = Workbook::new_blank();
+        assert!(decoded.reconcile_sheets(&mut guest, false));
+        assert!(decoded.apply_to_adopting_sheets(&mut guest));
+        assert_eq!(guest.sheets[0].pictures.len(), 1024);
+        assert!(guest.sheets[0].pictures.iter().all(|p| p.data.is_none()));
+        assert!(guest.cell_images.is_empty(), "blank guest leaves DISPIMG absent until hydrated");
+        assert_eq!(guest.unhydrated_picture_parts().len(), 1024);
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_save = dir.path().join("incomplete_guest.xlsx");
+        assert!(
+            crate::xlsx::save_atomic(&bad_save, &guest).is_err(),
+            "pic_write::apply must refuse saving unhydrated remote pictures with missing parts"
+        );
+
+        // Hydrate first picture and DISPIMG assets via M6-clean Workbook helpers
+        assert_eq!(
+            guest.hydrate_picture_parts(&[unique_blobs[0].0.clone()], unique_blobs[0].1.clone()),
+            1
+        );
+        for meta in decoded.cell_image_metas().unwrap() {
+            assert!(guest.hydrate_cell_image(
+                meta.id.clone(),
+                meta.to_cell_image(cell_img_arc.clone()),
+            ));
+        }
+        assert_eq!(guest.cell_images.len(), 2);
+
+        // Reconnect applying the same overlay must preserve already-hydrated picture & DISPIMG bytes
+        let _ = decoded.apply_to_adopting_sheets(&mut guest);
+        assert!(guest.sheets[0].pictures[0].data.is_some());
+        assert_eq!(guest.cell_images.len(), 2);
+
+        // Strip remaining 1023 unhydrated remote pictures (forced failover path) & save cleanly
+        assert_eq!(guest.strip_unhydrated_remote_pictures(), 1023);
+        assert_eq!(guest.sheets[0].pictures.len(), 1);
+        assert!(guest.unhydrated_picture_parts().is_empty());
+        // Replace picture 0 with valid 1x1 PNG bytes so reloaded workbook passes full package verification
+        assert_eq!(
+            guest.hydrate_picture_parts(&[unique_blobs[0].0.clone()], cell_img_arc.clone()),
+            1
+        );
+        let ok_save = dir.path().join("hydrated_guest.xlsx");
+        crate::xlsx::save_atomic(&ok_save, &guest).unwrap();
+        crate::xlsx::verify_saved_package(&ok_save).unwrap();
+        let reloaded = crate::xlsx::load(&ok_save).unwrap();
+        assert_eq!(reloaded.sheets[0].pictures.len(), 1);
+        assert_eq!(reloaded.read_picture_bytes(&reloaded.sheets[0].pictures[0]), Some(sample_png));
+        assert_eq!(reloaded.cell_images.len(), 2);
+    }
+
+    #[test]
+    fn gen9_deferred_overlay_shared_drive_zero_dirty_and_hydrate_manifest_flow() {
+        use crate::pic::{MediaDigest, Picture};
+        use std::sync::Arc;
+
+        let sample_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let shared_path = dir.path().join("shared_drive.xlsx");
+        let mut book = make_sales_wb();
+        let part = crate::pic_write::memory_part(&sample_png, "png");
+        book.sheets[0].pictures.push(Picture {
+            rect: (1, 1, 4, 3),
+            off: [0; 4],
+            part: part.clone(),
+            data: Some(Arc::new(sample_png.clone())),
+            ext: "png".into(),
+            name: "DiskPic".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        book.sheets[0].pictures_dirty = true;
+        crate::xlsx::save_atomic(&shared_path, &book).unwrap();
+
+        let host = crate::xlsx::load(&shared_path).unwrap();
+        let mut shared_guest = crate::xlsx::load(&shared_path).unwrap();
+        assert!(!host.dirty && !shared_guest.dirty);
+
+        // 1. UI-safe zero-disk-I/O capture before background indexing leaves manifest unresolved,
+        //    then background worker calls hydrate_media_manifest with single-open batch digests.
+        let empty = std::collections::BTreeMap::new();
+        let mut deferred = CellShiftOverlay::capture_deferred_media(&host, &empty);
+        assert!(deferred.uses_media_channel());
+        assert!(deferred.has_unresolved_media_manifest());
+        let digests = host.index_picture_media_digests();
+        assert_eq!(digests.get(&part), Some(&MediaDigest::of_bytes(&sample_png)));
+        deferred.hydrate_media_manifest(&digests, true);
+        assert!(!deferred.has_unresolved_media_manifest());
+        assert_eq!(deferred.skipped_pictures(), 0);
+        assert!(deferred.wire_valid());
+        let entry = &deferred.picture_media_manifest().unwrap()[0];
+        assert_eq!(entry.part, part);
+        assert!(!entry.in_memory, "disk-backed host part must advertise in_memory=false");
+
+        // 2. Clean shared-drive peer stays completely clean & lazy with 0 unhydrated parts!
+        assert!(deferred.apply_to(&mut shared_guest));
+        assert!(!shared_guest.dirty && !shared_guest.sheets[0].pictures_dirty);
+        assert!(shared_guest.sheets[0].pictures[0].data.is_none());
+        assert!(shared_guest.unhydrated_picture_parts().is_empty());
+
+        // 3. Host inserts a brand-new in-memory picture; shared-drive peer installs it for media pull.
+        let mut host_edited = host.clone();
+        let mut new_png = sample_png.clone();
+        new_png.extend_from_slice(b"new");
+        let new_part = crate::pic_write::memory_part(&new_png, "png");
+        host_edited.sheets[0].pictures.push(Picture {
+            rect: (6, 1, 9, 3),
+            off: [0; 4],
+            part: new_part.clone(),
+            data: Some(Arc::new(new_png.clone())),
+            ext: "png".into(),
+            name: "NewRemotePic".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        let ov2 = CellShiftOverlay::capture_for_media_channel(&host_edited);
+        assert!(ov2.wire_valid());
+        assert!(ov2
+            .picture_media_manifest()
+            .unwrap()
+            .iter()
+            .any(|e| e.part == new_part && e.in_memory));
+        assert!(ov2.apply_to(&mut shared_guest));
+        assert_eq!(shared_guest.sheets[0].pictures.len(), 2);
+        assert_eq!(shared_guest.unhydrated_picture_parts(), vec![new_part.clone()]);
+        assert_eq!(
+            shared_guest.hydrate_picture_parts(&[new_part], Arc::new(new_png)),
+            1
+        );
+        assert!(shared_guest.unhydrated_picture_parts().is_empty());
+    }
+
+    #[test]
+    fn gen9_manifest_finalization_is_idempotent_and_never_resurrects_oversized_in_memory_part() {
+        use crate::pic::{MediaDigest, Picture};
+        use std::sync::Arc;
+
+        // 1. Finalized missing/unreadable disk parts clear `has_unresolved_media_manifest()`
+        //    and calling `hydrate_media_manifest(..., true)` again does not double-count skips.
+        let mut missing_host = make_sales_wb();
+        missing_host.sheets[0].pictures.push(Picture {
+            rect: (0, 0, 2, 2),
+            off: [0; 4],
+            part: "xl/media/missing_on_disk.png".into(),
+            data: None,
+            ext: "png".into(),
+            name: "Missing1".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        missing_host.sheets[0].pictures.push(Picture {
+            rect: (3, 0, 5, 2),
+            off: [0; 4],
+            part: "xl/media/missing_on_disk.png".into(),
+            data: None,
+            ext: "png".into(),
+            name: "Missing2".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+
+        let finalized = CellShiftOverlay::capture_for_media_channel(&missing_host);
+        assert!(!finalized.has_unresolved_media_manifest());
+        assert_eq!(finalized.skipped_pictures(), 2);
+
+        let empty = std::collections::BTreeMap::new();
+        let mut deferred = CellShiftOverlay::capture_deferred_media(&missing_host, &empty);
+        assert!(deferred.has_unresolved_media_manifest());
+        assert_eq!(deferred.skipped_pictures(), 0);
+        // Non-finalizing hydration with empty map keeps unresolved intact and skipped == 0.
+        deferred.hydrate_media_manifest(&empty, false);
+        assert!(deferred.has_unresolved_media_manifest());
+        assert_eq!(deferred.skipped_pictures(), 0);
+        // Finalizing hydration clears unresolved and counts both occurrences once.
+        deferred.hydrate_media_manifest(&empty, true);
+        assert!(!deferred.has_unresolved_media_manifest());
+        assert_eq!(deferred.skipped_pictures(), 2);
+        // Second finalizing call is a strict no-op (no double-counting).
+        deferred.hydrate_media_manifest(&empty, true);
+        assert!(!deferred.has_unresolved_media_manifest());
+        assert_eq!(deferred.skipped_pictures(), 2);
+
+        // 2. Oversized (>64 MiB) in-memory picture sharing a disk part name must NOT be resurrected
+        //    from a stale disk digest when `hydrate_media_manifest` runs later.
+        let mut huge_host = make_sales_wb();
+        let shared_part = "xl/media/replaced_huge.png".to_string();
+        huge_host.sheets[0].pictures.push(Picture {
+            rect: (0, 0, 2, 2),
+            off: [0; 4],
+            part: shared_part.clone(),
+            data: Some(Arc::new(vec![0x77; crate::sync::MAX_MEDIA_ASSET_BYTES as usize + 1])),
+            ext: "png".into(),
+            name: "HugeMem".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        let mut deferred_huge = CellShiftOverlay::capture_deferred_media(&huge_host, &empty);
+        assert!(!deferred_huge.has_unresolved_media_manifest());
+        assert_eq!(deferred_huge.skipped_pictures(), 1);
+        assert!(deferred_huge.picture_media_manifest().unwrap().is_empty());
+
+        let mut stale_disk_digests = std::collections::BTreeMap::new();
+        stale_disk_digests.insert(shared_part, MediaDigest::of_bytes(b"stale-disk-bytes"));
+        deferred_huge.hydrate_media_manifest(&stale_disk_digests, true);
+        assert!(
+            deferred_huge.picture_media_manifest().unwrap().is_empty(),
+            "stale disk digest must never resurrect an oversized in-memory picture"
+        );
+        assert_eq!(deferred_huge.skipped_pictures(), 1);
     }
 }

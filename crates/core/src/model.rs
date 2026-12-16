@@ -3808,6 +3808,17 @@ impl BasePackage {
     }
 
     #[inline]
+    pub(crate) fn is_ready_nonblocking(&self) -> bool {
+        match &self.pending_write {
+            Some(signal) => {
+                let guard = signal.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.done && guard.ok
+            }
+            None => true,
+        }
+    }
+
+    #[inline]
     pub(crate) fn ready_path(&self) -> Option<PathBuf> {
         (self.wait_ready() && self.path.is_file()).then(|| self.path.clone())
     }
@@ -4603,24 +4614,308 @@ impl Workbook {
             sh.pictures = next;
         }
     }
+}
 
-    /// 读取浮动图片的原始字节：优先内存 `pic.data`，其次普通 `.xlsx` ZIP，最后尝试使用当前打开密码解密加密 OLE 容器。
+/// Descriptor of the on-disk OOXML package backing a `Workbook`'s lazy media parts,
+/// safe to pass to background host media workers without cloning the `Workbook`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaPackageSource {
+    pub path: PathBuf,
+    pub enc_password: Option<String>,
+}
+
+/// Read-only snapshot of all picture and `cell_images` media references in a `Workbook`
+/// for populating a host-side room media whitelist without mutating `Workbook`.
+#[derive(Clone, Debug, Default)]
+pub struct WorkbookMediaRefs {
+    /// In-memory picture and `cell_images` payloads keyed by content SHA-256 digest (`Arc`-shared).
+    pub in_memory: std::collections::BTreeMap<[u8; 32], std::sync::Arc<Vec<u8>>>,
+    /// Unique disk-backed picture part names (`pic.data.is_none()`).
+    pub disk_picture_parts: std::collections::BTreeSet<String>,
+    /// Backing on-disk package source for `disk_picture_parts`, if any.
+    pub package_source: Option<MediaPackageSource>,
+}
+
+impl Workbook {
+    /// Resolve the on-disk OOXML archive backing lazy media parts in save-precedence order:
+    /// `office_source.normalized_path` → `decrypted` → `path` → `base_package`.
+    ///
+    /// Strictly zero filesystem `stat()` / `exists()` I/O so callers on the UI thread (such as
+    /// [`Self::collect_media_refs`] and [`CellShiftOverlay::apply_to`]) never block on SMB paths;
+    /// background workers handle missing/unreadable files when opening [`MediaZipSource`].
+    pub fn media_package_source(&self) -> Option<MediaPackageSource> {
+        if let Some(path) = self
+            .office_source
+            .as_ref()
+            .and_then(|s| s.normalized_path())
+        {
+            return Some(MediaPackageSource {
+                path: path.to_path_buf(),
+                enc_password: None,
+            });
+        }
+        if let Some(path) = self.decrypted.as_ref() {
+            return Some(MediaPackageSource {
+                path: path.clone(),
+                enc_password: None,
+            });
+        }
+        let enc_password = self
+            .source_encryption
+            .as_ref()
+            .or(self.encryption.as_ref())
+            .map(|e| e.password.clone());
+        if let Some(path) = self.path.as_ref() {
+            return Some(MediaPackageSource {
+                path: path.clone(),
+                enc_password,
+            });
+        }
+        self.base_package
+            .as_ref()
+            .filter(|b| b.is_ready_nonblocking())
+            .map(|b| MediaPackageSource {
+                path: b.path.clone(),
+                enc_password,
+            })
+    }
+
+    /// Open a reusable single-open `MediaZipSource` for batch-indexing or batch-reading media parts
+    /// (plain ZIP, `decrypted`, `office_source`, `base_package`, or once-decrypted encrypted OLE).
+    pub fn open_media_zip_source(&self) -> Option<crate::pic::MediaZipSource> {
+        if let Some(path) = self
+            .office_source
+            .as_ref()
+            .and_then(|s| s.normalized_path())
+            && let Some(src) = crate::pic::MediaZipSource::open_file(path)
+        {
+            return Some(src);
+        }
+        if let Some(path) = self.decrypted.as_ref()
+            && let Some(src) = crate::pic::MediaZipSource::open_file(path)
+        {
+            return Some(src);
+        }
+        if let Some(path) = self.path.as_deref()
+            && let Some(src) = crate::pic::MediaZipSource::open_file(path)
+        {
+            return Some(src);
+        }
+        let enc_pw = self
+            .source_encryption
+            .as_ref()
+            .or(self.encryption.as_ref())
+            .map(|e| e.password.as_str());
+        if let Some(path) = self.base_package.as_ref().and_then(|b| b.ready_path())
+            && let Some(src) =
+                crate::pic::MediaZipSource::open_path_with_optional_password(&path, enc_pw)
+        {
+            return Some(src);
+        }
+        let path = self.path.as_deref()?;
+        let pw = enc_pw?;
+        crate::pic::MediaZipSource::open_encrypted_ole(path, pw)
+    }
+
+    /// 读取浮动图片的原始字节：优先内存 `pic.data`，其次普通 `.xlsx`/解密缓存/基准包 ZIP，最后尝试使用当前打开密码解密加密 OLE 容器。
     pub fn read_picture_bytes(&self, pic: &crate::pic::Picture) -> Option<Vec<u8>> {
         if let Some(data) = &pic.data {
             return Some(data.as_ref().clone());
         }
-        let path = self.path.as_deref()?;
-        if let Some(bytes) = crate::pic::read_part(path, &pic.part) {
-            return Some(bytes);
-        }
-        let enc = self.source_encryption.as_ref().or(self.encryption.as_ref())?;
-        let decrypted = crate::crypto::decrypt(path, &enc.password).ok()?;
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(decrypted)).ok()?;
-        let mut entry = archive.by_name(&pic.part).ok()?;
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut entry, &mut buf).ok()?;
-        Some(buf)
+        const LOCAL_READ_LIMIT: usize = 256 * 1024 * 1024;
+        let mut src = self.open_media_zip_source()?;
+        src.read_part(&pic.part, LOCAL_READ_LIMIT)
     }
+
+    /// Compute SHA-256 digests and byte lengths for all floating picture parts in this workbook
+    /// using at most one ZIP open / one OLE decryption (O(1) streaming RAM for disk parts).
+    pub fn index_picture_media_digests(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::pic::MediaDigest> {
+        let max_bytes = crate::sync::MAX_MEDIA_ASSET_BYTES;
+        let mut digests = std::collections::BTreeMap::new();
+        let mut disk_parts = std::collections::BTreeSet::new();
+        for sh in &self.sheets {
+            for pic in &sh.pictures {
+                if !crate::pic::valid_media_part(&pic.part) {
+                    continue;
+                }
+                if let Some(data) = &pic.data {
+                    if !data.is_empty() && (data.len() as u64) <= max_bytes {
+                        digests
+                            .entry(pic.part.clone())
+                            .or_insert_with(|| crate::pic::MediaDigest::of_bytes(data));
+                    }
+                } else {
+                    disk_parts.insert(pic.part.clone());
+                }
+            }
+        }
+        disk_parts.retain(|p| !digests.contains_key(p));
+        if !disk_parts.is_empty()
+            && let Some(mut src) = self.open_media_zip_source()
+        {
+            digests.extend(src.index_parts(&disk_parts, max_bytes));
+        }
+        digests
+    }
+
+    /// Collect all in-memory picture & `cell_images` blobs plus disk-backed picture part names
+    /// in zero disk I/O for seeding a host-side room media catalog.
+    pub fn collect_media_refs(&self) -> WorkbookMediaRefs {
+        let max_bytes = crate::sync::MAX_MEDIA_ASSET_BYTES;
+        let mut out = WorkbookMediaRefs::default();
+        for sh in &self.sheets {
+            for pic in &sh.pictures {
+                if let Some(data) = &pic.data {
+                    if !data.is_empty() && (data.len() as u64) <= max_bytes {
+                        let d = crate::pic::MediaDigest::of_bytes(data);
+                        out.in_memory
+                            .entry(d.sha256)
+                            .or_insert_with(|| std::sync::Arc::clone(data));
+                    }
+                } else if crate::pic::valid_media_part(&pic.part) {
+                    out.disk_picture_parts.insert(pic.part.clone());
+                }
+            }
+        }
+        for img in self.cell_images.values() {
+            if !img.data.is_empty() && (img.data.len() as u64) <= max_bytes {
+                let d = crate::pic::MediaDigest::of_bytes(&img.data);
+                out.in_memory
+                    .entry(d.sha256)
+                    .or_insert_with(|| std::sync::Arc::clone(&img.data));
+            }
+        }
+        if !out.disk_picture_parts.is_empty() {
+            out.package_source = self.media_package_source();
+        }
+        out
+    }
+
+    /// Attach downloaded media bytes (`Arc`-shared) to all floating pictures matching any part in `parts`.
+    /// Returns the number of `Picture` instances hydrated or updated.
+    pub fn hydrate_picture_parts(
+        &mut self,
+        parts: &[String],
+        bytes: std::sync::Arc<Vec<u8>>,
+    ) -> usize {
+        if parts.is_empty() || bytes.is_empty() {
+            return 0;
+        }
+        let mut hydrated = 0usize;
+        for sh in &mut self.sheets {
+            let mut sheet_touched = false;
+            for pic in &mut sh.pictures {
+                if parts.iter().any(|p| p == &pic.part) {
+                    let already_same = pic
+                        .data
+                        .as_ref()
+                        .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &bytes) || **cur == *bytes);
+                    if !already_same {
+                        pic.data = Some(std::sync::Arc::clone(&bytes));
+                        sheet_touched = true;
+                        hydrated += 1;
+                    }
+                }
+            }
+            if sheet_touched {
+                sh.pictures_dirty = true;
+            }
+        }
+        hydrated
+    }
+
+    /// Insert or update a downloaded WPS `DISPIMG` cell image asset into this workbook.
+    /// Returns `true` if `wb.cell_images` or `wb.cell_image_catalog` changed.
+    pub fn hydrate_cell_image(
+        &mut self,
+        id: String,
+        img: crate::cell_images::CellImage,
+    ) -> bool {
+        if !crate::cell_images::valid_asset(&id, &img) {
+            return false;
+        }
+        self.retired_cell_images.remove(&id);
+        let cat_added = self.cell_image_catalog.insert(id.clone());
+        let changed = self.cell_images.get(&id).is_none_or(|cur| *cur != img);
+        if changed {
+            self.cell_images.insert(id, img);
+        }
+        changed || cat_added
+    }
+
+    /// Return deduplicated floating picture part names that currently lack both in-memory bytes
+    /// and a local backing entry in the workbook's on-disk OOXML package.
+    pub fn unhydrated_picture_parts(&self) -> Vec<String> {
+        let mut need_check = std::collections::BTreeSet::new();
+        for sh in &self.sheets {
+            for pic in &sh.pictures {
+                if pic.data.is_none() {
+                    need_check.insert(pic.part.clone());
+                }
+            }
+        }
+        if need_check.is_empty() {
+            return Vec::new();
+        }
+        if let Some(src) = self.open_media_zip_source() {
+            let local_parts = src.part_names();
+            need_check.retain(|p| !local_parts.contains(p));
+        }
+        need_check.into_iter().collect()
+    }
+
+    /// Remove any floating pictures that lack both in-memory bytes and a local backing package part
+    /// (used for explicit fail-closed takeover when a disconnected host leaves unreachable media),
+    /// adjusting coupled `chart.picture_depth` indices so z-order invariants stay intact.
+    pub fn strip_unhydrated_remote_pictures(&mut self) -> usize {
+        let missing: std::collections::HashSet<String> =
+            self.unhydrated_picture_parts().into_iter().collect();
+        if missing.is_empty() {
+            return 0;
+        }
+        let mut stripped = 0usize;
+        for sh in &mut self.sheets {
+            let mut keep_indices = Vec::with_capacity(sh.pictures.len());
+            let mut next_pics = Vec::with_capacity(sh.pictures.len());
+            for (idx, pic) in sh.pictures.iter().enumerate() {
+                if pic.data.is_none() && missing.contains(&pic.part) {
+                    stripped += 1;
+                } else {
+                    keep_indices.push(idx);
+                    next_pics.push(pic.clone());
+                }
+            }
+            if next_pics.len() != sh.pictures.len() {
+                // Remap `chart.picture_depth` so charts keep their relative z-order above surviving pictures.
+                let mut charts_touched = false;
+                let mut charts = sh.charts.to_vec();
+                for ch in &mut charts {
+                    if ch.picture_depth != usize::MAX {
+                        let new_depth = keep_indices
+                            .iter()
+                            .take_while(|&&old_idx| old_idx < ch.picture_depth)
+                            .count();
+                        if new_depth != ch.picture_depth {
+                            ch.picture_depth = new_depth;
+                            charts_touched = true;
+                        }
+                    }
+                }
+                if charts_touched {
+                    sh.charts = charts.into();
+                    sh.charts_dirty = true;
+                }
+                sh.pictures = next_pics;
+                sh.pictures_dirty = true;
+            }
+        }
+        stripped
+    }
+}
+
+impl Workbook {
 
     /// 应用宿主委托保存广播的 OOXML 图表保存回执：
     /// 仅为当前 `part.is_empty()` 的新建图表回填 `(part, drawing)` 并清理已落盘的 `deleted_charts`，

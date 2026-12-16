@@ -333,7 +333,7 @@ impl AxisMapper<'_> {
 }
 
 fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b >= 0x80
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'\\' | b'?') || b >= 0x80
 }
 
 fn col_index(letters: &[u8]) -> Option<u32> {
@@ -3403,8 +3403,16 @@ fn relocate_cut_references(
     };
     let fmt_qual = |name: &str| -> String {
         let needs_q = name.is_empty()
-            || !name.bytes().all(|x| x.is_ascii_alphanumeric() || x == b'_' || x >= 0x80)
-            || name.as_bytes()[0].is_ascii_digit();
+            || !name.chars().next().is_some_and(|c| {
+                c.is_ascii_alphabetic()
+                    || c == '_'
+                    || (c > '\u{7f}' && crate::formula::is_unicode_ident_start(c))
+            })
+            || !name.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || c == '_'
+                    || (c > '\u{7f}' && crate::formula::is_unicode_ident_continue(c))
+            });
         if needs_q {
             format!("'{}'!", name.replace('\'', "''"))
         } else {
@@ -4941,5 +4949,27 @@ mod cell_shift_tests {
             );
             assert_eq!(got, want, "relocate_moved_rect mismatch target={target}");
         }
+    }
+
+    #[test]
+    fn shift_preserves_curly_quote_and_question_mark_identifiers() {
+        let f = "=IF(SUMIF(A:A,A2,F:F)=0,\u{201D}\u{201D},A2+foo?A2+bar\\B2)";
+        assert_eq!(
+            translate(f, 1, 0, "Sheet1"),
+            "=IF(SUMIF(A:A,A3,F:F)=0,\u{201D}\u{201D},A3+foo?A2+bar\\B2)"
+        );
+        let sh = Shift {
+            axis: Axis::Row,
+            at: 0,
+            n: 1,
+            delete: false,
+            target_sheet: "Sheet1".into(),
+            own_sheet: "Sheet1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            rewrite(f, &sh),
+            "=IF(SUMIF(A:A,A3,F:F)=0,\u{201D}\u{201D},A3+foo?A2+bar\\B2)"
+        );
     }
 }

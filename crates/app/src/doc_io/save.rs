@@ -571,7 +571,7 @@ pub(crate) fn save_committed<H: DocIoHost>(
         .into();
         return;
     }
-    let chosen = {
+    let mut chosen = {
         let (mut c, _) = host.io_mut();
         if force_dialog || c.wb.path.is_none() {
             let selection = match pick_save_path(c.wb, true) {
@@ -601,6 +601,51 @@ pub(crate) fn save_committed<H: DocIoHost>(
             None
         }
     };
+    let media_block: Option<String> = {
+        let (c, _) = host.io_mut();
+        let has_pending = c.doc.collab.media.has_pending();
+        let has_failed = c.doc.collab.media.failed_count() > 0;
+        let has_unhydrated_remote =
+            c.wb.path.is_none() && !c.wb.unhydrated_picture_parts().is_empty();
+        if has_pending || has_failed || has_unhydrated_remote {
+            let live_guest = c
+                .net
+                .as_ref()
+                .is_some_and(|n| !n.hosting && n.is_live() && n.supports_media_channel())
+                && !c.doc.collab.room_lost;
+            if has_pending && !has_failed && live_guest {
+                let uid = *c.doc_uid;
+                c.doc
+                    .collab
+                    .media
+                    .queue_save_after_media(uid, force_dialog, chosen.take());
+                let pending_n = c.doc.collab.media.pending_count();
+                if let Some(net) = c.net.as_ref() {
+                    let reqs = c.doc.collab.media.next_requests_to_dispatch(
+                        Instant::now(),
+                        crate::collab_media::GUEST_MAX_IN_FLIGHT_DIGESTS,
+                    );
+                    for req in reqs {
+                        net.request_media(req.req_id, req.sha256, req.priority);
+                    }
+                }
+                Some(format!(
+                    "正在优先同步剩余 {pending_n} 项图片，同步完成后将自动继续另存…"
+                ))
+            } else {
+                Some(
+                    "仍有远端图片尚未同步完成、拉取失败或连接已断开，已阻止保存不完整工作簿；请重新连接后重试"
+                        .into(),
+                )
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(msg) = media_block {
+        *host.io_mut().0.status = msg;
+        return;
+    }
     let save_host_info = save_host(host);
     let deps_for_save = host.fresh_deps_for_worker();
     let revision_barrier = host.revision_barrier();
@@ -630,6 +675,56 @@ pub(crate) fn save_committed<H: DocIoHost>(
     );
     // An explicit save can win the race with a previously deferred Ctrl+S. Its
     // snapshot fulfils both requests. Never apply the old request to the next edit.
+    if started.is_ok() {
+        c.tasks.manual_save_queued = false;
+        c.tasks.save_after_recalc = false;
+        c.doc.collab.media.clear_deferred_save();
+    }
+    *c.status = started.unwrap_or_else(|message| message);
+}
+
+/// Resume a local Save-As that was deferred until remote media backfill finished.
+pub(crate) fn resume_deferred_media_save<H: DocIoHost>(
+    host: &mut H,
+    force_dialog: bool,
+    chosen: Option<sheetcore::xlsx::SaveTarget>,
+) {
+    let active_tab = host.io_ref().0.workspace.active_tab;
+    let other_paths = other_document_paths(host, active_tab);
+    let save_host_info = save_host(host);
+    let deps_for_save = host.fresh_deps_for_worker();
+    let revision_barrier = host.revision_barrier();
+    let (c, a) = host.io_mut();
+    if c.doc.collab.media.has_pending()
+        || c.doc.collab.media.failed_count() > 0
+        || (c.wb.path.is_none() && !c.wb.unhydrated_picture_parts().is_empty())
+    {
+        *c.status = "仍有远端图片未同步完成或拉取失败，已取消自动另存".into();
+        return;
+    }
+    H::prepare_audit_save_ctx(
+        c.wb,
+        &c.doc.audit.audit_state,
+        c.tasks,
+        c.net.as_ref(),
+        a.my_name,
+        a.audit_keypair,
+        c.doc.audit.rev.len(),
+    );
+    c.tasks.revision_barrier = revision_barrier;
+    c.tasks.save_backup_prefs = Some(crate::document_tasks::SaveBackupPrefs::from_prefs(a.prefs));
+    let started = start_document_save_to(
+        c.wb,
+        c.tasks,
+        c.doc.load.load_diag.as_ref(),
+        force_dialog,
+        &other_paths,
+        save_host_info,
+        *c.doc_gen,
+        deps_for_save,
+        chosen,
+        None,
+    );
     if started.is_ok() {
         c.tasks.manual_save_queued = false;
         c.tasks.save_after_recalc = false;
@@ -898,6 +993,9 @@ pub(crate) fn start_document_save_to(
     if tasks.open_rx.is_some() {
         return Err("正在加载或重算，完成后再保存".into());
     }
+    if wb.path.is_none() && !wb.unhydrated_picture_parts().is_empty() {
+        return Err("仍有远端图片正在同步，请等待图片同步完成后再另存为工作簿".into());
+    }
     let selection = match (chosen, &wb.path, force_dialog) {
         (Some(selection), _, _) => selection,
         (_, Some(path), false) => {
@@ -1121,6 +1219,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         c.tasks.base_hash_rx = None;
                         c.doc.collab.wb_base_hash = saved_base_hash(c.wb, biff8_receipt.as_ref());
                         if let (Some(net), Some((clock, cursor))) = (&*c.net, saved_host) {
+                            net.invalidate_host_media_digest_cache();
                             net.notify_saved_receipt_with_digest(
                                 clock,
                                 cursor,
@@ -1297,6 +1396,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             if let (Some(net), Some((clock, cursor))) =
                                 (doc.core.net.as_ref(), saved_host)
                             {
+                                net.invalidate_host_media_digest_cache();
                                 net.notify_saved_receipt_with_digest(
                                     clock,
                                     cursor,

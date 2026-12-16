@@ -442,7 +442,8 @@ fn b3_axis_structural_lease_protection_cas_and_gen5_fallback() {
     wb5.sheet_mut(0).set(0, 0, cell_text("Top"));
     wb5.sheet_mut(0).set(1, 0, cell_text("Bot"));
     let (mut h5, mut g5, p5) = connect_room(wb5, "b3_gen5_fallback.xlsx", None);
-    let jh5 = std::thread::spawn(move || handshake_peer(p5, "b3_gen5_fallback.xlsx", 3, 7, false));
+    let min_gen = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
+    let jh5 = std::thread::spawn(move || handshake_peer(p5, "b3_gen5_fallback.xlsx", 3, min_gen, false));
     while !jh5.is_finished() {
         h5.poll_net();
         g5.poll_net();
@@ -466,7 +467,7 @@ fn b3_axis_structural_lease_protection_cas_and_gen5_fallback() {
     );
 
     // 5. The limited peer cannot join a room that has already used AxisStructural.
-    let jh_limited = std::thread::spawn(move || handshake_peer(port, "b3_axis_guards.xlsx", 5, 7, false));
+    let jh_limited = std::thread::spawn(move || handshake_peer(port, "b3_axis_guards.xlsx", 5, min_gen, false));
     poll_until(&mut [&mut host, &mut guest], 6000, "limited peer refusal", |_| {
         jh_limited.is_finished()
     });
@@ -634,7 +635,13 @@ fn b3_subtotal_host_and_guest_apply_replace_remove_undo_redo_and_xlsx() {
     let late = join_late_gen6(port, "b3_subtotal.xlsx", 3, "LateSub", &mut host);
     assert_eq!(late.wb.sheet(0).formula_of(3, 1), Some("=SUBTOTAL(1,B2:B3)"));
     assert_eq!(late.wb.sheet(0).row_levels.get(&1), Some(&1));
-    let (_, _, limited) = handshake_peer(port, "b3_subtotal.xlsx", 5, 7, false);
+    let (_, _, limited) = handshake_peer(
+        port,
+        "b3_subtotal.xlsx",
+        5,
+        sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+        false,
+    );
     assert_eq!(limited["t"], "Denied", "{limited}");
     assert!(limited["reason"].as_str().unwrap_or("").contains("升级客户端"));
     let (_s, _sess, err) = handshake_peer(port, "b3_subtotal.xlsx", 4, 6, true);

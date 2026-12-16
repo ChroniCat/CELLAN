@@ -1,5 +1,7 @@
 //! Dispatch of incoming collaboration events to workbook and UI state.
 
+use std::sync::Arc;
+
 use crate::*;
 
 // Bound the number of live chunks merged into a single UI pass. Stop only
@@ -343,10 +345,13 @@ impl net::Net {
     }
 }
 
-/// Capture `CellShiftOverlay` off the UI thread from an O(pages) CoW `Workbook` snapshot so
+/// Capture lightweight Gen 9 `CellShiftOverlay` (metadata + SHA-256 manifest, zero Base64)
+/// or legacy Gen 8 inline overlay off the UI thread from an O(pages) CoW `Workbook` snapshot so
 /// guest joins with large pictures, ZIP part reads, or full-file `crypto::decrypt` never stall frames.
 fn spawn_overlay_capture(
     wb_snap: sheetcore::model::Workbook,
+    catalog: Option<crate::collab_media::HostMediaCatalog>,
+    legacy_inline: bool,
     first_reply: std::sync::mpsc::Sender<sheetcore::cell_shift_patch::CellShiftOverlay>,
     extra_replies: Vec<std::sync::mpsc::Sender<sheetcore::cell_shift_patch::CellShiftOverlay>>,
 ) {
@@ -354,7 +359,11 @@ fn spawn_overlay_capture(
         .name("cellan-overlay-capture".into())
         .spawn(move || {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
-            let overlay = sheetcore::cell_shift_patch::CellShiftOverlay::capture(&wb_snap);
+            let overlay = if legacy_inline {
+                sheetcore::cell_shift_patch::CellShiftOverlay::capture(&wb_snap)
+            } else {
+                net::Net::capture_host_media_overlay_with_catalog(catalog.as_ref(), &wb_snap)
+            };
             for reply in extra_replies {
                 let _ = reply.send(overlay.clone());
             }
@@ -364,6 +373,95 @@ fn spawn_overlay_capture(
     if let Err(err) = res {
         eprintln!("[net] failed to spawn overlay capture worker: {err}");
     }
+}
+
+/// Off-UI-thread probe checking guest RAM/disk hash cache and (for disk-backed shared-drive
+/// peers) verifying local ZIP part digests in a single archive open before issuing network pulls.
+fn spawn_guest_media_cache_probe(
+    conn_gen: u64,
+    cache: crate::collab_media::GuestMediaCache,
+    pending_digests: Vec<([u8; 32], u64, usize)>,
+    local_pkg: Option<sheetcore::model::MediaPackageSource>,
+    local_parts_to_verify: Vec<(String, [u8; 32], u64)>,
+    wake_ctx: Option<egui::Context>,
+) -> (
+    std::sync::mpsc::Receiver<crate::collab_media::CacheProbeBatch>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx_bg = tx.clone();
+    let fallback_digests: Vec<[u8; 32]> = pending_digests.iter().map(|(s, _, _)| *s).collect();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let spawned = std::thread::Builder::new()
+        .name("cellan-media-probe".into())
+        .spawn(move || {
+            let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
+            let mut local_disk_verified_parts = Vec::new();
+            let mut verified_counts: std::collections::HashMap<[u8; 32], usize> =
+                std::collections::HashMap::new();
+            if !cancel_bg.load(std::sync::atomic::Ordering::Acquire)
+                && !local_parts_to_verify.is_empty()
+                && let Some(pkg) = local_pkg
+                && let Some(mut zip_src) =
+                    sheetcore::pic::MediaZipSource::open_path_with_optional_password(
+                        &pkg.path,
+                        pkg.enc_password.as_deref(),
+                    )
+            {
+                let part_names: Vec<&str> = local_parts_to_verify
+                    .iter()
+                    .map(|(p, _, _)| p.as_str())
+                    .collect();
+                let indexed =
+                    zip_src.index_parts(part_names, sheetcore::sync::MAX_MEDIA_ASSET_BYTES);
+                for (part, want_sha, want_len) in &local_parts_to_verify {
+                    if let Some(d) = indexed.get(part)
+                        && d.sha256 == *want_sha
+                        && d.byte_len == *want_len
+                    {
+                        local_disk_verified_parts.push(part.clone());
+                        *verified_counts.entry(*want_sha).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut hits = Vec::new();
+            let mut needs_network_digests = Vec::new();
+            for (sha, byte_len, target_count) in pending_digests {
+                if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                if verified_counts.get(&sha).copied().unwrap_or(0) >= target_count {
+                    continue;
+                }
+                if let Some(bytes) = cache.get_verified(&sha, Some(byte_len)) {
+                    hits.push((sha, bytes));
+                } else {
+                    needs_network_digests.push(sha);
+                }
+            }
+            if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let _ = tx_bg.send(crate::collab_media::CacheProbeBatch {
+                conn_gen,
+                hits,
+                local_disk_verified_parts,
+                needs_network_digests,
+            });
+            if let Some(ctx) = wake_ctx {
+                ctx.request_repaint();
+            }
+        });
+    if spawned.is_err() {
+        let _ = tx.send(crate::collab_media::CacheProbeBatch {
+            conn_gen,
+            hits: Vec::new(),
+            local_disk_verified_parts: Vec::new(),
+            needs_network_digests: fallback_digests,
+        });
+    }
+    (rx, cancel)
 }
 
 pub(crate) struct PreStructSheetCoverage {
@@ -870,6 +968,7 @@ impl SheetApp {
             remaining.spend(items, batch.len());
         }
         if self.doc.collab.pending_bg_net_events.is_empty() {
+            self.poll_guest_media(Some(ctx));
             self.poll_queued_paste();
         } else {
             self.dispatch_prefetched(Some(budget));
@@ -889,7 +988,7 @@ impl SheetApp {
             let pos = (start + offset) % parked;
             let idx = pos + usize::from(pos >= self.workspace.active_tab);
             let budget = frame.map(|(left, count)| left.share(count.max(1)));
-            let (has_events, has_calc) = match &mut self.workspace.tabs[idx] {
+            let (has_events, has_calc, has_media) = match &mut self.workspace.tabs[idx] {
                 TabSlot::Parked(doc) => {
                     // Each idle connection was already checked once above. New
                     // arrivals use the regular network wakeup for the next pass.
@@ -909,15 +1008,23 @@ impl SheetApp {
                         && (calc.bg_deps_rx.is_some() || calc.bg_recalc_rx.is_some()
                             || (!calc.manual_calc && !doc.core.wb.calc_manual
                                 && doc.core.tasks.has_pending_calculation(false)));
-                    (!doc.state.collab.pending_bg_net_events.is_empty(), pending)
+                    let media_active =
+                        doc.core.net.is_some() && doc.state.collab.media.has_pending();
+                    (
+                        !doc.state.collab.pending_bg_net_events.is_empty(),
+                        pending,
+                        media_active,
+                    )
                 }
-                TabSlot::Active => (false, false),
+                TabSlot::Active => (false, false, false),
             };
-            if has_events || has_calc {
+            if has_events || has_calc || has_media {
                 let _ = self.with_parked_doc_shielded(idx, |app| {
                     if has_events {
                         app.dispatch_prefetched(budget);
                         app.sync_history();
+                    } else if has_media {
+                        app.poll_guest_media(budget.map(|b| b.ctx));
                     }
                     // A quiet room must also progress after the final incoming
                     // edit exhausted its frame. Never evaluate a partial join.
@@ -1038,6 +1145,7 @@ impl SheetApp {
             n.receive_net_batch(&mut raw_events, None);
         }
         if raw_events.is_empty() {
+            self.poll_guest_media(budget.map(|(ctx, _)| ctx));
             if !self.workspace.polling_parked_collab {
                 self.poll_queued_paste();
                 self.poll_parked_collab_tabs(None);
@@ -1189,13 +1297,63 @@ impl SheetApp {
                         }
                     }
                     self.wb.calc_manual |= self.doc.calc.manual_calc;
+                    let catalog = self.net.as_ref().and_then(|net| {
+                        if net.hosting {
+                            net.note_app_overlay_captured(&self.wb, self.doc.calc.manual_calc);
+                            net.host_media_catalog()
+                        } else {
+                            None
+                        }
+                    });
+                    let wb_snap = self.wb.clone();
+                    spawn_overlay_capture(wb_snap, catalog, false, reply, extra_replies);
+                }
+                net::NetEvent::CaptureLegacyInlineOverlay(reply) => {
+                    let mut extra_replies = Vec::new();
+                    while matches!(
+                        events_iter.peek(),
+                        Some(net::NetEvent::CaptureLegacyInlineOverlay(_))
+                    ) {
+                        if let Some(net::NetEvent::CaptureLegacyInlineOverlay(extra)) =
+                            events_iter.next()
+                        {
+                            extra_replies.push(extra);
+                        }
+                    }
+                    self.wb.calc_manual |= self.doc.calc.manual_calc;
                     if let Some(net) = self.net.as_ref()
                         && net.hosting
                     {
                         net.note_app_overlay_captured(&self.wb, self.doc.calc.manual_calc);
                     }
                     let wb_snap = self.wb.clone();
-                    spawn_overlay_capture(wb_snap, reply, extra_replies);
+                    spawn_overlay_capture(wb_snap, None, true, reply, extra_replies);
+                }
+                net::NetEvent::MediaAssetReady {
+                    conn_gen,
+                    sha256,
+                    bytes,
+                } => {
+                    self.apply_guest_media_asset(
+                        conn_gen,
+                        sha256,
+                        bytes,
+                        budget.map(|(ctx, _)| ctx),
+                    );
+                }
+                net::NetEvent::MediaAssetFailed {
+                    conn_gen,
+                    sha256,
+                    retryable,
+                    reason,
+                } => {
+                    self.handle_guest_media_failed(
+                        conn_gen,
+                        sha256,
+                        retryable,
+                        reason,
+                        budget.map(|(ctx, _)| ctx),
+                    );
                 }
                 net::NetEvent::CellShiftOverlay { overlay, seq } => {
                     self.doc.collab.shift_intro.overlay = Some((seq, overlay));
@@ -1307,11 +1465,14 @@ impl SheetApp {
                             &*patch,
                             sheetcore::tx::RoomTxPatch::SheetTab(st) if st.changes_sheet_topology()
                         );
-                        if self.commit_room_tx(site, id, phase, patch, seq, old_seq, pre_clock, first_ts)
-                            && needs_ack
-                        {
+                        if self.commit_room_tx(site, id, phase, patch, seq, old_seq, pre_clock, first_ts) {
                             if let Some(net) = &self.net {
-                                net.ack_room_tx(seq);
+                                if net.hosting {
+                                    net.register_host_in_memory_media(&self.wb);
+                                }
+                                if needs_ack {
+                                    net.ack_room_tx(seq);
+                                }
                             }
                         }
                     }
@@ -2221,6 +2382,12 @@ impl SheetApp {
                     let wb_matched_epoch = self.workspace.polling_parked_collab
                         || self.workspace.wb_epoch == self.doc.collab.history_last_epoch;
                     self.doc.collab.shift_intro.begin_welcome(new_room);
+                    if let Some(net) = self.net.as_ref() {
+                        self.doc
+                            .collab
+                            .media
+                            .set_conn_gen(net.connection_generation(), net.supports_media_channel());
+                    }
                     if !delta_sync {
                         self.doc.collab.struct_history.clear();
                         self.doc.collab.history_planted = 0;
@@ -2454,6 +2621,18 @@ impl SheetApp {
                             true,
                             true,
                         );
+                        let pre_overlay_disk_parts: std::collections::HashSet<String> =
+                            if !adopt_host_sheets && self.wb.path.is_some() {
+                                self.wb
+                                    .sheets
+                                    .iter()
+                                    .flat_map(|s| s.pictures.iter())
+                                    .filter(|p| p.data.is_none())
+                                    .map(|p| p.part.clone())
+                                    .collect()
+                            } else {
+                                std::collections::HashSet::new()
+                            };
                         let applied = if adopt_host_sheets {
                             overlay.apply_to_adopting_sheets(&mut self.wb)
                         } else {
@@ -2544,17 +2723,41 @@ impl SheetApp {
                                 }
                             }
                             let skipped_pics = overlay.skipped_pictures();
-                            if adopt_host_sheets && skipped_pics > 0 {
-                                self.set_notice(NoticeBanner {
-                                    level: NoticeLevel::Warn,
-                                    title: "部分图片未随本次共享同步".into(),
-                                    detail: format!(
-                                        "有 {skipped_pics} 张图片因超出单图 8 MB / 总计 24 MB 同步上限或原图不可读而跳过；当前另存副本将不包含这些图片。"
-                                    ),
-                                    actions: Vec::new(),
-                                    tag: Some("collab_skipped_pictures"),
-                                    target_doc_uid: Some(self.doc_uid),
-                                });
+                            if overlay.uses_media_channel() {
+                                self.reconcile_guest_media_manifest(
+                                    &overlay,
+                                    adopt_host_sheets,
+                                    &pre_overlay_disk_parts,
+                                    budget.map(|(ctx, _)| ctx),
+                                );
+                                if skipped_pics > 0 {
+                                    self.set_notice(NoticeBanner {
+                                        level: NoticeLevel::Warn,
+                                        title: "部分图片未能同步".into(),
+                                        detail: format!(
+                                            "有 {skipped_pics} 张图片因超出单图 64 MB 同步上限或原图不可读而跳过；当前另存副本将不包含这些图片。"
+                                        ),
+                                        actions: Vec::new(),
+                                        tag: Some("collab_skipped_pictures"),
+                                        target_doc_uid: Some(self.doc_uid),
+                                    });
+                                } else {
+                                    self.clear_notice_tag("collab_skipped_pictures");
+                                }
+                            } else {
+                                self.doc.collab.media.clear();
+                                if adopt_host_sheets && skipped_pics > 0 {
+                                    self.set_notice(NoticeBanner {
+                                        level: NoticeLevel::Warn,
+                                        title: "部分图片未随本次共享同步".into(),
+                                        detail: format!(
+                                            "有 {skipped_pics} 张图片因超出单图 8 MB / 总计 24 MB 同步上限或原图不可读而跳过；当前另存副本将不包含这些图片。"
+                                        ),
+                                        actions: Vec::new(),
+                                        tag: Some("collab_skipped_pictures"),
+                                        target_doc_uid: Some(self.doc_uid),
+                                    });
+                                }
                             }
                             let overlay_charts = overlay.chart_ref_count();
                             let local_charts: usize =
@@ -3124,6 +3327,13 @@ impl SheetApp {
                         _ => unreachable!(),
                     };
                     if let Some(net) = &self.net { net.finish_unconfirmed_axis_structure(); }
+                    self.doc.collab.media.on_disconnected();
+                    if host_closed_gracefully
+                        && self.doc.collab.media.has_pending()
+                        && self.doc.collab.media.take_deferred_save().is_some()
+                    {
+                        self.status = "主持人已关闭共享，仍有图片未同步完成，已取消自动另存".into();
+                    }
                     if let Some(pending) = self.doc.collab.pending_transfer_move.take() {
                         let verb = if pending.copy { "复制" } else { "移动" };
                         self.doc.collab.transfer_move_rejected = Some((
@@ -3178,6 +3388,7 @@ impl SheetApp {
                         self.reset_struct_history();
                         self.doc.collab.shift_intro.baseline_struct_rev = 0;
                         self.doc.collab.shift_intro.overlay = None;
+                        self.doc.collab.media.clear();
                         if self
                             .workspace.pending_home_join_doc
                             .is_some_and(|(uid, _, _)| uid == self.doc_uid)
@@ -3316,6 +3527,7 @@ impl SheetApp {
                         self.reset_struct_history();
                         self.doc.collab.shift_intro.baseline_struct_rev = 0;
                         self.doc.collab.shift_intro.overlay = None;
+                        self.doc.collab.media.clear();
                         let err_msg = format!("加入失败：{reason}");
                         self.status = err_msg.clone();
                         self.revert_pending_home_join(Some(err_msg));
@@ -3692,12 +3904,285 @@ impl SheetApp {
                 net::NetEvent::Error(msg) => self.status = msg,
             }
         }
+        self.poll_guest_media(budget.map(|(ctx, _)| ctx));
         if !self.workspace.polling_parked_collab {
             self.drain_completed_transfer_moves();
         }
         if !prefetched && !self.workspace.polling_parked_collab {
             self.poll_parked_collab_tabs(None);
         }
+    }
+
+    fn reconcile_guest_media_manifest(
+        &mut self,
+        overlay: &sheetcore::cell_shift_patch::CellShiftOverlay,
+        adopt_host_sheets: bool,
+        pre_overlay_disk_parts: &std::collections::HashSet<String>,
+        ctx: Option<&egui::Context>,
+    ) {
+        let Some((conn_gen, media_supported, guest_cache)) = self.net.as_ref().and_then(|n| {
+            (!n.hosting).then(|| {
+                (
+                    n.connection_generation(),
+                    n.supports_media_channel(),
+                    n.guest_media_cache(),
+                )
+            })
+        }) else {
+            return;
+        };
+
+        let is_disk_backed = !adopt_host_sheets && self.wb.path.is_some();
+        let mut hydrated_pic_digests: std::collections::HashMap<String, sheetcore::pic::MediaDigest> =
+            std::collections::HashMap::new();
+        for sh in &self.wb.sheets {
+            for pic in &sh.pictures {
+                if let Some(data) = &pic.data
+                    && !hydrated_pic_digests.contains_key(&pic.part)
+                {
+                    hydrated_pic_digests
+                        .insert(pic.part.clone(), sheetcore::pic::MediaDigest::of_bytes(data));
+                }
+            }
+        }
+
+        let mut pic_refs = Vec::new();
+        let mut local_parts_to_verify = Vec::new();
+        if let Some(manifest) = overlay.picture_media_manifest() {
+            for entry in manifest {
+                let already_hydrated = hydrated_pic_digests
+                    .get(&entry.part)
+                    .is_some_and(|d| d.sha256 == entry.sha256 && d.byte_len == entry.byte_len);
+                let disk_fast_path = is_disk_backed
+                    && self.doc.collab.snapshot_is_delta
+                    && !entry.in_memory
+                    && pre_overlay_disk_parts.contains(&entry.part);
+                let needs_fetch = !already_hydrated && !disk_fast_path;
+                if needs_fetch && is_disk_backed {
+                    local_parts_to_verify.push((entry.part.clone(), entry.sha256, entry.byte_len));
+                }
+                pic_refs.push(crate::collab_media::ManifestPictureRef {
+                    part: entry.part.clone(),
+                    sha256: entry.sha256,
+                    byte_len: entry.byte_len,
+                    needs_fetch,
+                });
+            }
+        }
+
+        let mut ci_refs = Vec::new();
+        if let Some(metas) = overlay.cell_image_metas() {
+            for meta in metas {
+                let already_present = self.wb.cell_images.get(&meta.id).is_some_and(|img| {
+                    let d = sheetcore::pic::MediaDigest::of_bytes(&img.data);
+                    d.sha256 == meta.sha256 && d.byte_len == meta.byte_len
+                });
+                ci_refs.push(crate::collab_media::PendingCellImageMeta {
+                    id: meta.id.clone(),
+                    ext: meta.ext.clone(),
+                    alt: meta.alt.clone(),
+                    width: meta.width,
+                    height: meta.height,
+                    sha256: meta.sha256,
+                    byte_len: meta.byte_len,
+                    needs_fetch: !already_present,
+                });
+            }
+        }
+
+        let any_fetch = pic_refs.iter().any(|p| p.needs_fetch) || ci_refs.iter().any(|c| c.needs_fetch);
+        self.clear_notice_tag("collab_media_failed");
+        self.doc.collab.media.reset_from_manifest(
+            conn_gen,
+            media_supported,
+            pic_refs,
+            ci_refs,
+            any_fetch,
+        );
+        if any_fetch {
+            let pending_digests = self.doc.collab.media.pending_digests_snapshot();
+            let local_pkg = is_disk_backed
+                .then(|| self.wb.media_package_source())
+                .flatten();
+            let (rx, cancel) = spawn_guest_media_cache_probe(
+                conn_gen,
+                guest_cache,
+                pending_digests,
+                local_pkg,
+                local_parts_to_verify,
+                ctx.cloned(),
+            );
+            self.doc.collab.media.install_cache_probe(rx, cancel);
+            if adopt_host_sheets {
+                let n = self.doc.collab.media.pending_count();
+                self.status = format!("已加入协作，正在后台同步 {n} 项图片资源…");
+            }
+        }
+    }
+
+    pub(crate) fn poll_guest_media(&mut self, ctx: Option<&egui::Context>) {
+        if let Some(hydrated_batch) = self.doc.collab.media.poll_cache_probe() {
+            for (targets, bytes) in hydrated_batch {
+                self.hydrate_media_targets(targets, bytes, ctx);
+            }
+        }
+        self.pump_guest_media_scheduler(ctx);
+        self.maybe_resume_deferred_media_save();
+    }
+
+    pub(crate) fn pump_guest_media_scheduler(&mut self, ctx: Option<&egui::Context>) {
+        let can_pull = self.net.as_ref().is_some_and(|n| {
+            !n.hosting && n.is_live() && n.supports_media_channel()
+        }) && !self.doc.collab.room_lost;
+        if !can_pull || !self.doc.collab.media.has_pending() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let (expired_req_ids, any_perm_fail) =
+            self.doc.collab.media.expire_stalled_in_flight(now);
+        if let Some(net) = self.net.as_ref() {
+            for req_id in expired_req_ids {
+                net.cancel_media(req_id);
+            }
+        }
+        if any_perm_fail {
+            let failed_n = self.doc.collab.media.failed_count().max(1);
+            self.set_notice(NoticeBanner {
+                level: NoticeLevel::Warn,
+                title: "部分远端图片未能同步".into(),
+                detail: format!(
+                    "有 {failed_n} 项媒体资源拉取超时；重新连接或刷新后可重试。"
+                ),
+                actions: Vec::new(),
+                tag: Some("collab_media_failed"),
+                target_doc_uid: Some(self.doc_uid),
+            });
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+            self.maybe_resume_deferred_media_save();
+        }
+        let reqs = self.doc.collab.media.next_requests_to_dispatch(
+            now,
+            crate::collab_media::GUEST_MAX_IN_FLIGHT_DIGESTS,
+        );
+        if let Some(net) = self.net.as_ref() {
+            for req in reqs {
+                net.request_media(req.req_id, req.sha256, req.priority);
+            }
+        }
+        if let (Some(wake_at), Some(ctx)) = (self.doc.collab.media.next_wakeup_at(), ctx) {
+            ctx.request_repaint_after(wake_at.saturating_duration_since(now));
+        }
+    }
+
+    fn apply_guest_media_asset(
+        &mut self,
+        conn_gen: u64,
+        sha256: [u8; 32],
+        bytes: Arc<Vec<u8>>,
+        ctx: Option<&egui::Context>,
+    ) {
+        let Some(targets) = self.doc.collab.media.on_asset_ready(conn_gen, sha256) else {
+            return;
+        };
+        self.hydrate_media_targets(targets, bytes, ctx);
+        self.pump_guest_media_scheduler(ctx);
+        self.maybe_resume_deferred_media_save();
+    }
+
+    fn hydrate_media_targets(
+        &mut self,
+        targets: crate::collab_media::HydrationTargets,
+        bytes: Arc<Vec<u8>>,
+        ctx: Option<&egui::Context>,
+    ) {
+        let mut any_hydrated = false;
+        if !targets.parts.is_empty()
+            && self.wb.hydrate_picture_parts(&targets.parts, Arc::clone(&bytes)) > 0
+        {
+            any_hydrated = true;
+        }
+        let mut any_cell_image_hydrated = false;
+        for ci in targets.cell_images {
+            let img = sheetcore::cell_images::CellImage {
+                data: Arc::clone(&bytes),
+                ext: ci.ext,
+                alt: ci.alt,
+                width: ci.width,
+                height: ci.height,
+            };
+            if self.wb.hydrate_cell_image(ci.id, img) {
+                any_hydrated = true;
+                any_cell_image_hydrated = true;
+            }
+        }
+        if any_cell_image_hydrated {
+            self.caches.cf_inputs.grid.viewport.key = None;
+        }
+        if let Some((done, total)) = self.doc.collab.media.progress_summary() {
+            if self.doc.collab.media.has_deferred_save() {
+                let rem = total.saturating_sub(done);
+                self.status = format!("正在同步剩余 {rem} 项图片（{done}/{total}），完成后将自动继续另存…");
+            }
+        } else if any_hydrated && self.doc.collab.media.failed_count() == 0 {
+            self.clear_notice_tag("collab_media_failed");
+        }
+        if any_hydrated && let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    }
+
+    fn handle_guest_media_failed(
+        &mut self,
+        conn_gen: u64,
+        sha256: [u8; 32],
+        retryable: bool,
+        reason: String,
+        ctx: Option<&egui::Context>,
+    ) {
+        let permanent = self.doc.collab.media.on_asset_failed(
+            conn_gen,
+            sha256,
+            retryable,
+            reason.clone(),
+            std::time::Instant::now(),
+        );
+        if permanent {
+            let failed_n = self.doc.collab.media.failed_count().max(1);
+            self.set_notice(NoticeBanner {
+                level: NoticeLevel::Warn,
+                title: "部分远端图片未能同步".into(),
+                detail: format!("有 {failed_n} 项媒体资源拉取失败（{reason}）；重新连接或刷新后可重试。"),
+                actions: Vec::new(),
+                tag: Some("collab_media_failed"),
+                target_doc_uid: Some(self.doc_uid),
+            });
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        }
+        self.pump_guest_media_scheduler(ctx);
+        self.maybe_resume_deferred_media_save();
+    }
+
+    fn maybe_resume_deferred_media_save(&mut self) {
+        if self.workspace.polling_parked_collab || self.doc.collab.media.has_pending() {
+            return;
+        }
+        let Some(deferred) = self.doc.collab.media.take_deferred_save() else {
+            return;
+        };
+        if deferred.doc_uid != self.doc_uid {
+            return;
+        }
+        if self.doc.collab.media.failed_count() > 0
+            || (self.wb.path.is_none() && !self.wb.unhydrated_picture_parts().is_empty())
+        {
+            self.status = "部分远端图片未能同步完成，已取消另存以避免生成缺图工作簿".into();
+            return;
+        }
+        doc_io::save::resume_deferred_media_save(self, deferred.force_dialog, deferred.chosen);
     }
 }
 

@@ -214,11 +214,15 @@ const XLFN_FUNCTIONS: &[&str] = &[
 const XLWS_FUNCTIONS: &[&str] = &["FILTER", "SORT"];
 
 fn formula_id_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '_' || c > '\u{7f}'
+    c.is_ascii_alphabetic()
+        || matches!(c, '_' | '\\')
+        || (c > '\u{7f}' && formula::is_unicode_ident_start(c))
 }
 
 fn formula_id_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '.' || c > '\u{7f}'
+    c.is_ascii_alphanumeric()
+        || matches!(c, '_' | '.' | '\\' | '?')
+        || (c > '\u{7f}' && formula::is_unicode_ident_continue(c))
 }
 
 /// 引号外、方括号外的字符位置（`[`…`]` 是结构化引用里的列名）

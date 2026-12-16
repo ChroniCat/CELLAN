@@ -11,6 +11,7 @@ mod bg_gate;
 mod sheet_edit_target;
 use csv_import::CsvDlg;
 mod document_tasks;
+mod collab_media;
 mod collab_outbox;
 mod collab_session;
 mod doc_session;

@@ -136,7 +136,21 @@ pub enum NetEvent {
         reason: String,
     },
     CaptureCellShiftOverlay(Sender<CellShiftOverlay>),
+    CaptureLegacyInlineOverlay(Sender<CellShiftOverlay>),
     CellShiftOverlay { overlay: Arc<CellShiftOverlay>, seq: u64 },
+    /// 协作二进制媒体通道：单个 SHA-256 资产重组并验签完成（已写入客户端媒体缓存）。
+    MediaAssetReady {
+        conn_gen: u64,
+        sha256: [u8; 32],
+        bytes: Arc<Vec<u8>>,
+    },
+    /// 协作二进制媒体通道：单个 SHA-256 资产拉取失败或被宿主拒绝。
+    MediaAssetFailed {
+        conn_gen: u64,
+        sha256: [u8; 32],
+        retryable: bool,
+        reason: String,
+    },
     StructureRevision(usize),
     /// 远端结构性改动（带已认证站点号）
     Structural { site: u32, sheet: usize, op: sheetcore::structural::Structural },
@@ -386,6 +400,18 @@ enum Cmd {
     Sort(u64,Arc<SortBatch>),
     SendTo(u32, String),
     SendPrepared(u32, Arc<sheetcore::wire::PreparedPayload>),
+    MediaGet {
+        conn_gen: u64,
+        req_id: u64,
+        sha256: [u8; 32],
+        offset: u64,
+        max_bytes: u32,
+        priority: u8,
+    },
+    MediaCancel {
+        conn_gen: u64,
+        req_id: u64,
+    },
     PumpUpdate,
     Flush(FlushGuard),
     Stop,
@@ -626,6 +652,8 @@ struct LiveSender {
     compact_v3: Arc<AtomicBool>,
     use_lz4: Arc<AtomicBool>,
     use_compact_v8: Arc<AtomicBool>,
+    media_channel: Arc<AtomicBool>,
+    compact_media_v9: Arc<AtomicBool>,
     palette_styles: Arc<AtomicBool>,
     cursor_mailbox: net_cursor::PeerCursorMailbox,
     low_prio_update: LowPrioUpdateQueue,
@@ -657,6 +685,8 @@ impl LiveSender {
                 compact_v3,
                 use_lz4: Arc::new(AtomicBool::new(false)),
                 use_compact_v8: Arc::new(AtomicBool::new(false)),
+                media_channel: Arc::new(AtomicBool::new(false)),
+                compact_media_v9: Arc::new(AtomicBool::new(false)),
                 palette_styles: Arc::new(AtomicBool::new(false)),
                 cursor_mailbox: net_cursor::PeerCursorMailbox::new(),
                 low_prio_update: q.clone(),
@@ -798,6 +828,206 @@ impl LiveSender {
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => SendSliceOutcome::Closed,
         }
     }
+}
+
+fn make_media_chunk_payload(
+    req_id: u64,
+    sha256: [u8; 32],
+    offset: u64,
+    total: u64,
+    chunk: &[u8],
+    done: bool,
+    compact_v9: bool,
+) -> Arc<sheetcore::wire::PreparedPayload> {
+    if compact_v9 {
+        let raw = sheetcore::sync::encode_media_chunk_compact(
+            req_id, &sha256, offset, total, chunk, done,
+        );
+        sheetcore::wire::prepare_compact_payload_with_codec(
+            raw,
+            sheetcore::wire::WireCompression::None,
+        )
+    } else {
+        let msg = Msg::MediaChunk {
+            req_id,
+            sha256,
+            offset,
+            total,
+            data_b64: sheetcore::wire::b64_encode(chunk),
+            raw_data: Vec::new(),
+            done,
+        };
+        let line = serde_json::to_string(&msg).unwrap_or_default();
+        sheetcore::wire::prepare_payload(&line, false)
+    }
+}
+
+fn make_media_error_payload(
+    req_id: u64,
+    sha256: [u8; 32],
+    code: sheetcore::sync::MediaErrorCode,
+    compact_v9: bool,
+) -> Arc<sheetcore::wire::PreparedPayload> {
+    if compact_v9 {
+        let raw = sheetcore::sync::encode_media_error_compact(req_id, &sha256, code);
+        sheetcore::wire::prepare_compact_payload_with_codec(
+            raw,
+            sheetcore::wire::WireCompression::None,
+        )
+    } else {
+        let msg = Msg::MediaError {
+            req_id,
+            sha256,
+            code,
+        };
+        let line = serde_json::to_string(&msg).unwrap_or_default();
+        sheetcore::wire::prepare_payload(&line, false)
+    }
+}
+
+struct LivePeerMediaSink {
+    peer_tx: LiveSender,
+}
+
+impl crate::collab_media::MediaStreamSink for LivePeerMediaSink {
+    fn send_chunk(
+        &self,
+        req_id: u64,
+        sha256: [u8; 32],
+        offset: u64,
+        total: u64,
+        chunk: &[u8],
+        done: bool,
+        timeout: Duration,
+    ) -> crate::collab_media::MediaSendOutcome {
+        let compact_v9 = self.peer_tx.compact_media_v9.load(Ordering::Acquire);
+        let payload =
+            make_media_chunk_payload(req_id, sha256, offset, total, chunk, done, compact_v9);
+        match self.peer_tx.send_update_slice_timeout(payload, timeout) {
+            SendSliceOutcome::Sent => crate::collab_media::MediaSendOutcome::Sent,
+            SendSliceOutcome::Stalled => crate::collab_media::MediaSendOutcome::Stalled,
+            SendSliceOutcome::Closed => crate::collab_media::MediaSendOutcome::Closed,
+        }
+    }
+
+    fn send_error(
+        &self,
+        req_id: u64,
+        sha256: [u8; 32],
+        err: crate::collab_media::HostMediaServeError,
+        timeout: Duration,
+    ) -> crate::collab_media::MediaSendOutcome {
+        let compact_v9 = self.peer_tx.compact_media_v9.load(Ordering::Acquire);
+        let code = match err {
+            crate::collab_media::HostMediaServeError::NotFound => {
+                sheetcore::sync::MediaErrorCode::NotFound
+            }
+            crate::collab_media::HostMediaServeError::TooLarge => {
+                sheetcore::sync::MediaErrorCode::TooLarge
+            }
+            crate::collab_media::HostMediaServeError::Busy => {
+                sheetcore::sync::MediaErrorCode::Busy
+            }
+            crate::collab_media::HostMediaServeError::IoError => {
+                sheetcore::sync::MediaErrorCode::IoError
+            }
+        };
+        let payload = make_media_error_payload(req_id, sha256, code, compact_v9);
+        let outcome = if timeout.is_zero() {
+            match self.peer_tx.try_send_update_slice(&payload) {
+                TrySendSliceOutcome::Sent => SendSliceOutcome::Sent,
+                TrySendSliceOutcome::Full => SendSliceOutcome::Stalled,
+                TrySendSliceOutcome::Closed => SendSliceOutcome::Closed,
+            }
+        } else {
+            self.peer_tx.send_update_slice_timeout(payload, timeout)
+        };
+        match outcome {
+            SendSliceOutcome::Sent => crate::collab_media::MediaSendOutcome::Sent,
+            SendSliceOutcome::Stalled => crate::collab_media::MediaSendOutcome::Stalled,
+            SendSliceOutcome::Closed => crate::collab_media::MediaSendOutcome::Closed,
+        }
+    }
+}
+
+fn make_host_batch_package_reader() -> crate::collab_media::BatchPackageReader {
+    // Cache at most one once-decrypted OLE MediaZipSource::Memory (holds zero OS file handles!)
+    // while always opening/closing plain ZIP files per batch to avoid Windows file locks on save.
+    let ole_cache: Arc<Mutex<Option<(crate::collab_media::PackageSourceKey, sheetcore::pic::MediaZipSource)>>> =
+        Arc::new(Mutex::new(None));
+    Arc::new(move |source, parts| {
+        let max_bytes = sheetcore::sync::MAX_MEDIA_ASSET_BYTES as usize;
+        match source {
+            crate::collab_media::HostMediaSource::InMemory(_) => HashMap::new(),
+            crate::collab_media::HostMediaSource::PackagePart {
+                path,
+                enc_password,
+                ..
+            } => {
+                if let Some(pw) = enc_password.as_deref()
+                    && sheetcore::pic::MediaZipSource::open_file(path).is_none()
+                {
+                    let key = crate::collab_media::PackageSourceKey::from_path(path, true);
+                    if let Some(ref k) = key {
+                        let mut guard = lock_unpoison(&ole_cache);
+                        let reuse = guard.as_ref().is_some_and(|(ck, _)| ck == k);
+                        if !reuse {
+                            *guard = sheetcore::pic::MediaZipSource::open_encrypted_ole(path, pw)
+                                .map(|z| (k.clone(), z));
+                        }
+                        if let Some((_, ref mut zip_src)) = *guard {
+                            return zip_src
+                                .read_parts_batch(parts, max_bytes)
+                                .into_iter()
+                                .collect();
+                        }
+                    }
+                }
+                let Some(mut zip_src) =
+                    sheetcore::pic::MediaZipSource::open_path_with_optional_password(
+                        path,
+                        enc_password.as_deref(),
+                    )
+                else {
+                    return HashMap::new();
+                };
+                zip_src
+                    .read_parts_batch(parts, max_bytes)
+                    .into_iter()
+                    .collect()
+            }
+        }
+    })
+}
+
+fn build_host_media_entries(
+    refs: &sheetcore::model::WorkbookMediaRefs,
+    disk_digests: &BTreeMap<String, sheetcore::pic::MediaDigest>,
+) -> Vec<crate::collab_media::HostMediaEntry> {
+    let mut entries = Vec::with_capacity(refs.in_memory.len() + disk_digests.len());
+    for (&sha256, bytes) in &refs.in_memory {
+        entries.push(crate::collab_media::HostMediaEntry {
+            sha256,
+            byte_len: bytes.len() as u64,
+            source: crate::collab_media::HostMediaSource::InMemory(Arc::clone(bytes)),
+        });
+    }
+    if let Some(pkg) = &refs.package_source {
+        for part in &refs.disk_picture_parts {
+            if let Some(digest) = disk_digests.get(part) {
+                entries.push(crate::collab_media::HostMediaEntry {
+                    sha256: digest.sha256,
+                    byte_len: digest.byte_len,
+                    source: crate::collab_media::HostMediaSource::PackagePart {
+                        path: pkg.path.clone(),
+                        part: part.clone(),
+                        enc_password: pkg.enc_password.clone(),
+                    },
+                });
+            }
+        }
+    }
+    entries
 }
 
 /// 分发同一明文帧给多个在线 peer：按活跃压缩编码最多预压缩 2 份（LZ4 / Deflate）并通过 `Arc<PreparedPayload>` 共享。
@@ -3503,6 +3733,7 @@ pub struct Net {
     pivot_sync_cap: Arc<AtomicBool>,
     validation_sync_cap: Arc<AtomicBool>,
     table_filter_cap: Arc<AtomicBool>,
+    media_channel_cap: Arc<AtomicBool>,
     protocol_negotiation: Arc<Mutex<Option<sheetcore::sync::ProtocolNegotiation>>>,
     protocol_upgrade_notice: Arc<Mutex<Option<String>>>,
     shift_host: Option<Arc<CellShiftHost>>,
@@ -3593,6 +3824,10 @@ pub struct Net {
     peer_update_dl: Arc<Mutex<Option<ActivePeerDownload>>>,
     update_seed_override: SharedUpdateSeed,
     seeder_queue: UpdateSeederQueue,
+    host_media_catalog: Option<crate::collab_media::HostMediaCatalog>,
+    host_media_seeder: Option<crate::collab_media::HostMediaSeederQueue>,
+    guest_media_cache: crate::collab_media::GuestMediaCache,
+    guest_media_reassembler: Option<Arc<Mutex<crate::collab_media::GuestMediaReassembler>>>,
     cursor_throttle: CursorSendThrottle,
     fast_snapshot_handoff: Arc<AtomicBool>,
     seed_styles: Arc<Mutex<Option<sheetcore::style::StyleTable>>>,
@@ -4176,6 +4411,16 @@ impl Drop for Net {
         if let Some(slot) = self.host_audit_sync.take() {
             *lock_unpoison(&slot) = None;
         }
+        if let Some(seeder) = self.host_media_seeder.take() {
+            seeder.stop();
+        }
+        if let Some(catalog) = self.host_media_catalog.take() {
+            catalog.clear();
+        }
+        self.guest_media_cache.clear_ram();
+        if let Some(reasm) = self.guest_media_reassembler.take() {
+            lock_unpoison(&reasm).clear();
+        }
         while self.events.try_recv().is_ok() {}
         crate::recalc_sched::collect_current_thread_heap();
         sheetcore::formula::request_worker_heap_collect();
@@ -4562,6 +4807,8 @@ struct GuestSend {
     compact_v3: bool,
     use_lz4: bool,
     use_compact_v8: bool,
+    media_channel: bool,
+    compact_media_v9: bool,
     scratch: Vec<u8>,
     acks: Arc<Mutex<Receiver<(u64, SortResponse)>>>,
 }
@@ -7584,13 +7831,140 @@ impl Net {
                 let w = lock_unpoison(&host.wm);
                 (w.overlay_rev, w.save_gen, w.current_overlay_tag())
             });
-            host.store_seeded_overlay_with_wb(
-                overlay_rev,
-                save_gen,
-                overlay_tag,
-                CellShiftOverlay::capture(workbook),
-                workbook,
-            );
+            let has_app = host.has_app.load(Ordering::Acquire);
+            let refs = workbook.collect_media_refs();
+            if let Some(catalog) = &self.host_media_catalog {
+                for (&sha, bytes) in &refs.in_memory {
+                    catalog.upsert_in_memory(sha, Arc::clone(bytes));
+                }
+            }
+            if has_app {
+                let empty_digests = BTreeMap::new();
+                let overlay = CellShiftOverlay::capture_deferred_media(workbook, &empty_digests);
+                if !refs.disk_picture_parts.is_empty() && refs.package_source.is_some() {
+                    let pending_idx = cell_shift::PendingMediaIndex::new();
+                    let pending_bg = Arc::clone(&pending_idx);
+                    let catalog_bg = self.host_media_catalog.clone();
+                    let alive_bg = Arc::clone(&self.alive);
+                    let refs_bg = refs;
+                    let spawned = std::thread::Builder::new()
+                        .name("cellan-media-index".into())
+                        .spawn(move || {
+                            let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
+                            let mut full_digests: BTreeMap<String, sheetcore::pic::MediaDigest> =
+                                BTreeMap::new();
+                            if alive_bg.load(Ordering::Acquire)
+                                && let Some(pkg) = &refs_bg.package_source
+                            {
+                                let source_key =
+                                    crate::collab_media::PackageSourceKey::from_path(
+                                        &pkg.path,
+                                        pkg.enc_password.is_some(),
+                                    );
+                                if let (Some(cat), Some(k)) = (&catalog_bg, &source_key)
+                                    && let Some(raw) = cat.cached_part_digests_if_fresh(k)
+                                {
+                                    for (p, (byte_len, sha256)) in raw {
+                                        full_digests.insert(
+                                            p,
+                                            sheetcore::pic::MediaDigest { sha256, byte_len },
+                                        );
+                                    }
+                                }
+                                let unindexed: Vec<String> = refs_bg
+                                    .disk_picture_parts
+                                    .iter()
+                                    .filter(|p| !full_digests.contains_key(*p))
+                                    .cloned()
+                                    .collect();
+                                if !unindexed.is_empty()
+                                    && let Some(mut src) =
+                                        sheetcore::pic::MediaZipSource::open_path_with_optional_password(
+                                            &pkg.path,
+                                            pkg.enc_password.as_deref(),
+                                        )
+                                {
+                                    full_digests.extend(src.index_parts(
+                                        &unindexed,
+                                        sheetcore::sync::MAX_MEDIA_ASSET_BYTES,
+                                    ));
+                                }
+                                if let Some(cat) = &catalog_bg {
+                                    let entries = build_host_media_entries(&refs_bg, &full_digests);
+                                    cat.replace_whitelist(entries);
+                                    if let Some(k) = source_key {
+                                        let raw = full_digests
+                                            .iter()
+                                            .map(|(p, d)| (p.clone(), (d.byte_len, d.sha256)))
+                                            .collect();
+                                        cat.store_part_digests(k, raw);
+                                    }
+                                }
+                            }
+                            pending_bg.resolve(full_digests);
+                        });
+                    if spawned.is_err() {
+                        pending_idx.resolve(BTreeMap::new());
+                    }
+                    host.store_seeded_overlay_with_media(
+                        overlay_rev,
+                        save_gen,
+                        overlay_tag,
+                        overlay,
+                        Some(pending_idx),
+                        None,
+                        workbook,
+                    );
+                } else {
+                    if let Some(catalog) = &self.host_media_catalog {
+                        let entries = build_host_media_entries(&refs, &empty_digests);
+                        catalog.replace_whitelist(entries);
+                    }
+                    let mut final_ov = overlay;
+                    if final_ov.has_unresolved_media_manifest() {
+                        final_ov.hydrate_media_manifest(&empty_digests, true);
+                    }
+                    host.store_seeded_overlay_with_media(
+                        overlay_rev,
+                        save_gen,
+                        overlay_tag,
+                        final_ov,
+                        None,
+                        None,
+                        workbook,
+                    );
+                }
+            } else {
+                let digests = workbook.index_picture_media_digests();
+                if let Some(catalog) = &self.host_media_catalog {
+                    let entries = build_host_media_entries(&refs, &digests);
+                    catalog.replace_whitelist(entries);
+                    if let Some(pkg) = &refs.package_source
+                        && let Some(k) = crate::collab_media::PackageSourceKey::from_path(
+                            &pkg.path,
+                            pkg.enc_password.is_some(),
+                        )
+                    {
+                        let raw = digests
+                            .iter()
+                            .map(|(p, d)| (p.clone(), (d.byte_len, d.sha256)))
+                            .collect();
+                        catalog.store_part_digests(k, raw);
+                    }
+                }
+                let mut media_ov = CellShiftOverlay::capture_deferred_media(workbook, &digests);
+                media_ov.hydrate_media_manifest(&digests, true);
+                let legacy_ov = Some(CellShiftOverlay::capture(workbook));
+                host.store_seeded_overlay_with_media(
+                    overlay_rev,
+                    save_gen,
+                    overlay_tag,
+                    media_ov,
+                    None,
+                    legacy_ov,
+                    workbook,
+                );
+            }
         }
         host_cursor.site = self.site;
         host_cursor.color = (self.site % 7) as u8;
@@ -7632,6 +8006,139 @@ impl Net {
         if let Some(hp) = &self.host_file_path {
             *hp.lock().unwrap_or_else(|e| e.into_inner()) = path;
         }
+        if let Some(cat) = &self.host_media_catalog {
+            cat.invalidate_part_digests();
+        }
+    }
+
+    pub(crate) fn supports_media_channel(&self) -> bool {
+        self.media_channel_cap.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn connection_generation(&self) -> u64 {
+        self.connection_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn guest_media_cache(&self) -> crate::collab_media::GuestMediaCache {
+        self.guest_media_cache.clone()
+    }
+
+    pub(crate) fn host_media_catalog(&self) -> Option<crate::collab_media::HostMediaCatalog> {
+        self.host_media_catalog.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_media_seeder_worker_count_for_test(&self) -> usize {
+        self.host_media_seeder
+            .as_ref()
+            .map_or(0, |s| s.active_worker_count())
+    }
+
+    /// Guest: request one content-addressed media asset over the low-priority binary media channel.
+    pub(crate) fn request_media(
+        &self,
+        req_id: u64,
+        sha256: [u8; 32],
+        priority: crate::collab_media::MediaPriority,
+    ) {
+        if self.hosting || !self.is_live() || !self.supports_media_channel() || req_id == 0 {
+            return;
+        }
+        let conn_gen = self.connection_generation.load(Ordering::Acquire);
+        let _ = self.cmd.send(Cmd::MediaGet {
+            conn_gen,
+            req_id,
+            sha256,
+            offset: 0,
+            max_bytes: 0,
+            priority: priority.as_wire(),
+        });
+    }
+
+    /// Guest: cancel one media request (`req_id != 0`) or all in-flight media requests (`req_id == 0`).
+    pub(crate) fn cancel_media(&self, req_id: u64) {
+        if let Some(reasm) = &self.guest_media_reassembler {
+            let mut g = lock_unpoison(reasm);
+            if req_id == 0 {
+                g.clear();
+            } else {
+                g.cancel_request(req_id);
+            }
+        }
+        if self.hosting || !self.is_live() || !self.supports_media_channel() {
+            return;
+        }
+        let conn_gen = self.connection_generation.load(Ordering::Acquire);
+        let _ = self.cmd.send(Cmd::MediaCancel { conn_gen, req_id });
+    }
+
+    /// Host: zero-disk-I/O registration of in-memory pictures and DISPIMG assets after live edits.
+    pub(crate) fn register_host_in_memory_media(&self, workbook: &sheetcore::Workbook) {
+        let Some(catalog) = &self.host_media_catalog else {
+            return;
+        };
+        let refs = workbook.collect_media_refs();
+        for (sha, bytes) in refs.in_memory {
+            catalog.upsert_in_memory(sha, bytes);
+        }
+    }
+
+    /// Host: invalidate cached on-disk ZIP part digests after a workbook save updates disk contents.
+    pub(crate) fn invalidate_host_media_digest_cache(&self) {
+        if let Some(catalog) = &self.host_media_catalog {
+            catalog.invalidate_part_digests();
+        }
+    }
+
+    /// Host background helper: single-open index (reusing cached digests when file unchanged),
+    /// refresh `HostMediaCatalog` whitelist, and return lightweight Gen 9 `CellShiftOverlay`.
+    pub(crate) fn capture_host_media_overlay_with_catalog(
+        catalog: Option<&crate::collab_media::HostMediaCatalog>,
+        workbook: &sheetcore::Workbook,
+    ) -> CellShiftOverlay {
+        let refs = workbook.collect_media_refs();
+        let source_key = refs.package_source.as_ref().and_then(|pkg| {
+            crate::collab_media::PackageSourceKey::from_path(
+                &pkg.path,
+                pkg.enc_password.is_some(),
+            )
+        });
+        let mut digests: BTreeMap<String, sheetcore::pic::MediaDigest> = source_key
+            .as_ref()
+            .and_then(|k| catalog.and_then(|c| c.cached_part_digests_if_fresh(k)))
+            .map(|raw| {
+                raw.into_iter()
+                    .map(|(p, (byte_len, sha256))| {
+                        (p, sheetcore::pic::MediaDigest { sha256, byte_len })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let unindexed: Vec<String> = refs
+            .disk_picture_parts
+            .iter()
+            .filter(|p| !digests.contains_key(*p))
+            .cloned()
+            .collect();
+        if !unindexed.is_empty()
+            && let Some(mut src) = workbook.open_media_zip_source()
+        {
+            digests.extend(src.index_parts(&unindexed, sheetcore::sync::MAX_MEDIA_ASSET_BYTES));
+            if let (Some(cat), Some(k)) = (catalog, source_key) {
+                let raw = digests
+                    .iter()
+                    .map(|(p, d)| (p.clone(), (d.byte_len, d.sha256)))
+                    .collect();
+                cat.store_part_digests(k, raw);
+            }
+        }
+        if let Some(cat) = catalog {
+            let entries = build_host_media_entries(&refs, &digests);
+            cat.replace_whitelist(entries);
+        }
+        let mut overlay = CellShiftOverlay::capture_deferred_media(workbook, &digests);
+        overlay.hydrate_media_manifest(&digests, true);
+        overlay
     }
 
     /// 显式记录一次宿主原文件保存对应的 `(file_sha256, watermark_seq, structure_revision)` 检查点。
@@ -10122,6 +10629,16 @@ impl Net {
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
         self.seeder_queue.stop();
+        if let Some(ref media_seeder) = self.host_media_seeder {
+            media_seeder.stop();
+        }
+        if let Some(ref media_cat) = self.host_media_catalog {
+            media_cat.clear();
+        }
+        self.guest_media_cache.clear_ram();
+        if let Some(ref reasm) = self.guest_media_reassembler {
+            lock_unpoison(reasm).clear();
+        }
         if let Some(ref relay) = self.host_relay_queue {
             relay.stop();
         }
@@ -10381,6 +10898,8 @@ fn host_initialized(
                     Cmd::GuestStructure(..)
                     | Cmd::GuestStructureLine(..)
                     | Cmd::Sort(..)
+                    | Cmd::MediaGet { .. }
+                    | Cmd::MediaCancel { .. }
                     | Cmd::PumpUpdate => {
                         unreachable!("guest command on host")
                     }
@@ -10667,6 +11186,13 @@ fn host_initialized(
     let host_seed_override_for_self = host_seed_override.clone();
     let host_seeder_queue = UpdateSeederQueue::default();
     let host_seeder_for_self = host_seeder_queue.clone();
+    let host_media_catalog = crate::collab_media::HostMediaCatalog::default();
+    let host_media_catalog_for_self = host_media_catalog.clone();
+    let host_media_seeder = crate::collab_media::HostMediaSeederQueue::new(
+        host_media_catalog.clone(),
+        make_host_batch_package_reader(),
+    );
+    let host_media_seeder_for_self = host_media_seeder.clone();
     let host_file_path: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
     let host_audit_identities: Arc<Mutex<HashMap<u32, sheetcore::audit::AuditAuthor>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -10723,6 +11249,8 @@ fn host_initialized(
         let update_dl_outer = host_update_dl.clone();
         let seed_override_outer = host_seed_override.clone();
         let seeder_queue_outer = host_seeder_queue.clone();
+        let media_catalog_outer = host_media_catalog.clone();
+        let media_seeder_outer = host_media_seeder.clone();
         let audit_ids_outer = host_audit_identities.clone();
         let audit_sync_outer = host_audit_sync.clone();
         let host_protocol_negotiation_outer = host_protocol_negotiation.clone();
@@ -10818,6 +11346,8 @@ fn host_initialized(
                 let update_dl = update_dl_outer.clone();
                 let seed_override = seed_override_outer.clone();
                 let seeder_queue = seeder_queue_outer.clone();
+                let media_catalog = media_catalog_outer.clone();
+                let media_seeder = media_seeder_outer.clone();
                 let audit_ids = audit_ids_outer.clone();
                 let audit_sync = audit_sync_outer.clone();
                 let host_protocol_negotiation = host_protocol_negotiation_outer.clone();
@@ -11394,6 +11924,12 @@ fn host_initialized(
                                 peer_compact_flag.store(use_compact_v3, Ordering::Release);
                                 live_tx.use_lz4.store(use_lz4, Ordering::Release);
                                 live_tx.use_compact_v8.store(use_compact_v8, Ordering::Release);
+                                live_tx
+                                    .media_channel
+                                    .store(caps.supports_media_channel(), Ordering::Release);
+                                live_tx
+                                    .compact_media_v9
+                                    .store(caps.supports_compact_media_v9(), Ordering::Release);
                                 live_tx.palette_styles.store(caps.palette_styles, Ordering::Release);
                                 let order = lock_unpoison(&room_order);
                                 let (order, shift_intro) = match shift_host.capture_intro(
@@ -13449,6 +13985,67 @@ fn host_initialized(
                                     });
                                 }
                             }
+                            Msg::MediaGet {
+                                site: req_site,
+                                req_id,
+                                sha256,
+                                offset,
+                                max_bytes,
+                                priority,
+                            } => {
+                                let Some(conn_site) = hello_site else { break };
+                                if req_site != conn_site || !tx.media_channel.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                let compact_v9 = tx.compact_media_v9.load(Ordering::Acquire);
+                                match media_catalog.lookup_allowed(
+                                    conn_site,
+                                    &sha256,
+                                    std::time::Instant::now(),
+                                ) {
+                                    Ok(entry) => {
+                                        let sink = Arc::new(LivePeerMediaSink {
+                                            peer_tx: tx.clone(),
+                                        });
+                                        media_seeder.enqueue(crate::collab_media::HostMediaJob {
+                                            site: conn_site,
+                                            conn_id: hello_conn_id,
+                                            req_id,
+                                            sha256,
+                                            offset,
+                                            max_bytes,
+                                            priority: crate::collab_media::MediaPriority::from_wire(
+                                                priority,
+                                            ),
+                                            entry,
+                                            alive: alive_conn.clone(),
+                                            cancelled: Arc::new(AtomicBool::new(false)),
+                                            sink,
+                                        });
+                                    }
+                                    Err(crate::collab_media::HostMediaLookupError::Unauthorized) => {
+                                        let payload = make_media_error_payload(
+                                            req_id,
+                                            sha256,
+                                            sheetcore::sync::MediaErrorCode::Unauthorized,
+                                            compact_v9,
+                                        );
+                                        let _ = tx.try_send_update_slice(&payload);
+                                    }
+                                    Err(crate::collab_media::HostMediaLookupError::RateLimited) => {
+                                        // Silent drop on excessive unauthorized probes to prevent amplification.
+                                    }
+                                }
+                            }
+                            Msg::MediaCancel {
+                                site: req_site,
+                                req_id,
+                            } => {
+                                let Some(conn_site) = hello_site else { break };
+                                if req_site == conn_site {
+                                    media_seeder.cancel_peer(conn_site, hello_conn_id, req_id);
+                                }
+                            }
                             Msg::Bye { site } => {
                                 let Some(conn_site) = hello_site else { break };
                                 if site == conn_site {
@@ -13472,6 +14069,8 @@ fn host_initialized(
                         }
                         if let Some(remaining) = remaining_opt {
                             relay_queue.clear_target(site);
+                            media_seeder.cancel_peer(site, hello_conn_id, 0);
+                            media_catalog.forget_peer(site);
                             shift_host.on_peer_left(site, hello_conn_id, saw_bye);
                             lock_unpoison(&cursors).remove(&site);
                             lock_unpoison(&audit_ids).remove(&site);
@@ -13585,6 +14184,7 @@ fn host_initialized(
         pivot_sync_cap: Arc::new(AtomicBool::new(true)),
         validation_sync_cap: Arc::new(AtomicBool::new(true)),
         table_filter_cap: Arc::new(AtomicBool::new(true)),
+        media_channel_cap: Arc::new(AtomicBool::new(true)),
         protocol_negotiation: host_protocol_negotiation_for_self,
         protocol_upgrade_notice: host_protocol_upgrade_notice_for_self,
         shift_host: Some(shift_host_for_self), shift_pending: Default::default(), room_tx_pending: Default::default(), force_full: Default::default(),
@@ -13608,6 +14208,10 @@ fn host_initialized(
         peer_update_dl: host_update_dl_for_self,
         update_seed_override: host_seed_override_for_self,
         seeder_queue: host_seeder_for_self,
+        host_media_catalog: Some(host_media_catalog_for_self),
+        host_media_seeder: Some(host_media_seeder_for_self),
+        guest_media_cache: crate::collab_media::GuestMediaCache::default(),
+        guest_media_reassembler: None,
         cursor_throttle: CursorSendThrottle::default(),
         fast_snapshot_handoff: Arc::new(AtomicBool::new(false)),
         seed_styles: Arc::new(Mutex::new(None)),
@@ -14161,6 +14765,13 @@ fn join_session(
     let validation_sync_cap_reader = validation_sync_cap.clone();
     let table_filter_cap = Arc::new(AtomicBool::new(false));
     let table_filter_cap_reader = table_filter_cap.clone();
+    let media_channel_cap = Arc::new(AtomicBool::new(false));
+    let media_channel_cap_reader = media_channel_cap.clone();
+    let guest_media_cache = crate::collab_media::GuestMediaCache::default();
+    let guest_media_cache_reader = guest_media_cache.clone();
+    let guest_media_reassembler: Arc<Mutex<crate::collab_media::GuestMediaReassembler>> =
+        Arc::new(Mutex::new(crate::collab_media::GuestMediaReassembler::default()));
+    let guest_media_reassembler_reader = guest_media_reassembler.clone();
     let protocol_negotiation: Arc<Mutex<Option<sheetcore::sync::ProtocolNegotiation>>> =
         Arc::new(Mutex::new(None));
     let protocol_negotiation_for_reader = protocol_negotiation.clone();
@@ -14377,6 +14988,70 @@ fn join_session(
                             let mut session = send_sess.lock().unwrap_or_else(|e| e.into_inner());
                             if let (Some(gs), Some(w)) = (session.as_mut(), writer.lock().unwrap_or_else(|e| e.into_inner()).as_mut()) {
                                 let _ = gs.write_prepared_opt(w, &prepared, flush_now);
+                            }
+                        }
+                        Cmd::MediaGet {
+                            conn_gen,
+                            req_id,
+                            sha256,
+                            offset,
+                            max_bytes,
+                            priority,
+                        } => {
+                            let mut session = send_sess.lock().unwrap_or_else(|e| e.into_inner());
+                            if writer_generation.load(Ordering::Acquire) == conn_gen
+                                && let (Some(gs), Some(w)) = (
+                                    session.as_mut(),
+                                    writer.lock().unwrap_or_else(|e| e.into_inner()).as_mut(),
+                                )
+                                && gs.media_channel
+                            {
+                                if gs.binary_v3 && gs.compact_media_v9 {
+                                    let raw = sheetcore::sync::encode_media_get_compact(
+                                        site, req_id, &sha256, offset, max_bytes, priority,
+                                    );
+                                    gs.sess.seal_compact_binary_with_codec_into(
+                                        &raw,
+                                        sheetcore::wire::WireCompression::None,
+                                        &mut gs.scratch,
+                                    );
+                                    let _ = write_binary_frame_opt(w, &gs.scratch, flush_now);
+                                } else if let Ok(plain) = serde_json::to_string(&Msg::MediaGet {
+                                    site,
+                                    req_id,
+                                    sha256,
+                                    offset,
+                                    max_bytes,
+                                    priority,
+                                }) {
+                                    let _ = gs.write_plain_opt(w, &plain, flush_now);
+                                }
+                            }
+                        }
+                        Cmd::MediaCancel { conn_gen, req_id } => {
+                            let mut session = send_sess.lock().unwrap_or_else(|e| e.into_inner());
+                            if writer_generation.load(Ordering::Acquire) == conn_gen
+                                && let (Some(gs), Some(w)) = (
+                                    session.as_mut(),
+                                    writer.lock().unwrap_or_else(|e| e.into_inner()).as_mut(),
+                                )
+                                && gs.media_channel
+                            {
+                                if gs.binary_v3 && gs.compact_media_v9 {
+                                    let raw =
+                                        sheetcore::sync::encode_media_cancel_compact(site, req_id);
+                                    gs.sess.seal_compact_binary_with_codec_into(
+                                        &raw,
+                                        sheetcore::wire::WireCompression::None,
+                                        &mut gs.scratch,
+                                    );
+                                    let _ = write_binary_frame_opt(w, &gs.scratch, flush_now);
+                                } else if let Ok(plain) = serde_json::to_string(&Msg::MediaCancel {
+                                    site,
+                                    req_id,
+                                }) {
+                                    let _ = gs.write_plain_opt(w, &plain, flush_now);
+                                }
                             }
                         }
                         Cmd::Flush(guard) => {
@@ -14890,7 +15565,9 @@ fn join_session(
                             }
                             let use_compact = caps.uses_compact_v3();
                             host_compact_flag.store(use_compact, Ordering::Release);
-                            reader_generation.fetch_add(1,Ordering::AcqRel);
+                            let new_conn_gen = reader_generation.fetch_add(1, Ordering::AcqRel) + 1;
+                            lock_unpoison(&guest_media_reassembler_reader)
+                                .reset_for_connection(new_conn_gen);
                             ack_for_reader.store(caps.structural_ack,Ordering::Release);
                             shift_cap_reader.store(caps.cell_shifts, Ordering::Release);
                             room_tx_cap_reader.store(caps.room_tx, Ordering::Release);
@@ -14900,6 +15577,7 @@ fn join_session(
                             pivot_sync_cap_reader.store(caps.pivot_sync, Ordering::Release);
                             validation_sync_cap_reader.store(caps.validation_sync, Ordering::Release);
                             table_filter_cap_reader.store(caps.supports_table_filter_bundle(), Ordering::Release);
+                            media_channel_cap_reader.store(caps.supports_media_channel(), Ordering::Release);
                             thread_changes_for_reader.store(caps.thread_changes, Ordering::Release);
                             palette_for_reader.store(caps.palette_styles, Ordering::Release);
                             let upgrade_notice = negotiation
@@ -14937,6 +15615,8 @@ fn join_session(
                                     compact_v3: use_compact,
                                     use_lz4: caps.supports_lz4_v3(),
                                     use_compact_v8: caps.supports_compact_perf_v8(),
+                                    media_channel: caps.supports_media_channel(),
+                                    compact_media_v9: caps.supports_compact_media_v9(),
                                     scratch: Vec::new(),
                                     acks: sort_replies.clone(),
                                 });
@@ -15630,6 +16310,99 @@ fn join_session(
                                 payload_b64,
                             });
                         }
+                        Msg::MediaChunk {
+                            req_id,
+                            sha256,
+                            offset,
+                            total,
+                            data_b64,
+                            raw_data,
+                            done,
+                        } => {
+                            let cur_gen = reader_generation.load(Ordering::Acquire);
+                            match sheetcore::sync::decode_media_chunk_payload(&raw_data, &data_b64) {
+                                Some(chunk) => {
+                                    let outcome = lock_unpoison(&guest_media_reassembler_reader)
+                                        .accept_chunk(
+                                            cur_gen, req_id, sha256, offset, total, &chunk, done,
+                                        );
+                                    match outcome {
+                                        crate::collab_media::ReassemblyOutcome::Completed {
+                                            conn_gen,
+                                            sha256,
+                                            bytes,
+                                        } => {
+                                            guest_media_cache_reader.put(
+                                                sha256,
+                                                Arc::clone(&bytes),
+                                                true,
+                                            );
+                                            let _ = evt_tx.send(NetEvent::MediaAssetReady {
+                                                conn_gen,
+                                                sha256,
+                                                bytes,
+                                            });
+                                        }
+                                        crate::collab_media::ReassemblyOutcome::Failed {
+                                            conn_gen,
+                                            sha256,
+                                            retryable,
+                                            reason,
+                                        } => {
+                                            let _ = evt_tx.send(NetEvent::MediaAssetFailed {
+                                                conn_gen,
+                                                sha256,
+                                                retryable,
+                                                reason: reason.to_string(),
+                                            });
+                                        }
+                                        crate::collab_media::ReassemblyOutcome::InProgress { .. }
+                                        | crate::collab_media::ReassemblyOutcome::Ignored => {}
+                                    }
+                                }
+                                None => {
+                                    lock_unpoison(&guest_media_reassembler_reader)
+                                        .cancel_request(req_id);
+                                    let _ = evt_tx.send(NetEvent::MediaAssetFailed {
+                                        conn_gen: cur_gen,
+                                        sha256,
+                                        retryable: false,
+                                        reason: "媒体分片解码失败".into(),
+                                    });
+                                }
+                            }
+                        }
+                        Msg::MediaError {
+                            req_id,
+                            sha256,
+                            code,
+                        } => {
+                            let cur_gen = reader_generation.load(Ordering::Acquire);
+                            lock_unpoison(&guest_media_reassembler_reader).cancel_request(req_id);
+                            let reason = match code {
+                                sheetcore::sync::MediaErrorCode::Unauthorized => {
+                                    "媒体请求未在宿主当前工作簿白名单内".to_string()
+                                }
+                                sheetcore::sync::MediaErrorCode::NotFound => {
+                                    "宿主当前工作簿未找到该图片资源".to_string()
+                                }
+                                sheetcore::sync::MediaErrorCode::TooLarge => {
+                                    "单张图片超过 64 MB 同步上限".to_string()
+                                }
+                                sheetcore::sync::MediaErrorCode::Busy => {
+                                    "宿主媒体传输队列繁忙".to_string()
+                                }
+                                sheetcore::sync::MediaErrorCode::IoError => {
+                                    "宿主读取图片源失败".to_string()
+                                }
+                            };
+                            let _ = evt_tx.send(NetEvent::MediaAssetFailed {
+                                conn_gen: cur_gen,
+                                sha256,
+                                retryable: code.is_retryable(),
+                                reason,
+                            });
+                        }
                         Msg::Bye { site: s } => {
                             let _ = evt_tx.send(NetEvent::PeerLeft(s));
                         }
@@ -15657,6 +16430,8 @@ fn join_session(
                     resume_state = None;
                 }
                 connected_flag.store(false, Ordering::SeqCst);
+                media_channel_cap_reader.store(false, Ordering::Release);
+                lock_unpoison(&guest_media_reassembler_reader).clear();
                 *writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *send_sess.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 if let Some((_, guard)) = lock_unpoison(&pending_exit).take() {
@@ -15772,7 +16547,7 @@ fn join_session(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, table_filter_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, table_filter_cap, media_channel_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         handle_id: NEXT_NET_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
         write_deny_count,
@@ -15790,6 +16565,10 @@ fn join_session(
         peer_update_dl: client_update_dl_for_net,
         update_seed_override: client_seed_override_for_net,
         seeder_queue: client_seeder_for_net,
+        host_media_catalog: None,
+        host_media_seeder: None,
+        guest_media_cache,
+        guest_media_reassembler: Some(guest_media_reassembler),
         cursor_throttle: CursorSendThrottle::default(),
         fast_snapshot_handoff,
         seed_styles,
@@ -18916,6 +19695,8 @@ mod integrity_tests {
                 compact_v3: false,
                 use_lz4: false,
                 use_compact_v8: false,
+                media_channel: false,
+                compact_media_v9: false,
                 scratch: Vec::new(),
                 acks: Arc::new(Mutex::new(ack_rx)),
             };
@@ -21756,7 +22537,8 @@ mod integrity_tests {
             "HostSnapshotCache must cache built snapshot chunks"
         );
 
-        // 2. Gen 7 raw compact probe: ZERO LZ4, ZERO Gen 8 tags, identical decoded state.
+        // 2. Non-compact v2 fallback probe (N-1 peer with binary_v3=false, compact_v3=false):
+        //    ZERO LZ4, ZERO Gen 8 compact tags, identical decoded state.
         let mut p7 = RawCompactPeer::connect(
             port,
             3,
@@ -21765,8 +22547,8 @@ mod integrity_tests {
             "pw-v8-snap",
             sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
-            true,
-            true,
+            false,
+            false,
             true,
             true,
         );
@@ -22022,7 +22804,7 @@ mod integrity_tests {
             );
         }
 
-        // 1. Connect Gen 7 compact raw peer and inspect snapshot + overlay frames.
+        // 1. Connect N-1 fallback peer (binary_v3=false, compact_v3=false) and inspect snapshot + overlay frames.
         let mut g7 = RawCompactPeer::connect(
             port,
             2,
@@ -22031,8 +22813,8 @@ mod integrity_tests {
             "pw-interop",
             sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
-            true,
-            true,
+            false,
+            false,
             true,
             true,
         );
@@ -22473,14 +23255,8 @@ mod integrity_tests {
                     .unwrap()
                     .expect("guest frame");
                 let WireFrame::Binary(body) = frame else {
-                    panic!("Gen 8 guest talking to Gen 7 compact host must use binary v3");
+                    panic!("Gen 9 guest talking to Gen 8 compact host must use binary v3");
                 };
-                let flags = body[0];
-                assert_eq!(
-                    flags & sheetcore::wire::V3_FLAG_LZ4,
-                    0,
-                    "Gen 8 guest must NEVER send V3_FLAG_LZ4 to a Gen 7 host"
-                );
                 let msg = match sess.open_binary_frame_owned(body).unwrap() {
                     sheetcore::wire::DecodedWireFrame::Text(plain) => {
                         serde_json::from_str::<Msg>(&plain).unwrap()
@@ -22488,20 +23264,10 @@ mod integrity_tests {
                     sheetcore::wire::DecodedWireFrame::Compact(raw) => {
                         let tag = raw[0];
                         assert!(
-                            tag <= 0x09,
-                            "Gen 8 guest must NEVER send Gen 8 compact tag 0x{tag:02X} to Gen 7 host"
+                            tag <= 0x0E,
+                            "Gen 9 guest must NEVER send Gen 9 media compact tag 0x{tag:02X} to Gen 8 host"
                         );
-                        let m = sheetcore::sync::decode_msg_compact(&raw).unwrap();
-                        if matches!(m, Msg::Op(ref o) if o.row == 5 && o.col == 5)
-                            || matches!(m, Msg::Ops { ref ops } if ops.iter().any(|o| o.row == 5 && o.col == 5))
-                        {
-                            assert_eq!(
-                                tag,
-                                sheetcore::sync::COMPACT_TAG_JSON,
-                                "Gen 8 guest must isolate unpaired UTF-16 into JSON fallback for Gen 7 host"
-                            );
-                        }
-                        m
+                        sheetcore::sync::decode_msg_compact(&raw).unwrap()
                     }
                 };
                 match msg {

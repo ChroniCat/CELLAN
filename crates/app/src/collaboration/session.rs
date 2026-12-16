@@ -616,6 +616,9 @@ impl SheetApp {
         }
         let async_lock_io = doc.state.collab.host_start_wake_ctx.is_some()
             && reason != SessionExitReason::CloseWindow;
+        if let Some(net) = doc.core.net.as_ref() {
+            net.cancel_media(0);
+        }
         let (_host_session, report) = flush_and_shutdown_session_net(
             doc.core.doc_uid,
             &mut doc.state.collab.outbox,
@@ -626,6 +629,7 @@ impl SheetApp {
             timeout,
             async_lock_io,
         );
+        doc.state.collab.media.clear();
         doc.state.collab.peer = None;
         doc.state.collab.remote.clear();
         doc.state.collab.peers_list.clear();
@@ -639,6 +643,7 @@ impl SheetApp {
         doc.state.collab.joined_doc = false;
         doc.state.collab.in_snapshot = false;
         doc.state.collab.snapshot_is_delta = false;
+        doc.state.collab.media.clear();
         doc.state.collab.auto_share = false;
         doc.state.collab.last_exit_report = Some(report.clone());
         report
@@ -685,6 +690,7 @@ impl SheetApp {
         doc.state.collab.joined_doc = false;
         doc.state.collab.in_snapshot = false;
         doc.state.collab.snapshot_is_delta = false;
+        doc.state.collab.media.clear();
         if doc.core.wb.dirty {
             doc.state.collab.auto_share = false;
             let who = if winner.user.is_empty() {
@@ -813,6 +819,7 @@ impl SheetApp {
                 self.doc.collab.joined_doc = false;
                 self.doc.collab.in_snapshot = false;
                 self.doc.collab.snapshot_is_delta = false;
+                self.doc.collab.media.clear();
                 self.doc.collab.fw_blocked_peer = None;
                 self.doc.collab.lock_beat = None;
                 self.doc.calc.deps_pending = false;
@@ -854,8 +861,12 @@ impl SheetApp {
         self.tasks.shared_autosave = None;
         self.doc.collab.collab_ui_cache = None;
 
+        if let Some(net) = self.net.as_ref() {
+            net.cancel_media(0);
+        }
         let (host_session, report) =
             self.disconnect_active_session_with_report(reason, source, timeout);
+        self.doc.collab.media.clear();
         if host_session.is_some() && source.is_some() && reason == SessionExitReason::CloseWindow {
             eprintln!("[net] 已撤下占用卡");
         }
@@ -880,6 +891,7 @@ impl SheetApp {
             self.reset_room_tracking();
         }
         self.doc.collab.snapshot_is_delta = false;
+        self.doc.collab.media.clear();
         self.doc.collab.fw_blocked_peer = None;
         self.doc.collab.lock_beat = None;
         if matches!(
@@ -938,8 +950,10 @@ impl SheetApp {
             .map(|n| n.session_id.clone())
             .unwrap_or_default();
         if let Some(n) = self.net.take() {
+            n.cancel_media(0);
             n.shutdown();
         }
+        self.doc.collab.media.clear();
         if let Some(p) = self.wb.path.clone() {
             session_lock::enqueue_release_election_for(p, my_session);
             if self.async_host_start_wake_ctx().is_none() {
@@ -965,6 +979,7 @@ impl SheetApp {
         self.doc.collab.in_snapshot = false;
         self.reset_room_tracking();
         self.doc.collab.snapshot_is_delta = false;
+        self.doc.collab.media.clear();
         self.doc.collab.fw_blocked_peer = None;
         self.doc.collab.lock_beat = None;
         self.dialogs.collab_chart_app.join_addr = winner.host.clone();
@@ -1029,8 +1044,10 @@ impl SheetApp {
             self.stash_own_ops_for_rejoin();
         }
         if let Some(n) = self.net.take() {
+            n.cancel_media(0);
             n.shutdown();
         }
+        self.doc.collab.media.clear();
         self.doc.collab.outbox.clear();
         self.discard_room_peer();
         self.doc.collab.remote.clear();
@@ -1053,6 +1070,7 @@ impl SheetApp {
         self.reset_struct_history();
         self.doc.collab.shift_intro.baseline_struct_rev = 0;
         self.doc.collab.shift_intro.overlay = None;
+        self.doc.collab.media.clear();
         self.doc.collab.auto_share = false;
         let err_msg = format!("协作协议版本不兼容：{reason}");
         self.status = err_msg.clone();
@@ -1550,8 +1568,10 @@ impl SheetApp {
         self.reset_room_tracking();
         self.reset_struct_history();
         if let Some(n) = self.net.take() {
+            n.cancel_media(0);
             n.shutdown();
         }
+        self.doc.collab.media.clear();
         self.doc.collab.outbox.clear();
         self.discard_room_peer();
         self.doc.collab.remote.clear();
@@ -1570,6 +1590,7 @@ impl SheetApp {
         self.doc.collab.joined_doc = false;
         self.doc.collab.in_snapshot = false;
         self.doc.collab.snapshot_is_delta = false;
+        self.doc.collab.media.clear();
         self.doc.collab.fw_blocked_peer = None;
         self.doc.collab.lock_beat = None;
         self.doc.calc.deps_pending = false;
@@ -1728,6 +1749,24 @@ impl SheetApp {
         } else {
             secret.clone()
         };
+        // Failover / re-host completeness guard: an invite guest (`wb.path.is_none()`)
+        // cannot serve or save remote pictures whose bytes never finished downloading.
+        // Strip dangling unhydrated picture entries with an explicit warning before hosting.
+        if self.wb.path.is_none() {
+            let stripped = self.wb.strip_unhydrated_remote_pictures();
+            if stripped > 0 {
+                self.set_notice(NoticeBanner {
+                    level: NoticeLevel::Warn,
+                    title: "接任主持前已移除未下载完成的图片".into(),
+                    detail: format!(
+                        "原主持人断开前有 {stripped} 张远端图片尚未传输完成，已从当前工作簿移除以避免后续共享或另存损坏。"
+                    ),
+                    actions: Vec::new(),
+                    tag: Some("collab_skipped_pictures"),
+                    target_doc_uid: Some(self.doc_uid),
+                });
+            }
+        }
         let mut peer = Peer::new(site);
         match net::host_auto_initialized(
             site,
@@ -1737,9 +1776,10 @@ impl SheetApp {
             session_id.clone(),
             started_ms,
             |n| {
-                // O(页数) CoW 快照建立只读基准（零百万格逐格建树与零字符串深拷贝）
+                // O(页数) CoW 快照建立只读基准（零百万格逐格建树、零 UI 线程图片 ZIP/Base64 读取）
                 self.wb.calc_manual |= self.doc.calc.manual_calc;
                 peer.seed_workbook(&self.wb);
+                n.enable_cell_shift_authority();
                 n.seed_snapshot(
                     &peer,
                     &self.wb,
@@ -1754,7 +1794,6 @@ impl SheetApp {
                         end_col: Some(self.sel_end.1),
                     },
                 );
-                n.enable_cell_shift_authority();
                 n.sync_app_overlay_state(&self.wb, self.doc.calc.manual_calc);
                 if !self.wb.dirty && !self.doc.collab.wb_base_hash.is_empty() {
                     n.set_base_hash(self.doc.collab.wb_base_hash.clone());
@@ -1776,6 +1815,7 @@ impl SheetApp {
                 self.doc.collab.joined_doc = false;
                 self.doc.collab.in_snapshot = false;
                 self.doc.collab.snapshot_is_delta = false;
+                self.doc.collab.media.clear();
                 self.doc.collab.fw_blocked_peer = None;
                 self.doc.collab.collab_ui_cache = None;
                 if let Some(p) = self.wb.path.as_deref() {

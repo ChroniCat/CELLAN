@@ -2510,6 +2510,7 @@ impl CanvasObjectsPatch {
                 .saturating_add(base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).ok()?.len());
         }
 
+        let mut zip_source: Option<Option<crate::pic::MediaZipSource>> = None;
         for sp in &mut out.canvas_sheets {
             let sh = wb.sheets.get(sp.sheet)?;
             if let Some(cd) = &mut sp.charts {
@@ -2536,7 +2537,13 @@ impl CanvasObjectsPatch {
                     let Some(live_pic) = sh.pictures.get(bi) else {
                         continue;
                     };
-                    if let Some(raw) = wb.read_picture_bytes(live_pic)
+                    let raw = read_picture_bytes_cached(
+                        wb,
+                        live_pic,
+                        &mut zip_source,
+                        MAX_CANVAS_PICTURE_BYTES,
+                    );
+                    if let Some(raw) = raw
                         && !raw.is_empty()
                         && raw.len() <= MAX_CANVAS_PICTURE_BYTES
                         && current_raw_bytes.saturating_add(raw.len()) <= MAX_CANVAS_TX_PICTURE_BYTES
@@ -2544,7 +2551,7 @@ impl CanvasObjectsPatch {
                         current_raw_bytes += raw.len();
                         out.picture_assets.insert(
                             meta.part.clone(),
-                            base64::engine::general_purpose::STANDARD.encode(&raw),
+                            base64::engine::general_purpose::STANDARD.encode(raw.as_ref()),
                         );
                     }
                 }
@@ -2657,6 +2664,22 @@ fn sanitize_label(mut label: String, fallback: &'static str) -> String {
     label
 }
 
+fn read_picture_bytes_cached<'a>(
+    wb: &Workbook,
+    pic: &'a Picture,
+    zip_source: &mut Option<Option<crate::pic::MediaZipSource>>,
+    max_disk_bytes: usize,
+) -> Option<std::borrow::Cow<'a, [u8]>> {
+    if let Some(data) = &pic.data {
+        return Some(std::borrow::Cow::Borrowed(data.as_slice()));
+    }
+    let src_opt = zip_source.get_or_insert_with(|| wb.open_media_zip_source());
+    src_opt
+        .as_mut()
+        .and_then(|src| src.read_part(&pic.part, max_disk_bytes))
+        .map(std::borrow::Cow::Owned)
+}
+
 fn collect_picture_assets_for_diff(
     wb: &Workbook,
     before_pics: &[Picture],
@@ -2667,6 +2690,7 @@ fn collect_picture_assets_for_diff(
 ) -> Result<(), CanvasPatchError> {
     let before_parts: HashSet<&str> = diff.before.iter().map(|p| p.part.as_str()).collect();
     let after_parts: HashSet<&str> = diff.after.iter().map(|p| p.part.as_str()).collect();
+    let mut zip_source: Option<Option<crate::pic::MediaZipSource>> = None;
 
     // 1. Newly introduced picture parts (required for insert).
     for (j, meta) in diff.after.iter().enumerate() {
@@ -2676,7 +2700,12 @@ fn collect_picture_assets_for_diff(
         let Some(pic) = after_pics.get(j) else {
             return Err(CanvasPatchError::InvalidPayload("缺少新增图片对象"));
         };
-        let Some(raw) = wb.read_picture_bytes(pic) else {
+        let Some(raw) = read_picture_bytes_cached(
+            wb,
+            pic,
+            &mut zip_source,
+            crate::sync::MAX_MEDIA_ASSET_BYTES as usize,
+        ) else {
             return Err(CanvasPatchError::InvalidPayload("无法读取新增图片数据"));
         };
         if raw.is_empty() {
@@ -2698,7 +2727,7 @@ fn collect_picture_assets_for_diff(
         *total_raw_bytes = next_total;
         picture_assets.insert(
             meta.part.clone(),
-            base64::engine::general_purpose::STANDARD.encode(&raw),
+            base64::engine::general_purpose::STANDARD.encode(raw.as_ref()),
         );
     }
 
@@ -2711,15 +2740,19 @@ fn collect_picture_assets_for_diff(
         let Some(pic) = before_pics.get(bi) else {
             continue;
         };
-        if let Some(raw) = wb.read_picture_bytes(pic)
-            && !raw.is_empty()
+        if let Some(raw) = read_picture_bytes_cached(
+            wb,
+            pic,
+            &mut zip_source,
+            MAX_CANVAS_PICTURE_BYTES,
+        ) && !raw.is_empty()
             && raw.len() <= MAX_CANVAS_PICTURE_BYTES
             && total_raw_bytes.saturating_add(raw.len()) <= MAX_CANVAS_TX_PICTURE_BYTES
         {
             *total_raw_bytes += raw.len();
             picture_assets.insert(
                 meta.part.clone(),
-                base64::engine::general_purpose::STANDARD.encode(&raw),
+                base64::engine::general_purpose::STANDARD.encode(raw.as_ref()),
             );
         }
     }

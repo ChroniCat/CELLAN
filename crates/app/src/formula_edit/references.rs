@@ -227,6 +227,13 @@ fn a1_end(chars: &[char], pos: usize) -> Option<usize> {
     Some(i)
 }
 
+#[inline]
+fn is_unquoted_sheet_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || matches!(ch, '_' | '.')
+        || (ch > '\u{7f}' && sheetcore::formula::is_unicode_ident_continue(ch))
+}
+
 /// 从 `i` 起解析「[可选表名!]引用[:引用]」，返回结束下标与原文。
 fn parse_ref_token(chars: &[char], i: usize) -> Option<(usize, String)> {
     let mut j = i;
@@ -244,9 +251,7 @@ fn parse_ref_token(chars: &[char], i: usize) -> Option<(usize, String)> {
         }
     } else {
         let mut k = j;
-        while k < chars.len()
-            && (chars[k].is_alphanumeric() || matches!(chars[k], '_' | '.'))
-        {
+        while k < chars.len() && is_unquoted_sheet_char(chars[k]) {
             k += 1;
         }
         if k > i && k < chars.len() && chars[k] == '!' {
@@ -508,13 +513,17 @@ fn is_r1c1_like_sheet_name(name: &str) -> bool {
 /// 工作表名在引用里的写法：名字含空格、标点、以数字/点开头、或形如 A1/R1C1/布尔值时要加单引号（Excel 规则）。
 pub(crate) fn sheet_ref_name(name: &str) -> String {
     let plain = !name.is_empty()
-        && !name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_digit() || c == '.')
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c > '\u{7f}')
+        && name.chars().next().is_some_and(|c| {
+            c.is_ascii_alphabetic()
+                || c == '_'
+                || (c > '\u{7f}' && sheetcore::formula::is_unicode_ident_start(c))
+        })
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || c == '_'
+                || c == '.'
+                || (c > '\u{7f}' && sheetcore::formula::is_unicode_ident_continue(c))
+        })
         && !name.eq_ignore_ascii_case("TRUE")
         && !name.eq_ignore_ascii_case("FALSE")
         && sheetcore::formula::parse_a1(name).is_none()
@@ -591,9 +600,7 @@ fn preceding_ref_start(chars: &[char], caret: usize) -> usize {
             } else {
                 // 无引号工作表名（或 `[工作簿]工作表!`）
                 let mut p = bang;
-                while p > 0
-                    && (chars[p - 1].is_alphanumeric() || matches!(chars[p - 1], '_' | '.'))
-                {
+                while p > 0 && is_unquoted_sheet_char(chars[p - 1]) {
                     p -= 1;
                 }
                 if p < bang && p > 0 && chars[p - 1] == ']' {
@@ -621,8 +628,8 @@ fn preceding_ref_start(chars: &[char], caret: usize) -> usize {
                 }
             }
         } else if ref_start > 0
-            && (chars[ref_start - 1].is_alphanumeric()
-                || matches!(chars[ref_start - 1], '_' | '.' | '\'' | ']'))
+            && (is_unquoted_sheet_char(chars[ref_start - 1])
+                || matches!(chars[ref_start - 1], '\'' | ']' | '?' | '\\'))
         {
             // 紧贴在更长标识符或非本表语法末尾的片段不当作独立引用替换
             caret
@@ -1955,6 +1962,10 @@ fn cross_workbook_ref_formatting_replacement_f4_and_highlights() {
         external_sheet_ref_name("Tom's.xlsx", "Q'1"),
         "'[Tom''s.xlsx]Q''1'"
     );
+    assert_eq!(sheet_ref_name("明细（1）"), "'明细（1）'");
+    assert_eq!(sheet_ref_name("表，1"), "'表，1'");
+    assert_eq!(sheet_ref_name("表\u{3000}1"), "'表\u{3000}1'");
+    assert_eq!(sheet_ref_name("表\u{201D}1"), "表\u{201D}1");
 
     assert_eq!(
         pick_qualified_range_label(Some("[货柜跟踪表.xlsx]Sheet1"), true, (1, 0), (9, 3)),
