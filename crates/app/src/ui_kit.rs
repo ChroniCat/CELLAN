@@ -3017,6 +3017,69 @@ fn sanitize_text_edit_paste(raw: &str, multiline: bool) -> String {
     }
 }
 
+fn paste_needs_sanitizing(raw: &str, multiline: bool) -> bool {
+    if multiline {
+        raw.contains('\r')
+    } else {
+        raw.contains(['\r', '\n'])
+    }
+}
+
+/// 在 `egui::TextEdit::show` 执行期间按单行/多行语义临时净化 `Event::Paste`，
+/// 离开作用域时原样恢复事件内容，避免未获焦的单行控件污染同帧后续的网格粘贴或多行编辑器。
+struct ScopedPasteSanitizer {
+    ctx: egui::Context,
+    saved: Vec<Option<String>>,
+}
+
+impl ScopedPasteSanitizer {
+    fn enter(ctx: &egui::Context, multiline: bool) -> Option<Self> {
+        let needs = ctx.input(|i| {
+            i.events.iter().any(|ev| {
+                matches!(ev, egui::Event::Paste(raw) if paste_needs_sanitizing(raw, multiline))
+            })
+        });
+        if !needs {
+            return None;
+        }
+        let mut saved = Vec::new();
+        ctx.input_mut(|i| {
+            for ev in &mut i.events {
+                if let egui::Event::Paste(raw) = ev {
+                    if paste_needs_sanitizing(raw, multiline) {
+                        let sanitized = sanitize_text_edit_paste(raw, multiline);
+                        saved.push(Some(std::mem::replace(raw, sanitized)));
+                    } else {
+                        saved.push(None);
+                    }
+                }
+            }
+        });
+        Some(Self {
+            ctx: ctx.clone(),
+            saved,
+        })
+    }
+}
+
+impl Drop for ScopedPasteSanitizer {
+    fn drop(&mut self) {
+        if self.saved.is_empty() {
+            return;
+        }
+        let mut originals = self.saved.drain(..);
+        self.ctx.input_mut(|i| {
+            for ev in &mut i.events {
+                if let egui::Event::Paste(cur) = ev
+                    && let Some(orig) = originals.next().flatten()
+                {
+                    *cur = orig;
+                }
+            }
+        });
+    }
+}
+
 fn set_text_edit_cursor(ctx: &egui::Context, id: egui::Id, primary: usize, secondary: usize) {
     let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
     let range = if primary == secondary {
@@ -3029,6 +3092,38 @@ fn set_text_edit_cursor(ctx: &egui::Context, id: egui::Id, primary: usize, secon
     };
     st.cursor.set_char_range(Some(range));
     egui::TextEdit::store_state(ctx, id, st);
+}
+
+/// 聚焦输入框并全选现有文本（供查找对话框重开等需要即刻覆盖原内容的场景使用）。
+///
+/// 重建干净的 `TextEditState`（保留撤销栈但清零可能残留的 `ime_enabled` 与横向滚动偏移），
+/// 避免 egui 0.31 在 `gained_focus` 时因残留 IME 状态把全选范围折叠为单光标。
+pub(crate) fn focus_and_select_all_text_edit(
+    ctx: &egui::Context,
+    response: &Response,
+    text: &str,
+) {
+    let char_len = text.chars().count();
+    let mut st = egui::text_edit::TextEditState::default();
+    if let Some(prev) = egui::TextEdit::load_state(ctx, response.id) {
+        st.set_undoer(prev.undoer());
+    }
+    let range = if char_len == 0 {
+        egui::text::CCursorRange::one(egui::text::CCursor::new(0))
+    } else {
+        egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(char_len),
+        )
+    };
+    st.cursor.set_char_range(Some(range));
+    egui::TextEdit::store_state(ctx, response.id, st);
+    let sel_cache_key = response.id.with("ui_kit_text_ctx_last_sel");
+    ctx.data_mut(|d| {
+        d.insert_temp(sel_cache_key, (char_len > 0).then_some((0usize, char_len)));
+    });
+    response.request_focus();
+    ctx.request_repaint();
 }
 
 fn text_ctx_menu_row(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> Response {
@@ -3568,6 +3663,7 @@ impl EditField {
         configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
     ) -> egui::text_edit::TextEditOutput {
         guard_text_edit_ime(ui, self.id);
+        let paste_guard = ScopedPasteSanitizer::enter(ui.ctx(), self.multiline);
         let draw = |ui: &mut egui::Ui| {
             let edit = if self.multiline {
                 egui::TextEdit::multiline(buf)
@@ -3586,6 +3682,7 @@ impl EditField {
         } else {
             draw(ui)
         };
+        drop(paste_guard);
         text_edit_context_menu(ui, &mut output.response, buf, self.multiline, self.masked);
         output
     }
@@ -9507,5 +9604,131 @@ mod state_tests {
                 "peer_color({idx}) = {bg:?} must meet WCAG AA >= 4.5:1 with white, got {cr:.2}"
             );
         }
+    }
+
+    #[test]
+    fn singleline_keyboard_paste_strips_line_breaks_without_mutating_other_targets() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 320.0));
+        let mut s_plain = String::new();
+        let mut s_limited = String::new();
+        let mut s_keep = "keep".to_owned();
+        let mut s_multi = String::new();
+
+        let id_plain = egui::Id::new("paste_guard_plain");
+        let id_limited = egui::Id::new("paste_guard_limited");
+        let id_keep = egui::Id::new("paste_guard_keep");
+        let id_multi = egui::Id::new("paste_guard_multi");
+
+        let mut step = |events: Vec<egui::Event>,
+                        s_plain: &mut String,
+                        s_limited: &mut String,
+                        s_keep: &mut String,
+                        s_multi: &mut String|
+         -> (egui::FullOutput, bool, bool, Vec<String>) {
+            let mut plain_changed = false;
+            let mut keep_changed = false;
+            let mut remaining_pastes = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let r_plain =
+                            text_input_sized(ui, Some(id_plain), s_plain, "", Vec2::new(220.0, 30.0));
+                        plain_changed = r_plain.changed();
+                        let _ = singleline_edit_with_id(ui, id_limited, s_limited, |te| {
+                            te.char_limit(6).desired_width(220.0)
+                        });
+                        let r_keep =
+                            text_input_sized(ui, Some(id_keep), s_keep, "", Vec2::new(220.0, 30.0));
+                        keep_changed = r_keep.changed();
+                        let _ = multiline_edit_with_id(ui, id_multi, s_multi, |te| {
+                            te.desired_width(220.0).desired_rows(3)
+                        });
+                        // Verify raw Event::Paste is fully restored for later consumers in the same frame.
+                        ui.input(|i| {
+                            for ev in &i.events {
+                                if let egui::Event::Paste(raw) = ev {
+                                    remaining_pastes.push(raw.clone());
+                                }
+                            }
+                        });
+                    });
+                },
+            );
+            (out, plain_changed, keep_changed, remaining_pastes)
+        };
+
+        // Warm up widget ids
+        let _ = step(vec![], &mut s_plain, &mut s_limited, &mut s_keep, &mut s_multi);
+
+        // 1) Copying a single spreadsheet cell produces trailing '\n' (or '\r\n' from Excel):
+        //    Ctrl+V into a singleline input must strip line breaks and render no '\n' replacement glyph.
+        ctx.memory_mut(|m| m.request_focus(id_plain));
+        let (out, plain_changed, _, remaining) = step(
+            vec![egui::Event::Paste("愉悦-F6789\n".into())],
+            &mut s_plain,
+            &mut s_limited,
+            &mut s_keep,
+            &mut s_multi,
+        );
+        assert!(plain_changed);
+        assert_eq!(s_plain, "愉悦-F6789");
+        assert_eq!(remaining, vec!["愉悦-F6789\n".to_owned()]);
+        fn any_galley_contains_newline(shapes: &[egui::epaint::Shape]) -> bool {
+            shapes.iter().any(|s| match s {
+                egui::epaint::Shape::Text(t) => t.galley.text().contains('\n'),
+                egui::epaint::Shape::Vec(v) => any_galley_contains_newline(v),
+                _ => false,
+            })
+        }
+        assert!(
+            !out.shapes
+                .iter()
+                .any(|cs| any_galley_contains_newline(std::slice::from_ref(&cs.shape))),
+            "singleline pasted text must not leave '\\n' in any rendered galley"
+        );
+
+        // 2) char_limit counts only sanitized characters, not stripped '\r'/'\n'.
+        ctx.memory_mut(|m| m.request_focus(id_limited));
+        let _ = step(
+            vec![egui::Event::Paste("A\r\nBC\rDEF\n".into())],
+            &mut s_plain,
+            &mut s_limited,
+            &mut s_keep,
+            &mut s_multi,
+        );
+        assert_eq!(s_limited, "ABCDEF");
+
+        // 3) Pasting an empty copied cell ("\n") over selected text in a singleline box is a no-op
+        //    (matches right-click Paste semantics: does not wipe selection or mark changed).
+        ctx.memory_mut(|m| m.request_focus(id_keep));
+        set_text_edit_cursor(&ctx, id_keep, 4, 0);
+        let (_, _, keep_changed, _) = step(
+            vec![egui::Event::Paste("\n".into())],
+            &mut s_plain,
+            &mut s_limited,
+            &mut s_keep,
+            &mut s_multi,
+        );
+        assert!(!keep_changed);
+        assert_eq!(s_keep, "keep");
+
+        // 4) Unfocused singleline widgets earlier in the same frame must not strip newlines
+        //    from a focused multiline editor (nor from downstream raw Event::Paste consumers).
+        ctx.memory_mut(|m| m.request_focus(id_multi));
+        let (_, _, _, remaining) = step(
+            vec![egui::Event::Paste("L1\r\nL2\rL3\n".into())],
+            &mut s_plain,
+            &mut s_limited,
+            &mut s_keep,
+            &mut s_multi,
+        );
+        assert_eq!(s_multi, "L1\nL2\nL3\n");
+        assert_eq!(remaining, vec!["L1\r\nL2\rL3\n".to_owned()]);
     }
 }
