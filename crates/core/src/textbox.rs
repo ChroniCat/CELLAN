@@ -3328,22 +3328,40 @@ pub(crate) fn rels_part(sheet_part: &str) -> String {
 }
 
 pub(crate) fn has_part(path: &Path, name: &str) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(mut zip) = zip::ZipArchive::new(file) else {
-        return false;
-    };
-    zip.by_name(name).is_ok()
+    crate::patch::stage_has_part(path, name)
 }
 
 /// Each save pass allocates drawing part numbers from one sequence for all its sheets.
 pub(crate) fn next_drawing_no(path: &Path) -> anyhow::Result<u32> {
-    let zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    let max = zip.file_names().filter_map(|name| {
-        name.strip_prefix("xl/drawings/drawing")?.strip_suffix(".xml")?.parse::<u32>().ok()
-    }).max().unwrap_or(0);
+    let max = crate::patch::stage_entries_checked(path)?
+        .iter()
+        .filter_map(|name| {
+            name.strip_prefix("xl/drawings/drawing")?
+                .strip_suffix(".xml")?
+                .parse::<u32>()
+                .ok()
+        })
+        .max()
+        .unwrap_or(0);
     max.checked_add(1).ok_or_else(|| anyhow::anyhow!("绘图编号已用尽"))
+}
+
+fn existing_rel_ids(path: &Path, sheet_part: &str) -> std::collections::HashSet<String> {
+    let rels_name = rels_part(sheet_part);
+    let Some(bytes) = crate::patch::stage_read_part(path, &rels_name) else {
+        return std::collections::HashSet::new();
+    };
+    let Ok(xml) = crate::xlsx::patch_xml_text(&bytes, &rels_name) else {
+        return std::collections::HashSet::new();
+    };
+    let Ok(doc) = roxmltree::Document::parse(&xml) else {
+        return std::collections::HashSet::new();
+    };
+    doc.root_element()
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+        .filter_map(|n| n.attribute("Id").map(str::to_owned))
+        .collect()
 }
 
 /// 找到（没有就建）工作表对应的 drawing 部件；返回部件名与是否需要补关系
@@ -3366,33 +3384,23 @@ pub(crate) fn ensure_drawing(
     *next = no.checked_add(1).ok_or_else(|| anyhow::anyhow!("绘图编号已用尽"))?;
     let part = format!("xl/drawings/drawing{no}.xml");
     let rels_p = rels_part(&part);
-    let rels = crate::hyperlinks::read_rels(path, sheet_part);
-    let rid = (no..).map(|i| format!("rIdDrawTb{i}")).find(|id| !rels.contains_key(id))
+    let rels = existing_rel_ids(path, sheet_part);
+    let rid = (no..).map(|i| format!("rIdDrawTb{i}")).find(|id| !rels.contains(id))
         .ok_or_else(|| anyhow::anyhow!("工作表的关系标识不足"))?;
     Ok((part, rels_p, Some(rid)))
 }
 
 
 fn read_theme_palette(path: &Path) -> Vec<[u8; 3]> {
-    let Ok(file) = std::fs::File::open(path) else {
-        return crate::style_theme::DEFAULT_THEME_PALETTE.to_vec();
+    let read_entry = |name: &str| -> Option<String> {
+        let bytes = crate::patch::stage_read_part(path, name)?;
+        String::from_utf8(bytes).ok()
     };
-    let Ok(mut zip) = zip::ZipArchive::new(file) else {
-        return crate::style_theme::DEFAULT_THEME_PALETTE.to_vec();
-    };
-    let read_entry = |zip: &mut zip::ZipArchive<std::fs::File>, name: &str| -> Option<String> {
-        use std::io::Read;
-        let mut f = zip.by_name(name).ok()?;
-        let mut s = String::new();
-        f.read_to_string(&mut s).ok()?;
-        Some(s)
-    };
-    let theme_xml = read_entry(&mut zip, "xl/theme/theme1.xml").or_else(|| {
-        let alt = (0..zip.len()).find_map(|i| {
-            let n = zip.by_index(i).ok()?.name().to_string();
-            (n.starts_with("xl/theme/") && n.ends_with(".xml")).then_some(n)
-        })?;
-        read_entry(&mut zip, &alt)
+    let theme_xml = read_entry("xl/theme/theme1.xml").or_else(|| {
+        let alt = crate::patch::stage_entries(path)
+            .into_iter()
+            .find(|n| n.starts_with("xl/theme/") && n.ends_with(".xml"))?;
+        read_entry(&alt)
     });
     if let Some(xml) = theme_xml {
         let p = crate::style_theme::parse_palette(&xml);
@@ -3427,7 +3435,7 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
         let Some(sheet_part) = targets.get(&sheet.name) else {
             continue;
         };
-        let sheet_bytes = crate::fixups::read_part_file(path,sheet_part).ok_or_else(|| anyhow::anyhow!("缺少工作表 {sheet_part}"))?;
+        let sheet_bytes = crate::patch::stage_read_part(path,sheet_part).ok_or_else(|| anyhow::anyhow!("缺少工作表 {sheet_part}"))?;
         let sheet_xml = crate::xlsx::patch_xml_text(&sheet_bytes,sheet_part)?;
         if !sheet.textboxes_dirty && sheet.foreign_anchors_dirty {
             let slot = drawing_slot(&sheet_xml)?;
@@ -3438,7 +3446,7 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
                 continue;
             };
             let draw_part = drawing_target(path, sheet_part, &rid, false)?;
-            let Some(bytes) = crate::fixups::read_part_file(path, &draw_part) else {
+            let Some(bytes) = crate::patch::stage_read_part(path, &draw_part) else {
                 continue;
             };
             let orig = crate::xlsx::patch_xml_text(&bytes, &draw_part)?;
@@ -3451,7 +3459,7 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
         let (draw_part, draw_rels, rid) = ensure_drawing(path, sheet_part, &sheet_xml, &mut next)?;
         // drawing 本体
         let body = if rid.is_none() {
-            let bytes = crate::fixups::read_part_file(path, &draw_part)
+            let bytes = crate::patch::stage_read_part(path, &draw_part)
                 .ok_or_else(|| anyhow::anyhow!("无法读取原有绘图 {draw_part}"))?;
             let existing = crate::xlsx::patch_xml_text(&bytes, &draw_part)?;
             let shifted = if sheet.foreign_anchors_dirty {
@@ -3564,7 +3572,7 @@ pub(crate) fn add_drawing_relationship(xml: &str, rid: &str, target: &str) -> an
 
 pub(crate) fn drawing_relationships(path: &Path, part: &str) -> anyhow::Result<String> {
     if has_part(path,part) {
-        let bytes = crate::fixups::read_part_file(path,part).ok_or_else(|| anyhow::anyhow!("无法读取绘图关系 {part}"))?;
+        let bytes = crate::patch::stage_read_part(path,part).ok_or_else(|| anyhow::anyhow!("无法读取绘图关系 {part}"))?;
         Ok(crate::xlsx::patch_xml_text(&bytes,part)?.into_owned())
     } else {
         Ok("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>".into())
@@ -3687,7 +3695,7 @@ fn drawing_target_from_rels_xml(
 
 fn drawing_target(path: &Path, sheet_part: &str, rid: &str, strict: bool) -> anyhow::Result<String> {
     let part = rels_part(sheet_part);
-    let bytes = crate::fixups::read_part(path, &part)
+    let bytes = crate::patch::stage_read_part(path, &part)
         .ok_or_else(|| anyhow::anyhow!("缺少工作表关系清单 {part}"))?;
     let xml = crate::xlsx::patch_xml_text(&bytes, &part)?;
     drawing_target_from_rels_xml(&part, &xml, rid, strict)

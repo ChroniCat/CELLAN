@@ -1068,11 +1068,10 @@ fn drawing_xml(ch: &Chart, rid: &str) -> String {
     )
 }
 
-fn next_index(zip: &mut zip::ZipArchive<std::fs::File>, prefix: &str) -> u32 {
+fn next_index<R: std::io::Read + std::io::Seek>(zip: &zip::ZipArchive<R>, prefix: &str) -> u32 {
     let mut max = 0;
     for i in 0..zip.len() {
-        if let Ok(f) = zip.by_index(i) {
-            let n = f.name().to_string();
+        if let Some(n) = zip.name_for_index(i) {
             if let Some(rest) = n.strip_prefix(prefix) {
                 if let Some(num) = rest.strip_suffix(".xml") {
                     if let Ok(v) = num.parse::<u32>() {
@@ -1103,12 +1102,41 @@ pub(crate) fn rewrite_with_additions_checked(
     targets: &[&str],
     mut edit: impl FnMut(&str, Vec<u8>) -> Result<Vec<u8>>,
 ) -> Result<()> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    if crate::patch::stage_active_for(path) {
+        let existing: std::collections::HashSet<String> =
+            crate::patch::stage_entries(path).into_iter().collect();
+        let mut pending: Vec<_> = additions
+            .into_iter()
+            .filter(|(name, _)| !existing.contains(name))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for &name in targets {
+            if !seen.insert(name) {
+                continue;
+            }
+            let Some(original) = crate::patch::stage_read_part(path, name) else {
+                continue;
+            };
+            let updated = edit(name, original.clone())?;
+            if updated != original {
+                pending.push((name.to_owned(), updated));
+            }
+        }
+        return crate::patch::append_entries(path, &pending);
+    }
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::with_capacity(
+        64 * 1024,
+        std::fs::File::open(path)?,
+    ))?;
     let mut pending: Vec<_> = additions
         .into_iter()
         .filter(|(name, _)| zip.index_for_name(name).is_none())
         .collect();
+    let mut seen = std::collections::HashSet::new();
     for &name in targets {
+        if !seen.insert(name) {
+            continue;
+        }
         let Some(index) = zip.index_for_name(name) else {
             continue;
         };

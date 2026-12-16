@@ -11,6 +11,45 @@ use std::path::Path;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+/// 判断包内路径是否为已压缩的二进制媒体/容器格式。
+/// 这些格式再用 Deflate 重压几乎无压缩收益，反而浪费大量 CPU 并在校验时被迫全量解压。
+/// 按 ECMA-376 OPC 规范（以及 Microsoft Excel 自身做法）使用 `CompressionMethod::Stored` 零压缩存储。
+pub(crate) fn is_precompressed_part(name: &str) -> bool {
+    let file_name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("gif")
+        || ext.eq_ignore_ascii_case("webp")
+        || ext.eq_ignore_ascii_case("avif")
+        || ext.eq_ignore_ascii_case("heic")
+        || ext.eq_ignore_ascii_case("mp3")
+        || ext.eq_ignore_ascii_case("mp4")
+        || ext.eq_ignore_ascii_case("m4a")
+        || ext.eq_ignore_ascii_case("zip")
+        || ext.eq_ignore_ascii_case("gz")
+        || ext.eq_ignore_ascii_case("7z")
+        || ext.eq_ignore_ascii_case("pdf")
+        || ext.eq_ignore_ascii_case("woff2")
+}
+
+/// 按部件名选择 ZIP 写入选项：已压缩媒体/二进制用 `Stored`，XML/文本等用 `Deflated(level)`。
+pub(crate) fn zip_options_for_part(
+    name: &str,
+    deflate_level: Option<i64>,
+) -> zip::write::SimpleFileOptions {
+    if is_precompressed_part(name) {
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)
+    } else {
+        zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(deflate_level)
+    }
+}
+
 pub(crate) fn append_to_node(xml: &str, parent: roxmltree::Node<'_, '_>, markup: &str) -> Result<String> {
     let bounds = parent.range();
     let original = &xml[bounds.clone()];
@@ -323,9 +362,12 @@ pub(crate) fn rewrite_zip_borrowed(
     let (out, tmp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
     let mut any_changed = false;
     {
-        let mut zw = zip::ZipWriter::new(BufWriter::new(out));
+        let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         for i in 0..zip.len() {
-            let name = zip.by_index_raw(i)?.name().to_string();
+            let name = zip
+                .name_for_index(i)
+                .context("缺少 ZIP 条目名")?
+                .to_owned();
             if !pred(&name) {
                 let e = zip.by_index_raw(i)?;
                 zw.raw_copy_file(e)?;
@@ -337,9 +379,7 @@ pub(crate) fn rewrite_zip_borrowed(
             };
             if let Some(updated) = update(&name, &buf)? {
                 any_changed = true;
-                let opts = zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated)
-                    .compression_level(Some(4));
+                let opts = zip_options_for_part(&name, Some(4));
                 zw.start_file(name, opts)?;
                 zw.write_all(&updated)?;
             } else {
@@ -2725,10 +2765,18 @@ mod page_tests {
 // 暂存模式：把一批部件改动攒在内存里，最后一次重写打包。
 // 100 MB 的包每重写一次要解压+压缩几十万行 XML，八次就是上百秒。
 // ---------------------------------------------------------------------------
-type StageState = (
-    Option<std::path::PathBuf>,
-    std::collections::HashMap<String, Option<std::rc::Rc<Vec<u8>>>>,
-);
+struct StageState {
+    target: Option<std::path::PathBuf>,
+    read_base: Option<std::path::PathBuf>,
+    parts: std::collections::HashMap<String, Option<std::rc::Rc<Vec<u8>>>>,
+}
+
+pub(crate) struct TakenStage {
+    pub(crate) read_base: Option<std::path::PathBuf>,
+    pub(crate) writes: std::collections::HashMap<String, std::rc::Rc<Vec<u8>>>,
+    pub(crate) deletes: std::collections::HashSet<String>,
+    pub(crate) raw_copies: Vec<(String, String)>,
+}
 
 thread_local! {
     static STAGE: std::cell::RefCell<Option<StageState>> =
@@ -2750,18 +2798,28 @@ fn drop_stage_io() {
     });
 }
 
+pub(crate) fn stage_read_path(path: &Path) -> std::path::PathBuf {
+    STAGE.with(|s| match s.borrow().as_ref() {
+        Some(st) if st.target.as_deref().is_none_or(|t| t == path) => {
+            st.read_base.clone().unwrap_or_else(|| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    })
+}
+
 fn with_stage_zip<T>(
     path: &Path,
     f: impl FnOnce(&mut zip::ZipArchive<BufReader<std::fs::File>>) -> T,
 ) -> Option<T> {
+    let open_path = stage_read_path(path);
     STAGE_ZIP.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let needs_open = guard.as_ref().is_none_or(|(p, _)| p != path);
+        let needs_open = guard.as_ref().is_none_or(|(p, _)| p != &open_path);
         if needs_open {
             *guard = None;
-            let file = std::fs::File::open(path).ok()?;
+            let file = std::fs::File::open(&open_path).ok()?;
             let zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file)).ok()?;
-            *guard = Some((path.to_path_buf(), zip));
+            *guard = Some((open_path, zip));
         }
         let (_, zip) = guard.as_mut()?;
         Some(f(zip))
@@ -2787,6 +2845,35 @@ pub(crate) fn stage_read_part(path: &Path, name: &str) -> Option<Vec<u8>> {
         return v;
     }
     stage_read_disk_part(path, name)
+}
+
+pub(crate) fn stage_has_part(path: &Path, name: &str) -> bool {
+    if stage_active_for(path) {
+        if let Some(entry) = staged_shared_at(path, name) {
+            return entry.is_some();
+        }
+        return with_stage_zip(path, |zip| zip.index_for_name(name).is_some()).unwrap_or(false);
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(zip) = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file)) else {
+        return false;
+    };
+    zip.index_for_name(name).is_some()
+}
+
+pub(crate) fn stage_entries_checked(path: &Path) -> Result<Vec<String>> {
+    if stage_active_for(path) {
+        let open_path = stage_read_path(path);
+        anyhow::ensure!(open_path.exists(), "打开 {} 失败", open_path.display());
+        return Ok(stage_entries(path));
+    }
+    let file = std::fs::File::open(path).with_context(|| format!("打开 {}", path.display()))?;
+    let zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
+    Ok((0..zip.len())
+        .filter_map(|i| zip.name_for_index(i).map(str::to_owned))
+        .collect())
 }
 
 pub(crate) fn stage_entries(path: &Path) -> Vec<String> {
@@ -2839,7 +2926,11 @@ pub fn begin_stage() {
         let mut b = s.borrow_mut();
         if b.is_none() {
             drop_stage_io();
-            *b = Some((None, std::collections::HashMap::new()));
+            *b = Some(StageState {
+                target: None,
+                read_base: None,
+                parts: std::collections::HashMap::new(),
+            });
         }
     });
 }
@@ -2850,7 +2941,27 @@ pub fn begin_stage_for(path: &Path) {
         let mut b = s.borrow_mut();
         if b.is_none() {
             drop_stage_io();
-            *b = Some((Some(path.to_path_buf()), std::collections::HashMap::new()));
+            *b = Some(StageState {
+                target: Some(path.to_path_buf()),
+                read_base: None,
+                parts: std::collections::HashMap::new(),
+            });
+        }
+    });
+}
+
+/// 针对尚未落盘的目标包开始攒改动：读取未修改部件时直接透明读取只读 `read_base`，
+/// 避免在 bypass 场景先整份拷贝 350+ MiB 基准包再重写一次。
+pub(crate) fn begin_stage_with_base(path: &Path, read_base: &Path) {
+    STAGE.with(|s| {
+        let mut b = s.borrow_mut();
+        if b.is_none() {
+            drop_stage_io();
+            *b = Some(StageState {
+                target: Some(path.to_path_buf()),
+                read_base: Some(read_base.to_path_buf()),
+                parts: std::collections::HashMap::new(),
+            });
         }
     });
 }
@@ -2861,8 +2972,7 @@ pub fn stage_active() -> bool {
 
 pub fn stage_active_for(path: &Path) -> bool {
     STAGE.with(|s| match s.borrow().as_ref() {
-        Some((None, _)) => true,
-        Some((Some(p), _)) => p == path,
+        Some(st) => st.target.as_deref().is_none_or(|p| p == path),
         None => false,
     })
 }
@@ -2870,8 +2980,8 @@ pub fn stage_active_for(path: &Path) -> bool {
 fn stage_put(name: &str, body: Vec<u8>) {
     invalidate_target_cache(name);
     STAGE.with(|s| {
-        if let Some((_, m)) = s.borrow_mut().as_mut() {
-            m.insert(name.to_string(), Some(std::rc::Rc::new(body)));
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.parts.insert(name.to_string(), Some(std::rc::Rc::new(body)));
         }
     });
 }
@@ -2879,8 +2989,8 @@ fn stage_put(name: &str, body: Vec<u8>) {
 fn stage_del(name: &str) {
     invalidate_target_cache(name);
     STAGE.with(|s| {
-        if let Some((_, m)) = s.borrow_mut().as_mut() {
-            m.insert(name.to_string(), None);
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.parts.insert(name.to_string(), None);
         }
     });
 }
@@ -2893,7 +3003,11 @@ fn invalidate_target_cache(name: &str) {
 
 /// 暂存里有没有这个部件（读的时候要先看这里，否则读到旧内容）
 pub fn staged(name: &str) -> Option<Option<Vec<u8>>> {
-    STAGE.with(|s| s.borrow().as_ref().and_then(|(_, m)| m.get(name).map(|b| b.as_deref().cloned())))
+    STAGE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|st| st.parts.get(name).map(|b| b.as_deref().cloned()))
+    })
 }
 
 pub fn staged_at(path: &Path, name: &str) -> Option<Option<Vec<u8>>> {
@@ -2904,9 +3018,9 @@ pub fn staged_at(path: &Path, name: &str) -> Option<Option<Vec<u8>>> {
 // consult the package. Cloning the handle keeps the staged XML bytes shared.
 fn staged_shared_at(path: &Path, name: &str) -> Option<Option<std::rc::Rc<Vec<u8>>>> {
     STAGE.with(|s| {
-        s.borrow().as_ref().and_then(|(p, m)| match p {
+        s.borrow().as_ref().and_then(|st| match &st.target {
             Some(target) if target != path => None,
-            _ => m.get(name).cloned(),
+            _ => st.parts.get(name).cloned(),
         })
     })
 }
@@ -2915,7 +3029,13 @@ pub fn staged_names() -> Vec<String> {
     STAGE.with(|s| {
         s.borrow()
             .as_ref()
-            .map(|(_, m)| m.iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k.clone()).collect())
+            .map(|st| {
+                st.parts
+                    .iter()
+                    .filter(|(_, v)| v.is_some())
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     })
 }
@@ -2924,10 +3044,11 @@ pub fn staged_names_at(path: &Path) -> Vec<String> {
     STAGE.with(|s| {
         s.borrow()
             .as_ref()
-            .and_then(|(p, m)| match p {
+            .and_then(|st| match &st.target {
                 Some(target) if target != path => None,
                 _ => Some(
-                    m.iter()
+                    st.parts
+                        .iter()
                         .filter(|(_, v)| v.is_some())
                         .map(|(k, _)| k.clone())
                         .collect(),
@@ -2941,10 +3062,11 @@ pub fn staged_deleted_at(path: &Path) -> std::collections::HashSet<String> {
     STAGE.with(|s| {
         s.borrow()
             .as_ref()
-            .and_then(|(p, m)| match p {
+            .and_then(|st| match &st.target {
                 Some(target) if target != path => None,
                 _ => Some(
-                    m.iter()
+                    st.parts
+                        .iter()
                         .filter(|(_, v)| v.is_none())
                         .map(|(k, _)| k.clone())
                         .collect(),
@@ -2952,6 +3074,125 @@ pub fn staged_deleted_at(path: &Path) -> std::collections::HashSet<String> {
             })
             .unwrap_or_default()
     })
+}
+
+/// 取出当前暂存改动（并关闭缓存 ZIP 句柄），供 `commit_stage_fast` 单遍落盘使用。
+pub(crate) fn take_stage_for_commit(path: &Path, take_raw_copies: bool) -> TakenStage {
+    drop_stage_io();
+    STAGE_TARGETS.with(|cache| cache.borrow_mut().take());
+    let mut read_base = None;
+    let mut writes = std::collections::HashMap::new();
+    let mut deletes = std::collections::HashSet::new();
+    STAGE.with(|s| {
+        let mut guard = s.borrow_mut();
+        let matches = guard
+            .as_ref()
+            .is_some_and(|st| st.target.as_deref().is_none_or(|t| t == path));
+        if matches && let Some(st) = guard.take() {
+            read_base = st.read_base;
+            for (name, body) in st.parts {
+                match body {
+                    Some(bytes) => {
+                        writes.insert(name, bytes);
+                    }
+                    None => {
+                        deletes.insert(name);
+                    }
+                }
+            }
+        }
+    });
+    let raw_copies = if take_raw_copies {
+        RAW_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()))
+    } else {
+        Vec::new()
+    };
+    TakenStage {
+        read_base,
+        writes,
+        deletes,
+        raw_copies,
+    }
+}
+
+/// 阶段感知版 `prune_content_types`：复用已打开的 `STAGE_ZIP`（支持虚拟 `read_base`），
+/// 无悬空 Override 时零写入、零额外打开磁盘包。
+pub(crate) fn prune_content_types_staged(path: &Path) -> Result<usize> {
+    let names: std::collections::HashSet<String> = stage_entries(path)
+        .into_iter()
+        .map(|n| n.trim_start_matches('/').to_string())
+        .collect();
+    let Some(ct) =
+        stage_read_part(path, "[Content_Types].xml").and_then(|b| String::from_utf8(b).ok())
+    else {
+        return Ok(0);
+    };
+    let mut out = String::with_capacity(ct.len());
+    let mut rest = ct.as_str();
+    let mut removed = 0usize;
+    while let Some(i) = rest.find("<Override ") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let end = tail
+            .find("/>")
+            .map(|e| e + 2)
+            .or_else(|| tail.find('>').map(|e| e + 1));
+        let Some(end) = end else {
+            out.push_str(tail);
+            rest = "";
+            break;
+        };
+        let tag = &tail[..end];
+        let gone = tag
+            .find("PartName=\"")
+            .map(|p| {
+                let after = &tag[p + 10..];
+                let name = after.split('"').next().unwrap_or("");
+                !names.contains(name.trim_start_matches('/'))
+            })
+            .unwrap_or(false);
+        if gone {
+            removed += 1;
+        } else {
+            out.push_str(tag);
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    if removed > 0 {
+        append_entry(path, "[Content_Types].xml", out.as_bytes())?;
+    }
+    Ok(removed)
+}
+
+/// 阶段感知版 `normalise_workbook_ct`：复用已打开的 `STAGE_ZIP`（支持虚拟 `read_base`），
+/// 主部件类型已匹配时零写入、零额外打开磁盘包。
+pub(crate) fn normalise_workbook_ct_staged(path: &Path, macro_enabled: bool) -> Result<()> {
+    let Some(bytes) = stage_read_part(path, "[Content_Types].xml") else {
+        return Ok(());
+    };
+    let Ok(xml) = String::from_utf8(bytes) else {
+        return Ok(());
+    };
+    let want = if macro_enabled {
+        "application/vnd.ms-excel.sheet.macroEnabled.main+xml"
+    } else {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+    };
+    let mut out = xml.clone();
+    for old in [
+        "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        "application/vnd.ms-excel.template.macroEnabled.main+xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
+    ] {
+        out = out.replace(old, want);
+    }
+    if out == xml {
+        return Ok(());
+    }
+    append_entry(path, "[Content_Types].xml", out.as_bytes())?;
+    Ok(())
 }
 
 /// 异常中断或错误退出时清空线程局部暂存与原样搬运队列，防止污染同线程后续保存
@@ -2989,12 +3230,15 @@ fn commit_package(path: &Path, raw_source: Option<&Path>, take_stage: bool) -> R
         Copy(usize),
     }
 
+    let mut read_base: Option<std::path::PathBuf> = None;
     let mut pending = HashMap::new();
     if take_stage {
         STAGE_TARGETS.with(|cache| cache.borrow_mut().take());
-        if let Some((_, map)) = STAGE.with(|s| s.borrow_mut().take()) {
-            pending.extend(map.into_iter().map(|(name, body)|
-                (name, body.map_or(Part::Remove, Part::Write))));
+        if let Some(st) = STAGE.with(|s| s.borrow_mut().take()) {
+            read_base = st.read_base;
+            pending.extend(st.parts.into_iter().map(|(name, body)| {
+                (name, body.map_or(Part::Remove, Part::Write))
+            }));
         }
     }
     let mut source = None;
@@ -3013,18 +3257,25 @@ fn commit_package(path: &Path, raw_source: Option<&Path>, take_stage: bool) -> R
         }
     }
     let count = pending.len();
-    if count == 0 { return Ok(0); }
+    if count == 0 {
+        if let Some(base) = read_base
+            && !path.exists()
+        {
+            std::fs::copy(&base, path).with_context(|| format!("写入失败 {}", path.display()))?;
+        }
+        return Ok(0);
+    }
 
-    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, std::fs::File::open(path)?))?;
+    let input_path = read_base.as_deref().unwrap_or(path);
+    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, std::fs::File::open(input_path)?))?;
     let temp = tempfile::NamedTempFile::new_in(path.parent()
         .filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
     let (file, temp) = temp.into_parts();
-    let mut out = zip::ZipWriter::new(BufWriter::new(file));
+    let mut out = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
     let mut write = |out: &mut zip::ZipWriter<BufWriter<std::fs::File>>, name: String, part: Part| -> Result<()> {
         match part {
             Part::Write(body) => {
-                let opts = zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated).compression_level(Some(4));
+                let opts = zip_options_for_part(&name, Some(4));
                 out.start_file(name, opts)?;
                 out.write_all(&body)?;
             }
@@ -3051,7 +3302,9 @@ fn commit_package(path: &Path, raw_source: Option<&Path>, take_stage: bool) -> R
     drop(zip);
     drop(source);
     #[cfg(unix)]
-    std::fs::set_permissions(&temp, std::fs::metadata(path)?.permissions())?;
+    if path.exists() {
+        std::fs::set_permissions(&temp, std::fs::metadata(path)?.permissions())?;
+    }
     temp.persist(path)?;
     Ok(count)
 }
@@ -3069,8 +3322,8 @@ thread_local! {
 /// 记一条「从 src 的 A 部件搬到 dst 的 B 部件」
 pub fn stage_raw_copy(src_name: &str, dst_name: &str) {
     STAGE.with(|s| {
-        if let Some((_, m)) = s.borrow_mut().as_mut() {
-            m.remove(dst_name);
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.parts.remove(dst_name);
         }
     });
     RAW_QUEUE.with(|q| q.borrow_mut().push((src_name.to_string(), dst_name.to_string())));
@@ -3092,22 +3345,18 @@ pub fn append_entry(path: &Path, name: &str, body: &[u8]) -> Result<()> {
     }
     use std::io::Write;
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
     let tmp = path.with_extension("addtmp");
     {
         let out = std::fs::File::create(&tmp)?;
-        let mut zw = zip::ZipWriter::new(BufWriter::new(out));
-        let opts = || {
-            zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)
-                .compression_level(Some(4))
-        };
+        let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         let mut replaced = false;
         for i in 0..zip.len() {
-            let same = zip.by_index_raw(i)?.name().to_string();
+            let same = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
             if same == name {
                 // 目标条目：用新内容覆盖，其余条目原样搬运（不重新压缩）
-                let _ = zip.by_index_raw(i)?;
-                zw.start_file(same, opts())?;
+                let opts = zip_options_for_part(&same, Some(4));
+                zw.start_file(same, opts)?;
                 zw.write_all(body)?;
                 replaced = true;
                 continue;
@@ -3116,7 +3365,8 @@ pub fn append_entry(path: &Path, name: &str, body: &[u8]) -> Result<()> {
             zw.raw_copy_file(e)?;
         }
         if !replaced {
-            zw.start_file(name.to_string(), opts())?;
+            let opts = zip_options_for_part(name, Some(4));
+            zw.start_file(name.to_string(), opts)?;
             zw.write_all(body)?;
         }
         zw.finish()?.flush()?;
@@ -3139,35 +3389,29 @@ pub fn append_entries(path: &Path, items: &[(String, Vec<u8>)]) -> Result<()> {
         return Ok(());
     }
     use std::io::Write;
-    if items.is_empty() {
-        return Ok(());
-    }
     let mut left: std::collections::HashMap<&str, &[u8]> =
         items.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
     let tmp = path.with_extension("addtmp");
     {
         let out = std::fs::File::create(&tmp)?;
-        let mut zw = zip::ZipWriter::new(BufWriter::new(out));
-        let opts = || {
-            zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)
-                .compression_level(Some(4))
-        };
+        let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         for i in 0..zip.len() {
-            let name = zip.by_index_raw(i)?.name().to_string();
+            let name = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
             if let Some(body) = left.remove(name.as_str()) {
-                let _ = zip.by_index_raw(i)?;
-                zw.start_file(name, opts())?;
+                let opts = zip_options_for_part(&name, Some(4));
+                zw.start_file(name, opts)?;
                 zw.write_all(body)?;
             } else {
                 let e = zip.by_index_raw(i)?;
                 zw.raw_copy_file(e)?;
             }
         }
-        for (name, body) in items.iter() {
-            if left.contains_key(name.as_str()) {
-                zw.start_file(name.clone(), opts())?;
+        for (name, _) in items.iter() {
+            if let Some(body) = left.remove(name.as_str()) {
+                let opts = zip_options_for_part(name, Some(4));
+                zw.start_file(name.clone(), opts)?;
                 zw.write_all(body)?;
             }
         }
@@ -3191,11 +3435,11 @@ pub fn remove_entries(path: &Path, names: &[String]) -> Result<()> {
     }
     let to_drop: std::collections::HashSet<&str> = names.iter().map(|s| s.as_str()).collect();
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
     let mut any_found = false;
     for i in 0..zip.len() {
-        let n = zip.by_index_raw(i)?.name().to_string();
-        if to_drop.contains(n.as_str()) {
+        let n = zip.name_for_index(i).context("缺少 ZIP 条目名")?;
+        if to_drop.contains(n) {
             any_found = true;
             break;
         }
@@ -3206,10 +3450,10 @@ pub fn remove_entries(path: &Path, names: &[String]) -> Result<()> {
     let tmp = path.with_extension("rmtmp");
     {
         let out = std::fs::File::create(&tmp)?;
-        let mut zw = zip::ZipWriter::new(BufWriter::new(out));
+        let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         for i in 0..zip.len() {
-            let n = zip.by_index_raw(i)?.name().to_string();
-            if to_drop.contains(n.as_str()) {
+            let n = zip.name_for_index(i).context("缺少 ZIP 条目名")?;
+            if to_drop.contains(n) {
                 continue;
             }
             let e = zip.by_index_raw(i)?;
@@ -4039,11 +4283,11 @@ pub(crate) fn rewrite_zip_skip_where(
     mut f: impl FnMut(&str, Vec<u8>) -> Vec<u8>,
 ) -> Result<()> {
     let file = std::fs::File::open(path).with_context(|| format!("打开 {}", path.display()))?;
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
     let tmp = path.with_extension("patchtmp");
     {
         let out = std::fs::File::create(&tmp)?;
-        let mut zw = zip::ZipWriter::new(BufWriter::new(out));
+        let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         for i in 0..zip.len() {
             let name = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
             if skip.contains(&name) {
@@ -4062,9 +4306,7 @@ pub(crate) fn rewrite_zip_skip_where(
                 zw.raw_copy_file(zip.by_index_raw(i)?)?;
                 continue;
             }
-            let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated)
-                .compression_level(Some(4));
+            let opts = zip_options_for_part(&name, Some(4));
             zw.start_file(name, opts)?;
             zw.write_all(&updated)?;
         }
@@ -5087,5 +5329,83 @@ mod scmh2_tests {
                 && legacy_sets["Sheet1"].contains(&3)
                 && legacy_sets["Sheet1"].contains(&4)
         );
+    }
+
+    #[test]
+    fn precompressed_media_uses_stored_and_xml_stays_deflated() {
+        for name in [
+            "xl/media/image1.png",
+            "xl/media/PHOTO.PNG",
+            "xl/media/a.jpg",
+            "xl/media/b.JPEG",
+            "xl/media/c.gif",
+            "xl/media/d.webp",
+            "xl/media/e.avif",
+            "xl/media/f.heic",
+            "xl/media/g.mp3",
+            "xl/media/h.mp4",
+            "xl/media/i.m4a",
+            "xl/embeddings/j.zip",
+            "xl/embeddings/k.gz",
+            "xl/embeddings/l.7z",
+            "xl/embeddings/m.pdf",
+            "xl/fonts/n.woff2",
+        ] {
+            assert!(is_precompressed_part(name), "{name} should be precompressed");
+        }
+        for name in [
+            "xl/workbook.xml",
+            "xl/worksheets/sheet1.xml",
+            "xl/_rels/workbook.xml.rels",
+            "xl/drawings/vmlDrawing1.vml",
+            "xl/media/vector.emf",
+            "xl/media/legacy.wmf",
+            "xl/media/raw.bmp",
+            "xl/media/icon.svg",
+            "xl/media/no_extension",
+            "xl/dir.png/file.xml",
+        ] {
+            assert!(!is_precompressed_part(name), "{name} should use Deflated");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.xlsx");
+        {
+            let file = std::fs::File::create(&base).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip_options_for_part("xl/workbook.xml", Some(4));
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(b"<workbook/>").unwrap();
+            zw.finish().unwrap();
+        }
+        let png_bytes = vec![0x89u8, b'P', b'N', b'G', 1, 2, 3, 4, 5, 6, 7, 8];
+        let jpg_bytes = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 9, 8, 7, 6];
+        let dst = dir.path().join("staged_out.xlsx");
+        begin_stage_with_base(&dst, &base);
+        append_entries(
+            &dst,
+            &[
+                ("xl/media/pic1.png".into(), png_bytes.clone()),
+                ("xl/media/pic2.JPG".into(), jpg_bytes.clone()),
+                ("xl/drawings/drawing1.xml".into(), b"<wsDr/>".to_vec()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(commit_stage(&dst).unwrap(), 3);
+        assert!(dst.exists());
+        // Original base archive must remain untouched.
+        let mut base_zip = zip::ZipArchive::new(std::fs::File::open(&base).unwrap()).unwrap();
+        assert_eq!(base_zip.len(), 1);
+        assert!(base_zip.by_name("xl/media/pic1.png").is_err());
+
+        let mut dst_zip = zip::ZipArchive::new(std::fs::File::open(&dst).unwrap()).unwrap();
+        let e_png = dst_zip.by_name("xl/media/pic1.png").unwrap();
+        assert_eq!(e_png.compression(), zip::CompressionMethod::Stored);
+        drop(e_png);
+        let e_jpg = dst_zip.by_name("xl/media/pic2.JPG").unwrap();
+        assert_eq!(e_jpg.compression(), zip::CompressionMethod::Stored);
+        drop(e_jpg);
+        let e_xml = dst_zip.by_name("xl/drawings/drawing1.xml").unwrap();
+        assert_eq!(e_xml.compression(), zip::CompressionMethod::Deflated);
     }
 }
