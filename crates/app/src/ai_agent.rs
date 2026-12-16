@@ -1929,13 +1929,32 @@ impl SheetApp {
         self.undo_ai_message(msg_idx);
     }
 
+    // Until Loaded installs the new workbook, the old UID and revision still match.
+    fn check_ai_workbook_ready(&self) -> Result<(), &'static str> {
+        if self.tasks.awaiting_open_workbook() {
+            return Err("正在打开工作簿，请在加载完成后重试。");
+        }
+        Ok(())
+    }
+
+    fn finish_edit_for_ai(&mut self) -> bool {
+        if let Err(reason) = self.check_ai_workbook_ready() {
+            self.ai.status_hint = reason.into();
+            return false;
+        }
+        if !self.finish_pending_edit() {
+            self.ai.status_hint = self.status.clone();
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn undo_ai_message(&mut self, msg_idx: usize) {
         if self.ai.busy || self.ai.bound_doc_uid != Some(self.doc_uid) {
             self.ai.status_hint = "请回到原工作簿并等待 AI 操作完成".into();
             return;
         }
-        if !self.finish_pending_edit() {
-            self.ai.status_hint = self.status.clone();
+        if !self.finish_edit_for_ai() {
             return;
         }
         let Some(ids) = self.ai.messages.get(msg_idx).map(|m| m.undo_ids.clone()) else {
@@ -3099,9 +3118,7 @@ impl SheetApp {
                 });
                 if clicked_in_ai {
                     self.dialogs.data.filter_popup = None;
-                    if !self.finish_pending_edit() {
-                        self.ai.status_hint = self.status.clone();
-                    }
+                    self.finish_edit_for_ai();
                 }
 
                 // Keep the draft intact while confirming. On a short screen the
@@ -9143,6 +9160,32 @@ mod grouped_undo_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn disk_reload_blocks_ai_prompt_and_undo_only_until_workbook_is_editable() {
+        let _env = crate::test_env::TestEnv::new("reload_ai_undo");
+        let mut app = edited_by_ai();
+        let depth = app.undo.depth();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.tasks.open_rx = Some(rx);
+        app.tasks.open_label = Some("reload.xlsx".into());
+        app.tasks.busy = true;
+        app.start_ai_prompt("检查合计".into());
+        assert_eq!(app.ai.draft, "检查合计");
+        assert!(!app.ai.busy && app.ai.runtime_session.is_none());
+        app.undo_last_ai_change();
+        assert_eq!(app.undo.depth(), depth);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(100.0));
+        app.tasks.busy = false;
+        app.tasks.open_label = None;
+        app.undo_last_ai_change();
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+
+        app.tasks.open_rx = None;
+        app.recalc_all_async();
+        assert!(app.tasks.busy && app.tasks.open_rx.is_some());
+        assert!(app.check_ai_workbook_ready().is_ok(), "F9 keeps the same workbook");
     }
 
     #[test]

@@ -566,8 +566,7 @@ impl SheetApp {
             .to_owned();
         self.ai.confirm_new_chat = false;
         self.ai.pending_turbo_confirm = None;
-        if !self.finish_pending_edit() {
-            self.ai.status_hint = self.status.clone();
+        if !self.finish_edit_for_ai() {
             if self.ai.draft.trim().is_empty() {
                 self.ai.draft = display_prompt;
             }
@@ -638,6 +637,7 @@ impl SheetApp {
 
     pub(super) fn can_retry_ai_round(&self) -> bool {
         !self.ai.busy
+            && !self.tasks.awaiting_open_workbook()
             && self.ai.bound_doc_uid == Some(self.doc_uid)
             && self.ai.runtime_can_retry
             && self.ai.runtime_session.is_some()
@@ -3008,6 +3008,7 @@ impl SheetApp {
 
     fn check_ai_attempt(&self, cancel: &CancelToken) -> Result<(), String> {
         cancel.check()?;
+        self.check_ai_workbook_ready()?;
         if self.ai.bound_doc_uid != Some(self.doc_uid)
             || self.ai.runtime_session.as_ref().is_some_and(|session| {
                 session.current_attempt().attempt() != cancel.attempt()

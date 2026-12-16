@@ -2056,6 +2056,10 @@ pub(crate) fn reload_tab_from_disk(host: &mut impl DocIoHost, uid: u64) -> bool 
     let Some(idx) = find_tab_by_uid(host, uid) else {
         return false;
     };
+    let unsaved = crate::i18n::pick(
+        "当前有未保存修改，请先保存或关闭后再重新加载",
+        "Save or discard unsaved changes before reloading from disk",
+    );
     if host.workbook_draft_window(Some(uid)).is_some() {
         *host.io_mut().0.status = crate::i18n::pick(
             "请先在独立窗口确认或取消正在编辑的单元格",
@@ -2081,10 +2085,7 @@ pub(crate) fn reload_tab_from_disk(host: &mut impl DocIoHost, uid: u64) -> bool 
                 "Unsaved workbook has no file on disk to reload",
             ))
         } else if wb.dirty {
-            Err(crate::i18n::pick(
-                "当前有未保存修改，请先保存或关闭后再重新加载",
-                "Save or discard unsaved changes before reloading from disk",
-            ))
+            Err(unsaved)
         } else if net.is_some() || collab.joined_doc || collab.room_lost {
             Err(crate::i18n::pick(
                 "协作中的工作簿暂不支持从磁盘重新加载",
@@ -2125,6 +2126,11 @@ pub(crate) fn reload_tab_from_disk(host: &mut impl DocIoHost, uid: u64) -> bool 
             return false;
         }
     } else if !host.finish_pending_edit() {
+        return false;
+    }
+    // Finishing a cell edit can dirty a workbook that passed the first check.
+    if host.io_ref().0.wb.dirty {
+        *host.io_mut().0.status = unsaved.into();
         return false;
     }
     open::open_path(host, path);

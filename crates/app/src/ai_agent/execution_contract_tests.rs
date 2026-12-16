@@ -369,6 +369,81 @@ fn stop_or_policy_revocation_blocks_queued_patch_and_sandbox_commit() {
 }
 
 #[test]
+fn disk_reload_rejects_queued_ai_commits_before_workbook_replacement() {
+    let env = TestEnv::new("reload_ai_commit");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (tool, args) in [
+        ("set_cells", json!({"edits":edits(1)})),
+        (
+            "run_python",
+            json!({"summary":"写入","code":"wb_set_cells([{'row':1,'col':1,'value':77}])"}),
+        ),
+    ] {
+        let ctx = egui::Context::default();
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        let path = env.path(&format!("{tool}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        app.wb = sheetcore::xlsx::load(&path).unwrap();
+        start(&server, &mut app, &ctx, tool, args);
+        let (_, queue) = pause_at_commit(&mut app, &ctx);
+        let rev = app.ai_calc_revision();
+        let uid = app.doc_uid;
+        assert!(app.reload_doc_tab_from_disk(uid), "{}", app.status);
+        assert!(app.tasks.busy && app.tasks.open_rx.is_some());
+        assert_eq!(app.ai_calc_revision(), rev);
+        // The worker can finish, but only poll_open can install its workbook.
+        app.drain_ai_host_rpc(&ctx);
+        app.ai.runtime_rpc_rx = Some(queue);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty, "{tool}");
+        assert!(!app.wb.dirty && !app.undo.can_undo());
+        assert_eq!(app.ai_calc_revision(), rev);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.tasks.open_rx.is_some() {
+            assert!(Instant::now() < deadline);
+            app.poll_open();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        app.poll_ai(&ctx);
+        assert_ne!(app.doc_uid, uid);
+        assert!(!app.ai.busy && !app.undo.can_undo());
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+    }
+}
+
+#[test]
+fn disk_reload_keeps_the_cell_just_committed_by_the_editor() {
+    let env = TestEnv::new("reload_editor");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = false;
+    let path = env.path("editing.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+    app.wb = sheetcore::xlsx::load(&path).unwrap();
+    start(&server, &mut app, &ctx, "set_cells", json!({"edits":edits(1)}));
+    let (_, queue) = pause_at_commit(&mut app, &ctx);
+    app.begin_edit(Some("120".to_owned()));
+    assert!(!app.wb.dirty);
+    assert!(!app.reload_doc_tab_from_disk(app.doc_uid));
+    assert!(app.tasks.open_rx.is_none());
+    let edit = app.undo.next_undo_id().expect("manual edit committed");
+    app.drain_ai_host_rpc(&ctx);
+    app.ai.runtime_rpc_rx = Some(queue);
+    done(&server, &mut app, &ctx);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(120.));
+    assert!(app.wb.dirty && app.undo.can_undo());
+    assert_eq!(app.undo.next_undo_id(), Some(edit));
+    assert!(app.ai.messages.last().unwrap().undo_ids.is_empty());
+}
+
+#[test]
 fn manual_edit_after_preflight_wins_at_actual_commit() {
     let _env = TestEnv::new("approval_past_check");
     for mode in [AiExecutionMode::Confirm, AiExecutionMode::Auto] {
