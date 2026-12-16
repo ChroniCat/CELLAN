@@ -83,6 +83,7 @@ pub(crate) trait RecalcSchedHost {
     fn sel_rect(&self) -> (u32, u32, u32, u32);
     fn only_shared_cell_edits(&self) -> bool;
     fn is_delegated_collab_client(&self) -> bool;
+    fn advance_pending_outbox_coverage_gen(&mut self, _prev_gen: u64, _next_gen: u64) {}
 
     fn sync_xlinks_from_open_tabs_inline(&mut self) -> Vec<String>;
     fn ai_recalculated(&mut self, gen_at: u64);
@@ -1022,7 +1023,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
     };
 
     let deps_fresh = flush_pending_dep_updates(host);
-    let followup = {
+    let (followup, gen_transition) = {
         let ctx = host.ctx_mut();
         let doc_gen_before = *ctx.doc_gen;
         let was_shared_gen_covered =
@@ -1202,8 +1203,13 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 mark_save_concurrent_overflow(ctx.tasks);
             }
         }
-        follow
+        let gen_transition = (*ctx.doc_gen != doc_gen_before && !ctx.room_lost)
+            .then_some((doc_gen_before, *ctx.doc_gen));
+        (follow, gen_transition)
     };
+    if let Some((prev_gen, next_gen)) = gen_transition {
+        host.advance_pending_outbox_coverage_gen(prev_gen, next_gen);
+    }
 
     match followup {
         RecalcFollowup::None => {}

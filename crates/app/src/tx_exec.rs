@@ -752,8 +752,20 @@ impl SheetApp {
         sync_kinds: Vec<(usize, SheetMetaKind)>,
     ) -> u64 {
         if edit.is_empty() && sync_kinds.is_empty() {
+            let _ = crate::collab_session::take_delegated_pre_broadcast_meta();
             return 0;
         }
+        let pre_broadcast_meta = crate::collab_session::take_delegated_pre_broadcast_meta();
+        let meta_cov = Self::meta_edit_delegated_coverage(&edit, &sync_kinds, pre_broadcast_meta);
+        let prev_gen = self.doc_gen;
+        let chained_post_commit =
+            crate::collab_session::has_armed_delegated_post_commit_sync(self.doc_uid, prev_gen);
+        let sync_kinds_valid = sync_kinds.iter().all(|(si, kind)| kind.valid(*si));
+        let delegated_eligible = meta_cov.is_some()
+            && sync_kinds_valid
+            && self.tasks.saving.is_none()
+            && self.is_delegated_or_live_remote_guest()
+            && (self.only_shared_or_pending_outbox_edits() || chained_post_commit);
         let label = label.into();
         let sheet = edit.sheet;
         let effects = TxEffects {
@@ -768,14 +780,133 @@ impl SheetApp {
             .with_effects(effects)
             .with_meta_sync(sync_kinds)
             .with_delivery(delivery);
-        self.finalize_local_commit(
-            commit,
-            LocalCommitOptions {
-                broadcast_collab: true,
-                ..LocalCommitOptions::local_only()
-            },
-        )
-        .entry_id
+        let entry_id = self
+            .finalize_local_commit(
+                commit,
+                LocalCommitOptions {
+                    broadcast_collab: true,
+                    ..LocalCommitOptions::local_only()
+                },
+            )
+            .entry_id;
+        if entry_id > 0
+            && delegated_eligible
+            && let Some((touches_layout, touches_notes, touches_links)) = meta_cov
+        {
+            if touches_layout {
+                self.mark_sheet_layout_synced(sheet, true);
+            }
+            if touches_notes
+                && let Some(sh) = self.wb.sheets.get(sheet)
+            {
+                crate::collab_session::mark_sheet_notes_synced(
+                    self.doc_uid,
+                    sh,
+                    &mut self.doc.collab,
+                    true,
+                );
+            }
+            if touches_links
+                && let Some(sh) = self.wb.sheets.get(sheet)
+            {
+                crate::collab_session::mark_sheet_hyperlinks_synced(
+                    self.doc_uid,
+                    sh,
+                    &mut self.doc.collab,
+                    true,
+                );
+            }
+            if chained_post_commit {
+                crate::collab_session::advance_delegated_post_commit_sync_gen(
+                    self.doc_uid,
+                    prev_gen,
+                    self.doc_gen,
+                );
+            } else {
+                let _ = self.certify_delegated_edit(false);
+            }
+        }
+        entry_id
+    }
+
+    fn meta_edit_delegated_coverage(
+        edit: &MetaEdit,
+        sync_kinds: &[(usize, SheetMetaKind)],
+        pre_broadcast_meta: bool,
+    ) -> Option<(bool, bool, bool)> {
+        let MetaEdit {
+            sheet,
+            page_breaks,
+            col_widths,
+            row_heights,
+            hidden_rows_user,
+            hidden_cols,
+            notes,
+            threads,
+            ignored_errors,
+            cf,
+            filter,
+            filter_table,
+            filter_hidden_explicit: _,
+            tables,
+            outline,
+            rich,
+            dv,
+            hyperlinks,
+            sparklines,
+            names,
+            kinds,
+        } = edit;
+        if page_breaks.is_some()
+            || !ignored_errors.is_empty()
+            || cf.is_some()
+            || filter.is_some()
+            || filter_table.is_some()
+            || tables.is_some()
+            || outline.is_some()
+            || !rich.is_empty()
+            || dv.is_some()
+            || sparklines.is_some()
+            || names.is_some()
+            || !kinds.is_empty()
+        {
+            return None;
+        }
+        let has_col_w = !col_widths.is_empty();
+        let has_row_h = !row_heights.is_empty();
+        let has_hid_r = !hidden_rows_user.is_empty();
+        let has_hid_c = !hidden_cols.is_empty();
+        let has_notes = !notes.is_empty() || !threads.is_empty();
+        let has_links = !hyperlinks.is_empty();
+        if !(has_col_w || has_row_h || has_hid_r || has_hid_c || has_notes || has_links) {
+            return None;
+        }
+        let has_sync = |pred: fn(&SheetMetaKind) -> bool| {
+            sync_kinds.iter().any(|(si, k)| *si == *sheet && pred(k))
+        };
+        let col_w_ok = !has_col_w || has_sync(|k| matches!(k, SheetMetaKind::ColWidths(_)));
+        let row_h_ok = !has_row_h || has_sync(|k| matches!(k, SheetMetaKind::RowHeights(_)));
+        let hid_r_ok = !has_hid_r || has_sync(|k| matches!(k, SheetMetaKind::HiddenRows(_)));
+        let hid_c_ok = !has_hid_c || has_sync(|k| matches!(k, SheetMetaKind::HiddenCols(_)));
+        let notes_ok = !has_notes
+            || pre_broadcast_meta
+            || has_sync(|k| {
+                matches!(
+                    k,
+                    SheetMetaKind::Note { .. }
+                        | SheetMetaKind::Thread { .. }
+                        | SheetMetaKind::ThreadChange { .. }
+                        | SheetMetaKind::ThreadReply { .. }
+                        | SheetMetaKind::ThreadResolve { .. }
+                )
+            });
+        let links_ok = !has_links || has_sync(|k| matches!(k, SheetMetaKind::Hyperlink { .. }));
+        if col_w_ok && row_h_ok && hid_r_ok && hid_c_ok && notes_ok && links_ok {
+            let touches_layout = has_col_w || has_row_h || has_hid_r || has_hid_c;
+            Some((touches_layout, has_notes, has_links))
+        } else {
+            None
+        }
     }
 
     /// Unified M6-clean local commit + Gen 6 collaborative sync entry for peer-equality
@@ -1262,8 +1393,7 @@ impl SheetApp {
         let axis_eligible = axis_delegated
             && self.tasks.saving.is_none()
             && self.is_delegated_or_live_remote_guest()
-            && self.only_shared_cell_edits()
-            && self.doc.collab.outbox.is_empty();
+            && self.only_shared_or_pending_outbox_edits();
         let (row_styles_ok_before, col_styles_ok_before) = if axis_eligible {
             crate::collab_session::sheet_axis_styles_covered(
                 self.doc_uid,
@@ -1291,11 +1421,7 @@ impl SheetApp {
                 row_styles_ok_before,
                 col_styles_ok_before,
             );
-            crate::collab_session::preserve_shared_cell_generation(
-                self.doc_uid,
-                self.doc_gen,
-                &mut self.doc.collab,
-            );
+            let _ = self.certify_delegated_edit(false);
         }
         after_id
     }
@@ -2375,13 +2501,135 @@ impl SheetApp {
         Ok((result.entry_id > 0).then_some(result.entry_id))
     }
 
-    fn is_delegated_or_live_remote_guest(&self) -> bool {
+    pub(crate) fn is_delegated_or_live_remote_guest(&self) -> bool {
         self.doc.collab.peer.is_some()
             && crate::collab_session::is_live_collab_guest_session(
                 self.net.as_ref(),
                 &self.doc.collab,
             )
             && (self.is_delegated_collab_client() || self.wb.path.is_none())
+    }
+
+    pub(crate) fn only_shared_or_pending_outbox_edits(&self) -> bool {
+        crate::collab_session::doc_only_shared_or_pending_outbox_edits(
+            self.doc_uid,
+            self.doc_gen,
+            &self.wb,
+            self.net.as_ref(),
+            &self.doc.collab,
+        )
+    }
+
+    pub(crate) fn certify_delegated_edit(&mut self, sent_cell_ops: bool) -> bool {
+        crate::collab_session::certify_delegated_edit(
+            self.doc_uid,
+            self.doc_gen,
+            self.net.as_ref(),
+            &mut self.doc.collab,
+            sent_cell_ops,
+        )
+    }
+
+    /// Enqueue current sheet styles for `keys` through the unified collaboration outbox.
+    pub(crate) fn sync_collab_cell_styles(&mut self, keys: &[(usize, u32, u32)]) {
+        if self.net.is_none() && !self.doc.collab.room_lost {
+            return;
+        }
+        for chunk in keys.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
+            for group in chunk.chunk_by(|a, b| a.0 == b.0) {
+                let sheet = group[0].0;
+                let Some(sh) = self.wb.sheets.get(sheet) else { continue };
+                let mut cache: std::collections::HashMap<u16, sheetcore::style::CellStyle> =
+                    std::collections::HashMap::new();
+                let items = group
+                    .iter()
+                    .map(|&(_, r, c)| {
+                        let sid = sh.style_of(r, c);
+                        let st = cache
+                            .entry(sid)
+                            .or_insert_with(|| self.wb.styles.get(sid).clone())
+                            .clone();
+                        (r, c, st)
+                    })
+                    .collect();
+                if self
+                    .net
+                    .as_ref()
+                    .is_some_and(|n| n.is_live() && !self.doc.collab.room_lost)
+                {
+                    let _ = self.enqueue_collab_styles(sheet, items);
+                } else if self.should_queue_rejoin_outbox() {
+                    self.push_rejoin_style(sheet, items);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn capture_record_meta_coverage(
+        &self,
+        sheets: &[usize],
+    ) -> Vec<(usize, bool, bool, bool)> {
+        let mut out: Vec<(usize, bool, bool, bool)> = Vec::new();
+        for &si in sheets {
+            if out.iter().any(|&(s, ..)| s == si) {
+                continue;
+            }
+            if let Some(sh) = self.wb.sheets.get(si) {
+                let (notes_ok, rich_ok, links_ok) =
+                    crate::collab_session::sheet_record_metadata_covered(
+                        self.doc_uid,
+                        sh,
+                        &self.doc.collab,
+                    );
+                out.push((si, notes_ok, rich_ok, links_ok));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn mark_note_undo_edit_record_metadata_synced(
+        &mut self,
+        edit: &sheetcore::undo::NoteUndoEdit,
+        pre_cov: &[(usize, bool, bool, bool)],
+    ) {
+        for &(si, notes_ok, rich_ok, links_ok) in pre_cov {
+            let Some(sh) = self.wb.sheets.get(si) else {
+                continue;
+            };
+            let touched_notes = edit.notes.iter().any(|(s, ..)| *s == si)
+                || edit.threads.iter().any(|(s, ..)| *s == si);
+            if touched_notes {
+                crate::collab_session::mark_sheet_notes_synced(
+                    self.doc_uid,
+                    sh,
+                    &mut self.doc.collab,
+                    notes_ok,
+                );
+            }
+            let touched_links = edit.links.iter().any(|(s, ..)| *s == si);
+            if touched_links {
+                crate::collab_session::mark_sheet_hyperlinks_synced(
+                    self.doc_uid,
+                    sh,
+                    &mut self.doc.collab,
+                    links_ok,
+                );
+            }
+            let stripped_rich_only = edit.rich.iter().any(|(s, ..)| *s == si)
+                && edit
+                    .rich
+                    .iter()
+                    .filter(|(s, ..)| *s == si)
+                    .all(|(_, _, _, after)| after.is_none());
+            if stripped_rich_only {
+                crate::collab_session::mark_sheet_rich_synced(
+                    self.doc_uid,
+                    sh,
+                    &mut self.doc.collab,
+                    rich_ok,
+                );
+            }
+        }
     }
 
     /// Consume exactly the writes admitted on this UI turn. Earlier batches may
@@ -2419,7 +2667,7 @@ impl SheetApp {
             // A pending local save has provisionally cleared the dirty flag.
             && self.tasks.saving.is_none()
             && self.is_delegated_or_live_remote_guest()
-            && self.only_shared_cell_edits())
+            && self.only_shared_or_pending_outbox_edits())
             .then(|| self.doc.collab.outbox.latest_commit_seq());
         let delivery = self.local_tx_delivery_state();
         let commit = WorkbookTx::execute_with_label(&mut self.wb, tx_intent, label, focus)?
@@ -2447,7 +2695,6 @@ impl SheetApp {
             && !has_rich_additions
             && (!has_sent_cell_ops || self.doc.collab.peer.is_some())
             && self.doc.collab.outbox.latest_commit_seq() > seq
-            && self.doc.collab.outbox.is_empty()
         {
             if !sync.rich.is_empty()
                 && let Some(sh) = self.wb.sheets.get(batch_sheet)
@@ -2459,18 +2706,7 @@ impl SheetApp {
                     rich_ok_before,
                 );
             }
-            if has_sent_cell_ops
-                && let Some(peer) = self.doc.collab.peer.as_ref()
-            {
-                // The outbox is empty when the network thread accepts the ops.
-                // Only an ACK observed before Saved proves the host received them.
-                self.doc.collab.outbox.require_batch_ack(peer.clock);
-            }
-            crate::collab_session::preserve_shared_cell_generation(
-                self.doc_uid,
-                self.doc_gen,
-                &mut self.doc.collab,
-            );
+            let _ = self.certify_delegated_edit(has_sent_cell_ops);
         }
         Ok(outcome)
     }
@@ -2637,8 +2873,19 @@ impl SheetApp {
         let pre_broadcast = crate::collab_session::take_delegated_pre_broadcast_cell_action();
         let delegated_eligible = self.tasks.saving.is_none()
             && self.is_delegated_or_live_remote_guest()
-            && self.only_shared_cell_edits()
-            && self.doc.collab.outbox.is_empty();
+            && self.only_shared_or_pending_outbox_edits();
+        let note_cov_before = if delegated_eligible
+            && let Some(note_edit) = note_sync.as_ref()
+        {
+            let mut sheets = Vec::new();
+            sheets.extend(note_edit.notes.iter().map(|(s, ..)| *s));
+            sheets.extend(note_edit.threads.iter().map(|(s, ..)| *s));
+            sheets.extend(note_edit.links.iter().map(|(s, ..)| *s));
+            sheets.extend(note_edit.rich.iter().map(|(s, ..)| *s));
+            self.capture_record_meta_coverage(&sheets)
+        } else {
+            Vec::new()
+        };
         let prev_shared_gen = self.doc.collab.shared_cell_generation;
         let effects = TxEffects {
             invalidate_deps: matches!(recalc, RecalcScope::Full),
@@ -2650,11 +2897,7 @@ impl SheetApp {
         self.apply_tx_effects(&label, &effects);
         if pre_broadcast {
             if delegated_eligible {
-                crate::collab_session::preserve_shared_cell_generation(
-                    self.doc_uid,
-                    self.doc_gen,
-                    &mut self.doc.collab,
-                );
+                let _ = self.certify_delegated_edit(false);
             }
         } else {
             crate::collab_session::arm_delegated_post_commit_sync(
@@ -2669,6 +2912,9 @@ impl SheetApp {
         }
         if let Some(note_edit) = note_sync.as_ref() {
             self.broadcast_note_undo_edit(note_edit);
+            if delegated_eligible {
+                self.mark_note_undo_edit_record_metadata_synced(note_edit, &note_cov_before);
+            }
         }
         if after_id != before_id {
             after_id
@@ -2804,6 +3050,7 @@ impl SheetApp {
         crate::collab_session::finish_delegated_post_commit_sync_step(
             self.doc_uid,
             self.doc_gen,
+            self.net.as_ref(),
             &mut self.doc.collab,
             true,
         );
@@ -2841,6 +3088,7 @@ impl SheetApp {
         crate::collab_session::finish_delegated_post_commit_sync_step(
             self.doc_uid,
             self.doc_gen,
+            self.net.as_ref(),
             &mut self.doc.collab,
             false,
         );
@@ -2875,6 +3123,13 @@ impl SheetApp {
         if was_empty && live {
             self.drain_committed_outbox();
         }
+        crate::collab_session::finish_delegated_post_commit_sync_step(
+            self.doc_uid,
+            self.doc_gen,
+            self.net.as_ref(),
+            &mut self.doc.collab,
+            false,
+        );
         commit_seq
     }
 
@@ -2883,7 +3138,10 @@ impl SheetApp {
     pub(crate) fn send_ordered_sheet_meta(&mut self, sheet: usize, kind: SheetMetaKind) -> bool {
         let uid = self.doc_uid;
         let Some(net) = self.net.as_ref() else { return true };
-        self.doc.collab.send_ordered_sheet_meta(uid, net, sheet, kind)
+        let sent = self.doc.collab.send_ordered_sheet_meta(uid, net, sheet, kind);
+        self.promote_completed_outbox_delegated_coverage();
+        crate::collab_session::note_delegated_pre_broadcast_meta_result(sent);
+        sent
     }
 
     /// Commit-time FIFO enqueue for sheet metadata updates bound to `(doc_uid, session_id)`.
@@ -2911,6 +3169,13 @@ impl SheetApp {
         if was_empty && live {
             self.drain_committed_outbox();
         }
+        crate::collab_session::finish_delegated_post_commit_sync_step(
+            self.doc_uid,
+            self.doc_gen,
+            self.net.as_ref(),
+            &mut self.doc.collab,
+            false,
+        );
         commit_seq
     }
 
@@ -2943,6 +3208,7 @@ impl SheetApp {
         crate::collab_session::finish_delegated_post_commit_sync_step(
             self.doc_uid,
             self.doc_gen,
+            self.net.as_ref(),
             &mut self.doc.collab,
             false,
         );
@@ -3125,6 +3391,15 @@ impl SheetApp {
             self.status = "替换计划与历史记录不一致，已取消操作".into();
             return Err(TxError::WriteBlocked);
         }
+        let delegated_eligible = self.tasks.saving.is_none()
+            && self.is_delegated_or_live_remote_guest()
+            && self.only_shared_or_pending_outbox_edits();
+        let touched_sheets: Vec<usize> = prepared.sheets.keys().copied().collect();
+        let rec_cov_before = if delegated_eligible {
+            self.capture_record_meta_coverage(&touched_sheets)
+        } else {
+            Vec::new()
+        };
         // Large offline plans use Full/None recalc. No coordinate copy is
         // needed unless the outbox will actually consume it.
         let collect_keys = !prepared.large || (self.net.is_some() && self.doc.collab.peer.is_some());
@@ -3190,6 +3465,7 @@ impl SheetApp {
         let status = prepared.status.clone();
         let changes = prepared.changes;
         if let Some(history) = prepared.history.take() {
+            let rich_notes_for_cov = (!rich_notes.is_empty()).then(|| rich_notes.clone());
             self.record_revision_sample("全部替换", &prepared.sample, prepared.changes);
             self.undo.push_prepared_replacement_with_notes(
                 history,
@@ -3223,6 +3499,12 @@ impl SheetApp {
                         self.queue_or_broadcast_style(si, items);
                     }
                 }
+            }
+            if delegated_eligible && !all_keys.is_empty() {
+                if let Some(rn) = rich_notes_for_cov.as_ref() {
+                    self.mark_note_undo_edit_record_metadata_synced(rn, &rec_cov_before);
+                }
+                let _ = self.certify_delegated_edit(true);
             }
         }
         self.status = status.clone();

@@ -1903,6 +1903,12 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
     }
     let pivot_running = host.pivot_bg_running();
     let active_delegated = host.is_delegated_collab_client();
+    if idx == host.io_ref().0.workspace.active_tab
+        && active_delegated
+        && !host.io_ref().0.doc.collab.outbox.is_empty()
+    {
+        host.drain_collab_outbox_all();
+    }
     let active_covers = host.host_receipt_covers_workbook();
     enum CloseDecision {
         Return,

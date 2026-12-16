@@ -351,6 +351,7 @@ pub(crate) struct FramePipelineCtx<'a> {
     pub(crate) sheet_idx: &'a mut usize,
     pub(crate) sel: &'a mut (u32, u32),
     pub(crate) sel_end: &'a mut (u32, u32),
+    pub(crate) doc_uid: u64,
     pub(crate) doc_gen: &'a mut u64,
     pub(crate) tasks: &'a mut DocumentTasks,
     pub(crate) net: &'a Option<Net>,
@@ -1070,7 +1071,12 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
             st.app.theme_applied = Some(theme_accent_key);
             if let Some(prev) = prev_key {
                 st.caches.cf_inputs.grid.cells.clear();
-                *st.doc_gen = st.doc_gen.wrapping_add(1);
+                crate::collab_session::bump_doc_gen_preserving_shared(
+                    st.doc_uid,
+                    st.doc_gen,
+                    st.wb,
+                    &mut st.doc.collab,
+                );
                 let prev_theme = prev & 0x0f;
                 let prev_accent = (prev >> 4) & 0x07;
                 let prev_paper = (prev >> 7) != 0;

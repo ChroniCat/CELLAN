@@ -231,6 +231,14 @@ pub(crate) struct DrainStepReport {
     pub(crate) stopped_by_transport: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingDelegatedCoverage {
+    doc_uid: u64,
+    session_id: String,
+    generation: u64,
+    cell_ack_clock: Option<u64>,
+}
+
 /// 单文档协作发件箱：严格 FIFO 缓冲提交点已定序的不可变载荷，并按 `(doc_uid, session_id)` 隔离。
 #[derive(Default)]
 pub(crate) struct CollabOutbox {
@@ -238,6 +246,8 @@ pub(crate) struct CollabOutbox {
     next_commit_seq: u64,
     /// Last delegated cell batch that must have reached the host before Saved.
     required_batch_ack: u64,
+    /// Multi-frame delegated coverage waiting for queued chunks of `(doc_uid, session_id)` to drain.
+    pending_delegated_coverage: Option<PendingDelegatedCoverage>,
     deny_baseline: Option<u64>,
     guest_session: Option<String>,
     rejoin_meta: Vec<(u64, crate::cell_shift::OutboxCoord, usize, SheetMetaKind)>,
@@ -265,6 +275,92 @@ impl CollabOutbox {
 
     pub(crate) fn confirm_saved_batches(&mut self) {
         self.required_batch_ack = 0;
+    }
+
+    /// True while `self` holds queued chunks for a covered delegated edit at `(doc_uid, doc_gen, session_id)`.
+    pub(crate) fn has_pending_delegated_coverage(
+        &self,
+        doc_uid: u64,
+        doc_gen: u64,
+        session_id: &str,
+    ) -> bool {
+        !self.chunks.is_empty()
+            && self.pending_delegated_coverage.as_ref().is_some_and(|p| {
+                p.doc_uid == doc_uid && p.generation == doc_gen && p.session_id == session_id
+            })
+    }
+
+    /// Stage delegated receipt coverage for chunks currently queued in `self`, preserving the
+    /// highest required `cell_ack_clock` across chained multi-frame commits in the same session.
+    pub(crate) fn stage_delegated_coverage(
+        &mut self,
+        doc_uid: u64,
+        session_id: &str,
+        doc_gen: u64,
+        cell_ack_clock: Option<u64>,
+    ) {
+        if self.chunks.is_empty() {
+            return;
+        }
+        let merged_clock = match self.pending_delegated_coverage.as_ref() {
+            Some(prev) if prev.doc_uid == doc_uid && prev.session_id == session_id => {
+                match (prev.cell_ack_clock, cell_ack_clock) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
+            }
+            _ => cell_ack_clock,
+        };
+        self.pending_delegated_coverage = Some(PendingDelegatedCoverage {
+            doc_uid,
+            session_id: session_id.to_owned(),
+            generation: doc_gen,
+            cell_ack_clock: merged_clock,
+        });
+    }
+
+    /// Keep staged outbox coverage aligned across non-edit `doc_gen` bumps (e.g. theme/recalc).
+    pub(crate) fn advance_pending_delegated_coverage_gen(
+        &mut self,
+        doc_uid: u64,
+        prev_gen: u64,
+        next_gen: u64,
+    ) {
+        if let Some(pending) = self.pending_delegated_coverage.as_mut()
+            && pending.doc_uid == doc_uid
+            && pending.generation == prev_gen
+        {
+            pending.generation = next_gen;
+        }
+    }
+
+    pub(crate) fn clear_pending_delegated_coverage(&mut self) {
+        self.pending_delegated_coverage = None;
+    }
+
+    /// Consume staged delegated coverage once all queued chunks for `(doc_uid, session_id)` have
+    /// been handed to the live transport without error.
+    pub(crate) fn take_completed_delegated_coverage(
+        &mut self,
+        doc_uid: u64,
+        session_id: &str,
+    ) -> Option<(u64, Option<u64>)> {
+        if !self.chunks.is_empty() {
+            return None;
+        }
+        let matches = self
+            .pending_delegated_coverage
+            .as_ref()
+            .is_some_and(|p| p.doc_uid == doc_uid && p.session_id == session_id);
+        if matches {
+            let p = self.pending_delegated_coverage.take()?;
+            Some((p.generation, p.cell_ack_clock))
+        } else {
+            self.pending_delegated_coverage = None;
+            None
+        }
     }
 
     /// Includes transactions already dispatched during this UI turn.
@@ -565,6 +661,9 @@ impl CollabOutbox {
         }
 
         report.remaining_ops = self.pending_ops();
+        if report.dropped_mismatched_chunks > 0 {
+            self.pending_delegated_coverage = None;
+        }
         report
     }
 
@@ -1000,6 +1099,9 @@ impl CollabOutbox {
                 _ => true,
             }
         });
+        if !conflicts.is_empty() {
+            self.pending_delegated_coverage = None;
+        }
         conflicts
     }
 
@@ -1048,6 +1150,13 @@ impl CollabOutbox {
             }
         }
         self.discard_mismatched(doc_uid, session_id);
+        if self
+            .pending_delegated_coverage
+            .as_ref()
+            .is_some_and(|p| p.doc_uid != doc_uid || p.session_id != session_id)
+        {
+            self.pending_delegated_coverage = None;
+        }
         unsent
     }
 
@@ -1065,6 +1174,9 @@ impl CollabOutbox {
             }
             keep
         });
+        if dropped > 0 {
+            self.pending_delegated_coverage = None;
+        }
         if self.chunks.is_empty() {
             self.deny_baseline = None;
         }
@@ -1077,6 +1189,7 @@ impl CollabOutbox {
         self.chunks.clear();
         self.guest_session = None;
         self.required_batch_ack = 0;
+        self.pending_delegated_coverage = None;
         self.rejoin_meta.clear();
         self.deny_baseline = None;
         dropped

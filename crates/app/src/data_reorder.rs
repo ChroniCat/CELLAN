@@ -1669,6 +1669,8 @@ impl SheetApp {
         if !self.thread_change_allowed(!changes.notes.threads.is_empty()) { return; }
         let message = operation.completed(changes.count);
         if !changes.deltas.is_empty() || !changes.notes.is_empty() {
+            let was_shared_or_outbox = self.only_shared_or_pending_outbox_edits();
+            let note_rec_before = self.capture_record_meta_coverage(&[focus.0]);
             let sheet = self.wb.sheet_mut(focus.0);
             if let Some(prepared) = prepared {
                 sheet.take_reorder_changes(prepared);
@@ -1709,6 +1711,7 @@ impl SheetApp {
                 None,
             );
             self.recalc_filter_hidden_on(focus.0);
+            let peer_clock_before = self.doc.collab.peer.as_ref().map_or(0, |p| p.clock);
             let ts = if self.net.is_some() && !changes.deltas.is_empty() && let Some(order) = changes.permutation.clone() {
                 self.broadcast_line_permutation(focus.0, order,
                     changes.deltas.iter().map(|d| (d.row,d.col,d.before_style != d.after_style)))
@@ -1719,16 +1722,26 @@ impl SheetApp {
                 None
             };
             let note_edit = std::mem::take(&mut changes.notes);
+            let had_notes = !note_edit.is_empty();
+            let notes_sent = !had_notes
+                || (self.net.is_some()
+                    && note_edit
+                        .to_meta_sync(true)
+                        .iter()
+                        .all(|(s, k)| k.valid(*s)));
             if !note_edit.is_empty() {
                 self.broadcast_note_undo_edit(&note_edit);
+            }
+            if had_notes && notes_sent {
+                self.mark_note_undo_edit_record_metadata_synced(&note_edit, &note_rec_before);
             }
             let had_deltas = !changes.deltas.is_empty();
             if had_deltas {
                 self.record_deltas_at(operation.label(), changes.deltas, None, focus);
-                if !note_edit.is_empty() {
+                if had_notes {
                     self.undo.attach_notes_to_last(note_edit);
                 }
-            } else if !note_edit.is_empty() {
+            } else if had_notes {
                 self.undo.push_with_notes(
                     sheetcore::undo::Action {
                         label: operation.label().to_string(),
@@ -1744,6 +1757,16 @@ impl SheetApp {
                     },
                     Some(note_edit),
                 );
+            }
+            if was_shared_or_outbox
+                && notes_sent
+                && (had_deltas || had_notes)
+                && self.tasks.saving.is_none()
+                && self.is_delegated_or_live_remote_guest()
+            {
+                let peer_clock_after = self.doc.collab.peer.as_ref().map_or(0, |p| p.clock);
+                let sent_cell_ops = ts.is_none() && peer_clock_after > peer_clock_before;
+                let _ = self.certify_delegated_edit(sent_cell_ops);
             }
             if let Some(order) = changes.permutation.take() { self.undo.tag_sorted_cells(order); }
             if let Some(ts) = ts { self.undo.track_sort(ts,None); }

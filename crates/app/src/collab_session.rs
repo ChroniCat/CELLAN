@@ -305,6 +305,85 @@ pub(crate) fn preserve_shared_cell_generation(
     collab.shared_cell_generation = Some((doc_uid, doc_gen));
 }
 
+/// True when the document has only already-covered shared edits OR queued outbox chunks from a
+/// covered delegated edit at `(doc_uid, doc_gen)` in the current live guest session.
+pub(crate) fn doc_only_shared_or_pending_outbox_edits(
+    doc_uid: u64,
+    doc_gen: u64,
+    wb: &Workbook,
+    net: Option<&net::Net>,
+    collab: &DocCollabState,
+) -> bool {
+    doc_only_shared_cell_edits(doc_uid, doc_gen, wb, collab)
+        || (is_live_collab_guest_session(net, collab)
+            && net.is_some_and(|n| {
+                collab.outbox.has_pending_delegated_coverage(
+                    doc_uid,
+                    doc_gen,
+                    &n.outbox_session_id(),
+                )
+            }))
+}
+
+/// Certify a broadcast-backed delegated guest edit at `(doc_uid, doc_gen)`:
+/// - If `collab.outbox` already drained cleanly to the live transport, require the cell ACK (when
+///   cell ops were signed) and advance `shared_cell_generation` immediately.
+/// - If chunks remain queued in `collab.outbox` (multi-frame budget > 8,192 ops), stage pending
+///   coverage bound to `(doc_uid, session_id, doc_gen)` so it promotes once `outbox` empties.
+pub(crate) fn certify_delegated_edit(
+    doc_uid: u64,
+    doc_gen: u64,
+    net: Option<&net::Net>,
+    collab: &mut DocCollabState,
+    sent_cell_ops: bool,
+) -> bool {
+    let Some(net) = net.filter(|_| is_live_collab_guest_session(net, collab)) else {
+        return false;
+    };
+    let cell_ack_clock = if sent_cell_ops {
+        let Some(peer) = collab.peer.as_ref() else {
+            return false;
+        };
+        Some(peer.clock)
+    } else {
+        None
+    };
+    if collab.outbox.is_empty() {
+        if let Some(clock) = cell_ack_clock {
+            collab.outbox.require_batch_ack(clock);
+        }
+        collab.outbox.clear_pending_delegated_coverage();
+        collab.shared_cell_generation = Some((doc_uid, doc_gen));
+    } else {
+        collab.outbox.stage_delegated_coverage(
+            doc_uid,
+            &net.outbox_session_id(),
+            doc_gen,
+            cell_ack_clock,
+        );
+    }
+    true
+}
+
+/// Increment `doc_gen` for non-edit cache/theme/recalc refreshes without breaking existing
+/// delegated receipt coverage (and without ever certifying previously unconfirmed local edits).
+pub(crate) fn bump_doc_gen_preserving_shared(
+    doc_uid: u64,
+    generation: &mut u64,
+    wb: &Workbook,
+    collab: &mut DocCollabState,
+) {
+    let prev_gen = *generation;
+    let was_covered = collab.shared_cell_generation == Some((doc_uid, prev_gen));
+    *generation = generation.wrapping_add(1);
+    if was_covered && wb.dirty {
+        collab.shared_cell_generation = Some((doc_uid, *generation));
+    }
+    collab
+        .outbox
+        .advance_pending_delegated_coverage_gen(doc_uid, prev_gen, *generation);
+}
+
 /// Snapshot pre-edit axis-style coverage `(row_styles_ok, col_styles_ok)` for `sh`.
 pub(crate) fn sheet_axis_styles_covered(
     doc_uid: u64,
@@ -442,12 +521,16 @@ pub(crate) enum DelegatedCommitScope {
     /// `apply_style_xy` cell-style / `apply_format_painter`: styles (and any merges) already
     /// enqueued & drained before `commit_cell_action_tx` / `record_deltas`.
     PreBroadcastCellAction,
-    /// `toggle_merge` / `merge_across` / `merge_contents` / `unmerge_and_fill`:
-    /// `commit_cell_action_tx` runs first, then outbound `enqueue_collab_*` calls drain on the
-    /// same synchronous UI turn.
+    /// Comment/thread metadata already broadcast via `broadcast_note_meta` /
+    /// `broadcast_thread_change` / `broadcast_comment_diffs` immediately before `commit_meta_tx`.
+    PreBroadcastMeta { all_ok: bool, any_sent: bool },
+    /// `toggle_merge` / `merge_across` / `merge_contents` / `unmerge_and_fill` / `fill_ops` /
+    /// `wps_tools` / `wps_menus` / `grid` drag-back clear / `review_security`:
+    /// commit runs first, then outbound `enqueue_collab_*` calls run on the same synchronous UI turn.
     PostCommitSync {
         eligible: bool,
         armed: bool,
+        sent_cell_ops: bool,
         doc_uid: u64,
         expected_gen: u64,
         prev_shared_gen: Option<(u64, u64)>,
@@ -459,8 +542,8 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Panic-safe RAII scope linking verified broadcast-backed edits in `cell_edit_ops` to their
-/// paired `tx_exec` commit / outbox-drain hooks without widening `CellStyleHost`.
+/// Panic-safe RAII scope linking verified broadcast-backed edits in narrow UI modules to their
+/// paired `tx_exec` commit / outbox-drain hooks without widening host traits.
 pub(crate) struct DelegatedCommitGuard {
     prev: Option<DelegatedCommitScope>,
 }
@@ -483,11 +566,53 @@ pub(crate) fn scoped_delegated_pre_broadcast_cell_action() -> DelegatedCommitGua
     DelegatedCommitGuard { prev }
 }
 
+pub(crate) fn scoped_delegated_pre_broadcast_meta() -> DelegatedCommitGuard {
+    let prev = DELEGATED_COMMIT_SCOPE.with(|slot| {
+        slot.replace(Some(DelegatedCommitScope::PreBroadcastMeta {
+            all_ok: true,
+            any_sent: false,
+        }))
+    });
+    DelegatedCommitGuard { prev }
+}
+
+pub(crate) fn scoped_delegated_pre_broadcast_meta_verified() -> DelegatedCommitGuard {
+    let prev = DELEGATED_COMMIT_SCOPE.with(|slot| {
+        slot.replace(Some(DelegatedCommitScope::PreBroadcastMeta {
+            all_ok: true,
+            any_sent: true,
+        }))
+    });
+    DelegatedCommitGuard { prev }
+}
+
+pub(crate) fn note_delegated_pre_broadcast_meta_result(ok: bool) {
+    DELEGATED_COMMIT_SCOPE.with(|slot| {
+        if let Some(DelegatedCommitScope::PreBroadcastMeta { all_ok, .. }) = slot.get() {
+            slot.set(Some(DelegatedCommitScope::PreBroadcastMeta {
+                all_ok: all_ok && ok,
+                any_sent: true,
+            }));
+        }
+    });
+}
+
+pub(crate) fn take_delegated_pre_broadcast_meta() -> bool {
+    DELEGATED_COMMIT_SCOPE.with(|slot| match slot.get() {
+        Some(DelegatedCommitScope::PreBroadcastMeta { all_ok, any_sent }) => {
+            slot.set(None);
+            all_ok && any_sent
+        }
+        _ => false,
+    })
+}
+
 pub(crate) fn scoped_delegated_post_commit_sync() -> DelegatedCommitGuard {
     let prev = DELEGATED_COMMIT_SCOPE.with(|slot| {
         slot.replace(Some(DelegatedCommitScope::PostCommitSync {
             eligible: false,
             armed: false,
+            sent_cell_ops: false,
             doc_uid: 0,
             expected_gen: 0,
             prev_shared_gen: None,
@@ -516,6 +641,50 @@ pub(crate) fn take_delegated_pre_broadcast_cell_action() -> bool {
     })
 }
 
+pub(crate) fn has_armed_delegated_post_commit_sync(doc_uid: u64, expected_gen: u64) -> bool {
+    DELEGATED_COMMIT_SCOPE.with(|slot| {
+        matches!(
+            slot.get(),
+            Some(DelegatedCommitScope::PostCommitSync {
+                eligible: true,
+                armed: true,
+                doc_uid: scope_uid,
+                expected_gen: scope_gen,
+                ..
+            }) if scope_uid == doc_uid && scope_gen == expected_gen
+        )
+    })
+}
+
+pub(crate) fn advance_delegated_post_commit_sync_gen(
+    doc_uid: u64,
+    prev_gen: u64,
+    next_gen: u64,
+) {
+    DELEGATED_COMMIT_SCOPE.with(|slot| {
+        if let Some(DelegatedCommitScope::PostCommitSync {
+            eligible: true,
+            armed: true,
+            sent_cell_ops,
+            doc_uid: scope_uid,
+            expected_gen,
+            prev_shared_gen,
+        }) = slot.get()
+            && scope_uid == doc_uid
+            && expected_gen == prev_gen
+        {
+            slot.set(Some(DelegatedCommitScope::PostCommitSync {
+                eligible: true,
+                armed: true,
+                sent_cell_ops,
+                doc_uid: scope_uid,
+                expected_gen: next_gen,
+                prev_shared_gen,
+            }));
+        }
+    });
+}
+
 pub(crate) fn arm_delegated_post_commit_sync(
     eligible: bool,
     doc_uid: u64,
@@ -523,10 +692,14 @@ pub(crate) fn arm_delegated_post_commit_sync(
     prev_shared_gen: Option<(u64, u64)>,
 ) {
     DELEGATED_COMMIT_SCOPE.with(|slot| {
-        if matches!(slot.get(), Some(DelegatedCommitScope::PostCommitSync { armed: false, .. })) {
+        if matches!(
+            slot.get(),
+            Some(DelegatedCommitScope::PostCommitSync { armed: false, .. })
+        ) {
             slot.set(Some(DelegatedCommitScope::PostCommitSync {
                 eligible,
                 armed: true,
+                sent_cell_ops: false,
                 doc_uid,
                 expected_gen,
                 prev_shared_gen,
@@ -535,12 +708,12 @@ pub(crate) fn arm_delegated_post_commit_sync(
     });
 }
 
-/// Update `collab.shared_cell_generation` (and `outbox.require_batch_ack` for cell ops) during a
-/// `PostCommitSync` scope. If any chunk overflows the outbox (`!outbox.is_empty()`), roll back
-/// `shared_cell_generation` to its pre-commit value and disable further certification in this scope.
+/// Update `collab.shared_cell_generation` (or stage pending outbox coverage when chunks exceed
+/// the single-frame drain budget) during a `PostCommitSync` scope.
 pub(crate) fn finish_delegated_post_commit_sync_step(
     doc_uid: u64,
     doc_gen: u64,
+    net: Option<&net::Net>,
     collab: &mut DocCollabState,
     sent_cell_ops: bool,
 ) {
@@ -548,6 +721,7 @@ pub(crate) fn finish_delegated_post_commit_sync_step(
         let Some(DelegatedCommitScope::PostCommitSync {
             eligible,
             armed: true,
+            sent_cell_ops: prev_cell_ops,
             doc_uid: scope_uid,
             expected_gen,
             prev_shared_gen,
@@ -558,24 +732,35 @@ pub(crate) fn finish_delegated_post_commit_sync_step(
         if !eligible || scope_uid != doc_uid || expected_gen != doc_gen {
             return;
         }
-        let cell_ack_ready = !sent_cell_ops || collab.peer.is_some();
-        if collab.outbox.is_empty() && cell_ack_ready {
-            if sent_cell_ops
-                && let Some(peer) = collab.peer.as_ref()
-            {
-                collab.outbox.require_batch_ack(peer.clock);
-            }
-            collab.shared_cell_generation = Some((doc_uid, doc_gen));
-        } else {
+        let total_cell_ops = prev_cell_ops || sent_cell_ops;
+        let cell_ack_ready = !total_cell_ops || collab.peer.is_some();
+        if !cell_ack_ready || !is_live_collab_guest_session(net, collab) {
             collab.shared_cell_generation = prev_shared_gen;
+            collab.outbox.clear_pending_delegated_coverage();
             slot.set(Some(DelegatedCommitScope::PostCommitSync {
                 eligible: false,
                 armed: true,
+                sent_cell_ops: total_cell_ops,
                 doc_uid: scope_uid,
                 expected_gen,
                 prev_shared_gen,
             }));
+            return;
         }
+        if !collab.outbox.is_empty() {
+            // Do not falsely mark `shared_cell_generation` covered until queued chunks drain;
+            // stage pending coverage on `outbox` so draining promotes it cleanly.
+            collab.shared_cell_generation = prev_shared_gen;
+        }
+        let ok = certify_delegated_edit(doc_uid, doc_gen, net, collab, total_cell_ops);
+        slot.set(Some(DelegatedCommitScope::PostCommitSync {
+            eligible: ok,
+            armed: true,
+            sent_cell_ops: total_cell_ops,
+            doc_uid: scope_uid,
+            expected_gen,
+            prev_shared_gen,
+        }));
     });
 }
 

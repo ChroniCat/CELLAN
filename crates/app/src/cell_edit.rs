@@ -501,7 +501,7 @@ impl SheetApp {
         // UI-11.6：跨工作簿/跨表取引用时视图停在别的标签页或工作表上，提交前必须先回到编辑所属文档、表与原格，
         // 再读取所属文档的协作模式、网络句柄与外部链接计数。
         self.return_to_edit_origin();
-        let shared_cells_only = self.only_shared_cell_edits()
+        let shared_cells_only = self.only_shared_or_pending_outbox_edits()
             && self.net.as_ref().is_some_and(|n| !n.hosting);
         let link_count = self.wb.links.len();
         // 编辑结束（或退回重试）都清掉点选引用的细框与拖拽状态
@@ -1033,17 +1033,16 @@ impl SheetApp {
                         self.sync_legacy_arrays_meta(
                             self.sheet_idx,
                             before_arr,
-                            shared_cells_only && extra_sheets.is_empty(),
+                            shared_cells_only,
                         )
                     }
                     None => true,
                 };
                 if shared_cells_only
-                    && extra_sheets.is_empty()
                     && arrays_synced
                     && (self.wb.links.len() == link_count || self.external_links_covered_for_collab())
                 {
-                    self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                    let _ = self.certify_delegated_edit(true);
                 }
             }
             self.release_lock();
@@ -1874,8 +1873,13 @@ impl SheetApp {
             return true;
         }
         let _ = &mut base_formula;
+        let link_count = self.wb.links.len();
+        let delegated_eligible = self.tasks.saving.is_none()
+            && self.is_delegated_or_live_remote_guest()
+            && self.only_shared_or_pending_outbox_edits();
+        let rich_changes_empty = rich_changes.is_empty();
         self.caches.cf_inputs.grid.mark_cells_dirty(keys.iter().copied());
-        if rich_changes.is_empty() {
+        if rich_changes_empty {
             self.txn_end("批量填充选区", txn);
         } else {
             self.wb.sheet_mut(si).bump_display_style_revision();
@@ -1895,6 +1899,12 @@ impl SheetApp {
         self.editor.edit_picked_books.clear();
         self.release_lock();
         self.recalc_and_broadcast(&touched);
+        if delegated_eligible
+            && rich_changes_empty
+            && (self.wb.links.len() == link_count || self.external_links_covered_for_collab())
+        {
+            let _ = self.certify_delegated_edit(!touched.is_empty());
+        }
         for (wr, cols) in wrap_rows {
             if cols
                 .into_iter()

@@ -158,14 +158,13 @@ impl SheetApp {
                 style_changed = true;
             }
         }
+        let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
         self.txn_end(if is_time { "插入当前时间" } else { "插入当前日期" }, txn);
         let keys_3 = [(self.sheet_idx, r, c)];
         self.recalc_and_broadcast(&keys_3);
         if style_changed {
             self.broadcast_cell_styles(&keys_3);
         }
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
         self.status = if is_time { "已插入当前时间" } else { "已插入当前日期" }.into();
     }
 
@@ -592,11 +591,10 @@ impl SheetApp {
                 self.queue_or_broadcast_merge(si, rect, true);
             }
         }
+        let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
         self.record_deltas_and_merges("合并相同单元格", deltas, merges);
         let touched: Vec<_> = keys.into_iter().map(|(r, c)| (self.sheet_idx, r, c)).collect();
         self.recalc_and_broadcast(&touched);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
         self.status = format!("已合并 {} 组相同单元格", to_merge.len());
     }
 
@@ -657,13 +655,13 @@ impl SheetApp {
                             },
                         );
                     }
+                    let _delegated_scope =
+                        crate::collab_session::scoped_delegated_post_commit_sync();
                     self.txn_end(func, txn);
                     let touched: Vec<_> = keys.iter().map(|&(r, c)| (self.sheet_idx, r, c)).collect();
                     self.recalc_and_broadcast(&touched);
                     self.sel = (target_r, sc1);
                     self.sel_end = (target_r, sc2);
-                    self.wb.dirty = true;
-                    self.doc_gen = self.doc_gen.wrapping_add(1);
                     return;
                 } else {
                     // 单行多列：填到右侧格
@@ -686,12 +684,12 @@ impl SheetApp {
                             formula: Some(formula.into()),
                         },
                     );
+                    let _delegated_scope =
+                        crate::collab_session::scoped_delegated_post_commit_sync();
                     self.txn_end(func, txn);
                     self.recalc_and_broadcast(&[(self.sheet_idx, sr1, target_c)]);
                     self.sel = (sr1, target_c);
                     self.sel_end = (sr1, target_c);
-                    self.wb.dirty = true;
-                    self.doc_gen = self.doc_gen.wrapping_add(1);
                     return;
                 }
             }

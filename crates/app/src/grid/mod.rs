@@ -2729,13 +2729,13 @@ impl SheetApp {
                             for &(r_cl, c_cl) in &clear_keys {
                                 self.wb.sheet_mut(si).remove(r_cl, c_cl);
                             }
+                            let _delegated_scope =
+                                crate::collab_session::scoped_delegated_post_commit_sync();
                             self.txn_end("填充柄清除", txn);
                             let touched: Vec<_> = clear_keys.into_iter().map(|(r_cl, c_cl)| (si, r_cl, c_cl)).collect();
                             self.recalc_and_broadcast(&touched);
                             self.sel = (sr1, sc1);
                             self.sel_end = (rr, sc2);
-                            self.wb.dirty = true;
-                            self.doc_gen = self.doc_gen.wrapping_add(1);
                             self.status = format!("已清除第 {}-{} 行内容", rr + 2, sr2 + 1);
                         }
                     } else if dir == 1 && cc >= sc1 && cc < sc2 {
@@ -2747,13 +2747,13 @@ impl SheetApp {
                             for &(r_cl, c_cl) in &clear_keys {
                                 self.wb.sheet_mut(si).remove(r_cl, c_cl);
                             }
+                            let _delegated_scope =
+                                crate::collab_session::scoped_delegated_post_commit_sync();
                             self.txn_end("填充柄清除", txn);
                             let touched: Vec<_> = clear_keys.into_iter().map(|(r_cl, c_cl)| (si, r_cl, c_cl)).collect();
                             self.recalc_and_broadcast(&touched);
                             self.sel = (sr1, sc1);
                             self.sel_end = (sr2, cc);
-                            self.wb.dirty = true;
-                            self.doc_gen = self.doc_gen.wrapping_add(1);
                             self.status = "已清除尾部列内容".into();
                         }
                     } else if dir == 0 && rr != sr2 && (rr > sr2 || rr < sr1) {
