@@ -122,6 +122,7 @@ pub(crate) use small_dialogs::{dlg_cell_label, dlg_col, dlg_section};
 use small_dialogs::elide_middle;
 mod context_menu;
 mod ctx_menu_ops;
+mod doc_tab_menu;
 pub(crate) use ctx_menu_ops::{
     CTX_ROW_H, CTX_STRIP_H, CTX_W, CtxAct, CtxKind, CtxMenuState, CtxRow,
     ctx_menu_height, ctx_row_focusable, next_ctx_row,
@@ -566,6 +567,10 @@ pub(crate) struct EditState {
     rich: std::cell::RefCell<Option<Vec<sheetcore::richtext::RichRun>>>,
     rich_color: [u8; 3],
     rich_format_changed: bool,
+    /// 光标折叠（无文本选区）时用户通过功能区/快捷键设定的待输入字形，下一段键入文字将沿用此格式而不统一整格。
+    typing_style: Option<sheetcore::richtext::RichRun>,
+    /// 浮动选区格式条的屏幕矩形，供网格手势过滤避免误提交编辑。
+    selection_format_rect: Option<egui::Rect>,
     spot: EditSpot,
     /// 离开公式栏时只提交有变化的公式。校验失败重新编辑之前会清除此一次性请求。
     skip_unchanged_formula: bool,
@@ -638,6 +643,8 @@ impl EditState {
             rich: Default::default(),
             rich_color: [0; 3],
             rich_format_changed: false,
+            typing_style: None,
+            selection_format_rect: None,
             complete_idx: 0,
             alt_frame: u64::MAX,
             caret,
@@ -994,6 +1001,7 @@ pub(crate) struct RichDlg {
     sel: (usize, usize),
     color: [u8; 3],
     size: f32,
+    font: String,
 }
 
 /// 工作表保护对话框
@@ -2605,6 +2613,10 @@ impl SheetApp {
                 polling_parked_collab: false,
                 autosave_pace: Default::default(),
                 doc_tab_rename: None,
+                pinned_tabs: std::collections::HashSet::new(),
+                recently_closed_tabs: std::collections::VecDeque::new(),
+                batch_close_queue: std::collections::VecDeque::new(),
+                doc_tab_menu: None,
             },
             app: AppRuntimeState {
                 prefs: loaded_prefs,
@@ -2920,6 +2932,7 @@ impl SheetApp {
             dialogs: DialogsState {
                 format: FormatDialogState {
                     fmt_dlg: false,
+                    rich_edit_mode: false,
                     fmt_merge_pending: None,
                     fmt_state: FmtState::default(),
                     fmt_orig: FmtState::default(),
@@ -8575,6 +8588,9 @@ impl SheetApp {
 
         // 阶段 1：编辑态专用按键（在 TextEdit 处理 IME 前先过护栏）
         if self.editing.is_some() {
+            if self.inline_chrome_owns_keyboard(ctx) {
+                return;
+            }
             match key_dispatch::classify_editing_key(&dispatch_ctx, &snap) {
                 EditKeyIntent::Escape => {
                     if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx)) {
@@ -8641,6 +8657,15 @@ impl SheetApp {
                         if self.editing.is_none() && self.editor.dv_alert.is_none() {
                             self.flash_fill_from_shortcut();
                         }
+                    }
+                }
+                EditKeyIntent::OpenFormatFont => {
+                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx)) {
+                        ctx.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::COMMAND, Key::Num1);
+                            i.consume_key(egui::Modifiers::CTRL, Key::Num1);
+                        });
+                        self.open_inline_format_font_dialog();
                     }
                 }
                 EditKeyIntent::None => {}
@@ -13950,17 +13975,34 @@ impl SheetApp {
         ctx_menu_ops::build_cell_ctx_menu_rows(&input, native_rows)
     }
 
-    /// 动态计算行号/列标右键菜单各行灰态（委托至 `ctx_menu_ops::build_head_ctx_menu_rows`）
+    /// 动态计算行号/列标右键菜单各行灰态（默认以活动格所在行/列作为右击目标）。
     pub(crate) fn head_ctx_menu_rows(&self, is_col: bool) -> Vec<CtxRow> {
+        let clicked_idx = if is_col { self.sel.1 } else { self.sel.0 };
+        self.head_ctx_menu_rows_at(is_col, clicked_idx)
+    }
+
+    /// 动态计算行号/列标右键菜单各行灰态（显式传入右击的行号/列号，委托至 `ctx_menu_ops::build_head_ctx_menu_rows`）。
+    pub(crate) fn head_ctx_menu_rows_at(&self, is_col: bool, clicked_idx: u32) -> Vec<CtxRow> {
         let blocked = self.is_edit_blocked();
-        let (can_hide, can_unhide) = ctx_menu_ops::compute_head_hide_caps(
-            self.wb.sheet(self.sheet_idx),
-            self.sel_rect(),
-            is_col,
-            blocked,
-        );
+        let rects = self.sel_rects();
+        let sh = self.wb.sheet(self.sheet_idx);
+        let (can_hide, can_unhide) =
+            ctx_menu_ops::compute_head_hide_caps_multi(sh, &rects, is_col, blocked);
+        let (has_selected_outline, has_any_outline) =
+            ctx_menu_ops::head_selection_outline_caps(sh, &rects, is_col);
+        let intervals = ctx_menu_ops::selected_axis_intervals(&rects, is_col);
+        let axis_limit = if is_col {
+            sheetcore::sync::MAX_COLS
+        } else {
+            sheetcore::sync::MAX_ROWS
+        };
+        let can_insert_after = intervals
+            .last()
+            .is_some_and(|&(_, hi)| hi.saturating_add(1) < axis_limit);
+        let active_filter = self.selected_filter().or_else(|| sh.ordinary_filter());
         let input = ctx_menu_ops::HeadCtxMenuInput {
             is_col,
+            clicked_idx,
             blocked,
             paste_ok: self.has_pasteable_clip() && !blocked,
             del_note_ok: self.selection_has_comment() && !blocked,
@@ -13969,6 +14011,14 @@ impl SheetApp {
             del_obj_ok: self.selection_has_pictures_or_textboxes() && !blocked,
             can_hide,
             can_unhide,
+            clip_insert: self.head_clip_insert_kind(is_col),
+            current_freeze: sh.freeze,
+            has_filter: active_filter.is_some(),
+            filter_has_criteria: active_filter.is_some_and(|f| f.has_any_active()),
+            has_selected_outline,
+            has_any_outline,
+            can_insert_after,
+            summary: self.head_selection_stats_snapshot(is_col),
         };
         ctx_menu_ops::build_head_ctx_menu_rows(&input)
     }
@@ -14367,6 +14417,21 @@ fn elide(s: &str, max_chars: usize) -> String {
         doc_io::tabs::rename_tab_by_uid(self, uid, raw_input)
     }
     pub(crate) fn move_tab(&mut self, from: usize, to: usize) -> bool { doc_io::tabs::move_tab(self, from, to) }
+    pub(crate) fn is_doc_tab_pinned(&self, uid: u64) -> bool { doc_io::tabs::is_tab_pinned(self, uid) }
+    pub(crate) fn toggle_pin_doc_tab(&mut self, uid: u64) -> bool { doc_io::tabs::toggle_pin_tab(self, uid) }
+    pub(crate) fn doc_tab_file_path(&self, uid: u64) -> Option<PathBuf> { doc_io::tabs::tab_file_path(self, uid) }
+    pub(crate) fn doc_tab_display_name(&self, uid: u64) -> Option<String> { doc_io::tabs::tab_display_name(self, uid) }
+    pub(crate) fn open_new_tab_right_of(&mut self, anchor_uid: u64) { doc_io::tabs::open_new_tab_right_of(self, anchor_uid); }
+    pub(crate) fn request_close_tabs_batch(&mut self, kind: doc_io::tabs::BatchCloseKind) { doc_io::tabs::request_close_tabs_batch(self, kind); }
+    pub(crate) fn reopen_last_closed_tab(&mut self) -> bool { doc_io::tabs::reopen_last_closed_tab(self) }
+    pub(crate) fn reload_doc_tab_from_disk(&mut self, uid: u64) -> bool { doc_io::tabs::reload_tab_from_disk(self, uid) }
+    pub(crate) fn save_all_open_tabs(&mut self) { doc_io::save::save_all_open_tabs(self); }
+    pub(crate) fn build_doc_tab_menu_snapshot(
+        &self,
+        target: doc_tab_menu::DocTabMenuTarget,
+    ) -> doc_tab_menu::DocTabMenuSnapshot {
+        doc_io::tabs::build_doc_tab_menu_snapshot(self, target)
+    }
     fn open_in_new_tab(&mut self, path: PathBuf) { doc_io::tabs::open_in_new_tab(self, path); }
     fn find_tab_by_uid(&self, uid: u64) -> Option<usize> { doc_io::tabs::find_tab_by_uid(self, uid) }
     pub(crate) fn request_close_tab(&mut self, idx: usize) { doc_io::tabs::request_close_tab(self, idx); }
@@ -15257,6 +15322,7 @@ impl SheetApp {
             || self.chrome.palette_open
             || self.chrome.keytips
             || self.chrome.file_menu_open
+            || self.workspace.doc_tab_menu.is_some()
             || self.chrome.ribbon_popup.is_some()
             || self.chrome.ribbon_sub.is_some()
             || self.interaction.ctx_menu.is_some()
@@ -15508,7 +15574,8 @@ impl SheetApp {
             | ((self.dialogs.collab_chart_app.macro_result_dlg.is_some() as u64) << 57)
             | ((self.interaction.tb_inline_edit.is_some() as u64) << 59)
             | ((self.interaction.tb_ctx_menu.is_some() as u64) << 60)
-            | ((self.interaction.tb_change_picker.is_some() as u64) << 61);
+            | ((self.interaction.tb_change_picker.is_some() as u64) << 61)
+            | ((self.workspace.doc_tab_menu.is_some() as u64) << 62);
         mix(bits2);
         mix(self
             .app
@@ -19016,6 +19083,10 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
         SheetApp::sel_rect(self)
     }
 
+    fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
+        SheetApp::sel_rects(self)
+    }
+
     fn switch_sheet_view(&mut self, idx: usize) -> bool {
         SheetApp::switch_sheet_view(self, idx)
     }
@@ -19038,9 +19109,20 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             Op::PasteValuesVisible => self.paste_values_visible(ctx),
             Op::PasteAsPicture => self.paste_as_picture(ctx),
             Op::Structural(s) => self.structural(s),
+            Op::InsertAxisMulti { is_col, after, count } => {
+                structural_ops::insert_axis_multi(self, is_col, after, count);
+            }
+            Op::InsertInterleavedAxis { is_col } => {
+                structural_ops::insert_interleaved_axis(self, is_col);
+            }
+            Op::InsertCopiedAxis { is_col } => self.insert_copied_axis(is_col),
             Op::ShiftCells { insert, shift_left } => self.shift_cells(insert, shift_left),
             Op::DeleteRowsRange { r1, r2 } => self.delete_rows_range(r1, r2),
+            Op::DeleteAxisIntervals { is_col, intervals } => {
+                structural_ops::delete_axis_intervals(self, is_col, intervals);
+            }
             Op::DeleteEmptyRowsInSel => self.delete_empty_rows_in_sel(),
+            Op::DeleteEmptyColsInSel => self.delete_empty_cols_in_sel(),
             Op::ClearValues => self.clear_values(),
             Op::ClearAll => self.clear_all(),
             Op::ClearFormats => self.clear_formats(),
@@ -19070,6 +19152,32 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             Op::AutofitSelCols => self.autofit_sel_cols(ctx),
             Op::SetRowsHiddenUndoable { r1, r2, hidden } => self.set_rows_hidden_undoable(r1, r2, hidden),
             Op::SetColsHiddenUndoable { c1, c2, hidden } => self.set_cols_hidden_undoable(c1, c2, hidden),
+            Op::SetAxisHiddenIntervals { is_col, intervals, hidden } => {
+                if is_col {
+                    structural_ops::set_cols_hidden_intervals_undoable(self, &intervals, hidden);
+                } else {
+                    structural_ops::set_rows_hidden_intervals_undoable(self, &intervals, hidden);
+                }
+            }
+            Op::FreezeToAxis { is_col, idx } => structural_ops::freeze_to_axis(self, is_col, idx),
+            Op::UnfreezePanes => structural_ops::unfreeze_panes(self),
+            Op::GroupAxis { is_col } => {
+                if is_col {
+                    self.group_cols();
+                } else {
+                    self.group_rows();
+                }
+            }
+            Op::UngroupAxis { is_col } => {
+                if is_col {
+                    self.ungroup_cols();
+                } else {
+                    self.ungroup_rows();
+                }
+            }
+            Op::ClearOutline => self.clear_outline(),
+            Op::HeadCopyStat { is_col, bit } => self.copy_head_stat(ctx, is_col, bit),
+            Op::HeadStatFormula { target, func } => self.apply_head_stat_formula(target, func),
             Op::AddSheet => self.add_sheet(),
             Op::DeleteSheet(i) => self.delete_sheet(i),
             Op::DuplicateSheet(i) => self.duplicate_sheet(i),

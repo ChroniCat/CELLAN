@@ -2023,7 +2023,7 @@ impl OsPythonBackend {
             None
         };
 
-        let snapshot = host.capture_sandbox_snapshot(true, cancel)?;
+        let snapshot = req.capture_snapshot(host, cancel)?;
         let snapshot_revision = snapshot.revision;
         let wb = workbook_from_snapshot(&snapshot)?;
 
@@ -2158,6 +2158,9 @@ impl OsPythonBackend {
         let sanitized_stderr = scrubber.scrub_str(&captured_stderr);
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+        if let Err(err) = guarded_host.record_reads(host, snapshot_revision, cancel) {
+            return guarded_host.rejected_reads(snapshot_revision, err, false);
+        }
         let bridge = guarded_host.into_bridge();
         let host_stats = bridge.stats().clone();
         let image_payload_bytes = bridge.image_payload_bytes();
@@ -2273,7 +2276,7 @@ impl OsPythonBackend {
                 scrubber.scrub_json(&mut outcome.value);
                 let stdout = scrubber.scrub_str(&outcome.stdout);
                 let patch = bridge.into_patch();
-                let staged_patch = box_staged_patch(patch);
+                let staged_patch = box_staged_patch(patch, wb);
                 Ok(SliceAttemptOutcome {
                     exec: CodeExecOutcome {
                         ok: true,
@@ -2501,6 +2504,7 @@ impl CodeExecutionBackend for OsPythonBackend {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use sheetcore::model::{Cell, Sheet, Value, Workbook};
 
@@ -2518,6 +2522,7 @@ mod tests {
 
     struct SimpleHost {
         wb: Workbook,
+        revision: AtomicU64,
     }
 
     impl SimpleHost {
@@ -2531,13 +2536,13 @@ mod tests {
             sh.set(2, 0, Cell { value: Value::Text("Receivable".into()), formula: None });
             sh.set(2, 1, Cell { value: Value::Number(749.5_f64), formula: None });
             wb.sheets = vec![sh];
-            Self { wb }
+            Self { wb, revision: AtomicU64::new(1) }
         }
     }
 
     impl WorkbookHostPort for SimpleHost {
         fn current_revision(&self) -> Result<WorkbookRevision, String> {
-            Ok(WorkbookRevision::new(7, 1, 1))
+            Ok(WorkbookRevision::new(7, self.revision.load(Ordering::SeqCst), 1))
         }
         fn environment_snapshot(&self) -> Result<WorkbookEnvSnapshot, String> {
             Ok(WorkbookEnvSnapshot::default())
@@ -2576,7 +2581,7 @@ mod tests {
             _cancel: &CancelToken,
         ) -> Result<SandboxSnapshot, String> {
             Ok(SandboxSnapshot::new(
-                WorkbookRevision::new(7, 1, 1),
+                self.current_revision()?,
                 true,
                 0,
                 self.wb.clone(),
@@ -2596,7 +2601,9 @@ mod tests {
                 mutated_workbook: !boxed.is_empty(),
                 undo_ids: vec![42],
                 collab: CollabDeliveryStatus::LocalCommitted,
-                revision_after: WorkbookRevision::new(7, 2, 1),
+                revision_after: WorkbookRevision::new(
+                    7, self.revision.fetch_add(1, Ordering::SeqCst) + 1, 1,
+                ),
                 active_sheet: "Ledger".to_owned(),
                 stats: PatchCommitStats {
                     cells_written: boxed.stats().cells_written,
@@ -2740,6 +2747,7 @@ mod tests {
 
         // 1. Verify full Python stdlib (decimal, itertools, yield) + WorkbookBridge + scrubbed env + /output export.
         let req = CodeExecRequest {
+            expected_revision: Some(host.current_revision().unwrap()),
             code: r#"
 import os
 from decimal import Decimal
@@ -2811,6 +2819,7 @@ print('ospy-ok', total)
 
         // 2. Verify read-only policy blocks workbook mutation cleanly in OS Python.
         let ro_req = CodeExecRequest {
+            expected_revision: Some(host.current_revision().unwrap()),
             code: "wb_set_cell(5, 1, 'nope', sheet='Ledger')".to_owned(),
             summary: "os python read-only guard".to_owned(),
             backend: SandboxBackendKind::OsPython,
@@ -2832,6 +2841,7 @@ print('ospy-ok', total)
 
         // 3. Verify internalized SliceSpec works end-to-end on OsPythonBackend.
         let slice_req = CodeExecRequest {
+            expected_revision: Some(host.current_revision().unwrap()),
             code: "edits = [{'row': i + 5, 'col': 1, 'value': f'ospy-{i}'} for i in range(batch_start, batch_end)]\nwb_set_cells(edits, sheet='Ledger')\n{'end': batch_end}".to_owned(),
             summary: "os python slice".to_owned(),
             backend: SandboxBackendKind::OsPython,
@@ -2866,6 +2876,7 @@ print('ospy-ok', total)
             killer.cancel();
         });
         let loop_req = CodeExecRequest {
+            expected_revision: Some(host.current_revision().unwrap()),
             code: "x = 0\nwhile True:\n    x += 1\n".to_owned(),
             summary: "cancel infinite loop".to_owned(),
             backend: SandboxBackendKind::OsPython,

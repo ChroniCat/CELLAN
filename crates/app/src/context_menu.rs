@@ -4,7 +4,7 @@ use super::{
     ctx_menu_height, ctx_row_focusable, next_ctx_row, paint_fitted_label, theme, ui_icons, ui_kit,
     CtxAct, CtxKind, CtxRow, SheetApp, CTX_ROW_H, CTX_STRIP_H, CTX_W,
 };
-use crate::ctx_menu_ops::CtxInlineCount;
+use crate::ctx_menu_ops::{CTX_STAT_STRIP_H, CtxInlineCount, HeadStatStrip};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 
 const SPLIT_ARROW_W: f32 = 26.0;
@@ -20,16 +20,30 @@ const MAX_INSERT_COLS: u32 = 16_384;
 struct InsertCountBuf {
     opened: u64,
     rows_text: String,
+    rows_below_text: String,
     cols_text: String,
+    cols_right_text: String,
+    rows_edited: bool,
+    rows_below_edited: bool,
+    cols_edited: bool,
+    cols_right_edited: bool,
     select_all_for: Option<egui::Id>,
 }
 
 impl InsertCountBuf {
     fn new(opened: u64, default_rows: u32, default_cols: u32) -> Self {
+        let rows_s = default_rows.max(1).to_string();
+        let cols_s = default_cols.max(1).to_string();
         Self {
             opened,
-            rows_text: default_rows.max(1).to_string(),
-            cols_text: default_cols.max(1).to_string(),
+            rows_text: rows_s.clone(),
+            rows_below_text: rows_s,
+            cols_text: cols_s.clone(),
+            cols_right_text: cols_s,
+            rows_edited: false,
+            rows_below_edited: false,
+            cols_edited: false,
+            cols_right_edited: false,
             select_all_for: None,
         }
     }
@@ -37,47 +51,76 @@ impl InsertCountBuf {
     fn text(&self, kind: CtxInlineCount) -> &str {
         match kind {
             CtxInlineCount::Rows => &self.rows_text,
+            CtxInlineCount::RowsBelow => &self.rows_below_text,
             CtxInlineCount::Cols => &self.cols_text,
+            CtxInlineCount::ColsRight => &self.cols_right_text,
         }
     }
 
     fn text_mut(&mut self, kind: CtxInlineCount) -> &mut String {
         match kind {
             CtxInlineCount::Rows => &mut self.rows_text,
+            CtxInlineCount::RowsBelow => &mut self.rows_below_text,
             CtxInlineCount::Cols => &mut self.cols_text,
+            CtxInlineCount::ColsRight => &mut self.cols_right_text,
+        }
+    }
+
+    fn is_edited(&self, kind: CtxInlineCount) -> bool {
+        match kind {
+            CtxInlineCount::Rows => self.rows_edited,
+            CtxInlineCount::RowsBelow => self.rows_below_edited,
+            CtxInlineCount::Cols => self.cols_edited,
+            CtxInlineCount::ColsRight => self.cols_right_edited,
+        }
+    }
+
+    fn mark_edited(&mut self, kind: CtxInlineCount) {
+        match kind {
+            CtxInlineCount::Rows => self.rows_edited = true,
+            CtxInlineCount::RowsBelow => self.rows_below_edited = true,
+            CtxInlineCount::Cols => self.cols_edited = true,
+            CtxInlineCount::ColsRight => self.cols_right_edited = true,
         }
     }
 
     fn parsed(&self, kind: CtxInlineCount) -> u32 {
         match kind {
-            CtxInlineCount::Rows => parse_insert_count(&self.rows_text, MAX_INSERT_ROWS),
-            CtxInlineCount::Cols => parse_insert_count(&self.cols_text, MAX_INSERT_COLS),
+            CtxInlineCount::Rows | CtxInlineCount::RowsBelow => {
+                parse_insert_count(self.text(kind), MAX_INSERT_ROWS)
+            }
+            CtxInlineCount::Cols | CtxInlineCount::ColsRight => {
+                parse_insert_count(self.text(kind), MAX_INSERT_COLS)
+            }
         }
     }
 
     fn step(&mut self, kind: CtxInlineCount, delta: i32) {
         let max_val = match kind {
-            CtxInlineCount::Rows => MAX_INSERT_ROWS,
-            CtxInlineCount::Cols => MAX_INSERT_COLS,
+            CtxInlineCount::Rows | CtxInlineCount::RowsBelow => MAX_INSERT_ROWS,
+            CtxInlineCount::Cols | CtxInlineCount::ColsRight => MAX_INSERT_COLS,
         };
         let cur = self.parsed(kind) as i64;
         let next = (cur + delta as i64).clamp(1, max_val as i64) as u32;
         *self.text_mut(kind) = next.to_string();
+        self.mark_edited(kind);
     }
 }
 
 fn count_input_id(menu_id: egui::Id, kind: CtxInlineCount) -> egui::Id {
     match kind {
         CtxInlineCount::Rows => menu_id.with("insert_rows_count"),
+        CtxInlineCount::RowsBelow => menu_id.with("insert_rows_below_count"),
         CtxInlineCount::Cols => menu_id.with("insert_cols_count"),
+        CtxInlineCount::ColsRight => menu_id.with("insert_cols_right_count"),
     }
 }
 
 fn sanitize_count_input(text: &mut String, kind: CtxInlineCount) {
     text.retain(|ch| ch.is_ascii_digit());
     let max_digits = match kind {
-        CtxInlineCount::Rows => 7,
-        CtxInlineCount::Cols => 5,
+        CtxInlineCount::Rows | CtxInlineCount::RowsBelow => 7,
+        CtxInlineCount::Cols | CtxInlineCount::ColsRight => 5,
     };
     if text.len() > max_digits {
         text.truncate(max_digits);
@@ -104,8 +147,18 @@ fn select_all_text_edit(ctx: &egui::Context, input_id: egui::Id, char_len: usize
 
 fn resolve_insert_action(act: CtxAct, buf: &InsertCountBuf) -> CtxAct {
     match act {
-        CtxAct::InsertRows => CtxAct::InsertRowsCount(buf.parsed(CtxInlineCount::Rows)),
-        CtxAct::InsertCols => CtxAct::InsertColsCount(buf.parsed(CtxInlineCount::Cols)),
+        CtxAct::InsertRows if buf.is_edited(CtxInlineCount::Rows) => {
+            CtxAct::InsertRowsCount(buf.parsed(CtxInlineCount::Rows))
+        }
+        CtxAct::InsertRowsBelow if buf.is_edited(CtxInlineCount::RowsBelow) => {
+            CtxAct::InsertRowsBelowCount(buf.parsed(CtxInlineCount::RowsBelow))
+        }
+        CtxAct::InsertCols if buf.is_edited(CtxInlineCount::Cols) => {
+            CtxAct::InsertColsCount(buf.parsed(CtxInlineCount::Cols))
+        }
+        CtxAct::InsertColsRight if buf.is_edited(CtxInlineCount::ColsRight) => {
+            CtxAct::InsertColsRightCount(buf.parsed(CtxInlineCount::ColsRight))
+        }
         other => other,
     }
 }
@@ -148,6 +201,7 @@ struct MenuResponse {
     pointed: Option<(usize, RowPart)>,
     clicked: Option<(usize, RowPart)>,
     paste: Option<CtxAct>,
+    stat_copy: Option<CtxAct>,
     submitted_count: Option<CtxInlineCount>,
 }
 
@@ -167,7 +221,14 @@ fn bounded_panel(anchor: Pos2, size: Vec2, bounds: Rect) -> Rect {
 }
 
 fn child_width(rows: &[CtxRow]) -> f32 {
-    if rows.iter().any(|row| row.inline_count.is_some()) {
+    if rows.iter().any(|row| {
+        matches!(
+            row.act,
+            Some(CtxAct::HeadStatFormula(_, _) | CtxAct::HeadCopyStat { .. })
+        )
+    }) {
+        264.0
+    } else if rows.iter().any(|row| row.inline_count.is_some()) {
         232.0
     } else if rows.iter().any(|row| !row.shortcut.is_empty()) {
         220.0
@@ -267,6 +328,109 @@ fn paste_strip(ui: &mut egui::Ui, rect: Rect, enabled: bool) -> Option<CtxAct> {
     None
 }
 
+fn head_stat_strip_ui(ui: &mut egui::Ui, rect: Rect, strip: &HeadStatStrip) -> Option<CtxAct> {
+    let pal = theme::palette();
+    let header_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 6.0, rect.top() + 1.0),
+        Pos2::new(rect.right() - 6.0, rect.top() + 17.0),
+    );
+    let hdr_resp = ui.interact(header_rect, ui.id().with("head_stat_hdr"), Sense::click());
+    if hdr_resp.hovered() {
+        ui.painter().rect_filled(header_rect, 3.0, pal.hover);
+    }
+    let hdr_label_rect = Rect::from_min_max(
+        Pos2::new(header_rect.left() + 4.0, header_rect.top()),
+        Pos2::new(header_rect.right() - 4.0, header_rect.bottom()),
+    );
+    paint_fitted_label(
+        ui.painter(),
+        hdr_label_rect,
+        &strip.header_text,
+        FontId::proportional(11.0),
+        if hdr_resp.hovered() { pal.text } else { pal.text_weak },
+    );
+    let hdr_tip = crate::i18n::pick(
+        "单击复制已选数量",
+        "Click to copy selected count",
+    );
+    ui_kit::a11y_name(&hdr_resp, &strip.header_text, true, None);
+    if hdr_resp.on_hover_text(hdr_tip).clicked() {
+        return Some(CtxAct::HeadCopyStat {
+            is_col: strip.is_col,
+            bit: 0,
+        });
+    }
+
+    let box_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 6.0, rect.top() + 19.0),
+        Pos2::new(rect.right() - 6.0, rect.bottom() - 2.0),
+    );
+    ui.painter().rect_filled(box_rect, 4.0, pal.header_bg);
+
+    if strip.calculating {
+        ui.painter().text(
+            box_rect.center(),
+            Align2::CENTER_CENTER,
+            crate::i18n::pick("正在统计选中区域…", "Calculating selection stats…"),
+            FontId::proportional(11.0),
+            pal.text_weak,
+        );
+        return None;
+    }
+    if strip.chips.is_empty() {
+        ui.painter().text(
+            box_rect.center(),
+            Align2::CENTER_CENTER,
+            crate::i18n::pick("所选区域暂无数据", "No data in selection"),
+            FontId::proportional(11.0),
+            pal.text_muted,
+        );
+        return None;
+    }
+
+    let slot_w = box_rect.width() / strip.chips.len() as f32;
+    for (idx, (lbl, display, raw, act)) in strip.chips.iter().enumerate() {
+        let chip = Rect::from_min_size(
+            box_rect.min + Vec2::new(idx as f32 * slot_w, 0.0),
+            Vec2::new(slot_w, box_rect.height()),
+        );
+        let resp = ui.interact(chip, ui.id().with(("head_stat_chip", idx)), Sense::click());
+        let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("chip_hov"), resp.hovered());
+        let bg = if resp.is_pointer_button_down_on() {
+            pal.pressed
+        } else {
+            ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hov_t)
+        };
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(chip.shrink(1.0), 3.0, bg);
+        }
+        let short_lbl = match lbl.as_str() {
+            "平均值" => "均值",
+            "Average" => "Avg",
+            other => other,
+        };
+        let text = format!("{short_lbl}:{display}");
+        paint_fitted_label(
+            ui.painter(),
+            chip.shrink2(Vec2::new(4.0, 0.0)),
+            &text,
+            FontId::proportional(11.0),
+            if resp.hovered() { pal.accent } else { pal.text },
+        );
+        let tip = if crate::i18n::is_en() {
+            format!("{lbl}: {display}\nClick to copy {raw}")
+        } else {
+            format!("{lbl}：{display}\n单击复制原值 {raw}")
+        };
+        ui_kit::a11y_name(&resp, &format!("{lbl}: {display}"), true, None);
+        ui_kit::focus_ring(ui, &resp, chip.shrink(1.0), 3.0);
+        if resp.on_hover_text(tip).clicked() {
+            return Some(*act);
+        }
+    }
+    None
+}
+
 struct MenuPanel<'a> {
     id: egui::Id,
     menu_id: egui::Id,
@@ -342,6 +506,8 @@ impl MenuPanel<'_> {
                 8.0
             } else if row.strip {
                 CTX_STRIP_H
+            } else if row.stat_strip.is_some() {
+                CTX_STAT_STRIP_H
             } else {
                 CTX_ROW_H
             };
@@ -363,6 +529,12 @@ impl MenuPanel<'_> {
             }
             if row.strip {
                 result.paste = paste_strip(ui, r, row.enabled);
+                continue;
+            }
+            if let Some(stat_strip) = row.stat_strip.as_ref() {
+                if let Some(act) = head_stat_strip_ui(ui, r, stat_strip) {
+                    result.stat_copy = Some(act);
+                }
                 continue;
             }
             let fg = if row.enabled {
@@ -533,8 +705,12 @@ impl MenuPanel<'_> {
 
             if let Some(count_kind) = row.inline_count {
                 let unit = match count_kind {
-                    CtxInlineCount::Rows => crate::i18n::pick("行", "rows"),
-                    CtxInlineCount::Cols => crate::i18n::pick("列", "cols"),
+                    CtxInlineCount::Rows | CtxInlineCount::RowsBelow => {
+                        crate::i18n::pick("行", "rows")
+                    }
+                    CtxInlineCount::Cols | CtxInlineCount::ColsRight => {
+                        crate::i18n::pick("列", "cols")
+                    }
                 };
                 let unit_font = FontId::proportional(11.0);
                 let unit_galley = ui
@@ -650,6 +826,9 @@ impl MenuPanel<'_> {
                     });
                     sanitize_count_input(text, count_kind);
                     let len = text.chars().count();
+                    if te.changed() {
+                        self.count_buf.mark_edited(count_kind);
+                    }
                     if te.gained_focus() {
                         select_all_text_edit(ui.ctx(), input_id, len);
                         self.count_buf.select_all_for = Some(input_id);
@@ -665,8 +844,10 @@ impl MenuPanel<'_> {
                         result.submitted_count = Some(count_kind);
                     }
                     let count_a11y = match count_kind {
-                        CtxInlineCount::Rows => crate::i18n::pick("插入行数", "Rows to insert"),
-                        CtxInlineCount::Cols => crate::i18n::pick("插入列数", "Columns to insert"),
+                        CtxInlineCount::Rows => crate::i18n::pick("在上方插入行数", "Rows to insert above"),
+                        CtxInlineCount::RowsBelow => crate::i18n::pick("在下方插入行数", "Rows to insert below"),
+                        CtxInlineCount::Cols => crate::i18n::pick("在左侧插入列数", "Columns to insert left"),
+                        CtxInlineCount::ColsRight => crate::i18n::pick("在右侧插入列数", "Columns to insert right"),
                     };
                     let _ = te.ctx.accesskit_node_builder(te.id, |node| node.set_label(count_a11y));
                 } else {
@@ -805,7 +986,15 @@ impl SheetApp {
         let last_sub_id = id.with("last_sub_rect");
         let count_buf_id = id.with("insert_count_buf");
         let row_input_id = count_input_id(id, CtxInlineCount::Rows);
+        let row_below_input_id = count_input_id(id, CtxInlineCount::RowsBelow);
         let col_input_id = count_input_id(id, CtxInlineCount::Cols);
+        let col_right_input_id = count_input_id(id, CtxInlineCount::ColsRight);
+        let all_count_ids = [
+            (CtxInlineCount::Rows, row_input_id),
+            (CtxInlineCount::RowsBelow, row_below_input_id),
+            (CtxInlineCount::Cols, col_input_id),
+            (CtxInlineCount::ColsRight, col_right_input_id),
+        ];
         let clear_temp = |ctx: &egui::Context| {
             ui_kit::clear_popup_dismiss_pass(ctx, dismiss_pass_id);
             ctx.data_mut(|d| {
@@ -815,7 +1004,7 @@ impl SheetApp {
                 d.insert_temp::<Option<(u64, usize, Rect)>>(last_sub_id, None);
                 d.remove_temp::<InsertCountBuf>(count_buf_id);
             });
-            for input_id in [row_input_id, col_input_id] {
+            for (_, input_id) in all_count_ids {
                 if ctx.memory(|m| m.has_focus(input_id)) {
                     ctx.memory_mut(|m| m.surrender_focus(input_id));
                 }
@@ -827,9 +1016,23 @@ impl SheetApp {
         };
         let (kind, idx, opened, anchor) = (menu.kind, menu.idx, menu.frame, menu.pos);
         let (mut key, mut child, mut sub_key) = (menu.key, menu.sub, menu.sub_key);
-        let (r1, c1, r2, c2) = self.sel_rect();
-        let default_rows = (r2 - r1 + 1).max(1);
-        let default_cols = (c2 - c1 + 1).max(1);
+        let sel_rects = self.sel_rects();
+        let row_ivs = crate::ctx_menu_ops::selected_axis_intervals(&sel_rects, false);
+        let col_ivs = crate::ctx_menu_ops::selected_axis_intervals(&sel_rects, true);
+        let default_rows = if row_ivs.len() > 1 {
+            1
+        } else {
+            let (r1, _, r2, _) = self.sel_rect();
+            let span = r2 - r1 + 1;
+            if span >= MAX_INSERT_ROWS { 1 } else { span.max(1) }
+        };
+        let default_cols = if col_ivs.len() > 1 {
+            1
+        } else {
+            let (_, c1, _, c2) = self.sel_rect();
+            let span = c2 - c1 + 1;
+            if span >= MAX_INSERT_COLS { 1 } else { span.max(1) }
+        };
         let prev_opened = ctx.data(|d| d.get_temp::<u64>(session_id));
         if prev_opened != Some(opened) {
             ui_kit::clear_popup_dismiss_pass(ctx, dismiss_pass_id);
@@ -843,7 +1046,7 @@ impl SheetApp {
                     InsertCountBuf::new(opened, default_rows, default_cols),
                 );
             });
-            for input_id in [row_input_id, col_input_id] {
+            for (_, input_id) in all_count_ids {
                 if ctx.memory(|m| m.has_focus(input_id)) {
                     ctx.memory_mut(|m| m.surrender_focus(input_id));
                 }
@@ -853,10 +1056,13 @@ impl SheetApp {
             .data(|d| d.get_temp::<InsertCountBuf>(count_buf_id))
             .filter(|b| b.opened == opened)
             .unwrap_or_else(|| InsertCountBuf::new(opened, default_rows, default_cols));
+        if matches!(kind, CtxKind::Rows | CtxKind::Cols) {
+            self.ensure_head_stats_cached(ctx);
+        }
         let rows = match kind {
             CtxKind::Cell => self.cell_ctx_menu_rows(),
-            CtxKind::Rows => self.head_ctx_menu_rows(false),
-            CtxKind::Cols => self.head_ctx_menu_rows(true),
+            CtxKind::Rows => self.head_ctx_menu_rows_at(false, idx as u32),
+            CtxKind::Cols => self.head_ctx_menu_rows_at(true, idx as u32),
             CtxKind::Tab => self.tab_ctx_menu_rows(idx),
         };
         child = child.filter(|&i| {
@@ -872,15 +1078,12 @@ impl SheetApp {
             rows.get(row_idx)
                 .is_some_and(|r| !r.children.is_empty() && opens_left(parent, bounds, child_width(&r.children)))
         };
-        let focused_count = [
-            (CtxInlineCount::Rows, row_input_id),
-            (CtxInlineCount::Cols, col_input_id),
-        ]
-        .into_iter()
-        .find(|(_, input_id)| ctx.memory(|m| m.has_focus(*input_id)));
-        let child_menu = [row_input_id, col_input_id]
+        let focused_count = all_count_ids
             .into_iter()
-            .any(|id| ui_kit::text_edit_context_menu_open(ctx, id));
+            .find(|(_, input_id)| ctx.memory(|m| m.has_focus(*input_id)));
+        let child_menu = all_count_ids
+            .into_iter()
+            .any(|(_, input_id)| ui_kit::text_edit_context_menu_open(ctx, input_id));
         let composing = focused_count.is_some_and(|(_, id)| ui_kit::text_edit_ime_busy(ctx, id))
             || ui_kit::ime_event_in_frame(ctx);
         let pressed = if child_menu || composing {
@@ -1028,7 +1231,9 @@ impl SheetApp {
         .show(ctx);
         self.interaction.ctx_rects.push(parent);
         let editing_count_now = focused_count.is_some()
-            || ctx.memory(|m| m.has_focus(row_input_id) || m.has_focus(col_input_id));
+            || all_count_ids
+                .into_iter()
+                .any(|(_, input_id)| ctx.memory(|m| m.has_focus(input_id)));
 
         let (now, pointer_pos, pointer_delta) =
             ctx.input(|i| (i.time, i.pointer.hover_pos(), i.pointer.delta()));
@@ -1152,6 +1357,9 @@ impl SheetApp {
         if root.paste.is_some() {
             action = root.paste;
         }
+        if root.stat_copy.is_some() {
+            action = root.stat_copy;
+        }
         let mut submitted_count = root.submitted_count;
         let mut rendered_sub: Option<(usize, Rect)> = None;
         if let Some(i) = child {
@@ -1212,7 +1420,9 @@ impl SheetApp {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
             action = Some(match ckind {
                 CtxInlineCount::Rows => CtxAct::InsertRowsCount(count_buf.parsed(ckind)),
+                CtxInlineCount::RowsBelow => CtxAct::InsertRowsBelowCount(count_buf.parsed(ckind)),
                 CtxInlineCount::Cols => CtxAct::InsertColsCount(count_buf.parsed(ckind)),
+                CtxInlineCount::ColsRight => CtxAct::InsertColsRightCount(count_buf.parsed(ckind)),
             });
         }
         if let Some(a) = action {

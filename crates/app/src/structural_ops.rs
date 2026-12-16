@@ -803,26 +803,59 @@ pub(crate) fn set_rows_hidden_undoable(
     r2: u32,
     hide: bool,
 ) {
+    set_rows_hidden_intervals_undoable(host, &[(r1.min(r2), r1.max(r2))], hide);
+}
+
+/// 可撤销的批量（含 Ctrl 不连续多选）隐藏 / 取消隐藏行：单次 `MetaEdit` 与协作同步。
+pub(crate) fn set_rows_hidden_intervals_undoable(
+    host: &mut impl StructuralOpsHost,
+    raw_intervals: &[(u32, u32)],
+    hide: bool,
+) {
+    if raw_intervals.is_empty() {
+        return;
+    }
     if host.edit_blocked() {
         return;
     }
     if host.prot_denied(ProtOp::FormatRows, "隐藏或取消隐藏行") {
         return;
     }
+    let mut intervals: Vec<(u32, u32)> = raw_intervals
+        .iter()
+        .map(|&(a, b)| (a.min(b).min(MAX_ROWS - 1), a.max(b).min(MAX_ROWS - 1)))
+        .collect();
+    intervals.sort_unstable();
+    let mut coalesced: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+    for (lo, hi) in intervals {
+        if let Some(last) = coalesced.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            coalesced.push((lo, hi));
+        }
+    }
     let was_shared_only = host.only_shared_cell_edits();
     let delegated = host.is_delegated_collab_client();
     if hide {
-        let (si, candidate, diffs, layout_clean) = {
+        let (si, candidate, diffs, total_span, layout_clean) = {
             let ctx = host.ctx_mut();
             let si = *ctx.sheet_idx;
-            if r1 == 0 && r2 >= 1_048_575 {
+            let total_span: u64 = coalesced
+                .iter()
+                .map(|&(a, b)| u64::from(b - a) + 1)
+                .sum();
+            if total_span >= u64::from(MAX_ROWS) {
                 *ctx.status = "不能隐藏工作表中的所有行".into();
                 return;
             }
             let prev_len = ctx.wb.sheet(si).hidden_rows_user.len();
             let mut candidate = ctx.wb.sheet(si).hidden_rows_user.clone();
-            candidate.insert_range(r1, r2);
-            if candidate.len() >= 1_048_576 {
+            for &(r1, r2) in &coalesced {
+                candidate.insert_range(r1, r2);
+            }
+            if candidate.len() >= MAX_ROWS as usize {
                 *ctx.status = "不能隐藏工作表中的所有行".into();
                 return;
             }
@@ -831,20 +864,22 @@ pub(crate) fn set_rows_hidden_undoable(
                 return;
             }
             let mut diffs = Vec::new();
-            if r2.saturating_sub(r1) <= 200_000 {
+            if total_span <= 200_000 {
                 let cur = &ctx.wb.sheet(si).hidden_rows_user;
-                for r in r1..=r2 {
-                    if !cur.contains(&r) {
-                        diffs.push((r, false, true));
+                for &(r1, r2) in &coalesced {
+                    for (a, b) in cur.complement_in(r1, r2) {
+                        for r in a..=b {
+                            diffs.push((r, false, true));
+                        }
                     }
                 }
             }
-            if ctx.net.is_some() && (diffs.len() > 100_000 || r2.saturating_sub(r1) >= 200_000) {
+            if ctx.net.is_some() && (diffs.len() > 100_000 || total_span >= 200_000) {
                 *ctx.status = "协作模式下单次最多隐藏 100,000 行，请缩小选区后分批操作".into();
                 return;
             }
             let layout_clean = !ctx.wb.sheet(si).layout_dirty;
-            (si, candidate, diffs, layout_clean)
+            (si, candidate, diffs, total_span, layout_clean)
         };
         let layout_ok_before = layout_clean || {
             let sh = host.ctx_mut().wb.sheet(si).clone();
@@ -852,11 +887,7 @@ pub(crate) fn set_rows_hidden_undoable(
         };
         let (sel, net_synced) = {
             let ctx = host.ctx_mut();
-            {
-                let sh = ctx.wb.sheet_mut(si);
-                sh.hidden_rows_user = candidate;
-                sh.layout_dirty = true;
-            }
+            ctx.wb.apply_hidden_rows_user(si, candidate);
             let net_synced = ctx.net.and_then(|net| {
                 (!diffs.is_empty()).then(|| {
                     ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net,
@@ -886,16 +917,20 @@ pub(crate) fn set_rows_hidden_undoable(
                 Vec::new(),
             );
         } else {
-            let ctx = host.ctx_mut();
-            ctx.wb.dirty = true;
-            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-            ctx.tasks.last_edit = Some(Instant::now());
+            host.apply_tx_effects(
+                "隐藏行",
+                &TxEffects {
+                    invalidate_render_caches: true,
+                    touched_sheets: vec![si],
+                    ..Default::default()
+                },
+            );
         }
         let ctx = host.ctx_mut();
         if was_shared_only && delegated {
             ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
         }
-        *ctx.status = format!("已隐藏 {} 行", r2 - r1 + 1);
+        *ctx.status = format!("已隐藏 {total_span} 行");
     } else {
         let (si, layout_clean) = {
             let ctx = host.ctx_mut();
@@ -909,140 +944,17 @@ pub(crate) fn set_rows_hidden_undoable(
         let (sel, removed_rows, restored_heights, total, net_synced) = {
             let ctx = host.ctx_mut();
             let has_net = ctx.net.is_some();
-            let (removed_rows, restored_heights, fallback_h, total) = {
-                let sh = ctx.wb.sheet_mut(si);
-                let fallback_h = if sh.rows.default_size() > 0.0 {
-                    sh.rows.default_size()
-                } else {
-                    sheetcore::layout::DEFAULT_ROW_H
-                };
-                let count_in = |lo: u32, hi: u32, sh: &Sheet| -> (usize, usize) {
-                    let mut hid_n = 0usize;
-                    for &(a, b) in sh.hidden_rows_user.intervals() {
-                        if b < lo {
-                            continue;
-                        }
-                        if a > hi {
-                            break;
-                        }
-                        hid_n += (b.min(hi) - a.max(lo)) as usize + 1;
-                    }
-                    let mut zero_n = 0usize;
-                    for sp in sh.rows.spans() {
-                        if sp.size > 0.0 || sp.end < lo {
-                            continue;
-                        }
-                        if sp.start > hi {
-                            break;
-                        }
-                        let s = sp.start.max(lo);
-                        let e = sp.end.min(hi);
-                        for (c_lo, c_hi) in sh.hidden_rows.complement_in(s, e) {
-                            zero_n += (c_hi - c_lo) as usize + 1;
-                        }
-                    }
-                    (hid_n, zero_n)
-                };
-                let mut ranges: Vec<(u32, u32)> = Vec::new();
-                let (h0, z0) = count_in(r1, r2, sh);
-                if h0 > 0 || z0 > 0 {
-                    ranges.push((r1, r2));
-                } else {
-                    let is_manual_or_zero = |r: u32| -> bool {
-                        sh.hidden_rows_user.contains(&r)
-                            || (sh.rows.size(r) <= 0.0 && !sh.hidden_rows.contains(&r))
-                    };
-                    let mut rr = r1;
-                    while rr > 0 && is_manual_or_zero(rr - 1) {
-                        rr -= 1;
-                    }
-                    if rr < r1 {
-                        ranges.push((rr, r1 - 1));
-                    }
-                    let mut rr2 = r2;
-                    while rr2 < 1_048_575 && is_manual_or_zero(rr2 + 1) {
-                        rr2 += 1;
-                    }
-                    if rr2 > r2 {
-                        ranges.push((r2 + 1, rr2));
-                    }
-                }
-                let mut total_hid = 0usize;
-                let mut total_zero = 0usize;
-                for &(lo, hi) in &ranges {
-                    let (h, z) = count_in(lo, hi, sh);
-                    total_hid += h;
-                    total_zero += z;
-                }
-                if total_hid == 0 && total_zero == 0 {
-                    *ctx.status = "所选区域没有隐藏行".into();
+            let res = match ctx.wb.unhide_row_intervals(si, &coalesced, has_net) {
+                Ok(res) => res,
+                Err(msg) => {
+                    *ctx.status = msg.into();
                     return;
                 }
-                let est_total = total_hid.saturating_add(total_zero);
-                if has_net && est_total > 100_000 {
-                    *ctx.status = "协作模式下单次最多取消隐藏 100,000 行，请缩小选区后分批操作".into();
-                    return;
-                }
-                let mut hid_rows: Vec<u32> = Vec::new();
-                let mut zero_rows: Vec<u32> = Vec::new();
-                let track_detail = est_total <= 200_000;
-                for &(lo, hi) in &ranges {
-                    if track_detail {
-                        for &(a, b) in sh.hidden_rows_user.intervals() {
-                            if b < lo {
-                                continue;
-                            }
-                            if a > hi {
-                                break;
-                            }
-                            hid_rows.extend(a.max(lo)..=b.min(hi));
-                        }
-                    }
-                    for sp in sh.rows.spans() {
-                        if sp.size > 0.0 || sp.end < lo {
-                            continue;
-                        }
-                        if sp.start > hi {
-                            break;
-                        }
-                        let s = sp.start.max(lo);
-                        let e = sp.end.min(hi);
-                        for (c_lo, c_hi) in sh.hidden_rows.complement_in(s, e) {
-                            zero_rows.extend(c_lo..=c_hi);
-                        }
-                    }
-                }
-                for &(lo, hi) in &ranges {
-                    sh.hidden_rows_user.remove_range(lo, hi);
-                }
-                zero_rows.sort_unstable();
-                zero_rows.dedup();
-                let mut restored_heights: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
-                for &r in &zero_rows {
-                    let cur = sh.rows.size(r);
-                    if cur <= 0.0 {
-                        restored_heights.push((r, Some(cur), Some(fallback_h)));
-                    }
-                }
-                if !restored_heights.is_empty() {
-                    sh.rows
-                        .set_many(restored_heights.iter().map(|&(r, _, _)| (r, fallback_h)));
-                }
-                sh.layout_dirty = true;
-                let total = if track_detail {
-                    let mut uniq: Vec<u32> = hid_rows
-                        .iter()
-                        .copied()
-                        .chain(zero_rows.iter().copied())
-                        .collect();
-                    uniq.sort_unstable();
-                    uniq.dedup();
-                    uniq.len()
-                } else {
-                    total_hid.max(total_zero)
-                };
-                (hid_rows, restored_heights, fallback_h, total)
             };
+            let removed_rows = res.removed;
+            let restored_heights = res.restored_sizes;
+            let fallback_h = res.fallback_size;
+            let total = res.total;
             let net_synced = ctx.net.map(|net| {
                 let mut synced = layout_ok_before;
                 if !removed_rows.is_empty() {
@@ -1084,10 +996,14 @@ pub(crate) fn set_rows_hidden_undoable(
                 Vec::new(),
             );
         } else {
-            let ctx = host.ctx_mut();
-            ctx.wb.dirty = true;
-            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-            ctx.tasks.last_edit = Some(Instant::now());
+            host.apply_tx_effects(
+                "取消隐藏行",
+                &TxEffects {
+                    invalidate_render_caches: true,
+                    touched_sheets: vec![si],
+                    ..Default::default()
+                },
+            );
         }
         let ctx = host.ctx_mut();
         if was_shared_only && delegated {
@@ -1104,26 +1020,59 @@ pub(crate) fn set_cols_hidden_undoable(
     c2: u32,
     hide: bool,
 ) {
+    set_cols_hidden_intervals_undoable(host, &[(c1.min(c2), c1.max(c2))], hide);
+}
+
+/// 可撤销的批量（含 Ctrl 不连续多选）隐藏 / 取消隐藏列：单次 `MetaEdit` 与协作同步。
+pub(crate) fn set_cols_hidden_intervals_undoable(
+    host: &mut impl StructuralOpsHost,
+    raw_intervals: &[(u32, u32)],
+    hide: bool,
+) {
+    if raw_intervals.is_empty() {
+        return;
+    }
     if host.edit_blocked() {
         return;
     }
     if host.prot_denied(ProtOp::FormatColumns, "隐藏或取消隐藏列") {
         return;
     }
+    let mut intervals: Vec<(u32, u32)> = raw_intervals
+        .iter()
+        .map(|&(a, b)| (a.min(b).min(MAX_COLS - 1), a.max(b).min(MAX_COLS - 1)))
+        .collect();
+    intervals.sort_unstable();
+    let mut coalesced: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+    for (lo, hi) in intervals {
+        if let Some(last) = coalesced.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            coalesced.push((lo, hi));
+        }
+    }
     let was_shared_only = host.only_shared_cell_edits();
     let delegated = host.is_delegated_collab_client();
     if hide {
-        let (si, candidate, diffs, layout_clean) = {
+        let (si, candidate, diffs, total_span, layout_clean) = {
             let ctx = host.ctx_mut();
             let si = *ctx.sheet_idx;
-            if c1 == 0 && c2 >= 16_383 {
+            let total_span: u64 = coalesced
+                .iter()
+                .map(|&(a, b)| u64::from(b - a) + 1)
+                .sum();
+            if total_span >= u64::from(MAX_COLS) {
                 *ctx.status = "不能隐藏工作表中的所有列".into();
                 return;
             }
             let prev_len = ctx.wb.sheet(si).hidden_cols.len();
             let mut candidate = ctx.wb.sheet(si).hidden_cols.clone();
-            candidate.insert_range(c1, c2);
-            if candidate.len() >= 16_384 {
+            for &(c1, c2) in &coalesced {
+                candidate.insert_range(c1, c2);
+            }
+            if candidate.len() >= MAX_COLS as usize {
                 *ctx.status = "不能隐藏工作表中的所有列".into();
                 return;
             }
@@ -1134,13 +1083,15 @@ pub(crate) fn set_cols_hidden_undoable(
             let mut diffs = Vec::new();
             {
                 let cur = &ctx.wb.sheet(si).hidden_cols;
-                for c in c1..=c2 {
-                    if !cur.contains(&c) {
-                        diffs.push((c, false, true));
+                for &(c1, c2) in &coalesced {
+                    for (a, b) in cur.complement_in(c1, c2) {
+                        for c in a..=b {
+                            diffs.push((c, false, true));
+                        }
                     }
                 }
             }
-            (si, candidate, diffs, !ctx.wb.sheet(si).layout_dirty)
+            (si, candidate, diffs, total_span, !ctx.wb.sheet(si).layout_dirty)
         };
         let layout_ok_before = layout_clean || {
             let sh = host.ctx_mut().wb.sheet(si).clone();
@@ -1148,11 +1099,7 @@ pub(crate) fn set_cols_hidden_undoable(
         };
         let (sel, net_synced) = {
             let ctx = host.ctx_mut();
-            {
-                let sh = ctx.wb.sheet_mut(si);
-                sh.hidden_cols = candidate;
-                sh.layout_dirty = true;
-            }
+            ctx.wb.apply_hidden_cols(si, candidate);
             let net_synced = ctx.net.and_then(|net| {
                 (!diffs.is_empty()).then(|| {
                     ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net,
@@ -1182,16 +1129,20 @@ pub(crate) fn set_cols_hidden_undoable(
                 Vec::new(),
             );
         } else {
-            let ctx = host.ctx_mut();
-            ctx.wb.dirty = true;
-            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-            ctx.tasks.last_edit = Some(Instant::now());
+            host.apply_tx_effects(
+                "隐藏列",
+                &TxEffects {
+                    invalidate_render_caches: true,
+                    touched_sheets: vec![si],
+                    ..Default::default()
+                },
+            );
         }
         let ctx = host.ctx_mut();
         if was_shared_only && delegated {
             ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
         }
-        *ctx.status = format!("已隐藏 {} 列", c2 - c1 + 1);
+        *ctx.status = format!("已隐藏 {total_span} 列");
     } else {
         let (si, layout_clean) = {
             let ctx = host.ctx_mut();
@@ -1204,93 +1155,17 @@ pub(crate) fn set_cols_hidden_undoable(
         };
         let (sel, removed_cols, restored_widths, total, net_synced) = {
             let ctx = host.ctx_mut();
-            let (removed_cols, restored_widths, fallback_w, total) = {
-                let sh = ctx.wb.sheet_mut(si);
-                let fallback_w = if sh.cols.default_size() > 0.0 {
-                    sh.cols.default_size()
-                } else {
-                    sheetcore::layout::DEFAULT_COL_W
-                };
-                let collect_in = |lo: u32, hi: u32, sh: &Sheet| -> (Vec<u32>, Vec<u32>) {
-                    let mut hid = Vec::new();
-                    for &(a, b) in sh.hidden_cols.intervals() {
-                        if b < lo {
-                            continue;
-                        }
-                        if a > hi {
-                            break;
-                        }
-                        hid.extend(a.max(lo)..=b.min(hi));
-                    }
-                    let mut zeros = Vec::new();
-                    for sp in sh.cols.spans() {
-                        if sp.size > 0.0 || sp.end < lo {
-                            continue;
-                        }
-                        if sp.start > hi {
-                            break;
-                        }
-                        zeros.extend(sp.start.max(lo)..=sp.end.min(hi));
-                    }
-                    (hid, zeros)
-                };
-                let (mut hid_cols, mut zero_cols) = collect_in(c1, c2, sh);
-                if hid_cols.is_empty() && zero_cols.is_empty() {
-                    let is_hidden_or_zero = |c: u32| -> bool {
-                        sh.hidden_cols.contains(&c) || sh.cols.size(c) <= 0.0
-                    };
-                    let mut cc = c1;
-                    while cc > 0 && is_hidden_or_zero(cc - 1) {
-                        cc -= 1;
-                    }
-                    if cc < c1 {
-                        let (h, z) = collect_in(cc, c1 - 1, sh);
-                        hid_cols.extend(h);
-                        zero_cols.extend(z);
-                    }
-                    let mut cc2 = c2;
-                    while cc2 < 16_383 && is_hidden_or_zero(cc2 + 1) {
-                        cc2 += 1;
-                    }
-                    if cc2 > c2 {
-                        let (h, z) = collect_in(c2 + 1, cc2, sh);
-                        hid_cols.extend(h);
-                        zero_cols.extend(z);
-                    }
-                }
-                if hid_cols.is_empty() && zero_cols.is_empty() {
-                    *ctx.status = "所选区域没有隐藏列".into();
+            let res = match ctx.wb.unhide_col_intervals(si, &coalesced) {
+                Ok(res) => res,
+                Err(msg) => {
+                    *ctx.status = msg.into();
                     return;
                 }
-                let mut all_unhidden: Vec<u32> = hid_cols
-                    .iter()
-                    .copied()
-                    .chain(zero_cols.iter().copied())
-                    .collect();
-                all_unhidden.sort_unstable();
-                all_unhidden.dedup();
-                for &(lo, hi) in &[(c1, c2)] {
-                    sh.hidden_cols.remove_range(lo, hi);
-                }
-                if hid_cols.iter().any(|&c| c < c1 || c > c2) {
-                    let lo = hid_cols.iter().copied().min().unwrap_or(c1);
-                    let hi = hid_cols.iter().copied().max().unwrap_or(c2);
-                    sh.hidden_cols.remove_range(lo, hi);
-                }
-                let mut restored_widths: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
-                for &c in &all_unhidden {
-                    let cur = sh.cols.size(c);
-                    if cur <= 0.0 {
-                        restored_widths.push((c, Some(cur), Some(fallback_w)));
-                    }
-                }
-                if !restored_widths.is_empty() {
-                    sh.cols
-                        .set_many(restored_widths.iter().map(|&(c, _, _)| (c, fallback_w)));
-                }
-                sh.layout_dirty = true;
-                (hid_cols, restored_widths, fallback_w, all_unhidden.len())
             };
+            let removed_cols = res.removed;
+            let restored_widths = res.restored_sizes;
+            let fallback_w = res.fallback_size;
+            let total = res.total;
             let net_synced = ctx.net.map(|net| {
                 let mut synced = layout_ok_before;
                 if !removed_cols.is_empty() {
@@ -1617,6 +1492,448 @@ pub(crate) fn delete_rows_range(host: &mut impl StructuralOpsHost, r1: u32, r2: 
     }
 }
 
+/// 删除多段不连续行/列区间（支持 Ctrl 多选整行/整列与删除空列）：
+/// - 行轴：保留自动筛选隐藏行，经由 `execute_delete_row_intervals` 走统一原子事务（离线/协作均生效）；
+/// - 列轴：单区间走 `structural(DeleteCols)`，多区间在离线模式走 `TxIntent::DeleteColIntervals` 单步撤销，协作会话安全拒绝不产生半提交。
+pub(crate) fn delete_axis_intervals(
+    host: &mut impl StructuralOpsHost,
+    is_col: bool,
+    raw_intervals: Vec<(u32, u32)>,
+) {
+    if raw_intervals.is_empty() {
+        return;
+    }
+    let limit = if is_col { MAX_COLS } else { MAX_ROWS };
+    let mut intervals: Vec<(u32, u32)> = raw_intervals
+        .into_iter()
+        .filter(|&(a, b)| a <= b && b < limit)
+        .collect();
+    intervals.sort_unstable();
+    let mut coalesced: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+    for (lo, hi) in intervals {
+        if let Some(last) = coalesced.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            coalesced.push((lo, hi));
+        }
+    }
+    if coalesced.is_empty() {
+        return;
+    }
+    if !is_col {
+        let (idx, vis_intervals, had_filter_hidden) = {
+            let ctx = host.ctx_mut();
+            let idx = *ctx.sheet_idx;
+            let sh = ctx.wb.sheet(idx);
+            let mut out = Vec::new();
+            let mut filtered_any = false;
+            for &(lo, hi) in &coalesced {
+                if !sh.hidden_rows.is_empty() && sh.hidden_rows.intersects_range(lo, hi) {
+                    filtered_any = true;
+                    out.extend(visible_row_intervals_in_range(&sh.hidden_rows, lo, hi));
+                } else {
+                    out.push((lo, hi));
+                }
+            }
+            (idx, out, filtered_any)
+        };
+        if vis_intervals.is_empty() {
+            *host.ctx_mut().status = "选区内没有可删除的可见行（筛选隐藏行已保留）".into();
+            return;
+        }
+        if vis_intervals.len() == 1 {
+            let (lo, hi) = vis_intervals[0];
+            structural(
+                host,
+                Structural::DeleteRows {
+                    at: lo,
+                    n: hi - lo + 1,
+                },
+            );
+            return;
+        }
+        if host.ctx_mut().calc.deps_pending {
+            *host.ctx_mut().status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+            return;
+        }
+        if host.prot_denied(ProtOp::DeleteRows, "删除行") {
+            return;
+        }
+        if !host.finish_pending_edit() {
+            return;
+        }
+        {
+            let ctx = host.ctx_mut();
+            if let Err(msg) = sheetcore::room_tx::validate_delete_row_intervals_on_workbook(
+                ctx.wb,
+                idx,
+                &vis_intervals,
+            ) {
+                *ctx.status = msg;
+                return;
+            }
+        }
+        for &(lo, hi) in &vis_intervals {
+            let op = Structural::DeleteRows {
+                at: lo,
+                n: hi - lo + 1,
+            };
+            if let Some((holder, r, c)) = host.structural_lease_conflict(idx, &op) {
+                *host.ctx_mut().status = format!(
+                    "{holder} 正在编辑受影响区域的 {}，请待其完成后再删除行",
+                    cell_name(r, c)
+                );
+                return;
+            }
+        }
+        let total: u32 = vis_intervals.iter().map(|&(lo, hi)| hi - lo + 1).sum();
+        let label = format!("批量删除 {total} 行");
+        let pivots_before = host.ctx_mut().wb.pivots.len();
+        match host.execute_delete_row_intervals(idx, vis_intervals, label.clone()) {
+            Ok(true) => {
+                let ctx = host.ctx_mut();
+                let removed_pivots = pivots_before.saturating_sub(ctx.wb.pivots.len());
+                *ctx.status = if had_filter_hidden {
+                    format!("{label}（已保留筛选隐藏行，可 Ctrl+Z 撤销）")
+                } else {
+                    format!("{label}（可 Ctrl+Z 撤销）")
+                };
+                if removed_pivots > 0 {
+                    ctx.status.push_str(&format!(
+                        "；已移除 {removed_pivots} 个源字段或区域被删除的透视表定义"
+                    ));
+                }
+            }
+            Ok(false) => {}
+            Err(msg) => {
+                *host.ctx_mut().status = msg;
+            }
+        }
+        return;
+    }
+
+    if coalesced.len() == 1 {
+        let (lo, hi) = coalesced[0];
+        structural(
+            host,
+            Structural::DeleteCols {
+                at: lo,
+                n: hi - lo + 1,
+            },
+        );
+        return;
+    }
+    if host.ctx_mut().calc.deps_pending {
+        *host.ctx_mut().status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+        return;
+    }
+    if host.prot_denied(ProtOp::DeleteColumns, "删除列") {
+        return;
+    }
+    if !host.finish_pending_edit() {
+        return;
+    }
+    {
+        let ctx = host.ctx_mut();
+        if ctx.net.is_some() || ctx.collab.room_lost {
+            *ctx.status = "当前协作会话暂不支持一次删除多段不连续列，请分次删除".into();
+            return;
+        }
+        let idx = *ctx.sheet_idx;
+        if let Err(msg) =
+            sheetcore::structural::validate_delete_col_intervals_on_workbook(ctx.wb, idx, &coalesced)
+        {
+            *ctx.status = msg;
+            return;
+        }
+    }
+    let (idx, sel, pivots_before) = {
+        let ctx = host.ctx_mut();
+        (*ctx.sheet_idx, *ctx.sel, ctx.wb.pivots.len())
+    };
+    let total: u32 = coalesced.iter().map(|&(lo, hi)| hi - lo + 1).sum();
+    let label = format!("批量删除 {total} 列");
+    match host.execute_local_tx(
+        TxIntent::from_delete_col_intervals(idx, coalesced),
+        Some(label.clone()),
+        (idx, sel.0, sel.1),
+    ) {
+        Ok((_entry_id, effects)) => {
+            let ctx = host.ctx_mut();
+            let removed_pivots = pivots_before.saturating_sub(ctx.wb.pivots.len());
+            *ctx.status = format!("{label}（可 Ctrl+Z 撤销）");
+            if removed_pivots > 0 {
+                ctx.status.push_str(&format!(
+                    "；已移除 {removed_pivots} 个源字段或区域被删除的透视表定义"
+                ));
+            }
+            if effects.detached_sources {
+                ctx.status
+                    .push_str("；部分数据源的绑定区域已失效，请重新选择区域并导入");
+            }
+        }
+        Err(TxError::NoOp) => {}
+        Err(err) => {
+            *host.ctx_mut().status = err.message().into();
+        }
+    }
+}
+
+/// 执行批量多位置插行/插列（离线走 `TxIntent::from_multi_insert` 单步撤销，协作会话安全拒绝）。
+fn execute_multi_insert_axis(
+    host: &mut impl StructuralOpsHost,
+    is_col: bool,
+    positions: Vec<u32>,
+    label: String,
+) {
+    if positions.is_empty() {
+        return;
+    }
+    if host.ctx_mut().calc.deps_pending {
+        *host.ctx_mut().status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+        return;
+    }
+    let (perm, perm_lbl) = if is_col {
+        (ProtOp::InsertColumns, "插入列")
+    } else {
+        (ProtOp::InsertRows, "插入行")
+    };
+    if host.prot_denied(perm, perm_lbl) {
+        return;
+    }
+    if !host.finish_pending_edit() {
+        return;
+    }
+    let (idx, sel, in_room) = {
+        let ctx = host.ctx_mut();
+        (*ctx.sheet_idx, *ctx.sel, ctx.net.is_some() || ctx.collab.room_lost)
+    };
+    if in_room {
+        *host.ctx_mut().status =
+            "当前协作会话暂不支持一次在多处同时插入行列，请分次操作或先在本地编辑".into();
+        return;
+    }
+    let axis = if is_col {
+        sheetcore::refs::Axis::Col
+    } else {
+        sheetcore::refs::Axis::Row
+    };
+    let intent = TxIntent::from_multi_insert(idx, axis, positions);
+    {
+        let ctx = host.ctx_mut();
+        if let Err(err) = sheetcore::tx::WorkbookTx::preflight(ctx.wb, &intent) {
+            *ctx.status = err.message().into();
+            return;
+        }
+    }
+    match host.execute_local_tx(intent, Some(label.clone()), (idx, sel.0, sel.1)) {
+        Ok((_entry_id, effects)) => {
+            let ctx = host.ctx_mut();
+            *ctx.status = format!("{label}（可 Ctrl+Z 撤销）");
+            if effects.detached_sources {
+                ctx.status
+                    .push_str("；部分数据源的绑定区域已失效，请重新选择区域并导入");
+            }
+        }
+        Err(TxError::NoOp) => {}
+        Err(err) => {
+            *host.ctx_mut().status = err.message().into();
+        }
+    }
+}
+
+/// 在多选区（含 Ctrl 不连续多选）的每个区间上方/下方（或左侧/右侧）批量插入行或列。
+pub(crate) fn insert_axis_multi(
+    host: &mut impl StructuralOpsHost,
+    is_col: bool,
+    after: bool,
+    count: Option<u32>,
+) {
+    let rects = host.sel_rects();
+    let intervals = crate::ctx_menu_ops::selected_axis_intervals(&rects, is_col);
+    if intervals.is_empty() {
+        return;
+    }
+    let limit = if is_col { MAX_COLS } else { MAX_ROWS };
+    let cap: usize = if is_col { 16_000 } else { 50_000 };
+    if intervals.len() == 1 {
+        let (lo, hi) = intervals[0];
+        let n = count.unwrap_or(hi - lo + 1).clamp(1, limit);
+        let at = if after {
+            let Some(next) = hi.checked_add(1).filter(|&v| v < limit) else {
+                *host.ctx_mut().status = if is_col {
+                    "已到达工作表右侧边界，无法在右侧插入列".into()
+                } else {
+                    "已到达工作表底部边界，无法在下方插入行".into()
+                };
+                return;
+            };
+            next
+        } else {
+            lo
+        };
+        let op = if is_col {
+            Structural::InsertCols { at, n }
+        } else {
+            Structural::InsertRows { at, n }
+        };
+        structural(host, op);
+        return;
+    }
+    let mut positions = Vec::new();
+    for &(lo, hi) in &intervals {
+        let n = count.unwrap_or(hi - lo + 1).max(1) as usize;
+        if positions.len().saturating_add(n) > cap {
+            *host.ctx_mut().status = if is_col {
+                "单次多选插入列数超出上限（16,000 列），请缩小范围".into()
+            } else {
+                "单次多选插入行数超出上限（50,000 行），请缩小范围".into()
+            };
+            return;
+        }
+        let at = if after {
+            let Some(next) = hi.checked_add(1).filter(|&v| v < limit) else {
+                *host.ctx_mut().status = if is_col {
+                    "所选列包含末列，无法在右侧插入列".into()
+                } else {
+                    "所选行包含末行，无法在下方插入行".into()
+                };
+                return;
+            };
+            next
+        } else {
+            lo
+        };
+        positions.extend(std::iter::repeat_n(at, n));
+    }
+    let total = positions.len();
+    let label = if is_col {
+        if after {
+            format!("在 {} 处右侧共插入 {total} 列", intervals.len())
+        } else {
+            format!("在 {} 处左侧共插入 {total} 列", intervals.len())
+        }
+    } else if after {
+        format!("在 {} 处下方共插入 {total} 行", intervals.len())
+    } else {
+        format!("在 {} 处上方共插入 {total} 行", intervals.len())
+    };
+    execute_multi_insert_axis(host, is_col, positions, label);
+}
+
+/// 隔行插入空行 / 隔列插入空列：在相邻选中行（或列）之间各插入 1 条空白行（或列）；
+/// 若全部为 Ctrl 离散单行/单列，则在每条选中行下方（或选中列右侧）各插入 1 条。
+pub(crate) fn insert_interleaved_axis(host: &mut impl StructuralOpsHost, is_col: bool) {
+    let rects = host.sel_rects();
+    let intervals = crate::ctx_menu_ops::selected_axis_intervals(&rects, is_col);
+    let limit = if is_col { MAX_COLS } else { MAX_ROWS };
+    let cap: u64 = if is_col { 16_000 } else { 50_000 };
+    let total_sel: u64 = intervals
+        .iter()
+        .map(|&(lo, hi)| u64::from(hi - lo) + 1)
+        .sum();
+    if total_sel < 2 {
+        *host.ctx_mut().status = if is_col {
+            "请先选中至少 2 列再执行隔列插入".into()
+        } else {
+            "请先选中至少 2 行再执行隔行插入".into()
+        };
+        return;
+    }
+    if total_sel > cap {
+        *host.ctx_mut().status = if is_col {
+            "隔列插入范围过大（上限 16,000 列），请缩小选区".into()
+        } else {
+            "隔行插入范围过大（上限 50,000 行），请缩小选区".into()
+        };
+        return;
+    }
+    let has_multi_span = intervals.iter().any(|&(lo, hi)| hi > lo);
+    let mut positions = Vec::new();
+    if has_multi_span {
+        for &(lo, hi) in &intervals {
+            for pos in (lo + 1)..=hi {
+                positions.push(pos);
+            }
+        }
+    } else {
+        for &(lo, _) in &intervals {
+            if let Some(next) = lo.checked_add(1).filter(|&v| v < limit) {
+                positions.push(next);
+            }
+        }
+    }
+    if positions.is_empty() {
+        return;
+    }
+    let label = if is_col {
+        format!("隔列插入 {} 个空列", positions.len())
+    } else {
+        format!("隔行插入 {} 个空行", positions.len())
+    };
+    execute_multi_insert_axis(host, is_col, positions, label);
+}
+
+/// 冻结至指定行（含该行）或指定列（含该列），保留另一轴已有冻结设置，与拆分互斥。
+pub(crate) fn freeze_to_axis(host: &mut impl StructuralOpsHost, is_col: bool, idx: u32) {
+    let limit = if is_col { MAX_COLS } else { MAX_ROWS };
+    let Some(target) = idx.checked_add(1).filter(|&v| v < limit) else {
+        *host.ctx_mut().status = if is_col {
+            "无法冻结至最后一列".into()
+        } else {
+            "无法冻结至最后一行".into()
+        };
+        return;
+    };
+    let (si, new_freeze, label, status) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let cur = ctx.wb.sheet(si).freeze;
+        let new_freeze = match (is_col, cur) {
+            (false, Some((_, fc))) => Some((target, fc)),
+            (false, None) => Some((target, 0)),
+            (true, Some((fr, _))) => Some((fr, target)),
+            (true, None) => Some((0, target)),
+        };
+        let label = if is_col {
+            format!("冻结至 {} 列", col_label(idx))
+        } else {
+            format!("冻结至第 {target} 行")
+        };
+        let status = if is_col {
+            format!("已冻结至 {} 列（共冻结左侧 {} 列）", col_label(idx), target)
+        } else {
+            format!("已冻结至第 {target} 行（共冻结上方 {target} 行）")
+        };
+        (si, new_freeze, label, status)
+    };
+    if host
+        .commit_peer_eq_meta(si, &label, SheetMetaKind::Freeze(new_freeze))
+        .is_ok()
+    {
+        let ctx = host.ctx_mut();
+        ctx.view.split_panes = None;
+        ctx.view.split_scroll = Vec2::ZERO;
+        *ctx.status = status;
+    }
+}
+
+/// 取消冻结窗格（同步协作与撤销）。
+pub(crate) fn unfreeze_panes(host: &mut impl StructuralOpsHost) {
+    let si = *host.ctx_mut().sheet_idx;
+    if host
+        .commit_peer_eq_meta(si, "取消冻结窗格", SheetMetaKind::Freeze(None))
+        .is_ok()
+    {
+        let ctx = host.ctx_mut();
+        ctx.view.split_panes = None;
+        ctx.view.split_scroll = Vec2::ZERO;
+        *ctx.status = "已取消冻结窗格".into();
+    }
+}
+
 /// 整行/整列拖拽移动（统一走结构快照、全簿重算与渲染/验证缓存失效）。
 pub(crate) fn move_axis_headers(
     host: &mut impl StructuralOpsHost,
@@ -1933,7 +2250,10 @@ pub(crate) fn group_cols(host: &mut impl StructuralOpsHost) {
     if host.edit_blocked() {
         return;
     }
-    let (_r1, c1, _r2, c2) = host.sel_rect();
+    let intervals = crate::ctx_menu_ops::selected_axis_intervals(&host.sel_rects(), true);
+    if intervals.is_empty() {
+        return;
+    }
     let (si, before, after) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
@@ -1941,9 +2261,11 @@ pub(crate) fn group_cols(host: &mut impl StructuralOpsHost) {
             return;
         };
         let mut cols: HashMap<u32, u8> = before.col_levels.iter().copied().collect();
-        for c in c1..=c2 {
-            let next = cols.get(&c).copied().unwrap_or(0).saturating_add(1).min(7);
-            cols.insert(c, next);
+        for &(c1, c2) in &intervals {
+            for c in c1..=c2 {
+                let next = cols.get(&c).copied().unwrap_or(0).saturating_add(1).min(7);
+                cols.insert(c, next);
+            }
         }
         let mut after = before.clone();
         after.col_levels = cols.into_iter().collect();
@@ -1960,7 +2282,13 @@ pub(crate) fn group_cols(host: &mut impl StructuralOpsHost) {
         )
         .is_ok()
     {
-        *host.ctx_mut().status = format!("已组合 {}~{} 列", col_label(c1), col_label(c2));
+        let (first, last) = (intervals[0].0, intervals.last().unwrap().1);
+        *host.ctx_mut().status = if intervals.len() == 1 {
+            format!("已组合 {}~{} 列", col_label(first), col_label(last))
+        } else {
+            let total: u32 = intervals.iter().map(|&(a, b)| b - a + 1).sum();
+            format!("已组合 {} 处共 {total} 列", intervals.len())
+        };
     }
 }
 
@@ -1968,7 +2296,10 @@ pub(crate) fn ungroup_cols(host: &mut impl StructuralOpsHost) {
     if host.edit_blocked() {
         return;
     }
-    let (_r1, c1, _r2, c2) = host.sel_rect();
+    let intervals = crate::ctx_menu_ops::selected_axis_intervals(&host.sel_rects(), true);
+    if intervals.is_empty() {
+        return;
+    }
     let (si, before, after) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
@@ -1978,7 +2309,8 @@ pub(crate) fn ungroup_cols(host: &mut impl StructuralOpsHost) {
         let mut after = before.clone();
         if !after.col_levels.is_empty() {
             after.col_levels.retain_mut(|(c, lv)| {
-                if *c >= c1 && *c <= c2 {
+                let pos = intervals.partition_point(|&(_, hi)| hi < *c);
+                if intervals.get(pos).is_some_and(|&(lo, hi)| *c >= lo && *c <= hi) {
                     if *lv <= 1 {
                         return false;
                     }
@@ -2000,17 +2332,27 @@ pub(crate) fn ungroup_cols(host: &mut impl StructuralOpsHost) {
         )
         .is_ok()
     {
-        *host.ctx_mut().status = format!("已取消组合 {}~{} 列", col_label(c1), col_label(c2));
+        let (first, last) = (intervals[0].0, intervals.last().unwrap().1);
+        *host.ctx_mut().status = if intervals.len() == 1 {
+            format!("已取消组合 {}~{} 列", col_label(first), col_label(last))
+        } else {
+            let total: u32 = intervals.iter().map(|&(a, b)| b - a + 1).sum();
+            format!("已取消组合 {} 处共 {total} 列", intervals.len())
+        };
     }
 }
 
-/// 组合：把选区整体升一级（Excel 的「组合」）
+/// 组合：把选区（含 Ctrl 不连续多选）整体升一级（Excel / WPS「组合」）
 pub(crate) fn group_rows(host: &mut impl StructuralOpsHost) {
     if host.edit_blocked() {
         return;
     }
-    let (r1, _c1, r2, _c2) = host.sel_rect();
-    if r2 - r1 >= 100_000 {
+    let intervals = crate::ctx_menu_ops::selected_axis_intervals(&host.sel_rects(), false);
+    if intervals.is_empty() {
+        return;
+    }
+    let total: u64 = intervals.iter().map(|&(a, b)| u64::from(b - a) + 1).sum();
+    if total > 100_000 {
         *host.ctx_mut().status = "单次组合行数上限为 10 万行，请缩小选区范围".into();
         return;
     }
@@ -2021,9 +2363,11 @@ pub(crate) fn group_rows(host: &mut impl StructuralOpsHost) {
             return;
         };
         let mut rows: HashMap<u32, u8> = before.row_levels.iter().copied().collect();
-        for r in r1..=r2 {
-            let next = rows.get(&r).copied().unwrap_or(0).saturating_add(1).min(7);
-            rows.insert(r, next);
+        for &(r1, r2) in &intervals {
+            for r in r1..=r2 {
+                let next = rows.get(&r).copied().unwrap_or(0).saturating_add(1).min(7);
+                rows.insert(r, next);
+            }
         }
         if rows.len() > 100_000 {
             *ctx.status = "工作表分级行数上限为 10 万行，请缩小选区范围".into();
@@ -2044,16 +2388,24 @@ pub(crate) fn group_rows(host: &mut impl StructuralOpsHost) {
         )
         .is_ok()
     {
-        *host.ctx_mut().status = format!("已组合第 {}~{} 行", r1 + 1, r2 + 1);
+        let (first, last) = (intervals[0].0, intervals.last().unwrap().1);
+        *host.ctx_mut().status = if intervals.len() == 1 {
+            format!("已组合第 {}~{} 行", first + 1, last + 1)
+        } else {
+            format!("已组合 {} 处共 {total} 行", intervals.len())
+        };
     }
 }
 
-/// 取消组合：选区降一级，级别归零就从表里删掉
+/// 取消组合：选区（含 Ctrl 不连续多选）降一级，级别归零就从表里删掉
 pub(crate) fn ungroup_rows(host: &mut impl StructuralOpsHost) {
     if host.edit_blocked() {
         return;
     }
-    let (r1, _c1, r2, _c2) = host.sel_rect();
+    let intervals = crate::ctx_menu_ops::selected_axis_intervals(&host.sel_rects(), false);
+    if intervals.is_empty() {
+        return;
+    }
     let (si, before, after) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
@@ -2062,10 +2414,11 @@ pub(crate) fn ungroup_rows(host: &mut impl StructuralOpsHost) {
         };
         let mut after = before.clone();
         if !after.row_levels.is_empty() {
-            // `before.row_levels` 已去重排序且上限 <= 100_000，仅遍历现有分组集合 O(|row_levels|)
+            // `before.row_levels` 已去重排序且上限 <= 100_000，仅遍历现有分组集合 O(|row_levels| * log(K))
             // （空表 O(1)），避免 Ctrl+A / 整列选区循环 104 万次。
             after.row_levels.retain_mut(|(r, lv)| {
-                if *r >= r1 && *r <= r2 {
+                let pos = intervals.partition_point(|&(_, hi)| hi < *r);
+                if intervals.get(pos).is_some_and(|&(lo, hi)| *r >= lo && *r <= hi) {
                     if *lv <= 1 {
                         return false;
                     }
@@ -2087,7 +2440,13 @@ pub(crate) fn ungroup_rows(host: &mut impl StructuralOpsHost) {
         )
         .is_ok()
     {
-        *host.ctx_mut().status = format!("已取消组合第 {}~{} 行", r1 + 1, r2 + 1);
+        let (first, last) = (intervals[0].0, intervals.last().unwrap().1);
+        *host.ctx_mut().status = if intervals.len() == 1 {
+            format!("已取消组合第 {}~{} 行", first + 1, last + 1)
+        } else {
+            let total: u64 = intervals.iter().map(|&(a, b)| u64::from(b - a) + 1).sum();
+            format!("已取消组合 {} 处共 {total} 行", intervals.len())
+        };
     }
 }
 

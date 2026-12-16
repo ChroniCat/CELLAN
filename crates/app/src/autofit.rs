@@ -1022,17 +1022,23 @@ impl SheetApp {
                             st.font.as_str()
                         };
                         for run in runs {
+                            let plain = run.is_plain();
+                            let eff_va = if plain { st.vert_align } else { run.vert_align };
                             let base_rsz =
                                 (run.size.unwrap_or(font_size) * 4.0 / 3.0).max(5.0);
-                            let rsz = if run.vert_align != 0 {
+                            let rsz = if eff_va != 0 {
                                 (base_rsz * 0.70).max(5.0)
                             } else {
                                 base_rsz
                             };
                             max_run_px = max_run_px.max(rsz);
-                            let run_name = run.font.as_deref().unwrap_or(base_fname);
-                            let rb = run.bold || st.bold;
-                            let ri = run.italic || st.italic;
+                            let run_name = run
+                                .font
+                                .as_deref()
+                                .filter(|f| !f.is_empty())
+                                .unwrap_or(base_fname);
+                            let rb = if plain { st.bold } else { run.bold };
+                            let ri = if plain { st.italic } else { run.italic };
                             let (rfam, rfsz, _) = if rb {
                                 bold_font(run_name, rsz)
                             } else {
@@ -1045,7 +1051,7 @@ impl SheetApp {
                                     font_id: egui::FontId::new(rfsz, rfam),
                                     color: egui::Color32::BLACK,
                                     italics: ri,
-                                    valign: match run.vert_align {
+                                    valign: match eff_va {
                                         1 => egui::Align::TOP,
                                         2 => egui::Align::BOTTOM,
                                         _ => egui::Align::Center,

@@ -5930,6 +5930,29 @@ fn permute_grid<T: Clone>(
     }
 }
 
+fn axis_watermark_tail_overflows(
+    m: &BTreeMap<u32, (Option<sheetcore::style::CellStyle>, u64)>,
+    at: u32,
+    n: u32,
+    first: u32,
+    last_idx: u32,
+) -> bool {
+    for (&pos, (st_opt, _)) in m.range(first..=last_idx) {
+        let Some(before_st) = st_opt.as_ref() else {
+            continue;
+        };
+        let pre_st = pos
+            .checked_sub(n)
+            .filter(|&src| src >= at)
+            .and_then(|src| m.get(&src))
+            .and_then(|(s, _)| s.as_ref());
+        if pre_st != Some(before_st) {
+            return true;
+        }
+    }
+    false
+}
+
 fn host_structural_tail_overflow(
     baseline: &SharedBaseline,
     state: &SharedGrid<Op>,
@@ -5958,65 +5981,140 @@ fn host_structural_tail_overflow(
     let first = at.max(limit - n);
     let last_row = MAX_ROWS - 1;
     let last_col = MAX_COLS - 1;
+    let rect = if is_row {
+        (first, 0, last_row, last_col)
+    } else {
+        (0, first, last_row, last_col)
+    };
 
-    // 1. Live ops grid
-    let state_guard = lock_unpoison(state);
-    if is_row {
-        if state_guard
-            .range((sheet, first, 0)..=(sheet, last_row, last_col))
-            .any(|(_, op)| !matches!(op.value, ValueWire::Empty) || op.formula.is_some())
+    // 1. Live ops grid + 2a. Baseline workbook cells (respecting live blank overwrites)
+    let base_opt = {
+        let state_guard = lock_unpoison(state);
+        if is_row {
+            if state_guard
+                .range((sheet, first, 0)..=(sheet, last_row, last_col))
+                .any(|(_, op)| !matches!(op.value, ValueWire::Empty) || op.formula.is_some())
+            {
+                return overflow();
+            }
+        } else if state_guard
+            .range((sheet, 0, 0)..=(sheet, last_row, last_col))
+            .any(|(&(_, _, c), op)| {
+                c >= first && (!matches!(op.value, ValueWire::Empty) || op.formula.is_some())
+            })
         {
             return overflow();
         }
-    } else if state_guard
-        .range((sheet, 0, 0)..=(sheet, last_row, last_col))
-        .any(|(&(_, _, c), op)| {
-            c >= first && (!matches!(op.value, ValueWire::Empty) || op.formula.is_some())
+
+        let base_arc = lock_unpoison(baseline).clone();
+        if let Some(base) = base_arc.as_ref()
+            && sheet < base.sheet_count()
+        {
+            let cell_overflow = base.any_cell_in_rect(sheet, rect, |row, col, cell| {
+                if cell.is_blank() {
+                    return false;
+                }
+                let cleared = state_guard
+                    .get(&(sheet, row, col))
+                    .is_some_and(|op| matches!(op.value, ValueWire::Empty) && op.formula.is_none());
+                !cleared
+            });
+            if cell_overflow {
+                return overflow();
+            }
+        }
+        base_arc
+    };
+
+    // 2b & 3 & 6. Snapshot styles & axis styles (zero nested locks) and reject ONLY
+    // tail styles that actually differ from the pre-image style shifting into their slot.
+    let styles_snap = lock_unpoison(styles).clone();
+    let (axis_rows_map, axis_cols_map) = {
+        let wm_guard = lock_unpoison(wm);
+        (
+            Arc::clone(&wm_guard.axis_rows),
+            Arc::clone(&wm_guard.axis_cols),
+        )
+    };
+    let default_style = base_opt
+        .as_ref()
+        .map(|b| b.default_style().clone())
+        .unwrap_or_default();
+    let effective_style = |r: u32, c: u32| -> sheetcore::style::CellStyle {
+        if let Some(st) = styles_snap.get(&(sheet, r, c)) {
+            return st.as_ref().clone();
+        }
+        if let Some(st) = base_opt.as_ref().and_then(|b| b.cell_style(sheet, r, c)) {
+            return st;
+        }
+        if let Some(st) = axis_rows_map
+            .get(&sheet)
+            .and_then(|m| m.get(&r))
+            .and_then(|(s, _)| s.as_ref())
+        {
+            return st.clone();
+        }
+        if let Some(st) = axis_cols_map
+            .get(&sheet)
+            .and_then(|m| m.get(&c))
+            .and_then(|(s, _)| s.as_ref())
+        {
+            return st.clone();
+        }
+        default_style.clone()
+    };
+    let tail_cell_style_overflows = |r: u32, c: u32, before_st: &sheetcore::style::CellStyle| -> bool {
+        let pos = if is_row { r } else { c };
+        let pre = pos.checked_sub(n).filter(|&src| src >= at);
+        let after_st = match pre {
+            Some(src) => {
+                if is_row {
+                    effective_style(src, c)
+                } else {
+                    effective_style(r, src)
+                }
+            }
+            None => {
+                if is_row {
+                    axis_cols_map
+                        .get(&sheet)
+                        .and_then(|m| m.get(&c))
+                        .and_then(|(s, _)| s.as_ref())
+                        .cloned()
+                        .unwrap_or_else(|| default_style.clone())
+                } else {
+                    axis_rows_map
+                        .get(&sheet)
+                        .and_then(|m| m.get(&r))
+                        .and_then(|(s, _)| s.as_ref())
+                        .cloned()
+                        .unwrap_or_else(|| default_style.clone())
+                }
+            }
+        };
+        before_st != &after_st
+    };
+
+    if let Some(base) = base_opt.as_ref()
+        && sheet < base.sheet_count()
+        && base.any_style_in_rect(sheet, rect, |r, c, st| {
+            styles_snap.get(&(sheet, r, c)).is_none() && tail_cell_style_overflows(r, c, st)
         })
     {
         return overflow();
     }
 
-    // 2. Baseline workbook cells & explicit styles (respecting live blank overwrites)
-    if let Some(base) = lock_unpoison(baseline).as_ref()
-        && sheet < base.sheet_count()
-    {
-        let rect = if is_row {
-            (first, 0, last_row, last_col)
-        } else {
-            (0, first, last_row, last_col)
-        };
-        let cell_overflow = base.any_cell_in_rect(sheet, rect, |row, col, cell| {
-            if cell.is_blank() {
-                return false;
-            }
-            let cleared = state_guard
-                .get(&(sheet, row, col))
-                .is_some_and(|op| matches!(op.value, ValueWire::Empty) && op.formula.is_none());
-            !cleared
-        });
-        if cell_overflow || base.has_any_style_in_rect(sheet, rect) {
-            return overflow();
-        }
-    }
-    drop(state_guard);
-
-    // 3. Live explicit cell styles
-    {
-        let styles_guard = lock_unpoison(styles);
-        let style_hit = if is_row {
-            styles_guard
-                .range((sheet, first, 0)..=(sheet, last_row, last_col))
-                .next()
-                .is_some()
-        } else {
-            styles_guard
-                .range((sheet, 0, 0)..=(sheet, last_row, last_col))
-                .any(|(&(_, _, c), _)| c >= first)
-        };
-        if style_hit {
-            return overflow();
-        }
+    let live_style_hit = if is_row {
+        styles_snap
+            .range((sheet, first, 0)..=(sheet, last_row, last_col))
+            .any(|(&(_, r, c), st)| tail_cell_style_overflows(r, c, st))
+    } else {
+        styles_snap
+            .range((sheet, 0, 0)..=(sheet, last_row, last_col))
+            .any(|(&(_, r, c), st)| c >= first && tail_cell_style_overflows(r, c, st))
+    };
+    if live_style_hit {
+        return overflow();
     }
 
     // 4. Active merges
@@ -6048,20 +6146,17 @@ fn host_structural_tail_overflow(
     }
 
     // 6. Axis default styles tracked in HostWatermark
-    {
-        let wm_guard = lock_unpoison(wm);
-        let axis_hit = if is_row {
-            wm_guard.axis_rows.get(&sheet).is_some_and(|m| {
-                m.range(first..).any(|(_, (st, _))| st.is_some())
-            })
-        } else {
-            wm_guard.axis_cols.get(&sheet).is_some_and(|m| {
-                m.range(first..).any(|(_, (st, _))| st.is_some())
-            })
-        };
-        if axis_hit {
-            return overflow();
-        }
+    let axis_hit = if is_row {
+        axis_rows_map
+            .get(&sheet)
+            .is_some_and(|m| axis_watermark_tail_overflows(m, at, n, first, last_row))
+    } else {
+        axis_cols_map
+            .get(&sheet)
+            .is_some_and(|m| axis_watermark_tail_overflows(m, at, n, first, last_col))
+    };
+    if axis_hit {
+        return overflow();
     }
 
     None
@@ -21612,6 +21707,59 @@ mod integrity_tests {
             )
             .is_some()
         );
+
+        // Uniform trailing axis_cols (e.g. 16..=MAX_COLS-1) & uniform tail explicit style must NOT
+        // trigger false Overflow on legacy host check, while isolated tail styles STILL reject!
+        {
+            let mut trail_style = sheetcore::style::CellStyle::default();
+            trail_style.bold = true;
+            let mut iso_style = sheetcore::style::CellStyle::default();
+            iso_style.italic = true;
+            {
+                let mut wm = lock_unpoison(host.host_watermark.as_ref().unwrap());
+                let cols_map = Arc::make_mut(&mut wm.axis_cols).entry(0).or_default();
+                for c in 16..sheetcore::sync::MAX_COLS {
+                    cols_map.insert(c, (Some(trail_style.clone()), 1));
+                }
+            }
+            assert!(
+                host_structural_tail_overflow(
+                    host.host_baseline.as_ref().unwrap(),
+                    host.state.as_ref().unwrap(),
+                    host.host_styles.as_ref().unwrap(),
+                    host.delta_merges.as_ref().unwrap(),
+                    host.host_threads.as_ref().unwrap(),
+                    host.host_watermark.as_ref().unwrap(),
+                    0,
+                    &S::InsertCols { at: 2, n: 1 },
+                )
+                .is_none(),
+                "uniform trailing axis_cols 16..=16383 must allow InsertCols"
+            );
+            // Put distinct italic style ONLY on the last column XFD -> must reject!
+            {
+                let mut wm = lock_unpoison(host.host_watermark.as_ref().unwrap());
+                let cols_map = Arc::make_mut(&mut wm.axis_cols).entry(0).or_default();
+                cols_map.insert(sheetcore::sync::MAX_COLS - 1, (Some(iso_style), 2));
+            }
+            assert!(
+                host_structural_tail_overflow(
+                    host.host_baseline.as_ref().unwrap(),
+                    host.state.as_ref().unwrap(),
+                    host.host_styles.as_ref().unwrap(),
+                    host.delta_merges.as_ref().unwrap(),
+                    host.host_threads.as_ref().unwrap(),
+                    host.host_watermark.as_ref().unwrap(),
+                    0,
+                    &S::InsertCols { at: 2, n: 1 },
+                )
+                .is_some(),
+                "distinct tail axis_cols at XFD must still reject InsertCols"
+            );
+            // Restore clean watermark before snapshot stream checks below.
+            Arc::make_mut(&mut lock_unpoison(host.host_watermark.as_ref().unwrap()).axis_cols)
+                .remove(&0);
+        }
 
         // Streamed snapshot (styles + ops) from lazy baseline must match materialized baseline 100%!
         let mut materialized = (*base_arc).clone();

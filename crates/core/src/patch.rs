@@ -3780,13 +3780,30 @@ pub fn shift_pivot_caches(
                             row_filter: None,
                             col_filter: None,
                         };
+                        let max_idx = if *axis == 0 {
+                            crate::sync::MAX_ROWS - 1
+                        } else {
+                            crate::sync::MAX_COLS - 1
+                        };
+                        let map_axis = |lo: u32, hi: u32| -> Option<(u32, u32)> {
+                            let (lo, hi) = (lo.min(hi), lo.max(hi));
+                            if lo == 0 && hi == max_idx {
+                                return Some((0, max_idx));
+                            }
+                            if !*delete && hi == max_idx {
+                                let mapped_lo = sh.map_bounded(lo)?;
+                                return Some((mapped_lo, max_idx));
+                            }
+                            let (x, y) = sh.map_range(lo, hi)?;
+                            (x <= max_idx).then_some((x, y.min(max_idx)))
+                        };
                         let (nr1, nc1, nr2, nc2) = if *axis == 0 {
-                            match sh.map_range(r1, r2) {
+                            match map_axis(r1, r2) {
                                 Some((x, y)) => (x, c1, y, c2),
                                 None => continue,
                             }
                         } else {
-                            match sh.map_range(c1, c2) {
+                            match map_axis(c1, c2) {
                                 Some((x, y)) => (r1, x, r2, y),
                                 None => continue,
                             }

@@ -8611,6 +8611,7 @@ pub struct StructureSnapshot {
     sources: Vec<crate::external::Source>,
     reference_uses: structure_refs::Uses,
     foreign: Vec<ForeignReferences>,
+    extra_sheets: Vec<(usize, Sheet)>,
     names: Vec<(String, Option<usize>, String)>,
     pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
     biff8_row_ops: Vec<crate::model::BiffRowOp>,
@@ -8678,6 +8679,7 @@ fn snapshot_with_mapping(wb: &Workbook, sheet: usize, shift: crate::refs::Shift,
         sources: wb.sources.clone(),
         reference_uses,
         foreign,
+        extra_sheets: Vec::new(),
         names: wb.names.clone(),
         pivot_shifts: wb.pivot_shifts.clone(),
         biff8_row_ops: wb.biff8_row_ops.clone(),
@@ -8688,6 +8690,19 @@ fn snapshot_with_mapping(wb: &Workbook, sheet: usize, shift: crate::refs::Shift,
 }
 
 impl StructureSnapshot {
+    /// Snapshot an additional full sheet modified atomically by this structural edit
+    /// (e.g. clearing source rows/columns on another sheet during cross-sheet cut-insert).
+    pub fn include_extra_sheet(&mut self, wb: &Workbook, sheet_idx: usize) {
+        if sheet_idx == self.sheet
+            || self.extra_sheets.iter().any(|(i, _)| *i == sheet_idx)
+        {
+            return;
+        }
+        if let Some(sh) = wb.sheets.get(sheet_idx) {
+            self.extra_sheets.push((sheet_idx, sh.clone()));
+        }
+    }
+
     /// A subsequent cut can update foreign chart and formula references outside the inserted axis.
     pub fn include_foreign_move_changes(&mut self, original: &Workbook, updated: &Workbook) {
         for (index, (old, new)) in original.sheets.iter().zip(&updated.sheets).enumerate() {
@@ -8727,7 +8742,15 @@ impl StructureSnapshot {
     }
 
     pub(crate) fn foreign_sheets(&self) -> Vec<usize> {
-        self.foreign.iter().map(|scope| scope.sheet).collect()
+        let mut out: Vec<usize> = self
+            .foreign
+            .iter()
+            .map(|scope| scope.sheet)
+            .chain(self.extra_sheets.iter().map(|(si, _)| *si))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// Cell deltas already cover values, formulas and styles. A partial shift
@@ -8826,6 +8849,11 @@ impl StructureSnapshot {
                     hyperlinks: scope.hyperlinks.as_ref().map(|_| sheet.hyperlinks.clone()),
                 }
             }).collect(),
+            extra_sheets: self
+                .extra_sheets
+                .iter()
+                .filter_map(|(si, _)| wb.sheets.get(*si).map(|sh| (*si, sh.clone())))
+                .collect(),
             names: wb.names.clone(),
             pivot_shifts: wb.pivot_shifts.clone(),
             biff8_row_ops: wb.biff8_row_ops.clone(),
@@ -8965,6 +8993,11 @@ impl StructureSnapshot {
                     && expected.charts.as_ref().is_none_or(|ch| chart_refs_match(&sheet.charts, ch, false))
                     && expected.sparklines.as_ref().is_none_or(|sp| &sheet.sparklines == sp)
                     && expected.hyperlinks.as_ref().is_none_or(|hl| &sheet.hyperlinks == hl)
+            })
+            && self.extra_sheets.iter().all(|(si, expected_sh)| {
+                wb.sheets.get(*si).is_some_and(|live| {
+                    target_matches(live, expected_sh) && sheet_inputs_match(live, expected_sh)
+                })
             })
             && {
                 // The before snapshot of a subtotal used the earliest possible
@@ -9343,6 +9376,46 @@ fn restore_structure(
     target.charts_dirty = true;
     target.sparklines_dirty = true;
     wb.sheets[snap.sheet] = target;
+    for (extra_si, extra_snap) in &snap.extra_sheets {
+        let Some(live_extra) = wb.sheets.get(*extra_si) else {
+            continue;
+        };
+        let mut restored = extra_snap.clone();
+        restored.identity = live_extra.identity;
+        restored.audit_sheet_idx = live_extra.audit_sheet_idx;
+        restored.source_part = live_extra.source_part.clone();
+        restored.source_needs_dom_repair = live_extra.source_needs_dom_repair;
+        restored.saved_cells.clone_from(&live_extra.saved_cells);
+        restored.source_cells.clone_from(&live_extra.source_cells);
+        restored.deleted_charts.clone_from(&live_extra.deleted_charts);
+        restored.zoom_scale = live_extra.zoom_scale;
+        restored.show_gridlines = live_extra.show_gridlines;
+        restored.show_headings = live_extra.show_headings;
+        restored.view_dirty = live_extra.view_dirty;
+        let mut extra_cleared = std::mem::take(&mut restored.cleared);
+        extra_cleared.union_from(&live_extra.cleared);
+        live_extra
+            .cells()
+            .diff_both_sides(restored.cells(), *extra_si, &mut extra_cleared, &mut touched);
+        restored.cleared = extra_cleared;
+        restored.style_edits.union_from(&live_extra.style_edits);
+        let mut extra_style_diff = crate::model::CellJournal::default();
+        live_extra
+            .styles
+            .diff_into_journal(&restored.styles, &mut extra_style_diff);
+        restored.style_edits.union_from(&extra_style_diff);
+        restored.loading = false;
+        restored.edited = true;
+        restored.row_styles_dirty |=
+            live_extra.row_styles_dirty || restored.row_styles != live_extra.row_styles;
+        restored.col_styles_dirty |=
+            live_extra.col_styles_dirty || restored.col_styles != live_extra.col_styles;
+        restored.styles_dirty = !restored.style_edits.is_empty()
+            || restored.row_styles_dirty
+            || restored.col_styles_dirty;
+        restored.merges_dirty |= live_extra.merges_dirty || restored.merges != live_extra.merges;
+        wb.sheets[*extra_si] = restored;
+    }
     for foreign in &snap.foreign {
         let Some(sheet) = wb.sheets.get_mut(foreign.sheet) else { continue };
         for (key, cell, declared_dynamic) in &foreign.cells {
