@@ -1,6 +1,7 @@
-/// Image edits use the conditional paste queue. Sheet edits are sent directly
+/// Images and reorders use the conditional paste queue. Sheet edits are sent directly
 /// and only acquire a history entry when the local replica applies the host echo.
 pub(in crate::ai_agent) enum RoomEdit {
+    Reorder { doc: u64, room: String },
     Image {
         switch_to: Option<u64>,
     },
@@ -39,7 +40,7 @@ impl RoomEdit {
                 rejection,
                 ..
             } => (doc, room, rejection, "画布对象操作"),
-            Self::Image { .. } => unreachable!("images use the conditional paste queue"),
+            Self::Image { .. } | Self::Reorder { .. } => unreachable!("conditional paste queue"),
         };
         if *doc != document || connection != Some(room.as_str()) {
             return Some(Err(format!(

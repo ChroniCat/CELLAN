@@ -17,7 +17,7 @@
 //! - Dynamic MCP tools mounted from [`McpToolBridge`] in deterministic sorted
 //!   tool-definition order for KV Prompt Cache stability.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -30,13 +30,15 @@ use super::patch::{
     PivotOpSpec, SheetOpKind, StructureOpKind, StylePatch, ValidationSpec, WorkbookPatch,
 };
 use super::protocol::{
-    ApprovalPolicy, ApprovalRule, ExportedFileRecord, RiskLevel, ToolSource, WorkbookRevision,
+    ApprovalDecision, ApprovalPolicy, ApprovalRequest, ApprovalRule, ExportedFileRecord, RiskLevel,
+    ToolSource, WorkbookRevision,
 };
 use super::skills::SkillRegistry;
 use super::traits::{
-    ApprovalRequirement, CancelToken, CodeExecRequest, McpToolBridge, ReadQuery,
+    ApprovalPrompter, ApprovalRequirement, CancelToken, CodeExecRequest, McpToolBridge, PreparationError,
+    PreparedTool, ReadQuery, WorkbookEnvSnapshot,
     SandboxBackendKind, SliceMode, SliceSpec, ToolDefinition, ToolExecutionContext,
-    ToolExecutionResult, ToolInvocation, ToolRuntime,
+    ToolExecutionResult, ToolInvocation, ToolRunError, ToolRuntime,
 };
 
 /// Overwrite count threshold at which `ApprovalPolicy::OnRequest` escalates
@@ -47,10 +49,16 @@ pub const BULK_OVERWRITE_CONFIRM_THRESHOLD: usize = 50;
 // ToolRouter + Dynamic MCP Bridge Mounting
 // ============================================================================
 
+#[derive(Default)]
+struct ToolRegistry {
+    entries: BTreeMap<String, Arc<dyn ToolRuntime>>,
+    snapshot: std::sync::OnceLock<Arc<super::context::ToolSnapshot>>,
+}
+
 /// Thread-safe registry mapping tool names to [`ToolRuntime`] implementations.
 #[derive(Default)]
 pub struct ToolRouter {
-    tools: RwLock<BTreeMap<String, Arc<dyn ToolRuntime>>>,
+    tools: RwLock<ToolRegistry>,
 }
 
 impl ToolRouter {
@@ -62,35 +70,50 @@ impl ToolRouter {
     /// Registers or replaces a tool runtime by its [`ToolRuntime::name`].
     pub fn register(&self, tool: Arc<dyn ToolRuntime>) {
         let mut guard = self.tools.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert(tool.name().to_owned(), tool);
+        guard.entries.insert(tool.name().to_owned(), tool);
+        guard.snapshot.take();
     }
 
     /// Unregisters a tool by name, returning `true` if it existed.
     pub fn unregister(&self, name: &str) -> bool {
         let mut guard = self.tools.write().unwrap_or_else(|e| e.into_inner());
-        guard.remove(name).is_some()
+        if guard.entries.remove(name).is_some() {
+            guard.snapshot.take();
+            true
+        } else {
+            false
+        }
     }
 
     /// Looks up a registered tool by name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Arc<dyn ToolRuntime>> {
         let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(name).cloned()
+        guard.entries.get(name).cloned()
     }
 
     /// Returns all registered tool names in deterministic lexicographic order.
     #[must_use]
     pub fn tool_names(&self) -> Vec<String> {
         let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
-        guard.keys().cloned().collect()
+        guard.entries.keys().cloned().collect()
     }
 
     /// Returns all tool JSON-schema definitions in deterministic sorted order
     /// (preserving KV Prompt Cache prefix stability across rounds).
     #[must_use]
     pub fn definitions(&self) -> Vec<ToolDefinition> {
+        self.snapshot().definitions.to_vec()
+    }
+
+    /// A single registry generation supplies the schema, hash and token budget.
+    /// Registration invalidates them atomically without disturbing in-flight calls.
+    pub(super) fn snapshot(&self) -> Arc<super::context::ToolSnapshot> {
         let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
-        guard.values().map(|tool| tool.definition()).collect()
+        Arc::clone(guard.snapshot.get_or_init(|| {
+            let defs = guard.entries.values().map(|tool| tool.definition()).collect();
+            Arc::new(super::context::ToolSnapshot::new(defs))
+        }))
     }
 
     /// Discovers tools from an [`McpToolBridge`] and registers them into the
@@ -119,7 +142,7 @@ impl ToolRouter {
     #[must_use]
     pub fn len(&self) -> usize {
         let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
-        guard.len()
+        guard.entries.len()
     }
 
     #[must_use]
@@ -610,6 +633,18 @@ struct PatchTool {
 
 impl PatchTool {
     fn compile_patch(&self, args: &JsonValue) -> Result<WorkbookPatch, String> {
+        let mut patch = self.compile_ops(args)?;
+        patch.expected_revision = match args.get("expected_revision") {
+            None | Some(JsonValue::Null) => None,
+            Some(val) => Some(
+                serde_json::from_value::<WorkbookRevision>(val.clone())
+                    .map_err(|e| format!("expected_revision 格式无效：{e}"))?,
+            ),
+        };
+        Ok(patch)
+    }
+
+    fn compile_ops(&self, args: &JsonValue) -> Result<WorkbookPatch, String> {
         match self.kind {
             PatchToolKind::ApplyWorkbookPatch => parse_workbook_patch(args),
             PatchToolKind::SetCells => {
@@ -1008,31 +1043,44 @@ impl ToolRuntime for PatchTool {
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<ApprovalRequirement, String> {
         let mut patch = self.compile_patch(&invocation.arguments)?;
-        resolve_patch_defaults(&mut patch, ctx.host)?;
-        assess_workbook_patch(&patch, self.name(), ctx)
+        assess_workbook_patch(&mut patch, ctx)
     }
 
-    fn execute(
-        &self,
-        invocation: &ToolInvocation,
-        ctx: &ToolExecutionContext<'_>,
-    ) -> Result<ToolExecutionResult, String> {
-        let mut patch = self.compile_patch(&invocation.arguments)?;
-        resolve_patch_defaults(&mut patch, ctx.host)?;
-        commit_workbook_patch(patch, ctx)
+    fn prepare<'a>(
+        &'a self,
+        invocation: &'a ToolInvocation,
+        ctx: &'a ToolExecutionContext<'_>,
+    ) -> Result<PreparedTool<'a>, PreparationError> {
+        let mut patch = self
+            .compile_patch(&invocation.arguments)
+            .map_err(PreparationError::InvalidArguments)?;
+        let approval = assess_workbook_patch(&mut patch, ctx)
+            .map_err(PreparationError::Preflight)?;
+        Ok(PreparedTool {
+            approval,
+            run: Box::new(move |_| commit_workbook_patch(patch, ctx).map_err(ToolRunError::Failed)),
+        })
     }
 }
 
 /// Shared approval assessment for `apply_workbook_patch` and all 12 compat adapters.
 fn assess_workbook_patch(
-    patch: &WorkbookPatch,
-    tool_name: &str,
+    patch: &mut WorkbookPatch,
     ctx: &ToolExecutionContext<'_>,
 ) -> Result<ApprovalRequirement, String> {
     if patch.is_empty() {
         return Err("补丁操作列表 ops 不能为空".to_owned());
     }
-    let preview: PatchPreview = ctx.host.preview_patch(patch, ctx.cancel)?;
+    let env = ctx.host.environment_snapshot()?;
+    if patch.expected_revision.is_some_and(|rev| rev != env.revision) {
+        return Err("补丁指定的工作簿版本已过期，请重新读取后再提交".to_owned());
+    }
+    resolve_patch_defaults(patch, &env)?;
+    patch.expected_revision = Some(env.revision);
+    let mut preview: PatchPreview = ctx.host.preview_patch(patch, ctx.cancel)?;
+    if preview.captured_revision != env.revision {
+        return Err("工作簿在准备预览时已更改，请重新读取后再提交".to_owned());
+    }
     let mut risk = patch.max_risk_hint().max(preview.risk);
     if preview.overwritten_non_blank_cells >= BULK_OVERWRITE_CONFIRM_THRESHOLD
         && risk < RiskLevel::BulkOrStructural
@@ -1040,6 +1088,7 @@ fn assess_workbook_patch(
         risk = RiskLevel::BulkOrStructural;
     }
 
+    preview.risk = risk;
     let is_pure_cell_or_formula_write = patch
         .ops
         .iter()
@@ -1087,24 +1136,12 @@ fn assess_workbook_patch(
     }
     let detail = (!detail_parts.is_empty()).then(|| detail_parts.join("；"));
 
-    let categories: BTreeSet<&'static str> = patch.ops.iter().map(PatchOp::category_name).collect();
-    // Never suggest a blanket session rule for destructive operations or writes
-    // requiring explicit private-parts consent.
-    let allow_session_rule =
-        risk < RiskLevel::DestructiveOrExternal && !preview.requires_private_parts_consent;
-    let suggested_rule = if !allow_session_rule {
-        None
-    } else if categories.len() == 1 {
-        categories
-            .into_iter()
-            .next()
-            .map(|cat| ApprovalRule::PatchCategory {
-                category: cat.to_owned(),
-            })
+    let suggested_rule = if risk == RiskLevel::ReversibleWrite
+        && !preview.requires_private_parts_consent
+    {
+        patch_session_rule(patch, &env, risk)
     } else {
-        Some(ApprovalRule::ToolName {
-            tool: tool_name.to_owned(),
-        })
+        None
     };
 
     let summary = if preview.summary.trim().is_empty() {
@@ -1124,47 +1161,91 @@ fn assess_workbook_patch(
     })
 }
 
-/// Resolves omitted `sheet` (default active sheet) and `range` (default current
-/// selection) on patch ops lazily against the live environment snapshot.
+/// Only homogeneous, narrowly scoped cell operations can share a session grant.
+fn patch_session_rule(
+    patch: &WorkbookPatch,
+    env: &WorkbookEnvSnapshot,
+    risk: RiskLevel,
+) -> Option<ApprovalRule> {
+    let [(_, sheet_identity)] = patch.bound_sheets.as_slice() else {
+        return None;
+    };
+    let first = patch.ops.first()?;
+    let category = first.category_name();
+    if !matches!(
+        first,
+        PatchOp::SetCells { .. } | PatchOp::FillFormulaRange { .. } | PatchOp::StyleRange { .. }
+    ) || patch.ops.iter().any(|op| op.category_name() != category) {
+        return None;
+    }
+    Some(ApprovalRule::SheetOperation {
+        doc_uid: env.revision.doc_uid,
+        sheet_identity: *sheet_identity,
+        category: category.to_owned(),
+        risk,
+    })
+}
+
+/// Bind implicit targets in execution order exactly once, before preview.
 fn resolve_patch_defaults(
     patch: &mut WorkbookPatch,
-    host: &dyn super::traits::WorkbookHostPort,
+    env: &WorkbookEnvSnapshot,
 ) -> Result<(), String> {
-    let needs_env = patch.ops.iter().any(|op| match op {
-        PatchOp::Structure { sheet, .. }
-        | PatchOp::Filter { sheet, .. }
-        | PatchOp::ConditionalFormat { sheet, .. }
-        | PatchOp::Validation { sheet, .. }
-        | PatchOp::Chart { sheet, .. }
-        | PatchOp::Pivot { sheet, .. } => sheet.trim().is_empty(),
-        PatchOp::DataOperation { range, .. } => range.trim().is_empty(),
-        _ => false,
-    });
-    if !needs_env {
-        return Ok(());
-    }
-    let env = host.environment_snapshot()?;
-    for op in &mut patch.ops {
-        match op {
+    let mut active = env.active_sheet_name.clone();
+    let op_count = patch.ops.len();
+    patch.bound_sheets.clear();
+    for (index, op) in patch.ops.iter_mut().enumerate() {
+        let sheet = match op {
+            PatchOp::ManageSheet { action, name, .. } => {
+                match action {
+                    SheetOpKind::Switch => active.clone_from(name),
+                    SheetOpKind::Create | SheetOpKind::Rename if index + 1 < op_count => {
+                        return Err("新增或重命名工作表后请另行提交后续操作，以便重新预览".to_owned());
+                    }
+                    SheetOpKind::Create => continue,
+                    SheetOpKind::Rename => {}
+                }
+                name
+            }
+            PatchOp::SetCells { sheet, .. }
+            | PatchOp::FillFormulaRange { sheet, .. }
+            | PatchOp::StyleRange { sheet, .. }
+            | PatchOp::DataOperation { sheet, .. }
+            | PatchOp::Comments { sheet, .. }
+            | PatchOp::Layout { sheet, .. }
+            | PatchOp::InsertImages { sheet, .. } => sheet.get_or_insert_with(|| active.clone()),
             PatchOp::Structure { sheet, .. }
             | PatchOp::Filter { sheet, .. }
             | PatchOp::ConditionalFormat { sheet, .. }
             | PatchOp::Validation { sheet, .. }
             | PatchOp::Chart { sheet, .. }
-            | PatchOp::Pivot { sheet, .. }
-                if sheet.trim().is_empty() =>
-            {
-                if env.active_sheet_name.trim().is_empty() {
-                    return Err("无法确定当前活动工作表，请显式指定 sheet".to_owned());
-                }
-                sheet.clone_from(&env.active_sheet_name);
+            | PatchOp::Pivot { sheet, .. } => sheet,
+        };
+        if sheet.trim().is_empty() {
+            if active.trim().is_empty() {
+                return Err("无法确定当前活动工作表，请显式指定 sheet".to_owned());
             }
-            PatchOp::DataOperation { range, .. } if range.trim().is_empty() => {
-                if !env.selection_a1.trim().is_empty() {
-                    range.clone_from(&env.selection_a1);
-                }
+            sheet.clone_from(&active);
+        }
+        let on_initial_sheet = sheet.eq_ignore_ascii_case(&env.active_sheet_name);
+        let resolved = env.sheet_metas.iter()
+            .find(|meta| meta.name.eq_ignore_ascii_case(sheet))
+            .map(|meta| (&meta.name, meta.identity))
+            .or_else(|| on_initial_sheet.then_some((&env.active_sheet_name, env.active_sheet_identity)));
+        if let Some((canonical, identity)) = resolved {
+            if !patch.bound_sheets.iter().any(|(_, id)| *id == identity) {
+                patch.bound_sheets.push((canonical.clone(), identity));
             }
-            _ => {}
+        } else if !matches!(op, PatchOp::ManageSheet { action: SheetOpKind::Rename, .. }) {
+            return Err("未找到目标工作表，请重新读取后再提交".to_owned());
+        }
+        if let PatchOp::DataOperation { range, .. } = op
+            && range.trim().is_empty()
+        {
+            if !on_initial_sheet || env.selection_a1.trim().is_empty() {
+                return Err("无法确定目标工作表的选区，请显式指定 range".to_owned());
+            }
+            range.clone_from(&env.selection_a1);
         }
     }
     Ok(())
@@ -1303,6 +1384,7 @@ impl RunPythonTool {
         };
 
         Ok(CodeExecRequest {
+            expected_revision: None,
             code,
             summary,
             backend,
@@ -1540,13 +1622,48 @@ impl ToolRuntime for RunPythonTool {
         invocation: &ToolInvocation,
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<ApprovalRequirement, String> {
+        self.prepare(invocation, ctx)
+            .map(|plan| plan.approval)
+            .map_err(|e| match e {
+                PreparationError::InvalidArguments(err) | PreparationError::Preflight(err) => err,
+            })
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        invocation: &'a ToolInvocation,
+        ctx: &'a ToolExecutionContext<'_>,
+    ) -> Result<PreparedTool<'a>, PreparationError> {
+        let mut req = Self::parse_request(&invocation.arguments, ctx)
+            .map_err(PreparationError::InvalidArguments)?;
+        if ctx.code_backend.is_some_and(|b| b.kind() == SandboxBackendKind::OsPython) {
+            req.backend = SandboxBackendKind::OsPython;
+        }
+        let env = ctx.host.environment_snapshot().map_err(PreparationError::Preflight)?;
+        let revision = env.revision;
+        req.expected_revision = Some(revision);
+        let approval = Self::assess_request(&req, ctx, env)
+            .map_err(PreparationError::Preflight)?;
+        Ok(PreparedTool {
+            approval,
+            run: Box::new(move |prompter| {
+                Self::execute_request(req, ctx, revision, invocation, prompter)
+            }),
+        })
+    }
+}
+
+impl RunPythonTool {
+    fn assess_request(
+        req: &CodeExecRequest,
+        ctx: &ToolExecutionContext<'_>,
+        env: WorkbookEnvSnapshot,
+    ) -> Result<ApprovalRequirement, String> {
         let Some(backend) = ctx.code_backend else {
             return Ok(ApprovalRequirement::Forbidden {
                 reason: "当前会话未配置 Python 沙箱执行后端".to_owned(),
             });
         };
-
-        let req = Self::parse_request(&invocation.arguments, ctx)?;
 
         // Real structural export policy check (never fragile substring matching).
         if req.allow_disk_exports && ctx.output_dir.is_none() {
@@ -1558,19 +1675,21 @@ impl ToolRuntime for RunPythonTool {
 
         // Always run side-effect-free contextual preflight (syntax, imports, host-call
         // coordinates/kwargs, sheet names, mounted files, slice bounds) before prompting.
-        let sheet_names: Vec<String> = match ctx.host.environment_snapshot() {
-            Ok(env) if !env.sheet_metas.is_empty() => env
-                .sheet_metas
-                .into_iter()
-                .map(|m| m.name)
-                .collect(),
-            Ok(env) if !env.active_sheet_name.is_empty() => vec![env.active_sheet_name],
-            _ => Vec::new(),
+        let sheet_names = if env.sheet_metas.is_empty() {
+            vec![env.active_sheet_name]
+        } else {
+            env.sheet_metas.into_iter().map(|m| m.name).collect()
         };
-        backend.preflight_with_context(&req, &sheet_names, ctx.cancel)?;
+        backend.preflight_with_context(req, &sheet_names, ctx.cancel)?;
+        if ctx.host.current_revision()? != env.revision {
+            return Err("Python 预检期间工作簿已变更，请重新读取后再运行".to_owned());
+        }
 
         let risk = if req.backend == SandboxBackendKind::OsPython || req.allow_disk_exports {
             RiskLevel::DestructiveOrExternal
+        } else if req.allow_workbook_writes && req.slice.is_some() {
+            // Slices commit separately. Ask before the first possible write.
+            RiskLevel::BulkOrStructural
         } else if req.allow_workbook_writes {
             RiskLevel::ReversibleWrite
         } else {
@@ -1579,7 +1698,7 @@ impl ToolRuntime for RunPythonTool {
 
         let needs_prompt = match ctx.approval_policy {
             ApprovalPolicy::Never => false,
-            ApprovalPolicy::OnRequest => risk >= RiskLevel::DestructiveOrExternal,
+            ApprovalPolicy::OnRequest => risk >= RiskLevel::BulkOrStructural,
             ApprovalPolicy::AskEveryMutation => true,
         };
 
@@ -1587,15 +1706,13 @@ impl ToolRuntime for RunPythonTool {
             return Ok(ApprovalRequirement::Approved);
         }
 
-        let suggested_rule = if req.allow_disk_exports {
+        // A script with workbook write capability can select its targets dynamically.
+        // An export-directory grant cannot also authorize arbitrary workbook writes.
+        let suggested_rule = if req.backend == SandboxBackendKind::OsPython || req.allow_workbook_writes {
+            None
+        } else if req.allow_disk_exports {
             ctx.output_dir.map(|dir| ApprovalRule::SandboxExportDir {
                 output_dir: dir.to_path_buf(),
-            })
-        } else if req.backend == SandboxBackendKind::OsPython {
-            None
-        } else if req.allow_workbook_writes {
-            Some(ApprovalRule::Custom {
-                key: "run_python:workbook".to_owned(),
             })
         } else {
             Some(ApprovalRule::Custom {
@@ -1612,9 +1729,10 @@ impl ToolRuntime for RunPythonTool {
         )];
         if req.allow_disk_exports {
             detail_parts.push("允许向 /output 仅新建导出文件".to_owned());
-        } else if req.allow_workbook_writes {
-            detail_parts.push("仅表内暂存写入（不写外盘，支持一键撤销）".to_owned());
-        } else {
+        }
+        if req.allow_workbook_writes {
+            detail_parts.push("允许表内暂存写入（支持一键撤销）".to_owned());
+        } else if !req.allow_disk_exports {
             detail_parts.push("只读分析（不修改工作簿，不写外盘）".to_owned());
         }
         if let Some(ref slice) = req.slice {
@@ -1622,29 +1740,28 @@ impl ToolRuntime for RunPythonTool {
                 "分批调度：共 {} 项，每批 {} 项",
                 slice.total, slice.batch_size
             ));
+            if req.allow_workbook_writes && slice.mode == SliceMode::Workbook {
+                detail_parts.push("每批单独提交，可能累计覆盖大量已有内容，停止时已提交的批次会保留".to_owned());
+            }
         }
-
-        let captured_revision = if req.allow_workbook_writes {
-            ctx.host.current_revision().ok()
-        } else {
-            None
-        };
 
         Ok(ApprovalRequirement::NeedsApproval {
             risk,
-            summary: req.summary,
+            summary: req.summary.clone(),
             detail: Some(detail_parts.join("；")),
             suggested_rule,
             preview: None,
-            captured_revision,
+            captured_revision: Some(env.revision),
         })
     }
 
-    fn execute(
-        &self,
-        invocation: &ToolInvocation,
+    fn execute_request(
+        req: CodeExecRequest,
         ctx: &ToolExecutionContext<'_>,
-    ) -> Result<ToolExecutionResult, String> {
+        expected_rev: WorkbookRevision,
+        invocation: &ToolInvocation,
+        prompter: &dyn ApprovalPrompter,
+    ) -> Result<ToolExecutionResult, ToolRunError> {
         let Some(backend) = ctx.code_backend else {
             return Ok(ToolExecutionResult::failure(
                 "Python 沙箱不可用",
@@ -1653,7 +1770,6 @@ impl ToolRuntime for RunPythonTool {
             ));
         };
 
-        let req = Self::parse_request(&invocation.arguments, ctx)?;
         if req.allow_disk_exports && ctx.output_dir.is_none() {
             return Ok(ToolExecutionResult::failure(
                 "未授权 /output 导出目录",
@@ -1662,7 +1778,15 @@ impl ToolRuntime for RunPythonTool {
             ));
         }
 
-        let expected_rev = ctx.host.current_revision().ok();
+        if ctx.host.current_revision()? != expected_rev {
+            return Err(ToolRunError::Failed("执行 Python 前工作簿已变更，请重新读取后再运行".to_owned()));
+        }
+        // Only unsliced, workbook-only Monty writes run automatically under OnRequest.
+        let inspect_staged_writes = ctx.approval_policy == ApprovalPolicy::OnRequest
+            && req.backend == SandboxBackendKind::Monty
+            && !req.allow_disk_exports
+            && req.slice.is_none();
+        let allow_workbook_writes = req.allow_workbook_writes;
         let summary_label = req.summary.clone();
         let mut progress_cb = |ev| {
             if let Some(sink) = ctx.progress_sink {
@@ -1678,9 +1802,57 @@ impl ToolRuntime for RunPythonTool {
 
         match (outcome.ok, outcome.staged_patch) {
             (true, Some(staged_patch)) => {
-                let initial_receipt =
-                    ctx.host
-                        .commit_staged_sandbox_patch(staged_patch, expected_rev, ctx.cancel)?;
+                if !allow_workbook_writes {
+                    backend.reset_session();
+                    return Err(ToolRunError::Failed("只读 Python 脚本不能提交工作簿补丁".to_owned()));
+                }
+                let count = staged_patch.overwritten_non_blank_cells;
+                if inspect_staged_writes && count >= BULK_OVERWRITE_CONFIRM_THRESHOLD {
+                    let confirm = || -> Result<(), ToolRunError> {
+                        ctx.cancel.check()?;
+                        if ctx.host.current_revision()? != expected_rev {
+                            return Err(ToolRunError::Failed("Python 暂存修改已过期，请重新读取".to_owned()));
+                        }
+                        let decision = prompter.request_approval(ApprovalRequest {
+                            approval_id: prompter.next_approval_id(),
+                            turn_id: invocation.turn_id,
+                            call_id: invocation.call_id.clone(),
+                            tool_name: invocation.name.clone(),
+                            risk: RiskLevel::BulkOrStructural,
+                            summary: format!("Python 脚本将覆盖 {count} 个非空单元格"),
+                            detail: Some(staged_patch.summary_lines.join("；")),
+                            suggested_session_rule: None,
+                            preview: None,
+                            captured_revision: Some(expected_rev),
+                        })?;
+                        ctx.cancel.check()?;
+                        if let ApprovalDecision::Deny { reason } = decision {
+                            return Err(ToolRunError::Denied(reason));
+                        }
+                        Ok(())
+                    };
+                    if let Err(err) = confirm() {
+                        backend.reset_session();
+                        return Err(err);
+                    }
+                }
+                let initial_receipt = match ctx.host.commit_staged_sandbox_patch(
+                    staged_patch, Some(expected_rev), ctx.cancel,
+                ) {
+                    Ok(receipt) => receipt,
+                    Err(err) if !outcome.exported_files.is_empty() => {
+                        let mut result = ToolExecutionResult::failure(
+                            "Python 暂存修改提交失败，已保留导出文件记录",
+                            "commit_failed",
+                            err,
+                        );
+                        result.output["exported_files"] = model_facing_exported_files(&outcome.exported_files);
+                        result.output["hint"] = json!("请核对已生成的文件，不要重复导出。");
+                        result.exported_files = outcome.exported_files;
+                        return Ok(result);
+                    }
+                    Err(err) => return Err(err.into()),
+                };
                 match settle_room_receipt(initial_receipt, ctx)? {
                     Ok(receipt) => {
                         undo_ids = receipt.undo_ids.clone();
@@ -1855,20 +2027,14 @@ fn parse_workbook_patch(args: &JsonValue) -> Result<WorkbookPatch, String> {
         }
     });
 
-    let expected_revision = match obj.get("expected_revision") {
-        None | Some(JsonValue::Null) => None,
-        Some(val) => Some(
-            serde_json::from_value::<WorkbookRevision>(val.clone())
-                .map_err(|e| format!("expected_revision 格式无效：{e}"))?,
-        ),
-    };
     let allow_private_parts_consent =
         opt_bool(obj, "allow_private_parts_consent")?.unwrap_or(false);
 
     Ok(WorkbookPatch {
         summary,
         ops,
-        expected_revision,
+        expected_revision: None,
+        bound_sheets: Vec::new(),
         allow_private_parts_consent,
     })
 }
@@ -1913,9 +2079,12 @@ fn parse_set_cells_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchO
     Ok(PatchOp::SetCells { sheet, edits })
 }
 
-fn parse_cell_patch(val: &JsonValue) -> Result<CellPatch, String> {
-    let obj = expect_object(val)?;
+fn parse_cell_target(
+    obj: &serde_json::Map<String, JsonValue>,
+) -> Result<(String, (u32, u32)), String> {
     let cell = req_non_empty_str(obj, "cell")?;
+    let address = crate::ai_agent::checked_address(&cell)
+        .ok_or_else(|| format!("cell 地址无效或超出工作表边界：{cell}"))?;
     let coord = match obj.get("coord") {
         None | Some(JsonValue::Null) => None,
         Some(c) => Some(
@@ -1924,6 +2093,15 @@ fn parse_cell_patch(val: &JsonValue) -> Result<CellPatch, String> {
         ),
     };
 
+    if coord.is_some_and(|c| c != address) {
+        return Err(format!("cell {cell} 与 coord 指定的行列坐标不一致"));
+    }
+    Ok((cell, address))
+}
+
+fn parse_cell_patch(val: &JsonValue) -> Result<CellPatch, String> {
+    let obj = expect_object(val)?;
+    let (cell, address) = parse_cell_target(obj)?;
     let value = match obj.get("value") {
         None => None,
         Some(v) => Some(parse_cell_input_value(v)?),
@@ -1952,7 +2130,7 @@ fn parse_cell_patch(val: &JsonValue) -> Result<CellPatch, String> {
 
     Ok(CellPatch {
         cell,
-        coord,
+        coord: Some(address),
         value,
         formula,
         style,
@@ -2134,7 +2312,7 @@ fn parse_comments_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp
             "delete" => CommentActionKind::Delete,
             other => return Err(format!("ops[{idx}] 无效批注操作：{other}")),
         };
-        let cell = req_non_empty_str(m, "cell")?;
+        let (cell, _) = parse_cell_target(m)?;
         let text = opt_non_empty_str(m, "text")?;
         if matches!(action, CommentActionKind::Set | CommentActionKind::Reply) && text.is_none() {
             return Err(format!("ops[{idx}] 新建或回复批注时必须提供 text"));
@@ -2400,35 +2578,26 @@ fn parse_axis_sizes(
     let arr = val
         .as_array()
         .ok_or_else(|| format!("{field} 必须是数组"))?;
+    let limit = if index_key == "row" {
+        crate::ai_sandbox::host_ops::MAX_ROW_1BASED
+    } else {
+        crate::ai_sandbox::host_ops::MAX_COL_1BASED
+    };
     let mut out = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
-        if let Some(pair) = item.as_array()
-            && pair.len() == 2
-        {
-            let idx = pair[0]
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| format!("{field}[{i}] 索引无效"))?;
-            let px = pair[1]
-                .as_f64()
-                .filter(|v| v.is_finite() && *v > 0.0_f64)
-                .ok_or_else(|| format!("{field}[{i}] 像素尺寸必须为正数"))?;
-            out.push((idx, px as f32));
-        } else if let Some(map) = item.as_object() {
-            let idx = map
-                .get(index_key)
-                .and_then(JsonValue::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| format!("{field}[{i}] 缺少有效 {index_key}"))?;
-            let px = map
-                .get("px")
-                .and_then(JsonValue::as_f64)
-                .filter(|v| v.is_finite() && *v > 0.0_f64)
-                .ok_or_else(|| format!("{field}[{i}] 缺少有效正数 px"))?;
-            out.push((idx, px as f32));
-        } else {
-            return Err(format!("{field}[{i}] 需要 [index, px] 或对象格式"));
-        }
+        let (idx, px) = match item {
+            JsonValue::Array(pair) if pair.len() == 2 => (pair[0].as_i64(), pair[1].as_f64()),
+            JsonValue::Object(map) => (
+                map.get(index_key).and_then(JsonValue::as_i64),
+                map.get("px").and_then(JsonValue::as_f64),
+            ),
+            _ => return Err(format!("{field}[{i}] 需要 [index, px] 或对象格式")),
+        };
+        let idx = idx.filter(|n| (0..limit).contains(n))
+            .ok_or_else(|| format!("{field}[{i}] 索引无效或超出工作表边界"))?;
+        let px = px.filter(|v| (1.0..=2000.0).contains(v))
+            .ok_or_else(|| format!("{field}[{i}] 像素尺寸必须在 1 到 2000 之间"))?;
+        out.push((idx as u32, px as f32));
     }
     Ok(out)
 }
@@ -2445,7 +2614,7 @@ fn parse_insert_images_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Pa
     let mut items = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
         let m = expect_object(item).map_err(|e| format!("items[{i}]：{e}"))?;
-        let cell = req_non_empty_str(m, "cell")?;
+        let (cell, _) = parse_cell_target(m)?;
         let virtual_path = opt_non_empty_str(m, "virtual_path")?
             .or(opt_non_empty_str(m, "path")?)
             .ok_or_else(|| format!("items[{i}] 缺少 virtual_path"))?;
@@ -2678,6 +2847,8 @@ mod tests {
     struct MockHost {
         revision: Mutex<WorkbookRevision>,
         overwritten_cells: usize,
+        preview_revision: Option<WorkbookRevision>,
+        active_identity: u64,
         requires_private_parts_consent: bool,
         last_patch: Mutex<Option<WorkbookPatch>>,
         committed_patches: Mutex<Vec<WorkbookPatch>>,
@@ -2690,6 +2861,8 @@ mod tests {
             Self {
                 revision: Mutex::new(WorkbookRevision::new(7, 1, 1)),
                 overwritten_cells: 0,
+                preview_revision: None,
+                active_identity: 42,
                 requires_private_parts_consent: false,
                 last_patch: Mutex::new(None),
                 committed_patches: Mutex::new(Vec::new()),
@@ -2708,6 +2881,17 @@ mod tests {
             Ok(WorkbookEnvSnapshot {
                 revision: *self.revision.lock().unwrap(),
                 active_sheet_name: "Sheet1".to_owned(),
+                active_sheet_identity: self.active_identity,
+                sheet_metas: vec![crate::ai_runtime::traits::SheetMetaSnapshot {
+                    index: 1,
+                    identity: 84,
+                    name: "Sheet2".to_owned(),
+                    hidden: false,
+                    protected: false,
+                    used_bounds: None,
+                    cell_rev: 1,
+                    coord_rev: 1,
+                }],
                 selection_a1: "A1:C10".to_owned(),
                 ..WorkbookEnvSnapshot::default()
             })
@@ -2747,7 +2931,7 @@ mod tests {
                     rects: vec![(0, 0, 1, 1)],
                     cells: Vec::new(),
                 }],
-                captured_revision: *self.revision.lock().unwrap(),
+                captured_revision: self.preview_revision.unwrap_or(*self.revision.lock().unwrap()),
                 notes: Vec::new(),
             })
         }
@@ -2799,9 +2983,10 @@ mod tests {
         fn commit_staged_sandbox_patch(
             &self,
             _patch: StagedSandboxPatchBox,
-            _expected_revision: Option<WorkbookRevision>,
+            expected_revision: Option<WorkbookRevision>,
             _cancel: &CancelToken,
         ) -> Result<PatchCommitReceipt, String> {
+            assert_eq!(expected_revision, Some(self.current_revision()?));
             *self.committed_sandbox_patches.lock().unwrap() += 1;
             let mut rev = self.revision.lock().unwrap();
             rev.wb_epoch += 1;
@@ -2839,10 +3024,12 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct MockCodeBackend {
         preflight_err: Option<String>,
         captured_requests: Mutex<Vec<CodeExecRequest>>,
-        emit_staged_patch: bool,
+        staged_overwrites: Option<usize>,
+        resets: AtomicU64,
     }
 
     impl CodeExecutionBackend for MockCodeBackend {
@@ -2900,16 +3087,18 @@ mod tests {
                 elapsed_ms: 15,
                 host_elapsed_ms: 3,
                 session_reset: false,
-                staged_patch: self
-                    .emit_staged_patch
-                    .then(|| StagedSandboxPatchBox::new(vec!["write 10 cells".to_owned()], false, ())),
+                staged_patch: self.staged_overwrites.map(|count| {
+                    StagedSandboxPatchBox::new(vec!["write cells".to_owned()], false, count, ())
+                }),
                 exported_files,
                 slice_report: req.slice.map(|s| json!({ "total": s.total, "batch_size": s.batch_size })),
                 extra_metadata: json!({}),
             })
         }
 
-        fn reset_session(&self) {}
+        fn reset_session(&self) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     struct MockMcpBridge;
@@ -3106,6 +3295,184 @@ mod tests {
         assert_eq!(out[2].result.output["error_code"], json!("skill_not_found"));
     }
 
+    fn approval_ctx<'a>(host: &'a MockHost, cancel: &'a CancelToken) -> ToolExecutionContext<'a> {
+        ToolExecutionContext {
+            host,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::AskEveryMutation,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel,
+            progress_sink: None,
+        }
+    }
+
+    #[test]
+    fn prepared_patch_binds_revision_coordinates_and_sequential_targets() {
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+        let host = MockHost::new();
+        let cancel = CancelToken::new();
+        let orch = ToolOrchestrator::new();
+        let prompter = AutoApprovePrompter::new();
+        let mut ctx = approval_ctx(&host, &cancel);
+        ctx.approval_policy = ApprovalPolicy::Never;
+        let mut call = ToolInvocation {
+            turn_id: 1,
+            call_id: "switch".to_owned(),
+            name: "apply_workbook_patch".to_owned(),
+            arguments: json!({"ops":[
+                {"op":"manage_sheet", "action":"switch", "name":"Sheet2"},
+                {"op":"set_cells", "edits":[{"cell":"$XFD$1048576", "value":11}]},
+                {"op":"manage_sheet", "action":"switch", "name":"Sheet1"},
+                {"op":"data_operation", "action":"sort_asc"}
+            ]}),
+        };
+        let rev = host.current_revision().unwrap();
+        assert!(orch.execute_single(&call, &router, &ctx, &prompter).result.ok);
+        let preview = host.last_patch.lock().unwrap().take().unwrap();
+        assert_eq!(preview.expected_revision, Some(rev));
+        assert_eq!(preview.bound_sheets, vec![("Sheet2".to_owned(), 84), ("Sheet1".to_owned(), 42)]);
+        assert_eq!(host.committed_patches.lock().unwrap()[0], preview);
+        assert!(matches!(&preview.ops[1], PatchOp::SetCells { sheet: Some(s), edits }
+            if s == "Sheet2" && edits[0].coord == Some((1_048_575, 16_383))));
+        assert!(matches!(&preview.ops[3], PatchOp::DataOperation { sheet: Some(s), range, .. }
+            if s == "Sheet1" && range == "A1:C10"));
+
+        call.arguments["expected_revision"] = json!(rev);
+        assert!(!orch.execute_single(&call, &router, &ctx, &prompter).result.ok);
+        call.arguments = json!({"ops":[
+            {"op":"manage_sheet", "action":"create", "name":"New"},
+            {"op":"set_cells", "edits":[{"cell":"A1", "value":1}]}
+        ]});
+        assert!(!orch.execute_single(&call, &router, &ctx, &prompter).result.ok);
+        for op in [
+            json!({"op":"comments","ops":[{"cell":"A0","action":"delete"}]}),
+            json!({"op":"insert_images","items":[{"cell":"B2","coord":[0,0],"path":"/input/a.png"}]}),
+            json!({"op":"layout","row_heights":[[1048576,20]]}),
+            json!({"op":"layout","col_widths":[{"col":16384,"px":20}]}),
+        ] {
+            call.arguments = json!({"ops":[op]});
+            assert!(!orch.execute_single(&call, &router, &ctx, &prompter).result.ok);
+        }
+        call.name = "set_cells".to_owned();
+        for args in [
+            json!({"edits":[{"cell":"A1", "value":1}], "expected_revision":rev}),
+            json!({"edits":[{"cell":"A1", "value":1}, {"cell":"A1","coord":[1,1]}]}),
+            json!({"edits":[{"cell":"XFE1", "coord":[0,0]}]}),
+            json!({"edits":[{"cell":"A1048577"}]}),
+            json!({"edits":[{"cell":"ZZZZZZZZZZZZZZ1"}]}),
+        ] {
+            call.arguments = args;
+            assert!(!orch.execute_single(&call, &router, &ctx, &prompter).result.ok);
+        }
+        assert!(host.last_patch.lock().unwrap().is_none());
+        assert_eq!(host.committed_patches.lock().unwrap().len(), 1);
+
+        let drift = MockHost {
+            preview_revision: Some(WorkbookRevision::new(7, 1, 2)),
+            ..MockHost::new()
+        };
+        let ctx = ToolExecutionContext { host: &drift, ..ctx };
+        call.arguments = json!({"edits":[{"cell":"A1","coord":[0,0],"value":1}]});
+        assert!(!orch.execute_single(&call, &router, &ctx, &prompter).result.ok);
+        assert!(drift.committed_patches.lock().unwrap().is_empty());
+        assert_eq!(prompter.count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn session_grants_do_not_cross_documents_sheets_categories_or_bulk_threshold() {
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+        let cancel = CancelToken::new();
+        let orch = ToolOrchestrator::new();
+        let prompter = AutoApprovePrompter::new();
+        let store = orch.approval_store();
+        store.remember(ApprovalRule::PatchCategory { category: "set_cells".to_owned() });
+        store.remember(ApprovalRule::ToolPrefix { prefix: String::new() });
+        let mut call = ToolInvocation {
+            turn_id: 1,
+            call_id: "scope".to_owned(),
+            name: "set_cells".to_owned(),
+            arguments: json!({"edits":[{"cell":"B2", "value":5}]}),
+        };
+        let host = MockHost::new();
+        let ctx = approval_ctx(&host, &cancel);
+        let tool = router.get("set_cells").unwrap();
+        let ApprovalRequirement::NeedsApproval { suggested_rule: Some(grant), .. } =
+            tool.assess_approval(&call, &ctx).unwrap() else { panic!("missing scoped rule") };
+        assert!(orch.execute_single(&call, &router, &ctx, &prompter).result.ok);
+        assert_eq!(prompter.count.load(Ordering::SeqCst), 1, "legacy rules are not grants");
+        store.remember(grant);
+
+        for (doc, sheet, count, prompts) in [
+            (7, 42, 49, 1), (7, 42, 50, 2), (7, 42, 51, 3),
+            (8, 42, 1, 4), (7, 43, 1, 5),
+        ] {
+            let target = MockHost {
+                revision: Mutex::new(WorkbookRevision::new(doc, 1, 2)),
+                active_identity: sheet,
+                overwritten_cells: count,
+                ..MockHost::new()
+            };
+            let target_ctx = approval_ctx(&target, &cancel);
+            assert!(orch.execute_single(&call, &router, &target_ctx, &prompter).result.ok);
+            assert_eq!(prompter.count.load(Ordering::SeqCst), prompts);
+        }
+        call.name = "style_range".to_owned();
+        call.arguments = json!({"range":"A1:B2", "bold":true});
+        assert!(orch.execute_single(&call, &router, &ctx, &prompter).result.ok);
+        assert_eq!(prompter.count.load(Ordering::SeqCst), 6);
+        call.name = "apply_workbook_patch".to_owned();
+        call.arguments = json!({"ops":[
+            {"op":"set_cells", "edits":[{"cell":"A1", "value":1}]},
+            {"op":"style_range", "range":"A1", "bold":true}
+        ]});
+        let tool = router.get(&call.name).unwrap();
+        assert!(matches!(tool.assess_approval(&call, &ctx).unwrap(),
+            ApprovalRequirement::NeedsApproval { suggested_rule: None, .. }));
+    }
+
+    #[test]
+    fn python_preflight_fences_execution_and_separates_export_grants() {
+        let host = MockHost::new();
+        let cancel = CancelToken::new();
+        let backend = MockCodeBackend {
+            preflight_err: None,
+            ..Default::default()
+        };
+        let ctx = ToolExecutionContext {
+            code_backend: Some(&backend),
+            output_dir: Some(Path::new("C:/out")),
+            ..approval_ctx(&host, &cancel)
+        };
+        let mut call = ToolInvocation {
+            turn_id: 1,
+            call_id: "py".to_owned(),
+            name: "run_python".to_owned(),
+            arguments: json!({"code":"1+2","summary":"test","allow_disk_exports":true}),
+        };
+        let tool = RunPythonTool;
+        {
+            let plan = tool.prepare(&call, &ctx).ok().unwrap();
+            let rev = host.current_revision().unwrap();
+            assert!(matches!(plan.approval, ApprovalRequirement::NeedsApproval {
+                suggested_rule: None, captured_revision: Some(r), .. } if r == rev));
+            host.revision.lock().unwrap().wb_epoch += 1;
+            assert!((plan.run)(&AutoApprovePrompter::new()).is_err());
+        }
+        assert!(backend.captured_requests.lock().unwrap().is_empty());
+
+        call.arguments["allow_workbook_writes"] = json!(false);
+        assert!(matches!(tool.assess_approval(&call, &ctx).unwrap(),
+            ApprovalRequirement::NeedsApproval {
+                suggested_rule: Some(ApprovalRule::SandboxExportDir { .. }), .. }));
+        call.arguments["backend"] = json!("os_python");
+        assert!(matches!(tool.assess_approval(&call, &ctx).unwrap(),
+            ApprovalRequirement::NeedsApproval { suggested_rule: None, .. }));
+    }
+
     #[test]
     fn apply_workbook_patch_and_compat_adapters_share_unified_preview_and_commit() {
         let router = ToolRouter::new();
@@ -3275,14 +3642,71 @@ mod tests {
     }
 
     #[test]
+    fn python_staged_bulk_requires_confirmation_and_denial_resets_session() {
+        struct RejectBulk;
+        impl ApprovalPrompter for RejectBulk {
+            fn request_approval(&self, request: ApprovalRequest) -> Result<ApprovalDecision, String> {
+                assert_eq!(request.risk, RiskLevel::BulkOrStructural);
+                assert_eq!(request.captured_revision, Some(WorkbookRevision::new(7, 1, 1)));
+                assert!(request.suggested_session_rule.is_none());
+                assert!(request.summary.contains("50"));
+                Ok(ApprovalDecision::Deny { reason: "保留原值".to_owned() })
+            }
+
+            fn next_approval_id(&self) -> ApprovalId {
+                1
+            }
+        }
+
+        let router = ToolRouter::new();
+        router.register(Arc::new(RunPythonTool));
+        let orch = ToolOrchestrator::new();
+        let cancel = CancelToken::new();
+        let call = ToolInvocation {
+            turn_id: 4,
+            call_id: "staged".to_owned(),
+            name: "run_python".to_owned(),
+            arguments: json!({"summary":"test", "code":"1+1"}),
+        };
+        for (count, policy, expected_prompts) in [
+            (49, ApprovalPolicy::OnRequest, 0),
+            (50, ApprovalPolicy::OnRequest, 1),
+            (51, ApprovalPolicy::OnRequest, 1),
+            (50, ApprovalPolicy::AskEveryMutation, 1),
+        ] {
+            let host = MockHost::new();
+            let backend = MockCodeBackend {
+                staged_overwrites: Some(count),
+                ..Default::default()
+            };
+            let ctx = ToolExecutionContext {
+                code_backend: Some(&backend),
+                approval_policy: policy,
+                ..approval_ctx(&host, &cancel)
+            };
+            if count == 50 && policy == ApprovalPolicy::OnRequest {
+                let denied = orch.execute_single(&call, &router, &ctx, &RejectBulk);
+                assert!(denied.is_denied && !denied.result.ok);
+                assert_eq!(backend.resets.load(Ordering::SeqCst), 1);
+                assert_eq!(backend.captured_requests.lock().unwrap().len(), 1);
+                assert_eq!(*host.committed_sandbox_patches.lock().unwrap(), 0);
+            }
+            let approve = AutoApprovePrompter::new();
+            assert!(orch.execute_single(&call, &router, &ctx, &approve).result.ok);
+            assert_eq!(approve.count.load(Ordering::SeqCst), expected_prompts);
+            assert_eq!(*host.committed_sandbox_patches.lock().unwrap(), 1);
+        }
+    }
+
+    #[test]
     fn run_python_evaluates_export_policy_preflight_slice_and_commits_staged_patch() {
         let router = ToolRouter::new();
         register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
         let host = MockHost::new();
         let backend = MockCodeBackend {
             preflight_err: None,
-            captured_requests: Mutex::new(Vec::new()),
-            emit_staged_patch: true,
+            staged_overwrites: Some(0),
+            ..Default::default()
         };
         let cancel = CancelToken::new();
         let orch = ToolOrchestrator::new();
@@ -3333,7 +3757,7 @@ mod tests {
         assert_eq!(exported.result.undo_ids, vec![101]);
         assert_eq!(*host.committed_sandbox_patches.lock().unwrap(), 1);
 
-        // 3. In-workbook Monty script with declarative `slice` runs automatically under OnRequest.
+        // 3. Workbook slices need one confirmation before the first partial commit.
         let slice_inv = ToolInvocation {
             turn_id: 1,
             call_id: "py2".to_owned(),
@@ -3346,14 +3770,13 @@ mod tests {
         };
         let sliced = orch.execute_single(&slice_inv, &router, &ctx_no_out, &prompter);
         assert!(sliced.result.ok);
-        assert_eq!(prompter.count.load(Ordering::SeqCst), 1, "in-workbook slice auto-runs in OnRequest");
+        assert_eq!(prompter.count.load(Ordering::SeqCst), 2, "confirm writable slices once");
         assert_eq!(sliced.result.output["slice_report"]["total"], json!(200));
 
         // 4. Preflight errors fail BEFORE approval prompt!
         let bad_backend = MockCodeBackend {
             preflight_err: Some("syntax error on line 1".to_owned()),
-            captured_requests: Mutex::new(Vec::new()),
-            emit_staged_patch: false,
+            ..Default::default()
         };
         let ctx_bad = ToolExecutionContext {
             host: &host,
@@ -3373,7 +3796,7 @@ mod tests {
         );
         assert_eq!(
             prompter.count.load(Ordering::SeqCst),
-            1,
+            2,
             "preflight failure must never trigger an approval prompt"
         );
     }
@@ -3755,8 +4178,8 @@ mod tests {
         let host = MockHost::new();
         let backend = MockCodeBackend {
             preflight_err: None,
-            captured_requests: Mutex::new(Vec::new()),
-            emit_staged_patch: true,
+            staged_overwrites: Some(0),
+            ..Default::default()
         };
         let cancel = CancelToken::new();
         let orch = ToolOrchestrator::new();

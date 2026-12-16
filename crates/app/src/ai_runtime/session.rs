@@ -62,7 +62,8 @@ pub struct SessionDependencies {
 /// Non-blocking handle held by the UI or test harness to drive an [`AgentSession`].
 pub struct AgentSessionHandle {
     session_id: SessionId,
-    op_tx: mpsc::Sender<Op>,
+    op_tx: mpsc::Sender<(Op, CancelToken)>,
+    latest: Mutex<CancelToken>,
     event_rx: mpsc::Receiver<Event>,
     threads: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
 }
@@ -74,9 +75,22 @@ impl AgentSessionHandle {
     }
 
     pub fn submit(&self, op: Op) -> Result<(), String> {
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        match &op {
+            Op::SubmitTurn { config, .. } | Op::RetryTurn { config, .. } => {
+                *latest = CancelToken::new();
+                latest.update_policy(config.approval_policy);
+            }
+            Op::Interrupt | Op::Shutdown => latest.request_stop(),
+            _ => {}
+        }
         self.op_tx
-            .send(op)
+            .send((op, latest.clone()))
             .map_err(|_| "AI 会话运行线程已关闭".to_owned())
+    }
+
+    pub(crate) fn current_attempt(&self) -> CancelToken {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn try_recv_event(&self) -> Result<Event, mpsc::TryRecvError> {
@@ -98,12 +112,12 @@ impl AgentSessionHandle {
 
     /// Requests graceful non-blocking teardown of the background session threads.
     pub fn stop(&self) {
-        let _ = self.op_tx.send(Op::Shutdown);
+        let _ = self.submit(Op::Shutdown);
     }
 
     /// Requests graceful teardown and blocks until worker threads flush and exit.
     pub fn stop_and_join(&self) {
-        let _ = self.op_tx.send(Op::Shutdown);
+        let _ = self.submit(Op::Shutdown);
         let handles = {
             let mut guard = self.threads.lock().unwrap_or_else(|e| e.into_inner());
             guard.take()
@@ -117,7 +131,7 @@ impl AgentSessionHandle {
 
 impl Drop for AgentSessionHandle {
     fn drop(&mut self) {
-        let _ = self.op_tx.send(Op::Shutdown);
+        let _ = self.submit(Op::Shutdown);
     }
 }
 
@@ -131,16 +145,14 @@ impl AgentSession {
         Self::spawn_internal(session_id, SessionTranscript::new(), 1, deps)
     }
 
-    /// Spawns a session resumed from a persisted [`ResumedSessionState`],
-    /// restoring transcript items and session approval rules into the orchestrator.
+    /// Restores the recorded conversation. Prior approvals are audit records
+    /// scoped to the old session, so the first mutation requires fresh policy checks.
     #[must_use]
     pub fn spawn_resumed(
         resumed: ResumedSessionState,
         deps: SessionDependencies,
     ) -> AgentSessionHandle {
-        deps.orchestrator
-            .approval_store()
-            .restore_rules(resumed.approval_rules);
+        deps.orchestrator.approval_store().clear();
         let session_id = if resumed.session_id.is_empty() {
             format!("resumed-{}", now_unix_ms())
         } else {
@@ -156,9 +168,9 @@ impl AgentSession {
         initial_next_turn_id: TurnId,
         deps: SessionDependencies,
     ) -> AgentSessionHandle {
-        let (op_tx, op_rx) = mpsc::channel::<Op>();
+        let (op_tx, op_rx) = mpsc::channel::<(Op, CancelToken)>();
         let (event_tx, event_rx) = mpsc::channel::<Event>();
-        let (worker_tx, worker_rx) = mpsc::channel::<WorkerCmd>();
+        let (worker_tx, worker_rx) = mpsc::channel::<(WorkerCmd, CancelToken)>();
 
         let emitter = Arc::new(EventEmitter::new(event_tx, Arc::clone(&deps.host)));
         let control = Arc::new(SessionControlState::new());
@@ -197,6 +209,7 @@ impl AgentSession {
         AgentSessionHandle {
             session_id,
             op_tx,
+            latest: Mutex::new(CancelToken::new()),
             event_rx,
             threads: Mutex::new(Some((dispatcher, worker))),
         }
@@ -330,6 +343,7 @@ enum WorkerCmd {
     },
     RetryTurn {
         config: TurnConfig,
+        refresh_reason: Option<String>,
     },
     Compact {
         instructions: Option<String>,
@@ -338,12 +352,12 @@ enum WorkerCmd {
 }
 
 fn run_control_dispatcher(
-    op_rx: mpsc::Receiver<Op>,
-    worker_tx: mpsc::Sender<WorkerCmd>,
+    op_rx: mpsc::Receiver<(Op, CancelToken)>,
+    worker_tx: mpsc::Sender<(WorkerCmd, CancelToken)>,
     control: Arc<SessionControlState>,
     emitter: Arc<EventEmitter>,
 ) {
-    while let Ok(op) = op_rx.recv() {
+    while let Ok((op, attempt)) = op_rx.recv() {
         match op {
             Op::SubmitTurn {
                 turn_id,
@@ -353,17 +367,17 @@ fn run_control_dispatcher(
                 if control.stopping.load(Ordering::Acquire) {
                     continue;
                 }
-                let _ = worker_tx.send(WorkerCmd::SubmitTurn {
+                let _ = worker_tx.send((WorkerCmd::SubmitTurn {
                     turn_id,
                     input,
                     config,
-                });
+                }, attempt));
             }
-            Op::RetryTurn { config } => {
+            Op::RetryTurn { config, refresh_reason } => {
                 if control.stopping.load(Ordering::Acquire) {
                     continue;
                 }
-                let _ = worker_tx.send(WorkerCmd::RetryTurn { config });
+                let _ = worker_tx.send((WorkerCmd::RetryTurn { config, refresh_reason }, attempt));
             }
             Op::Steer { text, attachments } => {
                 if !text.trim().is_empty() || !attachments.is_empty() {
@@ -385,17 +399,20 @@ fn run_control_dispatcher(
                 }
             }
             Op::Interrupt => {
-                control.interrupt_active("已停止生成");
+                attempt.cancel();
+                if emitter.attempt.load(Ordering::Acquire) == attempt.attempt() {
+                    control.interrupt_active("已停止生成");
+                }
             }
             Op::Compact { instructions } => {
                 if !control.stopping.load(Ordering::Acquire) {
-                    let _ = worker_tx.send(WorkerCmd::Compact { instructions });
+                    let _ = worker_tx.send((WorkerCmd::Compact { instructions }, attempt));
                 }
             }
             Op::Shutdown => {
                 control.stopping.store(true, Ordering::Release);
                 control.interrupt_active("AI 会话正在关闭");
-                let _ = worker_tx.send(WorkerCmd::Stop);
+                let _ = worker_tx.send((WorkerCmd::Stop, CancelToken::new()));
                 break;
             }
         }
@@ -403,7 +420,7 @@ fn run_control_dispatcher(
     // Channel closed (handle dropped without explicit Shutdown).
     if !control.stopping.swap(true, Ordering::AcqRel) {
         control.interrupt_active("AI 会话句柄已释放");
-        let _ = worker_tx.send(WorkerCmd::Stop);
+        let _ = worker_tx.send((WorkerCmd::Stop, CancelToken::new()));
     }
 }
 
@@ -412,6 +429,7 @@ fn run_control_dispatcher(
 // ============================================================================
 
 struct EventEmitter {
+    attempt: AtomicU64,
     next_seq: AtomicU64,
     tx: mpsc::Sender<Event>,
     host: Arc<dyn WorkbookHostPort>,
@@ -420,6 +438,7 @@ struct EventEmitter {
 impl EventEmitter {
     fn new(tx: mpsc::Sender<Event>, host: Arc<dyn WorkbookHostPort>) -> Self {
         Self {
+            attempt: AtomicU64::new(0),
             next_seq: AtomicU64::new(1),
             tx,
             host,
@@ -429,6 +448,7 @@ impl EventEmitter {
     fn emit(&self, turn_id: Option<TurnId>, msg: EventMsg) {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let _ = self.tx.send(Event {
+            attempt: self.attempt.load(Ordering::Acquire),
             seq,
             turn_id,
             timestamp_ms: now_unix_ms(),
@@ -605,8 +625,8 @@ impl SessionWorker {
         control: Arc<SessionControlState>,
         emitter: Arc<EventEmitter>,
     ) -> Self {
-        let initial_tools = deps.router.definitions();
-        let cache_guard = PromptCacheGuard::with_tools(&deps.system_prompt, &initial_tools);
+        let initial_tools = deps.router.snapshot();
+        let cache_guard = PromptCacheGuard::with_snapshot(&deps.system_prompt, &initial_tools);
         Self {
             session_id,
             deps,
@@ -627,7 +647,7 @@ impl SessionWorker {
         }
     }
 
-    fn run(&mut self, worker_rx: mpsc::Receiver<WorkerCmd>) {
+    fn run(&mut self, worker_rx: mpsc::Receiver<(WorkerCmd, CancelToken)>) {
         self.emitter.emit(
             None,
             EventMsg::SessionReady {
@@ -636,7 +656,8 @@ impl SessionWorker {
             },
         );
 
-        while let Ok(cmd) = worker_rx.recv() {
+        while let Ok((cmd, attempt)) = worker_rx.recv() {
+            self.emitter.attempt.store(attempt.attempt(), Ordering::Release);
             match cmd {
                 WorkerCmd::SubmitTurn {
                     turn_id,
@@ -646,13 +667,13 @@ impl SessionWorker {
                     if self.control.stopping.load(Ordering::Acquire) {
                         break;
                     }
-                    self.execute_turn(turn_id, input, config);
+                    self.execute_turn(turn_id, input, config, attempt);
                 }
-                WorkerCmd::RetryTurn { config } => {
+                WorkerCmd::RetryTurn { config, refresh_reason } => {
                     if self.control.stopping.load(Ordering::Acquire) {
                         break;
                     }
-                    self.execute_retry_turn(config);
+                    self.execute_retry_turn(config, refresh_reason, attempt);
                 }
                 WorkerCmd::Compact { instructions } => {
                     if self.control.stopping.load(Ordering::Acquire) {
@@ -783,7 +804,7 @@ impl SessionWorker {
         turn_id: TurnId,
         context_mgr: &ContextManager,
         config: &TurnConfig,
-        tools: &[super::traits::ToolDefinition],
+        tools: &super::context::ToolSnapshot,
         custom_instructions: Option<&str>,
         force: bool,
         keep_recent_override: Option<usize>,
@@ -797,7 +818,7 @@ impl SessionWorker {
             CompactionOptions {
                 config: &config.provider,
                 system_prompt: &self.deps.system_prompt,
-                tools,
+                tool_tokens: tools.tokens,
                 previous_response_id: None,
                 custom_instructions,
                 force,
@@ -857,12 +878,8 @@ impl SessionWorker {
         let cancel = CancelToken::new();
         self.control.set_active_cancel(Some(cancel.clone()));
         let context_mgr = ContextManager::new(config.provider.max_context_tokens);
-        let tools = self.deps.router.definitions();
-        let tokens_before = context_mgr.estimate_tokens_with_tools(
-            &self.deps.system_prompt,
-            &tools,
-            self.transcript.items(),
-        );
+        let tools = self.deps.router.snapshot();
+        let tokens_before = self.transcript.estimated_tokens(&self.deps.system_prompt, tools.tokens);
 
         let res = self.run_compaction_pass(
             turn_id,
@@ -909,7 +926,12 @@ impl SessionWorker {
         }
     }
 
-    fn execute_retry_turn(&mut self, config: TurnConfig) {
+    fn execute_retry_turn(
+        &mut self,
+        config: TurnConfig,
+        refresh_reason: Option<String>,
+        attempt: CancelToken,
+    ) {
         let Some(saved) = self.retry_state.take() else {
             if self.transcript.is_empty() {
                 self.emitter.emit(
@@ -924,6 +946,7 @@ impl SessionWorker {
             }
             let turn_id = self.last_turn_id.max(1);
             self.run_turn_sampling_loop(
+                attempt,
                 turn_id,
                 config,
                 Vec::new(),
@@ -957,7 +980,17 @@ impl SessionWorker {
                 config_summary,
             },
         );
+        if let Some(reason) = refresh_reason {
+            let id = self.transcript.allocate_item_id();
+            self.emit_and_record_item(saved.turn_id, AgentItem::EnvironmentContext {
+                id,
+                turn_id: saved.turn_id,
+                content: format!("[重试前复核] {reason} 请先重新读取变化的来源，再规划写入。不要重复已经提交的操作。"),
+                revision: self.deps.host.current_revision().ok(),
+            });
+        }
         self.run_turn_sampling_loop(
+            attempt,
             saved.turn_id,
             config,
             saved.active_mounts,
@@ -970,7 +1003,13 @@ impl SessionWorker {
         );
     }
 
-    fn execute_turn(&mut self, requested_turn_id: Option<TurnId>, input: UserInput, config: TurnConfig) {
+    fn execute_turn(
+        &mut self,
+        requested_turn_id: Option<TurnId>,
+        input: UserInput,
+        config: TurnConfig,
+        attempt: CancelToken,
+    ) {
         self.retry_state = None;
         let turn_id = requested_turn_id.unwrap_or(self.next_turn_id);
         self.next_turn_id = self.next_turn_id.max(turn_id.saturating_add(1));
@@ -1097,6 +1136,7 @@ impl SessionWorker {
         );
 
         self.run_turn_sampling_loop(
+            attempt,
             turn_id,
             config,
             active_mounts,
@@ -1112,6 +1152,7 @@ impl SessionWorker {
     #[allow(clippy::too_many_arguments)]
     fn run_turn_sampling_loop(
         &mut self,
+        cancel: CancelToken,
         turn_id: TurnId,
         config: TurnConfig,
         mut active_mounts: Vec<AttachmentRef>,
@@ -1122,7 +1163,6 @@ impl SessionWorker {
         mut completion_notes: Vec<String>,
         mut last_assistant_text: String,
     ) {
-        let cancel = CancelToken::new();
         self.control.set_active_cancel(Some(cancel.clone()));
 
         let context_mgr = ContextManager::new(config.provider.max_context_tokens);
@@ -1138,7 +1178,7 @@ impl SessionWorker {
             self.drain_steers_into_transcript(turn_id, &mut active_mounts, &context_mgr);
 
             // 2. Proactive token-aware compaction before sampling.
-            let tools = self.deps.router.definitions();
+            let tools = self.deps.router.snapshot();
             match self.run_compaction_pass(
                 turn_id,
                 &context_mgr,
@@ -1169,10 +1209,10 @@ impl SessionWorker {
             }
 
             // 3. Verify strict Prompt Cache prefix invariance.
-            let cache_check = self.cache_guard.verify_prefix_with_tools(
+            let cache_check = self.cache_guard.verify_transcript(
                 &self.deps.system_prompt,
                 &tools,
-                self.transcript.items(),
+                &self.transcript,
             );
             if let Some(warn) = cache_check.warning {
                 self.emitter.emit(
@@ -1189,8 +1229,8 @@ impl SessionWorker {
                 config: config.provider.clone(),
                 wire_api: config.provider.wire_api,
                 system_prompt: self.deps.system_prompt.clone(),
-                items: self.transcript.items().to_vec(),
-                tools: tools.clone(),
+                items: self.transcript.shared_items(),
+                tools: Arc::clone(&tools.definitions),
                 parallel_tool_calls: config.enable_parallel_reads,
                 previous_response_id: None,
                 prompt_cache_key: Some(format!("cellan-{}", self.session_id)),
@@ -1199,6 +1239,7 @@ impl SessionWorker {
             let mut reasoning_item_id: Option<ItemId> = None;
             let mut assistant_item_id: Option<ItemId> = None;
             let mut completed_payload: Option<CompletedRound> = None;
+            let mut response_messages = Vec::new();
             let mut overflow_err: Option<String> = None;
             let mut provider_err: Option<String> = None;
 
@@ -1210,6 +1251,7 @@ impl SessionWorker {
                 cancel.clone(),
                 &mut |ev| match ev {
                     ProviderEvent::ResponseStarted { .. } => {}
+                    ProviderEvent::ResponseMessages(messages) => response_messages = messages,
                     ProviderEvent::ReasoningDelta(delta) => {
                         if delta.is_empty() {
                             return;
@@ -1298,8 +1340,8 @@ impl SessionWorker {
                         encrypted_reasoning,
                         tool_calls,
                         parse_errors,
-                        finish_reason,
                         usage,
+                        ..
                     } => {
                         completed_payload = Some(CompletedRound {
                             response_id,
@@ -1308,7 +1350,6 @@ impl SessionWorker {
                             encrypted_reasoning,
                             tool_calls,
                             parse_errors,
-                            finish_reason,
                             usage,
                         });
                     }
@@ -1468,8 +1509,15 @@ impl SessionWorker {
                 self.record_rollout(Some(turn_id), RolloutPayload::Item(reasoning_item));
             }
 
-            if !completed.visible_text.is_empty() || assistant_item_id.is_some() {
-                let id = match assistant_item_id {
+            if response_messages.is_empty()
+                && (!completed.visible_text.is_empty() || assistant_item_id.is_some())
+            {
+                // Chat Completions has no per-message phase. Its finish reason
+                // ("stop", "tool_calls", ...) is never a Responses input phase.
+                response_messages.push((completed.visible_text, None));
+            }
+            for (text, phase) in response_messages {
+                let id = match assistant_item_id.take() {
                     Some(existing) => existing,
                     None => {
                         let fresh = self.transcript.allocate_item_id();
@@ -1487,12 +1535,8 @@ impl SessionWorker {
                         fresh
                     }
                 };
-                last_assistant_text = completed.visible_text.clone();
-                let assistant_item = AgentItem::AssistantMessage {
-                    id,
-                    text: completed.visible_text,
-                    phase: completed.finish_reason,
-                };
+                last_assistant_text.clone_from(&text);
+                let assistant_item = AgentItem::AssistantMessage { id, text, phase };
                 self.transcript.append(assistant_item.clone());
                 self.emitter.emit(
                     Some(turn_id),
@@ -1604,7 +1648,7 @@ impl SessionWorker {
             let tool_ctx = ToolExecutionContext {
                 host: self.deps.host.as_ref(),
                 code_backend: self.deps.code_backend.as_deref(),
-                approval_policy: config.approval_policy,
+                approval_policy: cancel.effective_policy(config.approval_policy),
                 confirm_blank_writes: config.confirm_blank_writes,
                 mounts: &active_mounts,
                 output_dir: active_output_dir.as_deref(),
@@ -1621,6 +1665,7 @@ impl SessionWorker {
                 rollout: self.deps.rollout.as_ref(),
             };
 
+            cancel.begin_response();
             let outcomes = self.deps.orchestrator.execute_batch(
                 &invocations,
                 self.deps.router.as_ref(),
@@ -1833,7 +1878,6 @@ struct CompletedRound {
     encrypted_reasoning: Option<String>,
     tool_calls: Vec<ProviderToolCall>,
     parse_errors: Vec<String>,
-    finish_reason: Option<String>,
     usage: TokenUsage,
 }
 
@@ -2521,7 +2565,7 @@ mod tests {
 
         handle.stop_and_join();
 
-        // Rollout must contain the persisted ApproveForSession rule for resume!
+        // Preserve the decision for audit without granting authority on resume.
         let resumed = RolloutRecorder::resume_session(&rollout_path).unwrap();
         assert_eq!(
             resumed.approval_rules,
@@ -2753,7 +2797,7 @@ mod tests {
     }
 
     #[test]
-    fn resumed_session_restores_transcript_and_session_approval_rules() {
+    fn resumed_session_restores_transcript_and_requires_fresh_approval() {
         let env = TestEnv::new("ai-session-resume");
         let rollout_path = env.path("resume.jsonl");
         {
@@ -2830,10 +2874,12 @@ mod tests {
             }),
         ]));
 
-        let handle = AgentSession::spawn_resumed(
-            resumed,
-            base_deps(provider, host, router, None),
-        );
+        let deps = base_deps(provider, host, router, None);
+        assert_eq!(resumed.approval_rules.len(), 1);
+        // The caller may supply an existing orchestrator. Neither its live
+        // grant nor the recorded grant carries over to this new session.
+        deps.orchestrator.approval_store().remember(resumed.approval_rules[0].clone());
+        let handle = AgentSession::spawn_resumed(resumed, deps);
         assert_eq!(handle.session_id(), "sess-prev");
 
         handle
@@ -2851,8 +2897,24 @@ mod tests {
             })
             .unwrap();
 
+        loop {
+            let ev = handle.recv_event_timeout(Duration::from_secs(5)).expect("approval timeout");
+            match ev.msg {
+                EventMsg::ApprovalRequested { request } => {
+                    assert_eq!(request.call_id, "c_resumed");
+                    assert_eq!(write_tool.executions.load(Ordering::SeqCst), 0);
+                    handle.submit(Op::ResolveApproval {
+                        approval_id: request.approval_id,
+                        decision: ApprovalDecision::Approve,
+                    }).unwrap();
+                    break;
+                }
+                EventMsg::TurnCompleted { .. } => panic!("resumed write bypassed approval"),
+                _ => {}
+            }
+        }
         let events = drain_until_turn_completed(&handle);
-        // Must NOT prompt for approval because ApproveForSession rule was restored!
+        // One fresh approval covers exactly this invocation.
         assert!(
             !events
                 .iter()
@@ -2975,7 +3037,7 @@ mod tests {
 
         let provider = Arc::new(ScriptedProvider::new(vec![Box::new(
             move |req, _cancel, on_event| {
-                for item in &req.items {
+                for item in req.items.iter() {
                     if let AgentItem::EnvironmentContext { content, .. } = item {
                         captured_clone.lock().unwrap().push(content.clone());
                     }
@@ -3058,7 +3120,7 @@ mod tests {
                 seen_clone
                     .lock()
                     .unwrap()
-                    .push((req.config.native_tools, req.items.clone()));
+                    .push((req.config.native_tools, req.items.to_vec()));
                 on_event(ProviderEvent::Failed(
                     "model does not support tools".to_owned(),
                 ));
@@ -3069,7 +3131,7 @@ mod tests {
                 seen_clone2
                     .lock()
                     .unwrap()
-                    .push((req.config.native_tools, req.items.clone()));
+                    .push((req.config.native_tools, req.items.to_vec()));
                 on_event(ProviderEvent::Completed {
                     response_id: Some("r3".to_owned()),
                     visible_text: "重试成功，A1 已写入".to_owned(),
@@ -3123,7 +3185,7 @@ mod tests {
 
         // Now retry with native_tools = false on the exact same transcript.
         cfg.provider.native_tools = false;
-        handle.submit(Op::RetryTurn { config: cfg }).unwrap();
+        handle.submit(Op::RetryTurn { config: cfg, refresh_reason: None }).unwrap();
 
         let retry_events = drain_until_turn_completed(&handle);
         let (final_text, retry_undo_ids) = retry_events
