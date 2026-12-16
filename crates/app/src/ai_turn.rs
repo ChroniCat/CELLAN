@@ -5724,6 +5724,9 @@ impl SheetApp {
                         self.ai.status_hint = "已拒绝本次操作，AI 正在调整方案…".into();
                     }
                 }
+                EventMsg::SteerApplied { .. } => {
+                    self.ai.status_hint = "已接收补充指令，正在调整方案…".into();
+                }
                 EventMsg::TurnDiffUpdated {
                     preview,
                     committed_undo_ids,
@@ -5762,8 +5765,8 @@ impl SheetApp {
                 }
                 EventMsg::Compacted {
                     mode,
-                    tokens_before,
-                    tokens_after,
+                    before_tokens,
+                    after_tokens,
                     summary_preview,
                     ..
                 } => {
@@ -5773,13 +5776,11 @@ impl SheetApp {
                         CompactionMode::DeterministicFallback => "结构折叠",
                     };
                     self.ai.last_compaction_notice = Some(format!(
-                        "上下文已压缩（{mode_lbl}：{tokens_before} -> {tokens_after} tokens）"
+                        "上下文已压缩（{mode_lbl}：{before_tokens} -> {after_tokens} tokens）"
                     ));
-                    self.ai.status_hint = if summary_preview.trim().is_empty() {
-                        "已完成上下文压缩".into()
-                    } else {
-                        summary_preview
-                    };
+                    self.ai.status_hint = summary_preview
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "已完成上下文压缩".into());
                 }
                 EventMsg::TokenUsageUpdated { usage, .. } => {
                     self.ai.token_usage = usage;
@@ -7082,6 +7083,7 @@ mod tests {
             execution_mode: AiExecutionMode::Turbo,
             allow_unframed_text: false,
             wire_api: crate::ai_runtime::protocol::WireApi::Responses,
+            reasoning_effort: Some(crate::ai_runtime::protocol::ReasoningEffort::XHigh),
             code_backend: crate::ai_runtime::traits::SandboxBackendKind::OsPython,
             python_exe_path: r"C:\Python312\python.exe".into(),
             fallback_to_monty: false,

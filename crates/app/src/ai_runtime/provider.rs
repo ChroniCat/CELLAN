@@ -30,7 +30,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use super::protocol::{
-    AgentItem, CompactionMode, ModelProviderConfig, TokenUsage, ToolSource, WireApi,
+    AgentItem, CompactionMode, ModelProviderConfig, ReasoningEffort, TokenUsage, ToolSource,
+    WireApi,
 };
 use super::traits::{
     CancelToken, CompactionRequest, CompactionResponse, ModelProvider, ProviderEvent,
@@ -169,6 +170,66 @@ fn is_tools_unsupported_body(body: &str) -> bool {
 
 fn is_stream_options_rejected(status: u32, body: &str) -> bool {
     matches!(status, 400 | 422) && body.to_ascii_lowercase().contains("stream_options")
+}
+
+fn body_mentions_param_rejection(lower: &str) -> bool {
+    [
+        "unsupported",
+        "not supported",
+        "does not support",
+        "unknown parameter",
+        "unrecognized",
+        "extra_forbidden",
+        "not permitted",
+        "invalid",
+        "verified",
+        "不支持",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+}
+
+fn is_reasoning_effort_rejected(status: u32, body: &str) -> bool {
+    matches!(status, 400 | 422)
+        && !is_context_overflow_message(body)
+        && body.to_ascii_lowercase().contains("reasoning_effort")
+}
+
+fn is_thinking_param_rejected(status: u32, body: &str) -> bool {
+    if !matches!(status, 400 | 422) || is_context_overflow_message(body) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("thinking") && body_mentions_param_rejection(&lower)
+}
+
+fn is_responses_reasoning_summary_rejected(status: u32, body: &str) -> bool {
+    if !matches!(status, 400 | 422) || is_context_overflow_message(body) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("reasoning.summary")
+        || lower.contains("reasoning summaries")
+        || lower.contains("reasoning summary")
+        || (lower.contains("summary") && body_mentions_param_rejection(&lower))
+}
+
+fn is_responses_include_rejected(status: u32, body: &str) -> bool {
+    if !matches!(status, 400 | 422) || is_context_overflow_message(body) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("reasoning.encrypted_content")
+        || lower.contains("encrypted_content")
+        || (lower.contains("\"include\"") && body_mentions_param_rejection(&lower))
+}
+
+fn is_responses_reasoning_param_rejected(status: u32, body: &str) -> bool {
+    if !matches!(status, 400 | 422) || is_context_overflow_message(body) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("reasoning") && body_mentions_param_rejection(&lower)
 }
 
 /// Classifies an HTTP status code + error body snippet into a [`ProviderError`].
@@ -314,6 +375,19 @@ fn is_official_openai_host(host: &str) -> bool {
 
 fn is_official_deepseek_host(https: bool, port: u16, host: &str) -> bool {
     https && port == 443 && host.eq_ignore_ascii_case("api.deepseek.com")
+}
+
+fn is_deepseek_target(ep: &ProviderEndpoint, model: &str) -> bool {
+    ep.host.to_ascii_lowercase().contains("deepseek")
+        || model.to_ascii_lowercase().contains("deepseek")
+}
+
+fn is_deepseek_reasoner_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("reasoner")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "r1")
 }
 
 fn resolve_effective_wire_api(path_part: &str, host: &str, https: bool, requested: WireApi) -> WireApi {
@@ -721,10 +795,35 @@ fn serialize_responses_input(items: &[AgentItem]) -> Vec<JsonValue> {
     input
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ResponsesBodyOptions {
+    include_reasoning: bool,
+    include_reasoning_summary: bool,
+    include_encrypted_reasoning: bool,
+}
+
+impl Default for ResponsesBodyOptions {
+    fn default() -> Self {
+        Self {
+            include_reasoning: true,
+            include_reasoning_summary: true,
+            include_encrypted_reasoning: true,
+        }
+    }
+}
+
 /// Builds a deterministic, prefix-cache-friendly OpenAI Responses API request
 /// payload (`POST /v1/responses`).
 #[must_use]
 pub fn build_responses_request_body(req: &ProviderRequest) -> JsonValue {
+    build_responses_request_body_with_options(req, ResponsesBodyOptions::default())
+}
+
+#[must_use]
+fn build_responses_request_body_with_options(
+    req: &ProviderRequest,
+    opts: ResponsesBodyOptions,
+) -> JsonValue {
     let mut body = JsonMap::new();
     body.insert("model".to_owned(), json!(req.config.model.trim()));
     if !req.system_prompt.is_empty() {
@@ -769,25 +868,32 @@ pub fn build_responses_request_body(req: &ProviderRequest) -> JsonValue {
     {
         body.insert("prompt_cache_key".to_owned(), json!(cache_key.trim()));
     }
-    if let Some(effort) = req
-        .config
-        .reasoning_effort
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        body.insert(
-            "reasoning".to_owned(),
-            json!({
-                "effort": effort.trim(),
-                "summary": "auto",
-            }),
-        );
-        body.insert(
-            "include".to_owned(),
-            json!(["reasoning.encrypted_content"]),
-        );
-    } else if let Some(temp) = req.config.temperature {
-        body.insert("temperature".to_owned(), json!(temp));
+    match (opts.include_reasoning, req.config.reasoning_effort) {
+        (true, Some(ReasoningEffort::None)) => {
+            body.insert(
+                "reasoning".to_owned(),
+                json!({ "effort": ReasoningEffort::None.as_wire_str() }),
+            );
+        }
+        (true, Some(effort)) => {
+            let mut reasoning = JsonMap::new();
+            reasoning.insert("effort".to_owned(), json!(effort.as_wire_str()));
+            if opts.include_reasoning_summary {
+                reasoning.insert("summary".to_owned(), json!("auto"));
+            }
+            body.insert("reasoning".to_owned(), JsonValue::Object(reasoning));
+            if opts.include_encrypted_reasoning {
+                body.insert(
+                    "include".to_owned(),
+                    json!(["reasoning.encrypted_content"]),
+                );
+            }
+        }
+        _ => {
+            if let Some(temp) = req.config.temperature {
+                body.insert("temperature".to_owned(), json!(temp));
+            }
+        }
     }
     canonicalize_json(&JsonValue::Object(body))
 }
@@ -816,7 +922,11 @@ pub fn build_responses_compact_body(req: &CompactionRequest) -> JsonValue {
     canonicalize_json(&JsonValue::Object(body))
 }
 
-fn serialize_chat_messages(system_prompt: &str, items: &[AgentItem]) -> Vec<JsonValue> {
+fn serialize_chat_messages(
+    system_prompt: &str,
+    items: &[AgentItem],
+    preserve_empty_tool_reasoning: bool,
+) -> Vec<JsonValue> {
     let mut messages = Vec::with_capacity(items.len() + 1);
     if !system_prompt.is_empty() {
         messages.push(json!({
@@ -916,14 +1026,17 @@ fn serialize_chat_messages(system_prompt: &str, items: &[AgentItem]) -> Vec<Json
                 let mut msg = JsonMap::new();
                 msg.insert("role".to_owned(), json!("assistant"));
                 msg.insert("content".to_owned(), json!(text_parts.join("\n")));
-                if !tool_calls.is_empty() {
+                let has_tool_calls = !tool_calls.is_empty();
+                if has_tool_calls {
                     msg.insert("tool_calls".to_owned(), JsonValue::Array(tool_calls));
-                    if !reasoning_parts.is_empty() {
-                        msg.insert(
-                            "reasoning_content".to_owned(),
-                            json!(reasoning_parts.join("\n")),
-                        );
-                    }
+                }
+                if !reasoning_parts.is_empty() {
+                    msg.insert(
+                        "reasoning_content".to_owned(),
+                        json!(reasoning_parts.join("\n")),
+                    );
+                } else if preserve_empty_tool_reasoning && has_tool_calls {
+                    msg.insert("reasoning_content".to_owned(), json!(""));
                 }
                 messages.push(JsonValue::Object(msg));
             }
@@ -955,7 +1068,7 @@ fn serialize_text_tool_chat_messages(
     items: &[AgentItem],
     tools: &[JsonValue],
 ) -> Vec<JsonValue> {
-    let raw_messages = serialize_chat_messages(system_prompt, items);
+    let raw_messages = serialize_chat_messages(system_prompt, items, false);
     let mut input = raw_messages.into_iter().peekable();
     let mut result: Vec<JsonValue> = Vec::new();
     let mut instructions = input
@@ -1056,6 +1169,16 @@ pub fn build_chat_completions_request_body(
     req: &ProviderRequest,
     include_stream_options: bool,
 ) -> JsonValue {
+    build_chat_completions_request_body_with_options(ep, req, include_stream_options, true)
+}
+
+#[must_use]
+fn build_chat_completions_request_body_with_options(
+    ep: &ProviderEndpoint,
+    req: &ProviderRequest,
+    include_stream_options: bool,
+    include_reasoning_param: bool,
+) -> JsonValue {
     let mut body = JsonMap::new();
     body.insert("model".to_owned(), json!(req.config.model.trim()));
     body.insert("stream".to_owned(), json!(true));
@@ -1065,13 +1188,41 @@ pub fn build_chat_completions_request_body(
     if let Some(temp) = req.config.temperature {
         body.insert("temperature".to_owned(), json!(temp));
     }
-    if let Some(effort) = req
-        .config
-        .reasoning_effort
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        body.insert("reasoning_effort".to_owned(), json!(effort.trim()));
+
+    let deepseek_target = is_deepseek_target(ep, &req.config.model);
+    let official_deepseek = is_official_deepseek_host(ep.https, ep.port, &ep.host);
+    let deepseek_reasoner_model = is_deepseek_reasoner_model(&req.config.model);
+    let mut deepseek_thinking_enabled = false;
+
+    match req.config.reasoning_effort {
+        Some(effort) if deepseek_target => {
+            let enabled = effort.enables_thinking();
+            deepseek_thinking_enabled = enabled;
+            if include_reasoning_param {
+                body.insert(
+                    "thinking".to_owned(),
+                    json!({ "type": if enabled { "enabled" } else { "disabled" } }),
+                );
+            }
+        }
+        Some(effort) => {
+            if include_reasoning_param {
+                body.insert("reasoning_effort".to_owned(), json!(effort.as_wire_str()));
+            }
+        }
+        None => {
+            if official_deepseek {
+                if deepseek_reasoner_model {
+                    deepseek_thinking_enabled = true;
+                } else if req.config.native_tools && include_reasoning_param {
+                    // DeepSeek's thinking mode requires reasoning even for completed earlier turns;
+                    // disable by default on non-reasoner models unless caller explicitly opted in.
+                    body.insert("thinking".to_owned(), json!({"type": "disabled"}));
+                }
+            } else if deepseek_target && deepseek_reasoner_model {
+                deepseek_thinking_enabled = true;
+            }
+        }
     }
 
     let ordered_tools = sorted_tools(&req.tools);
@@ -1095,7 +1246,11 @@ pub fn build_chat_completions_request_body(
     if req.config.native_tools {
         body.insert(
             "messages".to_owned(),
-            JsonValue::Array(serialize_chat_messages(&req.system_prompt, &req.items)),
+            JsonValue::Array(serialize_chat_messages(
+                &req.system_prompt,
+                &req.items,
+                deepseek_thinking_enabled,
+            )),
         );
         if !chat_tools.is_empty() {
             body.insert("tools".to_owned(), JsonValue::Array(chat_tools));
@@ -1103,17 +1258,6 @@ pub fn build_chat_completions_request_body(
                 "parallel_tool_calls".to_owned(),
                 json!(req.parallel_tool_calls),
             );
-        }
-        // DeepSeek's thinking mode requires reasoning even for completed earlier turns;
-        // disable by default unless caller explicitly opted into reasoning_effort.
-        if is_official_deepseek_host(ep.https, ep.port, &ep.host)
-            && req
-                .config
-                .reasoning_effort
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-        {
-            body.insert("thinking".to_owned(), json!({"type": "disabled"}));
         }
     } else {
         body.insert(
@@ -2711,6 +2855,7 @@ fn parse_remote_compaction_response(
                         output: parsed_out,
                         summary: String::new(),
                         is_denied: false,
+                        duration_ms: 0,
                         undo_ids: Vec::new(),
                         exported_files: Vec::new(),
                     });
@@ -3828,44 +3973,93 @@ impl HttpModelProvider {
 
         match ep.wire_api {
             WireApi::Responses => {
-                let body = build_responses_request_body(&req).to_string();
-                let mut sink = ResponsesStreamAssembler::new();
-                let mut emitted_any = false;
-                let mut wrapped = |ev: ProviderEvent| {
-                    emitted_any = true;
-                    on_event(ev);
-                };
-                let mut target = BodyTarget::Stream {
-                    sink: &mut sink,
-                    on_event: &mut wrapped,
-                    allow_unframed_text: req.config.allow_unframed_text,
-                };
-                match execute_http_post(
-                    &ep,
-                    &ep.request_path,
-                    "text/event-stream",
-                    &req.config.api_key,
-                    body.as_bytes(),
-                    &cancel,
-                    &mut target,
-                ) {
-                    Ok(()) => Ok(()),
-                    Err(TransportFailure::HttpStatus { status, .. })
-                        if auto_fallback_allowed
-                            && !emitted_any
-                            && matches!(status, 404 | 405 | 501) =>
-                    {
-                        let fallback_ep = validate_provider_endpoint(
-                            &req.config,
-                            WireApi::ChatCompletions,
-                        )?;
-                        self.stream_chat_round(&fallback_ep, &req, &cancel, on_event)
-                    }
-                    Err(fail) => Err(fail.into_provider_error()),
-                }
+                self.stream_responses_round(&ep, &req, auto_fallback_allowed, &cancel, on_event)
             }
             WireApi::ChatCompletions | WireApi::Auto => {
                 self.stream_chat_round(&ep, &req, &cancel, on_event)
+            }
+        }
+    }
+
+    fn stream_responses_round(
+        &self,
+        ep: &ProviderEndpoint,
+        req: &ProviderRequest,
+        auto_fallback_allowed: bool,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(ProviderEvent),
+    ) -> Result<(), ProviderError> {
+        let mut opts = ResponsesBodyOptions::default();
+        loop {
+            let body = build_responses_request_body_with_options(req, opts).to_string();
+            let mut sink = ResponsesStreamAssembler::new();
+            let mut emitted_any = false;
+            let mut wrapped = |ev: ProviderEvent| {
+                emitted_any = true;
+                on_event(ev);
+            };
+            let mut target = BodyTarget::Stream {
+                sink: &mut sink,
+                on_event: &mut wrapped,
+                allow_unframed_text: req.config.allow_unframed_text,
+            };
+            match execute_http_post(
+                ep,
+                &ep.request_path,
+                "text/event-stream",
+                &req.config.api_key,
+                body.as_bytes(),
+                cancel,
+                &mut target,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(TransportFailure::HttpStatus { status, .. })
+                    if auto_fallback_allowed
+                        && !emitted_any
+                        && matches!(status, 404 | 405 | 501) =>
+                {
+                    let fallback_ep =
+                        validate_provider_endpoint(&req.config, WireApi::ChatCompletions)?;
+                    return self.stream_chat_round(&fallback_ep, req, cancel, on_event);
+                }
+                Err(TransportFailure::HttpStatus { status, body })
+                    if !emitted_any
+                        && opts.include_reasoning
+                        && req
+                            .config
+                            .reasoning_effort
+                            .is_some_and(ReasoningEffort::enables_thinking)
+                        && opts.include_reasoning_summary
+                        && is_responses_reasoning_summary_rejected(status, &body) =>
+                {
+                    opts.include_reasoning_summary = false;
+                    continue;
+                }
+                Err(TransportFailure::HttpStatus { status, body })
+                    if !emitted_any
+                        && opts.include_reasoning
+                        && req
+                            .config
+                            .reasoning_effort
+                            .is_some_and(ReasoningEffort::enables_thinking)
+                        && opts.include_encrypted_reasoning
+                        && is_responses_include_rejected(status, &body) =>
+                {
+                    opts.include_encrypted_reasoning = false;
+                    continue;
+                }
+                Err(TransportFailure::HttpStatus { status, body })
+                    if !emitted_any
+                        && opts.include_reasoning
+                        && req.config.reasoning_effort.is_some()
+                        && is_responses_reasoning_param_rejected(status, &body) =>
+                {
+                    opts.include_reasoning = false;
+                    opts.include_reasoning_summary = false;
+                    opts.include_encrypted_reasoning = false;
+                    continue;
+                }
+                Err(fail) => return Err(fail.into_provider_error()),
             }
         }
     }
@@ -3878,9 +4072,15 @@ impl HttpModelProvider {
         on_event: &mut dyn FnMut(ProviderEvent),
     ) -> Result<(), ProviderError> {
         let mut include_stream_options = true;
+        let mut include_reasoning_param = true;
         loop {
-            let body =
-                build_chat_completions_request_body(ep, req, include_stream_options).to_string();
+            let body = build_chat_completions_request_body_with_options(
+                ep,
+                req,
+                include_stream_options,
+                include_reasoning_param,
+            )
+            .to_string();
             let mut sink = ChatStreamAssembler::new();
             let mut emitted_any = false;
             let mut wrapped = |ev: ProviderEvent| {
@@ -3908,6 +4108,15 @@ impl HttpModelProvider {
                         && is_stream_options_rejected(status, &body) =>
                 {
                     include_stream_options = false;
+                    continue;
+                }
+                Err(TransportFailure::HttpStatus { status, body })
+                    if include_reasoning_param
+                        && !emitted_any
+                        && (is_reasoning_effort_rejected(status, &body)
+                            || is_thinking_param_rejected(status, &body)) =>
+                {
+                    include_reasoning_param = false;
                     continue;
                 }
                 Err(fail) => return Err(fail.into_provider_error()),
@@ -4428,6 +4637,7 @@ mod tests {
             output: json!({"rows": 10}),
             summary: "ok".to_owned(),
             is_denied: false,
+            duration_ms: 0,
             undo_ids: Vec::new(),
             exported_files: Vec::new(),
         });
@@ -5413,5 +5623,445 @@ mod tests {
             );
         }
         assert!(msg.contains("[REDACTED]"), "expected redaction marker: {msg}");
+    }
+
+    #[test]
+    fn responses_api_reasoning_effort_serialization_and_summary_fallback_loopback() {
+        let base_req = |effort: Option<ReasoningEffort>| ProviderRequest {
+            config: ModelProviderConfig {
+                base_url: "https://api.openai.com/v1".to_owned(),
+                api_key: "sk-test".to_owned(),
+                model: "gpt-5-codex".to_owned(),
+                wire_api: WireApi::Responses,
+                temperature: Some(0.2_f64),
+                reasoning_effort: effort,
+                ..ModelProviderConfig::default()
+            },
+            wire_api: WireApi::Responses,
+            system_prompt: "STATIC".to_owned(),
+            items: vec![AgentItem::UserMessage {
+                id: 1,
+                text: "分析利润表".to_owned(),
+                attachments: Vec::new(),
+                steered: false,
+            }],
+            tools: Vec::new(),
+            parallel_tool_calls: false,
+            previous_response_id: None,
+            prompt_cache_key: None,
+        };
+
+        // 1) Default (`None`): no forced `reasoning` or `include`, preserves temperature.
+        let default_body = build_responses_request_body(&base_req(None));
+        assert!(default_body.get("reasoning").is_none());
+        assert!(default_body.get("include").is_none());
+        assert_eq!(default_body["temperature"], json!(0.2_f64));
+
+        // 2) `Some(ReasoningEffort::None)`: emits `{"effort": "none"}` without `summary: "auto"` or `include`.
+        let none_body = build_responses_request_body(&base_req(Some(ReasoningEffort::None)));
+        assert_eq!(none_body["reasoning"], json!({"effort": "none"}));
+        assert!(none_body["reasoning"].get("summary").is_none());
+        assert!(none_body.get("include").is_none());
+
+        // 3) Active reasoning efforts (`Minimal`..=`Max`): emit `effort` + `summary: "auto"` + `include`.
+        for effort in [
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+            ReasoningEffort::Max,
+        ] {
+            let body = build_responses_request_body(&base_req(Some(effort)));
+            assert_eq!(
+                body["reasoning"],
+                json!({
+                    "effort": effort.as_wire_str(),
+                    "summary": "auto",
+                })
+            );
+            assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        }
+
+        // 4) Loopback `/v1/responses`: HTTP 400 rejecting `reasoning.summary` retries once
+        //    preserving exact `effort: "xhigh"` without `"summary"` and streams live reasoning!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut r1 = accept_http_request(&listener);
+            assert!(r1.request_line.starts_with("POST /v1/responses "));
+            let sent1: JsonValue = serde_json::from_slice(&r1.body).unwrap();
+            assert_eq!(
+                sent1["reasoning"],
+                json!({"effort": "xhigh", "summary": "auto"})
+            );
+            assert_eq!(sent1["include"], json!(["reasoning.encrypted_content"]));
+            let err400 = r#"{"error":{"message":"Your organization must be verified to generate reasoning summaries (reasoning.summary)"}}"#;
+            write!(
+                r1.stream,
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err400.len(),
+                err400
+            )
+            .unwrap();
+
+            let mut r2 = accept_http_request(&listener);
+            assert!(r2.request_line.starts_with("POST /v1/responses "));
+            let sent2: JsonValue = serde_json::from_slice(&r2.body).unwrap();
+            assert_eq!(sent2["reasoning"], json!({"effort": "xhigh"}));
+            assert!(sent2["reasoning"].get("summary").is_none());
+            assert_eq!(sent2["include"], json!(["reasoning.encrypted_content"]));
+
+            r2.stream.write_all(SSE_HEADERS).unwrap();
+            write_chunk(
+                &mut r2.stream,
+                b"event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"\xE5\x85\x88\xE6\xA0\xB8\xE5\xAF\xB9\xE5\x90\x88\xE8\xAE\xA1\"}\n\n",
+            );
+            write_chunk(
+                &mut r2.stream,
+                b"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"\xE5\x85\x88\xE6\xA0\xB8\xE5\xAF\xB9\xE5\x90\x88\xE8\xAE\xA1\"}],\"encrypted_content\":\"enc_xhigh_99\"}}\n\n",
+            );
+            write_chunk(
+                &mut r2.stream,
+                b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"\xE6\xA0\xB8\xE5\xAF\xB9\xE5\xAE\x8C\xE6\x88\x90\"}\n\n",
+            );
+            write_chunk(
+                &mut r2.stream,
+                b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_xhigh\",\"usage\":{\"input_tokens\":100,\"output_tokens\":40,\"output_tokens_details\":{\"reasoning_tokens\":25},\"total_tokens\":140}}}\n\n",
+            );
+            finish_chunked(&mut r2.stream);
+        });
+
+        let mut cfg = loopback_config(port, "/v1", WireApi::Responses);
+        cfg.reasoning_effort = Some(ReasoningEffort::XHigh);
+        let req = ProviderRequest {
+            config: cfg,
+            wire_api: WireApi::Responses,
+            system_prompt: "SYS".to_owned(),
+            items: vec![AgentItem::UserMessage {
+                id: 1,
+                text: "请核对利润".to_owned(),
+                attachments: Vec::new(),
+                steered: false,
+            }],
+            tools: Vec::new(),
+            parallel_tool_calls: false,
+            previous_response_id: None,
+            prompt_cache_key: None,
+        };
+        let mut events = Vec::new();
+        HttpModelProvider::new()
+            .stream_round(req, CancelToken::new(), &mut |ev| events.push(ev))
+            .unwrap();
+        server.join().unwrap();
+
+        let Some(ProviderEvent::Completed {
+            visible_text,
+            reasoning,
+            encrypted_reasoning,
+            usage,
+            ..
+        }) = events.last()
+        else {
+            panic!("expected Completed event, got {events:?}");
+        };
+        assert_eq!(visible_text, "核对完成");
+        assert_eq!(reasoning.as_deref(), Some("先核对合计"));
+        assert_eq!(encrypted_reasoning.as_deref(), Some("enc_xhigh_99"));
+        assert_eq!(usage.reasoning_tokens, 25);
+    }
+
+    #[test]
+    fn chat_completions_deepseek_thinking_preserves_reasoning_content_across_tool_and_final_turns() {
+        let official_ep =
+            parse_provider_endpoint("https://api.deepseek.com/v1", WireApi::ChatCompletions)
+                .unwrap();
+        let proxy_ep =
+            parse_provider_endpoint("https://gateway.internal/v1", WireApi::ChatCompletions)
+                .unwrap();
+
+        let multi_round_items = vec![
+            AgentItem::UserMessage {
+                id: 1,
+                text: "核对 A 列与 B 列".to_owned(),
+                attachments: Vec::new(),
+                steered: false,
+            },
+            // Round 1: Reasoning + ToolCall -> ToolOutput
+            AgentItem::Reasoning {
+                id: 2,
+                summary: "摘要1".to_owned(),
+                raw_content: Some("第1轮深度思考：先检查 A 列".to_owned()),
+                encrypted_content: None,
+            },
+            AgentItem::ToolCall {
+                id: 3,
+                call_id: "call_r1".to_owned(),
+                name: "a_inspect_sheet".to_owned(),
+                arguments: json!({"range": "A1:A10"}),
+                source: ToolSource::Native,
+            },
+            AgentItem::ToolOutput {
+                id: 4,
+                call_id: "call_r1".to_owned(),
+                tool_name: "a_inspect_sheet".to_owned(),
+                ok: true,
+                output: json!({"ok": true, "rows": 10}),
+                summary: "ok".to_owned(),
+                is_denied: false,
+                duration_ms: 5,
+                undo_ids: Vec::new(),
+                exported_files: Vec::new(),
+            },
+            // Round 2: Reasoning + AssistantMessage + ToolCall -> ToolOutput
+            AgentItem::Reasoning {
+                id: 5,
+                summary: "摘要2".to_owned(),
+                raw_content: Some("第2轮深度思考：再查 B 列".to_owned()),
+                encrypted_content: None,
+            },
+            AgentItem::AssistantMessage {
+                id: 6,
+                text: "正在检查 B 列".to_owned(),
+                phase: Some("tool_calls".to_owned()),
+            },
+            AgentItem::ToolCall {
+                id: 7,
+                call_id: "call_r2".to_owned(),
+                name: "a_inspect_sheet".to_owned(),
+                arguments: json!({"range": "B1:B10"}),
+                source: ToolSource::Native,
+            },
+            AgentItem::ToolOutput {
+                id: 8,
+                call_id: "call_r2".to_owned(),
+                tool_name: "a_inspect_sheet".to_owned(),
+                ok: true,
+                output: json!({"ok": true, "rows": 10}),
+                summary: "ok".to_owned(),
+                is_denied: false,
+                duration_ms: 7,
+                undo_ids: Vec::new(),
+                exported_files: Vec::new(),
+            },
+            // Round 3: ToolCall without stored reasoning -> under thinking enabled must still carry ""
+            AgentItem::ToolCall {
+                id: 9,
+                call_id: "call_r3".to_owned(),
+                name: "a_inspect_sheet".to_owned(),
+                arguments: json!({"range": "C1:C5"}),
+                source: ToolSource::Native,
+            },
+            AgentItem::ToolOutput {
+                id: 10,
+                call_id: "call_r3".to_owned(),
+                tool_name: "a_inspect_sheet".to_owned(),
+                ok: true,
+                output: json!({"ok": true}),
+                summary: "ok".to_owned(),
+                is_denied: false,
+                duration_ms: 3,
+                undo_ids: Vec::new(),
+                exported_files: Vec::new(),
+            },
+            // Round 4: Final assistant answer with Reasoning (no tool_calls)
+            AgentItem::Reasoning {
+                id: 11,
+                summary: "摘要4".to_owned(),
+                raw_content: Some("第4轮总结思考：两列一致".to_owned()),
+                encrypted_content: None,
+            },
+            AgentItem::AssistantMessage {
+                id: 12,
+                text: "A 列与 B 列完全一致".to_owned(),
+                phase: Some("stop".to_owned()),
+            },
+        ];
+
+        let make_req = |model: &str, effort: Option<ReasoningEffort>| ProviderRequest {
+            config: ModelProviderConfig {
+                base_url: "https://api.deepseek.com/v1".to_owned(),
+                api_key: "sk-ds".to_owned(),
+                model: model.to_owned(),
+                wire_api: WireApi::ChatCompletions,
+                reasoning_effort: effort,
+                ..ModelProviderConfig::default()
+            },
+            wire_api: WireApi::ChatCompletions,
+            system_prompt: "SYS".to_owned(),
+            items: multi_round_items.clone(),
+            tools: sample_tools_unsorted(),
+            parallel_tool_calls: true,
+            previous_response_id: None,
+            prompt_cache_key: None,
+        };
+
+        // 1) Official DeepSeek with active effort -> thinking enabled, NO reasoning_effort field,
+        //    and every assistant message (both tool_calls and final answer) preserves reasoning_content.
+        for effort in [
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+            ReasoningEffort::Max,
+        ] {
+            let body = build_chat_completions_request_body(
+                &official_ep,
+                &make_req("deepseek-chat", Some(effort)),
+                true,
+            );
+            assert_eq!(body["thinking"], json!({"type": "enabled"}));
+            assert!(body.get("reasoning_effort").is_none());
+
+            let msgs = body["messages"].as_array().unwrap();
+            // msgs: [0]=sys, [1]=user, [2]=asst(r1), [3]=tool(r1), [4]=asst(r2), [5]=tool(r2),
+            //       [6]=asst(r3), [7]=tool(r3), [8]=asst(r4 final)
+            assert_eq!(msgs[2]["role"], json!("assistant"));
+            assert_eq!(
+                msgs[2]["reasoning_content"],
+                json!("第1轮深度思考：先检查 A 列")
+            );
+            assert_eq!(msgs[2]["tool_calls"][0]["id"], json!("call_r1"));
+
+            assert_eq!(msgs[4]["role"], json!("assistant"));
+            assert_eq!(msgs[4]["content"], json!("正在检查 B 列"));
+            assert_eq!(
+                msgs[4]["reasoning_content"],
+                json!("第2轮深度思考：再查 B 列")
+            );
+            assert_eq!(msgs[4]["tool_calls"][0]["id"], json!("call_r2"));
+
+            assert_eq!(msgs[6]["role"], json!("assistant"));
+            assert_eq!(msgs[6]["tool_calls"][0]["id"], json!("call_r3"));
+            assert_eq!(
+                msgs[6]["reasoning_content"],
+                json!(""),
+                "DeepSeek thinking mode must keep reasoning_content present on tool_calls turns"
+            );
+
+            assert_eq!(msgs[8]["role"], json!("assistant"));
+            assert_eq!(msgs[8]["content"], json!("A 列与 B 列完全一致"));
+            assert!(msgs[8].get("tool_calls").is_none());
+            assert_eq!(
+                msgs[8]["reasoning_content"],
+                json!("第4轮总结思考：两列一致")
+            );
+        }
+
+        // 2) `Some(ReasoningEffort::None)` -> thinking disabled (on both official host & proxy DeepSeek model).
+        let ds_none = build_chat_completions_request_body(
+            &official_ep,
+            &make_req("deepseek-chat", Some(ReasoningEffort::None)),
+            true,
+        );
+        assert_eq!(ds_none["thinking"], json!({"type": "disabled"}));
+        assert!(ds_none.get("reasoning_effort").is_none());
+
+        let proxy_ds_high = build_chat_completions_request_body(
+            &proxy_ep,
+            &make_req("deepseek-v4.1-flash", Some(ReasoningEffort::High)),
+            true,
+        );
+        assert_eq!(proxy_ds_high["thinking"], json!({"type": "enabled"}));
+        assert!(proxy_ds_high.get("reasoning_effort").is_none());
+
+        let proxy_ds_none = build_chat_completions_request_body(
+            &proxy_ep,
+            &make_req("deepseek-v4.1-flash", Some(ReasoningEffort::None)),
+            true,
+        );
+        assert_eq!(proxy_ds_none["thinking"], json!({"type": "disabled"}));
+        assert!(proxy_ds_none.get("reasoning_effort").is_none());
+
+        // 3) Default (`None`) on official DeepSeek: disabled for `deepseek-chat`, untouched for `deepseek-reasoner` / `r1`.
+        let ds_chat_default = build_chat_completions_request_body(
+            &official_ep,
+            &make_req("deepseek-chat", None),
+            true,
+        );
+        assert_eq!(ds_chat_default["thinking"], json!({"type": "disabled"}));
+
+        let ds_reasoner_default = build_chat_completions_request_body(
+            &official_ep,
+            &make_req("deepseek-reasoner", None),
+            true,
+        );
+        assert!(ds_reasoner_default.get("thinking").is_none());
+        assert_eq!(
+            ds_reasoner_default["messages"][6]["reasoning_content"],
+            json!("")
+        );
+
+        let ds_r1_default = build_chat_completions_request_body(
+            &official_ep,
+            &make_req("deepseek-r1-0528", None),
+            true,
+        );
+        assert!(ds_r1_default.get("thinking").is_none());
+    }
+
+    #[test]
+    fn chat_completions_non_deepseek_reasoning_effort_and_400_fallback_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            // Attempt 1: sends `reasoning_effort: "max"` (no `thinking`) -> rejected with 400
+            let mut r1 = accept_http_request(&listener);
+            assert!(r1.request_line.starts_with("POST /v1/chat/completions "));
+            let sent1: JsonValue = serde_json::from_slice(&r1.body).unwrap();
+            assert_eq!(sent1["reasoning_effort"], json!("max"));
+            assert!(sent1.get("thinking").is_none());
+            let err_body = r#"{"error":{"message":"Unknown parameter: 'reasoning_effort'"}}"#;
+            write!(
+                r1.stream,
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err_body.len(),
+                err_body
+            )
+            .unwrap();
+
+            // Attempt 2: drops `reasoning_effort` and succeeds cleanly
+            let mut r2 = accept_http_request(&listener);
+            assert!(r2.request_line.starts_with("POST /v1/chat/completions "));
+            let sent2: JsonValue = serde_json::from_slice(&r2.body).unwrap();
+            assert!(sent2.get("reasoning_effort").is_none());
+            assert_eq!(sent2["stream_options"]["include_usage"], json!(true));
+            r2.stream.write_all(SSE_HEADERS).unwrap();
+            write_chunk(
+                &mut r2.stream,
+                b"data: {\"id\":\"chat_fb\",\"choices\":[{\"delta\":{\"content\":\"effort fallback ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            );
+            finish_chunked(&mut r2.stream);
+        });
+
+        let mut cfg = loopback_config(port, "/v1", WireApi::ChatCompletions);
+        cfg.model = "gpt-5-codex".to_owned();
+        cfg.reasoning_effort = Some(ReasoningEffort::Max);
+        let req = ProviderRequest {
+            config: cfg,
+            wire_api: WireApi::ChatCompletions,
+            system_prompt: "SYS".to_owned(),
+            items: vec![AgentItem::UserMessage {
+                id: 1,
+                text: "测试回退".to_owned(),
+                attachments: Vec::new(),
+                steered: false,
+            }],
+            tools: Vec::new(),
+            parallel_tool_calls: false,
+            previous_response_id: None,
+            prompt_cache_key: None,
+        };
+        let mut events = Vec::new();
+        HttpModelProvider::new()
+            .stream_round(req, CancelToken::new(), &mut |ev| events.push(ev))
+            .unwrap();
+        server.join().unwrap();
+
+        assert!(matches!(
+            events.last(),
+            Some(ProviderEvent::Completed { visible_text, .. }) if visible_text == "effort fallback ok"
+        ));
     }
 }

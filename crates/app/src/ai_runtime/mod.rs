@@ -47,9 +47,9 @@ pub use patch::{
 pub use protocol::{
     AgentItem, ApprovalDecision, ApprovalId, ApprovalPolicy, ApprovalRequest, ApprovalRule,
     AttachmentRef, CallId, CompactionMode, DeltaChannel, Event, EventMsg, ExportedFileRecord,
-    ItemId, ModelProviderConfig, Op, ROLLOUT_SCHEMA_VERSION, RiskLevel, RolloutPayload,
-    RolloutRecord, SessionId, TokenUsage, ToolSource, TurnConfig, TurnEndStatus, TurnId,
-    UserInput, WireApi, WorkbookRevision, now_unix_ms,
+    ItemId, ModelProviderConfig, Op, ROLLOUT_SCHEMA_VERSION, ReasoningEffort, RiskLevel,
+    RolloutPayload, RolloutRecord, SessionId, TokenUsage, ToolSource, TurnConfig, TurnEndStatus,
+    TurnId, UserInput, WireApi, WorkbookRevision, now_unix_ms,
 };
 pub use traits::{
     ApprovalRequirement, CancelToken, CodeExecOutcome, CodeExecRequest, CodeExecutionBackend,

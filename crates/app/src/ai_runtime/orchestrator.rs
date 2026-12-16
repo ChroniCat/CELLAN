@@ -22,6 +22,7 @@
 
 use std::collections::HashSet;
 use std::sync::RwLock;
+use std::time::Instant;
 
 use serde_json::{Value as JsonValue, json};
 
@@ -150,14 +151,19 @@ pub trait ApprovalPrompter: Send + Sync {
     fn next_approval_id(&self) -> ApprovalId;
 }
 
-/// Outcome of one orchestrated tool call, paired with its wire `call_id` and
-/// whether it was rejected by user approval.
+/// Outcome of one orchestrated tool call, paired with its wire `call_id`,
+/// whether it was rejected by user approval, and wall-clock execution time.
 #[derive(Clone, Debug)]
 pub struct OrchestratedCallOutcome {
     pub call_id: CallId,
     pub tool_name: String,
     pub is_denied: bool,
+    pub duration_ms: u64,
     pub result: ToolExecutionResult,
+}
+
+fn elapsed_ms_since(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Coordinates validation, approval gating, parallel read fan-out, sequential
@@ -297,6 +303,7 @@ impl ToolOrchestrator {
                                         call_id: inv.call_id.clone(),
                                         tool_name: inv.name.clone(),
                                         is_denied: false,
+                                        duration_ms: 0,
                                         result: ToolExecutionResult::failure(
                                             format!("只读工具 {} 并发执行异常终止", inv.name),
                                             "tool_panic",
@@ -329,11 +336,14 @@ impl ToolOrchestrator {
             return cancelled_outcome(inv);
         }
 
+        let mut exec_started = Instant::now();
+
         let Some(tool) = router.get(&inv.name) else {
             return OrchestratedCallOutcome {
                 call_id: inv.call_id.clone(),
                 tool_name: inv.name.clone(),
                 is_denied: false,
+                duration_ms: elapsed_ms_since(exec_started),
                 result: ToolExecutionResult::failure(
                     format!("未知工具：{}", inv.name),
                     "unknown_tool",
@@ -347,6 +357,7 @@ impl ToolOrchestrator {
                 call_id: inv.call_id.clone(),
                 tool_name: inv.name.clone(),
                 is_denied: false,
+                duration_ms: elapsed_ms_since(exec_started),
                 result: ToolExecutionResult::failure(
                     format!("工具 {} 参数校验失败", inv.name),
                     "invalid_arguments",
@@ -379,6 +390,7 @@ impl ToolOrchestrator {
                     call_id: inv.call_id.clone(),
                     tool_name: inv.name.clone(),
                     is_denied: false,
+                    duration_ms: elapsed_ms_since(exec_started),
                     result,
                 };
             }
@@ -393,6 +405,7 @@ impl ToolOrchestrator {
                     call_id: inv.call_id.clone(),
                     tool_name: inv.name.clone(),
                     is_denied: false,
+                    duration_ms: elapsed_ms_since(exec_started),
                     result: ToolExecutionResult {
                         ok: false,
                         output: json!({
@@ -448,9 +461,13 @@ impl ToolOrchestrator {
                         captured_revision,
                     };
                     match prompter.request_approval(request) {
-                        Ok(ApprovalDecision::Approve) => {}
+                        Ok(ApprovalDecision::Approve) => {
+                            // Exclude interactive user think time from tool execution duration.
+                            exec_started = Instant::now();
+                        }
                         Ok(ApprovalDecision::ApproveForSession { rule }) => {
                             self.approvals.remember(rule);
+                            exec_started = Instant::now();
                         }
                         Ok(ApprovalDecision::Deny { reason }) => {
                             let reason_clean = if reason.trim().is_empty() {
@@ -462,6 +479,7 @@ impl ToolOrchestrator {
                                 call_id: inv.call_id.clone(),
                                 tool_name: inv.name.clone(),
                                 is_denied: true,
+                                duration_ms: 0,
                                 result: ToolExecutionResult {
                                     ok: false,
                                     output: json!({
@@ -493,6 +511,7 @@ impl ToolOrchestrator {
                                 call_id: inv.call_id.clone(),
                                 tool_name: inv.name.clone(),
                                 is_denied: false,
+                                duration_ms: 0,
                                 result: ToolExecutionResult::failure(
                                     format!("工具 {} 审批流程中断", inv.name),
                                     code,
@@ -522,6 +541,7 @@ impl ToolOrchestrator {
                         call_id: inv.call_id.clone(),
                         tool_name: inv.name.clone(),
                         is_denied: false,
+                        duration_ms: elapsed_ms_since(exec_started),
                         result: ToolExecutionResult {
                             ok: false,
                             output: json!({
@@ -546,6 +566,7 @@ impl ToolOrchestrator {
                         call_id: inv.call_id.clone(),
                         tool_name: inv.name.clone(),
                         is_denied: false,
+                        duration_ms: elapsed_ms_since(exec_started),
                         result: ToolExecutionResult::failure(
                             format!("工具 {} 版本校验失败", inv.name),
                             "stale_check_failed",
@@ -558,6 +579,7 @@ impl ToolOrchestrator {
 
         match tool.execute(inv, ctx) {
             Ok(mut result) => {
+                let duration_ms = elapsed_ms_since(exec_started);
                 let (bounded_output, was_truncated) =
                     truncate_tool_output(result.output, self.max_output_bytes);
                 result.output = bounded_output;
@@ -571,10 +593,12 @@ impl ToolOrchestrator {
                     call_id: inv.call_id.clone(),
                     tool_name: inv.name.clone(),
                     is_denied: false,
+                    duration_ms,
                     result,
                 }
             }
             Err(err) => {
+                let duration_ms = elapsed_ms_since(exec_started);
                 let code = if ctx.cancel.is_cancelled() {
                     "cancelled"
                 } else {
@@ -584,6 +608,7 @@ impl ToolOrchestrator {
                     call_id: inv.call_id.clone(),
                     tool_name: inv.name.clone(),
                     is_denied: false,
+                    duration_ms,
                     result: ToolExecutionResult::failure(
                         format!("工具 {} 执行失败", inv.name),
                         code,
@@ -634,6 +659,7 @@ fn cancelled_outcome(inv: &ToolInvocation) -> OrchestratedCallOutcome {
         call_id: inv.call_id.clone(),
         tool_name: inv.name.clone(),
         is_denied: false,
+        duration_ms: 0,
         result: ToolExecutionResult::failure(
             format!("工具 {} 已取消执行", inv.name),
             "cancelled",
@@ -650,6 +676,7 @@ fn skipped_after_room_rejection_outcome(
         call_id: inv.call_id.clone(),
         tool_name: inv.name.clone(),
         is_denied: false,
+        duration_ms: 0,
         result: ToolExecutionResult {
             ok: false,
             output: json!({

@@ -33,8 +33,9 @@ use super::context::{
 use super::orchestrator::{ApprovalPrompter, ToolOrchestrator};
 use super::protocol::{
     AgentItem, ApprovalDecision, ApprovalId, ApprovalRequest, AttachmentRef, CompactionMode,
-    DeltaChannel, Event, EventMsg, ExportedFileRecord, ItemId, Op, RolloutPayload, SessionId,
-    TokenUsage, ToolSource, TurnConfig, TurnEndStatus, TurnId, UserInput, WireApi, now_unix_ms,
+    DeltaChannel, Event, EventMsg, ExportedFileRecord, ItemId, Op, ReasoningEffort,
+    RolloutPayload, SessionId, TokenUsage, ToolSource, TurnConfig, TurnEndStatus, TurnId,
+    UserInput, WireApi, now_unix_ms,
 };
 use super::rollout::{ResumedSessionState, RolloutRecorder};
 use super::skills::SkillRegistry;
@@ -462,6 +463,7 @@ impl ApprovalPrompter for SessionApprovalPrompter<'_> {
         }
 
         let approval_id = request.approval_id;
+        let call_id = request.call_id.clone();
         let tool_name = request.tool_name.clone();
         let risk = request.risk;
         let has_preview = request.preview.is_some();
@@ -511,7 +513,10 @@ impl ApprovalPrompter for SessionApprovalPrompter<'_> {
                 self.emitter.emit(
                     Some(self.turn_id),
                     EventMsg::ApprovalResolved {
+                        turn_id: self.turn_id,
                         approval_id,
+                        call_id,
+                        tool_name: tool_name.clone(),
                         decision: decision.clone(),
                     },
                 );
@@ -747,13 +752,23 @@ impl SessionWorker {
                 }
             }
             let id = self.transcript.allocate_item_id();
+            let steer_text = steer.text;
             self.emit_and_record_item(
                 turn_id,
                 AgentItem::UserMessage {
                     id,
-                    text: steer.text,
-                    attachments: attached_paths,
+                    text: steer_text.clone(),
+                    attachments: attached_paths.clone(),
                     steered: true,
+                },
+            );
+            self.emitter.emit(
+                Some(turn_id),
+                EventMsg::SteerApplied {
+                    turn_id,
+                    item_id: id,
+                    text: steer_text,
+                    attachments: attached_paths,
                 },
             );
         }
@@ -775,6 +790,7 @@ impl SessionWorker {
         deterministic_only: bool,
         cancel: &CancelToken,
     ) -> Result<Option<super::context::CompactionOutcome>, String> {
+        let before_items = self.transcript.len();
         let outcome = context_mgr.maybe_compact(
             &mut self.transcript,
             self.deps.provider.as_ref(),
@@ -793,12 +809,14 @@ impl SessionWorker {
 
         if let Some(done) = outcome {
             self.cache_guard.note_compaction();
+            let after_items = self.transcript.len();
 
             let summary_preview = match &done.summary_item {
                 AgentItem::CompactionSummary { summary_text, .. } => {
-                    preview_chars(summary_text, 200)
+                    let preview = preview_chars(summary_text, 600);
+                    (!preview.is_empty()).then_some(preview)
                 }
-                _ => String::new(),
+                _ => None,
             };
 
             self.record_rollout(
@@ -820,8 +838,10 @@ impl SessionWorker {
                 EventMsg::Compacted {
                     turn_id,
                     mode: done.mode,
-                    tokens_before: done.tokens_before,
-                    tokens_after: done.tokens_after,
+                    before_items,
+                    after_items,
+                    before_tokens: done.tokens_before,
+                    after_tokens: done.tokens_after,
                     summary_preview,
                 },
             );
@@ -862,14 +882,17 @@ impl SessionWorker {
         match res {
             Ok(Some(_)) => {}
             Ok(None) => {
+                let current_items = self.transcript.len();
                 self.emitter.emit(
                     Some(turn_id),
                     EventMsg::Compacted {
                         turn_id,
                         mode: CompactionMode::DeterministicFallback,
-                        tokens_before,
-                        tokens_after: tokens_before,
-                        summary_preview: "当前上下文较短，无需压缩".to_owned(),
+                        before_items: current_items,
+                        after_items: current_items,
+                        before_tokens: tokens_before,
+                        after_tokens: tokens_before,
+                        summary_preview: Some("当前上下文较短，无需压缩".to_owned()),
                     },
                 );
             }
@@ -917,11 +940,15 @@ impl SessionWorker {
         self.last_turn_id = saved.turn_id;
         self.last_config = Some(config.clone());
         let config_summary = format!(
-            "retry model={} wire={:?} approval={:?} native_tools={}",
+            "retry model={} wire={:?} approval={:?} native_tools={} reasoning_effort={}",
             config.provider.model,
             config.provider.wire_api,
             config.approval_policy,
-            config.provider.native_tools
+            config.provider.native_tools,
+            config
+                .provider
+                .reasoning_effort
+                .map_or("default", ReasoningEffort::as_wire_str)
         );
         self.emitter.emit(
             Some(saved.turn_id),
@@ -969,11 +996,15 @@ impl SessionWorker {
         }
 
         let config_summary = format!(
-            "model={} wire={:?} approval={:?} parallel_reads={}",
+            "model={} wire={:?} approval={:?} parallel_reads={} reasoning_effort={}",
             config.provider.model,
             config.provider.wire_api,
             config.approval_policy,
-            config.enable_parallel_reads
+            config.enable_parallel_reads,
+            config
+                .provider
+                .reasoning_effort
+                .map_or("default", ReasoningEffort::as_wire_str)
         );
         self.emitter.emit(
             Some(turn_id),
@@ -1392,7 +1423,10 @@ impl SessionWorker {
                 },
             );
 
-            if completed.reasoning.is_some() || completed.encrypted_reasoning.is_some() {
+            if completed.reasoning.is_some()
+                || completed.encrypted_reasoning.is_some()
+                || reasoning_item_id.is_some()
+            {
                 let id = match reasoning_item_id {
                     Some(existing) => existing,
                     None => {
@@ -1650,6 +1684,28 @@ impl SessionWorker {
 
                 obs_pairs.push((res.ok, res.output.clone()));
 
+                let mut summary = res.summary;
+                if outcome.tool_name == "load_skill"
+                    && res.ok
+                    && let Some(skill) = res.output.get("skill")
+                {
+                    let skill_id = skill
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let skill_name = skill
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    if !skill_name.is_empty() && !summary.contains(skill_name) {
+                        summary = if skill_id.is_empty() || skill_id == skill_name {
+                            format!("已加载技能：{skill_name}")
+                        } else {
+                            format!("已加载技能：{skill_name}（{skill_id}）")
+                        };
+                    }
+                }
+
                 let out_item_id = self.transcript.allocate_item_id();
                 self.emit_and_record_item(
                     turn_id,
@@ -1659,8 +1715,9 @@ impl SessionWorker {
                         tool_name: outcome.tool_name,
                         ok: res.ok,
                         output: res.output,
-                        summary: res.summary,
+                        summary,
                         is_denied: outcome.is_denied,
+                        duration_ms: outcome.duration_ms,
                         undo_ids: res.undo_ids,
                         exported_files: res.exported_files,
                     },
@@ -3183,5 +3240,371 @@ mod tests {
             "stateless full-transcript rounds must never pass previous_response_id: {recorded:?}"
         );
         handle.stop_and_join();
+    }
+
+    #[test]
+    fn multi_round_timeline_event_ordering_and_structured_metadata() {
+        let host = Arc::new(MockHost::new());
+        let skills = Arc::new(SkillRegistry::with_builtins());
+        let router = Arc::new(ToolRouter::new());
+        crate::ai_runtime::tools::register_builtin_tools(&router, Arc::clone(&skills));
+
+        let (read_started_tx, read_started_rx) = mpsc::channel();
+        let (allow_read_tx, allow_read_rx) = mpsc::channel();
+        let started_tx = Arc::new(Mutex::new(Some(read_started_tx)));
+        let allow_rx = Arc::new(Mutex::new(allow_read_rx));
+
+        router.register(Arc::new(MockReadTool {
+            delay_ms: 25,
+            on_start: Some(Arc::new(move || {
+                if let Some(tx) = started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = allow_rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
+            })),
+        }));
+        router.register(Arc::new(MockWriteTool {
+            executions: AtomicUsize::new(0),
+        }));
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // Round 1: Reasoning #1 -> load_skill + mock_read (while mock_read runs, Op::Steer arrives!)
+            Box::new(|_req, _cancel, on_event| {
+                on_event(ProviderEvent::ReasoningDelta("第1轮思考：".to_owned()));
+                on_event(ProviderEvent::ReasoningDelta(
+                    "加载对账技能并读取数据".to_owned(),
+                ));
+                on_event(ProviderEvent::Completed {
+                    response_id: Some("r1".to_owned()),
+                    visible_text: String::new(),
+                    reasoning: Some("第1轮思考：加载对账技能并读取数据".to_owned()),
+                    encrypted_reasoning: None,
+                    tool_calls: vec![
+                        ProviderToolCall {
+                            call_id: "c_skill".to_owned(),
+                            name: "load_skill".to_owned(),
+                            arguments: json!({"skill_id": "ledger_reconcile"}),
+                        },
+                        ProviderToolCall {
+                            call_id: "c_read".to_owned(),
+                            name: "mock_read".to_owned(),
+                            arguments: json!({"sheet": "Sheet1"}),
+                        },
+                    ],
+                    parse_errors: Vec::new(),
+                    finish_reason: Some("tool_calls".to_owned()),
+                    usage: TokenUsage::default(),
+                });
+                Ok(())
+            }),
+            // Round 2: Steer drained -> Reasoning #2 (distinct item_id) -> mock_write (user denies!)
+            Box::new(|_req, _cancel, on_event| {
+                on_event(ProviderEvent::ReasoningDelta(
+                    "第2轮思考：准备按补充要求写 B2".to_owned(),
+                ));
+                on_event(ProviderEvent::Completed {
+                    response_id: Some("r2".to_owned()),
+                    visible_text: String::new(),
+                    reasoning: Some("第2轮思考：准备按补充要求写 B2".to_owned()),
+                    encrypted_reasoning: None,
+                    tool_calls: vec![ProviderToolCall {
+                        call_id: "c_write_b2".to_owned(),
+                        name: "mock_write".to_owned(),
+                        arguments: json!({"cell": "B2", "value": 99}),
+                    }],
+                    parse_errors: Vec::new(),
+                    finish_reason: Some("tool_calls".to_owned()),
+                    usage: TokenUsage::default(),
+                });
+                Ok(())
+            }),
+            // Round 3: Trigger reactive ContextOverflow -> emits EventMsg::Compacted
+            Box::new(|_req, _cancel, on_event| {
+                on_event(ProviderEvent::ContextOverflow(
+                    "maximum context length exceeded".to_owned(),
+                ));
+                Ok(())
+            }),
+            // Round 4: After compaction -> Reasoning #3 (distinct item_id) -> final AssistantMessage
+            Box::new(|_req, _cancel, on_event| {
+                on_event(ProviderEvent::ReasoningDelta(
+                    "第3轮思考：压缩后汇总结论".to_owned(),
+                ));
+                on_event(ProviderEvent::TextDelta("已避开公式列并完成分析".to_owned()));
+                on_event(ProviderEvent::Completed {
+                    response_id: Some("r4".to_owned()),
+                    visible_text: "已避开公式列并完成分析".to_owned(),
+                    reasoning: Some("第3轮思考：压缩后汇总结论".to_owned()),
+                    encrypted_reasoning: None,
+                    tool_calls: Vec::new(),
+                    parse_errors: Vec::new(),
+                    finish_reason: Some("stop".to_owned()),
+                    usage: TokenUsage::default(),
+                });
+                Ok(())
+            }),
+        ]));
+
+        let deps = SessionDependencies {
+            provider,
+            host,
+            router,
+            orchestrator: Arc::new(ToolOrchestrator::new()),
+            code_backend: None,
+            skills,
+            rollout: None,
+            system_prompt: "STATIC_SYSTEM_PROMPT_V1".to_owned(),
+        };
+        let handle = AgentSession::spawn("sess-timeline".to_owned(), deps);
+
+        let mut cfg = TurnConfig {
+            approval_policy: ApprovalPolicy::AskEveryMutation,
+            ..TurnConfig::default()
+        };
+        cfg.provider.reasoning_effort = Some(ReasoningEffort::High);
+
+        handle
+            .submit(Op::SubmitTurn {
+                turn_id: Some(1),
+                input: UserInput {
+                    display_text: "开始对账分析".to_owned(),
+                    wire_text: "开始对账分析".to_owned(),
+                    ..UserInput::default()
+                },
+                config: cfg,
+            })
+            .unwrap();
+
+        // Inject Op::Steer while mock_read is running in Round 1.
+        read_started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("mock_read should start");
+        handle
+            .submit(Op::Steer {
+                text: "顺便把 B2 改为 99".to_owned(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let _ = allow_read_tx.send(());
+
+        // Drain events while denying the Round 2 write approval with a structured reason.
+        let mut events = Vec::new();
+        loop {
+            let ev = handle
+                .recv_event_timeout(Duration::from_secs(5))
+                .expect("timeline event timeout");
+            if let EventMsg::ApprovalRequested { ref request } = ev.msg {
+                assert_eq!(request.call_id, "c_write_b2");
+                handle
+                    .submit(Op::ResolveApproval {
+                        approval_id: request.approval_id,
+                        decision: ApprovalDecision::Deny {
+                            reason: "B2 是公式列，请勿覆盖".to_owned(),
+                        },
+                    })
+                    .unwrap();
+            }
+            let done = matches!(ev.msg, EventMsg::TurnCompleted { .. });
+            events.push(ev.msg);
+            if done {
+                break;
+            }
+        }
+        handle.stop_and_join();
+
+        // 1) Distinct reasoning item_ids across Round 1, Round 2, and Round 4 (post-compaction).
+        let reasoning_completed: Vec<(usize, ItemId, String)> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, msg)| match msg {
+                EventMsg::ItemCompleted {
+                    item:
+                        AgentItem::Reasoning {
+                            id,
+                            raw_content: Some(raw),
+                            ..
+                        },
+                    ..
+                } => Some((idx, *id, raw.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasoning_completed.len(),
+            3,
+            "expected 3 separate chronological reasoning nodes, got {reasoning_completed:?}"
+        );
+        assert_ne!(reasoning_completed[0].1, reasoning_completed[1].1);
+        assert_ne!(reasoning_completed[1].1, reasoning_completed[2].1);
+        assert_ne!(reasoning_completed[0].1, reasoning_completed[2].1);
+        assert!(reasoning_completed[0].2.contains("第1轮思考"));
+        assert!(reasoning_completed[1].2.contains("第2轮思考"));
+        assert!(reasoning_completed[2].2.contains("第3轮思考"));
+
+        // 2) Skill load ToolOutput exposes structured skill metadata + enriched summary.
+        let (idx_skill_out, skill_item) = events
+            .iter()
+            .enumerate()
+            .find_map(|(idx, msg)| match msg {
+                EventMsg::ItemCompleted {
+                    item:
+                        item @ AgentItem::ToolOutput {
+                            call_id,
+                            tool_name,
+                            ok: true,
+                            ..
+                        },
+                    ..
+                } if call_id == "c_skill" && tool_name == "load_skill" => Some((idx, item)),
+                _ => None,
+            })
+            .expect("load_skill ToolOutput");
+        let (sid, sname, sdesc) = skill_item
+            .loaded_skill_info()
+            .expect("load_skill must expose structured skill info");
+        assert_eq!(sid, "ledger_reconcile");
+        assert!(!sname.is_empty());
+        assert!(!sdesc.is_empty());
+
+        // 3) Read ToolOutput carries measured non-zero `duration_ms`.
+        let (idx_read_out, read_duration_ms) = events
+            .iter()
+            .enumerate()
+            .find_map(|(idx, msg)| match msg {
+                EventMsg::ItemCompleted {
+                    item:
+                        AgentItem::ToolOutput {
+                            call_id,
+                            ok: true,
+                            duration_ms,
+                            ..
+                        },
+                    ..
+                } if call_id == "c_read" => Some((idx, *duration_ms)),
+                _ => None,
+            })
+            .expect("mock_read ToolOutput");
+        assert!(
+            read_duration_ms >= 10,
+            "expected measured duration_ms >= 10ms for 25ms mock_read, got {read_duration_ms}"
+        );
+
+        // 4) Explicit SteerApplied emitted right between Round 1 outputs and Round 2 reasoning.
+        let idx_steer = events
+            .iter()
+            .position(|msg| {
+                matches!(
+                    msg,
+                    EventMsg::SteerApplied {
+                        turn_id: 1,
+                        text,
+                        ..
+                    } if text == "顺便把 B2 改为 99"
+                )
+            })
+            .expect("SteerApplied event");
+
+        // 5) ApprovalResolved carries call_id, tool_name, and Deny reason; ToolOutput mirrors it.
+        let idx_approval_denied = events
+            .iter()
+            .position(|msg| {
+                matches!(
+                    msg,
+                    EventMsg::ApprovalResolved {
+                        turn_id: 1,
+                        call_id,
+                        tool_name,
+                        decision: ApprovalDecision::Deny { reason },
+                        ..
+                    } if call_id == "c_write_b2"
+                        && tool_name == "mock_write"
+                        && reason == "B2 是公式列，请勿覆盖"
+                )
+            })
+            .expect("ApprovalResolved(Deny) event");
+
+        let (idx_denied_out, denied_item) = events
+            .iter()
+            .enumerate()
+            .find_map(|(idx, msg)| match msg {
+                EventMsg::ItemCompleted {
+                    item:
+                        item @ AgentItem::ToolOutput {
+                            call_id,
+                            ok: false,
+                            is_denied: true,
+                            duration_ms: 0,
+                            ..
+                        },
+                    ..
+                } if call_id == "c_write_b2" => Some((idx, item)),
+                _ => None,
+            })
+            .expect("denied ToolOutput");
+        assert_eq!(denied_item.denial_reason(), Some("B2 是公式列，请勿覆盖"));
+
+        // 6) Compacted carries mode, before/after items & tokens, and summary_preview.
+        let idx_compacted = events
+            .iter()
+            .position(|msg| {
+                matches!(
+                    msg,
+                    EventMsg::Compacted {
+                        turn_id: 1,
+                        mode: CompactionMode::DeterministicFallback,
+                        before_items,
+                        after_items,
+                        before_tokens,
+                        after_tokens,
+                        summary_preview: Some(preview),
+                    } if *before_items > *after_items
+                        && *before_tokens > 0
+                        && *after_tokens > 0
+                        && !preview.trim().is_empty()
+                )
+            })
+            .expect("Compacted event with item/token counts and summary_preview");
+
+        // 7) Final AssistantMessage & TurnCompleted appear strictly after post-compaction reasoning.
+        let idx_assistant = events
+            .iter()
+            .position(|msg| {
+                matches!(
+                    msg,
+                    EventMsg::ItemCompleted {
+                        item: AgentItem::AssistantMessage { text, .. },
+                        ..
+                    } if text == "已避开公式列并完成分析"
+                )
+            })
+            .expect("final AssistantMessage");
+
+        let idx_turn_done = events
+            .iter()
+            .position(|msg| {
+                matches!(
+                    msg,
+                    EventMsg::TurnCompleted {
+                        turn_id: 1,
+                        status: TurnEndStatus::Completed,
+                        final_text,
+                        ..
+                    } if final_text == "已避开公式列并完成分析"
+                )
+            })
+            .expect("TurnCompleted");
+
+        // Verify strict chronological timeline ordering end-to-end!
+        assert!(reasoning_completed[0].0 < idx_skill_out);
+        assert!(idx_skill_out < idx_read_out);
+        assert!(idx_read_out < idx_steer);
+        assert!(idx_steer < reasoning_completed[1].0);
+        assert!(reasoning_completed[1].0 < idx_approval_denied);
+        assert!(idx_approval_denied < idx_denied_out);
+        assert!(idx_denied_out < idx_compacted);
+        assert!(idx_compacted < reasoning_completed[2].0);
+        assert!(reasoning_completed[2].0 < idx_assistant);
+        assert!(idx_assistant < idx_turn_done);
     }
 }

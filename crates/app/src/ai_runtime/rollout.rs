@@ -1053,6 +1053,7 @@ mod tests {
             output: serde_json::json!({"ok": true, "rows": 12}),
             summary: "12 rows".to_owned(),
             is_denied: false,
+            duration_ms: 0,
             undo_ids: Vec::new(),
             exported_files: Vec::new(),
         }))
@@ -1129,6 +1130,7 @@ mod tests {
             }),
             summary: "ok".to_owned(),
             is_denied: false,
+            duration_ms: 0,
             undo_ids: Vec::new(),
             exported_files: Vec::new(),
         }))

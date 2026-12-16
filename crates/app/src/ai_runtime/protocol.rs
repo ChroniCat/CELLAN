@@ -73,6 +73,100 @@ pub enum WireApi {
     Auto,
 }
 
+/// Configurable reasoning effort level sent to reasoning-capable models.
+///
+/// Stored as `Option<ReasoningEffort>` where `None` means "默认" (let the model
+/// or provider use its default behavior).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    /// All explicit reasoning effort levels in ascending intensity order.
+    pub const ALL: [Self; 7] = [
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+
+    /// Canonical lowercase wire string used by OpenAI Responses/Chat APIs and `ai.ini`.
+    #[must_use]
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// Parses a wire string (case-insensitive) into an explicit [`ReasoningEffort`].
+    /// Returns `None` for `"default"`, empty strings, or unrecognized values.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "disabled" => Some(Self::None),
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "x_high" | "x-high" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    /// Concise Chinese UI label for selectors and status chips.
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::None => "关闭",
+            Self::Minimal => "极低",
+            Self::Low => "低",
+            Self::Medium => "中",
+            Self::High => "高",
+            Self::XHigh => "超高",
+            Self::Max => "最大",
+        }
+    }
+
+    /// Concise Chinese UI label for `Option<ReasoningEffort>` (`None` -> `"默认"`).
+    #[must_use]
+    pub const fn display_label_for(effort: Option<Self>) -> &'static str {
+        match effort {
+            None => "默认",
+            Some(e) => e.display_label(),
+        }
+    }
+
+    /// Returns `true` for any effort level that activates active thinking/reasoning.
+    #[must_use]
+    pub const fn enables_thinking(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_wire_str())
+    }
+}
+
 /// Execution confirmation policy (maps cleanly to CELLAN's Confirm / Auto / Turbo).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -201,7 +295,7 @@ pub struct ModelProviderConfig {
     pub allow_unframed_text: bool,
     pub max_context_tokens: usize,
     pub temperature: Option<f64>,
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl Default for ModelProviderConfig {
@@ -390,6 +484,8 @@ pub enum AgentItem {
         #[serde(default)]
         is_denied: bool,
         #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
         undo_ids: Vec<u64>,
         #[serde(default)]
         exported_files: Vec<ExportedFileRecord>,
@@ -416,6 +512,57 @@ impl AgentItem {
             | Self::ToolOutput { id, .. }
             | Self::CompactionSummary { id, .. } => *id,
         }
+    }
+
+    /// Extracts `(skill_id, skill_name, description)` when this item is a
+    /// successful `load_skill` [`AgentItem::ToolOutput`].
+    #[must_use]
+    pub fn loaded_skill_info(&self) -> Option<(&str, &str, &str)> {
+        let Self::ToolOutput {
+            tool_name,
+            ok: true,
+            output,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if tool_name != "load_skill" {
+            return None;
+        }
+        let skill = output.get("skill")?;
+        let id = skill.get("id").and_then(JsonValue::as_str).unwrap_or_default();
+        let name = skill
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+        let desc = skill
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default();
+        if id.is_empty() && name.is_empty() {
+            return None;
+        }
+        Some((id, name, desc))
+    }
+
+    /// Returns the user-provided denial reason when this item is a denied
+    /// [`AgentItem::ToolOutput`].
+    #[must_use]
+    pub fn denial_reason(&self) -> Option<&str> {
+        let Self::ToolOutput {
+            is_denied: true,
+            output,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        output
+            .get("reason")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
     }
 }
 
@@ -498,8 +645,20 @@ pub enum EventMsg {
         request: ApprovalRequest,
     },
     ApprovalResolved {
+        turn_id: TurnId,
         approval_id: ApprovalId,
+        call_id: CallId,
+        tool_name: String,
         decision: ApprovalDecision,
+    },
+    /// Emitted at the exact chronological point a queued mid-turn [`Op::Steer`]
+    /// is drained and injected into the active turn transcript.
+    SteerApplied {
+        turn_id: TurnId,
+        item_id: ItemId,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<String>,
     },
     TurnDiffUpdated {
         turn_id: TurnId,
@@ -519,9 +678,11 @@ pub enum EventMsg {
     Compacted {
         turn_id: TurnId,
         mode: CompactionMode,
-        tokens_before: usize,
-        tokens_after: usize,
-        summary_preview: String,
+        before_items: usize,
+        after_items: usize,
+        before_tokens: usize,
+        after_tokens: usize,
+        summary_preview: Option<String>,
     },
     TokenUsageUpdated {
         turn_id: TurnId,

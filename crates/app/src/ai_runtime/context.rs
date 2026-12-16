@@ -1990,6 +1990,7 @@ mod tests {
                 output,
                 summary: format!("round {round} done"),
                 is_denied: false,
+                duration_ms: 0,
                 undo_ids: if round == 2 { vec![101] } else { Vec::new() },
                 exported_files: exported,
             });
