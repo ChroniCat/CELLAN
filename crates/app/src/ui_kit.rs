@@ -6785,6 +6785,22 @@ pub(crate) fn format_count(n: u64) -> String {
     out
 }
 
+/// 三态筛选复选行的交互结果。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChecklistRowResult {
+    /// 点击了复选行本体（切换勾选态）。
+    pub toggled: bool,
+    /// 点击了右侧悬停快捷按钮（如「仅筛选此项」）。
+    pub action_clicked: bool,
+}
+
+/// 悬停时显示在复选行右侧的快捷按钮配置（如「仅筛选此项」）。
+#[derive(Clone, Copy, Debug)]
+pub struct ChecklistHoverAction<'a> {
+    pub label: &'a str,
+    pub tooltip: &'a str,
+}
+
 /// 铺满整行宽度的三态筛选复选行（带悬停高亮、矢量勾选/半选、超长裁切自动悬停提示与 A11y 元信息）。
 pub fn checklist_row(
     ui: &mut egui::Ui,
@@ -6805,13 +6821,98 @@ pub fn checklist_row_with_count(
     mixed: bool,
     row_h: f32,
 ) -> bool {
+    let (rect, slot_resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(80.0), row_h),
+        egui::Sense::hover(),
+    );
+    checklist_row_inner(ui, slot_resp.id, rect, label, count_text, checked, mixed, row_h, None)
+        .toggled
+}
+
+/// 带右侧计数标签与可选悬停快捷按钮的三态筛选复选行。
+///
+/// 未悬停时右侧显示计数标签；鼠标移到该行且提供 `hover_action` 时，
+/// 右侧切换为紧凑快捷按钮（如「仅筛选此项」），点击仅触发快捷动作，不会误切换复选框。
+pub fn checklist_row_with_hover_action(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    count_text: Option<&str>,
+    checked: bool,
+    mixed: bool,
+    row_h: f32,
+    hover_action: Option<ChecklistHoverAction<'_>>,
+) -> ChecklistRowResult {
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(80.0), row_h),
+        egui::Sense::hover(),
+    );
+    let base_id = ui.id().with(&id_salt);
+    checklist_row_inner(ui, base_id, rect, label, count_text, checked, mixed, row_h, hover_action)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn checklist_row_inner(
+    ui: &mut egui::Ui,
+    base_id: egui::Id,
+    rect: egui::Rect,
+    label: &str,
+    count_text: Option<&str>,
+    checked: bool,
+    mixed: bool,
+    row_h: f32,
+    hover_action: Option<ChecklistHoverAction<'_>>,
+) -> ChecklistRowResult {
     let pal = crate::theme::palette();
     let count_clean = count_text.filter(|s| !s.is_empty());
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(80.0), row_h),
-        egui::Sense::click(),
+    let main_id = base_id.with("row");
+    let action_id = base_id.with("action");
+
+    let box_sz = 13.0_f32.min((row_h - 4.0).max(11.0));
+    let boxr = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 6.0, rect.center().y - box_sz * 0.5),
+        Vec2::splat(box_sz),
     );
-    resp.widget_info(|| {
+    let text_left = boxr.right() + 7.0;
+
+    let row_hovered = ui.is_enabled()
+        && !ui.input(|i| i.pointer.is_decidedly_dragging())
+        && ui.rect_contains_pointer(rect);
+    let action_focused = ui.ctx().memory(|m| m.has_focus(action_id));
+
+    let mut action_layout: Option<(ChecklistHoverAction<'_>, egui::Rect)> = None;
+    if let Some(act) = hover_action.filter(|a| !a.label.is_empty() && (row_hovered || action_focused)) {
+        let text_size = ui
+            .painter()
+            .layout_no_wrap(act.label.to_owned(), FontId::proportional(11.0), pal.brand_ink())
+            .size();
+        let pad_x = 6.0;
+        let pill_w = (text_size.x + pad_x * 2.0).max(34.0);
+        let pill_h = (text_size.y + 2.0).clamp(15.0, (row_h - 2.0).max(15.0));
+        let pill_left = rect.right() - 4.0 - pill_w;
+        if pill_left > text_left + 16.0 {
+            let pill_rect = egui::Rect::from_min_size(
+                egui::pos2(pill_left, rect.center().y - pill_h * 0.5),
+                Vec2::new(pill_w, pill_h),
+            );
+            action_layout = Some((act, pill_rect));
+        }
+    }
+
+    let main_rect = match action_layout {
+        Some((_, pill_rect)) => egui::Rect::from_min_max(
+            rect.min,
+            egui::pos2((pill_rect.left() - 2.0).max(rect.left()), rect.bottom()),
+        ),
+        None => rect,
+    };
+    let main_resp = ui.interact(main_rect, main_id, egui::Sense::click());
+    let action_resp = action_layout.map(|(act, pill_rect)| {
+        let resp = ui.interact(pill_rect, action_id, egui::Sense::click());
+        (act, pill_rect, resp)
+    });
+
+    main_resp.widget_info(|| {
         if let Some(cnt) = count_clean {
             egui::WidgetInfo::selected(
                 egui::WidgetType::Checkbox,
@@ -6824,28 +6925,58 @@ pub fn checklist_row_with_count(
         }
     });
     if mixed {
-        let _ = ui.ctx().accesskit_node_builder(resp.id, |node| {
+        let _ = ui.ctx().accesskit_node_builder(main_resp.id, |node| {
             node.set_toggled(egui::accesskit::Toggled::Mixed);
         });
     }
+
+    let main_down = main_resp.is_pointer_button_down_on();
+    let action_hot = action_resp
+        .as_ref()
+        .is_some_and(|(_, _, r)| r.hovered() || r.is_pointer_button_down_on());
+    let any_hovered = main_resp.hovered() || main_down || action_hot || row_hovered;
+
     let p = ui.painter();
-    if resp.hovered() || resp.is_pointer_button_down_on() {
-        let bg = if resp.is_pointer_button_down_on() {
-            pal.pressed
-        } else {
-            pal.hover
-        };
+    if any_hovered {
+        let bg = if main_down { pal.pressed } else { pal.hover };
         p.rect_filled(rect.shrink2(Vec2::new(2.0, 0.0)), 3.0, bg);
+        if action_hot {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
     }
-    let box_sz = 13.0_f32.min((row_h - 4.0).max(11.0));
-    let boxr = egui::Rect::from_min_size(
-        egui::pos2(rect.left() + 6.0, rect.center().y - box_sz * 0.5),
-        Vec2::splat(box_sz),
-    );
     paint_tristate_check(p, boxr, pal, checked, mixed);
-    let text_left = boxr.right() + 7.0;
+
     let mut text_right = rect.right() - 4.0;
-    if let Some(cnt) = count_clean {
+    let mut action_clicked = false;
+    if let Some((act, pill_rect, a_resp)) = action_resp {
+        let a_pressed = a_resp.is_pointer_button_down_on();
+        let a_hovered = a_resp.hovered();
+        let (bg, fg, stroke) = if a_pressed {
+            (pal.accent_hover, pal.on_accent(), Stroke::NONE)
+        } else if a_hovered {
+            (pal.accent, pal.on_accent(), Stroke::NONE)
+        } else {
+            let st = if pal.theme == crate::theme::AppTheme::HighContrast {
+                Stroke::new(1.0_f32, pal.accent)
+            } else {
+                Stroke::NONE
+            };
+            (pal.accent_tint, pal.brand_ink(), st)
+        };
+        p.rect(pill_rect, 4.0, bg, stroke, egui::StrokeKind::Inside);
+        let action_galley = p.layout_no_wrap(act.label.to_owned(), FontId::proportional(11.0), fg);
+        let ax = pill_rect.center().x - action_galley.size().x * 0.5;
+        let ay = pill_rect.center().y - action_galley.size().y * 0.5;
+        p.galley(egui::pos2(ax, ay), action_galley, fg);
+        focus_ring(ui, &a_resp, pill_rect, 4.0);
+        a11y_name(&a_resp, act.label, true, None);
+        action_clicked = if act.tooltip.is_empty() {
+            a_resp.clicked()
+        } else {
+            a_resp.on_hover_text(act.tooltip).clicked()
+        };
+        text_right = pill_rect.left() - 6.0;
+    } else if let Some(cnt) = count_clean {
         let count_galley = p.layout_no_wrap(cnt.to_string(), FontId::proportional(11.0), pal.text_weak);
         let pad_x = 5.0;
         let pill_w = (count_galley.size().x + pad_x * 2.0).max(18.0);
@@ -6857,12 +6988,12 @@ pub fn checklist_row_with_count(
                 Vec2::new(pill_w, pill_h),
             );
             let pill_fill = if pal.theme.is_dark() {
-                if resp.hovered() || resp.is_pointer_button_down_on() {
+                if any_hovered {
                     Color32::from_white_alpha(24)
                 } else {
                     Color32::from_white_alpha(14)
                 }
-            } else if resp.hovered() || resp.is_pointer_button_down_on() {
+            } else if any_hovered {
                 Color32::from_black_alpha(18)
             } else {
                 Color32::from_black_alpha(10)
@@ -6874,6 +7005,7 @@ pub fn checklist_row_with_count(
             text_right = pill_rect.left() - 6.0;
         }
     }
+
     let max_text_w = (text_right - text_left).max(12.0);
     let label_widget: egui::WidgetText =
         egui::RichText::new(label).size(12.0).color(pal.text).into();
@@ -6893,23 +7025,27 @@ pub fn checklist_row_with_count(
         galley,
         pal.text,
     );
-    focus_ring(ui, &resp, rect.shrink(1.0), 3.0);
-    if resp.gained_focus() {
-        resp.scroll_to_me(None);
+    focus_ring(ui, &main_resp, rect.shrink(1.0), 3.0);
+    if main_resp.gained_focus() {
+        main_resp.scroll_to_me(None);
     }
-    if clipped {
+    let main_clicked = if clipped {
         if let Some(cnt) = count_clean {
             let tip = if crate::i18n::is_en() {
                 format!("{label} ({cnt} in column)")
             } else {
                 format!("{label}（本列共 {cnt} 个）")
             };
-            resp.on_hover_text(tip).clicked()
+            main_resp.on_hover_text(tip).clicked()
         } else {
-            resp.on_hover_text(label).clicked()
+            main_resp.on_hover_text(label).clicked()
         }
     } else {
-        resp.clicked()
+        main_resp.clicked()
+    };
+    ChecklistRowResult {
+        toggled: main_clicked && !action_clicked,
+        action_clicked,
     }
 }
 
@@ -8027,6 +8163,208 @@ mod state_tests {
         (last_out, _) = run_frame(vec![], &mut search);
         assert_eq!(last_out.matched_count, 0);
         assert_eq!(last_out.scroll_y, 0.0);
+    }
+
+    #[test]
+    fn checklist_row_hover_action_only_shows_on_hovered_row_and_isolates_clicks() {
+        let _env = crate::test_env::TestEnv::new("ui-kit-checklist-hover-only");
+        fn find_text_rect(
+            shapes: &[egui::epaint::Shape],
+            needle: &str,
+            out: &mut Option<egui::Rect>,
+        ) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => {
+                        if ts.galley.job.text == needle && out.is_none() {
+                            *out = Some(ts.visual_bounding_rect());
+                        }
+                    }
+                    egui::epaint::Shape::Vec(inner) => find_text_rect(inner, needle, out),
+                    _ => {}
+                }
+            }
+        }
+        let locate = |out: &egui::FullOutput, needle: &str| -> Option<egui::Rect> {
+            let mut found = None;
+            for clipped in &out.shapes {
+                find_text_rect(std::slice::from_ref(&clipped.shape), needle, &mut found);
+                if found.is_some() {
+                    break;
+                }
+            }
+            found
+        };
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut results = [ChecklistRowResult::default(); 2];
+        let mut scroll_y = 0.0f32;
+        let run = |events: Vec<egui::Event>,
+                   results: &mut [ChecklistRowResult; 2],
+                   scroll_y: &mut f32|
+         -> egui::FullOutput {
+            *results = [ChecklistRowResult::default(); 2];
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::Area::new(egui::Id::new("checklist_hover_action_area"))
+                        .fixed_pos(egui::pos2(60.0, 60.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.set_width(250.0);
+                                let action = ChecklistHoverAction {
+                                    label: "仅筛选此项",
+                                    tooltip: "仅筛选此项并立即应用",
+                                };
+                                let sc = egui::ScrollArea::vertical()
+                                    .id_salt("checklist_hover_scroll")
+                                    .max_height(100.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        results[0] = checklist_row_with_hover_action(
+                                            ui,
+                                            ("row", 0usize),
+                                            "华东",
+                                            Some("12"),
+                                            true,
+                                            false,
+                                            20.0,
+                                            Some(action),
+                                        );
+                                        results[1] = checklist_row_with_hover_action(
+                                            ui,
+                                            ("row", 1usize),
+                                            "华南",
+                                            Some("5"),
+                                            true,
+                                            false,
+                                            20.0,
+                                            Some(action),
+                                        );
+                                        for i in 2..15usize {
+                                            let _ = checklist_row_with_hover_action(
+                                                ui,
+                                                ("row", i),
+                                                &format!("项{i}"),
+                                                Some("1"),
+                                                true,
+                                                false,
+                                                20.0,
+                                                Some(action),
+                                            );
+                                        }
+                                    });
+                                *scroll_y = sc.state.offset.y;
+                            });
+                        });
+                },
+            )
+        };
+
+        // 1. Initial frames with no pointer hover: 「仅筛选此项」 must NOT render; counts must render.
+        let _ = run(vec![], &mut results, &mut scroll_y);
+        let out_idle = run(vec![], &mut results, &mut scroll_y);
+        assert!(locate(&out_idle, "仅筛选此项").is_none(), "must stay hidden when not hovered");
+        assert!(locate(&out_idle, "12").is_some());
+        assert!(locate(&out_idle, "5").is_some());
+        let row1_rect = locate(&out_idle, "华南").expect("row 1 label");
+
+        // 2. Hover row 1 -> 「仅筛选此项」 appears on row 1 and replaces its count "5", while row 0 keeps "12".
+        let out_hov = run(
+            vec![egui::Event::PointerMoved(row1_rect.center())],
+            &mut results,
+            &mut scroll_y,
+        );
+        let only_rect = locate(&out_hov, "仅筛选此项").expect("hovering row 1 must reveal 仅筛选此项");
+        assert!((only_rect.center().y - row1_rect.center().y).abs() <= 6.0);
+        assert!(locate(&out_hov, "12").is_some(), "unhovered row 0 must keep its count");
+        assert!(locate(&out_hov, "5").is_none(), "hovered row 1 count must yield to 仅筛选此项");
+
+        // 3. Click 「仅筛选此项」 -> fires action_clicked only (never toggles checkbox).
+        let p_only = only_rect.center();
+        let _ = run(vec![egui::Event::PointerMoved(p_only)], &mut results, &mut scroll_y);
+        let _ = run(
+            vec![egui::Event::PointerButton {
+                pos: p_only,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut results,
+            &mut scroll_y,
+        );
+        let _ = run(
+            vec![egui::Event::PointerButton {
+                pos: p_only,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut results,
+            &mut scroll_y,
+        );
+        assert!(results[1].action_clicked);
+        assert!(!results[1].toggled);
+        assert!(!results[0].action_clicked && !results[0].toggled);
+
+        // 4. Click row 1 label/checkbox area -> toggles checkbox only (never fires action_clicked).
+        let p_label = row1_rect.center();
+        let _ = run(vec![egui::Event::PointerMoved(p_label)], &mut results, &mut scroll_y);
+        let _ = run(
+            vec![egui::Event::PointerButton {
+                pos: p_label,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut results,
+            &mut scroll_y,
+        );
+        let _ = run(
+            vec![egui::Event::PointerButton {
+                pos: p_label,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut results,
+            &mut scroll_y,
+        );
+        assert!(results[1].toggled);
+        assert!(!results[1].action_clicked);
+
+        // 5. Mouse wheel over 「仅筛选此项」 still scrolls the list smoothly.
+        for _ in 0..4 {
+            let _ = run(
+                vec![
+                    egui::Event::PointerMoved(p_only),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -80.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut results,
+                &mut scroll_y,
+            );
+        }
+        for _ in 0..3 {
+            let _ = run(vec![], &mut results, &mut scroll_y);
+        }
+        assert!(scroll_y > 10.0, "wheel over hover action must still scroll: {scroll_y}");
+
+        // 6. Move pointer outside -> 「仅筛选此项」 disappears again.
+        let out_away = run(
+            vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))],
+            &mut results,
+            &mut scroll_y,
+        );
+        assert!(locate(&out_away, "仅筛选此项").is_none());
     }
 
     #[test]

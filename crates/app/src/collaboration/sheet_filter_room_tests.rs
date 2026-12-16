@@ -1100,3 +1100,150 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
     guest6.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn collab_sheet_filter_hover_only_this_item_converges_and_undoes_across_peers() {
+    let env = crate::test_env::TestEnv::new("collab-sheet-filter-hover-only");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let xlsx_path = env.path("sales_only.xlsx");
+    sheetcore::xlsx::save_atomic(&xlsx_path, &make_filter_workbook()).unwrap();
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&xlsx_path).unwrap(), "Host");
+    host.start_host();
+    let info = session_lock::read(&xlsx_path).expect("host lock card");
+    let mut guest = make_app_with_wb(sheetcore::xlsx::load(&xlsx_path).unwrap(), "Guest");
+    guest.join_lock(&info);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        "guest joins room",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[1].net.as_ref().unwrap().supports_sheet_filter_sync()
+        },
+    );
+
+    guest.sel = (0, 0);
+    guest.sel_end = (0, 0);
+    guest.start_filter();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        "auto filter enabled on both peers",
+        |p| p.iter().all(|a| a.wb.sheet(0).ordinary_filter().is_some()),
+    );
+
+    fn find_text_rect(
+        shapes: &[egui::epaint::Shape],
+        needle: &str,
+        out: &mut Option<egui::Rect>,
+    ) {
+        for s in shapes {
+            match s {
+                egui::epaint::Shape::Text(ts) => {
+                    if ts.galley.job.text == needle && out.is_none() {
+                        *out = Some(ts.visual_bounding_rect());
+                    }
+                }
+                egui::epaint::Shape::Vec(inner) => find_text_rect(inner, needle, out),
+                _ => {}
+            }
+        }
+    }
+    let locate = |out: &egui::FullOutput, needle: &str| -> Option<egui::Rect> {
+        let mut found = None;
+        for clipped in &out.shapes {
+            find_text_rect(std::slice::from_ref(&clipped.shape), needle, &mut found);
+            if found.is_some() {
+                break;
+            }
+        }
+        found
+    };
+
+    let popup_ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+    let run = |app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+        popup_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |c| app.filter_dialog(c),
+        )
+    };
+
+    guest.dialogs.data.filter_popup = FilterPopup::open_for_range(
+        guest.wb.sheet(0),
+        &guest.wb.styles,
+        guest.wb.date_system,
+        guest.doc_gen,
+        (0, 0, 5, 2),
+        0,
+        egui::pos2(80.0, 60.0),
+        Some(popup_ctx.clone()),
+    );
+    let _ = run(&mut guest, vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+    let out = run(&mut guest, vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+    assert!(locate(&out, "仅筛选此项").is_none());
+    let north_rect = locate(&out, "North").expect("North row");
+    let out_hov = run(&mut guest, vec![egui::Event::PointerMoved(north_rect.center())]);
+    let only_rect = locate(&out_hov, "仅筛选此项").expect("仅筛选此项 on North");
+    let pos = only_rect.center();
+    let _ = run(&mut guest, vec![egui::Event::PointerMoved(pos)]);
+    let _ = run(
+        &mut guest,
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let _ = run(
+        &mut guest,
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(guest.dialogs.data.filter_popup.is_none());
+
+    // North is row 4 (Amount = 400). Both Host and Guest converge immediately!
+    poll_until(
+        &mut [&mut host, &mut guest],
+        "guest hover 仅筛选此项 North converges on both peers",
+        |p| {
+            p.iter().all(|a| {
+                let sh = a.wb.sheet(0);
+                sh.hidden_rows.contains(&1)
+                    && sh.hidden_rows.contains(&2)
+                    && sh.hidden_rows.contains(&3)
+                    && !sh.hidden_rows.contains(&4)
+                    && sh.hidden_rows.contains(&5)
+                    && sh.hidden_rows_user.contains(&7)
+                    && sh.value(8, 1) == Value::Number(400.0)
+            })
+        },
+    );
+
+    // Guest undoes -> both peers converge back to unfiltered (SUBTOTAL = 1500).
+    assert!(guest.apply_undo(false));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        "guest undo of 仅筛选此项 converges on both peers",
+        |p| {
+            p.iter().all(|a| {
+                let sh = a.wb.sheet(0);
+                sh.hidden_rows.is_empty()
+                    && sh.hidden_rows_user.contains(&7)
+                    && sh.value(8, 1) == Value::Number(1500.0)
+            })
+        },
+    );
+
+    guest.leave_session();
+    host.leave_session();
+}

@@ -1457,6 +1457,8 @@ impl SheetApp {
         let mut dyn_req: Option<sheetcore::sort_filter::DynamicFilter> = None;
         let mut open_crit: Option<sheetcore::sort_filter::CmpOp> = None;
         let mut open_top = false;
+        let mut only_item_idx: Option<usize> = None;
+        let mut date_only_req: Option<(std::collections::HashSet<(i32, u32, u32)>, bool)> = None;
         let has_dates = st.meta.as_ref().is_some_and(|m| !m.dates.is_empty());
         let date_has_blanks = st.meta.as_ref().is_some_and(|m| m.has_blanks);
         let has_colors = st.meta.as_ref().is_some_and(|m| {
@@ -1935,12 +1937,23 @@ impl SheetApp {
                                 SelectAllDates(bool),
                                 ToggleYearExpand(i32),
                                 YearToggle(usize, bool),
+                                YearOnly(usize),
                                 ToggleMonthExpand(i32, u32),
                                 MonthToggle(usize, usize, bool),
+                                MonthOnly(usize, usize),
                                 DayToggle((i32, u32, u32), bool),
+                                DayOnly((i32, u32, u32)),
                                 BlankToggle(bool),
+                                BlankOnly,
                             }
                             let mut pending_action: Option<DateTreeUiAction> = None;
+                            let only_action = ui_kit::ChecklistHoverAction {
+                                label: tr("仅筛选此项", "Only"),
+                                tooltip: tr(
+                                    "仅筛选此项并立即应用",
+                                    "Filter only this item immediately",
+                                ),
+                            };
 
                             ui_kit::style_list_scrollbar(&mut child);
                             let flat_len = st.list.date_tree.flat_rows.len();
@@ -2047,14 +2060,20 @@ impl SheetApp {
                                                         pending_action =
                                                             Some(DateTreeUiAction::ToggleYearExpand(year));
                                                     }
-                                                    if ui_kit::checklist_row_with_count(
+                                                    let row_res = ui_kit::checklist_row_with_hover_action(
                                                         ui,
+                                                        ("flt_yr", year),
                                                         &y_str,
                                                         ynode.count_label.as_deref(),
                                                         y_on,
                                                         y_mixed,
                                                         20.0,
-                                                    ) {
+                                                        Some(only_action),
+                                                    );
+                                                    if row_res.action_clicked {
+                                                        pending_action =
+                                                            Some(DateTreeUiAction::YearOnly(yi));
+                                                    } else if row_res.toggled {
                                                         pending_action =
                                                             Some(DateTreeUiAction::YearToggle(yi, !y_on));
                                                     }
@@ -2116,14 +2135,20 @@ impl SheetApp {
                                                     } else {
                                                         format!("{month}月")
                                                     };
-                                                    if ui_kit::checklist_row_with_count(
+                                                    let row_res = ui_kit::checklist_row_with_hover_action(
                                                         ui,
+                                                        ("flt_mo", year, month),
                                                         &m_lbl,
                                                         mnode.count_label.as_deref(),
                                                         m_on,
                                                         m_mixed,
                                                         20.0,
-                                                    ) {
+                                                        Some(only_action),
+                                                    );
+                                                    if row_res.action_clicked {
+                                                        pending_action =
+                                                            Some(DateTreeUiAction::MonthOnly(yi, mi));
+                                                    } else if row_res.toggled {
                                                         pending_action = Some(
                                                             DateTreeUiAction::MonthToggle(yi, mi, !m_on),
                                                         );
@@ -2147,14 +2172,20 @@ impl SheetApp {
                                                     } else {
                                                         format!("{day}日")
                                                     };
-                                                    if ui_kit::checklist_row_with_count(
+                                                    let row_res = ui_kit::checklist_row_with_hover_action(
                                                         ui,
+                                                        ("flt_day", key),
                                                         &d_lbl,
                                                         d_cnt.as_deref(),
                                                         d_on,
                                                         false,
                                                         20.0,
-                                                    ) {
+                                                        Some(only_action),
+                                                    );
+                                                    if row_res.action_clicked {
+                                                        pending_action =
+                                                            Some(DateTreeUiAction::DayOnly(key));
+                                                    } else if row_res.toggled {
                                                         pending_action =
                                                             Some(DateTreeUiAction::DayToggle(key, !d_on));
                                                     }
@@ -2166,14 +2197,20 @@ impl SheetApp {
                                                 } else {
                                                     st.list.date_include_blanks
                                                 };
-                                                if ui_kit::checklist_row_with_count(
+                                                let row_res = ui_kit::checklist_row_with_hover_action(
                                                     ui,
+                                                    "flt_blank",
                                                     tr("(空白)", "(Blanks)"),
                                                     cache.blank_count_label.as_deref(),
                                                     b_on,
                                                     false,
                                                     20.0,
-                                                ) {
+                                                    Some(only_action),
+                                                );
+                                                if row_res.action_clicked {
+                                                    pending_action =
+                                                        Some(DateTreeUiAction::BlankOnly);
+                                                } else if row_res.toggled {
                                                     pending_action =
                                                         Some(DateTreeUiAction::BlankToggle(b_on));
                                                 }
@@ -2245,6 +2282,18 @@ impl SheetApp {
                                         }
                                         st.list.date_tree.mark_selection_changed();
                                     }
+                                    DateTreeUiAction::YearOnly(yi) => {
+                                        let ynode = &st.list.date_tree.years[yi];
+                                        let kept: std::collections::HashSet<(i32, u32, u32)> = st
+                                            .list
+                                            .date_tree
+                                            .visible_days[ynode.day_start..ynode.day_end]
+                                            .iter()
+                                            .map(|&(k, _)| k)
+                                            .collect();
+                                        date_only_req = Some((kept, false));
+                                        apply = true;
+                                    }
                                     DateTreeUiAction::ToggleMonthExpand(year, month) => {
                                         if !self
                                             .dialogs
@@ -2276,6 +2325,18 @@ impl SheetApp {
                                         }
                                         st.list.date_tree.mark_selection_changed();
                                     }
+                                    DateTreeUiAction::MonthOnly(yi, mi) => {
+                                        let mnode = &st.list.date_tree.years[yi].months[mi];
+                                        let kept: std::collections::HashSet<(i32, u32, u32)> = st
+                                            .list
+                                            .date_tree
+                                            .visible_days[mnode.day_start..mnode.day_end]
+                                            .iter()
+                                            .map(|&(k, _)| k)
+                                            .collect();
+                                        date_only_req = Some((kept, false));
+                                        apply = true;
+                                    }
                                     DateTreeUiAction::DayToggle(key, target) => {
                                         if searching {
                                             if target {
@@ -2290,6 +2351,11 @@ impl SheetApp {
                                         }
                                         st.list.date_tree.mark_selection_changed();
                                     }
+                                    DateTreeUiAction::DayOnly(key) => {
+                                        date_only_req =
+                                            Some((std::collections::HashSet::from([key]), false));
+                                        apply = true;
+                                    }
                                     DateTreeUiAction::BlankToggle(b_on) => {
                                         if searching {
                                             st.list.date_search_blank_unchecked = b_on;
@@ -2298,8 +2364,15 @@ impl SheetApp {
                                         }
                                         st.list.date_tree.mark_selection_changed();
                                     }
+                                    DateTreeUiAction::BlankOnly => {
+                                        date_only_req =
+                                            Some((std::collections::HashSet::new(), true));
+                                        apply = true;
+                                    }
                                 }
-                                if let Some(meta) = st.meta.as_ref() {
+                                if date_only_req.is_none()
+                                    && let Some(meta) = st.meta.as_ref()
+                                {
                                     st.list.date_tree.sync(
                                         meta,
                                         query,
@@ -2313,8 +2386,14 @@ impl SheetApp {
                                     );
                                 }
                             }
-                        } else {
-                            st.list.draw(&mut child, list_h - 2.0, &st.search, &mut st.changed_choices);
+                        } else if let Some(idx) = st.list.draw(
+                            &mut child,
+                            list_h - 2.0,
+                            &st.search,
+                            &mut st.changed_choices,
+                        ) {
+                            only_item_idx = Some(idx);
+                            apply = true;
                         }
                     }
                     if !st.search.trim().is_empty() {
@@ -3209,7 +3288,10 @@ impl SheetApp {
                     .map(|m| m.dates.values().flat_map(|ms| ms.values()).map(|ds| ds.len()).sum())
                     .unwrap_or(0);
                 let query = st.search.trim().to_lowercase();
-                let (final_dates, final_include_blanks) = if query.is_empty() {
+                let (final_dates, final_include_blanks) =
+                    if let Some((only_dates, only_blanks)) = date_only_req {
+                        (only_dates, date_has_blanks && only_blanks)
+                    } else if query.is_empty() {
                     (
                         st.date_selected.clone(),
                         date_has_blanks && st.list.date_include_blanks,
@@ -3359,8 +3441,11 @@ impl SheetApp {
                 });
                 return;
             }
-            let (allowed, all_on, count) =
-                std::mem::take(&mut st.list).into_allowed_set_for_apply(&st.search);
+            let (allowed, all_on, count) = if let Some(idx) = only_item_idx {
+                std::mem::take(&mut st.list).into_only_item_for_apply(idx)
+            } else {
+                std::mem::take(&mut st.list).into_allowed_set_for_apply(&st.search)
+            };
             if let Some(mut next) = self.wb.sheet(si).filter_for_range(range).cloned() {
                 let before = next.clone();
                 next.criteria.remove(&col);
@@ -3613,5 +3698,210 @@ mod selection_edit_ui_tests {
         let pop = app.dialogs.data.filter_popup.as_ref().expect("popup stays open");
         assert_eq!(pop.list.date_tree.tree_rebuilds, 2);
         assert_eq!(pop.list.date_tree.visible_days.len(), 2);
+    }
+
+    #[test]
+    fn autofilter_date_tree_hover_only_this_item_filters_year_month_day_and_blanks() {
+        let _env = TestEnv::new("autofilter-date-tree-hover-only");
+        fn find_text_rect(
+            shapes: &[egui::epaint::Shape],
+            needle: &str,
+            out: &mut Option<egui::Rect>,
+        ) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => {
+                        if ts.galley.job.text == needle && out.is_none() {
+                            *out = Some(ts.visual_bounding_rect());
+                        }
+                    }
+                    egui::epaint::Shape::Vec(inner) => find_text_rect(inner, needle, out),
+                    _ => {}
+                }
+            }
+        }
+        let locate = |out: &egui::FullOutput, needle: &str| -> Option<egui::Rect> {
+            let mut found = None;
+            for clipped in &out.shapes {
+                find_text_rect(std::slice::from_ref(&clipped.shape), needle, &mut found);
+                if found.is_some() {
+                    break;
+                }
+            }
+            found
+        };
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let date_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("日期".into()), formula: None });
+            for (r, ymd) in [
+                (1u32, (2025, 5, 10)),
+                (2, (2025, 5, 20)),
+                (3, (2025, 6, 15)),
+                (4, (2026, 6, 15)),
+            ] {
+                let serial = sheetcore::formula::functions::date_to_serial_in(
+                    sheetcore::model::DateSystem::D1900,
+                    ymd.0,
+                    ymd.1,
+                    ymd.2,
+                )
+                .unwrap();
+                sh.set(r, 0, Cell { value: Value::Number(serial), formula: None });
+                sh.set_style(r, 0, date_sid);
+            }
+            // Row 5 is blank within the filter range.
+            sh.filter = Some(sheetcore::sort_filter::Filter::new(0, 0, 5, 0));
+        }
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+        let run = |app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.filter_dialog(ctx),
+            )
+        };
+        let open_date_popup = |app: &mut SheetApp| {
+            let range = app.wb.sheet(0).filter.as_ref().unwrap().range;
+            let mut popup = crate::FilterPopup::open_for_range(
+                app.wb.sheet(0),
+                &app.wb.styles,
+                app.wb.date_system,
+                app.doc_gen,
+                range,
+                0,
+                egui::pos2(40.0, 40.0),
+                Some(ctx.clone()),
+            )
+            .expect("open date filter popup");
+            let meta = sheetcore::sort_filter::collect_column_dates_and_colors(
+                app.wb.sheet(0),
+                &app.wb.styles,
+                app.wb.date_system,
+                range,
+                0,
+            );
+            popup.set_filter_meta(app.wb.sheet(0).filter.as_ref().unwrap(), meta);
+            assert!(popup.date_mode);
+            app.dialogs.data.filter_popup = Some(popup);
+            let _ = run(app, vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+            run(app, vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))])
+        };
+        let click_at = |app: &mut SheetApp, pos: egui::Pos2| {
+            let _ = run(app, vec![egui::Event::PointerMoved(pos)]);
+            let _ = run(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            run(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            )
+        };
+
+        // 1. Not hovered -> hidden; hovering "(全选日期)" must NOT show 「仅筛选此项」.
+        let out = open_date_popup(&mut app);
+        assert!(locate(&out, "仅筛选此项").is_none());
+        let all_rect = locate(&out, "(全选日期)").expect("(全选日期) row");
+        let out_all = run(&mut app, vec![egui::Event::PointerMoved(all_rect.center())]);
+        assert!(locate(&out_all, "仅筛选此项").is_none());
+
+        // 2. Year node: hover "2025年" -> click 「仅筛选此项」 -> only rows 1..=3 visible (row 4 & blank row 5 hidden).
+        let y2025_rect = locate(&out_all, "2025年").expect("2025年 row");
+        let out_hov_y = run(&mut app, vec![egui::Event::PointerMoved(y2025_rect.center())]);
+        let only_y = locate(&out_hov_y, "仅筛选此项").expect("仅筛选此项 on 2025年");
+        let _ = click_at(&mut app, only_y.center());
+        assert!(app.dialogs.data.filter_popup.is_none());
+        {
+            let sh = app.wb.sheet(0);
+            assert!(!sh.hidden_rows.contains(&1) && !sh.hidden_rows.contains(&2) && !sh.hidden_rows.contains(&3));
+            assert!(sh.hidden_rows.contains(&4) && sh.hidden_rows.contains(&5));
+        }
+        assert!(app.apply_undo(false));
+        assert!(app.wb.sheet(0).hidden_rows.is_empty());
+
+        // 3. Month node: expand 2025 -> hover "5月" -> click 「仅筛选此项」 -> only rows 1 & 2 visible.
+        app.dialogs.data.filter_expanded_years.insert(2025);
+        let out_m = open_date_popup(&mut app);
+        let m5_rect = locate(&out_m, "5月").expect("5月 row");
+        let out_hov_m = run(&mut app, vec![egui::Event::PointerMoved(m5_rect.center())]);
+        let only_m = locate(&out_hov_m, "仅筛选此项").expect("仅筛选此项 on 5月");
+        let _ = click_at(&mut app, only_m.center());
+        assert!(app.dialogs.data.filter_popup.is_none());
+        {
+            let sh = app.wb.sheet(0);
+            assert!(!sh.hidden_rows.contains(&1) && !sh.hidden_rows.contains(&2));
+            assert!(sh.hidden_rows.contains(&3) && sh.hidden_rows.contains(&4) && sh.hidden_rows.contains(&5));
+        }
+
+        // 4. Day node: expand 2025/5 -> hover "20日" -> click 「仅筛选此项」 -> only row 2 visible.
+        app.dialogs.data.filter_expanded_months.insert((2025, 5));
+        let out_d = open_date_popup(&mut app);
+        let d20_rect = locate(&out_d, "20日").expect("20日 row");
+        let out_hov_d = run(&mut app, vec![egui::Event::PointerMoved(d20_rect.center())]);
+        let only_d = locate(&out_hov_d, "仅筛选此项").expect("仅筛选此项 on 20日");
+        let _ = click_at(&mut app, only_d.center());
+        assert!(app.dialogs.data.filter_popup.is_none());
+        {
+            let sh = app.wb.sheet(0);
+            assert!(sh.hidden_rows.contains(&1));
+            assert!(!sh.hidden_rows.contains(&2), "2025-05-20 row 2 must stay visible");
+            assert!(sh.hidden_rows.contains(&3) && sh.hidden_rows.contains(&4) && sh.hidden_rows.contains(&5));
+        }
+
+        // 5. Blanks node: collapse years, hover "(空白)" -> click 「仅筛选此项」 -> only blank row 5 visible.
+        app.dialogs.data.filter_expanded_years.clear();
+        app.dialogs.data.filter_expanded_months.clear();
+        let out_b = open_date_popup(&mut app);
+        let blank_rect = locate(&out_b, "(空白)").expect("(空白) row");
+        let out_hov_b = run(&mut app, vec![egui::Event::PointerMoved(blank_rect.center())]);
+        let only_b = locate(&out_hov_b, "仅筛选此项").expect("仅筛选此项 on (空白)");
+        let _ = click_at(&mut app, only_b.center());
+        assert!(app.dialogs.data.filter_popup.is_none());
+        {
+            let sh = app.wb.sheet(0);
+            assert!((1..=4).all(|r| sh.hidden_rows.contains(&r)));
+            assert!(!sh.hidden_rows.contains(&5), "blank row 5 must stay visible");
+        }
+
+        // 6. Search active + add_search_to_selection=true: clicking 「仅筛选此项」 on "15日" under "2026-06" isolates ONLY row 4.
+        let _ = open_date_popup(&mut app);
+        {
+            let pop = app.dialogs.data.filter_popup.as_mut().unwrap();
+            pop.search = "2026-06".into();
+            pop.list.add_search_to_selection = true;
+        }
+        let out_s = run(&mut app, vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+        let d15_rect = locate(&out_s, "15日").expect("15日 row in search");
+        let out_hov_s = run(&mut app, vec![egui::Event::PointerMoved(d15_rect.center())]);
+        let only_s = locate(&out_hov_s, "仅筛选此项").expect("仅筛选此项 on searched 15日");
+        let _ = click_at(&mut app, only_s.center());
+        assert!(app.dialogs.data.filter_popup.is_none());
+        {
+            let sh = app.wb.sheet(0);
+            assert!(sh.hidden_rows.contains(&1) && sh.hidden_rows.contains(&2) && sh.hidden_rows.contains(&3));
+            assert!(!sh.hidden_rows.contains(&4), "2026-06-15 row 4 must stay visible");
+            assert!(sh.hidden_rows.contains(&5), "blank row 5 must be hidden even when add_search_to_selection was true");
+        }
     }
 }
