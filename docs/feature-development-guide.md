@@ -15,7 +15,7 @@
 | 异步计划 | [PreparedEdit / CommitGuard](../crates/app/src/tx_exec.rs) 及相应后台任务入口 | 提交前复核文档、工作表、坐标和计划依赖。相同显示值可能已换了输入所有者 |
 | 批注、列宽、筛选等 | commit_meta_tx 和统一元数据出口 | 队列发送使用 enqueue_collab_sheet_meta。需要即时结果及回滚时使用 send_ordered_sheet_meta |
 | 结构变更 | [structural_ops](../crates/app/src/structural_ops.rs) 和 CoordTransform | 保留坐标映射、待发队列顺序及协作冲突处理 |
-| 一次新增多张工作表 | `SheetTabIntent::AppendMany` → execute_local_tx，范例为[拆分工作表](../crates/app/src/wps_data_tools/split.rs) | 在工作线程生成好整批 `Sheet`，提交前用 `rebase_styles` 换算样式并重新核对表名。整批只占一个撤销步骤。协作房间自动转为一笔事务，单次上限 256 张表、20 万单元格，超出时在发送前说明 |
+| 一次新增多张工作表 | `SheetTabIntent::AppendMany` → execute_local_tx，范例为[拆分工作表](../crates/app/src/wps_data_tools/split.rs) | 在工作线程生成好整批 `Sheet`，提交前用 `settle_sheets` 按最新状态换算样式并避开同名表。整批只占一个撤销步骤。协作房间自动转为一笔事务，单次上限 256 张表、20 万单元格，超出时在发送前说明 |
 
 显示可读取计算结果。复制输入、生成历史和发送编辑应使用 `authored_input` 或 `input_state`。通过公共执行层处理保护、租约、历史、版本、重算及协作。业务代码不取得 `&mut Workbook`、`&mut Sheet`、`&mut UndoStack` 或 `&mut Net`。如果新功能需要额外能力，先为公共层设计一项有明确写入范围和回放语义的能力。
 
