@@ -2,7 +2,43 @@ use super::*;
 
 type CellRect = (u32, u32, u32, u32);
 const DIFF_SAMPLE: usize = 512;
+pub(super) const MAX_PREVIEW_RECTS: usize = 256;
+const FILL_FORMULA_PREVIEW_INSPECT_CAP: usize = 4_096;
 pub(super) const AUTO_BULK_OVERWRITE_THRESHOLD: usize = 50;
+
+/// Bound `preview.rects` to at most [`MAX_PREVIEW_RECTS`] rectangles so overlay
+/// rendering never iterates tens of thousands of filtered-row bands or single cells.
+pub(super) fn cap_preview_rects(mut rects: Vec<CellRect>) -> Vec<CellRect> {
+    if rects.len() <= MAX_PREVIEW_RECTS {
+        return rects;
+    }
+    // First try coalescing adjacent/overlapping strips with identical column spans.
+    rects.sort_unstable_by_key(|&(r1, c1, r2, c2)| (c1, c2, r1, r2));
+    let mut merged: Vec<CellRect> = Vec::with_capacity(rects.len().min(MAX_PREVIEW_RECTS));
+    for rect in rects {
+        if let Some(last) = merged.last_mut()
+            && last.1 == rect.1
+            && last.3 == rect.3
+            && rect.0 <= last.2.saturating_add(1)
+        {
+            last.2 = last.2.max(rect.2);
+        } else {
+            merged.push(rect);
+        }
+    }
+    if merged.len() <= MAX_PREVIEW_RECTS {
+        return merged;
+    }
+    // Fall back to the single bounding rectangle when still above the cap.
+    let (mut r1, mut c1, mut r2, mut c2) = merged[0];
+    for &(a, b, c, d) in &merged[1..] {
+        r1 = r1.min(a);
+        c1 = c1.min(b);
+        r2 = r2.max(c);
+        c2 = c2.max(d);
+    }
+    vec![(r1, c1, r2, c2)]
+}
 
 pub(super) fn data_bounds(
     sheet: &sheetcore::model::Sheet,
@@ -662,9 +698,17 @@ impl SheetApp {
                 let (r1, c1, r2, c2) = rect;
                 let modify = ai_style_modifier(args, rect).ok()?;
                 let mut sampled = 0;
+                let mut rects_overflow = false;
                 for (lo, hi) in crate::visible_row_intervals_in_range(&sheet.hidden_rows, r1, r2) {
-                    rects.push((lo, c1, hi, c2));
+                    if rects.len() < MAX_PREVIEW_RECTS {
+                        rects.push((lo, c1, hi, c2));
+                    } else {
+                        rects_overflow = true;
+                    }
                     if sampled == DIFF_SAMPLE {
+                        if rects_overflow {
+                            break;
+                        }
                         continue;
                     }
                     'bands: for r in lo..=hi {
@@ -683,6 +727,9 @@ impl SheetApp {
                             }
                         }
                     }
+                }
+                if rects_overflow {
+                    rects = vec![(r1, c1, r2, c2)];
                 }
             }
             "set_cells" => {
@@ -720,8 +767,13 @@ impl SheetApp {
                 let body = body.strip_prefix('=').unwrap_or(body);
                 let mut formulas = refs::FillFormulas::default();
                 rects.push(rect);
+                let mut inspected = 0usize;
                 'rows: for r in rect.0..=rect.2 {
                     for c in rect.1..=rect.3 {
+                        if inspected >= FILL_FORMULA_PREVIEW_INSPECT_CAP {
+                            break 'rows;
+                        }
+                        inspected += 1;
                         let mut old = before(r, c);
                         let mut after = format!(
                             "={}",
@@ -779,11 +831,19 @@ impl SheetApp {
                         .ok();
                     }
                     "clear_contents" => {
+                        let mut rects_overflow = false;
                         for (lo, hi) in
                             crate::visible_row_intervals_in_range(&sheet.hidden_rows, r1, r2)
                         {
-                            rects.push((lo, c1, hi, c2));
+                            if rects.len() < MAX_PREVIEW_RECTS {
+                                rects.push((lo, c1, hi, c2));
+                            } else {
+                                rects_overflow = true;
+                            }
                             if cells.len() == DIFF_SAMPLE {
+                                if rects_overflow {
+                                    break;
+                                }
                                 continue;
                             }
                             for (k, cell) in sheet
@@ -793,6 +853,9 @@ impl SheetApp {
                             {
                                 cells.push((k.row, k.col, raw_cell(&cell), String::new()));
                             }
+                        }
+                        if rects_overflow {
+                            rects = vec![(r1, c1, r2, c2)];
                         }
                     }
                     "merge_same" => {
@@ -811,18 +874,30 @@ impl SheetApp {
                                 })
                                 .unwrap_or_default()
                         };
-                        for c in c1..=c2 {
+                        'cols: for c in c1..=c2 {
                             let mut r = r1;
+                            let mut cur_val = display(r, c);
                             while r < r2 {
-                                let val = display(r, c);
+                                if rects.len() >= MAX_PREVIEW_RECTS && cells.len() >= DIFF_SAMPLE {
+                                    break 'cols;
+                                }
                                 let mut end = r;
-                                if !val.trim().is_empty() {
-                                    while end < r2 && display(end + 1, c) == val {
-                                        end += 1;
+                                let mut next_val = String::new();
+                                if !cur_val.trim().is_empty() {
+                                    while end < r2 {
+                                        let candidate = display(end + 1, c);
+                                        if candidate == cur_val {
+                                            end += 1;
+                                        } else {
+                                            next_val = candidate;
+                                            break;
+                                        }
                                     }
+                                } else {
+                                    next_val = display(r + 1, c);
                                 }
                                 if end > r {
-                                    if rects.len() < DIFF_SAMPLE {
+                                    if rects.len() < MAX_PREVIEW_RECTS {
                                         rects.push((r, c, end, c));
                                     }
                                     for row in (r + 1..=end).take(DIFF_SAMPLE - cells.len()) {
@@ -833,8 +908,16 @@ impl SheetApp {
                                             format!("合并至 {}", cell_name(r, c)),
                                         ));
                                     }
+                                    if rects.len() >= MAX_PREVIEW_RECTS
+                                        && cells.len() >= DIFF_SAMPLE
+                                    {
+                                        break 'cols;
+                                    }
                                 }
                                 r = end + 1;
+                                if r < r2 {
+                                    cur_val = next_val;
+                                }
                             }
                         }
                     }
@@ -845,8 +928,32 @@ impl SheetApp {
         }
         Some(AiPendingPreview {
             sheet_idx: idx,
-            rects,
+            rects: cap_preview_rects(rects),
             cells,
         })
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    #[test]
+    fn cap_preview_rects_coalesces_strips_and_bounds_fragmented_rects() {
+        // Adjacent vertical rows in same column coalesce into 1 rect.
+        let contiguous: Vec<CellRect> = (0..500).map(|r| (r, 0, r, 3)).collect();
+        let coalesced = cap_preview_rects(contiguous);
+        assert_eq!(coalesced, vec![(0, 0, 499, 3)]);
+
+        // 600 non-adjacent alternating rows (e.g. filtered sheet) cap <= MAX_PREVIEW_RECTS.
+        let fragmented: Vec<CellRect> = (0..600).map(|i| (i * 2, 0, i * 2, 2)).collect();
+        let capped = cap_preview_rects(fragmented);
+        assert!(
+            capped.len() <= MAX_PREVIEW_RECTS,
+            "capped rects len {} exceeded {}",
+            capped.len(),
+            MAX_PREVIEW_RECTS
+        );
+        assert_eq!(capped.last().copied().unwrap().2, 1198);
     }
 }

@@ -14,7 +14,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ruff_python_ast::Stmt;
 use serde_json::{Value as JsonValue, json};
@@ -91,6 +91,28 @@ pub(super) fn workbook_from_snapshot(snap: &SandboxSnapshot) -> Result<&Workbook
         return Ok(wb.as_ref());
     }
     Err("沙箱工作簿快照载荷类型不匹配（预期 sheetcore::model::Workbook）".to_owned())
+}
+
+/// Build a [`WorkbookBridge`] from a [`SandboxSnapshot`], taking the zero-recapture
+/// `from_captured_snapshot` path whenever the payload already carries an `Arc<Workbook>`
+/// produced by `WorkbookBridge::capture_workbook`.
+pub(super) fn bridge_from_snapshot(
+    snap: &SandboxSnapshot,
+    mount_specs: &[MountSpec],
+    output_spec: Option<OutputDirSpec>,
+) -> Result<WorkbookBridge, String> {
+    if let Some(wb_arc) = snap.downcast_ref::<Arc<Workbook>>() {
+        return WorkbookBridge::from_captured_snapshot(
+            Arc::clone(wb_arc),
+            snap.active_sheet_idx,
+            mount_specs,
+            output_spec,
+        )
+        .map_err(|e| format!("初始化沙箱挂载失败：{e}"));
+    }
+    let wb = workbook_from_snapshot(snap)?;
+    WorkbookBridge::from_workbook(wb, snap.active_sheet_idx, mount_specs, output_spec)
+        .map_err(|e| format!("初始化沙箱挂载失败：{e}"))
 }
 
 /// Converts [`AttachmentRef`] mounts into [`MountSpec`] entries for `ai_sandbox`.
@@ -252,6 +274,8 @@ pub(super) fn sanitize_json_with_mounts(val: &mut JsonValue, mounts: &ReadOnlyMo
 }
 
 /// Wraps [`WorkbookBridge`] to enforce per-request `allow_workbook_writes` and
+const SANDBOX_PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
+
 /// `allow_disk_exports` policies and emit live [`SandboxProgressEvent`] updates.
 pub(super) struct GuardedSandboxHost<'a> {
     bridge: WorkbookBridge,
@@ -261,6 +285,7 @@ pub(super) struct GuardedSandboxHost<'a> {
     label: String,
     slice_completed: Option<usize>,
     slice_total: Option<usize>,
+    last_progress_emit: Option<Instant>,
     on_progress: &'a mut dyn FnMut(SandboxProgressEvent),
 }
 
@@ -283,6 +308,7 @@ impl<'a> GuardedSandboxHost<'a> {
             label: label.into(),
             slice_completed,
             slice_total,
+            last_progress_emit: None,
             on_progress,
         }
     }
@@ -349,7 +375,15 @@ impl<'a> GuardedSandboxHost<'a> {
         self.bridge
     }
 
-    fn emit_progress(&mut self) {
+    fn emit_progress(&mut self, force: bool) {
+        if !force
+            && self
+                .last_progress_emit
+                .is_some_and(|last| last.elapsed() < SANDBOX_PROGRESS_EMIT_INTERVAL)
+        {
+            return;
+        }
+        self.last_progress_emit = Some(Instant::now());
         let snap = self.progress.snapshot();
         (self.on_progress)(SandboxProgressEvent {
             elapsed_ms: snap.elapsed_ms,
@@ -361,6 +395,13 @@ impl<'a> GuardedSandboxHost<'a> {
             slice_total: self.slice_total,
             label: self.label.clone(),
         });
+    }
+
+    /// Emit a final progress update when a script completes after throttled host calls.
+    pub(super) fn flush_progress(&mut self) {
+        if self.bridge.stats().host_calls > 0 {
+            self.emit_progress(true);
+        }
     }
 }
 
@@ -386,7 +427,7 @@ impl SandboxHost for GuardedSandboxHost<'_> {
             ));
         }
         let resp = self.bridge.handle_call(req);
-        self.emit_progress();
+        self.emit_progress(false);
         resp
     }
 }
@@ -1067,12 +1108,23 @@ fn append_bounded_stdout(dst: &mut String, chunk: &str, max_bytes: usize) {
 // MontyBackend
 // ============================================================================
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedPreflight {
+    code: String,
+    sheet_names: Vec<String>,
+    mount_paths: Vec<PathBuf>,
+    prior_shadowed: Option<BTreeSet<String>>,
+    next_shadowed: BTreeSet<String>,
+}
+
 #[derive(Default)]
 struct MontySessionState {
     session: Option<SandboxSession>,
+    session_epoch: u64,
     mounts: Vec<MountSpec>,
     max_process_memory_bytes: usize,
     shadowed_builtins: BTreeSet<String>,
+    cached_preflight: Option<CachedPreflight>,
 }
 
 /// Default built-in Python execution backend powered by CELLAN's `monty` worker.
@@ -1115,6 +1167,7 @@ impl MontyBackend {
         if let Some(session) = state.session.as_mut() {
             session.reject_last_exec();
         }
+        state.cached_preflight = None;
     }
 
     /// Returns `true` when a warm persistent worker process is currently alive.
@@ -1131,6 +1184,8 @@ impl MontyBackend {
         cancel: &CancelToken,
         on_progress: &mut dyn FnMut(SandboxProgressEvent),
         run_full_preflight: bool,
+        shared_snapshot: Option<&SandboxSnapshot>,
+        slice_session: Option<&mut Option<(SandboxSession, usize)>>,
     ) -> Result<SliceAttemptOutcome, String> {
         let started = Instant::now();
         if cancel.is_cancelled() {
@@ -1153,39 +1208,95 @@ impl MontyBackend {
             None
         };
 
-        let snapshot = req.capture_snapshot(host, cancel)?;
+        let owned_snapshot;
+        let snapshot: &SandboxSnapshot = match shared_snapshot {
+            Some(s) => s,
+            None => {
+                owned_snapshot = req.capture_snapshot(host, cancel)?;
+                &owned_snapshot
+            }
+        };
         let snapshot_revision = snapshot.revision;
-        let wb = workbook_from_snapshot(&snapshot)?;
+        let wb = workbook_from_snapshot(snapshot)?;
         let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
 
         let sbx_cancel = link_sandbox_cancel(cancel);
         let limits = build_sandbox_limits(req);
 
-        // Determine warm-session prior shadowed identifiers for preflight.
-        let prior_shadowed = if req.warm_session {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state
-                .session
-                .as_ref()
-                .is_some_and(|s| s.is_alive() && s.mounts_match(&mount_specs))
-                && state.max_process_memory_bytes == limits.max_process_memory_bytes
-            {
-                Some(state.shadowed_builtins.clone())
+        // Determine warm-session prior shadowed identifiers for preflight, and consume any
+        // matching preflight result already verified by `preflight_with_context`.
+        let (prior_shadowed, cached_shadowed) = if run_full_preflight {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let prior = if req.warm_session {
+                if state
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.is_alive() && s.mounts_match(&mount_specs))
+                    && state.max_process_memory_bytes == limits.max_process_memory_bytes
+                {
+                    Some(state.shadowed_builtins.clone())
+                } else {
+                    None
+                }
             } else {
                 None
-            }
+            };
+            let hit = state
+                .cached_preflight
+                .take()
+                .filter(|c| {
+                    c.code == req.code
+                        && c.sheet_names == sheet_names
+                        && c.mount_paths == mount_paths
+                        && c.prior_shadowed == prior
+                })
+                .map(|c| c.next_shadowed);
+            (prior, hit)
         } else {
-            None
+            (None, None)
         };
 
-        let next_shadowed = if run_full_preflight {
-            match sandbox_preflight::check(
+        let next_shadowed = if !run_full_preflight {
+            None
+        } else if let Some(shadowed) = cached_shadowed {
+            Some(shadowed)
+        } else {
+            // Direct `execute` without prior `preflight_with_context`: reuse any live warm
+            // session for read-only AST preflight without holding the mutex across IPC.
+            let (mut warm_for_preflight, taken_epoch, taken_mounts, taken_mem) = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let sess = state
+                    .session
+                    .as_mut()
+                    .is_some_and(SandboxSession::ready_for_retry)
+                    .then(|| state.session.take())
+                    .flatten();
+                (
+                    sess,
+                    state.session_epoch,
+                    state.mounts.clone(),
+                    state.max_process_memory_bytes,
+                )
+            };
+            let preflight_res = sandbox_preflight::check_with_session(
+                warm_for_preflight.as_mut(),
                 &req.code,
                 &sheet_names,
                 &mount_paths,
                 prior_shadowed,
                 &sbx_cancel,
-            ) {
+            );
+            if let Some(sess) = warm_for_preflight
+                && sess.is_alive()
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.session_epoch == taken_epoch && state.session.is_none() {
+                    state.session = Some(sess);
+                    state.mounts = taken_mounts;
+                    state.max_process_memory_bytes = taken_mem;
+                }
+            }
+            match preflight_res {
                 Ok(shadowed) => Some(shadowed),
                 Err(err) => {
                     let elapsed_ms =
@@ -1218,20 +1329,12 @@ impl MontyBackend {
                     });
                 }
             }
-        } else {
-            None
         };
 
         let progress = Arc::new(SandboxProgress::new());
-        let bridge = WorkbookBridge::from_workbook(
-            wb,
-            snapshot.active_sheet_idx,
-            &mount_specs,
-            output_spec.clone(),
-        )
-        .map_err(|e| format!("初始化沙箱挂载失败：{e}"))?
-        .with_progress(Arc::clone(&progress))
-        .with_cancel(sbx_cancel.clone());
+        let bridge = bridge_from_snapshot(snapshot, &mount_specs, output_spec.clone())?
+            .with_progress(Arc::clone(&progress))
+            .with_cancel(sbx_cancel.clone());
 
         let mut cfg = SandboxConfig::new(req.code.clone());
         cfg.input_mounts = mount_specs.clone();
@@ -1256,8 +1359,60 @@ impl MontyBackend {
             on_progress,
         );
 
+        let is_slice_session = slice_session.is_some();
         let mut session_reset = false;
-        let run_res = if req.warm_session {
+        let run_res = if let Some(slot) = slice_session {
+            // Persistent slice worker: reuse one SandboxSession across slices and reset REPL
+            // cleanly to `Pristine` (`new_repl()`) between slices via `reject_last_exec()`.
+            let reusable = slot.as_mut().is_some_and(|(s, mem)| {
+                *mem == limits.max_process_memory_bytes
+                    && s.ready_for_retry()
+                    && s.mounts_match(&mount_specs)
+            });
+            if !reusable {
+                if slot.take().is_some() {
+                    session_reset = true;
+                }
+                match SandboxSession::spawn_with_worker(
+                    mount_specs.clone(),
+                    limits.max_process_memory_bytes,
+                    self.worker_exe.clone(),
+                    self.worker_args.clone(),
+                ) {
+                    Ok(mut session) => {
+                        session.enable_background_cleanup();
+                        *slot = Some((session, limits.max_process_memory_bytes));
+                    }
+                    Err(err) => {
+                        return Ok(classify_monty_error(
+                            err,
+                            guarded_host.into_bridge(),
+                            snapshot_revision,
+                            true,
+                            started,
+                        ));
+                    }
+                }
+            }
+            let exec_res = slot
+                .as_mut()
+                .expect("slice session initialized")
+                .0
+                .exec(&cfg, &mut guarded_host, &sbx_cancel);
+            match &exec_res {
+                Ok(_) | Err(SandboxError::ScriptError { .. }) => {
+                    // Roll back REPL to its initial Pristine state before the next slice runs.
+                    if let Some((sess, _)) = slot.as_mut() {
+                        sess.reject_last_exec();
+                    }
+                }
+                Err(_) => {
+                    *slot = None;
+                    session_reset = true;
+                }
+            }
+            exec_res
+        } else if req.warm_session {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mem_matches = state.max_process_memory_bytes == limits.max_process_memory_bytes;
             let reusable = mem_matches
@@ -1318,8 +1473,9 @@ impl MontyBackend {
             run_sandbox_subprocess(&cfg, &mut guarded_host, &sbx_cancel)
         };
 
+        guarded_host.flush_progress();
         if let Err(err) = guarded_host.record_reads(host, snapshot_revision, cancel) {
-            if req.warm_session && run_res.is_ok() {
+            if req.warm_session && !is_slice_session && run_res.is_ok() {
                 self.reject_last_exec();
             }
             return guarded_host.rejected_reads(snapshot_revision, err, session_reset);
@@ -1611,30 +1767,97 @@ impl CodeExecutionBackend for MontyBackend {
         let mount_specs = mount_specs_from_attachments(&req.mounts);
         let mount_paths: Vec<PathBuf> = mount_specs.iter().map(|m| m.host_path.clone()).collect();
         let limits = build_sandbox_limits(req);
-        let prior_shadowed = if req.warm_session && req.slice.is_none() {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state
+        let (prior_shadowed, mut warm_session, taken_epoch, taken_mounts, taken_mem) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let matches_existing = state
                 .session
-                .as_ref()
-                .is_some_and(|s| s.is_alive() && s.mounts_match(&mount_specs))
-                && state.max_process_memory_bytes == limits.max_process_memory_bytes
-            {
+                .as_mut()
+                .is_some_and(|s| s.ready_for_retry() && s.mounts_match(&mount_specs))
+                && state.max_process_memory_bytes == limits.max_process_memory_bytes;
+            let prior = if req.warm_session && req.slice.is_none() && matches_existing {
                 Some(state.shadowed_builtins.clone())
             } else {
                 None
-            }
-        } else {
-            None
+            };
+            let sess = if state
+                .session
+                .as_mut()
+                .is_some_and(SandboxSession::ready_for_retry)
+            {
+                state.session.take()
+            } else {
+                None
+            };
+            (
+                prior,
+                sess,
+                state.session_epoch,
+                state.mounts.clone(),
+                state.max_process_memory_bytes,
+            )
         };
+
+        // If this is a warm single-shot request and no warm worker exists yet, spawn it ONCE
+        // here so both `ParentMsg::Preflight` and the subsequent `ParentMsg::Exec` share it.
+        let mut spawned_for_req = false;
+        if warm_session.is_none() && req.warm_session && req.slice.is_none() {
+            if let Ok(mut sess) = SandboxSession::spawn_with_worker(
+                mount_specs.clone(),
+                limits.max_process_memory_bytes,
+                self.worker_exe.clone(),
+                self.worker_args.clone(),
+            ) {
+                sess.enable_background_cleanup();
+                warm_session = Some(sess);
+                spawned_for_req = true;
+            }
+        }
+
         let sbx_cancel = link_sandbox_cancel(cancel);
-        sandbox_preflight::check(
+        let res = sandbox_preflight::check_with_session(
+            warm_session.as_mut(),
             &req.code,
             sheet_names,
             &mount_paths,
-            prior_shadowed,
+            prior_shadowed.clone(),
             &sbx_cancel,
-        )
-        .map(|_| ())
+        );
+
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = warm_session
+            && sess.is_alive()
+            && state.session_epoch == taken_epoch
+            && state.session.is_none()
+        {
+            state.session = Some(sess);
+            if spawned_for_req {
+                state.mounts = mount_specs;
+                state.max_process_memory_bytes = limits.max_process_memory_bytes;
+                state.shadowed_builtins.clear();
+            } else {
+                state.mounts = taken_mounts;
+                state.max_process_memory_bytes = taken_mem;
+            }
+        }
+
+        match res {
+            Ok(next_shadowed) => {
+                if state.session_epoch == taken_epoch {
+                    state.cached_preflight = Some(CachedPreflight {
+                        code: req.code.clone(),
+                        sheet_names: sheet_names.to_vec(),
+                        mount_paths,
+                        prior_shadowed,
+                        next_shadowed,
+                    });
+                }
+                Ok(())
+            }
+            Err(err) => {
+                state.cached_preflight = None;
+                Err(err)
+            }
+        }
     }
 
     fn execute(
@@ -1666,6 +1889,14 @@ impl CodeExecutionBackend for MontyBackend {
                     extra_metadata: json!({"backend": "monty", "phase": "preflight"}),
                 });
             }
+            // Reuse ONE persistent SandboxSession (resetting REPL to Pristine between slices)
+            // and ONE SandboxSnapshot across read-only Export slices.
+            let mut slice_session: Option<(SandboxSession, usize)> = None;
+            let shared_export_snapshot = if spec.mode == SliceMode::Export {
+                Some(req.capture_snapshot(host, cancel)?)
+            } else {
+                None
+            };
             return InternalizedSliceRunner::execute(
                 &req,
                 &spec,
@@ -1673,21 +1904,32 @@ impl CodeExecutionBackend for MontyBackend {
                 cancel,
                 on_progress,
                 |slice_req, _start, _end, progress_cb| {
-                    self.execute_single_attempt(&slice_req, host, cancel, progress_cb, false)
+                    self.execute_single_attempt(
+                        &slice_req,
+                        host,
+                        cancel,
+                        progress_cb,
+                        false,
+                        shared_export_snapshot.as_ref(),
+                        Some(&mut slice_session),
+                    )
                 },
             );
         }
 
-        let attempt = self.execute_single_attempt(&req, host, cancel, on_progress, true)?;
+        let attempt =
+            self.execute_single_attempt(&req, host, cancel, on_progress, true, None, None)?;
         Ok(attempt.exec)
     }
 
     fn reset_session(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.session_epoch = state.session_epoch.wrapping_add(1);
         state.session = None;
         state.mounts.clear();
         state.shadowed_builtins.clear();
         state.max_process_memory_bytes = 0;
+        state.cached_preflight = None;
     }
 }
 
@@ -1741,6 +1983,18 @@ impl CompositeCodeBackend {
         self.os_python
             .as_ref()
             .is_some_and(|backend| backend.is_available())
+    }
+
+    /// Non-blocking check for UI labels: returns `Some(available)` if already probed,
+    /// `None` if an attached lazy OS Python backend has not been probed yet.
+    #[must_use]
+    pub fn os_python_cached_available(&self) -> Option<bool> {
+        let Some(backend) = self.os_python.as_ref() else {
+            return Some(false);
+        };
+        backend
+            .detected_cached()
+            .map(|opt| opt.is_some_and(|rt| rt.executable.is_file()))
     }
 }
 

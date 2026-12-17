@@ -1072,14 +1072,23 @@ struct PreparedOrderedList {
     items: Vec<PreparedInline>,
 }
 
+const CODE_BLOCK_CHUNK_LINES: usize = 48;
+const TABLE_COL_W_HYSTERESIS_PX: f32 = 24.0;
+
+#[derive(Clone)]
+struct PreparedCodeChunk {
+    text: String,
+    job: LayoutJob,
+    galley: Option<std::sync::Arc<egui::Galley>>,
+}
+
 #[derive(Clone)]
 struct PreparedCodeBlock {
     lang_job_normal: LayoutJob,
     lang_job_copied: LayoutJob,
-    code_job: LayoutJob,
+    chunks: Vec<PreparedCodeChunk>,
     lang_galley_normal: Option<std::sync::Arc<egui::Galley>>,
     lang_galley_copied: Option<std::sync::Arc<egui::Galley>>,
-    code_galley: Option<std::sync::Arc<egui::Galley>>,
 }
 
 #[derive(Clone)]
@@ -1131,7 +1140,9 @@ impl PreparedBlock {
             Self::CodeBlock(code) => {
                 code.lang_galley_normal = None;
                 code.lang_galley_copied = None;
-                code.code_galley = None;
+                for chunk in &mut code.chunks {
+                    chunk.galley = None;
+                }
             }
             Self::Table(table) => {
                 table.meta_galley = None;
@@ -1721,12 +1732,53 @@ fn prepare_ordered_list(
     }
 }
 
+fn split_code_chunks(code: &str) -> Vec<&str> {
+    if code.is_empty() {
+        return vec![""];
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut lines = 0usize;
+    for (idx, b) in code.bytes().enumerate() {
+        if b == b'\n' {
+            lines += 1;
+            if lines >= CODE_BLOCK_CHUNK_LINES {
+                out.push(&code[start..idx]);
+                start = idx + 1;
+                lines = 0;
+            }
+        }
+    }
+    if start < code.len() || out.is_empty() {
+        out.push(&code[start..]);
+    }
+    out
+}
+
+fn build_code_chunk_job(chunk: &str, pal: ThemePalette) -> LayoutJob {
+    record_layout_job_build();
+    let mut code_job = LayoutJob::default();
+    code_job.wrap.max_width = f32::INFINITY;
+    code_job.append(
+        chunk,
+        0.0,
+        TextFormat {
+            font_id: FontId::new(12.0, FontFamily::Monospace),
+            color: pal.text,
+            line_height: Some(18.0),
+            ..Default::default()
+        },
+    );
+    code_job
+}
+
 fn prepare_code_block(
     ctx: &egui::Context,
     lang: &str,
     code: &str,
     pal: ThemePalette,
     avail_w: f32,
+    prev: Option<(&str, PreparedCodeBlock)>,
 ) -> PreparedCodeBlock {
     let cp = markdown_code_palette(pal);
     let hdr_w = (avail_w - 2.0).max(60.0);
@@ -1740,37 +1792,63 @@ fn prepare_code_block(
     let copy_w_copied = if is_en { 60.0 } else { 54.0 };
     let lang_font = ui_kit::medium_in(ctx, 11.0);
 
-    record_layout_job_build();
-    let mut lang_job_normal =
-        LayoutJob::simple_singleline(lang_lbl.to_owned(), lang_font.clone(), cp.lang_fg);
-    lang_job_normal.wrap =
-        egui::text::TextWrapping::truncate_at_width((hdr_w - copy_w_normal - 22.0).max(24.0));
+    let (
+        lang_job_normal,
+        lang_job_copied,
+        lang_galley_normal,
+        lang_galley_copied,
+        prev_chunks,
+    ) = if let Some((old_lang, old_prep)) = prev
+        && old_lang == lang
+    {
+        (
+            old_prep.lang_job_normal,
+            old_prep.lang_job_copied,
+            old_prep.lang_galley_normal,
+            old_prep.lang_galley_copied,
+            Some(old_prep.chunks),
+        )
+    } else {
+        record_layout_job_build();
+        let mut lang_job_normal =
+            LayoutJob::simple_singleline(lang_lbl.to_owned(), lang_font.clone(), cp.lang_fg);
+        lang_job_normal.wrap =
+            egui::text::TextWrapping::truncate_at_width((hdr_w - copy_w_normal - 22.0).max(24.0));
 
-    let mut lang_job_copied = lang_job_normal.clone();
-    lang_job_copied.wrap =
-        egui::text::TextWrapping::truncate_at_width((hdr_w - copy_w_copied - 22.0).max(24.0));
+        let mut lang_job_copied = lang_job_normal.clone();
+        lang_job_copied.wrap =
+            egui::text::TextWrapping::truncate_at_width((hdr_w - copy_w_copied - 22.0).max(24.0));
 
-    record_layout_job_build();
-    let mut code_job = LayoutJob::default();
-    code_job.wrap.max_width = f32::INFINITY;
-    code_job.append(
-        code,
-        0.0,
-        TextFormat {
-            font_id: FontId::new(12.0, FontFamily::Monospace),
-            color: pal.text,
-            line_height: Some(18.0),
-            ..Default::default()
-        },
-    );
+        (lang_job_normal, lang_job_copied, None, None, None)
+    };
+
+    let raw_chunks = split_code_chunks(code);
+    let mut chunks = Vec::with_capacity(raw_chunks.len());
+    let mut old_iter = prev_chunks.into_iter().flatten();
+    let mut matching_prefix = true;
+    for slice in raw_chunks {
+        if matching_prefix
+            && let Some(old_chunk) = old_iter.next()
+            && old_chunk.text == slice
+        {
+            chunks.push(old_chunk);
+            continue;
+        }
+        matching_prefix = false;
+        let job = build_code_chunk_job(slice, pal);
+        chunks.push(PreparedCodeChunk {
+            text: slice.to_owned(),
+            job,
+            galley: None,
+        });
+    }
 
     PreparedCodeBlock {
         lang_job_normal,
         lang_job_copied,
-        code_job,
-        lang_galley_normal: None,
-        lang_galley_copied: None,
-        code_galley: None,
+        chunks,
+        lang_galley_normal,
+        lang_galley_copied,
     }
 }
 
@@ -1820,7 +1898,7 @@ fn prepare_table(
     let ncols = headers.len().max(1);
     let inner_w = (avail_w - 2.0).max(80.0);
 
-    let (header_cells, body_rows, prev_col_ws, mut row_heights) =
+    let (header_cells, body_rows, prev_layout, mut row_heights) =
         if let Some((old_headers, old_aligns, old_rows, mut old_table)) = prev
             && old_headers == headers
             && old_aligns == alignments
@@ -1830,6 +1908,7 @@ fn prepare_table(
             let old_body = std::mem::take(&mut old_table.body_rows);
             let old_heights = std::mem::take(&mut old_table.row_heights);
             let prev_col_ws = old_table.col_ws;
+            let prev_inner_w = old_table.inner_w;
 
             let mut body_rows = Vec::with_capacity(rows.len());
             let mut row_heights = Vec::with_capacity(rows.len());
@@ -1863,7 +1942,12 @@ fn prepare_table(
                 body_rows.push(cells);
                 row_heights.push(None);
             }
-            (header_cells, body_rows, Some(prev_col_ws), row_heights)
+            (
+                header_cells,
+                body_rows,
+                Some((prev_inner_w, prev_col_ws)),
+                row_heights,
+            )
         } else {
             let mut header_cells = Vec::with_capacity(ncols);
             for ci in 0..ncols {
@@ -1934,6 +2018,24 @@ fn prepare_table(
             *max_col = (*max_col - (sum_after - (inner_w - 0.5))).max(MIN_COL_W);
         }
     }
+    // Stabilize streaming column widths: keep previous `col_ws` when `inner_w`
+    // and column count are unchanged and column shifts stay within hysteresis
+    // (`max(24px, 8% of inner_w)`), avoiding O(R^2) galley/height invalidation
+    // as rows append one by one during streaming.
+    let prev_col_ws = prev_layout.map(|(old_inner_w, old_ws)| {
+        if (old_inner_w - inner_w).abs() < 0.5 && old_ws.len() == col_ws.len() {
+            let threshold = (inner_w * 0.08).max(TABLE_COL_W_HYSTERESIS_PX);
+            let max_delta = old_ws
+                .iter()
+                .zip(&col_ws)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            if max_delta < threshold {
+                col_ws = old_ws.clone();
+            }
+        }
+        old_ws
+    });
     let table_w: f32 = col_ws.iter().sum::<f32>().min(if min_total <= inner_w {
         inner_w
     } else {
@@ -2066,7 +2168,20 @@ fn prepare_block(
             PreparedBlock::OrderedList(prepared)
         }
         MdBlock::CodeBlock { lang, code, .. } => {
-            PreparedBlock::CodeBlock(prepare_code_block(ui.ctx(), lang, code, pal, avail_w))
+            let prev_code = match prev {
+                Some((
+                    MdBlock::CodeBlock { lang: old_lang, .. },
+                    PreparedBlock::CodeBlock(old_prep),
+                )) => Some((old_lang, old_prep)),
+                _ => None,
+            };
+            let prepared = match prev_code {
+                Some((old_lang, old_prep)) => {
+                    prepare_code_block(ui.ctx(), lang, code, pal, avail_w, Some((&old_lang, old_prep)))
+                }
+                None => prepare_code_block(ui.ctx(), lang, code, pal, avail_w, None),
+            };
+            PreparedBlock::CodeBlock(prepared)
         }
         MdBlock::Table {
             headers,
@@ -2757,13 +2872,18 @@ fn render_code_block_prepared(
                         .max_height(260.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            let code_galley = std::sync::Arc::clone(
-                                prep.code_galley.get_or_insert_with(|| {
-                                    record_galley_build();
-                                    ui.fonts(|f| f.layout_job(prep.code_job.clone()))
-                                }),
-                            );
-                            ui.add(egui::Label::new(code_galley).selectable(selectable));
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for chunk in &mut prep.chunks {
+                                    let code_galley = std::sync::Arc::clone(
+                                        chunk.galley.get_or_insert_with(|| {
+                                            record_galley_build();
+                                            ui.fonts(|f| f.layout_job(chunk.job.clone()))
+                                        }),
+                                    );
+                                    ui.add(egui::Label::new(code_galley).selectable(selectable));
+                                }
+                            });
                         });
                 });
         });
@@ -4156,6 +4276,74 @@ let x = 1;\n\
         assert!(
             (h_220 - ref_h_220).abs() < 0.5,
             "resized cached height {h_220} must match uncached {ref_h_220}"
+        );
+    }
+
+    #[test]
+    fn perf_streaming_code_chunks_and_table_col_ws_stabilize() {
+        let ctx = egui::Context::default();
+        let pal = palette_for(AppTheme::Light);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(420.0, 640.0))),
+            ..Default::default()
+        };
+        let mut cache = MarkdownRenderCache::default();
+
+        // 1) Streaming a 110-line code block splits into 3 chunks (48 + 48 + tail) and
+        //    reuses the first 2 chunks' LayoutJobs + Galleys when line 111 arrives.
+        let mut code_md = String::from("```python\n");
+        for i in 0..110 {
+            code_md.push_str(&format!("x_{i} = {i}\n"));
+        }
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(360.0);
+                render_markdown_cached(ui, &mut cache, &code_md, 13.0, pal.text, "stream_code", pal);
+            });
+        });
+        code_md.push_str("x_110 = 110\n");
+        reset_test_perf_counters();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(360.0);
+                render_markdown_cached(ui, &mut cache, &code_md, 13.0, pal.text, "stream_code", pal);
+            });
+        });
+        let counters = read_test_perf_counters();
+        assert_eq!(
+            counters.layout_job_builds, 1,
+            "streaming append to tail code chunk must only rebuild 1 chunk LayoutJob, got {counters:?}"
+        );
+        assert_eq!(
+            read_test_galley_builds(),
+            1,
+            "streaming append to tail code chunk must only shape 1 tail galley"
+        );
+
+        // 2) Streaming table append with small display-width variation stabilizes col_ws
+        //    and avoids re-shaping all previous rows' galleys.
+        let mut table_md = String::from("| ColA | ColB |\n| --- | --- |\n");
+        for i in 0..20 {
+            table_md.push_str(&format!("| item_{i} | 100.{i} |\n"));
+        }
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(360.0);
+                render_markdown_cached(ui, &mut cache, &table_md, 13.0, pal.text, "stream_tbl", pal);
+            });
+        });
+        table_md.push_str("| item_20_x | 100.20 |\n");
+        reset_test_perf_counters();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(360.0);
+                render_markdown_cached(ui, &mut cache, &table_md, 13.0, pal.text, "stream_tbl", pal);
+            });
+        });
+        assert!(
+            read_test_galley_builds() <= 4,
+            "stabilized streaming table must not rebuild all 20 prior rows' galleys, got {}",
+            read_test_galley_builds()
         );
     }
 }
