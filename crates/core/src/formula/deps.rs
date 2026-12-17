@@ -1550,14 +1550,14 @@ impl PointColumn {
 }
 
 #[derive(Clone, Debug)]
-enum DynamicWatch {
+pub(crate) enum DynamicWatch {
     Empty,
     One(CompactRect),
     Many(Vec<CompactRect>),
 }
 
 impl DynamicWatch {
-    fn push(&mut self, cr: CompactRect) -> bool {
+    pub(crate) fn push(&mut self, cr: CompactRect) -> bool {
         match self {
             Self::Empty => {
                 *self = Self::One(cr);
@@ -1582,11 +1582,100 @@ impl DynamicWatch {
         }
     }
 
-    fn as_slice(&self) -> &[CompactRect] {
+    pub(crate) fn as_slice(&self) -> &[CompactRect] {
         match self {
             Self::Empty => &[],
             Self::One(r) => std::slice::from_ref(r),
             Self::Many(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Lightweight per-recalc recorder for resolved `OFFSET`/`INDIRECT` target rects during full
+/// recalculation so `Deps::build_after_recalc*` inherits warm `dynamic_watches` immediately.
+#[derive(Default)]
+pub(crate) struct DynamicWatchRecorder {
+    by_cell: std::cell::RefCell<FxHashMap<CellKey, DynamicWatch>>,
+}
+
+impl DynamicWatchRecorder {
+    pub(crate) fn clear(&self) {
+        self.by_cell.borrow_mut().clear();
+    }
+
+    pub(crate) fn clear_cell(&self, key: CellKey) {
+        self.by_cell.borrow_mut().remove(&key);
+    }
+
+    pub(crate) fn record(
+        &self,
+        key: CellKey,
+        sheet: usize,
+        r1: i64,
+        c1: i64,
+        r2: i64,
+        c2: i64,
+    ) {
+        let Some(cr) = CompactRect::from_rect(Rect {
+            sheet,
+            r1: r1.min(r2).max(0),
+            c1: c1.min(c2).max(0),
+            r2: r1.max(r2).max(0),
+            c2: c1.max(c2).max(0),
+        }) else {
+            return;
+        };
+        let mut map = self.by_cell.borrow_mut();
+        match map.get_mut(&key) {
+            Some(existing) => {
+                existing.push(cr);
+            }
+            None => {
+                map.insert(key, DynamicWatch::One(cr));
+            }
+        }
+    }
+
+    pub(crate) fn into_inner(self) -> FxHashMap<CellKey, DynamicWatch> {
+        self.by_cell.into_inner()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DynamicWatchTarget<'a> {
+    Deps(&'a Deps),
+    Recorder(&'a DynamicWatchRecorder),
+}
+
+impl DynamicWatchTarget<'_> {
+    #[inline]
+    pub(crate) fn clear_dynamic_watch(&self, key: CellKey) {
+        match self {
+            Self::Deps(d) => d.clear_dynamic_watch(key),
+            Self::Recorder(r) => r.clear_cell(key),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_dynamic_evaluated(&self, key: CellKey) {
+        if let Self::Deps(d) = self {
+            d.mark_dynamic_evaluated(key);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_dynamic_watch(
+        &self,
+        key: CellKey,
+        sheet: usize,
+        r1: i64,
+        c1: i64,
+        r2: i64,
+        c2: i64,
+    ) {
+        match self {
+            Self::Deps(d) => d.record_dynamic_watch(key, sheet, r1, c1, r2, c2),
+            Self::Recorder(r) => r.record(key, sheet, r1, c1, r2, c2),
         }
     }
 }
@@ -1677,15 +1766,89 @@ impl RectWatchers {
     }
 }
 
-/// Inverted index for resolved `OFFSET`/`INDIRECT` target rects so 50k formulas sharing one
-/// dynamic named range check a single unique `CompactRect` in O(1) instead of scanning 50k entries.
+#[cfg(test)]
+static DYN_WATCH_RECT_CHECKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Spatially indexed inverted table for resolved `OFFSET`/`INDIRECT` target rects:
+/// - Single-cell targets are looked up in O(1) directly in `by_rect` (`point_rect_count > 0`).
+/// - Narrow multi-cell rects (`c2 - c1 < WIDE_COL_SPAN_THRESHOLD`) are indexed by `(sheet, col, shift, bin)`.
+/// - Wide multi-cell rects (`c2 - c1 >= WIDE_COL_SPAN_THRESHOLD`) are indexed by `(sheet, shift, bin)`.
 #[derive(Clone, Debug, Default)]
 struct DynamicWatchIndex {
     by_cell: FxHashMap<CellKey, DynamicWatch>,
     by_rect: FxHashMap<CompactRect, RectWatchers>,
+    point_rect_count: usize,
+    narrow_col_shifts: FxHashMap<(u32, u32), u32>,
+    narrow_by_col: FxHashMap<(u32, u32, u32, u32), Vec<CompactRect>>,
+    wide_sheet_shifts: FxHashMap<u32, u32>,
+    wide_by_row: FxHashMap<(u32, u32, u32), Vec<CompactRect>>,
 }
 
 impl DynamicWatchIndex {
+    fn insert_spatial(&mut self, cr: CompactRect) {
+        if cr.is_point() {
+            self.point_rect_count += 1;
+            return;
+        }
+        let (shift, bin) = row_bucket(cr.r1, cr.r2);
+        let bit = shift_mask_bit(shift);
+        if cr.c2 - cr.c1 < WIDE_COL_SPAN_THRESHOLD {
+            for col in cr.c1..=cr.c2 {
+                *self.narrow_col_shifts.entry((cr.sheet, col)).or_insert(0) |= bit;
+                self.narrow_by_col
+                    .entry((cr.sheet, col, shift, bin))
+                    .or_default()
+                    .push(cr);
+            }
+        } else {
+            *self.wide_sheet_shifts.entry(cr.sheet).or_insert(0) |= bit;
+            self.wide_by_row
+                .entry((cr.sheet, shift, bin))
+                .or_default()
+                .push(cr);
+        }
+    }
+
+    fn remove_spatial(&mut self, cr: CompactRect) {
+        if self.by_rect.is_empty() {
+            self.point_rect_count = 0;
+            self.narrow_col_shifts.clear();
+            self.narrow_by_col.clear();
+            self.wide_sheet_shifts.clear();
+            self.wide_by_row.clear();
+            return;
+        }
+        if cr.is_point() {
+            self.point_rect_count = self.point_rect_count.saturating_sub(1);
+            return;
+        }
+        let (shift, bin) = row_bucket(cr.r1, cr.r2);
+        if cr.c2 - cr.c1 < WIDE_COL_SPAN_THRESHOLD {
+            for col in cr.c1..=cr.c2 {
+                let key = (cr.sheet, col, shift, bin);
+                if let Some(list) = self.narrow_by_col.get_mut(&key) {
+                    if let Some(pos) = list.iter().position(|&x| x == cr) {
+                        list.swap_remove(pos);
+                    }
+                    if list.is_empty() {
+                        self.narrow_by_col.remove(&key);
+                    }
+                }
+            }
+        } else {
+            let key = (cr.sheet, shift, bin);
+            if let Some(list) = self.wide_by_row.get_mut(&key) {
+                if let Some(pos) = list.iter().position(|&x| x == cr) {
+                    list.swap_remove(pos);
+                }
+                if list.is_empty() {
+                    self.wide_by_row.remove(&key);
+                }
+            }
+        }
+    }
+
     fn remove(&mut self, key: CellKey) {
         if let Some(old) = self.by_cell.remove(&key) {
             for &cr in old.as_slice() {
@@ -1693,6 +1856,7 @@ impl DynamicWatchIndex {
                     && watchers.remove(key)
                 {
                     self.by_rect.remove(&cr);
+                    self.remove_spatial(cr);
                 }
             }
         }
@@ -1715,6 +1879,7 @@ impl DynamicWatchIndex {
                 std::collections::hash_map::Entry::Occupied(mut o) => o.get_mut().push(key),
                 std::collections::hash_map::Entry::Vacant(v) => {
                     v.insert(RectWatchers::One(key));
+                    self.insert_spatial(cr);
                 }
             }
         }
@@ -2005,9 +2170,8 @@ impl Deps {
         }
     }
 
-    /// Filter `dynamic_cells()` against `sorted_targets` using the inverted `by_rect` index
-    /// of recorded `OFFSET`/`INDIRECT` target rectangles so 50k formulas sharing a dynamic
-    /// named range prune unrelated edits in O(unique rects).
+    /// Filter `dynamic_cells()` against `sorted_targets` using the spatially indexed
+    /// `DynamicWatchIndex` (`points` in O(1), narrow `(sheet, col, shift, bin)`, wide `(sheet, shift, bin)`).
     pub(crate) fn dynamic_cells_touching(&self, sorted_targets: &[CellKey]) -> Vec<CellKey> {
         let mut out = Vec::new();
         self.visit_dynamic_cells_touching(sorted_targets, false, |key| {
@@ -2028,9 +2192,41 @@ impl Deps {
         &self,
         sorted_targets: &[CellKey],
         nonblocking: bool,
-        mut visit: impl FnMut(CellKey) -> bool,
+        visit: impl FnMut(CellKey) -> bool,
     ) -> bool {
         if sorted_targets.is_empty()
+            || (self.volatile_refs.is_empty() && self.runtime_refs.is_empty())
+        {
+            return true;
+        }
+        let mut col_sorted = sorted_targets.to_vec();
+        if col_sorted.len() > 1 {
+            col_sorted.sort_unstable_by_key(|&(s, r, c)| (s, c, r));
+            col_sorted.dedup();
+        }
+        let mut triggered = FxHashSet::default();
+        let mut emitted_fallback = false;
+        self.visit_dynamic_cells_touching_col_sorted(
+            &col_sorted,
+            nonblocking,
+            &mut triggered,
+            &mut emitted_fallback,
+            visit,
+        )
+    }
+
+    /// Spatial dynamic watch query over a BFS wave already sorted by `(sheet, col, row)`.
+    /// Tracks `triggered_rects` and `emitted_fallback` across BFS waves so each watched rect,
+    /// `runtime_refs`, and unevaluated dynamic cell is visited at most once per closure.
+    fn visit_dynamic_cells_touching_col_sorted(
+        &self,
+        col_sorted_targets: &[CellKey],
+        nonblocking: bool,
+        triggered_rects: &mut FxHashSet<CompactRect>,
+        emitted_fallback: &mut bool,
+        mut visit: impl FnMut(CellKey) -> bool,
+    ) -> bool {
+        if col_sorted_targets.is_empty()
             || (self.volatile_refs.is_empty() && self.runtime_refs.is_empty())
         {
             return true;
@@ -2044,48 +2240,440 @@ impl Deps {
             };
             guard
         };
-        // Deep/cyclic names can read beyond the finite watch index.
-        if !self.runtime_refs.iter().copied().all(&mut visit) {
-            return false;
-        }
-        let max_sheet = sorted_targets.iter().map(|t| t.0).max().unwrap_or(0);
-        let mut bboxes: Vec<Option<(i64, i64, i64, i64)>> = vec![None; max_sheet + 1];
-        for &(s, r, c) in sorted_targets {
-            let (ri, ci) = (i64::from(r), i64::from(c));
-            match &mut bboxes[s] {
-                Some((r1, c1, r2, c2)) => {
-                    *r1 = (*r1).min(ri);
-                    *c1 = (*c1).min(ci);
-                    *r2 = (*r2).max(ri);
-                    *c2 = (*c2).max(ci);
-                }
-                slot @ None => *slot = Some((ri, ci, ri, ci)),
-            }
-        }
-        // 1) Check unique watched target rects in O(unique_rects).
-        for (cr, cells) in &watches.by_rect {
-            if rect_hits_sorted_targets(
-                cr.sheet as usize,
-                i64::from(cr.r1),
-                i64::from(cr.c1),
-                i64::from(cr.r2),
-                i64::from(cr.c2),
-                &bboxes,
-                sorted_targets,
-            ) && !cells.visit_all(&mut visit) {
+        if !*emitted_fallback {
+            *emitted_fallback = true;
+            // Deep/cyclic names can read beyond the finite watch index.
+            if !self.runtime_refs.iter().copied().all(&mut visit) {
                 return false;
             }
+            // Only scan individual dynamic cells if some have never been evaluated yet.
+            let total_dyn = self.volatile_refs.len() + self.runtime_refs.len();
+            if watches.by_cell.len() < total_dyn {
+                for key in self.dynamic_cells() {
+                    if !watches.by_cell.contains_key(&key) && !visit(key) {
+                        return false;
+                    }
+                }
+            }
         }
-        // 2) Only scan individual dynamic cells if some have never been evaluated yet.
-        let total_dyn = self.volatile_refs.len() + self.runtime_refs.len();
-        if watches.by_cell.len() < total_dyn {
-            for key in self.dynamic_cells() {
-                if !watches.by_cell.contains_key(&key) && !visit(key) {
-                    return false;
+        if watches.by_rect.is_empty() {
+            return true;
+        }
+        let has_points = watches.point_rect_count > 0;
+        for column in col_sorted_targets.chunk_by(|a, b| a.0 == b.0 && a.2 == b.2) {
+            let (sheet, _, col) = column[0];
+            let Ok(sheet_u32) = u32::try_from(sheet) else {
+                continue;
+            };
+            // 1) Point watches: O(1) lookup per target cell.
+            if has_points {
+                for &(_, r, _) in column {
+                    let cr = CompactRect {
+                        sheet: sheet_u32,
+                        r1: r,
+                        c1: col,
+                        r2: r,
+                        c2: col,
+                    };
+                    if let Some(cells) = watches.by_rect.get(&cr) {
+                        #[cfg(test)]
+                        DYN_WATCH_RECT_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if triggered_rects.insert(cr) && !cells.visit_all(&mut visit) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            // 2) Narrow multi-cell watches indexed by (sheet, col, shift, bin).
+            if let Some(&mask) = watches.narrow_col_shifts.get(&(sheet_u32, col)) {
+                let mut m = mask;
+                while m != 0 {
+                    let bit = m.trailing_zeros();
+                    m &= m - 1;
+                    let shift = bit + LEAF_ROW_SHIFT;
+                    for rows in column.chunk_by(|a, b| bucket(a.1, shift) == bucket(b.1, shift)) {
+                        let bin = bucket(rows[0].1, shift);
+                        if let Some(rects) = watches.narrow_by_col.get(&(sheet_u32, col, shift, bin))
+                        {
+                            for &cr in rects {
+                                if triggered_rects.contains(&cr) {
+                                    continue;
+                                }
+                                #[cfg(test)]
+                                DYN_WATCH_RECT_CHECKS
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let p = rows.partition_point(|k| k.1 < cr.r1);
+                                if p < rows.len() && rows[p].1 <= cr.r2 {
+                                    triggered_rects.insert(cr);
+                                    if let Some(cells) = watches.by_rect.get(&cr)
+                                        && !cells.visit_all(&mut visit)
+                                    {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 3) Wide multi-cell watches indexed by (sheet, shift, bin).
+            if let Some(&mask) = watches.wide_sheet_shifts.get(&sheet_u32) {
+                let mut m = mask;
+                while m != 0 {
+                    let bit = m.trailing_zeros();
+                    m &= m - 1;
+                    let shift = bit + LEAF_ROW_SHIFT;
+                    for rows in column.chunk_by(|a, b| bucket(a.1, shift) == bucket(b.1, shift)) {
+                        let bin = bucket(rows[0].1, shift);
+                        if let Some(rects) = watches.wide_by_row.get(&(sheet_u32, shift, bin)) {
+                            for &cr in rects {
+                                if col < cr.c1 || col > cr.c2 || triggered_rects.contains(&cr) {
+                                    continue;
+                                }
+                                #[cfg(test)]
+                                DYN_WATCH_RECT_CHECKS
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let p = rows.partition_point(|k| k.1 < cr.r1);
+                                if p < rows.len() && rows[p].1 <= cr.r2 {
+                                    triggered_rects.insert(cr);
+                                    if let Some(cells) = watches.by_rect.get(&cr)
+                                        && !cells.visit_all(&mut visit)
+                                    {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         true
+    }
+
+    /// Fast bounded lookup of direct static dependents referencing any cell in `(sheet, r1..=r2, c1..=c2)`.
+    /// Stops immediately once `max_local` same-sheet and `max_cross` cross-sheet dependents are found.
+    pub fn direct_dependents_of_rect(
+        &self,
+        sheet: usize,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        max_local: usize,
+        max_cross: usize,
+    ) -> (Vec<(u32, u32)>, Vec<(usize, u32, u32)>) {
+        let mut local: Vec<(u32, u32)> = Vec::new();
+        let mut cross: Vec<(usize, u32, u32)> = Vec::new();
+        let Ok(sheet_u32) = u32::try_from(sheet) else {
+            return (local, cross);
+        };
+        if r1 > r2 || c1 > c2 || (max_local == 0 && max_cross == 0) {
+            return (local, cross);
+        }
+        let mut seen_ids: FxHashSet<u32> = FxHashSet::default();
+        let mut triggered_areas: FxHashSet<u32> = FxHashSet::default();
+        let mut emit_id = |id: u32| -> bool {
+            if local.len() >= max_local && cross.len() >= max_cross {
+                return false;
+            }
+            if !seen_ids.insert(id) {
+                return true;
+            }
+            let Some((tsi, tr, tc)) = self.slots.get(id) else {
+                return true;
+            };
+            // Exclude synthetic spill-watch registrations so results match static `refs_of` dependents.
+            if self
+                .spill_watches
+                .get(&(tsi, tr, tc))
+                .is_some_and(|&(wid, _)| wid == id)
+            {
+                return true;
+            }
+            if tsi == sheet {
+                if local.len() < max_local {
+                    local.push((tr, tc));
+                }
+            } else if cross.len() < max_cross {
+                cross.push((tsi, tr, tc));
+            }
+            local.len() < max_local || cross.len() < max_cross
+        };
+
+        let visit_area_bucket = |bucket_ref: &AreaBucket,
+                                     shift: u32,
+                                     bin: u32,
+                                     triggered: &mut FxHashSet<u32>,
+                                     emit: &mut dyn FnMut(u32) -> bool|
+         -> bool {
+            if let Some(c) = &bucket_ref.centered {
+                let mid = bucket_mid(shift, bin);
+                if r2 < mid {
+                    for &(first, area_id) in &c.by_first {
+                        if first > r2 {
+                            break;
+                        }
+                        if triggered.insert(area_id)
+                            && let Some(area) = self.areas.get(area_id as usize)
+                            && !area.visit_subscribers(&mut |id| emit(id))
+                        {
+                            return false;
+                        }
+                    }
+                } else if r1 >= mid {
+                    for &(last, area_id) in &c.by_last_desc {
+                        if last < r1 {
+                            break;
+                        }
+                        if triggered.insert(area_id)
+                            && let Some(area) = self.areas.get(area_id as usize)
+                            && !area.visit_subscribers(&mut |id| emit(id))
+                        {
+                            return false;
+                        }
+                    }
+                } else {
+                    for &(_, area_id) in &c.by_first {
+                        if triggered.insert(area_id)
+                            && let Some(area) = self.areas.get(area_id as usize)
+                            && !area.visit_subscribers(&mut |id| emit(id))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            for entry in bucket_ref.unsorted.iter() {
+                if entry.first <= r2 && entry.last >= r1 && triggered.insert(entry.area_id) {
+                    if let Some(area) = self.areas.get(entry.area_id as usize)
+                        && !area.visit_subscribers(&mut |id| emit(id))
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+
+        let mut cols: Vec<u32> = Vec::new();
+        if c2 - c1 <= 256 {
+            for col in c1..=c2 {
+                let sc = (sheet_u32, col);
+                if self.points_by_col.contains_key(&sc) || self.range_col_shifts.contains_key(&sc) {
+                    cols.push(col);
+                }
+            }
+        } else {
+            let mut seen_cols: FxHashSet<u32> = FxHashSet::default();
+            for &(s, col) in self
+                .points_by_col
+                .base
+                .keys()
+                .chain(self.points_by_col.overlay.keys())
+                .chain(self.range_col_shifts.base.keys())
+                .chain(self.range_col_shifts.overlay.keys())
+            {
+                if s == sheet_u32 && col >= c1 && col <= c2 && seen_cols.insert(col) {
+                    cols.push(col);
+                }
+            }
+            cols.sort_unstable();
+        }
+
+        let mut done = false;
+        'cols: for &col in &cols {
+            let sc = (sheet_u32, col);
+            if let Some(points) = self.points_by_col.get(&sc) {
+                let sorted = points.sorted.as_slice();
+                let mut i = sorted.partition_point(|&(r, _)| r < r1);
+                while i < sorted.len() && sorted[i].0 <= r2 {
+                    if !emit_id(sorted[i].1) {
+                        done = true;
+                        break 'cols;
+                    }
+                    i += 1;
+                }
+                for &(r, id) in points.unsorted.iter() {
+                    if r >= r1 && r <= r2 && !emit_id(id) {
+                        done = true;
+                        break 'cols;
+                    }
+                }
+            }
+            if let Some(&mask) = self.range_col_shifts.get(&sc) {
+                let mut m = mask;
+                while m != 0 {
+                    let bit = m.trailing_zeros();
+                    m &= m - 1;
+                    let shift = bit + LEAF_ROW_SHIFT;
+                    let b1 = bucket(r1, shift);
+                    let b2 = bucket(r2, shift);
+                    if b2 - b1 <= 256 {
+                        for bin in b1..=b2 {
+                            if let Some(entries) = self.by_col.get(&(sheet_u32, col, shift, bin))
+                                && !visit_area_bucket(
+                                    entries,
+                                    shift,
+                                    bin,
+                                    &mut triggered_areas,
+                                    &mut emit_id,
+                                )
+                            {
+                                done = true;
+                                break 'cols;
+                            }
+                        }
+                    } else {
+                        for &(s, c, sh, bin) in self
+                            .by_col
+                            .base
+                            .keys()
+                            .chain(self.by_col.overlay.keys())
+                        {
+                            if s == sheet_u32
+                                && c == col
+                                && sh == shift
+                                && bin >= b1
+                                && bin <= b2
+                                && let Some(entries) = self.by_col.get(&(s, c, sh, bin))
+                                && !visit_area_bucket(
+                                    entries,
+                                    shift,
+                                    bin,
+                                    &mut triggered_areas,
+                                    &mut emit_id,
+                                )
+                            {
+                                done = true;
+                                break 'cols;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !done
+            && let Some(&mask) = self.wide_sheet_shifts.get(&sheet_u32)
+        {
+            let visit_wide = |wbucket: &WideBucket,
+                                  shift: u32,
+                                  bin: u32,
+                                  triggered: &mut FxHashSet<u32>,
+                                  emit: &mut dyn FnMut(u32) -> bool|
+             -> bool {
+                if wbucket.max_c2 < c1 || wbucket.min_c1 > c2 {
+                    return true;
+                }
+                if let Some(c) = &wbucket.centered {
+                    let mid = bucket_mid(shift, bin);
+                    if r2 < mid {
+                        for e in &c.by_first {
+                            if e.r1 > r2 {
+                                break;
+                            }
+                            if e.c1 <= c2
+                                && e.c2 >= c1
+                                && triggered.insert(e.area_id)
+                                && let Some(area) = self.areas.get(e.area_id as usize)
+                                && !area.visit_subscribers(&mut |id| emit(id))
+                            {
+                                return false;
+                            }
+                        }
+                    } else if r1 >= mid {
+                        for e in &c.by_last_desc {
+                            if e.r2 < r1 {
+                                break;
+                            }
+                            if e.c1 <= c2
+                                && e.c2 >= c1
+                                && triggered.insert(e.area_id)
+                                && let Some(area) = self.areas.get(e.area_id as usize)
+                                && !area.visit_subscribers(&mut |id| emit(id))
+                            {
+                                return false;
+                            }
+                        }
+                    } else {
+                        for e in &c.by_first {
+                            if e.c1 <= c2
+                                && e.c2 >= c1
+                                && triggered.insert(e.area_id)
+                                && let Some(area) = self.areas.get(e.area_id as usize)
+                                && !area.visit_subscribers(&mut |id| emit(id))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                for e in wbucket.unsorted.iter() {
+                    if e.r1 <= r2
+                        && e.r2 >= r1
+                        && e.c1 <= c2
+                        && e.c2 >= c1
+                        && triggered.insert(e.area_id)
+                        && let Some(area) = self.areas.get(e.area_id as usize)
+                        && !area.visit_subscribers(&mut |id| emit(id))
+                    {
+                        return false;
+                    }
+                }
+                true
+            };
+            let mut m = mask;
+            'wide: while m != 0 {
+                let bit = m.trailing_zeros();
+                m &= m - 1;
+                let shift = bit + LEAF_ROW_SHIFT;
+                let b1 = bucket(r1, shift);
+                let b2 = bucket(r2, shift);
+                if b2 - b1 <= 256 {
+                    for bin in b1..=b2 {
+                        if let Some(entries) = self.wide_by_row.get(&(sheet_u32, shift, bin))
+                            && !visit_wide(
+                                entries,
+                                shift,
+                                bin,
+                                &mut triggered_areas,
+                                &mut emit_id,
+                            )
+                        {
+                            break 'wide;
+                        }
+                    }
+                } else {
+                    for &(s, sh, bin) in self
+                        .wide_by_row
+                        .base
+                        .keys()
+                        .chain(self.wide_by_row.overlay.keys())
+                    {
+                        if s == sheet_u32
+                            && sh == shift
+                            && bin >= b1
+                            && bin <= b2
+                            && let Some(entries) = self.wide_by_row.get(&(s, sh, bin))
+                            && !visit_wide(
+                                entries,
+                                shift,
+                                bin,
+                                &mut triggered_areas,
+                                &mut emit_id,
+                            )
+                        {
+                            break 'wide;
+                        }
+                    }
+                }
+            }
+        }
+
+        local.sort_unstable();
+        cross.sort_unstable();
+        (local, cross)
     }
 
     /// Recalculate visibility-aware formulas that could read the filtered sheet, plus
@@ -3934,6 +4522,28 @@ impl Deps {
         self.computed_baseline = !wb.calc_manual && !wb.calc_pending;
         if self.computed_baseline {
             self.today_eval_day = Self::baseline_day(wb);
+            if !self.volatile_refs.is_empty()
+                && let Some(recorded) = wb
+                    .sheets
+                    .first()
+                    .and_then(|s| s.shared_lookup.get_recalc_dynamic_watches(wb))
+                && let Ok(mut wg) = self.dynamic_watches.write()
+            {
+                for &key in self.volatile_refs.iter() {
+                    if let Some(watch) = recorded.get(&key) {
+                        let rects = watch.as_slice();
+                        if rects.is_empty() {
+                            wg.mark_evaluated(key);
+                        } else {
+                            for &cr in rects {
+                                wg.record(key, cr);
+                            }
+                        }
+                    } else {
+                        wg.mark_evaluated(key);
+                    }
+                }
+            }
         }
     }
 
@@ -6201,6 +6811,11 @@ impl Deps {
         self.collect(seeds, false, usize::MAX, None, None, false).unwrap()
     }
 
+    /// Forward dependency closure that also follows resolved dynamic (`OFFSET`/`INDIRECT`) watches.
+    pub(super) fn closure_with_dynamic(&self, seeds: &[CellKey]) -> HashSet<CellKey> {
+        self.collect(seeds, false, usize::MAX, None, None, true).unwrap()
+    }
+
     pub(super) fn closure_excluding_watches(
         &self,
         seeds: &[CellKey],
@@ -6375,6 +6990,8 @@ impl Deps {
             }
         }
         let mut triggered_areas: FxHashSet<u32> = FxHashSet::default();
+        let mut triggered_dyn_rects: FxHashSet<CompactRect> = FxHashSet::default();
+        let mut emitted_dyn_fallback = false;
         let has_dyn = edit && !seeds.is_empty() && (!self.volatile_refs.is_empty() || !self.runtime_refs.is_empty());
         let mut seen_dyn: FxHashSet<CellKey> = FxHashSet::default();
         let mut next = Vec::new();
@@ -6395,26 +7012,31 @@ impl Deps {
                 frontier.dedup();
             }
             if has_dyn {
-                let mut sorted_rc = frontier.clone();
-                sorted_rc.sort_unstable();
-                for dkey in self.dynamic_cells_touching(&sorted_rc) {
-                    if let Some(id) = self.get_formula_id(dkey) {
-                        let idx = id as usize;
-                        let word = idx >> 6;
-                        let bit = 1u64 << (idx & 63);
-                        if word < seen_bits.len() {
-                            if (seen_bits[word] & bit) != 0 {
-                                continue;
+                let _ = self.visit_dynamic_cells_touching_col_sorted(
+                    &frontier,
+                    false,
+                    &mut triggered_dyn_rects,
+                    &mut emitted_dyn_fallback,
+                    |dkey| {
+                        if let Some(id) = self.get_formula_id(dkey) {
+                            let idx = id as usize;
+                            let word = idx >> 6;
+                            let bit = 1u64 << (idx & 63);
+                            if word < seen_bits.len() {
+                                if (seen_bits[word] & bit) != 0 {
+                                    return true;
+                                }
+                                seen_bits[word] |= bit;
                             }
-                            seen_bits[word] |= bit;
+                            dirty_vec.push(dkey);
+                            next.push(dkey);
+                        } else if seen_dyn.insert(dkey) {
+                            dirty_vec.push(dkey);
+                            next.push(dkey);
                         }
-                        dirty_vec.push(dkey);
-                        next.push(dkey);
-                    } else if seen_dyn.insert(dkey) {
-                        dirty_vec.push(dkey);
-                        next.push(dkey);
-                    }
-                }
+                        true
+                    },
+                );
             }
             let mut add = |id: u32| -> bool {
                 let idx = id as usize;
@@ -6563,6 +7185,8 @@ impl Deps {
             frontier.extend(dirty.iter().copied());
         }
         let mut triggered_areas: FxHashSet<u32> = FxHashSet::default();
+        let mut triggered_dyn_rects: FxHashSet<CompactRect> = FxHashSet::default();
+        let mut emitted_dyn_fallback = false;
         let has_dyn = propagate_dynamic && !seeds.is_empty() && (!self.volatile_refs.is_empty() || !self.runtime_refs.is_empty());
         let mut next = Vec::new();
         let mut first_wave = true;
@@ -6578,14 +7202,18 @@ impl Deps {
                 frontier.dedup();
             }
             if has_dyn {
-                let mut sorted_rc = frontier.clone();
-                sorted_rc.sort_unstable();
-                if !self.visit_dynamic_cells_touching(&sorted_rc, limit != usize::MAX, |dkey| {
-                    if dirty.insert(dkey) {
-                        next.push(dkey);
-                    }
-                    dirty.len() <= limit
-                }) {
+                if !self.visit_dynamic_cells_touching_col_sorted(
+                    &frontier,
+                    limit != usize::MAX,
+                    &mut triggered_dyn_rects,
+                    &mut emitted_dyn_fallback,
+                    |dkey| {
+                        if dirty.insert(dkey) {
+                            next.push(dkey);
+                        }
+                        dirty.len() <= limit
+                    },
+                ) {
                     return None;
                 }
             }
@@ -8206,5 +8834,94 @@ mod batch_and_lookup_tests {
         assert!(deps_a.free_areas.is_empty());
         assert!(deps_a.refs.is_empty());
         assert_eq!(deps_a.refs.overlay_len(), 0);
+    }
+
+    #[test]
+    fn pf_track2_dynamic_watch_spatial_index_avoids_quadratic_scan_and_preserves_post_f9_watches() {
+        use std::sync::atomic::Ordering;
+
+        // Part A: Spatial index scaling — 2,000 distinct dynamic watches (point, narrow, wide)
+        // plus a 300-step static chain on col Z. Without spatial indexing, 300 BFS waves * 2,000
+        // watches = 600,000 rect checks; with spatial buckets, checks stay O(hits).
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(0, 25, Cell { value: Value::Number(1.0), formula: None });
+        for r in 1..300u32 {
+            formula(&mut wb, 0, r, 25, &format!("=Z{}+1", r));
+        }
+        // 1,900 point watches on cols A..J, 80 narrow range watches on col K..M, 20 wide watches on rows 500..520
+        for i in 0..1_900u32 {
+            let col = i % 10;
+            let row = i / 10;
+            let col_ch = (b'A' + col as u8) as char;
+            formula(&mut wb, 0, i, 20, &format!("=INDIRECT(\"{col_ch}{}\")", row + 1));
+        }
+        for i in 0..80u32 {
+            formula(
+                &mut wb,
+                0,
+                i,
+                21,
+                &format!("=SUM(INDIRECT(\"K{}:M{}\"))", i + 1, i + 4),
+            );
+        }
+        for i in 0..20u32 {
+            formula(
+                &mut wb,
+                0,
+                i,
+                22,
+                &format!("=SUM(INDIRECT(\"A{}:AZ{}\"))", 500 + i, 500 + i),
+            );
+        }
+        // One dynamic cell watching a cell on the static chain (`Z150`) to verify watch trigger works.
+        formula(&mut wb, 0, 0, 23, "=INDIRECT(\"Z150\")+10");
+
+        formula::recalc_all_force(&mut wb);
+        let deps = Deps::build_after_recalc(&wb);
+
+        let before = DYN_WATCH_RECT_CHECKS.load(Ordering::Relaxed);
+        let closure = deps.edit_closure(&[(0, 0, 25)]);
+        let checks = DYN_WATCH_RECT_CHECKS.load(Ordering::Relaxed).saturating_sub(before);
+        assert!(closure.contains(&(0, 299, 25)), "static chain end must be in closure");
+        assert!(closure.contains(&(0, 0, 23)), "INDIRECT(\"Z150\") must fire via spatial watch");
+        assert!(
+            !closure.contains(&(0, 0, 20)),
+            "unrelated INDIRECT watch must not be pulled into closure"
+        );
+        assert!(
+            checks < 10_000,
+            "spatial DynamicWatchIndex must avoid O(W*U) scan: checks={checks} (expected << 600_000)"
+        );
+
+        // Narrow & wide watches still fire accurately when their watched regions change.
+        assert!(deps.edit_closure(&[(0, 10, 11)]).contains(&(0, 10, 21)));
+        assert!(deps.edit_closure(&[(0, 504, 30)]).contains(&(0, 5, 22)));
+
+        // Part B: Post-F9 / full-recalc watch preservation — unrelated edit must NOT pull 400
+        // INDIRECT cells into recalc, while editing their watched target DOES recalc all 400!
+        let mut wb2 = Workbook::new_blank();
+        wb2.sheet_mut(0).set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+        wb2.sheet_mut(0).set(99, 25, Cell { value: Value::Number(1.0), formula: None });
+        for r in 0..400u32 {
+            formula(&mut wb2, 0, r, 1, "=INDIRECT(\"A1\")+5");
+        }
+        formula::recalc_all_force(&mut wb2);
+        let deps2 = Deps::build_after_recalc(&wb2);
+        assert_eq!(wb2.sheet(0).value(0, 1), Value::Number(12.0));
+
+        // Unrelated edit at Z100 -> 0 formulas recalculated!
+        wb2.sheet_mut(0).set(99, 25, Cell { value: Value::Number(2.0), formula: None });
+        let n_unrelated = formula::recalc_dirty(&mut wb2, &deps2, &[(0, 99, 25)]);
+        assert_eq!(
+            n_unrelated, 0,
+            "post-F9 unrelated edit must not pull dynamic INDIRECT cells into recalc"
+        );
+
+        // Editing watched cell A1 -> all 400 INDIRECT cells recalculate!
+        wb2.sheet_mut(0).set(0, 0, Cell { value: Value::Number(20.0), formula: None });
+        let n_watched = formula::recalc_dirty(&mut wb2, &deps2, &[(0, 0, 0)]);
+        assert_eq!(n_watched, 400);
+        assert_eq!(wb2.sheet(0).value(0, 1), Value::Number(25.0));
+        assert_eq!(wb2.sheet(0).value(399, 1), Value::Number(25.0));
     }
 }

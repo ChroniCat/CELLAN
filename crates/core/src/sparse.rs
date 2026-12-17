@@ -364,6 +364,329 @@ pub fn parse_sheet_xml(xml: &str, ss: &[String]) -> Result<HashMap<(u32, u32), C
     parse_selected_cells(xml, ss, None)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STREAM_SST_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static STREAM_ROWS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn decode_xml_entity(name: &str) -> Option<char> {
+    match name {
+        "gt" => Some('>'),
+        "lt" => Some('<'),
+        "amp" => Some('&'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = name.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Stream-parse `xl/sharedStrings.xml` directly from an already-open `ZipArchive` without loading
+/// the entire XML into a giant `String`.
+pub(crate) fn shared_strings_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> Result<Vec<String>> {
+    #[cfg(test)]
+    STREAM_SST_LOADS.with(|c| c.set(c.get() + 1));
+    let entry = match zip.by_name("xl/sharedStrings.xml") {
+        Ok(f) => f,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut reader = Reader::from_reader(std::io::BufReader::with_capacity(64 * 1024, entry));
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::with_capacity(8 * 1024);
+    let mut out = Vec::new();
+    let mut in_si = false;
+    let mut in_rph = false;
+    let mut in_t = false;
+    let mut cur = String::new();
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                "si" => {
+                    in_si = true;
+                    in_rph = false;
+                    in_t = false;
+                    cur.clear();
+                }
+                "rPh" if in_si => in_rph = true,
+                "t" if in_si && !in_rph => in_t = true,
+                _ => {}
+            },
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                "si" => {
+                    out.push(std::mem::take(&mut cur));
+                    in_si = false;
+                    in_rph = false;
+                    in_t = false;
+                }
+                "rPh" => in_rph = false,
+                "t" => in_t = false,
+                _ => {}
+            },
+            Ok(Event::Text(t)) if in_si && in_t && !in_rph => {
+                cur.push_str(t.as_ref());
+            }
+            Ok(Event::CData(t)) if in_si && in_t && !in_rph => {
+                cur.push_str(t.as_ref());
+            }
+            Ok(Event::GeneralRef(r)) if in_si && in_t && !in_rph => {
+                if let Some(ch) = decode_xml_entity(r.as_ref()) {
+                    cur.push(ch);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => anyhow::bail!("sharedStrings.xml 解析失败：{e}"),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Stream-scan a single worksheet part from an already-open `ZipArchive` for external link values:
+/// - Never opens the ZIP again or allocates a whole-sheet XML `String`.
+/// - Lazily loads `xl/sharedStrings.xml` ONLY if at least one wanted cell has `t="s"`.
+/// - Stops scanning immediately once `row > max_wanted_row` (skipping trailing rows & sheet tail XML).
+pub(crate) fn read_link_values_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    part: &str,
+    include: &dyn Fn(u32, u32) -> bool,
+    max_wanted_row: Option<u32>,
+    shared_ss: &mut Option<Vec<String>>,
+) -> Result<Vec<((u32, u32), Value)>> {
+    let mut out: Vec<((u32, u32), Value)> = Vec::new();
+    let mut pending_sst: Vec<(u32, u32, usize)> = Vec::new();
+    let mut pool = crate::model::StringPool::with_capacity(256);
+    let mut stopped_early = false;
+    let mut saw_worksheet_end = false;
+    let mut bad_sst_parse = 0usize;
+
+    {
+        let entry = zip.by_name(part)?;
+        let mut reader = Reader::from_reader(std::io::BufReader::with_capacity(64 * 1024, entry));
+        reader.config_mut().trim_text(false);
+        let mut buf = Vec::with_capacity(8 * 1024);
+
+        let mut cur_row: u32 = 0;
+        let mut next_col: u32 = 0;
+        let mut cell_ref: Option<(u32, u32)> = None;
+        let mut cell_wanted = false;
+        let mut cell_type = [0u8; 16];
+        let mut cell_type_len = 0usize;
+        let mut in_v = false;
+        let mut in_t = false;
+        let mut in_is = false;
+        let mut in_rph = false;
+        let mut val = String::new();
+
+        macro_rules! flush_cell {
+            () => {
+                if let Some((r, c)) = cell_ref.take() {
+                    if cell_wanted {
+                        let ty = &cell_type[..cell_type_len];
+                        let text = std::mem::take(&mut val);
+                        match ty {
+                            b"s" => match text.trim().parse::<usize>() {
+                                Ok(idx) => pending_sst.push((r, c, idx)),
+                                Err(_) => bad_sst_parse += 1,
+                            },
+                            b"b" => {
+                                let tr = text.trim();
+                                let b = tr == "1" || tr.eq_ignore_ascii_case("true");
+                                out.push(((r, c), Value::Bool(b)));
+                            }
+                            b"str" | b"inlineStr" => {
+                                if !text.is_empty() {
+                                    out.push(((r, c), Value::text(pool.intern_owned(text))));
+                                }
+                            }
+                            b"e" => {
+                                let tr = text.trim();
+                                if !tr.is_empty() {
+                                    let v = match crate::formula::ErrKind::from_text(tr) {
+                                        Some(ek) => Value::Error(ek),
+                                        None => Value::text(pool.intern_owned(text)),
+                                    };
+                                    out.push(((r, c), v));
+                                }
+                            }
+                            _ => {
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() {
+                                    let v = match trimmed.parse::<f64>() {
+                                        Ok(n) => Value::Number(n),
+                                        Err(_) => Value::text(pool.intern_owned(text)),
+                                    };
+                                    out.push(((r, c), v));
+                                }
+                            }
+                        }
+                    } else {
+                        val.clear();
+                    }
+                    cell_wanted = false;
+                } else {
+                    val.clear();
+                }
+            };
+        }
+
+        loop {
+            buf.clear();
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                    "row" => {
+                        next_col = 0;
+                        let mut explicit_row = None;
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref() == "r"
+                                && let Ok(v) = a.value.as_ref().parse::<u32>()
+                            {
+                                explicit_row = Some(v.saturating_sub(1));
+                                break;
+                            }
+                        }
+                        if let Some(r) = explicit_row {
+                            cur_row = r;
+                        }
+                        #[cfg(test)]
+                        STREAM_ROWS_SCANNED.with(|c| c.set(c.get() + 1));
+                        if max_wanted_row.is_some_and(|mr| cur_row > mr) {
+                            stopped_early = true;
+                            break;
+                        }
+                    }
+                    "c" => {
+                        cell_type_len = 0;
+                        val.clear();
+                        in_v = false;
+                        in_t = false;
+                        in_is = false;
+                        in_rph = false;
+                        let mut r_attr: Option<(u32, u32)> = None;
+                        for a in e.attributes().flatten() {
+                            match a.key.as_ref() {
+                                "r" => {
+                                    r_attr = parse_ref(a.value.as_ref());
+                                }
+                                "t" => {
+                                    let bytes = a.value.as_ref().as_bytes();
+                                    let n = bytes.len().min(cell_type.len());
+                                    cell_type[..n].copy_from_slice(&bytes[..n]);
+                                    cell_type_len = n;
+                                }
+                                _ => {}
+                            }
+                        }
+                        let (r, c) = r_attr.unwrap_or((cur_row, next_col));
+                        next_col = c.saturating_add(1);
+                        if max_wanted_row.is_some_and(|mr| r > mr) {
+                            stopped_early = true;
+                            break;
+                        }
+                        cell_wanted = include(r, c);
+                        cell_ref = Some((r, c));
+                    }
+                    "v" if cell_wanted => in_v = true,
+                    "is" if cell_wanted => {
+                        in_is = true;
+                        in_rph = false;
+                    }
+                    "rPh" if in_is => in_rph = true,
+                    "t" if cell_wanted && in_is && !in_rph => in_t = true,
+                    _ => {}
+                },
+                Ok(Event::Text(t)) if cell_wanted && (in_v || (in_t && !in_rph)) => {
+                    val.push_str(t.as_ref());
+                }
+                Ok(Event::CData(t)) if cell_wanted && (in_v || (in_t && !in_rph)) => {
+                    val.push_str(t.as_ref());
+                }
+                Ok(Event::GeneralRef(r)) if cell_wanted && (in_v || (in_t && !in_rph)) => {
+                    if let Some(ch) = decode_xml_entity(r.as_ref()) {
+                        val.push(ch);
+                    }
+                }
+                Ok(Event::End(e)) => match e.local_name().as_ref() {
+                    "v" => in_v = false,
+                    "t" => in_t = false,
+                    "rPh" => in_rph = false,
+                    "is" => {
+                        in_is = false;
+                        in_rph = false;
+                    }
+                    "c" => flush_cell!(),
+                    "row" => {
+                        cur_row = cur_row.saturating_add(1);
+                    }
+                    "sheetData" if max_wanted_row.is_some() => {
+                        stopped_early = true;
+                        break;
+                    }
+                    "worksheet" => {
+                        saw_worksheet_end = true;
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) => break,
+                Err(e) => anyhow::bail!("工作表 XML 解析失败：{e}"),
+                _ => {}
+            }
+        }
+    }
+
+    if !stopped_early && !saw_worksheet_end {
+        anyhow::bail!("工作表 XML 未正常结束（文件可能被截断）");
+    }
+    if bad_sst_parse > 0 {
+        anyhow::bail!("{bad_sst_parse} 个单元格引用了无效的共享字符串索引");
+    }
+    if !pending_sst.is_empty() {
+        let ss = match shared_ss {
+            Some(existing) => existing.as_slice(),
+            None => {
+                let loaded = shared_strings_from_zip(zip)?;
+                shared_ss.insert(loaded).as_slice()
+            }
+        };
+        let mut ss_arcs: Vec<Option<std::sync::Arc<str>>> = vec![None; ss.len()];
+        let mut bad_shared = 0usize;
+        for (r, c, idx) in pending_sst {
+            let Some(s) = ss.get(idx) else {
+                bad_shared += 1;
+                continue;
+            };
+            if s.is_empty() {
+                continue;
+            }
+            let arc = match &ss_arcs[idx] {
+                Some(a) => a.clone(),
+                None => {
+                    let a = pool.intern(s);
+                    ss_arcs[idx] = Some(a.clone());
+                    a
+                }
+            };
+            out.push(((r, c), Value::text(arc)));
+        }
+        if bad_shared > 0 {
+            anyhow::bail!("{bad_shared} 个单元格引用了不存在的共享字符串（sharedStrings 缺失或损坏）");
+        }
+    }
+    Ok(out)
+}
+
 /// Links need only the cached values. Validate the full XML without building
 /// a cell map for unreferenced coordinates or expanding shared formulas.
 pub(crate) fn read_link_values(

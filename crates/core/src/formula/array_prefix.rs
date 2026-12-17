@@ -2555,6 +2555,713 @@ impl Calc<'_> {
             }
         }
     }
+}
+
+/// Cross-cell grouped index key for conditional `SUMPRODUCT((col1=k1)*(col2=k2)*val)` /
+/// `SUMPRODUCT(--(col1=k1), val1, val2)` patterns cached in `SharedCalcCaches`.
+pub(super) type SumProductIndexKey = (Vec<RangeKey>, Option<RangeKey>, Vec<(RangeKey, bool)>);
+
+#[cfg(test)]
+pub(crate) static SUMPRODUCT_INDEX_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static SUMPRODUCT_INDEX_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Clone, Debug)]
+struct SpGroupOrdSlice {
+    start: u32,
+    len: u32,
+    non_num_sum: f64,
+}
+
+#[derive(Clone, Debug)]
+enum SpGroupStore {
+    Exact(super::fxhash::FxHashMap<Box<[u8]>, f64>),
+    GroupedOrdered {
+        groups: super::fxhash::FxHashMap<Box<[u8]>, SpGroupOrdSlice>,
+        keys: Vec<f64>,
+        prefix_sum: Vec<f64>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SumProductGroupIndex {
+    store: SpGroupStore,
+    eq_has_empty: Vec<bool>,
+    has_val_cols: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpCmpOp {
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl SpCmpOp {
+    fn flip(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Neq => Self::Neq,
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::Neq => "<>",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+}
+
+#[inline]
+fn sp_push_key_part(buf: &mut Vec<u8>, v: &FValue, text_cache: &mut super::fxhash::FxHashMap<String, Box<[u8]>>) -> bool {
+    match v {
+        FValue::Number(n) if n.is_finite() => {
+            let norm = if *n == 0.0 { 0.0 } else { *n };
+            buf.push(0u8);
+            buf.extend_from_slice(&norm.to_bits().to_le_bytes());
+            true
+        }
+        FValue::Text(s) => {
+            if !text_cache.contains_key(s.as_ref()) {
+                let k = crate::collate::formula_text_key(s.as_ref(), false).into_boxed_slice();
+                text_cache.insert(s.as_ref().to_owned(), k);
+            }
+            let key = text_cache[s.as_ref()].as_ref();
+            buf.push(1u8);
+            buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            buf.extend_from_slice(key);
+            true
+        }
+        FValue::Bool(b) => {
+            buf.push(2u8);
+            buf.push(u8::from(*b));
+            true
+        }
+        FValue::Empty => {
+            buf.push(3u8);
+            true
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn sp_push_empty_key_part(buf: &mut Vec<u8>) {
+    buf.push(3u8);
+}
+
+impl SumProductGroupIndex {
+    fn build(
+        eq_cols: &[std::sync::Arc<super::lookup_cache::SharedCondColumn>],
+        ord_col: Option<&super::lookup_cache::SharedCondColumn>,
+        val_cols: &[(std::sync::Arc<super::lookup_cache::SharedCondColumn>, bool)],
+        active_len: usize,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<Self> {
+        const MAX_GROUPS: usize = 262_144;
+        for c in eq_cols {
+            if c.has_error || c.has_non_finite {
+                return None;
+            }
+        }
+        if let Some(oc) = ord_col
+            && (oc.has_error || oc.has_non_finite)
+        {
+            return None;
+        }
+        for (vc, coerced_by_mul) in val_cols {
+            if vc.has_error || vc.has_non_finite {
+                return None;
+            }
+            if *coerced_by_mul && (vc.has_bool || vc.has_coerced_non_strict || vc.has_non_coerced_text) {
+                return None;
+            }
+        }
+
+        let eq_has_empty: Vec<bool> = eq_cols.iter().map(|c| c.has_empty).collect();
+        let mut text_cache: super::fxhash::FxHashMap<String, Box<[u8]>> = Default::default();
+        let mut key_buf = Vec::with_capacity(eq_cols.len() * 16);
+
+        let compute_row_val = |row: usize| -> Option<f64> {
+            let mut prod = 1.0f64;
+            for (vc, coerced_by_mul) in val_cols {
+                if let Some(n) = vc.strict_number_opt_at(row) {
+                    prod *= n;
+                } else if *coerced_by_mul {
+                    if vc.is_non_empty_at(row) {
+                        // Non-empty text/bool inside `*` triggers coercion or #VALUE!: bail cleanly.
+                        return None;
+                    }
+                    prod = 0.0;
+                } else {
+                    prod = 0.0;
+                }
+            }
+            Some(prod)
+        };
+
+        let store = match ord_col {
+            None => {
+                let mut map: super::fxhash::FxHashMap<Box<[u8]>, f64> = Default::default();
+                for row in 0..active_len {
+                    if (row & 8191) == 0
+                        && (cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                            || deadline.is_some_and(|d| std::time::Instant::now() >= d))
+                    {
+                        return None;
+                    }
+                    let val = compute_row_val(row)?;
+                    key_buf.clear();
+                    for col in eq_cols {
+                        let fv = col.cond_fvalue_at(row);
+                        if !sp_push_key_part(&mut key_buf, &fv, &mut text_cache) {
+                            return None;
+                        }
+                    }
+                    if let Some(slot) = map.get_mut(key_buf.as_slice()) {
+                        *slot += val;
+                    } else {
+                        if map.len() >= MAX_GROUPS {
+                            return None;
+                        }
+                        map.insert(key_buf.as_slice().into(), val);
+                    }
+                }
+                SpGroupStore::Exact(map)
+            }
+            Some(oc) => {
+                // Only build grouped-ordered when ordered column contains only strict numbers/empty/text
+                // without mixed-type Excel comparison traps (numbers < text < bool).
+                if oc.has_bool || oc.has_coerced_non_strict || oc.has_non_coerced_text {
+                    return None;
+                }
+                let mut group_ids: super::fxhash::FxHashMap<Box<[u8]>, u32> = Default::default();
+                let mut group_meta: Vec<(Box<[u8]>, u32, f64)> = Vec::new();
+                let mut raw_entries: Vec<(u32, f64, f64)> = Vec::with_capacity(active_len.min(65_536));
+                for row in 0..active_len {
+                    if (row & 8191) == 0
+                        && (cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                            || deadline.is_some_and(|d| std::time::Instant::now() >= d))
+                    {
+                        return None;
+                    }
+                    let val = compute_row_val(row)?;
+                    key_buf.clear();
+                    for col in eq_cols {
+                        let fv = col.cond_fvalue_at(row);
+                        if !sp_push_key_part(&mut key_buf, &fv, &mut text_cache) {
+                            return None;
+                        }
+                    }
+                    let gid = if let Some(&id) = group_ids.get(key_buf.as_slice()) {
+                        id
+                    } else {
+                        if group_meta.len() >= MAX_GROUPS {
+                            return None;
+                        }
+                        let id = group_meta.len() as u32;
+                        let boxed: Box<[u8]> = key_buf.as_slice().into();
+                        group_ids.insert(boxed.clone(), id);
+                        group_meta.push((boxed, 0, 0.0));
+                        id
+                    };
+                    if let Some(k) = oc.strict_number_opt_at(row) {
+                        let kn = if k == 0.0 { 0.0 } else { k };
+                        group_meta[gid as usize].1 += 1;
+                        raw_entries.push((gid, kn, val));
+                    } else if !oc.is_non_empty_at(row) {
+                        // In Excel relational `=`, `<`, `<=`, `>`, `>=`, Empty compares as 0.0 against numbers!
+                        group_meta[gid as usize].1 += 1;
+                        raw_entries.push((gid, 0.0, val));
+                    } else {
+                        // Text > any number in Excel relational comparisons: bail cleanly if present!
+                        return None;
+                    }
+                }
+                let total = raw_entries.len();
+                let mut starts = Vec::with_capacity(group_meta.len());
+                let mut cur = 0u32;
+                for m in &group_meta {
+                    starts.push(cur);
+                    cur = cur.checked_add(m.1)?;
+                }
+                let mut wpos = starts.clone();
+                let mut scattered = vec![(0.0f64, 0.0f64); total];
+                for (gid, k, v) in raw_entries {
+                    let pos = wpos[gid as usize] as usize;
+                    wpos[gid as usize] += 1;
+                    scattered[pos] = (k, v);
+                }
+                let mut keys = Vec::with_capacity(total);
+                let mut prefix_sum = Vec::with_capacity(total);
+                let mut groups: super::fxhash::FxHashMap<Box<[u8]>, SpGroupOrdSlice> = Default::default();
+                for (gid, (gkey, glen, nn_sum)) in group_meta.into_iter().enumerate() {
+                    let s = starts[gid] as usize;
+                    let len = glen as usize;
+                    let slice = &mut scattered[s..s + len];
+                    slice.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut run = 0.0f64;
+                    for &(k, v) in slice.iter() {
+                        keys.push(k);
+                        run += v;
+                        prefix_sum.push(run);
+                    }
+                    groups.insert(
+                        gkey,
+                        SpGroupOrdSlice {
+                            start: starts[gid],
+                            len: glen,
+                            non_num_sum: nn_sum,
+                        },
+                    );
+                }
+                SpGroupStore::GroupedOrdered {
+                    groups,
+                    keys,
+                    prefix_sum,
+                }
+            }
+        };
+
+        #[cfg(test)]
+        SUMPRODUCT_INDEX_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Self {
+            store,
+            eq_has_empty,
+            has_val_cols: !val_cols.is_empty(),
+        })
+    }
+
+    fn query(
+        &self,
+        eq_vals: &[FValue],
+        ord_interval: Option<super::conditional_index::NumericInterval>,
+        scale: f64,
+        empty_tail: usize,
+    ) -> Option<f64> {
+        // Under Excel `=`, Empty matches Empty, 0.0, and "".
+        // Enumerate only the (usually 1, at most 2^k) combinations where an input equals 0.0/""/Empty
+        // and the corresponding column actually contains Empty cells.
+        let mut alt_empty_mask = 0u32;
+        if eq_vals.len() > 8 {
+            return None;
+        }
+        for (i, v) in eq_vals.iter().enumerate() {
+            if self.eq_has_empty[i]
+                && matches!(
+                    v,
+                    FValue::Empty
+                        | FValue::Number(0.0)
+                        | FValue::Text(_)
+                )
+            {
+                let matches_empty = match v {
+                    FValue::Empty => true,
+                    FValue::Number(n) => *n == 0.0,
+                    FValue::Text(s) => s.is_empty(),
+                    _ => false,
+                };
+                if matches_empty && !matches!(v, FValue::Empty) {
+                    alt_empty_mask |= 1u32 << i;
+                }
+            }
+        }
+        let mut text_cache: super::fxhash::FxHashMap<String, Box<[u8]>> = Default::default();
+        let mut key_buf = Vec::with_capacity(eq_vals.len() * 16);
+        let mut total = 0.0f64;
+
+        let mut sub = alt_empty_mask;
+        loop {
+            key_buf.clear();
+            for (i, v) in eq_vals.iter().enumerate() {
+                if (sub & (1u32 << i)) != 0 {
+                    sp_push_empty_key_part(&mut key_buf);
+                } else if !sp_push_key_part(&mut key_buf, v, &mut text_cache) {
+                    return None;
+                }
+            }
+            match &self.store {
+                SpGroupStore::Exact(map) => {
+                    if let Some(&s) = map.get(key_buf.as_slice()) {
+                        total += s;
+                    }
+                }
+                SpGroupStore::GroupedOrdered {
+                    groups,
+                    keys,
+                    prefix_sum,
+                } => {
+                    let interval = ord_interval?;
+                    if !interval.empty
+                        && let Some(sl) = groups.get(key_buf.as_slice())
+                    {
+                        let start = sl.start as usize;
+                        let len = sl.len as usize;
+                        let ks = &keys[start..start + len];
+                        let pref = |pos: usize| -> f64 {
+                            if pos == 0 {
+                                0.0
+                            } else {
+                                prefix_sum[start + pos - 1]
+                            }
+                        };
+                        let mut gsum = if interval.is_unbounded_neq_only() {
+                            pref(len) + sl.non_num_sum
+                        } else {
+                            let p_lo = match interval.lo {
+                                None => 0,
+                                Some((v, true)) => ks.partition_point(|x| *x < v),
+                                Some((v, false)) => ks.partition_point(|x| *x <= v),
+                            };
+                            let p_hi = match interval.hi {
+                                None => len,
+                                Some((v, true)) => ks.partition_point(|x| *x <= v),
+                                Some((v, false)) => ks.partition_point(|x| *x < v),
+                            };
+                            if p_hi > p_lo {
+                                pref(p_hi) - pref(p_lo)
+                            } else {
+                                0.0
+                            }
+                        };
+                        for &ex in &interval.neq[..interval.neq_len as usize] {
+                            let lo = ks.partition_point(|x| *x < ex);
+                            let hi = ks.partition_point(|x| *x <= ex);
+                            if hi > lo {
+                                gsum -= pref(hi) - pref(lo);
+                            }
+                        }
+                        total += gsum;
+                    }
+                }
+            }
+            if sub == 0 {
+                break;
+            }
+            sub = (sub - 1) & alt_empty_mask;
+        }
+
+        // Empty tail rows beyond `active_len`: only non-zero when counting (`!has_val_cols`) and
+        // every condition matches Empty (`0.0` for numeric ordered comparisons).
+        if empty_tail > 0 && !self.has_val_cols {
+            let eq_match_empty = eq_vals.iter().all(|v| match v {
+                FValue::Empty => true,
+                FValue::Number(n) => *n == 0.0,
+                FValue::Text(s) => s.is_empty(),
+                _ => false,
+            });
+            let ord_match_empty = ord_interval.is_none_or(|iv| iv.contains_num(0.0));
+            if eq_match_empty && ord_match_empty {
+                total += empty_tail as f64;
+            }
+        }
+
+        #[cfg(test)]
+        SUMPRODUCT_INDEX_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(total * scale)
+    }
+}
+
+impl Calc<'_> {
+    fn extract_sp_range_col(&mut self, node: &Node, si: usize, expected_rows: usize) -> Option<RangeKey> {
+        let rk = self.ifs_range_key(node, si)?;
+        if rk.2 != rk.4 || rk.1 < 0 || rk.3 < rk.1 {
+            return None;
+        }
+        let rows = (rk.3 - rk.1 + 1) as usize;
+        (rows == expected_rows).then_some(rk)
+    }
+
+    fn extract_sp_cmp_factor(
+        &mut self,
+        node: &Node,
+        si: usize,
+        expected_rows: usize,
+    ) -> Option<(RangeKey, SpCmpOp, FValue)> {
+        let Node::Binary(op, lhs, rhs) = node else {
+            return None;
+        };
+        let cmp = match op {
+            BinOp::Eq => SpCmpOp::Eq,
+            BinOp::Ne => SpCmpOp::Neq,
+            BinOp::Lt => SpCmpOp::Lt,
+            BinOp::Le => SpCmpOp::Le,
+            BinOp::Gt => SpCmpOp::Gt,
+            BinOp::Ge => SpCmpOp::Ge,
+            _ => return None,
+        };
+        if let Some(rk) = self.extract_sp_range_col(lhs, si, expected_rows) {
+            if self.node_uncropped_dims(rhs, si) != Some((1, 1)) {
+                return None;
+            }
+            let sv = self.eval_node(rhs, si).scalar();
+            if self.requested.is_some() || self.aborted || matches!(sv, FValue::Error(_)) {
+                return None;
+            }
+            return Some((rk, cmp, sv));
+        }
+        if let Some(rk) = self.extract_sp_range_col(rhs, si, expected_rows) {
+            if self.node_uncropped_dims(lhs, si) != Some((1, 1)) {
+                return None;
+            }
+            let sv = self.eval_node(lhs, si).scalar();
+            if self.requested.is_some() || self.aborted || matches!(sv, FValue::Error(_)) {
+                return None;
+            }
+            return Some((rk, cmp.flip(), sv));
+        }
+        None
+    }
+
+    fn collect_sp_factors(
+        &mut self,
+        node: &Node,
+        si: usize,
+        expected_rows: usize,
+        in_mul: bool,
+        coerced: bool,
+        conds: &mut Vec<(RangeKey, SpCmpOp, FValue)>,
+        val_cols: &mut Vec<(RangeKey, bool)>,
+        scale: &mut f64,
+    ) -> bool {
+        match node {
+            Node::Binary(BinOp::Mul, a, b) => {
+                self.collect_sp_factors(a, si, expected_rows, true, true, conds, val_cols, scale)
+                    && self.collect_sp_factors(b, si, expected_rows, true, true, conds, val_cols, scale)
+            }
+            Node::Binary(BinOp::Add, a, b) => {
+                // Support `(cond)+0` / `0+(cond)` coercion idiom.
+                if matches!(b.as_ref(), Node::Number(x) if *x == 0.0) {
+                    self.collect_sp_factors(a, si, expected_rows, in_mul, true, conds, val_cols, scale)
+                } else if matches!(a.as_ref(), Node::Number(x) if *x == 0.0) {
+                    self.collect_sp_factors(b, si, expected_rows, in_mul, true, conds, val_cols, scale)
+                } else {
+                    false
+                }
+            }
+            Node::Unary(true, inner) => {
+                *scale = -*scale;
+                self.collect_sp_factors(inner, si, expected_rows, in_mul, true, conds, val_cols, scale)
+            }
+            Node::Unary(false, inner) => {
+                self.collect_sp_factors(inner, si, expected_rows, in_mul, true, conds, val_cols, scale)
+            }
+            Node::Binary(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, _, _) => {
+                if !coerced {
+                    // Bare uncoerced comparison arg in SUMPRODUCT((A=x)) yields Bool array -> 0!
+                    return false;
+                }
+                if let Some(f) = self.extract_sp_cmp_factor(node, si, expected_rows) {
+                    conds.push(f);
+                    true
+                } else {
+                    false
+                }
+            }
+            Node::Number(x) if in_mul && x.is_finite() => {
+                *scale *= *x;
+                true
+            }
+            _ => {
+                if let Some(rk) = self.extract_sp_range_col(node, si, expected_rows) {
+                    val_cols.push((rk, in_mul));
+                    true
+                } else if in_mul && self.node_uncropped_dims(node, si) == Some((1, 1)) {
+                    let sv = self.eval_node(node, si).scalar();
+                    if self.requested.is_some() || self.aborted {
+                        return false;
+                    }
+                    if let FValue::Number(n) = sv
+                        && n.is_finite()
+                    {
+                        *scale *= n;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Cross-cell grouped indexing for conditional `SUMPRODUCT((col1=k1)*(col2=k2)*val)` /
+    /// `SUMPRODUCT(--(col1=k1), val1, val2)` patterns: reduces M summary cells over N rows from
+    /// O(M * N) to O(N + M) / O(N + M log G) using `SharedCalcCaches`.
+    pub(super) fn try_indexed_sumproduct(&mut self, nodes: &[Node], si: usize) -> Option<FValue> {
+        if nodes.is_empty() || self.requested.is_some() {
+            return None;
+        }
+        let (rows, cols) = self.node_uncropped_dims(&nodes[0], si)?;
+        if cols != 1 || rows <= 256 {
+            return None;
+        }
+        for node in &nodes[1..] {
+            if self.node_uncropped_dims(node, si) != Some((rows, 1)) {
+                return None;
+            }
+        }
+        let mut conds: Vec<(RangeKey, SpCmpOp, FValue)> = Vec::new();
+        let mut val_cols: Vec<(RangeKey, bool)> = Vec::new();
+        let mut scale = 1.0f64;
+        for node in nodes {
+            if !self.collect_sp_factors(
+                node,
+                si,
+                rows,
+                false,
+                false,
+                &mut conds,
+                &mut val_cols,
+                &mut scale,
+            ) {
+                return None;
+            }
+        }
+        if self.requested.is_some() || self.aborted {
+            return None;
+        }
+        if conds.is_empty() || scale == 0.0 {
+            return None;
+        }
+
+        // Partition conditions into exact-equality (`=`) columns and at most one ordered numeric column.
+        let mut eq_rks: Vec<RangeKey> = Vec::new();
+        let mut eq_vals: Vec<FValue> = Vec::new();
+        let mut ord_rk: Option<RangeKey> = None;
+        let mut ord_crits: Vec<super::conditional_index::CondCrit> = Vec::new();
+        for (rk, op, val) in conds {
+            if op == SpCmpOp::Eq {
+                if let Some(pos) = eq_rks.iter().position(|&k| k == rk) {
+                    // Duplicate `=` on same col: bail if conflicting or let fallback handle.
+                    if eq_vals[pos] != val {
+                        return None;
+                    }
+                } else {
+                    eq_rks.push(rk);
+                    eq_vals.push(val);
+                }
+            } else {
+                let FValue::Number(n) = val else {
+                    return None;
+                };
+                if !n.is_finite() {
+                    return None;
+                }
+                if let Some(existing) = ord_rk {
+                    if existing != rk {
+                        return None;
+                    }
+                } else {
+                    ord_rk = Some(rk);
+                }
+                ord_crits.push(super::conditional_index::CondCrit {
+                    kind: super::conditional_index::CondCritKind::Number {
+                        op: op.as_str(),
+                        val: if n == 0.0 { 0.0 } else { n },
+                    },
+                });
+            }
+        }
+        if eq_rks.is_empty() || eq_rks.len() > 8 {
+            return None;
+        }
+        let ord_interval = if let Some(_) = ord_rk {
+            Some(super::conditional_index::fold_numeric_bounds(&ord_crits)?)
+        } else {
+            None
+        };
+
+        // Compute aligned active prefix length across all referenced columns (skip whole-col blank tails).
+        let mut active_len = 0usize;
+        for &rk in eq_rks
+            .iter()
+            .chain(ord_rk.iter())
+            .chain(val_cols.iter().map(|(k, _)| k))
+        {
+            let cm = self.col_max_row(rk.0, rk.2 as u32);
+            if i64::from(cm) >= rk.1 {
+                let leaf_active = ((i64::from(cm) - rk.1) as usize + 1).min(rows);
+                active_len = active_len.max(leaf_active);
+            }
+        }
+        if active_len < 64 {
+            return None;
+        }
+        let trim_rk = |rk: RangeKey| -> RangeKey {
+            (rk.0, rk.1, rk.2, rk.1 + active_len as i64 - 1, rk.4)
+        };
+        let eq_rks_trim: Vec<RangeKey> = eq_rks.iter().copied().map(trim_rk).collect();
+        let ord_rk_trim = ord_rk.map(trim_rk);
+        let val_cols_trim: Vec<(RangeKey, bool)> = val_cols
+            .iter()
+            .map(|&(rk, m)| (trim_rk(rk), m))
+            .collect();
+        let cache_key: SumProductIndexKey =
+            (eq_rks_trim.clone(), ord_rk_trim, val_cols_trim.clone());
+
+        let index = if let Some(hit) = self.shared.and_then(|s| s.get_sumproduct_group(&cache_key)) {
+            hit?
+        } else {
+            let _sf = self.shared.map(|s| {
+                s.grouped_build_mu[super::SharedCalcCaches::shard_idx(&cache_key)]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
+            if let Some(hit) = self.shared.and_then(|s| s.get_sumproduct_group(&cache_key)) {
+                hit?
+            } else {
+                let mut eq_scs = Vec::with_capacity(eq_rks_trim.len());
+                for &rk in &eq_rks_trim {
+                    eq_scs.push(self.shared_cond_col_internal(rk)?);
+                }
+                let ord_sc = match ord_rk_trim {
+                    Some(rk) => Some(self.shared_cond_col_internal(rk)?),
+                    None => None,
+                };
+                let mut val_scs = Vec::with_capacity(val_cols_trim.len());
+                for &(rk, mul) in &val_cols_trim {
+                    val_scs.push((self.shared_cond_col_internal(rk)?, mul));
+                }
+                if self.requested.is_some() || self.aborted {
+                    return None;
+                }
+                let built = SumProductGroupIndex::build(
+                    &eq_scs,
+                    ord_sc.as_deref(),
+                    &val_scs,
+                    active_len,
+                    self.cancel,
+                    self.deadline,
+                )
+                .map(std::sync::Arc::new);
+                if let Some(s) = self.shared {
+                    s.put_sumproduct_group(cache_key, built.clone());
+                }
+                built?
+            }
+        };
+
+        index
+            .query(&eq_vals, ord_interval, scale, rows - active_len)
+            .map(FValue::number)
+    }
 
     /// 256-row page-chunked streaming evaluator for conditional / expression / scalar-lifted / 2D
     /// `SUMPRODUCT` (e.g. `=SUMPRODUCT((MONTH(A2:A200000)=1)*B2:B200000)` and
@@ -3478,5 +4185,82 @@ mod wave3_sumproduct_tests {
         assert_eq!(sh.value(5, 6), Value::Error(ErrKind::Value));
         num_eq(&sh.value(6, 6), 10.0); // row 1: 1*0=0 (text ignored), row 2: 2*5=10
         assert_eq!(sh.value(7, 6), Value::Error(ErrKind::Div0));
+    }
+
+    #[test]
+    fn pf_track2_indexed_sumproduct_grouped_and_ordered_parity_and_caching() {
+        use std::sync::atomic::Ordering;
+
+        let mut wb = Workbook::new_blank();
+        let rows = 1_200u32;
+        let regions = ["North", "South", "East", "West"];
+        let depts = ["Sales", "Ops", "Fin", "HR"];
+        let mut data: Vec<(&'static str, &'static str, f64, f64, f64)> = Vec::with_capacity(rows as usize);
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..rows {
+                let reg = regions[(r as usize) % regions.len()];
+                let dep = depts[((r as usize) / 2) % depts.len()];
+                let dt = 100.0 + ((r * 13) % 300) as f64;
+                let qty = ((r % 31) as f64) + 1.0;
+                let price = ((r % 19) as f64) * 2.5 + 0.5;
+                data.push((reg, dep, dt, qty, price));
+                sh.set(r, 0, Cell { value: Value::Text(reg.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Text(dep.into()), formula: None });
+                sh.set(r, 2, Cell { value: Value::Number(dt), formula: None });
+                sh.set(r, 3, Cell { value: Value::Number(qty), formula: None });
+                sh.set(r, 4, Cell { value: Value::Number(price), formula: None });
+            }
+            // 64 summary cells across (Region, Dept) exact-equality AND grouped-ordered date windows
+            let mut row_out = 0u32;
+            for &reg in &regions {
+                for &dep in &depts {
+                    sh.set(row_out, 6, fcell(&format!("=SUMPRODUCT(($A$1:$A$1200=\"{reg}\")*($B$1:$B$1200=\"{dep}\")*$D$1:$D$1200)")));
+                    sh.set(row_out, 7, fcell(&format!("=SUMPRODUCT(--($A$1:$A$1200=\"{reg}\"),$D$1:$D$1200,$E$1:$E$1200)")));
+                    sh.set(row_out, 8, fcell(&format!("=SUMPRODUCT(($A$1:$A$1200=\"{reg}\")*($C$1:$C$1200>=150)*($C$1:$C$1200<=300)*$D$1:$D$1200)")));
+                    sh.set(row_out, 9, fcell(&format!("=SUMPRODUCT(--($A$1:$A$1200=\"{reg}\"))")));
+                    row_out += 1;
+                }
+            }
+            // Edge cases: bare uncoerced `(A=x)` -> 0; `*`-coerced text in value col -> `#VALUE!`
+            sh.set(20, 6, fcell("=SUMPRODUCT(($A$1:$A$1200=\"North\"))"));
+            sh.set(21, 6, fcell("=SUMPRODUCT(($A$1:$A$1200=\"North\")*$B$1:$B$1200)"));
+            // Whole-column `--(A:A="")` counts empty tail rows matching Excel `=` Empty/"" semantics
+            sh.set(22, 6, fcell("=SUMPRODUCT(--($A$1:$A$1500=\"\"))"));
+        }
+
+        let hits_before = super::SUMPRODUCT_INDEX_HITS.load(Ordering::Relaxed);
+        let builds_before = super::SUMPRODUCT_INDEX_BUILDS.load(Ordering::Relaxed);
+        recalc_all_force(&mut wb);
+        let hits_delta = super::SUMPRODUCT_INDEX_HITS.load(Ordering::Relaxed).saturating_sub(hits_before);
+        let builds_delta = super::SUMPRODUCT_INDEX_BUILDS.load(Ordering::Relaxed).saturating_sub(builds_before);
+
+        assert!(
+            hits_delta >= 64,
+            "expected >= 64 indexed SUMPRODUCT hits across 64 summary cells, got {hits_delta}"
+        );
+        assert!(
+            builds_delta <= 8,
+            "expected <= 8 grouped index builds across 4 query shapes, got {builds_delta}"
+        );
+
+        let sh = wb.sheet(0);
+        let mut row_out = 0u32;
+        for &reg in &regions {
+            for &dep in &depts {
+                let exp_eq: f64 = data.iter().filter(|d| d.0 == reg && d.1 == dep).map(|d| d.3).sum();
+                let exp_mul: f64 = data.iter().filter(|d| d.0 == reg).map(|d| d.3 * d.4).sum();
+                let exp_ord: f64 = data.iter().filter(|d| d.0 == reg && (150.0..=300.0).contains(&d.2)).map(|d| d.3).sum();
+                let exp_cnt: f64 = data.iter().filter(|d| d.0 == reg).count() as f64;
+                num_eq(&sh.value(row_out, 6), exp_eq);
+                num_eq(&sh.value(row_out, 7), exp_mul);
+                num_eq(&sh.value(row_out, 8), exp_ord);
+                num_eq(&sh.value(row_out, 9), exp_cnt);
+                row_out += 1;
+            }
+        }
+        num_eq(&sh.value(20, 6), 0.0);
+        assert_eq!(sh.value(21, 6), Value::Error(ErrKind::Value));
+        num_eq(&sh.value(22, 6), 300.0);
     }
 }

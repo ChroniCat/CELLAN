@@ -3810,9 +3810,232 @@ pub(crate) struct SharedCondColumn {
     /// Lazily materialized or incrementally patched typed non-numeric dictionary (`Empty`/`Text`/`Bool`/`Error`)
     typed_dict: OnceLock<Option<Arc<TypedTextDict>>>,
     collated_text: OnceLock<Option<Arc<CollatedRows<u32>>>>,
+    sorted_lower_texts: OnceLock<Option<Arc<Vec<(Arc<str>, Arc<Vec<u32>>)>>>>,
+    sorted_collated_texts: OnceLock<Option<Arc<Vec<(Box<[u8]>, Arc<Vec<u32>>)>>>>,
 }
 
 impl SharedCondColumn {
+    /// Build a `SharedCondColumn` directly from a pre-sorted external-link column slice
+    /// `entries: &[(row, Value)]` covering `[r1..=r2]` with O(1) empty-page sharing and zero
+    /// intermediate `Vec<FValue>` materialization.
+    pub(crate) fn build_from_ext_col(
+        r1: u32,
+        r2: u32,
+        col: u32,
+        entries: &[(u32, Value)],
+    ) -> Self {
+        const EXACT: u64 = 1 << 53;
+        let len = if r2 >= r1 { (r2 - r1) as usize + 1 } else { 0 };
+        let first_page = r1 / PAGE_ROWS;
+        let last_page = r2 / PAGE_ROWS;
+        let num_pages = if len == 0 {
+            0
+        } else {
+            (last_page - first_page) as usize + 1
+        };
+        let mut pages: Vec<Arc<CondPage>> = Vec::with_capacity(num_pages);
+        let mut page_offsets: Vec<u32> = Vec::with_capacity(num_pages);
+        let empty_arc: Arc<str> = Arc::from("");
+
+        let mut has_non_finite = false;
+        let mut has_non_num = false;
+        let mut has_bool = false;
+        let mut has_error = false;
+        let mut has_empty = false;
+        let mut has_coerced_non_strict = false;
+        let mut has_non_coerced_text = false;
+
+        let mut cursor = entries.partition_point(|&(r, _)| r < r1);
+        let mut row_off = 0u32;
+
+        for p_idx in first_page..=last_page {
+            if len == 0 {
+                break;
+            }
+            let base = p_idx * PAGE_ROWS;
+            let start = r1.saturating_sub(base) as usize;
+            let end = ((r2 - base) as usize + 1).min(PAGE_ROWS as usize);
+            let rows_in_page = (end - start) as u16;
+            let page_r_lo = base + start as u32;
+            let page_r_hi = base + end as u32 - 1;
+            page_offsets.push(row_off);
+            row_off += rows_in_page as u32;
+
+            while cursor < entries.len() && entries[cursor].0 < page_r_lo {
+                cursor += 1;
+            }
+            let slice_start = cursor;
+            while cursor < entries.len() && entries[cursor].0 <= page_r_hi {
+                cursor += 1;
+            }
+            let page_entries = &entries[slice_start..cursor];
+
+            if page_entries.is_empty() && start == 0 && end == PAGE_ROWS as usize {
+                has_empty = true;
+                has_non_num = true;
+                pages.push(FULL_EMPTY_COND_PAGE.clone());
+                continue;
+            }
+
+            let n_rows = rows_in_page as usize;
+            let mut coerced_nums = vec![0.0; n_rows];
+            let mut coerced_ok = [0u64; 4];
+            let mut strict_num_ok = [0u64; 4];
+            let mut nonempty_mask = [0u64; 4];
+            let mut sorted_nums = Vec::with_capacity(page_entries.len());
+            let mut overlay_texts: Vec<Option<Arc<str>>> = vec![Some(empty_arc.clone()); n_rows];
+            let mut overlay_keys: Vec<Option<CondKey>> = vec![Some(CondKey::Empty); n_rows];
+
+            let mut p_non_num = false;
+            let mut p_non_finite = false;
+            let mut p_bool = false;
+            let mut p_error = false;
+            let mut p_empty = page_entries.len() < n_rows;
+            let mut p_coerced_non_strict = false;
+            let mut p_formatted_num_text = false;
+            let mut min_num = f64::INFINITY;
+            let mut max_num = f64::NEG_INFINITY;
+            let mut num_count = 0u16;
+            let mut all_exact_int = true;
+            let mut int_sum = 0i64;
+            let mut int_abs_sum = 0u64;
+
+            for (r, val) in page_entries {
+                let idx = (*r - page_r_lo) as usize;
+                if val.is_empty() {
+                    p_empty = true;
+                    continue;
+                }
+                let word = idx / 64;
+                let bit = 1u64 << (idx % 64);
+                nonempty_mask[word] |= bit;
+                overlay_texts[idx] = value_to_non_num_lower_text(val);
+                overlay_keys[idx] = value_to_cond_key(val);
+                let is_strict = matches!(val, Value::Number(_));
+                if is_strict {
+                    strict_num_ok[word] |= bit;
+                }
+                if matches!(val, Value::Bool(_)) {
+                    p_bool = true;
+                }
+                if matches!(val, Value::Error(_)) {
+                    p_error = true;
+                }
+                match value_to_coerced_number(val) {
+                    Ok(n) => {
+                        if !is_strict {
+                            p_coerced_non_strict = true;
+                        }
+                        coerced_nums[idx] = n;
+                        coerced_ok[word] |= bit;
+                        if n.is_finite() {
+                            sorted_nums.push((super::functions::criteria_number(n), idx as u16));
+                            if is_strict {
+                                num_count += 1;
+                                min_num = min_num.min(n);
+                                max_num = max_num.max(n);
+                                if all_exact_int {
+                                    if n.fract() != 0.0 || n.abs() > EXACT as f64 {
+                                        all_exact_int = false;
+                                    } else {
+                                        let w = n as i64;
+                                        int_sum = int_sum.wrapping_add(w);
+                                        int_abs_sum = int_abs_sum.saturating_add(w.unsigned_abs());
+                                        if int_abs_sum > EXACT {
+                                            all_exact_int = false;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            p_non_finite = true;
+                            all_exact_int = false;
+                        }
+                    }
+                    Err(_) => {
+                        p_non_num = true;
+                        if !p_formatted_num_text
+                            && let Value::Text(s) = val
+                            && super::value::text_could_be_formatted_criteria_number(s)
+                        {
+                            p_formatted_num_text = true;
+                        }
+                    }
+                }
+            }
+            if p_empty {
+                p_non_num = true;
+            }
+            if !p_non_finite {
+                sorted_nums.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            } else {
+                sorted_nums.clear();
+            }
+
+            has_non_finite |= p_non_finite;
+            has_non_num |= p_non_num;
+            has_bool |= p_bool;
+            has_error |= p_error;
+            has_empty |= p_empty;
+            has_coerced_non_strict |= p_coerced_non_strict;
+            has_non_coerced_text |= p_formatted_num_text;
+
+            pages.push(Arc::new(CondPage {
+                slab: None,
+                start_in_slab: start as u16,
+                rows_in_page,
+                has_formula: false,
+                has_invalid_formula_cache: false,
+                has_non_num: p_non_num,
+                has_non_finite: p_non_finite,
+                has_bool: p_bool,
+                has_error: p_error,
+                has_empty: p_empty,
+                has_coerced_non_strict: p_coerced_non_strict,
+                has_formatted_num_text: p_formatted_num_text,
+                min_num,
+                max_num,
+                num_count,
+                all_exact_int,
+                int_sum,
+                int_abs_sum,
+                coerced_nums,
+                coerced_ok,
+                strict_num_ok,
+                nonempty_mask,
+                sorted_nums,
+                overlay_texts: Some(overlay_texts),
+                overlay_keys: Some(overlay_keys),
+                page_text_dict: OnceLock::new(),
+                page_typed_dict: OnceLock::new(),
+            }));
+        }
+
+        Self {
+            r1,
+            r2,
+            col,
+            len,
+            is_transient_overlay: false,
+            has_formula: false,
+            has_non_finite,
+            has_non_num,
+            has_bool,
+            has_error,
+            has_empty,
+            has_coerced_non_strict,
+            has_non_coerced_text,
+            pages,
+            page_offsets,
+            sorted_nums: OnceLock::new(),
+            text_dict: OnceLock::new(),
+            typed_dict: OnceLock::new(),
+            collated_text: OnceLock::new(),
+            sorted_lower_texts: OnceLock::new(),
+            sorted_collated_texts: OnceLock::new(),
+        }
+    }
+
     fn build_sorted_nums_full(pages: &[Arc<CondPage>], page_offsets: &[u32]) -> Arc<Vec<(f64, u32)>> {
         let total_nums: usize = pages.iter().map(|p| p.num_count as usize).sum();
         let mut nums = Vec::with_capacity(total_nums);
@@ -4223,6 +4446,49 @@ impl SharedCondColumn {
         }).as_deref()
     }
 
+    /// Unique lowercased text entries sorted lexicographically by UTF-8 string for O(log U + K)
+    /// literal-prefix wildcard searches and literal-substring prefiltered wildcard scans (no 16k cliff).
+    pub(crate) fn sorted_lower_texts(&self) -> Option<&[(Arc<str>, Arc<Vec<u32>>)]> {
+        self.sorted_lower_texts
+            .get_or_init(|| {
+                let raw = self.typed_dict()?;
+                let mut entries: Vec<(Arc<str>, Arc<Vec<u32>>)> = raw
+                    .iter()
+                    .filter_map(|(k, rows)| match k {
+                        CondKey::Text(s) => Some((s.clone(), rows.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                entries.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+                Some(Arc::new(entries))
+            })
+            .as_deref()
+            .map(Vec::as_slice)
+    }
+
+    /// Unique text entries sorted by Excel collation key for O(log U) relational `<`/`<=`/`>`/`>=`
+    /// text queries at arbitrary dictionary cardinality.
+    pub(crate) fn sorted_collated_texts(&self) -> Option<&[(Box<[u8]>, Arc<Vec<u32>>)]> {
+        self.sorted_collated_texts
+            .get_or_init(|| {
+                let raw = self.typed_dict()?;
+                let mut entries: Vec<(Box<[u8]>, Arc<Vec<u32>>)> = raw
+                    .iter()
+                    .filter_map(|(k, rows)| match k {
+                        CondKey::Text(s) => Some((
+                            crate::collate::formula_text_key(s, false).into_boxed_slice(),
+                            rows.clone(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                Some(Arc::new(entries))
+            })
+            .as_deref()
+            .map(Vec::as_slice)
+    }
+
     #[inline]
     pub(crate) fn typed_key_at(&self, row_offset: usize) -> Option<CondKey> {
         let abs_row = self.r1 + row_offset as u32;
@@ -4476,6 +4742,10 @@ struct InnerCaches {
     cond: VecDeque<CondEntry>,
     ordered: VecDeque<OrderedEntry>,
     grouped: VecDeque<GroupedEntry>,
+    recalc_dynamic_watches: Option<(
+        Vec<crate::store::CellVersion>,
+        Arc<FxHashMap<super::deps::CellKey, super::deps::DynamicWatch>>,
+    )>,
 }
 
 const BUILD_MU_SHARDS: usize = 16;
@@ -4625,6 +4895,33 @@ impl SharedLookup {
             MAX_ENTRIES,
             BYTES,
         );
+    }
+
+    pub(crate) fn set_recalc_dynamic_watches(
+        &self,
+        versions: Vec<crate::store::CellVersion>,
+        watches: Arc<FxHashMap<super::deps::CellKey, super::deps::DynamicWatch>>,
+    ) {
+        if let Ok(mut guard) = self.0.caches.lock() {
+            guard.recalc_dynamic_watches = Some((versions, watches));
+        }
+    }
+
+    pub(crate) fn get_recalc_dynamic_watches(
+        &self,
+        wb: &crate::Workbook,
+    ) -> Option<Arc<FxHashMap<super::deps::CellKey, super::deps::DynamicWatch>>> {
+        let guard = self.0.caches.lock().ok()?;
+        let (versions, watches) = guard.recalc_dynamic_watches.as_ref()?;
+        if versions.len() != wb.sheets.len() {
+            return None;
+        }
+        for (v, sh) in versions.iter().zip(wb.sheets.iter()) {
+            if *v != *sh.cell_version() {
+                return None;
+            }
+        }
+        Some(watches.clone())
     }
 
     /// Returns true if a warm `SharedCondColumn` (even from a prior snapshot or prior tail length)
@@ -6001,6 +6298,8 @@ impl SharedLookup {
             text_dict: text_dict_cell,
             typed_dict: typed_dict_cell,
             collated_text: OnceLock::new(),
+            sorted_lower_texts: OnceLock::new(),
+            sorted_collated_texts: OnceLock::new(),
         });
         if !is_transient_overlay {
             let bytes = built.approx_bytes();
