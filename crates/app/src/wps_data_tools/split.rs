@@ -864,12 +864,14 @@ impl SplitPanel {
         });
         let mut lost = self.source_info().map(|s| s.left_behind.clone()).unwrap_or_default();
         if view.room && self.target == SplitTarget::Sheets {
+            lost.retain(|name| !name.starts_with("引用其他行"));
             lost.extend(["条件格式", "数据验证", "打印设置"]);
         }
         if !lost.is_empty() {
             ui.label(
                 egui::RichText::new(if is_en() {
-                    format!("Not copied to the results: {}", lost.join(", "))
+                    let names: Vec<_> = lost.into_iter().map(loss_en).collect();
+                    format!("Not copied to the results: {}", names.join(", "))
                 } else {
                     format!("拆分结果不含：{}", lost.join("、"))
                 })
@@ -897,6 +899,24 @@ impl SplitPanel {
         } else {
             sheetcore::wps_data::unique_sheet_name(&raw, &mut taken)
         })
+    }
+}
+
+fn loss_en(name: &'static str) -> &'static str {
+    match name {
+        "图表" => "charts",
+        "浮动图片" => "floating pictures",
+        "形状" => "shapes",
+        "迷你图" => "sparklines",
+        "会话批注" => "threaded comments",
+        "分级显示" => "outline groups",
+        "工作表保护" => "sheet protection",
+        "引用其他行的条件格式" => "conditional formats that use other rows",
+        "引用其他行的数据验证" => "validation that uses other rows",
+        "条件格式" => "conditional formats",
+        "数据验证" => "data validation",
+        "打印设置" => "print setup",
+        other => other,
     }
 }
 

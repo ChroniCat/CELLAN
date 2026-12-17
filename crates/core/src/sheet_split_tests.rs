@@ -299,6 +299,8 @@ fn parts_keep_layout_styles_notes_links_print_and_conditional_formats() {
         rules: vec![
             rule(CfKind::Expr { formula: "$B5>2".into(), dxf: 0 }),
             rule(CfKind::Expr { formula: "B5>$B$9".into(), dxf: 0 }),
+            rule(CfKind::Expr { formula: "\"乙\"=$C5".into(), dxf: 0 }),
+            rule(CfKind::Expr { formula: "\"乙\"=$C6".into(), dxf: 0 }),
         ],
         pivot: false,
     });
@@ -307,6 +309,7 @@ fn parts_keep_layout_styles_notes_links_print_and_conditional_formats() {
         f1: "\"市场,技术\"".into(),
         ..Default::default()
     });
+    assert_eq!(left_behind(&wb.sheets[0]), ["引用其他行的条件格式"]);
     let layout = detect_layout(&wb.sheets[0], (0, 0)).unwrap();
     assert_eq!(layout.header, Some(3));
     let p = plan(&wb, &request(layout, by(&[0])));
@@ -330,12 +333,20 @@ fn parts_keep_layout_styles_notes_links_print_and_conditional_formats() {
     assert_eq!(market.notes[&CellRef::new(3, 1)].r, 3);
     assert!(tech.notes.is_empty() && market.hyperlinks.is_empty());
     assert!(tech.hyperlinks.contains_key(&(2, 2)));
-    // 引用固定单元格的规则会指错位置，只带走「只看本行」的那条。
+    // 引用固定单元格或其他行的规则会指错位置，只带走「只看本行」的两条。
     assert_eq!(tech.cf.blocks.len(), 1);
     assert_eq!(tech.cf.blocks[0].ranges, [(2, 1, 2, 1)]);
-    assert_eq!(tech.cf.blocks[0].rules.len(), 1);
-    assert!(matches!(&tech.cf.blocks[0].rules[0].kind, CfKind::Expr { formula, .. } if formula == "$B3>2"));
+    let formulas: Vec<_> = tech.cf.blocks[0]
+        .rules
+        .iter()
+        .map(|r| match &r.kind {
+            CfKind::Expr { formula, .. } => formula.as_str(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(formulas, ["$B3>2", "\"乙\"=$C3"]);
     assert_eq!(market.dv[0].ranges, [(2, 0, 3, 0)]);
+    assert_eq!(market.dv[0].f1, "\"市场,技术\"");
 
     let mut plain = request(layout, by(&[0]));
     plain.keep_titles = false;

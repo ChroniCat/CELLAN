@@ -1279,10 +1279,10 @@ impl<'a> PartBuilder<'a> {
             sh.cf_dirty = true;
         }
         for dv in &src.dv {
-            let origin = dv.ranges.iter().map(|r| r.0).min().unwrap_or(0);
-            if ![&dv.f1, &dv.f2].iter().all(|f| portable_formula(f, origin)) {
+            if !portable_dv(dv) {
                 continue;
             }
+            let origin = top_row(&dv.ranges).unwrap_or(0);
             let ranges: Vec<_> =
                 dv.ranges.iter().filter_map(|&r| map_rect(r)).map(|(r, _)| r).collect();
             let Some(first) = ranges.iter().map(|r| r.0).min() else { continue };
@@ -1344,14 +1344,23 @@ fn row_local(src: &str, row: u32) -> bool {
     crate::formula::parse(src.trim_start_matches('=')).is_ok_and(|n| walk(&n, row))
 }
 
+fn top_row(ranges: &[MergeRect]) -> Option<u32> {
+    ranges.iter().map(|r| r.0).min()
+}
+
+fn portable_dv(dv: &crate::dv::DataValidation) -> bool {
+    let origin = top_row(&dv.ranges).unwrap_or(0);
+    [&dv.f1, &dv.f2].into_iter().all(|f| portable_formula(f, origin))
+}
+
 /// 条件格式 / 数据验证里的公式能否随行搬走：常量，或只引用本行。
 fn portable_formula(f: &str, row: u32) -> bool {
     let f = f.trim();
-    f.is_empty() || f.parse::<f64>().is_ok() || f.starts_with('"') && !f[1..].contains('!') || row_local(f, row)
+    f.is_empty() || f.parse::<f64>().is_ok() || row_local(f, row)
 }
 
 fn shift_formula(f: &mut String, shift: i64, sheet: &str) {
-    if !f.is_empty() && !f.starts_with('"') && f.parse::<f64>().is_err() {
+    if !f.is_empty() && f.parse::<f64>().is_err() {
         *f = crate::refs::translate(f, shift, 0, sheet);
     }
 }
@@ -1376,7 +1385,7 @@ fn shift_cf(kind: &mut CfKind, shift: i64, sheet: &str) {
 
 /// 去掉引用其他行或其他表的规则，剩下的可以跟着行走。
 fn portable_cf(block: &CfBlock) -> Option<CfBlock> {
-    let origin = block.ranges.iter().map(|r| r.0).min()?;
+    let origin = top_row(&block.ranges)?;
     let mut out = block.clone();
     out.rules.retain_mut(|rule| {
         cf_formulas(&mut rule.kind).into_iter().all(|f| portable_formula(f, origin))
@@ -1631,6 +1640,24 @@ pub fn left_behind(sh: &Sheet) -> Vec<&'static str> {
     }
     if !sh.sparklines.is_empty() {
         out.push("迷你图");
+    }
+    if !sh.threads.is_empty() {
+        out.push("会话批注");
+    }
+    if !sh.row_levels.is_empty() || !sh.col_levels.is_empty() {
+        out.push("分级显示");
+    }
+    if sh.protection.is_some() {
+        out.push("工作表保护");
+    }
+    let lossy = |b: &CfBlock| {
+        !b.pivot && portable_cf(b).is_none_or(|kept| kept.rules.len() < b.rules.len())
+    };
+    if sh.cf.blocks.iter().any(lossy) {
+        out.push("引用其他行的条件格式");
+    }
+    if !sh.dv.iter().all(portable_dv) {
+        out.push("引用其他行的数据验证");
     }
     out
 }
