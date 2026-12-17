@@ -648,12 +648,9 @@ impl SheetApp {
                 }
             }
 
-            // 浮签和引线属于工作表，不能覆盖查找栏等非模态前景窗口。
-            let callout_order = egui::Order::Middle;
-            let measure_p = ctx.layer_painter(egui::LayerId::new(
-                callout_order,
-                egui::Id::new("note_callout_leader_layer"),
-            ));
+            // 引线要低于所有浮签，包括同一帧中相邻单元格的浮签。
+            let leader_p = crate::comments_panel::comment_leader_painter(ctx);
+            let measure_p = surface.painter;
 
             let mut occupied: Vec<Rect> = Vec::with_capacity(slots.len());
             let mut actions: Vec<CalloutAction> = Vec::new();
@@ -886,7 +883,7 @@ impl SheetApp {
                 let area_id = egui::Id::new(("note_callout_card", cur_sheet_id, slot.mr1, slot.mc1));
                 let area_first_frame = egui::AreaState::load(ctx, area_id).is_none();
                 let area_resp = egui::Area::new(area_id)
-                    .order(callout_order)
+                    .order(egui::Order::Middle)
                     .fixed_pos(egui::pos2(bx, by))
                     .default_size(Vec2::new(box_w, est_box_h))
                     .constrain_to(screen.shrink(4.0))
@@ -1331,8 +1328,9 @@ impl SheetApp {
                 }
 
                 // egui::Area 首帧会进入不可见的 sizing_pass 测量真实尺寸；
-                // 首帧直接用测得的 actual_rect 在同一前景层补绘卡片本体，彻底消除 1 帧闪烁并保证首帧即刻可见。
+                // 首帧按测得的 actual_rect 在浮签自己的图层补绘，避免闪烁。
                 if area_first_frame {
+                    let preview_p = ctx.layer_painter(area_resp.response.layer_id);
                     let card_r = crate::tokens::surface::CARD_R;
                     let card_r_f = f32::from(card_r);
                     let card_sh = ui_kit::card_shadow(
@@ -1341,9 +1339,9 @@ impl SheetApp {
                         crate::tokens::elevation::CARD.1,
                     );
                     if card_sh != egui::epaint::Shadow::NONE {
-                        measure_p.add(card_sh.as_shape(actual_rect, egui::CornerRadius::same(card_r)));
+                        preview_p.add(card_sh.as_shape(actual_rect, egui::CornerRadius::same(card_r)));
                     }
-                    let card_p = measure_p.with_clip_rect(actual_rect.expand(2.0));
+                    let card_p = preview_p.with_clip_rect(actual_rect.expand(2.0));
                     card_p.rect_filled(actual_rect, card_r_f, bg_col);
                     let hdr_rect = Rect::from_min_max(
                         actual_rect.min,
@@ -1389,7 +1387,7 @@ impl SheetApp {
                         egui::pos2(actual_rect.right() - 8.0, (actual_rect.bottom() - 4.0 - footer_h).max(hdr_rect.bottom())),
                     );
                     if body_clip.is_positive() {
-                        measure_p.with_clip_rect(body_clip).galley(
+                        preview_p.with_clip_rect(body_clip).galley(
                             egui::pos2(actual_rect.left() + 10.0, hdr_rect.bottom() + 6.0),
                             std::sync::Arc::clone(&cached.body_galley),
                             body_color,
@@ -1423,7 +1421,7 @@ impl SheetApp {
                 } else {
                     egui::pos2(actual_rect.center().x, actual_rect.top())
                 };
-                measure_p.line_segment([anchor_pt, target_pt], Stroke::new(1.0_f32, border_col));
+                leader_p.line_segment([anchor_pt, target_pt], Stroke::new(1.0_f32, border_col));
             }
 
             if let Some(hk) = hovered_card_key {

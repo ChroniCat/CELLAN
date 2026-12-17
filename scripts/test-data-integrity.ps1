@@ -670,6 +670,8 @@ try {
         "ui_kit::workspace_panels::tests::short_window_ai_confirmation_preserves_draft_and_can_cancel",
         "ui_kit::state_tests::dialog_long_title_keeps_close_target_and_footer_in_bounds",
         "wps_regression_tests::find_dialog_stays_above_a_visible_comment_and_receives_the_click",
+        "wps_regression_tests::comment_leader_and_anchor_stay_behind_find_replace",
+        "wps_regression_tests::comment_leader_stays_behind_neighboring_callout",
         "canvas_objects::drag_drop_image_tests::picture_crop_dialog_preserves_imported_edges_and_limits_opposite_edits",
         "ui_kit::state_tests::keyboard_combo_focuses_current_option_and_returns_focus_on_enter",
         "ui_kit::slider::tests::slider_preserves_imported_values_until_a_primary_edit",
