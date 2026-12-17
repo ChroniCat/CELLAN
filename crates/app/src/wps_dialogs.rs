@@ -2116,54 +2116,58 @@ impl SheetApp {
                         use sheetcore::number_format_catalog as catlog;
                         ui.horizontal_top(|ui| {
                             // 左栏：12 个分类导航列表
-                            ui.vertical(|ui| {
-                                ui.set_width(130.0);
-                                ui.label(
-                                    egui::RichText::new(tr("分类", "Category"))
-                                        .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_SMALL))
-                                        .color(pal.text_weak),
-                                );
-                                ui.add_space(3.0);
-                                fmt_list_frame(pal).show(ui, |ui| {
-                                    ui.set_width(122.0);
-                                    ui.spacing_mut().item_spacing.y = 1.5;
-                                    let cats = [
-                                        tr("常规", "General"),
-                                        tr("数值", "Number"),
-                                        tr("货币", "Currency"),
-                                        tr("会计专用", "Accounting"),
-                                        tr("日期", "Date"),
-                                        tr("时间", "Time"),
-                                        tr("百分比", "Percentage"),
-                                        tr("分数", "Fraction"),
-                                        tr("科学记数", "Scientific"),
-                                        tr("文本", "Text"),
-                                        tr("特殊", "Special"),
-                                        tr("自定义", "Custom"),
-                                    ];
-                                    for (idx, name) in cats.iter().enumerate() {
-                                        let sel = !format_mixed && self.dialogs.format.fmt_num_cat == idx as u8;
-                                        if fmt_nav_row(ui, 122.0, 24.0, sel, name).clicked() {
-                                            self.dialogs.format.fmt_num_cat = idx as u8;
-                                            let next_fmt = category_code_sample(
-                                                self.dialogs.format.fmt_num_cat,
-                                                self.dialogs.format.fmt_num_dec,
-                                                self.dialogs.format.fmt_num_sep,
-                                                self.dialogs.format.fmt_num_neg,
-                                                self.dialogs.format.fmt_num_zero,
-                                                self.dialogs.format.fmt_num_pct_style,
-                                                self.dialogs.format.fmt_num_sci_eng,
-                                                self.dialogs.format.fmt_num_special_group,
-                                                self.dialogs.format.fmt_num_sym,
-                                                self.dialogs.format.fmt_num_cur_mode,
-                                                &self.dialogs.format.fmt_state.format,
-                                            );
-                                            self.dialogs.format.fmt_state.format = next_fmt;
-                                            self.dialogs.format.fmt_touched.format = true;
+                            let left_bottom = ui
+                                .vertical(|ui| {
+                                    ui.set_width(130.0);
+                                    ui.label(
+                                        egui::RichText::new(tr("分类", "Category"))
+                                            .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_SMALL))
+                                            .color(pal.text_weak),
+                                    );
+                                    ui.add_space(3.0);
+                                    fmt_list_frame(pal).show(ui, |ui| {
+                                        ui.set_width(122.0);
+                                        ui.spacing_mut().item_spacing.y = 1.5;
+                                        let cats = [
+                                            tr("常规", "General"),
+                                            tr("数值", "Number"),
+                                            tr("货币", "Currency"),
+                                            tr("会计专用", "Accounting"),
+                                            tr("日期", "Date"),
+                                            tr("时间", "Time"),
+                                            tr("百分比", "Percentage"),
+                                            tr("分数", "Fraction"),
+                                            tr("科学记数", "Scientific"),
+                                            tr("文本", "Text"),
+                                            tr("特殊", "Special"),
+                                            tr("自定义", "Custom"),
+                                        ];
+                                        for (idx, name) in cats.iter().enumerate() {
+                                            let sel = !format_mixed && self.dialogs.format.fmt_num_cat == idx as u8;
+                                            if fmt_nav_row(ui, 122.0, 24.0, sel, name).clicked() {
+                                                self.dialogs.format.fmt_num_cat = idx as u8;
+                                                let next_fmt = category_code_sample(
+                                                    self.dialogs.format.fmt_num_cat,
+                                                    self.dialogs.format.fmt_num_dec,
+                                                    self.dialogs.format.fmt_num_sep,
+                                                    self.dialogs.format.fmt_num_neg,
+                                                    self.dialogs.format.fmt_num_zero,
+                                                    self.dialogs.format.fmt_num_pct_style,
+                                                    self.dialogs.format.fmt_num_sci_eng,
+                                                    self.dialogs.format.fmt_num_special_group,
+                                                    self.dialogs.format.fmt_num_sym,
+                                                    self.dialogs.format.fmt_num_cur_mode,
+                                                    &self.dialogs.format.fmt_state.format,
+                                                );
+                                                self.dialogs.format.fmt_state.format = next_fmt;
+                                                self.dialogs.format.fmt_touched.format = true;
+                                            }
                                         }
-                                    }
-                                });
-                            });
+                                    });
+                                })
+                                .response
+                                .rect
+                                .bottom();
 
                             // 右栏：实时着色示例卡片 + 动态参数选项
                             ui.vertical(|ui| {
@@ -2199,18 +2203,17 @@ impl SheetApp {
                                             );
                                             if used_fallback {
                                                 ui.label(
-                                                    egui::RichText::new(tr("（示例值）", "(Sample value)"))
+                                                    egui::RichText::new(tr("（模拟值）", "(Preview value)"))
                                                         .size(ui_kit::T_SMALL)
                                                         .color(pal.text_muted),
                                                 );
                                             }
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 if self.dialogs.format.fmt_num_cat != 11
-                                                    && fmt_chip(
+                                                    && ui_kit::dialog_chip_chevron(
                                                         ui,
                                                         false,
-                                                        tr("自定义微调 →", "Edit Code →"),
-                                                        false,
+                                                        tr("自定义微调", "Edit Code"),
                                                         22.0,
                                                         tr(
                                                             "跳转到「自定义」编辑格式代码",
@@ -2226,24 +2229,29 @@ impl SheetApp {
                                                 } else {
                                                     self.dialogs.format.fmt_state.format.as_str()
                                                 };
-                                                egui::Frame::NONE
-                                                    .fill(pal.card_bg)
-                                                    .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                                    .corner_radius(4.0)
-                                                    .inner_margin(egui::Margin::symmetric(6, 2))
-                                                    .show(ui, |ui| {
-                                                        ui.set_max_width(180.0);
+                                                // 格式代码只读展示：去掉按钮壳，用「格式代码」标签 + 等宽小字避免误判为按钮
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(190.0, 22.0),
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
                                                         ui.add(
                                                             egui::Label::new(
                                                                 egui::RichText::new(code_badge)
                                                                     .monospace()
-                                                                    .size(11.0)
+                                                                    .size(ui_kit::T_SMALL)
                                                                     .color(pal.text_weak),
                                                             )
                                                             .truncate(),
                                                         )
                                                         .on_hover_text(code_badge);
-                                                    });
+                                                        ui.label(
+                                                            egui::RichText::new(tr("格式代码", "Code"))
+                                                                .size(ui_kit::T_SMALL)
+                                                                .color(pal.text_muted),
+                                                        );
+                                                    },
+                                                );
                                             });
                                         });
                                         ui.add_space(4.0);
@@ -2274,10 +2282,12 @@ impl SheetApp {
                                 match self.dialogs.format.fmt_num_cat {
                                     0 | 9 => {
                                         let is_text = self.dialogs.format.fmt_num_cat == 9;
+                                        let target_inner_h = (left_bottom - ui.cursor().top() - 20.0).max(120.0);
                                         let info_resp = fmt_card_frame(pal)
                                             .inner_margin(egui::Margin { left: 16, right: 12, top: 10, bottom: 10 })
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
+                                                ui.set_min_height(target_inner_h);
                                                 fmt_section_title(ui, tr("格式说明", "Format Details"));
                                                 ui.add_space(4.0);
                                                 let lead = if is_text {
@@ -2315,8 +2325,8 @@ impl SheetApp {
                                                             "• Numbers and dates align right by default; text aligns left.",
                                                         ),
                                                         tr(
-                                                            "• 列宽不足或超过 11 位有效数字时，自动按科学记数或四舍五入展示。",
-                                                            "• Automatically switches to scientific notation or rounds when exceeding column width.",
+                                                            "• 超过 11 位有效数字或列宽不足时，自动四舍五入或改用科学记数显示。",
+                                                            "• Rounds or switches to scientific notation when exceeding 11 significant digits or column width.",
                                                         ),
                                                     ]
                                                 };

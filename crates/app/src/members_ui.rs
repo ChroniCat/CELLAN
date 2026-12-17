@@ -385,7 +385,8 @@ pub(crate) fn show(
         436.0_f32
     };
     ui_kit::window(ctx, win_title, dlg_w)
-        .block_background(false)
+        // 未连接前作为标准模态（压暗背景），连接协作后改为非模态浮窗以便对照表格与跳转定位成员
+        .block_background(!state.connected)
         .open(&mut open)
         .default_width(dlg_w)
         .show(ctx, |ui| {
@@ -509,8 +510,8 @@ pub(crate) fn show(
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             let (drect, _) =
-                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                            ui.painter().circle_filled(drect.center(), 4.2, pal.accent);
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            ui_icons::draw_mono(ui.painter(), drect, ui_icons::Icon::Share, pal.accent);
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(tr(
@@ -593,20 +594,25 @@ pub(crate) fn show(
                     .size(11.0)
                     .color(pal.text_weak),
                 );
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
-                        do_close = true;
-                    }
-                    if ui_kit::secondary_button(ui, tr("新建窗口", "New Window"))
-                        .on_hover_text(tr(
-                            "打开独立 CELLAN 窗口，方便双窗并排对照",
-                            "Open an independent CELLAN window for side-by-side work",
-                        ))
-                        .clicked()
-                    {
-                        do_new_window = true;
-                    }
-                });
+                ui_kit::footer_split(
+                    ui,
+                    |ui| {
+                        if ui_kit::secondary_button(ui, tr("新建窗口", "New Window"))
+                            .on_hover_text(tr(
+                                "打开独立 CELLAN 窗口，方便双窗并排对照",
+                                "Open an independent CELLAN window for side-by-side work",
+                            ))
+                            .clicked()
+                        {
+                            do_new_window = true;
+                        }
+                    },
+                    |ui| {
+                        if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
+                            do_close = true;
+                        }
+                    },
+                );
             } else if !state.connected {
                 // 1. 主推卡片：仅共享当前这一个表格（不共享文件夹）
                 egui::Frame::NONE
@@ -633,8 +639,13 @@ pub(crate) fn show(
                                 |ui| {
                                     ui.set_max_width(left_w);
                                     let (drect, _) =
-                                        ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                                    ui.painter().circle_filled(drect.center(), 4.2, pal.accent);
+                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    ui_icons::draw_mono(
+                                        ui.painter(),
+                                        drect,
+                                        ui_icons::Icon::Share,
+                                        pal.accent,
+                                    );
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(tr(
@@ -867,20 +878,25 @@ pub(crate) fn show(
                         }
                     }
                 }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
-                        do_close = true;
-                    }
-                    if ui_kit::secondary_button(ui, tr("新建窗口", "New Window"))
-                        .on_hover_text(tr(
-                            "打开独立 CELLAN 窗口，方便双窗并排对照",
-                            "Open an independent CELLAN window for side-by-side work",
-                        ))
-                        .clicked()
-                    {
-                        do_new_window = true;
-                    }
-                });
+                ui_kit::footer_split(
+                    ui,
+                    |ui| {
+                        if ui_kit::secondary_button(ui, tr("新建窗口", "New Window"))
+                            .on_hover_text(tr(
+                                "打开独立 CELLAN 窗口，方便双窗并排对照",
+                                "Open an independent CELLAN window for side-by-side work",
+                            ))
+                            .clicked()
+                        {
+                            do_new_window = true;
+                        }
+                    },
+                    |ui| {
+                        if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
+                            do_close = true;
+                        }
+                    },
+                );
             } else {
                 // 已连接 / 正在共享状态卡片
                 let (bg_col, bd_col, dot_col, headline, subtitle) = if state.hosting {
@@ -1869,5 +1885,86 @@ mod tests {
         assert!(guest_joined.contains("新建窗口"), "协作面板应提供新建窗口入口:\n{guest_joined}");
         assert!(!guest_joined.contains("房主"), "不应残留房主:\n{guest_joined}");
         assert!(!guest_joined.contains("实时协同"), "不应残留实时协同:\n{guest_joined}");
+    }
+
+    #[test]
+    fn members_dialog_blocks_background_only_when_disconnected() {
+        let _env = crate::test_env::TestEnv::new("members-modal-backdrop");
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut open = true;
+        let mut join_addr = String::new();
+        let mut join_password = String::new();
+        let mut room_password = String::new();
+        let mut auto_share = false;
+
+        // Disconnected share dialog must block & dim background like other modals
+        let mut blocking_idle = false;
+        let _ = ctx.run(raw.clone(), |ctx| {
+            ui_kit::reset_dialog_blocking(ctx);
+            let _ = show(
+                ctx,
+                &mut MembersWindowCtx {
+                    open: &mut open,
+                    my_name: "张会计".into(),
+                    join_addr: &mut join_addr,
+                    join_password: &mut join_password,
+                    room_password: &mut room_password,
+                    auto_share: &mut auto_share,
+                    has_file_path: true,
+                    hosting: false,
+                    connected: false,
+                    show_home_join_card: false,
+                    home_joining: false,
+                    marked: false,
+                    auto_net: false,
+                    host_addr: None,
+                    share_secret: String::new(),
+                    current_doc_name: "预算.xlsx".into(),
+                    remote_doc_name: String::new(),
+                    join_err: String::new(),
+                    protocol_notice: None,
+                    peers: Vec::new(),
+                },
+            );
+            blocking_idle = ui_kit::is_dialog_blocking(ctx);
+        });
+        assert!(blocking_idle, "disconnected share dialog must dim/block background");
+
+        // Connected collaboration panel must stay non-modal so user can edit cells & jump to peers
+        let mut blocking_live = true;
+        let _ = ctx.run(raw, |ctx| {
+            ui_kit::reset_dialog_blocking(ctx);
+            let _ = show(
+                ctx,
+                &mut MembersWindowCtx {
+                    open: &mut open,
+                    my_name: "张会计".into(),
+                    join_addr: &mut join_addr,
+                    join_password: &mut join_password,
+                    room_password: &mut room_password,
+                    auto_share: &mut auto_share,
+                    has_file_path: true,
+                    hosting: true,
+                    connected: true,
+                    show_home_join_card: false,
+                    home_joining: false,
+                    marked: false,
+                    auto_net: false,
+                    host_addr: Some("192.168.1.10:7878".into()),
+                    share_secret: "pw".into(),
+                    current_doc_name: "预算.xlsx".into(),
+                    remote_doc_name: String::new(),
+                    join_err: String::new(),
+                    protocol_notice: None,
+                    peers: Vec::new(),
+                },
+            );
+            blocking_live = ui_kit::is_dialog_blocking(ctx);
+        });
+        assert!(!blocking_live, "connected collaboration dialog must remain non-modal");
     }
 }

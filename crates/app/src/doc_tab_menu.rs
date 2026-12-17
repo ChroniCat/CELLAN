@@ -334,7 +334,10 @@ pub(crate) fn build_doc_tab_menu_rows(snap: &DocTabMenuSnapshot) -> Vec<DocTabMe
         )
         .with_enabled(!snap.loading),
         DocTabMenuRow::item(
-            p("导出对外干净副本 (.xlsx)…", "Export Clean Copy (.xlsx)…"),
+            p(
+                "导出对外副本（无审计记录）(.xlsx)…",
+                "Export Clean Copy (No Audit) (.xlsx)…",
+            ),
             Some(Icon::SaveAs),
             "",
             DocTabMenuAction::ExportCleanCopy,

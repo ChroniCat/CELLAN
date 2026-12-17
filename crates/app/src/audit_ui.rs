@@ -4388,7 +4388,7 @@ impl SheetApp {
                     }
                 }
                 if self.wb.audit.log.is_some()
-                    && ui_kit::secondary_button(ui, "导出对外干净副本 (.xlsx)…").clicked()
+                    && ui_kit::secondary_button(ui, "导出对外副本（无审计记录）(.xlsx)…").clicked()
                 {
                     *close = true;
                     self.export_clean_copy_dialog();
@@ -4441,7 +4441,7 @@ impl SheetApp {
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if !is_guest && ui_kit::secondary_button(ui, "开启编辑审计").clicked() {
+                if !is_guest && ui_kit::primary_button(ui, "开启编辑审计").clicked() {
                     self.opt_in_audit_for_current_workbook(false);
                 }
                 if !is_guest && ui_kit::secondary_button(ui, "开启严格防篡改").clicked() {

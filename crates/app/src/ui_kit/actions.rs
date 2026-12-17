@@ -126,7 +126,13 @@ fn action(
                 } else {
                     pal.page_bg
                 };
-                button = button.fill(fill).stroke(outline(pal.card_border));
+                // `add_enabled_ui(false, ...)` 会将按钮整体透明衰减，略微加深禁用边框避免描边几乎消失。
+                let border = if pal.theme == crate::theme::AppTheme::HighContrast {
+                    pal.card_border
+                } else {
+                    lerp_color(pal.card_border, pal.text_weak, 0.45)
+                };
+                button = button.fill(fill).stroke(outline(border));
             }
             ui.add(button)
         })

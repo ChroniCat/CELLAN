@@ -2946,67 +2946,60 @@ pub(crate) fn show_cf_manager(
         if total_rules == 0 {
             ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(tr(
-                        "当前工作表暂无条件格式规则。",
-                        "No conditional formatting rules on this worksheet yet.",
-                    ))
-                    .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY))
-                    .color(pal.text),
-                );
-                ui.add_space(3.0);
-                ui.label(
-                    egui::RichText::new(tr(
-                        "点击左上角「新建规则」创建高亮、数据条、色阶、图标集或自定义公式规则。",
-                        "Click New Rule above to add highlight, data bar, color scale, icon set, or formula rules.",
-                    ))
-                    .size(ui_kit::T_SMALL)
-                    .color(pal.text_weak),
-                );
-                ui.add_space(6.0);
+                if ui_kit::state_view_with_action(
+                    ui,
+                    ui_kit::StateKind::Empty,
+                    crate::ui_icons::Icon::Cf,
+                    tr("当前工作表暂无条件格式规则", "No Conditional Formatting Rules"),
+                    tr(
+                        "创建高亮、数据条、色阶、图标集或自定义公式规则，自动标记关键数据。",
+                        "Add highlight, data bar, color scale, icon set, or formula rules to highlight key data.",
+                    ),
+                    Some(tr("+ 新建规则", "+ New Rule")),
+                ) {
+                    want_new = true;
+                }
             });
         } else if visible_groups.is_empty() {
             ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.add_space(4.0);
                 if !ui_st.search.trim().is_empty() {
-                    ui.label(
-                        egui::RichText::new(if en {
-                            format!("No rules match \"{}\".", ui_st.search.trim())
-                        } else {
-                            format!("没有匹配「{}」的条件格式规则。", ui_st.search.trim())
-                        })
-                        .color(pal.text_weak),
-                    );
-                    ui.add_space(4.0);
-                    if ui_kit::compact_button(ui, tr("清除筛选条件", "Clear Filter")).clicked() {
+                    let detail = if en {
+                        format!("No rules match \"{}\".", ui_st.search.trim())
+                    } else {
+                        format!("没有匹配「{}」的条件格式规则。", ui_st.search.trim())
+                    };
+                    if ui_kit::state_view_with_action(
+                        ui,
+                        ui_kit::StateKind::Empty,
+                        crate::ui_icons::Icon::Find,
+                        tr("未找到匹配的规则", "No Matching Rules"),
+                        &detail,
+                        Some(tr("清除筛选条件", "Clear Filter")),
+                    ) {
                         ui_st.search.clear();
                     }
                 } else {
-                    ui.label(
-                        egui::RichText::new(if en {
-                            format!(
-                                "No conditional formatting rules intersect the current selection ({sel_sqref_text}). This worksheet has {total_rules} rule(s)."
-                            )
-                        } else {
-                            format!(
-                                "当前选定区域（{sel_sqref_text}）没有命中的条件格式规则。当前工作表共有 {total_rules} 条规则。"
-                            )
-                        })
-                        .color(pal.text_weak),
-                    );
-                    ui.add_space(4.0);
-                    if ui_kit::compact_button(
+                    let detail = if en {
+                        format!(
+                            "No rules intersect the current selection ({sel_sqref_text}). This worksheet has {total_rules} rule(s)."
+                        )
+                    } else {
+                        format!(
+                            "当前选定区域（{sel_sqref_text}）没有命中的规则，当前工作表共有 {total_rules} 条规则。"
+                        )
+                    };
+                    if ui_kit::state_view_with_action(
                         ui,
-                        tr("查看当前工作表全部规则", "Show All Rules on This Worksheet"),
-                    )
-                    .clicked()
-                    {
+                        ui_kit::StateKind::Empty,
+                        crate::ui_icons::Icon::Cf,
+                        tr("当前选区无条件格式规则", "No Rules in Current Selection"),
+                        &detail,
+                        Some(tr("查看当前工作表全部规则", "Show All Rules on This Worksheet")),
+                    ) {
                         ui_st.scope = CfMgrScope::CurrentSheet;
                     }
                 }
-                ui.add_space(4.0);
             });
         } else {
             let screen_h = ui.ctx().screen_rect().height();
@@ -3249,7 +3242,7 @@ pub(crate) fn show_cf_manager(
                                                                 ui.add(
                                                                     egui::Label::new(
                                                                         egui::RichText::new(sub)
-                                                                            .size(10.0)
+                                                                            .size(ui_kit::T_SMALL)
                                                                             .color(pal.text_weak),
                                                                     )
                                                                     .wrap(),
@@ -3453,7 +3446,7 @@ pub(crate) fn show_cf_manager(
                                                                 ui.add(
                                                                     egui::Label::new(
                                                                         egui::RichText::new(sub)
-                                                                            .size(10.0)
+                                                                            .size(ui_kit::T_SMALL)
                                                                             .color(pal.text_weak),
                                                                     )
                                                                     .wrap(),

@@ -1028,19 +1028,31 @@ mod sheet_tab_tests {
                         && r.rect.width() >= 14.0
                         && r.rect.height() <= 3.0
                         && r.rect.x_range().contains(t1.center().x)));
-                assert_eq!(has_active_bar, !is_hc, "活动工作表应带底部主题/自定义色指示条（非高对比）");
+                assert_eq!(
+                    has_active_bar,
+                    !is_hc || active_custom.is_some(),
+                    "活动工作表应带底部主题/自定义色指示条"
+                );
                 assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
                     if r.fill == pal.accent
                         && r.rect.width() >= 14.0
                         && r.rect.height() <= 3.0
-                        && r.rect.x_range().contains(t2.center().x))), "成组非活动工作表不应画活动底条");
+                        && r.rect.x_range().contains(t2.center().x))), "成组非活动工作表不应画主题活动底条");
+                // 非活动自定义表色改用底部色条而非 8×8 小圆点
+                let custom_two_col = Color32::from_rgb(230, 81, 0);
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                    if r.fill == custom_two_col
+                        && r.rect.width() >= 14.0
+                        && r.rect.height() <= 3.0
+                        && r.rect.x_range().contains(t2.center().x))), "自定义表色非活动标签应绘制底部色条");
                 for color in active_custom
                     .into_iter()
                     .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                    .chain(std::iter::once(Color32::from_rgb(230, 81, 0)))
+                    .chain(std::iter::once(custom_two_col))
                 {
-                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-                        if r.fill == color && r.rect.size() == Vec2::splat(8.0))));
+                    assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                        if r.fill == color && r.rect.size() == Vec2::splat(8.0))),
+                        "工作表标签不应再绘制前导 8×8 彩色方块");
                 }
             }
         }
@@ -2740,7 +2752,17 @@ impl SheetApp {
                         let r_pdf = row(ui, Icon::PdfExport, crate::i18n::pick("导出为 PDF…", "Export as PDF…"), "", false, false);
                         emit(&r_pdf, cur_i, FileMenuAction::ExportPdf);
                         cur_i += 1;
-                        let r_cl = row(ui, Icon::SaveAs, crate::i18n::pick("导出对外干净副本 (.xlsx)…", "Export Clean Copy (.xlsx)…"), "", false, false);
+                        let r_cl = row(
+                            ui,
+                            Icon::SaveAs,
+                            crate::i18n::pick(
+                                "导出对外副本（无审计记录）(.xlsx)…",
+                                "Export Clean Copy (No Audit) (.xlsx)…",
+                            ),
+                            "",
+                            false,
+                            false,
+                        );
                         emit(&r_cl, cur_i, FileMenuAction::ExportCleanCopy);
                         cur_i += 1;
 
@@ -3333,6 +3355,12 @@ impl SheetApp {
                     let home_hov = ui_kit::anim_hover(ctx, hresp.id.with("hov"), !home_active && hresp.hovered());
                     if home_active {
                         ui_kit::paint_chrome_tab_lifted(&painter, hb, 8.0, 8.0, 0.0, pal.page_bg, chrome_tab_stroke);
+                        // 与文档激活标签统一顶部 2px 强调色激活指示线
+                        painter.hline(
+                            (hb.left() + 10.0)..=(hb.right() - 10.0),
+                            hb.top() + 1.0,
+                            Stroke::new(2.0_f32, pal.accent),
+                        );
                     } else {
                         let hbg = if hresp.is_pointer_button_down_on() {
                             pal.pressed
@@ -4875,7 +4903,7 @@ impl SheetApp {
                 let mut sheet_tabs: Vec<_> = self.wb.sheets.iter().enumerate()
                     .filter(|(_, sheet)| !sheet.hidden)
                     .map(|(index, sheet)| {
-                        let extra = if sheet.tab_color.is_some() { 10.0 } else { 0.0 };
+                        let extra = 0.0;
                         SheetTabLayout {
                             index,
                             label: cached_tab_label(ui, sheet.identity, &sheet.name, index == self.sheet_idx, (label_limit - extra).max(1.0)),

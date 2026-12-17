@@ -735,12 +735,11 @@ pub fn card_outline(painter: &egui::Painter, rect: Rect, r: f32, bg: Color32, bo
     );
 }
 
-/// 界面字号只留四档。10.5 / 12.5 / 13.5 这类半像素字号会把中文糊成一层灰，
-/// 同一屏里字号档位越多，越像「随手拼出来的页面」。
-pub const T_TITLE: f32 = 20.0;
-pub const T_H2: f32 = 14.0;
-pub const T_BODY: f32 = 12.0;
-pub const T_SMALL: f32 = 11.0;
+/// 界面字号统一源自 [`crate::tokens::text`]（单一真源），避免半像素字号导致中文发虚。
+pub const T_TITLE: f32 = crate::tokens::text::DISPLAY;
+pub const T_H2: f32 = crate::tokens::text::H2;
+pub const T_BODY: f32 = crate::tokens::text::BODY;
+pub const T_SMALL: f32 = crate::tokens::text::SMALL;
 
 static UI_FONTS_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -2059,7 +2058,7 @@ pub fn top_bar_action_pill(
                 lerp_color(border_idle, pal.accent.gamma_multiply(0.38), selected)
             };
             let label = if active { pal.brand_ink() } else { pal.text };
-            let icon = if active || matches!(style, TopBarPillStyle::AiBrand { .. }) {
+            let icon = if active {
                 pal.brand_ink()
             } else {
                 lerp_color(pal.text_weak, pal.text, hov_t)
@@ -2076,7 +2075,12 @@ pub fn top_bar_action_pill(
             };
             let stroke = lerp_color(border_idle, pal.accent_border(), active);
             let text = lerp_color(pal.text, pal.accent, active);
-            (fill, stroke, text, pal.accent, pal.text_weak)
+            let icon = if matches!(style, TopBarPillStyle::ShareLive { .. }) || open {
+                pal.accent
+            } else {
+                lerp_color(lerp_color(pal.text_weak, pal.text, hov_t), pal.accent, active)
+            };
+            (fill, stroke, text, icon, pal.text_weak)
         }
         TopBarPillStyle::ShareAlert { open } => {
             let idle_bg = if is_hc {
@@ -3944,50 +3948,96 @@ pub fn state_view(
     title: &str,
     detail: &str,
 ) -> egui::Response {
+    state_view_inner(ui, kind, icon, title, detail, None).0
+}
+
+/// 带可选主操作按钮的统一空/状态视图：点击按钮时返回 `true`。
+pub fn state_view_with_action(
+    ui: &mut egui::Ui,
+    kind: StateKind,
+    icon: crate::ui_icons::Icon,
+    title: &str,
+    detail: &str,
+    action_label: Option<&str>,
+) -> bool {
+    state_view_inner(ui, kind, icon, title, detail, action_label).1
+}
+
+fn state_view_inner(
+    ui: &mut egui::Ui,
+    kind: StateKind,
+    icon: crate::ui_icons::Icon,
+    title: &str,
+    detail: &str,
+    action_label: Option<&str>,
+) -> (egui::Response, bool) {
     let pal = crate::theme::palette();
     let color = state_color(kind);
     let empty = kind == StateKind::Empty;
-    ui.vertical_centered(|ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let visible_h = ui.clip_rect().height().min(ui.available_height());
-        if visible_h < 108.0 {
-            let heading = ui.label(RichText::new(title)
-                .font(medium_in(ui.ctx(), crate::tokens::text::BODY))
-                .color(if empty { pal.text } else { color }));
-            if visible_h >= 48.0 && !detail.is_empty() {
-                ui.add_space(crate::tokens::space::XS);
-                ui.add(egui::Label::new(RichText::new(detail)
-                    .size(crate::tokens::text::SMALL).color(pal.text_weak)).wrap());
+    let mut clicked = false;
+    let resp = ui
+        .vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let visible_h = ui.clip_rect().height().min(ui.available_height());
+            if visible_h < 108.0 {
+                let heading = ui.label(
+                    RichText::new(title)
+                        .font(medium_in(ui.ctx(), crate::tokens::text::BODY))
+                        .color(if empty { pal.text } else { color }),
+                );
+                if visible_h >= 48.0 && !detail.is_empty() {
+                    ui.add_space(crate::tokens::space::XS);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(detail)
+                                .size(crate::tokens::text::SMALL)
+                                .color(pal.text_weak),
+                        )
+                        .wrap(),
+                    );
+                }
+                if let Some(btn_label) = action_label {
+                    ui.add_space(crate::tokens::space::M);
+                    if primary_button(ui, btn_label).clicked() {
+                        clicked = true;
+                    }
+                }
+                return if detail.is_empty() { heading } else { heading.on_hover_text(detail) };
             }
-            return if detail.is_empty() { heading } else { heading.on_hover_text(detail) };
-        }
-        ui.add_space(crate::tokens::space::XL);
-        let (rect, resp) = ui.allocate_exact_size(
-            Vec2::splat(crate::tokens::icon::XL),
-            Sense::hover(),
-        );
-        crate::ui_icons::draw_mono(ui.painter(), rect, icon, if empty { pal.accent } else { color });
-        ui.add_space(crate::tokens::space::L);
-        ui.label(
-            RichText::new(title)
-                .font(medium_in(ui.ctx(), crate::tokens::text::TITLE))
-                .color(if empty { pal.text } else { color }),
-        );
-        if !detail.is_empty() {
-            ui.add_space(crate::tokens::space::XS);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(detail)
-                        .size(crate::tokens::text::BODY)
-                        .color(pal.text_weak),
-                )
-                .wrap(),
+            ui.add_space(crate::tokens::space::XL);
+            let (rect, resp) = ui.allocate_exact_size(
+                Vec2::splat(crate::tokens::icon::XL),
+                Sense::hover(),
             );
-        }
-        ui.add_space(crate::tokens::space::XL);
-        resp
-    })
-    .inner
+            crate::ui_icons::draw_mono(ui.painter(), rect, icon, if empty { pal.accent } else { color });
+            ui.add_space(crate::tokens::space::L);
+            ui.label(
+                RichText::new(title)
+                    .font(medium_in(ui.ctx(), crate::tokens::text::TITLE))
+                    .color(if empty { pal.text } else { color }),
+            );
+            if !detail.is_empty() {
+                ui.add_space(crate::tokens::space::XS);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(detail)
+                            .size(crate::tokens::text::BODY)
+                            .color(pal.text_weak),
+                    )
+                    .wrap(),
+                );
+            }
+            if let Some(btn_label) = action_label {
+                ui.add_space(crate::tokens::space::M);
+                if primary_button(ui, btn_label).clicked() {
+                    clicked = true;
+                }
+            }
+            ui.add_space(crate::tokens::space::XL);
+            resp
+        })
+        .inner;
+    (resp, clicked)
 }
 
 /// Banners and transient notifications use the same symbols, including in high contrast.
@@ -4462,10 +4512,21 @@ pub fn paint_sheet_tab_face(
     } else {
         egui::CornerRadius::same(5)
     };
+    let custom_rgb = color.map(|[r, g, b]| Color32::from_rgb(r, g, b));
     let (base_fill, base_text) = if active {
         active_tab_colors(pal)
     } else if grouped {
         (pal.accent_tint, pal.accent_hover)
+    } else if let Some(tc) = custom_rgb.filter(|_| !is_hc) {
+        let idle_tint = lerp_color(
+            pal.title_bg,
+            tc,
+            if pal.theme.is_dark() { 0.16 } else { 0.11 },
+        );
+        (
+            lerp_color(idle_tint, pal.hover_on_page, hov_t * 0.65),
+            lerp_color(pal.text_weak, pal.text, 0.35 + hov_t * 0.45),
+        )
     } else {
         (
             lerp_color(Color32::TRANSPARENT, pal.hover_on_page, hov_t),
@@ -4501,6 +4562,8 @@ pub fn paint_sheet_tab_face(
     if fill != Color32::TRANSPARENT {
         painter.rect_filled(chip, chip_r, fill);
     }
+    let luma = |c: Color32| 0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b());
+    let surface_ref = if fill == Color32::TRANSPARENT { pal.title_bg } else { fill };
     if active && lift_t < 0.01 && !is_hc {
         // 左右与底部细框（顶部与网格无缝衔接）+ 底部主题绿/自定义表色指示条
         painter.line_segment(
@@ -4511,14 +4574,32 @@ pub fn paint_sheet_tab_face(
             [chip.right_top(), egui::pos2(chip.right(), chip.bottom() - 4.0)],
             Stroke::new(1.0_f32, pal.card_border),
         );
-        let accent_bar_col = color
-            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-            .unwrap_or(pal.accent);
+        let accent_bar_col = custom_rgb.unwrap_or(pal.accent);
         let bar = Rect::from_min_max(
             egui::pos2(chip.left() + 6.0, chip.bottom() - 2.5),
             egui::pos2(chip.right() - 6.0, chip.bottom()),
         );
-        painter.rect_filled(bar, 1.25, accent_bar_col);
+        let bar_stroke = if custom_rgb.is_some() && (luma(accent_bar_col) - luma(surface_ref)).abs() < 36.0 {
+            Stroke::new(0.75_f32, pal.text_weak.gamma_multiply(0.65))
+        } else {
+            Stroke::NONE
+        };
+        painter.rect(bar, 1.25, accent_bar_col, bar_stroke, egui::StrokeKind::Inside);
+    } else if let Some(tc) = custom_rgb.filter(|_| lift_t < 0.01) {
+        // Excel 风格：用底部色条替代前导彩色小圆点，避免多标签成排状态灯感
+        let bar_h = if active { 2.5 } else { 2.0 };
+        let bar = Rect::from_min_max(
+            egui::pos2(chip.left() + 6.0, chip.bottom() - bar_h),
+            egui::pos2(chip.right() - 6.0, chip.bottom()),
+        );
+        let bar_stroke = if is_hc {
+            Stroke::new(0.75_f32, if active { text_color } else { pal.text_weak })
+        } else if (luma(tc) - luma(surface_ref)).abs() < 36.0 {
+            Stroke::new(0.75_f32, pal.text_weak.gamma_multiply(0.65))
+        } else {
+            Stroke::NONE
+        };
+        painter.rect(bar, 1.0, tc, bar_stroke, egui::StrokeKind::Inside);
     }
     if lift_t > 0.05 {
         let border_col = lerp_color(pal.card_border, pal.accent, 0.35);
@@ -4529,16 +4610,8 @@ pub fn paint_sheet_tab_face(
     }
 
     let center_y = draw_rect.center().y;
-    let color_offset = if let Some([r, g, b]) = color {
-        let swatch = Rect::from_center_size(egui::pos2(draw_rect.left() + 10.0, center_y), Vec2::splat(8.0));
-        let edge = if active && is_hc { text_color } else { pal.text_weak };
-        painter.rect(swatch, 2.0, Color32::from_rgb(r, g, b), Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
-        5.0
-    } else {
-        0.0
-    };
     let text_pos = Align2::CENTER_CENTER
-        .anchor_size(egui::pos2(draw_rect.center().x + color_offset, center_y), galley.size())
+        .anchor_size(egui::pos2(draw_rect.center().x, center_y), galley.size())
         .min;
     painter.galley_with_override_text_color(text_pos, galley, text_color);
 }
@@ -4555,8 +4628,7 @@ pub fn sheet_tab_animated(
     ghost_source: bool,
     suppress_hover: bool,
 ) -> Response {
-    let extra = if color.is_some() { 10.0 } else { 0.0 };
-    let size = Vec2::new(galley.size().x + crate::tokens::size::SHEET_TAB_PAD + extra, crate::tokens::size::SHEET_TAB_H);
+    let size = Vec2::new(galley.size().x + crate::tokens::size::SHEET_TAB_PAD, crate::tokens::size::SHEET_TAB_H);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     a11y_role(&resp, name, egui::accesskit::Role::Tab, Some(active || grouped));
     let hov_t = anim_hover(
@@ -5691,14 +5763,26 @@ pub fn dialog_chip(
     height: f32,
     tip: &str,
 ) -> Response {
-    chip(ui, Some(active), active, label, mono, height, tip)
+    chip(ui, Some(active), active, label, mono, height, tip, false)
+}
+
+/// 带矢量右箭头的快捷跳转芯片（替代 `→` 文字箭头）。
+pub fn dialog_chip_chevron(
+    ui: &mut egui::Ui,
+    active: bool,
+    label: &str,
+    height: f32,
+    tip: &str,
+) -> Response {
+    chip(ui, None, active, label, false, height, tip, true)
 }
 
 /// A single command in a wrapping row. It has no persistent selected state.
 pub(crate) fn action_chip(ui: &mut egui::Ui, label: &str, accented: bool) -> Response {
-    chip(ui, None, accented, label, false, 21.0, "")
+    chip(ui, None, accented, label, false, 21.0, "", false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn chip(
     ui: &mut egui::Ui,
     toggled: Option<bool>,
@@ -5707,6 +5791,7 @@ fn chip(
     mono: bool,
     height: f32,
     tip: &str,
+    trailing_chevron: bool,
 ) -> Response {
     let pal = crate::theme::palette();
     let enabled = ui.is_enabled();
@@ -5720,7 +5805,7 @@ fn chip(
         FontId::proportional(T_BODY)
     };
     let pad_x = if toggled.is_none() {
-        6.0
+        if trailing_chevron { 8.0 } else { 6.0 }
     } else if mono {
         7.0
     } else if height <= 21.5 {
@@ -5728,12 +5813,13 @@ fn chip(
     } else {
         9.0
     };
-    let max_width = (ui.max_rect().width() - pad_x * 2.0).max(16.0);
+    let chevron_extra = if trailing_chevron { 10.0 } else { 0.0 };
+    let max_width = (ui.max_rect().width() - pad_x * 2.0 - chevron_extra).max(16.0);
     let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, Color32::PLACEHOLDER);
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_width);
     let galley = ui.painter().layout_job(job);
     let elided = galley.elided;
-    let w = (galley.size().x + pad_x * 2.0).max(if mono {
+    let w = (galley.size().x + pad_x * 2.0 + chevron_extra).max(if mono {
         26.0
     } else if height <= 21.5 {
         30.0
@@ -5783,10 +5869,27 @@ fn chip(
     } else {
         pal.text
     };
+    let text_center = if trailing_chevron {
+        egui::pos2(rect.center().x - chevron_extra * 0.5, rect.center().y)
+    } else {
+        rect.center()
+    };
     let pos = Align2::CENTER_CENTER
-        .anchor_size(rect.center(), galley.size())
+        .anchor_size(text_center, galley.size())
         .min;
     ui.painter().galley_with_override_text_color(pos, galley, ink);
+    if trailing_chevron {
+        let chevron_ink = if !enabled {
+            ink
+        } else {
+            lerp_color(pal.text_weak, ink, if active { 1.0 } else { hov_t })
+        };
+        caret_right(
+            ui,
+            egui::pos2(rect.right() - pad_x - 2.0, rect.center().y),
+            chevron_ink,
+        );
+    }
     focus_ring(ui, &resp, rect, 4.0);
     a11y_name(&resp, label, enabled, toggled);
     if !tip.is_empty() {
@@ -6845,19 +6948,19 @@ pub fn style_list_scrollbar(ui: &mut egui::Ui) {
             pal.accent,
         ),
         crate::theme::AppTheme::Dark => (
-            Color32::from_rgb(112, 122, 138),
-            Color32::from_rgb(148, 158, 174),
-            Color32::from_rgb(180, 190, 204),
+            Color32::from_rgb(124, 134, 150),
+            Color32::from_rgb(156, 166, 182),
+            Color32::from_rgb(186, 196, 210),
         ),
         crate::theme::AppTheme::EyeCare => (
-            Color32::from_rgb(152, 172, 156),
-            Color32::from_rgb(108, 132, 113),
-            Color32::from_rgb(78, 104, 84),
+            Color32::from_rgb(132, 154, 136),
+            Color32::from_rgb(98, 122, 104),
+            Color32::from_rgb(74, 98, 80),
         ),
         crate::theme::AppTheme::Light | crate::theme::AppTheme::System => (
-            Color32::from_rgb(168, 177, 190),
-            Color32::from_rgb(122, 133, 148),
-            Color32::from_rgb(92, 103, 118),
+            Color32::from_rgb(144, 154, 168),
+            Color32::from_rgb(112, 124, 140),
+            Color32::from_rgb(84, 96, 112),
         ),
     };
     ui.visuals_mut().widgets.inactive.bg_fill = thumb_idle;

@@ -4979,21 +4979,31 @@ impl SheetApp {
                     } else {
                         format!("当前工作表共有 {} 张图表", charts.len())
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_kit::primary_button(ui, pick("+ 新建智能图表", "+ Smart Chart")).clicked() {
-                            self.open_chart_create_wizard(None);
-                        }
-                    });
+                    if !charts.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui_kit::primary_button(ui, pick("+ 新建智能图表", "+ Smart Chart")).clicked() {
+                                self.open_chart_create_wizard(None);
+                            }
+                        });
+                    }
                 });
                 ui.separator();
-                if charts.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(pick(
-                        "当前工作表暂无图表，可点击右上角「+ 新建智能图表」创建。",
-                        "No charts on this worksheet yet. Click \"+ Smart Chart\" above to create one from your selection.",
-                    ));
-                }
                 let pal = crate::theme::palette();
+                if charts.is_empty() {
+                    if ui_kit::state_view_with_action(
+                        ui,
+                        ui_kit::StateKind::Empty,
+                        crate::ui_icons::Icon::Chart,
+                        pick("当前工作表暂无图表", "No Charts Yet"),
+                        pick(
+                            "选中数据区域后，点击下方按钮一键创建智能图表。",
+                            "Select a data range and click below to create a Smart Chart.",
+                        ),
+                        Some(pick("+ 新建智能图表", "+ Smart Chart")),
+                    ) {
+                        self.open_chart_create_wizard(None);
+                    }
+                } else {
                 ui_kit::dialog_list_frame(pal).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let base_widgets = ui.visuals().widgets.clone();
@@ -5114,6 +5124,7 @@ impl SheetApp {
                             }
                         });
                 });
+                }
             });
         if let Some((i, k)) = retype
             && self.mutate_chart_at(i, "切换图表类型", |ch| {
@@ -6182,6 +6193,89 @@ mod tests {
                 _ => false,
             }),
             "Waterfall subtotal chips must still render category labels with metadata-only sidebar snapshot"
+        );
+    }
+
+    #[test]
+    fn chart_manager_empty_state_omits_ghost_frame_and_opens_wizard() {
+        fn collect_shapes(
+            shapes: &[egui::epaint::Shape],
+            texts: &mut Vec<(String, Rect)>,
+            rects: &mut Vec<Rect>,
+        ) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(t) => {
+                        texts.push((t.galley.text().to_owned(), Rect::from_min_size(t.pos, t.galley.size())));
+                    }
+                    egui::epaint::Shape::Rect(r) if r.stroke.width > 0.0 => {
+                        rects.push(r.rect);
+                    }
+                    egui::epaint::Shape::Vec(v) => collect_shapes(v, texts, rects),
+                    _ => {}
+                }
+            }
+        }
+
+        let _env = crate::test_env::TestEnv::new("chart-mgr-empty-no-ghost");
+        crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        seed_sales_sheet(&mut app);
+        app.dialogs.collab_chart_app.chart_mgr = true;
+
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut last_out = None;
+        for _ in 0..2 {
+            last_out = Some(ctx.run(raw.clone(), |ctx| {
+                app.draw_modern_chart_manager(ctx);
+            }));
+        }
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for cs in &last_out.unwrap().shapes {
+            collect_shapes(std::slice::from_ref(&cs.shape), &mut texts, &mut rects);
+        }
+        assert!(
+            texts.iter().any(|(t, _)| t == "当前工作表暂无图表"),
+            "empty chart manager should render unified empty state title"
+        );
+        let create_btns: Vec<Rect> = texts
+            .iter()
+            .filter(|(t, _)| t == "+ 新建智能图表")
+            .map(|(_, r)| *r)
+            .collect();
+        assert_eq!(
+            create_btns.len(),
+            1,
+            "empty chart manager should render exactly one primary create button (no header duplicate)"
+        );
+        assert!(
+            !rects.iter().any(|r| r.width() >= 400.0 && r.height() <= 24.0),
+            "empty chart manager must not paint a collapsed ghost list frame: {rects:?}"
+        );
+
+        let click_pos = create_btns[0].center();
+        for pressed in [true, false] {
+            let mut click_raw = raw.clone();
+            click_raw.events = vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run(click_raw, |ctx| app.draw_modern_chart_manager(ctx));
+        }
+        assert!(
+            app.chart_studio.wizard.is_some(),
+            "clicking empty state CTA must open the smart chart wizard"
         );
     }
 }

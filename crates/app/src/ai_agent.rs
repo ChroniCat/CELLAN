@@ -5090,11 +5090,24 @@ impl SheetApp {
                                         row_r.min,
                                         Vec2::new(chip_w, 20.0),
                                     );
+                                    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+                                    let chip_bg = if is_hc {
+                                        pal.card_bg
+                                    } else if pal.theme.is_dark() {
+                                        pal.surface_subtle()
+                                    } else {
+                                        pal.accent_tint.gamma_multiply(0.55)
+                                    };
+                                    let chip_border = if is_hc || pal.theme.is_dark() {
+                                        pal.card_border
+                                    } else {
+                                        pal.accent_border()
+                                    };
                                     ui.painter().rect(
                                         chip_r,
                                         5.0,
-                                        pal.surface_subtle(),
-                                        Stroke::new(1.0_f32, pal.chrome_separator()),
+                                        chip_bg,
+                                        Stroke::new(1.0_f32, chip_border),
                                         egui::StrokeKind::Inside,
                                     );
                                     ui_icons::draw(
@@ -5322,6 +5335,56 @@ impl SheetApp {
                                         )).color(pal.text_weak).size(12.0));
                                     }
                                 } else if self.ai.messages.is_empty() {
+                                    // 留白较大时适度下沉欢迎区与推荐卡，靠近底部输入栏、消除中段空洞
+                                    if chat_rect.height() > 430.0 {
+                                        let push = ((chat_rect.height() - 410.0) * 0.45).clamp(0.0, 96.0);
+                                        ui.add_space(push);
+                                    }
+                                    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+                                    let brand_accent = if is_hc {
+                                        pal.accent
+                                    } else if pal.theme.is_dark() {
+                                        ui_kit::BRAND_AQUA_LIGHT
+                                    } else {
+                                        ui_kit::lerp_color(ui_kit::BRAND_AQUA, ui_kit::BRAND_MINT, 0.45)
+                                    };
+                                    let badge_bg = if is_hc {
+                                        pal.card_bg
+                                    } else if pal.theme.is_dark() {
+                                        ui_kit::lerp_color(pal.card_bg, brand_accent, 0.18)
+                                    } else {
+                                        ui_kit::lerp_color(pal.page_bg, brand_accent, 0.14)
+                                    };
+                                    let badge_bd = if is_hc {
+                                        pal.accent
+                                    } else {
+                                        ui_kit::lerp_color(pal.card_border, brand_accent, 0.42)
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let (br, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                                        ui.painter().rect(
+                                            br,
+                                            7.0,
+                                            badge_bg,
+                                            Stroke::new(1.0_f32, badge_bd),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui_icons::draw_mono(
+                                            ui.painter(),
+                                            Rect::from_center_size(br.center(), Vec2::splat(15.0)),
+                                            Icon::AiSparkle,
+                                            brand_accent,
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(crate::i18n::pick(
+                                                "今天想先做什么？",
+                                                "What would you like to do?",
+                                            ))
+                                            .font(ui_kit::ui_bold_in(ui.ctx(), crate::tokens::text::H1))
+                                            .color(pal.text),
+                                        );
+                                    });
                                     ui.add(egui::Label::new(
                                         egui::RichText::new(crate::i18n::pick(
                                             "可分析表格数据、编写公式与整理排版。选中单元格或拖入文件即可开始。",
@@ -7722,7 +7785,7 @@ fn ai_send_stop_btn(ui: &mut egui::Ui, busy: bool, enabled: bool) -> egui::Respo
         crate::i18n::pick("发送", "Send")
     };
     let font = ui_kit::medium_in(ui.ctx(), 12.0);
-    let size = Vec2::new(56.0, 26.0);
+    let size = Vec2::new(56.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hover_t = ui_kit::anim_bool(
         ui.ctx(),
@@ -7730,6 +7793,7 @@ fn ai_send_stop_btn(ui: &mut egui::Ui, busy: bool, enabled: bool) -> egui::Respo
         resp.hovered() && (busy || enabled),
         0.11,
     );
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
     let (bg, border, fg) = if busy {
         (
             ui_kit::lerp_color(pal.err_bg, pal.err_bg.lerp_to_gamma(pal.err_fg, 0.14), hover_t),
@@ -7743,8 +7807,21 @@ fn ai_send_stop_btn(ui: &mut egui::Ui, busy: bool, enabled: bool) -> egui::Respo
             ui_kit::lerp_color(pal.accent, pal.accent_hover, hover_t)
         };
         (base, Stroke::NONE, pal.on_accent())
+    } else if is_hc {
+        (
+            pal.page_bg,
+            Stroke::new(1.0_f32, pal.card_border),
+            ui_kit::disabled_color(pal),
+        )
     } else {
-        (pal.hover, Stroke::NONE, pal.text_muted)
+        (
+            ui_kit::lerp_color(pal.card_bg, pal.accent, if pal.theme.is_dark() { 0.22 } else { 0.14 }),
+            Stroke::new(
+                1.0_f32,
+                ui_kit::lerp_color(pal.card_border, pal.accent, if pal.theme.is_dark() { 0.28 } else { 0.22 }),
+            ),
+            ui_kit::lerp_color(pal.text_weak, pal.accent, if pal.theme.is_dark() { 0.55 } else { 0.58 }),
+        )
     };
     ui.painter()
         .rect(rect, 8.0, bg, border, egui::StrokeKind::Inside);
@@ -8071,12 +8148,6 @@ fn ai_execution_mode_pill(
             } else {
                 (pal.hover, None, pal.text)
             }
-        } else if is_turbo {
-            (
-                Color32::TRANSPARENT,
-                None,
-                ui_kit::lerp_color(pal.text_weak, pal.warn_fg, 0.55),
-            )
         } else {
             (Color32::TRANSPARENT, None, pal.text_weak)
         };
@@ -8103,10 +8174,17 @@ fn ai_execution_mode_pill(
         let text = ui.painter().layout_job(job);
         let start_x = seg_rect.center().x - (warning_w + text.size().x) * 0.5;
         if is_turbo {
+            let warn_ink = if is_active {
+                pal.err_fg
+            } else if seg_resp.hovered() {
+                pal.warn_fg
+            } else {
+                pal.text_weak
+            };
             paint_tiny_warn_triangle(
                 ui.painter(),
                 egui::pos2(start_x + 4.5, seg_rect.center().y),
-                if is_active { pal.err_fg } else { pal.warn_fg },
+                warn_ink,
             );
         }
         let pos = egui::pos2(start_x + warning_w, seg_rect.center().y - text.size().y * 0.5);

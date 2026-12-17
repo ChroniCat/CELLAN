@@ -1162,15 +1162,24 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                 pal.text,
             );
             ui.add_space(4.0);
+            #[derive(Clone, Copy)]
+            enum ShortcutSpec<'a> {
+                Single(&'a str),
+                Pair(&'a str, &'a str),
+                KeyPlusText(&'a str, &'a str),
+            }
             let pairs = [
-                (tr("保存 / 另存为", "Save / Save As"), "Ctrl+S / F12"),
-                (tr("复制 / 粘贴", "Copy / Paste"), "Ctrl+C / Ctrl+V"),
-                (tr("撤销 / 重做", "Undo / Redo"), "Ctrl+Z / Ctrl+Y"),
-                (tr("加粗 / 斜体", "Bold / Italic"), "Ctrl+B / Ctrl+I"),
-                (tr("单元格格式", "Format Cells"), "Ctrl+1"),
-                (tr("查找与替换", "Find & Replace"), "Ctrl+F"),
-                (tr("功能区提示", "Ribbon KeyTips"), "Alt"),
-                (tr("视图缩放", "Zoom"), tr("Ctrl+滚轮", "Ctrl+Wheel")),
+                (tr("保存 / 另存为", "Save / Save As"), ShortcutSpec::Pair("Ctrl+S", "F12")),
+                (tr("复制 / 粘贴", "Copy / Paste"), ShortcutSpec::Pair("Ctrl+C", "Ctrl+V")),
+                (tr("撤销 / 重做", "Undo / Redo"), ShortcutSpec::Pair("Ctrl+Z", "Ctrl+Y")),
+                (tr("加粗 / 斜体", "Bold / Italic"), ShortcutSpec::Pair("Ctrl+B", "Ctrl+I")),
+                (tr("单元格格式", "Format Cells"), ShortcutSpec::Single("Ctrl+1")),
+                (tr("查找与替换", "Find & Replace"), ShortcutSpec::Single("Ctrl+F")),
+                (tr("功能区提示", "Ribbon KeyTips"), ShortcutSpec::Single("Alt")),
+                (
+                    tr("视图缩放", "Zoom"),
+                    ShortcutSpec::KeyPlusText("Ctrl", tr("+ 滚轮", "+ Wheel")),
+                ),
             ];
             let cols = if w >= 440.0 { 2 } else { 1 };
             let row_count = pairs.len().div_ceil(cols);
@@ -1188,8 +1197,9 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                 egui::StrokeKind::Inside,
             );
             let inner_w = (box_r.width() - pad_x * 2.0).max(120.0);
-            let col_gap = if cols == 2 { 28.0 } else { 0.0 };
+            let col_gap = if cols == 2 { 24.0 } else { 0.0 };
             let col_w = (inner_w - col_gap * (cols - 1) as f32) / cols as f32;
+            let key_col_w = 114.0_f32.min(col_w * 0.56);
             if cols == 2 {
                 let mid_x = box_r.left() + pad_x + col_w + col_gap * 0.5;
                 rp.line_segment(
@@ -1200,6 +1210,13 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                     Stroke::new(1.0_f32, pal.chrome_separator()),
                 );
             }
+            let cap_width = |label: &str| -> f32 {
+                (rp.layout_no_wrap(label.to_string(), FontId::monospace(11.0), Color32::PLACEHOLDER)
+                    .size()
+                    .x
+                    + 12.0)
+                    .max(28.0)
+            };
             for (ri, row_pair) in pairs.chunks(cols).enumerate() {
                 let row_top = box_r.top() + pad_y + ri as f32 * row_h;
                 if ri > 0 {
@@ -1211,7 +1228,7 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                         Stroke::new(1.0_f32, pal.chrome_separator()),
                     );
                 }
-                for (ci, (desc, key)) in row_pair.iter().enumerate() {
+                for (ci, (desc, spec)) in row_pair.iter().enumerate() {
                     let cell = Rect::from_min_size(
                         egui::pos2(box_r.left() + pad_x + ci as f32 * (col_w + col_gap), row_top),
                         Vec2::new(col_w, row_h),
@@ -1223,18 +1240,48 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                         FontId::proportional(12.0),
                         pal.text,
                     );
-                    let kf = FontId::monospace(11.0);
-                    let kw = (rp
-                        .layout_no_wrap((*key).to_string(), kf, Color32::PLACEHOLDER)
-                        .size()
-                        .x
-                        + 16.0)
-                        .max(48.0);
-                    let kb = Rect::from_min_size(
-                        egui::pos2(cell.right() - kw, cell.center().y - 10.0),
-                        Vec2::new(kw, 20.0),
-                    );
-                    ui_kit::paint_keycap(rp, kb, key, pal, false);
+                    // 键帽列定宽左齐，确保多行快捷键左边缘齐整；双快捷键拆成独立键帽，非键盘动作不套键帽壳
+                    let mut x = cell.right() - key_col_w;
+                    let cy = cell.center().y;
+                    match *spec {
+                        ShortcutSpec::Single(k) => {
+                            let kw = cap_width(k).min(key_col_w);
+                            let kb = Rect::from_min_size(egui::pos2(x, cy - 10.0), Vec2::new(kw, 20.0));
+                            ui_kit::paint_keycap(rp, kb, k, pal, false);
+                        }
+                        ShortcutSpec::Pair(k1, k2) => {
+                            let w1 = cap_width(k1);
+                            let w2 = cap_width(k2);
+                            let kb1 = Rect::from_min_size(egui::pos2(x, cy - 10.0), Vec2::new(w1, 20.0));
+                            ui_kit::paint_keycap(rp, kb1, k1, pal, false);
+                            x += w1;
+                            rp.text(
+                                egui::pos2(x + 5.0, cy),
+                                egui::Align2::CENTER_CENTER,
+                                "/",
+                                FontId::proportional(11.0),
+                                pal.text_weak,
+                            );
+                            x += 10.0;
+                            let kb2 = Rect::from_min_size(
+                                egui::pos2(x, cy - 10.0),
+                                Vec2::new(w2.min((cell.right() - x).max(24.0)), 20.0),
+                            );
+                            ui_kit::paint_keycap(rp, kb2, k2, pal, false);
+                        }
+                        ShortcutSpec::KeyPlusText(k, suffix) => {
+                            let w1 = cap_width(k);
+                            let kb = Rect::from_min_size(egui::pos2(x, cy - 10.0), Vec2::new(w1, 20.0));
+                            ui_kit::paint_keycap(rp, kb, k, pal, false);
+                            rp.text(
+                                egui::pos2(x + w1 + 5.0, cy),
+                                egui::Align2::LEFT_CENTER,
+                                suffix,
+                                FontId::proportional(11.0),
+                                pal.text_weak,
+                            );
+                        }
+                    }
                 }
             }
             ui.add_space(6.0);
@@ -2072,5 +2119,46 @@ mod tests {
         assert!(!joined.contains("回滚到上一版本"), "{joined}");
         assert!(!joined.contains("版本回滚备份"), "{joined}");
         assert!(!joined.contains("Roll Back"), "{joined}");
+    }
+
+    #[test]
+    fn about_window_splits_paired_keycaps_and_keeps_version_contract() {
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                    _ => {}
+                }
+            }
+        }
+
+        crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1024.0, 768.0))),
+            ..Default::default()
+        };
+        let mut about_open = true;
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(raw.clone(), |ctx| {
+                about_window(ctx, &mut about_open);
+            }));
+        }
+        let mut texts = Vec::new();
+        for cs in &out.unwrap().shapes {
+            collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
+        }
+        // Release admission version contract preserved
+        assert!(texts.iter().any(|t| t == &about_version_pill_text()), "{texts:?}");
+        assert!(texts.iter().any(|t| t == &about_version_detail_text()), "{texts:?}");
+        // Paired shortcuts split into individual keycaps and mouse wheel kept outside keycap
+        assert!(texts.iter().any(|t| t == "Ctrl+Z"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Ctrl+Y"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Ctrl+Z / Ctrl+Y"), "paired shortcuts must be split into separate keycaps");
+        assert!(texts.iter().any(|t| t == "Ctrl"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "+ 滚轮"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Ctrl+滚轮"), "mouse wheel action should not be wrapped inside one keycap");
     }
 }

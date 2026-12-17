@@ -1619,7 +1619,7 @@ impl SheetApp {
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.visuals_mut().widgets = orig_widgets;
-                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
                                     // 1. 打印机与硬件属性
                                     ui_kit::dialog_card_frame(pal).show(ui, |ui| {
@@ -2582,17 +2582,15 @@ impl SheetApp {
                                 "Show/hide page thumbnails sidebar",
                             ));
                         }
-                        if ui_kit::dialog_chip(
+                        if let Some(facing) = ui_kit::dialog_segmented_pills(
                             &mut left_ui,
-                            self.print_studio.facing_pages,
-                            tr("双页对开", "Facing Pages"),
-                            false,
-                            24.0,
-                            "",
-                        )
-                        .clicked()
-                        {
-                            self.print_studio.facing_pages = !self.print_studio.facing_pages;
+                            Some(self.print_studio.facing_pages),
+                            &[
+                                (false, tr("单页", "Single")),
+                                (true, tr("双页", "Facing")),
+                            ],
+                        ) {
+                            self.print_studio.facing_pages = facing;
                         }
                         if ui_kit::dialog_chip(
                             &mut left_ui,

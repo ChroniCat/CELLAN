@@ -227,19 +227,7 @@ pub(crate) fn populate_recent_cache_if_needed(host: &mut impl DocIoHost) {
                 .unwrap_or_default();
             let short_dir = path
                 .parent()
-                .map(|d| {
-                    let comps: Vec<String> = d
-                        .components()
-                        .filter(|c| !matches!(c, std::path::Component::RootDir))
-                        .map(|c| c.as_os_str().to_string_lossy().to_string())
-                        .collect();
-                    let n = comps.len();
-                    if n > 2 {
-                        format!("…/{}/{}", comps[n - 2], comps[n - 1])
-                    } else {
-                        d.display().to_string()
-                    }
-                })
+                .map(format_recent_short_dir)
                 .unwrap_or_default();
             paths_to_request.push(path.clone());
             HomeRecentEntry {
@@ -257,6 +245,60 @@ pub(crate) fn populate_recent_cache_if_needed(host: &mut impl DocIoHost) {
         host.request_recent_metadata(p);
     }
     *host.io_mut().1.recent_cache = Some(entries);
+}
+
+/// 将最近文件的父目录格式化为 Windows 原生反斜杠的中间省略路径，
+/// 保留盘符或 UNC 根并在悬停时由调用方展示完整路径（如 `D:\…\2026\Q1`、`\\nas\share\…\Q1`）。
+pub(crate) fn format_recent_short_dir(dir: &std::path::Path) -> String {
+    let raw = dir.to_string_lossy();
+    let cleaned = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    let normalized = cleaned.replace('/', r"\");
+    let path = std::path::Path::new(&normalized);
+    let mut prefix: Option<String> = None;
+    let mut has_root = false;
+    let mut normals: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                prefix = Some(p.as_os_str().to_string_lossy().into_owned());
+            }
+            std::path::Component::RootDir => {
+                has_root = true;
+            }
+            std::path::Component::Normal(s) => {
+                normals.push(s.to_string_lossy().into_owned());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => normals.push("..".to_string()),
+        }
+    }
+    let n = normals.len();
+    if let Some(pre) = prefix {
+        if n == 0 {
+            return if has_root && !pre.starts_with(r"\\") {
+                format!(r"{pre}\")
+            } else {
+                pre
+            };
+        }
+        if n <= 2 {
+            return format!(r"{pre}\{}", normals.join(r"\"));
+        }
+        return format!(r"{pre}\…\{}\{}", normals[n - 2], normals[n - 1]);
+    }
+    if n > 2 {
+        format!(r"…\{}\{}", normals[n - 2], normals[n - 1])
+    } else if has_root {
+        format!(r"\{}", normals.join(r"\"))
+    } else {
+        normals.join(r"\")
+    }
 }
 
 /// 从内置模板（0 = 空白工作簿）创建文档：若当前已有工作簿且非空，则自动挂起并开新标签，绝不覆盖用户已开文件。
@@ -2645,4 +2687,42 @@ pub(crate) fn confirm_discard(host: &mut impl DocIoHost, idx: usize, generation:
     c.workspace.confirm_close_target = Some((idx, generation));
     *c.status = format!("{title} 有未保存的改动，再点一次此标签的 × 确认丢弃");
     false
+}
+
+#[cfg(test)]
+mod short_dir_tests {
+    use super::format_recent_short_dir;
+    use std::path::Path;
+
+    #[test]
+    fn format_recent_short_dir_uses_native_backslash_and_middle_ellipsis() {
+        assert_eq!(
+            format_recent_short_dir(Path::new(r"D:\finance\dept\2026\Q1")),
+            r"D:\…\2026\Q1"
+        );
+        assert_eq!(
+            format_recent_short_dir(Path::new(r"\\?\D:\finance\dept\2026\Q1")),
+            r"D:\…\2026\Q1"
+        );
+        assert_eq!(
+            format_recent_short_dir(Path::new(r"\\nas\share\2025\2026\Q1")),
+            r"\\nas\share\…\2026\Q1"
+        );
+        assert_eq!(
+            format_recent_short_dir(Path::new(r"\\?\UNC\nas\share\2025\2026\Q1")),
+            r"\\nas\share\…\2026\Q1"
+        );
+        assert_eq!(
+            format_recent_short_dir(Path::new(r"D:\docs")),
+            r"D:\docs"
+        );
+        assert_eq!(
+            format_recent_short_dir(Path::new(r"D:\")),
+            r"D:\"
+        );
+        assert!(
+            !format_recent_short_dir(Path::new("D:/finance/dept/2026/Q1")).contains('/'),
+            "Windows recent directory display must use native backslash separators"
+        );
+    }
 }

@@ -42,6 +42,7 @@ pub(crate) struct HomeSession {
 
 pub(crate) struct HomePageCtx<'a> {
     pub(crate) has_open_workbook: bool,
+    pub(crate) active_doc_name: Option<&'a str>,
     pub(crate) modal_blocking_escape: bool,
     pub(crate) crash_draft_count: usize,
     pub(crate) sessions: &'a [HomeSession],
@@ -140,15 +141,22 @@ fn draw_home_page(
         pal.card_border,
     );
     let items = [
-        (crate::i18n::pick("主页", "Home"), 0usize),
+        (crate::i18n::pick("最近打开", "Recent"), 0usize),
         (crate::i18n::pick("AI 助手", "AI Assistant"), 3),
         (crate::i18n::pick("局域网协作", "LAN Collab"), 4),
         (crate::i18n::pick("模板库", "Templates"), 5),
         (crate::i18n::pick("备份中心", "Backup Center"), 6),
     ];
     // 为底部设置和版本预留空间。高缩放下还有「返回当前表格」时也不能重叠。
+    let show_doc_header = ctx.has_open_workbook && !mini_rail && rail.height() >= 420.0;
     let rows = if ctx.has_open_workbook { 6.0 } else { 5.0 };
-    let extra = if ctx.has_open_workbook { 18.0 } else { 0.0 };
+    let extra = if show_doc_header {
+        34.0
+    } else if ctx.has_open_workbook {
+        18.0
+    } else {
+        0.0
+    };
     let step = ((rail.height() - 116.0 - extra) / rows).clamp(31.0, 42.0);
     let mut y = rail.top() + 14.0;
     let is_hc = pal.theme == theme::AppTheme::HighContrast;
@@ -252,7 +260,7 @@ fn draw_home_page(
         y += step;
     }
     if ctx.has_open_workbook {
-        y += 6.0;
+        y += 8.0;
         p.line_segment(
             [
                 egui::pos2(rail.left() + 16.0, y),
@@ -260,46 +268,103 @@ fn draw_home_page(
             ],
             Stroke::new(1.0_f32, pal.chrome_separator()),
         );
-        y += 12.0;
+        if show_doc_header {
+            y += 14.0;
+            p.text(
+                egui::pos2(rail.left() + rail_pad + 10.0, y),
+                Align2::LEFT_CENTER,
+                crate::i18n::pick("当前文档", "Current Document"),
+                FontId::proportional(crate::tokens::text::SMALL),
+                pal.text_weak,
+            );
+            y += 12.0;
+        } else {
+            y += 10.0;
+        }
         let back_card = Rect::from_min_size(
             egui::pos2(rail.left() + rail_pad, y),
             Vec2::new(rail_w - rail_pad * 2.0, step - 4.0),
         );
         let rb = ui.interact(back_card, egui::Id::new("home_nav_return"), Sense::click());
         let rb_hov = ui_kit::anim_hover(ui.ctx(), rb.id.with("hov"), rb.hovered());
-        p.rect(
-            back_card,
-            8.0,
-            ui_kit::lerp_color(pal.card_bg, pal.accent_tint, rb_hov),
-            Stroke::new(1.0_f32, ui_kit::lerp_color(pal.card_border, pal.accent, rb_hov)),
-            egui::StrokeKind::Inside,
-        );
+        // 降级为次级轻量导航行：常态无白底卡片（避免与上方激活项竞争视觉焦点），hover 显示浅底
+        let back_bg = ui_kit::lerp_color(Color32::TRANSPARENT, rail_hover, rb_hov);
+        let back_border = if is_hc {
+            ui_kit::lerp_color(pal.card_border, pal.accent, rb_hov)
+        } else {
+            Color32::TRANSPARENT
+        };
+        if back_bg != Color32::TRANSPARENT || back_border != Color32::TRANSPARENT {
+            p.rect(
+                back_card,
+                8.0,
+                back_bg,
+                if back_border != Color32::TRANSPARENT {
+                    Stroke::new(1.0_f32, back_border)
+                } else {
+                    Stroke::NONE
+                },
+                egui::StrokeKind::Inside,
+            );
+        }
         if rb.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let ret_lbl = crate::i18n::pick("返回当前表格", "Back to Workbook");
+        let ret_lbl_owned: String;
+        let ret_lbl: &str = if let Some(name) = ctx.active_doc_name.filter(|s| !s.trim().is_empty()) {
+            ret_lbl_owned = if crate::i18n::is_en() {
+                format!("Back to {name}")
+            } else {
+                format!("返回 {name}")
+            };
+            &ret_lbl_owned
+        } else {
+            crate::i18n::pick("返回当前表格", "Back to Workbook")
+        };
         ui_kit::a11y_name(&rb, ret_lbl, true, None);
-        ui_icons::draw_mono(
-            &p,
-            Rect::from_center_size(
-                egui::pos2(
-                    if mini_rail {
-                        back_card.center().x
-                    } else {
-                        back_card.left() + 18.0
-                    },
-                    back_card.center().y,
-                ),
-                Vec2::splat(16.0),
-            ),
-            Icon::Sheet,
-            pal.accent,
+        let arrow_c = egui::pos2(
+            if mini_rail {
+                back_card.center().x
+            } else {
+                back_card.left() + 20.0
+            },
+            back_card.center().y,
+        );
+        let arrow_ink = if is_hc {
+            pal.accent
+        } else {
+            ui_kit::lerp_color(pal.text_weak, pal.accent, rb_hov)
+        };
+        let arrow_st = Stroke::new(1.6_f32, arrow_ink);
+        let tip = egui::pos2(arrow_c.x - 4.5, arrow_c.y);
+        p.add(egui::epaint::Shape::Path(egui::epaint::PathShape::line(
+            vec![
+                egui::pos2(arrow_c.x - 0.5, arrow_c.y - 3.8),
+                tip,
+                egui::pos2(arrow_c.x - 0.5, arrow_c.y + 3.8),
+            ],
+            arrow_st,
+        )));
+        p.line_segment(
+            [egui::pos2(tip.x + 0.8, arrow_c.y), egui::pos2(arrow_c.x + 4.8, arrow_c.y)],
+            arrow_st,
         );
         if mini_rail {
             rb.clone().on_hover_text(ret_lbl);
         } else {
-            paint_fitted_label(&p, Rect::from_min_max(back_card.min + Vec2::new(34.0, 0.0),
-                back_card.max - Vec2::new(4.0, 0.0)), ret_lbl, ui_kit::medium_in(ui.ctx(), 12.0), pal.accent);
+            let lbl_ink = if is_hc {
+                pal.text
+            } else {
+                ui_kit::lerp_color(pal.text, pal.accent, rb_hov)
+            };
+            paint_fitted_label(
+                &p,
+                Rect::from_min_max(back_card.min + Vec2::new(36.0, 0.0), back_card.max - Vec2::new(6.0, 0.0)),
+                ret_lbl,
+                FontId::proportional(crate::tokens::text::BODY),
+                lbl_ink,
+            );
+            rb.clone().on_hover_text(ret_lbl);
         }
         ui_kit::focus_ring(ui, &rb, back_card, 8.0);
         if rb.clicked() {
@@ -523,29 +588,25 @@ fn draw_home_files(
         header.left_center(),
         Align2::LEFT_CENTER,
         title,
-        ui_kit::ui_bold_in(ui.ctx(), if rect.width() < 420.0 { 18.0 } else { 21.0 }),
+        ui_kit::ui_bold_in(
+            ui.ctx(),
+            if rect.width() < 420.0 {
+                crate::tokens::text::H1
+            } else {
+                crate::tokens::text::DISPLAY
+            },
+        ),
         pal.text,
     );
     let mut action = None;
-    if empty {
-        let hint = pick("常用文件可以固定在列表顶部", "Pin frequently used files to keep them at the top");
-        if rect.width() >= if crate::i18n::is_en() { 400.0 } else { 288.0 } {
-            paint_fitted_label(
-                &p,
-                Rect::from_min_max(egui::pos2(caption.right() + 14.0, header.top()), header.max),
-                hint,
-                FontId::proportional(12.0),
-                pal.text_weak,
-            );
-        }
-    } else {
+    if !empty {
         let mut start = caption.right() + 12.0;
         if rect.width() >= 474.0 {
             let count = p.text(
                 egui::pos2(start, header.center().y),
                 Align2::LEFT_CENTER,
                 ctx.recent_entries.len().to_string(),
-                FontId::proportional(14.0),
+                FontId::proportional(crate::tokens::text::H2),
                 pal.text_weak,
             );
             start = count.right() + 12.0;
@@ -719,7 +780,14 @@ fn first_use(ui: &mut egui::Ui, rect: Rect, pal: theme::ThemePalette) -> Option<
         egui::pos2(x, y + 14.0),
         Align2::CENTER_CENTER,
         pick("开始使用", "Get Started"),
-        ui_kit::ui_bold_in(ui.ctx(), if illustrated { 23.0 } else { 19.0 }),
+        ui_kit::ui_bold_in(
+            ui.ctx(),
+            if illustrated {
+                crate::tokens::text::DISPLAY
+            } else {
+                crate::tokens::text::H1
+            },
+        ),
         pal.text,
     );
     let hint = if dragging {
@@ -772,9 +840,9 @@ fn paint_empty_sheet(p: &egui::Painter, center: egui::Pos2, pal: theme::ThemePal
             teal,
         );
     }
-    let pin = at(-3.0, 78.0);
-    p.circle_filled(pin, 18.0, pal.accent);
-    ui_icons::draw_mono(p, Rect::from_center_size(pin, Vec2::splat(19.0)), Icon::Pin, pal.on_accent());
+    let badge = at(-3.0, 78.0);
+    p.circle_filled(badge, 18.0, pal.accent);
+    ui_icons::draw_mono(p, Rect::from_center_size(badge, Vec2::splat(19.0)), Icon::Plus, pal.on_accent());
 }
 
 fn recent_toolbar(
@@ -907,6 +975,17 @@ fn recent_list(
         }
         body.min.y += 30.0;
     }
+    let group_headers = if has_pins && rect.height() >= 125.0 {
+        entries
+            .iter()
+            .enumerate()
+            .filter(|&(i, ent)| i == 0 || entries[i - 1].pinned != ent.pinned)
+            .count()
+    } else {
+        0
+    };
+    let natural_h = (entries.len() as f32 * 52.0 + group_headers as f32 * 26.0 + 2.0).max(54.0);
+    body.max.y = (body.min.y + natural_h).min(rect.bottom());
     let mut list =
         ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
     list.spacing_mut().item_spacing = Vec2::ZERO;
@@ -1622,6 +1701,7 @@ mod tests {
         ctx: egui::Context,
         size: Vec2,
         scale: f32,
+        active_doc_name: Option<String>,
         query: String,
         entries: Vec<HomeRecentEntry>,
         sessions: Vec<HomeSession>,
@@ -1639,6 +1719,7 @@ mod tests {
                 ctx,
                 size: Vec2::new(width, height),
                 scale,
+                active_doc_name: None,
                 query: String::new(),
                 entries: Vec::new(),
                 sessions: Vec::new(),
@@ -1661,7 +1742,8 @@ mod tests {
                     actions = show_home_page(
                         ui,
                         &mut HomePageCtx {
-                            has_open_workbook: !self.sessions.is_empty(),
+                            has_open_workbook: !self.sessions.is_empty() || self.active_doc_name.is_some(),
+                            active_doc_name: self.active_doc_name.as_deref(),
                             modal_blocking_escape: false,
                             crash_draft_count: self.drafts,
                             sessions: &self.sessions,
@@ -1854,6 +1936,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut hctx = HomePageCtx {
                     has_open_workbook: true,
+                    active_doc_name: None,
                     modal_blocking_escape: false,
                     crash_draft_count: 0,
                     sessions: &[],
@@ -1891,6 +1974,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut hctx = HomePageCtx {
                     has_open_workbook: false,
+                    active_doc_name: None,
                     modal_blocking_escape: false,
                     crash_draft_count: 0,
                     sessions: &[],
@@ -1952,6 +2036,7 @@ mod tests {
                     .show(ctx, |ui| {
                         let mut hctx = HomePageCtx {
                             has_open_workbook: false,
+                            active_doc_name: None,
                             modal_blocking_escape: false,
                             crash_draft_count: 0,
                             sessions: &[],
@@ -2060,6 +2145,7 @@ mod tests {
                         .show(ctx, |ui| {
                             let mut hctx = HomePageCtx {
                                 has_open_workbook: true,
+                                active_doc_name: None,
                                 modal_blocking_escape: modal_blocking,
                                 crash_draft_count: 0,
                                 sessions: &[],
@@ -2255,6 +2341,7 @@ mod tests {
                         .show(ctx, |ui| {
                             let mut hctx = HomePageCtx {
                                 has_open_workbook: false,
+                                active_doc_name: None,
                                 modal_blocking_escape: false,
                                 crash_draft_count: 0,
                                 sessions: &[],
@@ -2331,6 +2418,7 @@ mod tests {
                         .show(ctx, |ui| {
                             let mut hctx = HomePageCtx {
                                 has_open_workbook: false,
+                                active_doc_name: None,
                                 modal_blocking_escape: false,
                                 crash_draft_count: 0,
                                 sessions: &[],
@@ -2458,5 +2546,43 @@ mod tests {
             probe.thumbs.contains_key(&xlsx_path),
             "仍在 recent_entries 中的条目缩略图应保留"
         );
+    }
+
+    #[test]
+    fn home_rail_avoids_double_home_and_demotes_return_with_doc_name() {
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(v) => collect_texts(v, out),
+                    _ => {}
+                }
+            }
+        }
+        let _env = crate::test_env::TestEnv::new("home-rail-return-doc");
+        crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+        let mut probe = HomeProbe::new(1280.0, 800.0, 1.0);
+        probe.active_doc_name = Some("render.xlsx".into());
+
+        // 1. Left rail first item is 「最近打开」 rather than duplicate 「主页」
+        probe.button("最近打开");
+        assert!(probe.buttons("主页").is_empty(), "left rail must not duplicate topbar 主页");
+
+        // 2. Empty state omits premature pin hint, and shows 「当前文档」 + 「返回 render.xlsx」
+        let (out, _) = probe.frame(Vec::new());
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
+        }
+        let joined = texts.join("\n");
+        assert!(joined.contains("当前文档"), "expected 当前文档 subheader:\n{joined}");
+        assert!(
+            !joined.contains("常用文件可以固定在列表顶部"),
+            "empty recent list must not show premature pin hint:\n{joined}"
+        );
+        assert!(matches!(
+            probe.click("返回 render.xlsx").as_slice(),
+            [HomePageAction::ReturnToWorkbook]
+        ));
     }
 }

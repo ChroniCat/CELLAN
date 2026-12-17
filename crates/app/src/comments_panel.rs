@@ -2472,6 +2472,7 @@ impl SheetApp {
                             actions.push(PanelAction::Close);
                         }
                         if !edit_blocked
+                            && total_count > 0
                             && ui_kit::pill(
                                 ui,
                                 tr("+ 新建", "+ New"),
@@ -3106,6 +3107,7 @@ impl SheetApp {
                 };
 
                 let scroll_h = body_ui.available_height().max(1.0);
+                let mut empty_new_clicked = false;
                 body_ui.scope(|ui| {
                     let orig_widgets = ui.visuals().widgets.clone();
                     ui_kit::style_list_scrollbar(ui);
@@ -3124,7 +3126,27 @@ impl SheetApp {
                                     .inner_margin(egui::Margin::symmetric(10, if scroll_h < 60.0 { 1 } else { 8 }))
                                     .show(ui, |ui| {
                                         ui.spacing_mut().item_spacing.y = 8.0;
-                                        ui_kit::state_view(
+                                        let empty_cta = (total_count == 0 && !edit_blocked)
+                                            .then_some(tr("+ 新建批注", "+ New Comment"));
+                                        let empty_detail = if total_count == 0 {
+                                            if edit_blocked {
+                                                tr(
+                                                    "当前只读状态下暂不可新建批注",
+                                                    "Comments cannot be added in read-only mode",
+                                                )
+                                            } else {
+                                                tr(
+                                                    "按 Shift+F2 或点击下方按钮为当前单元格添加批注",
+                                                    "Press Shift+F2 or click below to add a comment",
+                                                )
+                                            }
+                                        } else {
+                                            tr(
+                                                "尝试清空搜索关键字或切换状态/作者筛选",
+                                                "Try clearing the search query or changing filters",
+                                            )
+                                        };
+                                        if ui_kit::state_view_with_action(
                                             ui,
                                             ui_kit::StateKind::Empty,
                                             Icon::Comment,
@@ -3133,18 +3155,11 @@ impl SheetApp {
                                             } else {
                                                 tr("没有匹配的批注", "No Matching Comments")
                                             },
-                                            if total_count == 0 {
-                                                tr(
-                                                    "按 Shift+F2 或点击上方「+ 新建」为当前单元格添加批注",
-                                                    "Press Shift+F2 or click + New above to add a comment",
-                                                )
-                                            } else {
-                                                tr(
-                                                    "尝试清空搜索关键字或切换状态/作者筛选",
-                                                    "Try clearing the search query or changing filters",
-                                                )
-                                            },
-                                        );
+                                            empty_detail,
+                                            empty_cta,
+                                        ) {
+                                            empty_new_clicked = true;
+                                        }
                                     });
                             });
                     } else {
@@ -3206,6 +3221,10 @@ impl SheetApp {
                             });
                     }
                 });
+                drop(draw_card);
+                if empty_new_clicked {
+                    actions.push(PanelAction::NewAtSelection);
+                }
             });
         self.comments_panel.cache = cache;
 

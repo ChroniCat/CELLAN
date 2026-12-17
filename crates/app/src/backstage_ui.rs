@@ -151,7 +151,7 @@ pub(crate) fn show_backstage(
                 close = true;
             }
             let items: [(&str, u8, Icon); 9] = [
-                (pick("开始主页", "Home"), 7, Icon::Home),
+                (pick("主页", "Home"), 7, Icon::Home),
                 (pick("信息", "Info"), 0, Icon::About),
                 (pick("新建", "New"), 1, Icon::NewFile),
                 (pick("打开", "Open"), 2, Icon::Open),
@@ -302,118 +302,160 @@ pub(crate) fn show_backstage(
                                     ui.label(egui::RichText::new(path).size(12.0).color(bs_pal.text_weak));
                                     ui.add_space(4.0);
                                     ui_kit::hairline(ui);
-                                    ui.add_space(4.0);
+                                    ui.add_space(6.0);
+                                    let sheet_val = if i18n::is_en() {
+                                        bs.sheet_count.to_string()
+                                    } else {
+                                        format!("{} 张", bs.sheet_count)
+                                    };
+                                    let cell_val = if i18n::is_en() {
+                                        bs.cell_count.to_string()
+                                    } else {
+                                        format!("{} 个", bs.cell_count)
+                                    };
+                                    let link_val = bs.link_count.to_string();
+                                    let mut stats: Vec<(&str, String)> = vec![
+                                        (pick("工作表", "Sheets"), sheet_val),
+                                        (pick("单元格", "Cells"), cell_val),
+                                        (pick("外部链接", "External Links"), link_val),
+                                    ];
+                                    if let Some(size_txt) = bs.file_size_txt.as_deref() {
+                                        stats.push((pick("文件大小", "File Size"), size_txt.to_owned()));
+                                    }
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 16.0;
-                                        ui.label(
-                                            egui::RichText::new(if i18n::is_en() {
-                                                format!("Sheets: {}", bs.sheet_count)
-                                            } else {
-                                                format!("工作表：{} 张", bs.sheet_count)
-                                            })
-                                            .size(12.0)
-                                            .color(bs_pal.text),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(if i18n::is_en() {
-                                                format!("Cells: {}", bs.cell_count)
-                                            } else {
-                                                format!("单元格：{} 个", bs.cell_count)
-                                            })
-                                            .size(12.0)
-                                            .color(bs_pal.text),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(if i18n::is_en() {
-                                                format!("External Links: {}", bs.link_count)
-                                            } else {
-                                                format!("外部链接：{}", bs.link_count)
-                                            })
-                                            .size(12.0)
-                                            .color(bs_pal.text),
-                                        );
-                                        if let Some(size_txt) = bs.file_size_txt.as_deref() {
-                                            ui.label(
-                                                egui::RichText::new(if i18n::is_en() {
-                                                    format!("File Size: {size_txt}")
-                                                } else {
-                                                    format!("文件大小：{size_txt}")
-                                                })
-                                                .size(12.0)
-                                                .color(bs_pal.text),
-                                            );
+                                        ui.spacing_mut().item_spacing.x = 24.0;
+                                        ui.spacing_mut().item_spacing.y = 8.0;
+                                        for (k, v) in stats {
+                                            ui.vertical(|ui| {
+                                                ui.set_min_width(88.0);
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                ui.label(
+                                                    egui::RichText::new(k)
+                                                        .size(ui_kit::T_SMALL)
+                                                        .color(bs_pal.text_weak),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(v)
+                                                        .font(ui_kit::medium_in(ctx, ui_kit::T_H2))
+                                                        .color(bs_pal.text),
+                                                );
+                                            });
                                         }
                                     });
                                 });
-                            ui.add_space(6.0);
-                            dlg_section(ui, pick("版本与文档管理", "Versions & Document Management"));
-                            ui.horizontal_wrapped(|ui| {
-                                if ui_kit::secondary_button(ui, pick("本地备份中心…", "Backup Center…")).clicked() {
-                                    actions.push(BackstageAction::OpenBackupCenter);
-                                    close = true;
-                                }
-                                if ui_kit::secondary_button(ui, pick("立即备份", "Back Up Now")).clicked() {
-                                    actions.push(BackstageAction::BackupNow);
-                                    close = true;
-                                }
-                                if ui
-                                    .add_enabled_ui(bs.wb_path.is_some(), |ui| {
-                                        ui_kit::secondary_button(ui, pick("本地版本历史…", "Version History…"))
-                                    })
-                                    .inner
-                                    .clicked()
-                                    && bs.wb_path.is_some()
-                                {
-                                    actions.push(BackstageAction::OpenVersionHistory);
-                                    close = true;
-                                }
-                                if ui_kit::secondary_button(ui, pick("文档恢复…", "AutoRecover…")).clicked() {
-                                    actions.push(BackstageAction::OpenRecovery);
-                                    close = true;
-                                }
-                                if ui_kit::secondary_button(ui, pick("另存为…", "Save As…")).clicked() {
-                                    actions.push(BackstageAction::SaveAs);
-                                    close = true;
-                                }
-                                if ui_kit::secondary_button(ui, pick("导出 PDF…", "Export PDF…")).clicked() {
-                                    actions.push(BackstageAction::ExportPdf);
-                                    close = true;
-                                }
-                            });
-                            ui.label(
-                                egui::RichText::new(pick(
-                                    "本地备份中心支持定时增量快照与异常恢复；本地版本历史：按保存时间恢复整份文件，与下方单元格级编辑审计相互独立。",
-                                    "Local Backup Center provides incremental snapshots and crash recovery; Local Version History restores full file snapshots by save time, separate from cell-level edit auditing below.",
-                                ))
-                                .size(11.0)
-                                .color(bs_pal.text_weak),
-                            );
-                            dlg_section(ui, pick("权限与密码保护", "Permissions & Encryption"));
-                            ui.horizontal_wrapped(|ui| {
-                                if ui_kit::secondary_button(ui, pick("保护工作表…", "Protect Sheet…")).clicked() {
-                                    actions.push(BackstageAction::ProtectSheet);
-                                    close = true;
-                                }
-                                if bs.has_encryption {
-                                    if ui_kit::secondary_button(ui, pick("取消打开密码", "Remove Password")).clicked() {
-                                        actions.push(BackstageAction::ClearOpenPassword);
-                                    }
+                            ui.add_space(8.0);
+                            ui_kit::dialog_card_frame(bs_pal)
+                                .inner_margin(egui::Margin::symmetric(14, 12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 8.0;
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(pick(
+                                                "版本与文档管理",
+                                                "Versions & Document Management",
+                                            ))
+                                            .font(ui_kit::medium_in(ctx, ui_kit::T_H2))
+                                            .color(bs_pal.text),
+                                        );
+                                        let (ir, iresp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                                        ui_icons::draw_mono(
+                                            ui.painter(),
+                                            Rect::from_center_size(ir.center(), Vec2::splat(14.0)),
+                                            Icon::About,
+                                            bs_pal.text_weak,
+                                        );
+                                        iresp.on_hover_text(pick(
+                                            "本地备份中心支持定时增量快照与异常恢复；本地版本历史按保存时间恢复整份文件，与下方单元格级编辑审计相互独立。",
+                                            "Local Backup Center provides incremental snapshots and crash recovery; Local Version History restores full file snapshots by save time, separate from cell-level edit auditing below.",
+                                        ));
+                                    });
                                     ui.label(
                                         egui::RichText::new(pick(
-                                            "已设置打开密码（保存后为加密文件）",
-                                            "Open password set (encrypted on save)",
+                                            "本地版本历史按保存时间恢复整份文件，与下方单元格级编辑审计相互独立。",
+                                            "Local Version History restores full file snapshots by save time, separate from cell-level edit auditing below.",
                                         ))
-                                        .size(12.0)
-                                        .color(bs_pal.accent),
+                                        .size(ui_kit::T_SMALL)
+                                        .color(bs_pal.text_weak),
                                     );
-                                } else if ui_kit::secondary_button(ui, pick("用密码加密…", "Encrypt with Password…")).clicked() {
-                                    actions.push(BackstageAction::OpenEncryptDialog);
-                                }
-                            });
-                            if let Some(cb) = render_audit.take() {
-                                ui.add_space(6.0);
-                                cb(ui, &mut close);
-                            }
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                        if ui_kit::primary_button(ui, pick("另存为…", "Save As…")).clicked() {
+                                            actions.push(BackstageAction::SaveAs);
+                                            close = true;
+                                        }
+                                        if ui_kit::secondary_button(ui, pick("导出 PDF…", "Export PDF…")).clicked() {
+                                            actions.push(BackstageAction::ExportPdf);
+                                            close = true;
+                                        }
+                                        if ui_kit::secondary_button(ui, pick("本地备份中心…", "Backup Center…")).clicked() {
+                                            actions.push(BackstageAction::OpenBackupCenter);
+                                            close = true;
+                                        }
+                                        if ui_kit::secondary_button(ui, pick("立即备份", "Back Up Now")).clicked() {
+                                            actions.push(BackstageAction::BackupNow);
+                                            close = true;
+                                        }
+                                        if ui
+                                            .add_enabled_ui(bs.wb_path.is_some(), |ui| {
+                                                ui_kit::secondary_button(ui, pick("本地版本历史…", "Version History…"))
+                                            })
+                                            .inner
+                                            .clicked()
+                                            && bs.wb_path.is_some()
+                                        {
+                                            actions.push(BackstageAction::OpenVersionHistory);
+                                            close = true;
+                                        }
+                                        if ui_kit::secondary_button(ui, pick("文档恢复…", "AutoRecover…")).clicked() {
+                                            actions.push(BackstageAction::OpenRecovery);
+                                            close = true;
+                                        }
+                                    });
+                                });
+                            ui.add_space(8.0);
+                            ui_kit::dialog_card_frame(bs_pal)
+                                .inner_margin(egui::Margin::symmetric(14, 12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 8.0;
+                                    ui.label(
+                                        egui::RichText::new(pick(
+                                            "权限与密码保护",
+                                            "Permissions & Encryption",
+                                        ))
+                                        .font(ui_kit::medium_in(ctx, ui_kit::T_H2))
+                                        .color(bs_pal.text),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                        if ui_kit::secondary_button(ui, pick("保护工作表…", "Protect Sheet…")).clicked() {
+                                            actions.push(BackstageAction::ProtectSheet);
+                                            close = true;
+                                        }
+                                        if bs.has_encryption {
+                                            if ui_kit::secondary_button(ui, pick("取消打开密码", "Remove Password")).clicked() {
+                                                actions.push(BackstageAction::ClearOpenPassword);
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(pick(
+                                                    "已设置打开密码（保存后为加密文件）",
+                                                    "Open password set (encrypted on save)",
+                                                ))
+                                                .size(12.0)
+                                                .color(bs_pal.accent),
+                                            );
+                                        } else if ui_kit::secondary_button(ui, pick("用密码加密…", "Encrypt with Password…")).clicked() {
+                                            actions.push(BackstageAction::OpenEncryptDialog);
+                                        }
+                                    });
+                                    if let Some(cb) = render_audit.take() {
+                                        ui.add_space(4.0);
+                                        ui_kit::hairline(ui);
+                                        ui.add_space(2.0);
+                                        cb(ui, &mut close);
+                                    }
+                                });
                         }
                         1 => {
                             ui.label(
@@ -528,7 +570,7 @@ pub(crate) fn show_backstage(
                                 }
                                 if ui_kit::secondary_button(
                                     ui,
-                                    pick("导出对外干净副本 (.xlsx)…", "Export Clean Copy (.xlsx)…"),
+                                    pick("导出对外副本（无审计记录）(.xlsx)…", "Export Clean Copy (No Audit) (.xlsx)…"),
                                 )
                                 .clicked()
                                 {

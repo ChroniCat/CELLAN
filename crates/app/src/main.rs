@@ -3756,11 +3756,21 @@ impl SheetApp {
         };
 
         ui.add_space(4.0);
+        // 窄屏下将静态「备份中心」折叠为图标以释放状态栏宽度；待恢复/备份中/时间戳态始终展示完整文字
+        let idle_compact = orphan_cnt == 0
+            && !busy
+            && self.app.backup_center.last_backup_hhmm.is_none()
+            && ui.ctx().screen_rect().width() < 1180.0;
         let font = FontId::proportional(11.0);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(label.clone(), font, Color32::PLACEHOLDER);
-        let pill_w = (galley.size().x + 28.0).max(66.0);
+        let galley = (!idle_compact).then(|| {
+            ui.painter()
+                .layout_no_wrap(label.clone(), font, Color32::PLACEHOLDER)
+        });
+        let pill_w = if let Some(g) = galley.as_ref() {
+            (g.size().x + 28.0).max(66.0)
+        } else {
+            22.0
+        };
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, 19.0), Sense::click());
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3777,17 +3787,24 @@ impl SheetApp {
         if fill != Color32::TRANSPARENT {
             ui.painter().rect_filled(rect, 9.5, fill);
         }
+        let icon_cx = if galley.is_some() {
+            rect.left() + 10.5
+        } else {
+            rect.center().x
+        };
         ui_icons::draw_mono(
             ui.painter(),
-            Rect::from_center_size(egui::pos2(rect.left() + 10.5, rect.center().y), Vec2::splat(11.5)),
+            Rect::from_center_size(egui::pos2(icon_cx, rect.center().y), Vec2::splat(11.5)),
             ui_icons::Icon::Revision,
             fg,
         );
-        let text_pos = Align2::LEFT_CENTER
-            .anchor_size(egui::pos2(rect.left() + 20.0, rect.center().y), galley.size())
-            .min;
-        ui.painter()
-            .galley_with_override_text_color(text_pos, galley, fg);
+        if let Some(galley) = galley {
+            let text_pos = Align2::LEFT_CENTER
+                .anchor_size(egui::pos2(rect.left() + 20.0, rect.center().y), galley.size())
+                .min;
+            ui.painter()
+                .galley_with_override_text_color(text_pos, galley, fg);
+        }
         ui_kit::a11y_name(&resp, &label, true, Some(self.app.backup_center.open));
         ui_kit::focus_ring(ui, &resp, rect, 9.5);
         if resp.on_hover_text(tip).clicked() {
@@ -14205,8 +14222,13 @@ fn elide(s: &str, max_chars: usize) -> String {
                 }
             }
             let recent_entries = self.app.recent_cache.as_deref().unwrap_or(&[]);
+            let active_doc_name = self
+                .workspace
+                .has_open_workbook
+                .then(|| self.tab_title(self.workspace.active_tab));
             let mut hctx = home_page::HomePageCtx {
                 has_open_workbook: self.workspace.has_open_workbook,
+                active_doc_name: active_doc_name.as_deref(),
                 modal_blocking_escape: self.chrome.dialog_modal
                     || ui_kit::is_dialog_blocking(ui.ctx())
                     || self.app.backup_center.open

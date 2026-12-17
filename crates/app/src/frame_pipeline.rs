@@ -2584,12 +2584,12 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 let off_idle = if ribbon_dark {
                     ribbon_pal.hover
                 } else {
-                    Color32::from_rgb(203, 213, 225)
+                    Color32::from_rgb(184, 196, 212)
                 };
                 let off_hov = if ribbon_dark {
                     ribbon_pal.pressed
                 } else {
-                    Color32::from_rgb(180, 192, 208)
+                    Color32::from_rgb(156, 171, 192)
                 };
                 let off_col = ui_kit::lerp_color(off_idle, off_hov, hov_t);
                 let on_col = if delegated {
@@ -2599,11 +2599,16 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 };
                 let track_col = ui_kit::lerp_color(off_col, on_col, on_t);
                 tab_ui.painter().rect_filled(as_pill, 8.0, track_col);
-                if ribbon_pal.theme == theme::AppTheme::HighContrast && !pill_on {
+                if !pill_on {
+                    let off_stroke = if ribbon_pal.theme == theme::AppTheme::HighContrast {
+                        ribbon_pal.card_border
+                    } else {
+                        ui_kit::lerp_color(ribbon_pal.card_border, ribbon_pal.text_weak, 0.35)
+                    };
                     tab_ui.painter().rect_stroke(
                         as_pill,
                         8.0,
-                        Stroke::new(1.0_f32, ribbon_pal.card_border),
+                        Stroke::new(1.0_f32, off_stroke),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -4768,21 +4773,30 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     if zoom_step_button(ui, false, z_now > 0.1).clicked() {
                         host.set_zoom(z_now - 0.1);
                     }
-                    // 外观快捷浮窗触发按钮（带强调色圆点与主题短名，点击展开快捷外观面板，右键一键循环主题）
+                    // 外观快捷浮窗触发按钮（带强调色圆点与清晰主题语义，点击展开快捷外观面板，右键一键循环主题）
                     let cur_theme = theme::AppTheme::from_u8(host.ctx().app.prefs.theme);
                     let cur_accent = theme::AppAccent::from_u8(host.ctx().app.prefs.accent);
-                    let theme_short = cur_theme.short_label();
+                    let theme_compact = bar.width() < 1040.0 || tools_rect.width() < 680.0;
+                    let theme_short = if cur_theme == theme::AppTheme::System {
+                        crate::i18n::pick("主题：系统", "Theme: Sys")
+                    } else {
+                        cur_theme.short_label()
+                    };
                     let appearance_open = status_appearance_popover_open(ui.ctx());
-                    let tw = ui
-                        .painter()
-                        .layout_no_wrap(
-                            theme_short.to_owned(),
-                            FontId::proportional(11.0),
-                            status_pal.text,
-                        )
-                        .size()
-                        .x;
-                    let theme_btn_w = (tw + 22.0).max(50.0);
+                    let theme_btn_w = if theme_compact {
+                        22.0
+                    } else {
+                        let tw = ui
+                            .painter()
+                            .layout_no_wrap(
+                                theme_short.to_owned(),
+                                FontId::proportional(11.0),
+                                status_pal.text,
+                            )
+                            .size()
+                            .x;
+                        (tw + 22.0).max(50.0)
+                    };
                     let (tr_rect, theme_response) =
                         ui.allocate_exact_size(Vec2::new(theme_btn_w, 18.0), Sense::click());
                     appearance_anchor = Some(tr_rect);
@@ -4806,19 +4820,28 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     } else {
                         cur_accent.swatch_color(status_pal.theme.is_dark())
                     };
-                    let dot_c = egui::pos2(tr_rect.left() + 8.0, tr_rect.center().y);
-                    ui.painter().circle_filled(dot_c, 3.2, swatch_col);
-                    ui.painter().text(
-                        egui::pos2(tr_rect.left() + 15.0, tr_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        theme_short,
-                        FontId::proportional(11.0),
-                        if appearance_open {
-                            status_pal.accent
+                    let dot_c = egui::pos2(
+                        if theme_compact {
+                            tr_rect.center().x
                         } else {
-                            ui_kit::lerp_color(status_pal.text_weak, status_pal.text, th_hov)
+                            tr_rect.left() + 8.0
                         },
+                        tr_rect.center().y,
                     );
+                    ui.painter().circle_filled(dot_c, 3.2, swatch_col);
+                    if !theme_compact {
+                        ui.painter().text(
+                            egui::pos2(tr_rect.left() + 15.0, tr_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            theme_short,
+                            FontId::proportional(11.0),
+                            if appearance_open {
+                                status_pal.accent
+                            } else {
+                                ui_kit::lerp_color(status_pal.text_weak, status_pal.text, th_hov)
+                            },
+                        );
+                    }
                     ui_kit::a11y_name(
                         &theme_response,
                         crate::i18n::pick("切换主题", "Switch Theme"),
@@ -4933,7 +4956,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     ui.painter().rect_filled(sep_v, 0.0, status_pal.chrome_separator());
                     ui.add_space(4.0);
                     let spot_on = host.ctx().app.prefs.spotlight;
-                    let compact = bar.width() < 860.0 || tools_rect.width() < 620.0;
+                    let compact = bar.width() < 1120.0 || tools_rect.width() < 740.0;
                     let spot_lbl = crate::i18n::pick("聚光灯", "Spotlight");
                     let spot_w = if compact {
                         22.0
