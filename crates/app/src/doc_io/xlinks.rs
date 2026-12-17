@@ -332,11 +332,18 @@ pub(crate) fn paths_match_for_xlink(a: &Path, b: &Path) -> bool {
     {
         let sa = a.to_string_lossy().replace('/', "\\");
         let sb = b.to_string_lossy().replace('/', "\\");
-        sa.eq_ignore_ascii_case(&sb)
+        sheetcore::path_norm::eq_nfc_case_insensitive(&sa, &sb)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        false
+        sheetcore::path_norm::eq_nfc_case_insensitive(
+            &a.to_string_lossy(),
+            &b.to_string_lossy(),
+        )
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        sheetcore::path_norm::normalize_path_nfc(a) == sheetcore::path_norm::normalize_path_nfc(b)
     }
 }
 
@@ -349,6 +356,9 @@ pub(crate) fn normalize_path_lexical(path: &Path) -> PathBuf {
                 if !out.pop() {
                     out.push(comp.as_os_str());
                 }
+            }
+            std::path::Component::Normal(seg) => {
+                out.push(&*sheetcore::path_norm::normalize_os_str_nfc(seg));
             }
             other => out.push(other.as_os_str()),
         }
@@ -445,12 +455,12 @@ fn find_open_tab_for_link_parts(
             .core
             .wb
             .path
-            .as_ref()
-            .or(doc.core.tasks.open_path.as_ref())
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().to_lowercase() == want_name)
+            .as_deref()
+            .or(doc.core.tasks.open_path.as_deref())
+            .and_then(sheetcore::path_norm::file_name_lossy_nfc)
+            .map(|n| n.to_lowercase() == want_name)
             .unwrap_or_else(|| {
-                let t = doc.title.to_lowercase();
+                let t = sheetcore::path_norm::normalize_nfc(&doc.title).to_lowercase();
                 t == want_name || format!("{t}.xlsx") == want_name
             });
         if matches_name {
@@ -642,11 +652,12 @@ pub(crate) fn register_external_books_for_formula(
         if name.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        let name_lower = name.to_lowercase();
-        let want_fname = name
+        let name_nfc = sheetcore::path_norm::normalize_nfc(&name);
+        let name_lower = name_nfc.to_lowercase();
+        let want_fname = name_nfc
             .rsplit(['/', '\\'])
             .next()
-            .unwrap_or(&name)
+            .unwrap_or(name_nfc.as_ref())
             .to_lowercase();
         let picked_uid = host.edit_picked_book_uid(&name_lower);
         let (c, a) = host.io_mut();
@@ -664,18 +675,22 @@ pub(crate) fn register_external_books_for_formula(
                     let TabSlot::Parked(doc) = tab else {
                         return false;
                     };
-                    if let Some(p) = doc.core.wb.path.as_ref().or(doc.core.tasks.open_path.as_ref())
+                    if let Some(p) =
+                        doc.core.wb.path.as_deref().or(doc.core.tasks.open_path.as_deref())
                     {
-                        if p.to_string_lossy().eq_ignore_ascii_case(&name) {
+                        if sheetcore::path_norm::eq_nfc_case_insensitive(
+                            &p.to_string_lossy(),
+                            &name_nfc,
+                        ) {
                             return true;
                         }
-                        if let Some(fnm) = p.file_name()
-                            && fnm.to_string_lossy().to_lowercase() == want_fname
+                        if sheetcore::path_norm::file_name_lossy_nfc(p)
+                            .is_some_and(|fnm| fnm.to_lowercase() == want_fname)
                         {
                             return true;
                         }
                     }
-                    let t = doc.title.to_lowercase();
+                    let t = sheetcore::path_norm::normalize_nfc(&doc.title).to_lowercase();
                     t == want_fname || format!("{t}.xlsx") == want_fname
                 })
             });

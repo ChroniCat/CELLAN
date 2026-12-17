@@ -29,6 +29,7 @@ serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+unicode-normalization = "0.1.26"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Globalization", "Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }

@@ -358,7 +358,12 @@ impl Source {
 /// - 绝对路径且存在 → 直接用
 /// - 否则按工作簿所在目录解析（换机器、换盘符也能找到同一个盘上的文件）
 pub fn resolve_path(wb: &crate::model::Workbook, stored: &str) -> std::path::PathBuf {
-    let p = std::path::Path::new(stored);
+    let stored_nfc = crate::path_norm::normalize_nfc(stored);
+    #[cfg(windows)]
+    let normalized_sep = stored_nfc.replace('/', "\\");
+    #[cfg(not(windows))]
+    let normalized_sep = stored_nfc.replace('\\', "/");
+    let p = std::path::Path::new(&normalized_sep);
     if p.is_absolute() && p.exists() {
         return p.to_path_buf();
     }
@@ -367,13 +372,22 @@ pub fn resolve_path(wb: &crate::model::Workbook, stored: &str) -> std::path::Pat
             // 绝对路径失效了：退而求其次，按文件名在同一个目录下找
             match p.file_name() {
                 Some(f) => dir.join(f),
-                None => dir.join(stored),
+                None => dir.join(stored_nfc.as_ref()),
             }
         } else {
             dir.join(p)
         };
         if joined.exists() {
             return joined;
+        }
+        if let (Some(parent), Some(fname)) = (joined.parent(), joined.file_name())
+            && let Some(found) = crate::path_norm::resolve_child_in_dir_nfc(
+                parent,
+                &fname.to_string_lossy(),
+                256,
+            )
+        {
+            return found;
         }
         return joined;
     }
@@ -382,19 +396,17 @@ pub fn resolve_path(wb: &crate::model::Workbook, stored: &str) -> std::path::Pat
 
 /// 能不能存成相对路径（和文件放一起时就存相对的，换机器还能用）
 pub fn store_path(wb: &crate::model::Workbook, path: &std::path::Path) -> String {
-    if let (Some(dir), Ok(rel)) = (
-        wb.path.as_ref().and_then(|x| x.parent()),
-        path.strip_prefix(
-            wb.path
-                .as_ref()
-                .and_then(|x| x.parent())
-                .unwrap_or_else(|| std::path::Path::new(".")),
-        ),
-    ) {
-        let _ = dir;
-        return rel.to_string_lossy().replace('\\', "/");
+    if let Some(dir) = wb.path.as_ref().and_then(|x| x.parent()) {
+        if let Ok(rel) = path.strip_prefix(dir) {
+            return crate::path_norm::normalize_nfc_owned(&rel.to_string_lossy().replace('\\', "/"));
+        }
+        let path_nfc = crate::path_norm::normalize_path_nfc(path);
+        let dir_nfc = crate::path_norm::normalize_path_nfc(dir);
+        if let Ok(rel) = path_nfc.strip_prefix(dir_nfc.as_ref()) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
     }
-    path.to_string_lossy().to_string()
+    crate::path_norm::normalize_nfc_owned(&path.to_string_lossy())
 }
 
 

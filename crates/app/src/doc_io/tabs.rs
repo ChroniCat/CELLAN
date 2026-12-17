@@ -1443,7 +1443,7 @@ pub(crate) fn validate_workbook_tab_name(raw: &str) -> Result<String, &'static s
             "Reserved Windows device names (CON, PRN, AUX, NUL, etc.) are not allowed",
         ));
     }
-    Ok(trimmed.to_string())
+    Ok(sheetcore::path_norm::normalize_nfc_owned(trimmed))
 }
 
 fn resolve_saved_file_name(old_path: &std::path::Path, raw_input: &str) -> Result<String, &'static str> {
@@ -1679,7 +1679,7 @@ pub(crate) fn initial_tab_rename_draft(host: &impl DocIoHost, uid: u64) -> Optio
         let stem = path
             .file_stem()
             .or_else(|| path.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
+            .map(|s| sheetcore::path_norm::normalize_nfc_owned(&s.to_string_lossy()))
             .unwrap_or_default();
         Some(stem)
     } else {
@@ -1793,7 +1793,7 @@ pub(crate) fn rename_tab_by_uid<H: DocIoHost>(
         });
     }
 
-    let same_file_case_only = old_name.eq_ignore_ascii_case(&final_name)
+    let same_file_case_only = sheetcore::path_norm::eq_nfc_case_insensitive(&old_name, &final_name)
         && sheetcore::xlsx::same_file(&old_path, &new_path);
     rename_file_no_overwrite(&old_path, &new_path, same_file_case_only)?;
 

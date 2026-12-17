@@ -755,9 +755,8 @@ pub(crate) fn publish_session_card(
         return Err(busy());
     }
     let p = lock_path(file);
-    let fname = file
-        .file_name()
-        .map(|s| sanitize_single_line(&s.to_string_lossy()))
+    let fname = sheetcore::path_norm::file_name_lossy_nfc(file)
+        .map(|s| sanitize_single_line(&s))
         .unwrap_or_default();
     let mut info = format!(
         "version=2\nfile={}\nhost={}\nuser={}\nmachine={}\npid={}\nbeat={}\n",
@@ -2824,7 +2823,8 @@ static LOCK_IO_PENDING_WRITES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 fn pending_write_key_for_lock_path(card: &Path) -> String {
-    let raw = card.to_string_lossy();
+    let raw_lossy = card.to_string_lossy();
+    let raw = sheetcore::path_norm::normalize_nfc(&raw_lossy);
     #[cfg(windows)]
     {
         let mut s = raw.replace('/', "\\");
@@ -2853,7 +2853,9 @@ fn pending_write_key_for_lock_path(card: &Path) -> String {
                     prev_sep = true;
                 }
             } else {
-                norm.push(ch.to_ascii_lowercase());
+                for lc in ch.to_lowercase() {
+                    norm.push(lc);
+                }
                 prev_sep = false;
             }
         }
@@ -4766,5 +4768,22 @@ beat={}
             "read via canonical verbatim spelling must flush own pending withdraw"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_paths_and_pending_lock_keys_unify_macos_nfd_and_windows_nfc() {
+        let base = Path::new("/Volumes/SharedNAS/財務");
+        let nfc_file = base.join("レポート_が_Café.xlsx");
+        let nfd_file = base.join("レホ\u{309A}ート_か\u{3099}_Cafe\u{0301}.xlsx");
+        assert_eq!(lock_path(&nfc_file), lock_path(&nfd_file));
+        assert_eq!(elect_path(&nfc_file), elect_path(&nfd_file));
+        assert_eq!(
+            sidecars::sidecar_path(&nfc_file, "fw"),
+            sidecars::sidecar_path(&nfd_file, "fw")
+        );
+        assert_eq!(
+            pending_write_key_for_lock_path(&lock_path(&nfc_file)),
+            pending_write_key_for_lock_path(&lock_path(&nfd_file))
+        );
     }
 }

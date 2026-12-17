@@ -4920,12 +4920,22 @@ fn same_path_lexically(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let norm = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+        let norm = |p: &std::path::Path| {
+            let s = p.to_string_lossy().replace('/', "\\");
+            crate::path_norm::normalize_nfc(&s).to_lowercase()
+        };
         norm(a) == norm(b)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        false
+        let norm = |p: &std::path::Path| {
+            crate::path_norm::normalize_nfc(&p.to_string_lossy()).to_lowercase()
+        };
+        norm(a) == norm(b)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        crate::path_norm::normalize_path_nfc(a) == crate::path_norm::normalize_path_nfc(b)
     }
 }
 
@@ -6067,9 +6077,8 @@ impl Workbook {
     pub fn title(&self) -> String {
         if let Some(name) = self
             .path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().to_string())
+            .as_deref()
+            .and_then(crate::path_norm::file_name_lossy_nfc)
         {
             return name;
         }
@@ -6079,16 +6088,17 @@ impl Workbook {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let lower = draft.to_ascii_lowercase();
+            let draft_nfc = crate::path_norm::normalize_nfc(draft);
+            let lower = draft_nfc.to_ascii_lowercase();
             if lower.ends_with(".xlsx")
                 || lower.ends_with(".xlsm")
                 || lower.ends_with(".xls")
                 || lower.ends_with(".xlsb")
             {
-                return draft.to_string();
+                return draft_nfc.into_owned();
             }
             let ext = if self.has_vba { "xlsm" } else { "xlsx" };
-            return format!("{draft}.{ext}");
+            return format!("{draft_nfc}.{ext}");
         }
         "未命名.xlsx".to_string()
     }

@@ -239,7 +239,7 @@ fn commit_lock_key(path: &Path) -> String {
                 .unwrap_or_else(|_| path.to_path_buf())
         }
     });
-    let mut s = resolved.to_string_lossy().replace('/', "\\");
+    let mut s = crate::path_norm::normalize_nfc(&resolved.to_string_lossy()).replace('/', "\\");
     if let Some(stripped) = s
         .strip_prefix(r"\\?\UNC\")
         .or_else(|| s.strip_prefix(r"\\?\unc\"))
@@ -248,7 +248,7 @@ fn commit_lock_key(path: &Path) -> String {
     } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
         s = stripped.to_owned();
     }
-    s.to_ascii_lowercase()
+    s.to_lowercase()
 }
 
 #[cfg(windows)]

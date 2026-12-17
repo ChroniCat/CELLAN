@@ -335,9 +335,10 @@ impl WatermarkStore {
 
 fn normalized_path_hash(path: &Path) -> String {
     let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let mut s = canon.to_string_lossy().replace('\\', "/");
+    let raw = canon.to_string_lossy().replace('\\', "/");
+    let mut s = sheetcore::path_norm::normalize_nfc_owned(&raw);
     if cfg!(windows) {
-        s = s.to_ascii_lowercase();
+        s = s.to_lowercase();
     }
     if let Some(rest) = s.strip_prefix("//?/") {
         s = rest.to_string();
@@ -1227,5 +1228,12 @@ mod tests {
         assert_eq!(v3.severity, AuditSeverity::Warning);
         assert!(v3.should_show_top_banner(), "作者身份指纹变更必须触发顶部提醒横幅");
         assert!(v3.issues.iter().any(|i| i.kind == AuditIssueKind::IdentityKeyChanged));
+    }
+
+    #[test]
+    fn normalized_path_hash_matches_across_nfc_and_nfd_paths() {
+        let nfc = Path::new("/Volumes/SharedNAS/財務/レポート_が_Café.xlsx");
+        let nfd = Path::new("/Volumes/SharedNAS/財務/レホ\u{309A}ート_か\u{3099}_Cafe\u{0301}.xlsx");
+        assert_eq!(normalized_path_hash(nfc), normalized_path_hash(nfd));
     }
 }

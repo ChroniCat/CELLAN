@@ -4668,7 +4668,7 @@ fn sweep_throttle_key(dir: &Path, name: &str) -> (String, String) {
                 .unwrap_or_else(|_| dir.to_path_buf())
         }
     });
-    let mut dir_s = resolved.to_string_lossy().replace('/', "\\");
+    let mut dir_s = crate::path_norm::normalize_nfc(&resolved.to_string_lossy()).replace('/', "\\");
     if let Some(stripped) = dir_s
         .strip_prefix(r"\\?\UNC\")
         .or_else(|| dir_s.strip_prefix(r"\\?\unc\"))
@@ -4677,13 +4677,14 @@ fn sweep_throttle_key(dir: &Path, name: &str) -> (String, String) {
     } else if let Some(stripped) = dir_s.strip_prefix(r"\\?\") {
         dir_s = stripped.to_owned();
     }
+    let name_nfc = crate::path_norm::normalize_nfc(name);
     #[cfg(windows)]
     {
-        (dir_s.to_ascii_lowercase(), name.to_ascii_lowercase())
+        (dir_s.to_lowercase(), name_nfc.to_lowercase())
     }
     #[cfg(not(windows))]
     {
-        (dir_s, name.to_owned())
+        (dir_s, name_nfc.into_owned())
     }
 }
 
@@ -7364,11 +7365,20 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
         return true;
     }
     match (a.canonicalize(), b.canonicalize()) {
-        (Ok(x), Ok(y)) => x == y,
+        (Ok(x), Ok(y)) => {
+            x == y
+                || crate::path_norm::normalize_path_nfc(&x)
+                    == crate::path_norm::normalize_path_nfc(&y)
+        }
         _ => {
             let norm = |p: &Path| {
                 let s = p.to_string_lossy().replace('\\', "/");
-                if cfg!(windows) { s.to_lowercase() } else { s }
+                let nfc = crate::path_norm::normalize_nfc(&s);
+                if cfg!(any(windows, target_os = "macos")) {
+                    nfc.to_lowercase()
+                } else {
+                    nfc.into_owned()
+                }
             };
             norm(a) == norm(b)
         }
@@ -9588,6 +9598,7 @@ mod tests {
         assert!(!AUTOSAVE.get());
 
         // 1. Panic unwind inside `with_autosave_budget` must restore both TLS and OS thread priority.
+        #[cfg(windows)]
         let mut inside_prio = None;
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             with_autosave_budget(|| {
