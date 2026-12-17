@@ -604,6 +604,9 @@ fn blindspot_dynamic_watch_bfs_axis_span_wire_and_journal() {
     .expect("prepare 20k-cell paletted TablePatch");
     assert!(table_patch.wire_valid());
     let table_json = serde_json::to_string(&table_patch).expect("serialize TablePatch");
+    let compressed_wire = sheetcore::wire_lz4::compress_framed(table_json.as_bytes());
+    let decoded_patch: TablePatch =
+        serde_json::from_str(&table_json).expect("deserialize TablePatch roundtrip");
     let tbl_ms = t_tbl.elapsed().as_secs_f64() * 1000.0;
     assert!(
         table_patch.style_palette.len() <= 32,
@@ -611,13 +614,18 @@ fn blindspot_dynamic_watch_bfs_axis_span_wire_and_journal() {
         table_patch.style_palette.len()
     );
     assert!(
-        table_json.len() <= 6 * 1024 * 1024,
-        "20k-cell paletted TablePatch wire JSON {}B exceeded 6 MiB",
-        table_json.len()
+        decoded_patch.style_palette.len() <= 32,
+        "decoded TablePatch must re-deduplicate inline wire styles into compact palette, got {}",
+        decoded_patch.style_palette.len()
     );
     assert!(
-        tbl_ms <= 1_500.0,
-        "20k-cell TablePatch prepare+serialize took {tbl_ms:.1} ms (limit 1500 ms)"
+        compressed_wire.len() <= 1024 * 1024,
+        "20k-cell TablePatch LZ4 wire frame {}B exceeded 1 MiB",
+        compressed_wire.len()
+    );
+    assert!(
+        tbl_ms <= 2_500.0,
+        "20k-cell TablePatch prepare+serialize+lz4+decode took {tbl_ms:.1} ms (limit 2500 ms)"
     );
 
     // (c) Whole-sheet CellJournal rect + uniform-tail CoordParticipant preflight + 5k batch merges.
