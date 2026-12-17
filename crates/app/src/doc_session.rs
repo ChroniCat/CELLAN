@@ -34,6 +34,7 @@ use crate::{EditSpot, HostHeartbeat, NoticeBanner};
 pub(crate) struct ElectedGuard {
     path: PathBuf,
     session_id: String,
+    pub(crate) legacy_ports: Vec<u16>,
     armed: bool,
 }
 
@@ -42,6 +43,7 @@ impl ElectedGuard {
         Self {
             path,
             session_id,
+            legacy_ports: Vec::new(),
             armed: true,
         }
     }

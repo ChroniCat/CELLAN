@@ -192,6 +192,7 @@ fn crash(p: &mut SheetApp, path: &Path) {
     let election = std::fs::read(&elect).ok();
     p.stop_host_heartbeat();
     p.net.take().unwrap().shutdown();
+    session_lock::ensure_sidecar_dir(path).unwrap();
     std::fs::write(lock, before).unwrap();
     if let Some(bytes) = election {
         std::fs::write(elect, bytes).unwrap();

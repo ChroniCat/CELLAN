@@ -764,14 +764,10 @@ pub(crate) fn save_host_for_tab(
 }
 
 pub(crate) fn check_save_host(path: &Path, my_session: Option<&str>) -> Option<String> {
-    let info = session_lock::read(path)?;
-    if session_lock::is_owned_by_session(&info, my_session) {
-        return None;
-    }
-    match session_lock::probe_host_for_save_check(path, &info) {
-        session_lock::HostLiveness::Dead => None,
-        session_lock::HostLiveness::Reachable
-        | session_lock::HostLiveness::UnreachableButFresh => {
+    match session_lock::foreign_save_host(path, my_session) {
+        Err(message) => Some(message),
+        Ok(None) => None,
+        Ok(Some(info)) => {
             let who = if info.user.is_empty() {
                 info.machine.as_str()
             } else {

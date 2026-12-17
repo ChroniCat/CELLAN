@@ -2084,6 +2084,45 @@ fn append_crash_log_writes_version_and_diagnostic_to_app_dir() {
 }
 
 #[test]
+fn legacy_restart_avoids_stale_port_and_demotes_without_losing_edits_or_leaving_cards() {
+    let env = crate::test_env::TestEnv::new("legacy-restart");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("ledger.xlsx");
+    sheetcore::xlsx::save(&path, &book(10.0)).unwrap();
+    let legacy = env.path(".~sheetflow-ledger.xlsx.lock");
+    let old_port = (net::DEFAULT_PORT..=net::DEFAULT_PORT + 20)
+        .find(|port| std::net::TcpListener::bind(("0.0.0.0", *port)).is_ok())
+        .unwrap();
+    std::fs::write(&legacy, format!("host=127.0.0.1:{old_port}\nsession=crashed\nbeat=1\n")).unwrap();
+
+    let mut new_host = app();
+    new_host.wb = sheetcore::xlsx::load(&path).unwrap();
+    new_host.start_host();
+    let net = new_host.net.as_ref().expect("旧版已退出，新版应能开房");
+    assert!(net.hosting);
+    assert_ne!(net.port, old_port);
+    assert_eq!(session_lock::read(&path).unwrap().session, net.session_id);
+    assert!(SheetApp::check_save_host(&path, Some(&net.session_id)).is_none());
+
+    // 模拟在新版之后开表的旧版。主动触发一次同步心跳，检查真实降级路径。
+    let listener = std::net::TcpListener::bind(("127.0.0.1", old_port)).unwrap();
+    let body = format!("host={}\nsession=legacy\nuser=旧版\nbeat={}\n",
+        listener.local_addr().unwrap(), session_lock::now_secs());
+    std::fs::write(&legacy, &body).unwrap();
+    put(&mut new_host.wb, 25.0);
+    new_host.doc.collab.lock_beat = None;
+    new_host.beat_lock();
+    session_lock::flush_io_queue();
+    assert!(new_host.net.is_none());
+    assert!(new_host.wb.dirty);
+    assert_eq!(new_host.wb.sheet(0).value(0, 0), Value::Number(25.0));
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(10.0));
+    assert!(!session_lock::lock_path(&path).exists());
+    assert!(!session_lock::elect_path(&path).exists());
+    assert_eq!(std::fs::read_to_string(legacy).unwrap(), body);
+}
+
+#[test]
 fn dual_host_guards_block_duplicate_manual_host_resolve_split_brain_and_converge_on_promote() {
     let env = crate::test_env::TestEnv::new("dual-host-guards");
     // 强制使用本机回环地址写入占用卡，确保测试在任何网卡环境下可确定性连入
@@ -7178,6 +7217,7 @@ fn failover_p1_shared_drive_host_crash_fresh_lock_fast_rst_takeover_without_20s_
     let dead_net = host_a.net.take().unwrap();
     dead_net.shutdown();
     drop(dead_net);
+    session_lock::ensure_sidecar_dir(&path).unwrap();
     std::fs::write(session_lock::lock_path(&path), &saved_lock_bytes).unwrap();
     if let Some(bytes) = saved_elect_bytes {
         std::fs::write(session_lock::elect_path(&path), &bytes).unwrap();
@@ -7342,6 +7382,8 @@ fn failover_p1_firewalled_timeout_fresh_host_does_not_split_brain() {
     let fw_elect = format!(
         "machine=FW-HOST\npid=9999\nbeat={now_s}\nsession={old_session}\n"
     );
+    // 心跳恰好在撤卡时停止，最后一份卡片和空目录可能都已经被清理。
+    session_lock::ensure_sidecar_dir(&path).unwrap();
     std::fs::write(session_lock::lock_path(&path), fw_lock).unwrap();
     std::fs::write(session_lock::elect_path(&path), fw_elect).unwrap();
 

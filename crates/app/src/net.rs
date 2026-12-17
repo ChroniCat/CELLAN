@@ -10805,6 +10805,14 @@ pub fn host_auto_initialized(
     site: u32, name: String, doc: String, password: String, session_id: String, started_ms: u64,
     initialize: impl FnOnce(&Net),
 ) -> std::io::Result<Net> {
+    host_auto_avoiding_ports(&[], site, name, doc, password, session_id, started_ms, initialize)
+}
+
+pub(crate) fn host_auto_avoiding_ports(
+    legacy_ports: &[u16],
+    site: u32, name: String, doc: String, password: String, session_id: String, started_ms: u64,
+    initialize: impl FnOnce(&Net),
+) -> std::io::Result<Net> {
     let listener = if let Some(port) = std::env::var("SC_NET_PORT").ok()
         .and_then(|v| v.trim().parse::<u16>().ok())
     {
@@ -10813,6 +10821,9 @@ pub fn host_auto_initialized(
         let mut candidate = None;
         let mut last_error = None;
         for port in DEFAULT_PORT..=DEFAULT_PORT.saturating_add(20) {
+            if legacy_ports.contains(&port) {
+                continue;
+            }
             match TcpListener::bind(("0.0.0.0", port)) {
                 Ok(listener) => { candidate = Some(listener); break; }
                 Err(error) => last_error = Some(error),
@@ -10823,6 +10834,9 @@ pub fn host_auto_initialized(
             None => TcpListener::bind(("0.0.0.0", 0)).map_err(|e| last_error.unwrap_or(e))?,
         }
     };
+    if legacy_ports.contains(&listener.local_addr()?.port()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "端口仍被旧版协作记录引用"));
+    }
     host_initialized(listener, site, name, doc, password, session_id, started_ms, initialize)
 }
 
@@ -15612,13 +15626,15 @@ fn join_session(
                                 break;
                             }
                             // 断线自动重连时同样核实会话身份：
-                            // 同会话直接放行；若会话号已变，仅当共享原文件旁占用卡确认了新宿主（合法房主接任）时才允许覆盖。
+                            // 同会话直接放行；若会话号已变，仅当共享工作簿的占用卡确认了新宿主（合法房主接任）时才允许覆盖。
                             // 注意：此处已完成加密握手拿到已认证 Welcome，不再受跨机本地时钟偏差的 `is_fresh` 限制。
                             if (synced_once || !prev_room_id.is_empty())
                                 && room_id != prev_room_id
                             {
                                 let verified_failover = lock_path.as_deref().is_some_and(|p| {
-                                    crate::session_lock::read(p).is_some_and(|info| {
+                                    crate::session_lock::read_for_coordination(
+                                        p, &mut crate::session_lock::ProbeCache::new(),
+                                    ).is_some_and(|info| {
                                         !info.session.is_empty() && info.session == room_id
                                     })
                                 });

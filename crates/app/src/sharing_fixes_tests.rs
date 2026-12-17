@@ -476,7 +476,12 @@ fn clock_skew_stale_lock_and_elect_still_joins_live_host_and_converges_split_bra
         &ctx,
         8_000,
         "A and B form 2-peer room",
-        |ps| ps[1].doc.collab.joined_doc && ps[0].doc.collab.peers_list.len() == 2 && ps[1].doc.collab.peers_list.len() == 2,
+        // PeerJoined 会立即唤醒心跳。等这次写入结束再改时间，避免覆盖模拟的时钟偏差。
+        |ps| ps[1].doc.collab.joined_doc
+            && ps[0].doc.collab.peers_list.len() == 2
+            && ps[1].doc.collab.peers_list.len() == 2
+            && ps[0].doc.collab.host_heartbeat.as_ref().is_some_and(|hb| hb.beats() > 0)
+            && session_lock::read(&path).is_some_and(|card| card.peer_count == Some(2)),
     );
     let lock_a_sess = host_a.net.as_ref().unwrap().session_id.clone();
 
@@ -531,7 +536,9 @@ fn clock_skew_stale_lock_and_elect_still_joins_live_host_and_converges_split_bra
         &ctx,
         6_000,
         "A room returns to 2 peers",
-        |ps| ps[0].doc.collab.peers_list.len() == 2 && ps[1].doc.collab.peers_list.len() == 2,
+        |ps| ps[0].doc.collab.peers_list.len() == 2
+            && ps[1].doc.collab.peers_list.len() == 2
+            && session_lock::read(&path).is_some_and(|card| card.peer_count == Some(2)),
     );
     host_a.doc.collab.lock_beat = None;
     host_a.beat_lock();
@@ -854,6 +861,7 @@ fn v195_lock_format_and_windows_case_insensitive_title_and_same_port_failover_wo
         "version=2\nfile=Report.XLSX\nhost={addr}\nhosts={addr}\nuser=旧版宿主\nmachine=OLD-PC\npid=4321\nbeat={}\nsession={sess1}\nstarted_ms={started1}\nsecret={secret1}\n",
         session_lock::now_secs().saturating_sub(60),
     );
+    session_lock::ensure_sidecar_dir(&upper_path).unwrap();
     std::fs::write(session_lock::lock_path(&upper_path), v195_card).unwrap();
     let parsed_v195 = session_lock::read(&upper_path).expect("v1.95 card must parse");
     assert_eq!(parsed_v195.peer_count, None);
@@ -1090,6 +1098,7 @@ fn firewalled_live_host_with_clock_skew_is_never_stolen_and_writes_fw_hint() {
     let elect_body = format!(
         "machine=FW-HOST\npid=9999\nbeat={skewed_beat}\nsession={fw_sess}\n"
     );
+    session_lock::ensure_sidecar_dir(&path).unwrap();
     std::fs::write(session_lock::lock_path(&path), lock_body).unwrap();
     std::fs::write(session_lock::elect_path(&path), elect_body).unwrap();
     let initial_lock = session_lock::read(&path).unwrap();

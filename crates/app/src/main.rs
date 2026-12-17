@@ -14738,10 +14738,11 @@ impl HostHeartbeat {
 
                 // 1) 双宿主脑裂检测：绝不因跨机时钟偏差（!is_fresh）忽视存活的 TCP 可达宿主，
                 //    也绝不向已离线/不可达的旧锁降级；按房间人数优先 + 确定性时间/会话号裁决。
-                let observed = session_lock::read(&worker_path);
+                let mut probe_cache = session_lock::ProbeCache::new();
+                let observed = session_lock::read_for_coordination(&worker_path, &mut probe_cache);
                 let rival = observed.as_ref().filter(|existing| {
                     !session_lock::is_owned_by_session(existing, Some(&worker_session))
-                        && session_lock::probe_host_for_file(&worker_path, existing)
+                        && probe_cache.probe_host_for_file(&worker_path, existing)
                             == session_lock::HostLiveness::Reachable
                 });
                 if let Some(existing) = rival {
@@ -14808,6 +14809,7 @@ impl HostHeartbeat {
                         observed: observed.as_ref(),
                         won_tiebreak: rival.is_some(),
                     },
+                    &mut probe_cache,
                 );
                 session_lock::invalidate_read_cache(&worker_path);
                 if is_stopped(&worker_shared, &net_alive) {
@@ -15066,7 +15068,8 @@ impl SessionMonitor {
                         let send_event = |event| evt_tx.send((cfg.clone(), event));
                         let (last_auto_check, fast_retry) =
                             timing.get(&cfg.doc_uid).copied().unwrap_or((None, false));
-                        let info = session_lock::read(path);
+                        let mut probe_cache = session_lock::ProbeCache::new();
+                        let info = session_lock::read_for_coordination(path, &mut probe_cache);
                         let foreign_info = info.as_ref().filter(|i| {
                             !session_lock::is_owned_by_session(i, cfg.my_session.as_deref())
                         });
@@ -15087,7 +15090,6 @@ impl SessionMonitor {
                             let can_auto = cfg.auto_share
                                 && (cfg.auto_share_forced || session_lock::is_network_path(path));
                             if cfg.room_lost && cfg.connected {
-                                let mut probe_cache = session_lock::ProbeCache::new();
                                 let (ev_opt, want_fast_retry) =
                                     evaluate_failover_probe(path, &cfg, can_auto, &mut probe_cache);
                                 next_fast_retry |= want_fast_retry;
@@ -15099,11 +15101,11 @@ impl SessionMonitor {
                                 }
                             } else if !cfg.connected {
                                 if let Some(i) = foreign_info {
-                                    let liveness = session_lock::probe_host_for_file(path, i);
+                                    let liveness = probe_cache.probe_host_for_file(path, i);
                                     probed_liveness = Some(liveness);
                                     match liveness {
                                         session_lock::HostLiveness::Reachable => {
-                                            let join_target = match session_lock::read(path) {
+                                            let join_target = match session_lock::read_for_coordination(path, &mut probe_cache) {
                                                 Some(i2)
                                                     if !session_lock::is_owned_by_session(
                                                         &i2,
@@ -15117,7 +15119,7 @@ impl SessionMonitor {
                                                     if !session_lock::is_owned_by_session(
                                                         &i2,
                                                         cfg.my_session.as_deref(),
-                                                    ) && session_lock::probe_host_for_file(
+                                                    ) && probe_cache.probe_host_for_file(
                                                         path, &i2,
                                                     ) == session_lock::HostLiveness::Reachable =>
                                                 {
@@ -15195,7 +15197,7 @@ impl SessionMonitor {
                                     None => {
                                         session_lock::is_fresh(i)
                                             || (auto_due
-                                                && session_lock::probe_host_for_file(path, i)
+                                                && probe_cache.probe_host_for_file(path, i)
                                                     != session_lock::HostLiveness::Dead)
                                     }
                                 };
