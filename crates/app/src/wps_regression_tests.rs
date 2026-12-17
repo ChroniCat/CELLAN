@@ -7662,3 +7662,586 @@ fn comment_navigation_o1_has_other_and_om_step_match_sorted_keys_and_merges() {
         "reset 后重新输入非空关键词应重建缓存"
     );
 }
+
+#[test]
+fn cf_manager_ui_scope_preview_reorder_duplicate_range_apply_and_undo() {
+    use egui::accesskit::Role;
+    use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, Cfvo, CfvoKind, Dxf, DxfBorder};
+    use sheetcore::model::{Cell, Value};
+
+    let env = crate::test_env::TestEnv::new("cf-manager-full-workflow");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    ctx.enable_accesskit();
+
+    // 准备双工作表 + 4 条异构条件格式（含自定义边框/字体/数字格式 DXF、色阶、数据条、图标集），刻意乱序 priority 验证求值序排列
+    let mut custom_border = DxfBorder::default();
+    custom_border.sides[0] = Some(("medium".into(), [180, 30, 30]));
+    custom_border.sides[3] = Some(("thin".into(), [180, 30, 30]));
+    let custom_dxf = Dxf {
+        bold: true,
+        italic: true,
+        color: Some([120, 15, 25]),
+        fill: Some([254, 226, 226]),
+        font: Some("Calibri".into()),
+        num_fmt: Some("#,##0.00".into()),
+        border: Some(custom_border),
+    };
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Number(150.0), formula: None });
+        sh.set(1, 0, Cell { value: Value::Number(50.0), formula: None });
+        sh.cf.dxfs = vec![custom_dxf.clone()];
+        sh.cf.blocks = vec![
+            // Block 0: priority 3（CellIs + 自定义 DXF），位于选区 A1:B2 内
+            CfBlock {
+                ranges: vec![(0, 0, 9, 1)],
+                rules: vec![CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Greater,
+                        a: "100".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                    stop: true,
+                    priority: 3,
+                }],
+                pivot: false,
+            },
+            // Block 1: priority 1（3色阶），最高优先级，位于选区内
+            CfBlock {
+                ranges: vec![(0, 0, 9, 1)],
+                rules: vec![CfRule {
+                    kind: CfKind::Scale {
+                        points: vec![
+                            (Cfvo::min(), [248, 105, 107]),
+                            (Cfvo::new(CfvoKind::Percentile, 50.0), [255, 235, 132]),
+                            (Cfvo::max(), [99, 190, 123]),
+                        ],
+                    },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            },
+            // Block 2: priority 2（数据条），位于 D1:D10 F1:F5（不在当前选区 A1:B2）
+            CfBlock {
+                ranges: vec![(0, 3, 9, 3), (0, 5, 4, 5)],
+                rules: vec![CfRule {
+                    kind: CfKind::bar_default([99, 142, 198], Cfvo::min(), Cfvo::max()),
+                    stop: false,
+                    priority: 2,
+                }],
+                pivot: false,
+            },
+            // Block 3: priority 4（图标集），位于选区内
+            CfBlock {
+                ranges: vec![(0, 0, 9, 1)],
+                rules: vec![CfRule {
+                    kind: CfKind::IconSet {
+                        set: "3TrafficLights1".into(),
+                        reverse: false,
+                        thresholds: vec![
+                            Cfvo::min(),
+                            Cfvo::new(CfvoKind::Percent, 33.0),
+                            Cfvo::new(CfvoKind::Percent, 67.0),
+                        ],
+                        show_value: true,
+                    },
+                    stop: false,
+                    priority: 4,
+                }],
+                pivot: false,
+            },
+        ];
+    }
+    app.wb.sheets.push(sheetcore::model::Sheet::new("明细表"));
+    app.wb.sheet_mut(1).cf.blocks.push(CfBlock {
+        ranges: vec![(0, 0, 5, 0)],
+        rules: vec![CfRule {
+            kind: CfKind::Dup { unique: false, dxf: 0 },
+            stop: false,
+            priority: 1,
+        }],
+        pivot: false,
+    });
+    app.sel = (0, 0);
+    app.sel_end = (1, 1);
+    app.dialogs.cell_sheet.cf_mgr = true;
+
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(920.0, 620.0));
+    let render = |app: &mut SheetApp, events: Vec<egui::Event>| {
+        compact_dialog_frame(app, &ctx, SheetApp::cf_manager, screen, events)
+    };
+    let click_rect = |app: &mut SheetApp, rect: Rect| {
+        let pos = rect.center();
+        let _ = render(app, vec![egui::Event::PointerMoved(pos)]);
+        let _ = render(
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = render(
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        render(app, vec![])
+    };
+
+    // 1. 四套主题均正常渲染，且按真实 priority 序展示（3色阶在大于 100 之上）并显示本地化图标集名称
+    for theme in crate::theme::AppTheme::ALL {
+        crate::theme::apply_app_theme(&ctx, theme);
+        let _ = render(&mut app, vec![]);
+    }
+    crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
+    let out = render(&mut app, vec![]);
+    let text_y = |needle: &str| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                    Some(t.visual_bounding_rect().center().y)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("未绘制包含 {needle} 的文本"))
+    };
+    let y_scale = text_y("3色阶");
+    let y_bar = text_y("数据条");
+    let y_gt = text_y("大于 100");
+    let y_icon = text_y("三色交通灯（无边框）");
+    assert!(y_scale < y_bar && y_bar < y_gt && y_gt < y_icon, "规则列表必须按求值优先级从上到下排列");
+    assert!(
+        out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text() == "AaBbCc",
+            _ => false,
+        }),
+        "DXF 规则应渲染实时 AaBbCc 格式预览"
+    );
+
+    // 2. 点击「下移」将最高优先级规则（3色阶）下移到第 2 位，并验证撤销/重做闭环
+    let down_btn = dialog_control(&out, Role::Button, "下移");
+    let out = click_rect(&mut app, down_btn);
+    let ordered_after_down = crate::data_dialogs_ui::cf_sorted_rule_entries(&app.wb.sheet(0).cf.blocks);
+    assert!(
+        matches!(
+            app.wb.sheet(0).cf.blocks[ordered_after_down[0].0].rules[ordered_after_down[0].1].kind,
+            CfKind::Bar { .. }
+        ),
+        "下移后原第 2 条数据条应成为最高优先级"
+    );
+    assert!(
+        matches!(
+            app.wb.sheet(0).cf.blocks[ordered_after_down[1].0].rules[ordered_after_down[1].1].kind,
+            CfKind::Scale { .. }
+        ),
+        "原第 1 条色阶应位于第 2 位"
+    );
+
+    // 3. 点击「复制」克隆当前选中规则（色阶），支持单步撤销与重做
+    let dup_btn = dialog_control(&out, Role::Button, "复制");
+    let _ = click_rect(&mut app, dup_btn);
+    assert_eq!(
+        crate::data_dialogs_ui::cf_sorted_rule_entries(&app.wb.sheet(0).cf.blocks).len(),
+        5,
+        "复制应新增 1 条规则"
+    );
+    app.do_undo(false);
+    assert_eq!(
+        crate::data_dialogs_ui::cf_sorted_rule_entries(&app.wb.sheet(0).cf.blocks).len(),
+        4,
+        "撤销应还原复制操作"
+    );
+    app.do_undo(true);
+    assert_eq!(
+        crate::data_dialogs_ui::cf_sorted_rule_entries(&app.wb.sheet(0).cf.blocks).len(),
+        5,
+        "重做应恢复复制的规则"
+    );
+
+    // 4. 选中多区域数据条规则并点击「定位」，应同时选中主选区与 extra_sel
+    let bar_pos = crate::data_dialogs_ui::cf_sorted_rule_entries(&app.wb.sheet(0).cf.blocks)[0];
+    crate::data_dialogs_ui::set_cf_manager_selected(&ctx, app.wb.sheet(0).identity, Some(bar_pos));
+    let out = render(&mut app, vec![]);
+    let goto_btn = dialog_control(&out, Role::Button, "定位");
+    let _ = click_rect(&mut app, goto_btn);
+    assert_eq!(app.sel_rect(), (0, 3, 9, 3));
+    assert_eq!(app.doc.view.extra_sel, vec![(0, 5, 4, 5)]);
+
+    // 5. 编辑自定义 DXF 规则：打开后必须无损保留自定义颜色、边框、字体和数字格式，确定并保存重开仍完整保真
+    let gt_pos = crate::data_dialogs_ui::cf_sorted_rule_entries(&app.wb.sheet(0).cf.blocks)
+        .into_iter()
+        .find(|&(bi, ri)| {
+            matches!(
+                app.wb.sheet(0).cf.blocks[bi].rules[ri].kind,
+                CfKind::CellIs { op: CfOp::Greater, .. }
+            )
+        })
+        .expect("find CellIs Greater rule");
+    app.open_cf_edit_rule_dlg(gt_pos.0, gt_pos.1);
+    {
+        let st = app.dialogs.cell_sheet.cf_rule_dlg.as_ref().expect("edit dlg open");
+        assert!(st.use_custom_style, "自定义 DXF 应自动进入自定义模式而非降级为预设 0");
+        assert_eq!(st.custom_fill, [254, 226, 226]);
+        assert_eq!(st.custom_color, [120, 15, 25]);
+        assert!(st.custom_border_on);
+        assert_eq!(st.preserved_font.as_deref(), Some("Calibri"));
+        assert_eq!(st.preserved_num_fmt.as_deref(), Some("#,##0.00"));
+    }
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    let dlg_out = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    let ok_btn = dialog_control(&dlg_out, Role::Button, "确定");
+    let pos = ok_btn.center();
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![egui::Event::PointerMoved(pos)]);
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
+    }]);
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE,
+    }]);
+    let after_out = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    assert!(
+        app.dialogs.cell_sheet.cf_rule_dlg.is_none(),
+        "点击确定后编辑弹窗应关闭 (ok_btn={ok_btn:?}, screen={screen:?}, shapes={})",
+        after_out.shapes.len()
+    );
+    let gt_after = app
+        .wb
+        .sheet(0)
+        .cf
+        .blocks
+        .iter()
+        .flat_map(|b| b.rules.iter())
+        .find(|r| matches!(r.kind, CfKind::CellIs { op: CfOp::Greater, .. }))
+        .expect("rule still present");
+    let after_dxf = &app.wb.sheet(0).cf.dxfs[gt_after.kind.dxf_id().unwrap()];
+    assert_eq!(after_dxf, &custom_dxf, "编辑自定义规则确定后不得丢失自定义颜色/边框/字体/数字格式");
+
+    // 6. XLSX 保存重开往返校验
+    let xlsx_path = env.path("cf_manager_roundtrip.xlsx");
+    sheetcore::xlsx::save(&xlsx_path, &app.wb).expect("save xlsx");
+    let reopened = sheetcore::xlsx::load(&xlsx_path).expect("reload xlsx");
+    let reopened_rules = crate::data_dialogs_ui::cf_sorted_rule_entries(&reopened.sheet(0).cf.blocks);
+    assert_eq!(reopened_rules.len(), 5, "保存重开后 5 条规则应完整保留");
+
+    // 7. 工作表保护拒写边界：拒绝复制与删除且不污染工作簿、不清空重做栈
+    app.do_undo(false); // 构造非空重做栈
+    let redo_before = app.undo.top_redo_id();
+    assert!(redo_before.is_some());
+    app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection {
+        sheet: true,
+        perms: sheetcore::protection::ProtPerms {
+            format_cells: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let cf_before_prot = app.wb.sheet(0).cf.clone();
+    let doc_gen_before = app.doc_gen;
+    let out_prot = render(&mut app, vec![]);
+    let del_btn = dialog_control(&out_prot, Role::Button, "删除");
+    let _ = click_rect(&mut app, del_btn);
+    assert_eq!(app.wb.sheet(0).cf, cf_before_prot, "保护拒写时条件格式不得变化");
+    assert_eq!(app.doc_gen, doc_gen_before, "保护拒写时 doc_gen 不得递增");
+    assert_eq!(app.undo.top_redo_id(), redo_before, "保护拒写不得破坏重做分支");
+}
+
+#[test]
+fn cf_manager_union_display_merges_split_top_bottom_into_two_rows_with_edit_goto_and_undo() {
+    use egui::accesskit::Role;
+    use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, Dxf};
+
+    let env = crate::test_env::TestEnv::new("cf-manager-union-display");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    ctx.enable_accesskit();
+    let green = Dxf {
+        fill: Some([198, 239, 206]),
+        color: Some([0, 97, 0]),
+        bold: true,
+        ..Default::default()
+    };
+    let red = Dxf {
+        fill: Some([255, 199, 206]),
+        color: Some([156, 0, 6]),
+        ..Default::default()
+    };
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.cf.dxfs = vec![green.clone(), red.clone(), green.clone()];
+        // 模拟原 A1:A20 条件格式在中间 A8:A12 插入不同条件格式后被拆成的三块：
+        // 上 A1:A7（原公式 =A1>100）、中 A8:A12（插入规则 < 0）、下 A13:A20（原公式平移为 =A13>100）
+        sh.cf.blocks = vec![
+            CfBlock {
+                ranges: vec![(0, 0, 6, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::Expr {
+                        formula: "=A1>100".into(),
+                        dxf: 0,
+                    },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            },
+            CfBlock {
+                ranges: vec![(7, 0, 11, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Less,
+                        a: "0".into(),
+                        b: String::new(),
+                        dxf: 1,
+                    },
+                    stop: false,
+                    priority: 2,
+                }],
+                pivot: false,
+            },
+            CfBlock {
+                ranges: vec![(12, 0, 19, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::Expr {
+                        formula: "=A13>100".into(),
+                        dxf: 2,
+                    },
+                    stop: false,
+                    priority: 3,
+                }],
+                pivot: false,
+            },
+        ];
+    }
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.dialogs.cell_sheet.cf_mgr = true;
+
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(920.0, 620.0));
+    let render = |app: &mut SheetApp, events: Vec<egui::Event>| {
+        compact_dialog_frame(app, &ctx, SheetApp::cf_manager, screen, events)
+    };
+    let click_rect = |app: &mut SheetApp, rect: Rect| {
+        let pos = rect.center();
+        let _ = render(app, vec![egui::Event::PointerMoved(pos)]);
+        let _ = render(
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = render(
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        render(app, vec![])
+    };
+
+    // 1. 四套主题均正常渲染；三块拆分区合并显示为 2 条并集规则，含数学并集符号 ∪
+    for theme in crate::theme::AppTheme::ALL {
+        crate::theme::apply_app_theme(&ctx, theme);
+        let _ = render(&mut app, vec![]);
+    }
+    crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
+    let out = render(&mut app, vec![]);
+    let collect_texts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+        fn visit(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => {
+                    for c in v {
+                        visit(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in shapes {
+            visit(&cs.shape, &mut texts);
+        }
+        texts
+    };
+    let rendered_texts = collect_texts(&out.shapes);
+    let has_text = |needle: &str| rendered_texts.iter().any(|t| t.contains(needle));
+    assert!(
+        has_text("共 2 条规则"),
+        "三块拆分规则在管理器中应汇总为 2 条而非 3 条，实际文本: {rendered_texts:?}"
+    );
+    assert!(has_text("∪"), "多区域并集应展示数学并集符号 ∪");
+    assert!(has_text("A1:A7"), "应展示上半部分区域胶囊 A1:A7");
+    assert!(has_text("A13:A20"), "应展示下半部分区域胶囊 A13:A20");
+    assert!(has_text("=A1>100"), "应展示主规则公式 =A1>100");
+    assert!(has_text("小于 0"), "应展示中间插入规则");
+    let union_chip_rect = dialog_control(&out, Role::Button, "A1:A7 ∪ A13:A20");
+    assert!(union_chip_rect.width() > 60.0);
+
+    // 1.5 点击并集胶囊条进入就地编辑模式，按 Esc 退出回到胶囊态
+    let out_edit_mode = click_rect(&mut app, union_chip_rect);
+    assert!(
+        out_edit_mode.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("A1:A7 ∪ A13:A20"),
+            _ => false,
+        }),
+        "点击并集胶囊后应进入就地输入框并预填 A1:A7 ∪ A13:A20"
+    );
+    let _ = render(
+        &mut app,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let out = render(&mut app, vec![]);
+    let _ = dialog_control(&out, Role::Button, "A1:A7 ∪ A13:A20");
+
+    // 2. 点击「定位」同时选中上下两段并集区域（A1:A7 与 extra_sel=[A13:A20]）
+    let goto_btn = dialog_control(&out, Role::Button, "定位");
+    let out = click_rect(&mut app, goto_btn);
+    assert_eq!(app.sel_rect(), (0, 0, 6, 0));
+    assert_eq!(app.doc.view.extra_sel, vec![(12, 0, 19, 0)]);
+
+    // 3. 点击「下移」将并集组整体移至中间插入规则之后，单步撤销恢复原优先级
+    let down_btn = dialog_control(&out, Role::Button, "下移");
+    let _ = click_rect(&mut app, down_btn);
+    {
+        let sh = app.wb.sheet(0);
+        let groups = crate::data_dialogs_ui::cf_united_rule_groups(&sh.cf.blocks, &sh.cf.dxfs, &sh.name);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(crate::data_dialogs_ui::format_cf_union_ranges(&groups[0].ranges), "A8:A12");
+        assert_eq!(crate::data_dialogs_ui::format_cf_union_ranges(&groups[1].ranges), "A1:A7 ∪ A13:A20");
+    }
+    app.do_undo(false);
+    {
+        let sh = app.wb.sheet(0);
+        let groups = crate::data_dialogs_ui::cf_united_rule_groups(&sh.cf.blocks, &sh.cf.dxfs, &sh.name);
+        assert_eq!(crate::data_dialogs_ui::format_cf_union_ranges(&groups[0].ranges), "A1:A7 ∪ A13:A20");
+    }
+
+    // 4. 点击「编辑」打开规则编辑器：自动带出并集表达式 "A1:A7 ∪ A13:A20"，确定后归并为单个多区域块且 XLSX 往返保真
+    crate::data_dialogs_ui::set_cf_manager_selected(&ctx, app.wb.sheet(0).identity, Some((0, 0)));
+    let out = render(&mut app, vec![]);
+    let edit_btn = dialog_control(&out, Role::Button, "编辑");
+    let _ = click_rect(&mut app, edit_btn);
+    {
+        let st = app.dialogs.cell_sheet.cf_rule_dlg.as_mut().expect("edit dlg open");
+        assert_eq!(st.sqref, "A1:A7 ∪ A13:A20");
+        assert_eq!(st.v1, "=A1>100");
+        assert_eq!(st.edit_extra_members.len(), 1);
+        st.sqref = "A1:A7 ∪ A13:A25".into();
+    }
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    let dlg_out = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    let ok_btn = dialog_control(&dlg_out, Role::Button, "确定");
+    let pos = ok_btn.center();
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![egui::Event::PointerMoved(pos)]);
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
+    }]);
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE,
+    }]);
+    let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::draw_cf_rule_dlg, screen, vec![]);
+    assert!(
+        app.dialogs.cell_sheet.cf_rule_dlg.is_none(),
+        "点击确定后编辑弹窗应关闭 (ok_btn={ok_btn:?}, screen={screen:?})"
+    );
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 2, "编辑并集确定后应归并为 2 个真实规则块");
+    assert_eq!(app.wb.sheet(0).cf.blocks[0].ranges, vec![(0, 0, 6, 0), (12, 0, 24, 0)]);
+
+    let xlsx_path = env.path("cf_union_roundtrip.xlsx");
+    sheetcore::xlsx::save(&xlsx_path, &app.wb).expect("save xlsx");
+    let reopened = sheetcore::xlsx::load(&xlsx_path).expect("reload xlsx");
+    let re_sh = reopened.sheet(0);
+    let re_groups = crate::data_dialogs_ui::cf_united_rule_groups(&re_sh.cf.blocks, &re_sh.cf.dxfs, &re_sh.name);
+    assert_eq!(re_groups.len(), 2);
+    assert_eq!(crate::data_dialogs_ui::format_cf_union_ranges(&re_groups[0].ranges), "A1:A7 ∪ A13:A25");
+
+    // 5. 撤销回 3 块初始状态后点击「删除」，单步删除上下全部碎片，仅保留中间规则；再撤销全部还原
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 3);
+    crate::data_dialogs_ui::set_cf_manager_selected(&ctx, app.wb.sheet(0).identity, Some((0, 0)));
+    let out = render(&mut app, vec![]);
+    let del_btn = dialog_control(&out, Role::Button, "删除");
+    let _ = click_rect(&mut app, del_btn);
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 1, "删除并集项应同步移除上下两段碎片");
+    assert_eq!(app.wb.sheet(0).cf.blocks[0].ranges, vec![(7, 0, 11, 0)]);
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 3, "撤销删除应完整还原原三段块");
+
+    // 6. 验证 CELLAN 内部粘贴在中间切分原规则后，管理器同样以 2 条并集形式呈现
+    let mut paste_app = wps_app(&ctx);
+    {
+        let sh = paste_app.wb.sheet_mut(0);
+        sh.cf.dxfs = vec![green, red];
+        sh.cf.blocks = vec![
+            CfBlock {
+                ranges: vec![(0, 0, 19, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Greater,
+                        a: "100".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            },
+            CfBlock {
+                ranges: vec![(0, 2, 4, 2)],
+                rules: vec![CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Less,
+                        a: "0".into(),
+                        b: String::new(),
+                        dxf: 1,
+                    },
+                    stop: false,
+                    priority: 2,
+                }],
+                pivot: false,
+            },
+        ];
+    }
+    paste_app.sel = (0, 2);
+    paste_app.sel_end = (4, 2);
+    paste_app.clip_copy(true, &ctx);
+    paste_app.sel = (7, 0);
+    paste_app.sel_end = (11, 0);
+    paste_app.clip_paste(false, None);
+    let psh = paste_app.wb.sheet(0);
+    let pgroups = crate::data_dialogs_ui::cf_united_rule_groups(&psh.cf.blocks, &psh.cf.dxfs, &psh.name);
+    assert_eq!(pgroups.len(), 2, "粘贴插入中间后原规则与插入规则在管理器中展示为 2 块并集");
+    assert_eq!(
+        crate::data_dialogs_ui::format_cf_union_ranges(&pgroups[0].ranges),
+        "A1:A7 ∪ A13:A20"
+    );
+    assert_eq!(
+        crate::data_dialogs_ui::format_cf_union_ranges(&pgroups[1].ranges),
+        "A8:A12"
+    );
+}

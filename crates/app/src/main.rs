@@ -6693,8 +6693,30 @@ impl SheetApp {
         if !self.dialogs.cell_sheet.cf_mgr {
             return;
         }
+        let tr = crate::i18n::pick;
+        let en = crate::i18n::is_en();
+        let sheets: Vec<data_dialogs_ui::CfManagerSheetSummary> = self
+            .wb
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(index, s)| data_dialogs_ui::CfManagerSheetSummary {
+                index,
+                name: s.name.clone(),
+                rule_count: data_dialogs_ui::cf_united_rule_groups(
+                    &s.cf.blocks,
+                    &s.cf.dxfs,
+                    &s.name,
+                )
+                .len(),
+                hidden: s.hidden,
+            })
+            .collect();
+        let sel_rects = self.sel_rects();
         let sh = self.wb.sheet(self.sheet_idx);
+        let sheet_name = sh.name.clone();
         let blocks = sh.cf.blocks.clone();
+        let dxfs = sh.cf.dxfs.clone();
         let unknown_ext = sh.cf.unknown_ext;
         let dxf_unsupported = sh.cf.dxf_unsupported;
         let sh_id = sh.identity;
@@ -6703,113 +6725,177 @@ impl SheetApp {
             &mut data_dialogs_ui::CfManagerCtx {
                 open: &mut self.dialogs.cell_sheet.cf_mgr,
                 sheet_id: sh_id,
+                sheet_idx: self.sheet_idx,
+                sheet_name: &sheet_name,
+                sheets: &sheets,
+                sel_rects: &sel_rects,
                 blocks: &blocks,
+                dxfs: &dxfs,
                 unknown_ext,
                 dxf_unsupported,
             },
         );
         for action in actions {
             match action {
+                data_dialogs_ui::CfManagerAction::SwitchSheet(idx) => {
+                    if idx < self.wb.sheets.len() && idx != self.sheet_idx {
+                        let _ = self.switch_sheet_view(idx);
+                    }
+                }
                 data_dialogs_ui::CfManagerAction::NewRule => self.open_cf_new_rule_dlg(),
                 data_dialogs_ui::CfManagerAction::ClearSelection => self.clear_cf(),
                 data_dialogs_ui::CfManagerAction::ClearAll => self.apply_cf_preset("CfClearSheet"),
-                data_dialogs_ui::CfManagerAction::EditRule { block_idx, rule_idx } => {
-                    self.open_cf_edit_rule_dlg(block_idx, rule_idx);
+                data_dialogs_ui::CfManagerAction::EditRule { members } => {
+                    self.open_cf_edit_rule_group_dlg(&members);
                 }
-                data_dialogs_ui::CfManagerAction::ToggleStop {
-                    block_idx,
-                    rule_idx,
-                    stop,
-                } => {
-                    if self.mutate_cf("切换条件格式命中即停", |cf| {
-                        if let Some(rule) = cf
-                            .blocks
-                            .get_mut(block_idx)
-                            .and_then(|b| b.rules.get_mut(rule_idx))
-                        {
-                            rule.stop = stop;
-                            true
-                        } else {
-                            false
+                data_dialogs_ui::CfManagerAction::DuplicateRule { members } => {
+                    let mut created = None;
+                    let sh_name = sheet_name.clone();
+                    if self.mutate_cf(
+                        tr("复制条件格式规则", "Duplicate Conditional Formatting Rule"),
+                        |cf| {
+                            created = data_dialogs_ui::duplicate_cf_rule_group_in_sheet(
+                                cf,
+                                &members,
+                                &sh_name,
+                            );
+                            created.is_some()
+                        },
+                    ) {
+                        data_dialogs_ui::set_cf_manager_selected(ctx, sh_id, created);
+                        if self.net.is_none() {
+                            self.status = tr(
+                                "已复制一条条件格式规则",
+                                "Duplicated conditional formatting rule",
+                            )
+                            .into();
                         }
-                    }) && self.net.is_none()
+                    }
+                }
+                data_dialogs_ui::CfManagerAction::ToggleStop { members, stop } => {
+                    if self.mutate_cf(
+                        tr("切换条件格式命中即停", "Toggle Conditional Formatting Stop If True"),
+                        |cf| data_dialogs_ui::toggle_cf_rule_group_stop_in_sheet(cf, &members, stop),
+                    ) && self.net.is_none()
                     {
                         self.status = if stop {
-                            "已开启「命中即停」".into()
+                            tr("已开启「命中即停」", "Enabled Stop If True").into()
                         } else {
-                            "已关闭「命中即停」".into()
+                            tr("已关闭「命中即停」", "Disabled Stop If True").into()
                         };
                     }
                 }
-                data_dialogs_ui::CfManagerAction::ApplyRange { block_idx, sqref } => {
-                    let parsed = sheetcore::cf::parse_sqref(&sqref);
-                    if parsed.is_empty() {
-                        self.status = "条件格式区域无效，请使用 A1:B10 形式".into();
-                    } else if self.mutate_cf("修改条件格式区域", |cf| {
-                        if let Some(blk) = cf.blocks.get_mut(block_idx) {
-                            blk.ranges = parsed;
-                            true
-                        } else {
-                            false
+                data_dialogs_ui::CfManagerAction::ApplyRanges(edits) => {
+                    let mut parsed_edits = Vec::with_capacity(edits.len());
+                    let mut bad = false;
+                    for e in &edits {
+                        let parsed = data_dialogs_ui::parse_cf_sqref_input(&e.sqref);
+                        if parsed.is_empty() {
+                            bad = true;
+                            break;
                         }
-                    }) && self.net.is_none()
-                    {
-                        self.status = format!("已更新规则区域为 {sqref}");
+                        parsed_edits.push((e.members.clone(), parsed));
+                    }
+                    if bad || parsed_edits.is_empty() {
+                        self.status = tr(
+                            "条件格式区域无效，请使用 A1:B10 或 ∪/逗号/空格分隔多区域",
+                            "Invalid conditional formatting range. Use A1:B10 or union ranges.",
+                        )
+                        .into();
+                    } else {
+                        let mut next_sel = None;
+                        let sh_name = sheet_name.clone();
+                        if self.mutate_cf(
+                            tr("修改条件格式区域", "Update Conditional Formatting Range"),
+                            |cf| {
+                                let (changed, pos) =
+                                    data_dialogs_ui::apply_cf_rule_group_ranges_in_sheet(
+                                        cf,
+                                        &parsed_edits,
+                                        &sh_name,
+                                    );
+                                next_sel = pos;
+                                changed
+                            },
+                        ) {
+                            data_dialogs_ui::set_cf_manager_selected(ctx, sh_id, next_sel);
+                            if self.net.is_none() {
+                                self.status = if edits.len() == 1 {
+                                    let pretty = data_dialogs_ui::format_cf_union_ranges(
+                                        &parsed_edits[0].1,
+                                    );
+                                    if en {
+                                        format!("Updated rule range to {pretty}")
+                                    } else {
+                                        format!("已更新规则区域为 {pretty}")
+                                    }
+                                } else if en {
+                                    format!("Updated {} rule ranges", edits.len())
+                                } else {
+                                    format!("已更新 {} 条规则的应用区域", edits.len())
+                                };
+                            }
+                        }
                     }
                 }
-                data_dialogs_ui::CfManagerAction::DeleteRule { block_idx, rule_idx } => {
-                    if self.mutate_cf("删除条件格式规则", |cf| {
-                        if let Some(blk) = cf.blocks.get_mut(block_idx) {
-                            if rule_idx < blk.rules.len() {
-                                blk.rules.remove(rule_idx);
-                            }
-                            if blk.rules.is_empty() {
-                                cf.blocks.remove(block_idx);
-                            }
-                            Self::renumber_cf_sheet(cf);
-                            true
-                        } else {
-                            false
-                        }
-                    }) && self.net.is_none()
-                    {
-                        self.status = "已删除一条条件格式规则".into();
-                    }
-                }
-                data_dialogs_ui::CfManagerAction::MoveBlockUp(bi) => {
-                    if bi > 0
-                        && self.mutate_cf("上移条件格式规则", |cf| {
-                            if bi < cf.blocks.len() {
-                                cf.blocks.swap(bi, bi - 1);
-                                Self::renumber_cf_sheet(cf);
+                data_dialogs_ui::CfManagerAction::DeleteRule { members } => {
+                    let mut next_sel = None;
+                    if self.mutate_cf(
+                        tr("删除条件格式规则", "Delete Conditional Formatting Rule"),
+                        |cf| {
+                            if let Some(sel) =
+                                data_dialogs_ui::delete_cf_rule_group_in_sheet(cf, &members)
+                            {
+                                next_sel = sel;
                                 true
                             } else {
                                 false
                             }
-                        })
-                        && self.net.is_none()
-                    {
-                        self.status = "规则已上移（优先级更高）".into();
-                    }
-                }
-                data_dialogs_ui::CfManagerAction::MoveBlockDown(bi) => {
-                    if self.mutate_cf("下移条件格式规则", |cf| {
-                        if bi + 1 < cf.blocks.len() {
-                            cf.blocks.swap(bi, bi + 1);
-                            Self::renumber_cf_sheet(cf);
-                            true
-                        } else {
-                            false
+                        },
+                    ) {
+                        data_dialogs_ui::set_cf_manager_selected(ctx, sh_id, next_sel);
+                        if self.net.is_none() {
+                            self.status = tr(
+                                "已删除一条条件格式规则",
+                                "Deleted conditional formatting rule",
+                            )
+                            .into();
                         }
-                    }) && self.net.is_none()
-                    {
-                        self.status = "规则已下移".into();
                     }
                 }
-                data_dialogs_ui::CfManagerAction::GotoRect((r1, c1, r2, c2)) => {
-                    self.sel = (r1, c1);
-                    self.sel_end = (r2, c2);
-                    self.ensure_visible();
+                data_dialogs_ui::CfManagerAction::ReorderRule {
+                    from,
+                    target,
+                    move_up,
+                } => {
+                    let mut moved_to = None;
+                    if self.mutate_cf(
+                        tr("调整条件格式优先级", "Reorder Conditional Formatting Rule"),
+                        |cf| {
+                            moved_to = data_dialogs_ui::reorder_cf_rule_group_in_sheet(
+                                cf, &from, &target, move_up,
+                            );
+                            moved_to.is_some()
+                        },
+                    ) {
+                        data_dialogs_ui::set_cf_manager_selected(ctx, sh_id, moved_to);
+                        if self.net.is_none() {
+                            self.status = tr(
+                                "已调整条件格式规则顺序",
+                                "Updated conditional formatting rule order",
+                            )
+                            .into();
+                        }
+                    }
+                }
+                data_dialogs_ui::CfManagerAction::GotoRanges(ranges) => {
+                    if let Some(&(r1, c1, r2, c2)) = ranges.first() {
+                        self.sel = (r1, c1);
+                        self.sel_end = (r2, c2);
+                        self.doc.view.extra_sel = ranges[1..].to_vec();
+                        self.doc.view.bump_extra_sel_rev();
+                        self.ensure_visible();
+                    }
                 }
             }
         }
@@ -12773,9 +12859,9 @@ impl SheetApp {
         }
     }
 
-    /// 精确清除所选矩形内的条件格式：对部分相交的规则自动按上下左右拆保留未选区域！
+    /// 精确清除所选矩形（含多选区）内的条件格式：对部分相交的规则自动按上下左右拆保留未选区域！
     fn clear_cf(&mut self) {
-        let cut = self.sel_rect();
+        let cuts = self.sel_rects();
         let mut ran = false;
         let mut any = false;
         let ok = self.mutate_cf("清除条件格式", |cf| {
@@ -12783,10 +12869,14 @@ impl SheetApp {
             let mut next_blocks = Vec::with_capacity(cf.blocks.len());
             for mut blk in cf.blocks.drain(..) {
                 let before = blk.ranges.clone();
-                blk.ranges = sheetcore::cf::subtract_rect(&blk.ranges, cut);
-                if blk.ranges != before {
+                let mut rem = blk.ranges;
+                for &cut in &cuts {
+                    rem = sheetcore::cf::subtract_rect(&rem, cut);
+                }
+                if rem != before {
                     any = true;
                 }
+                blk.ranges = rem;
                 if !blk.ranges.is_empty() {
                     next_blocks.push(blk);
                 }
