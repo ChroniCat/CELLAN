@@ -100,6 +100,7 @@ impl TableEdit {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "ConditionalPastePatchWire")]
 pub struct ConditionalPastePatch {
     pub destination: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +112,8 @@ pub struct ConditionalPastePatch {
     references: PasteReferences,
     pub cut: bool,
     pub rich_edit: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub style_palette: Vec<ShiftStylePaletteEntry>,
     pub cells: Vec<ShiftCell>,
     // Gen 7. Indices refer to the sorted cells above. The declaration belongs to
     // the authored input even when two formulas have identical text and cache.
@@ -119,6 +122,45 @@ pub struct ConditionalPastePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declarations: Option<Vec<(u32, bool, bool)>>,
     pub sheets: Vec<PasteSheet>,
+}
+
+#[derive(Deserialize)]
+struct ConditionalPastePatchWire {
+    destination: usize,
+    #[serde(default)]
+    reorder: Option<ReorderGuard>,
+    #[serde(default)]
+    images: crate::cell_images::Assets,
+    #[serde(default)]
+    added_images: std::collections::BTreeSet<String>,
+    references: PasteReferences,
+    cut: bool,
+    rich_edit: bool,
+    #[serde(default)]
+    style_palette: Vec<ShiftStylePaletteEntry>,
+    cells: Vec<ShiftCell>,
+    #[serde(default)]
+    declarations: Option<Vec<(u32, bool, bool)>>,
+    sheets: Vec<PasteSheet>,
+}
+
+impl From<ConditionalPastePatchWire> for ConditionalPastePatch {
+    fn from(mut w: ConditionalPastePatchWire) -> Self {
+        hydrate_cells_palette(&mut w.cells, &w.style_palette);
+        Self {
+            destination: w.destination,
+            reorder: w.reorder,
+            images: w.images,
+            added_images: w.added_images,
+            references: w.references,
+            cut: w.cut,
+            rich_edit: w.rich_edit,
+            style_palette: w.style_palette,
+            cells: w.cells,
+            declarations: w.declarations,
+            sheets: w.sheets,
+        }
+    }
 }
 
 impl ConditionalPastePatch {
@@ -145,6 +187,7 @@ impl ConditionalPastePatch {
             + images_bytes
             + added_bytes
             + self.references.estimated_bytes()
+            + palette_estimated_bytes(&self.style_palette)
             + self.cells.capacity().saturating_sub(self.cells.len()) * size_of::<ShiftCell>()
             + self
                 .cells
@@ -207,7 +250,7 @@ pub(crate) fn valid_style(style: &CellStyle) -> bool {
         })
 }
 
-fn valid_extras(extras: &StyleExtras) -> bool {
+pub(crate) fn valid_extras(extras: &StyleExtras) -> bool {
     let tint_ok = |t: f32| (-1.0..=1.0).contains(&t);
     [extras.theme.font, extras.theme.fill]
         .into_iter()
@@ -222,17 +265,40 @@ fn valid_extras(extras: &StyleExtras) -> bool {
         })
 }
 
-pub(crate) fn valid_cell(c: &ShiftCell, moving_record: bool) -> bool {
+pub(crate) fn valid_cell_with_palette(
+    c: &ShiftCell,
+    palette: &[ShiftStylePaletteEntry],
+    moving_record: bool,
+) -> bool {
+    let before_ok = match c.before_style_idx {
+        Some(idx) => {
+            (idx as usize) < palette.len()
+                && c.before_style.is_none()
+                && c.before_extras.is_none()
+        }
+        None => {
+            c.before_style.as_ref().is_none_or(valid_style)
+                && c.before_extras.as_ref().is_none_or(valid_extras)
+                && (c.before_extras.is_none() || c.before_style.is_some())
+        }
+    };
+    let after_ok = match c.after_style_idx {
+        Some(idx) => {
+            (idx as usize) < palette.len()
+                && c.after_style.is_none()
+                && c.after_extras.is_none()
+        }
+        None => {
+            c.after_style.as_ref().is_none_or(valid_style)
+                && c.after_extras.as_ref().is_none_or(valid_extras)
+                && (c.after_extras.is_none() || c.after_style.is_some())
+        }
+    };
     valid_point(c.row, c.col)
         && valid_input(&c.before, moving_record)
         && valid_input(&c.after, moving_record)
-        && c.before_style.iter().chain(&c.after_style).all(valid_style)
-        && c.before_extras
-            .iter()
-            .chain(&c.after_extras)
-            .all(valid_extras)
-        && (c.before_extras.is_none() || c.before_style.is_some())
-        && (c.after_extras.is_none() || c.after_style.is_some())
+        && before_ok
+        && after_ok
 }
 
 pub(crate) fn runs_match_value(runs: Option<&Vec<RichRun>>, value: &ShiftValue) -> bool {
@@ -528,6 +594,7 @@ impl ConditionalPastePatch {
         }
         let references = PasteReferences::between(before, after);
         let reference_sheets: BTreeSet<_> = references.affected_sheets().collect();
+        let mut style_palette = ShiftStylePaletteBuilder::new();
         let mut cells = Vec::new();
         let mut declarations = None;
         let mut sheets = Vec::new();
@@ -589,25 +656,52 @@ impl ConditionalPastePatch {
             let start = cells.len();
             for k in keys {
                 let (r, c) = (k.row, k.col);
-                let (before_style, before_extras) = style_parts(before, sheet, r, c);
-                let (after_style, after_extras) = style_parts(after, sheet, r, c);
                 let flags = (old.contains(&k), new.contains(&k));
                 if flags.0 || flags.1 {
                     declarations.get_or_insert_with(Vec::new).push((cells.len() as u32, flags.0, flags.1));
                 } else if a.spilled.contains(&k) || b.spilled.contains(&k) {
                     declarations.get_or_insert_with(Vec::new);
                 }
-                cells.push(ShiftCell {
-                    sheet,
-                    row: r,
-                    col: c,
-                    before: ShiftValue::read_authored(a, r, c),
-                    after: ShiftValue::read_authored(b, r, c),
-                    before_style,
-                    after_style,
-                    before_extras,
-                    after_extras,
-                });
+                let before_id = a.explicit_style_of(r, c);
+                let after_id = b.explicit_style_of(r, c);
+                let bi = style_palette.intern_before(before, before_id);
+                let ai = style_palette.intern_after(after, after_id);
+                match (bi, ai) {
+                    (Some(before_style_idx), Some(after_style_idx)) => {
+                        cells.push(ShiftCell {
+                            sheet,
+                            row: r,
+                            col: c,
+                            before: ShiftValue::read_authored(a, r, c),
+                            after: ShiftValue::read_authored(b, r, c),
+                            before_style: None,
+                            after_style: None,
+                            before_extras: None,
+                            after_extras: None,
+                            before_style_idx,
+                            after_style_idx,
+                            palette_ref: ShiftStylePaletteRef::default(),
+                        });
+                    }
+                    _ => {
+                        let (before_style, before_extras) = style_parts(before, sheet, r, c);
+                        let (after_style, after_extras) = style_parts(after, sheet, r, c);
+                        cells.push(ShiftCell {
+                            sheet,
+                            row: r,
+                            col: c,
+                            before: ShiftValue::read_authored(a, r, c),
+                            after: ShiftValue::read_authored(b, r, c),
+                            before_style,
+                            after_style,
+                            before_extras,
+                            after_extras,
+                            before_style_idx: None,
+                            after_style_idx: None,
+                            palette_ref: ShiftStylePaletteRef::default(),
+                        });
+                    }
+                }
             }
             let notes = changes(&a.notes, &b.notes);
             let threads = changes(&a.threads, &b.threads);
@@ -659,6 +753,8 @@ impl ConditionalPastePatch {
             resolve_image_ids(after, destination, &computed, &mut ids);
             ids.into_iter().filter_map(|id| after.cell_images.get(&id).map(|asset| (id, asset.clone()))).collect()
         };
+        let palette = style_palette.into_palette();
+        hydrate_cells_palette(&mut cells, &palette);
         let mut patch = Self {
             added_images: images.keys().filter(|id| !before.cell_image_catalog.contains(*id)).cloned().collect(),
             images,
@@ -667,6 +763,7 @@ impl ConditionalPastePatch {
             references,
             cut,
             rich_edit,
+            style_palette: palette,
             cells,
             declarations,
             sheets,
@@ -791,11 +888,12 @@ impl ConditionalPastePatch {
                 .cells
                 .windows(2)
                 .all(|v| (v[0].sheet, v[0].row, v[0].col) < (v[1].sheet, v[1].row, v[1].col))
+            && valid_style_palette(&self.style_palette)
             && self.cells.iter().all(|c| {
                 self.sheets
                     .binary_search_by_key(&c.sheet, |s| s.sheet)
                     .is_ok()
-                    && valid_cell(c, self.cut || self.reorder.is_some())
+                    && valid_cell_with_palette(c, &self.style_palette, self.cut || self.reorder.is_some())
             })
             && self.sheets.iter().all(|s| {
                 s.sheet < crate::sync::MAX_SHEET_INDEX
@@ -897,13 +995,18 @@ impl ConditionalPastePatch {
                 {
                     return false;
                 }
-                let (st, ex) = style_parts(wb, c.sheet, c.row, c.col);
+                let id = wb.sheet(c.sheet).explicit_style_of(c.row, c.col);
+                let (exp_st, exp_ex) = c.resolve_style(!forward, &self.style_palette);
                 let actual = ShiftValue::read_authored(wb.sheet(c.sheet), c.row, c.col);
                 let expected = pick(&c.before, &c.after, !forward);
                 (actual.formula == expected.formula && (actual.formula.is_some() || actual.value == expected.value))
                     && wb.sheet(c.sheet).is_declared_dynamic_formula(c.row, c.col) == self.declaration_at(i, !forward)
-                    && st == *pick(&c.before_style, &c.after_style, !forward)
-                    && ex == *pick(&c.before_extras, &c.after_extras, !forward)
+                    && id.map(|sid| wb.styles.get(sid)) == exp_st
+                    && id
+                        .map(|sid| StyleExtras::read(wb, sid))
+                        .filter(|e| *e != StyleExtras::default())
+                        .as_ref()
+                        == exp_ex
             })
             && self.sheets.iter().all(|s| {
                 let sh = wb.sheet(s.sheet);
@@ -944,6 +1047,7 @@ impl ConditionalPastePatch {
             return false;
         }
         let carries_formula_values = self.carries_formula_values();
+        let interned_palette = ShiftCell::intern_style_palette(wb, &self.style_palette);
         for c in &self.cells {
             let sh = wb.sheet_mut(c.sheet);
             let value = pick(&c.before, &c.after, forward);
@@ -960,7 +1064,7 @@ impl ConditionalPastePatch {
             {
                 sh.apply_collab_cell(c.row, c.col, value.to_cell());
             }
-            c.apply_style(wb, forward);
+            c.apply_style_with_palette(wb, forward, &self.style_palette, Some(&interned_palette));
         }
         self.apply_metadata(wb, forward, |_, _, _| true);
         true

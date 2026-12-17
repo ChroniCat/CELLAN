@@ -9,7 +9,9 @@ pub use overlay::{
     MAX_OVERLAY_PICTURES_PER_SHEET, OverlayCellImageMeta, OverlayFilter, OverlayMediaEntry,
     OverlayScenario as PortableScenario,
 };
-pub(crate) use conditional_paste::{runs_match_value, valid_cell, valid_style};
+pub(crate) use conditional_paste::{
+    runs_match_value, valid_cell_with_palette, valid_style,
+};
 pub(crate) use overlay::{
     valid_excel_label, valid_page_setup, valid_protected_range, valid_row_intervals,
     valid_sheet_protection, valid_table, valid_workbook_protection,
@@ -145,6 +147,139 @@ impl StyleExtras {
     }
 }
 
+pub type ShiftStylePaletteEntry = (CellStyle, Option<StyleExtras>);
+
+/// Non-serialized shared handle to the owning patch's `style_palette` so legacy
+/// per-cell callers (`ShiftCell::apply_style`) resolve paletted indices without
+/// duplicating `CellStyle` payloads on the wire.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ShiftStylePaletteRef(Option<std::sync::Arc<[ShiftStylePaletteEntry]>>);
+
+impl PartialEq for ShiftStylePaletteRef {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl ShiftStylePaletteRef {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[ShiftStylePaletteEntry] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+}
+
+pub(crate) fn hydrate_cells_palette(
+    cells: &mut [ShiftCell],
+    palette: &[ShiftStylePaletteEntry],
+) {
+    if palette.is_empty() {
+        return;
+    }
+    let shared: std::sync::Arc<[ShiftStylePaletteEntry]> = std::sync::Arc::from(palette);
+    for c in cells {
+        if c.before_style_idx.is_some() || c.after_style_idx.is_some() {
+            c.palette_ref = ShiftStylePaletteRef(Some(std::sync::Arc::clone(&shared)));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ShiftStylePaletteBuilder {
+    palette: Vec<ShiftStylePaletteEntry>,
+    by_hash: HashMap<u64, Vec<u16>>,
+    before_sid_map: HashMap<u16, u16>,
+    after_sid_map: HashMap<u16, u16>,
+}
+
+impl ShiftStylePaletteBuilder {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn intern_entry(
+        &mut self,
+        style: CellStyle,
+        extras: Option<StyleExtras>,
+    ) -> Option<u16> {
+        let h = crate::sync::cell_style_hash(&style);
+        if let Some(bucket) = self.by_hash.get(&h) {
+            for &idx in bucket {
+                let entry = &self.palette[idx as usize];
+                if entry.0 == style && entry.1 == extras {
+                    return Some(idx);
+                }
+            }
+        }
+        let idx = u16::try_from(self.palette.len()).ok()?;
+        self.palette.push((style, extras));
+        self.by_hash.entry(h).or_default().push(idx);
+        Some(idx)
+    }
+
+    fn intern_from_wb(
+        &mut self,
+        wb: &Workbook,
+        sid: Option<u16>,
+        is_after: bool,
+    ) -> Option<Option<u16>> {
+        let Some(id) = sid else {
+            return Some(None);
+        };
+        let cache = if is_after {
+            &self.after_sid_map
+        } else {
+            &self.before_sid_map
+        };
+        if let Some(&idx) = cache.get(&id) {
+            return Some(Some(idx));
+        }
+        let style = wb.styles.get(id).clone();
+        let extras = {
+            let ex = StyleExtras::read(wb, id);
+            (ex != StyleExtras::default()).then_some(ex)
+        };
+        let idx = self.intern_entry(style, extras)?;
+        if is_after {
+            self.after_sid_map.insert(id, idx);
+        } else {
+            self.before_sid_map.insert(id, idx);
+        }
+        Some(Some(idx))
+    }
+
+    pub(crate) fn intern_before(&mut self, wb: &Workbook, sid: Option<u16>) -> Option<Option<u16>> {
+        self.intern_from_wb(wb, sid, false)
+    }
+
+    pub(crate) fn intern_after(&mut self, wb: &Workbook, sid: Option<u16>) -> Option<Option<u16>> {
+        self.intern_from_wb(wb, sid, true)
+    }
+
+    pub(crate) fn into_palette(self) -> Vec<ShiftStylePaletteEntry> {
+        self.palette
+    }
+}
+
+pub(crate) fn valid_style_palette(palette: &[ShiftStylePaletteEntry]) -> bool {
+    palette.len() <= u16::MAX as usize + 1
+        && palette.iter().all(|(st, ex)| {
+            valid_style(st) && ex.as_ref().is_none_or(conditional_paste::valid_extras)
+        })
+}
+
+pub(crate) fn palette_estimated_bytes(palette: &[ShiftStylePaletteEntry]) -> usize {
+    use std::mem::size_of;
+    palette.len() * size_of::<ShiftStylePaletteEntry>()
+        + palette
+            .iter()
+            .map(|(st, ex)| {
+                crate::undo::estimate_cell_style_bytes(st)
+                    + ex.as_ref().map_or(0, StyleExtras::estimated_bytes)
+            })
+            .sum::<usize>()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShiftCell {
     pub sheet: usize,
@@ -152,15 +287,61 @@ pub struct ShiftCell {
     pub col: u32,
     pub before: ShiftValue,
     pub after: ShiftValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_style: Option<CellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_style: Option<CellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     before_extras: Option<StyleExtras>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     after_extras: Option<StyleExtras>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_style_idx: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_style_idx: Option<u16>,
+    #[serde(skip)]
+    pub(crate) palette_ref: ShiftStylePaletteRef,
 }
 
 impl ShiftCell {
+    #[inline]
+    pub fn resolve_style<'a>(
+        &'a self,
+        forward: bool,
+        palette: &'a [ShiftStylePaletteEntry],
+    ) -> (Option<&'a CellStyle>, Option<&'a StyleExtras>) {
+        let idx = if forward {
+            self.after_style_idx
+        } else {
+            self.before_style_idx
+        };
+        if let Some(i) = idx {
+            if let Some((st, ex)) = palette.get(i as usize) {
+                return (Some(st), ex.as_ref());
+            }
+            return (None, None);
+        }
+        if forward {
+            (self.after_style.as_ref(), self.after_extras.as_ref())
+        } else {
+            (self.before_style.as_ref(), self.before_extras.as_ref())
+        }
+    }
+
     pub fn changes_style(&self) -> bool {
-        self.before_style != self.after_style || self.before_extras != self.after_extras
+        self.before_style_idx != self.after_style_idx
+            || self.before_style != self.after_style
+            || self.before_extras != self.after_extras
+    }
+
+    pub fn changes_style_with_palette(&self, palette: &[ShiftStylePaletteEntry]) -> bool {
+        if self.before_style_idx.is_some()
+            && self.after_style_idx.is_some()
+            && self.before_style_idx == self.after_style_idx
+        {
+            return false;
+        }
+        self.resolve_style(false, palette) != self.resolve_style(true, palette)
     }
 
     pub fn changes_input(&self) -> bool {
@@ -187,6 +368,46 @@ impl ShiftCell {
                 .after_extras
                 .as_ref()
                 .map_or(0, StyleExtras::estimated_bytes)
+    }
+
+    pub(crate) fn capture_authored_between_paletted(
+        before_wb: &Workbook,
+        after_wb: &Workbook,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        palette: &mut ShiftStylePaletteBuilder,
+    ) -> Option<Self> {
+        let before_sh = before_wb.sheets.get(sheet)?;
+        let after_sh = after_wb.sheets.get(sheet)?;
+        let before = ShiftValue::read_authored(before_sh, row, col);
+        let after = ShiftValue::read_authored(after_sh, row, col);
+        let before_id = before_sh.explicit_style_of(row, col);
+        let after_id = after_sh.explicit_style_of(row, col);
+        let before_idx = palette.intern_before(before_wb, before_id);
+        let after_idx = palette.intern_after(after_wb, after_id);
+        match (before_idx, after_idx) {
+            (Some(bi), Some(ai)) => {
+                if before == after && bi == ai {
+                    return None;
+                }
+                Some(Self {
+                    sheet,
+                    row,
+                    col,
+                    before,
+                    after,
+                    before_style: None,
+                    after_style: None,
+                    before_extras: None,
+                    after_extras: None,
+                    before_style_idx: bi,
+                    after_style_idx: ai,
+                    palette_ref: ShiftStylePaletteRef::default(),
+                })
+            }
+            _ => Self::capture_authored_between(before_wb, after_wb, sheet, row, col),
+        }
     }
 
     pub(crate) fn capture_authored_between(
@@ -223,7 +444,39 @@ impl ShiftCell {
             after_style,
             before_extras,
             after_extras,
+            before_style_idx: None,
+            after_style_idx: None,
+            palette_ref: ShiftStylePaletteRef::default(),
         })
+    }
+
+    pub(crate) fn anchor_authored_paletted(
+        wb: &Workbook,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        palette: &mut ShiftStylePaletteBuilder,
+    ) -> Option<Self> {
+        let sh = wb.sheets.get(sheet)?;
+        let val = ShiftValue::read_authored(sh, row, col);
+        let id = sh.explicit_style_of(row, col);
+        if let Some(idx) = palette.intern_before(wb, id) {
+            return Some(Self {
+                sheet,
+                row,
+                col,
+                before: val.clone(),
+                after: val,
+                before_style: None,
+                after_style: None,
+                before_extras: None,
+                after_extras: None,
+                before_style_idx: idx,
+                after_style_idx: idx,
+                palette_ref: ShiftStylePaletteRef::default(),
+            });
+        }
+        Self::anchor_authored(wb, sheet, row, col)
     }
 
     /// Build a CAS anchor `ShiftCell` (`before == after`) for a cell whose rich-text
@@ -251,10 +504,22 @@ impl ShiftCell {
             after_style: style,
             before_extras: extras.clone(),
             after_extras: extras,
+            before_style_idx: None,
+            after_style_idx: None,
+            palette_ref: ShiftStylePaletteRef::default(),
         })
     }
 
     pub(crate) fn matches_workbook(&self, wb: &Workbook, forward: bool) -> bool {
+        self.matches_workbook_with_palette(wb, forward, &[])
+    }
+
+    pub(crate) fn matches_workbook_with_palette(
+        &self,
+        wb: &Workbook,
+        forward: bool,
+        palette: &[ShiftStylePaletteEntry],
+    ) -> bool {
         let Some(sh) = wb.sheets.get(self.sheet) else {
             return false;
         };
@@ -266,27 +531,71 @@ impl ShiftCell {
             return false;
         }
         let id = sh.explicit_style_of(self.row, self.col);
-        let st = id.map(|i| wb.styles.get(i).clone());
+        let (exp_st, exp_ex) = self.resolve_style(!forward, palette);
+        if id.map(|i| wb.styles.get(i)) != exp_st {
+            return false;
+        }
         let ex = id
             .map(|i| StyleExtras::read(wb, i))
             .filter(|v| *v != StyleExtras::default());
-        st == *pick(&self.before_style, &self.after_style, !forward)
-            && ex == *pick(&self.before_extras, &self.after_extras, !forward)
+        ex.as_ref() == exp_ex
     }
 
     /// Restore an explicit format, including theme/pattern/quotePrefix, for a winning cell write.
     pub fn apply_style(&self, wb: &mut Workbook, forward: bool) {
+        self.apply_style_with_palette(wb, forward, self.palette_ref.as_slice(), None);
+    }
+
+    /// Intern every palette entry into `wb.styles` once so bulk patch apply is O(palette + cells).
+    pub fn intern_style_palette(
+        wb: &mut Workbook,
+        palette: &[ShiftStylePaletteEntry],
+    ) -> Vec<u16> {
+        palette
+            .iter()
+            .map(|(s, extras)| {
+                let ex = extras.clone().unwrap_or_default();
+                wb.styles
+                    .intern_with_ext(s.clone(), ex.theme, ex.pattern, ex.quote)
+            })
+            .collect()
+    }
+
+    pub fn apply_style_with_palette(
+        &self,
+        wb: &mut Workbook,
+        forward: bool,
+        palette: &[ShiftStylePaletteEntry],
+        interned_palette: Option<&[u16]>,
+    ) {
         let Some(sh) = wb.sheets.get_mut(self.sheet) else {
             return;
         };
-        let style = pick(&self.before_style, &self.after_style, forward);
-        let id = style.as_ref().map(|s| {
-            let extras = pick(&self.before_extras, &self.after_extras, forward)
-                .clone()
-                .unwrap_or_default();
-            wb.styles
-                .intern_with_ext(s.clone(), extras.theme, extras.pattern, extras.quote)
-        });
+        let idx = if forward {
+            self.after_style_idx
+        } else {
+            self.before_style_idx
+        };
+        let id = if let Some(i) = idx {
+            if let Some(ids) = interned_palette {
+                ids.get(i as usize).copied()
+            } else {
+                palette.get(i as usize).map(|(s, extras)| {
+                    let ex = extras.clone().unwrap_or_default();
+                    wb.styles
+                        .intern_with_ext(s.clone(), ex.theme, ex.pattern, ex.quote)
+                })
+            }
+        } else {
+            let style = pick(&self.before_style, &self.after_style, forward);
+            style.as_ref().map(|s| {
+                let extras = pick(&self.before_extras, &self.after_extras, forward)
+                    .clone()
+                    .unwrap_or_default();
+                wb.styles
+                    .intern_with_ext(s.clone(), extras.theme, extras.pattern, extras.quote)
+            })
+        };
         if sh.explicit_style_of(self.row, self.col) != id {
             let key = CellRef::new(self.row, self.col);
             match id {
@@ -632,12 +941,15 @@ fn sparkline_map(sheet: &Sheet) -> Option<HashMap<(u32, u32), crate::sparkline::
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "CellShiftPatchWire")]
 pub struct CellShiftPatch {
     sheet: usize,
     sheet_names: Vec<(usize, String)>,
     pub rect: Rect,
     pub horizontal: bool,
     pub insert: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub style_palette: Vec<ShiftStylePaletteEntry>,
     pub cells: Vec<ShiftCell>,
     pub notes: Vec<ShiftPoint<Option<Note>>>,
     pub threads: Vec<ShiftPoint<Option<ThreadedComment>>>,
@@ -655,6 +967,62 @@ pub struct CellShiftPatch {
     pub sparklines: Vec<SparklinePointChange>,
     sources: Vec<SourceChange>,
     names: Vec<NameChange>,
+}
+
+#[derive(Deserialize)]
+struct CellShiftPatchWire {
+    sheet: usize,
+    sheet_names: Vec<(usize, String)>,
+    rect: Rect,
+    horizontal: bool,
+    insert: bool,
+    #[serde(default)]
+    style_palette: Vec<ShiftStylePaletteEntry>,
+    cells: Vec<ShiftCell>,
+    notes: Vec<ShiftPoint<Option<Note>>>,
+    threads: Vec<ShiftPoint<Option<ThreadedComment>>>,
+    merges: Vec<ShiftPoint<Option<Rect>>>,
+    merge_history: MergeHistory,
+    rich: Vec<ShiftPoint<Option<Vec<RichRun>>>>,
+    links: Vec<ShiftPoint<Option<Hyperlink>>>,
+    #[serde(default)]
+    ignored_errors: Vec<ShiftPoint<bool>>,
+    cf: Vec<RuleChange<crate::cf::CfBlock>>,
+    dv: Vec<RuleChange<DataValidation>>,
+    #[serde(default)]
+    charts: Vec<ChartRefChange>,
+    #[serde(default)]
+    sparklines: Vec<SparklinePointChange>,
+    sources: Vec<SourceChange>,
+    names: Vec<NameChange>,
+}
+
+impl From<CellShiftPatchWire> for CellShiftPatch {
+    fn from(mut w: CellShiftPatchWire) -> Self {
+        hydrate_cells_palette(&mut w.cells, &w.style_palette);
+        Self {
+            sheet: w.sheet,
+            sheet_names: w.sheet_names,
+            rect: w.rect,
+            horizontal: w.horizontal,
+            insert: w.insert,
+            style_palette: w.style_palette,
+            cells: w.cells,
+            notes: w.notes,
+            threads: w.threads,
+            merges: w.merges,
+            merge_history: w.merge_history,
+            rich: w.rich,
+            links: w.links,
+            ignored_errors: w.ignored_errors,
+            cf: w.cf,
+            dv: w.dv,
+            charts: w.charts,
+            sparklines: w.sparklines,
+            sources: w.sources,
+            names: w.names,
+        }
+    }
 }
 
 impl CellShiftPatch {
@@ -692,6 +1060,7 @@ impl CellShiftPatch {
         let mut total = size_of::<Self>()
             + self.sheet_names.capacity() * size_of::<(usize, String)>()
             + self.sheet_names.iter().map(|(_, n)| n.len()).sum::<usize>()
+            + palette_estimated_bytes(&self.style_palette)
             + self.cells.capacity().saturating_sub(self.cells.len()) * size_of::<ShiftCell>()
             + self
                 .cells
@@ -829,10 +1198,11 @@ impl CellShiftPatch {
                 .iter()
                 .all(|(i, n)| *i < max_sheet && valid_name(n))
             && self.sheet_names.iter().any(|(i, _)| *i == self.sheet)
-            && self
-                .cells
-                .iter()
-                .all(|c| c.sheet < max_sheet && valid_point(c.row, c.col))
+            && valid_style_palette(&self.style_palette)
+            && self.cells.iter().all(|c| {
+                c.sheet < max_sheet
+                    && conditional_paste::valid_cell_with_palette(c, &self.style_palette, false)
+            })
             && valid_changes(&self.notes, valid_note)
             && valid_changes(&self.threads, valid_thread)
             && valid_changes(&self.merges, |r, c, v| {
@@ -924,6 +1294,7 @@ impl CellShiftPatch {
             rect: op.rect,
             horizontal: op.direction == crate::cells::Shift::Horizontal,
             insert: op.insert,
+            style_palette: Vec::new(),
             cells: Vec::new(),
             notes: Vec::new(),
             threads: Vec::new(),
@@ -963,6 +1334,7 @@ impl CellShiftPatch {
         let (a_target, b_target) = (&wb.sheets[sheet], &result.sheets[sheet]);
         match participant {
             P::CellsAndStyles => {
+                let mut palette = ShiftStylePaletteBuilder::new();
                 for (idx, (a, b)) in wb.sheets.iter().zip(&result.sheets).enumerate() {
                     let mut touched = CellJournal::default();
                     a.cells().diff_into_journal(b.cells(), &mut touched);
@@ -989,25 +1361,52 @@ impl CellShiftPatch {
                         {
                             continue;
                         }
-                        let old_style = old_id.map(|id| wb.styles.get(id).clone());
-                        let new_style = new_id.map(|id| result.styles.get(id).clone());
-                        let extras = |book: &Workbook, id: Option<u16>| {
-                            id.map(|id| StyleExtras::read(book, id))
-                                .filter(|e| *e != StyleExtras::default())
-                        };
-                        self.cells.push(ShiftCell {
-                            sheet: idx,
-                            row,
-                            col,
-                            before,
-                            after,
-                            before_style: old_style,
-                            after_style: new_style,
-                            before_extras: extras(wb, old_id),
-                            after_extras: extras(result, new_id),
-                        });
+                        let old_idx = palette.intern_before(wb, old_id);
+                        let new_idx = palette.intern_after(result, new_id);
+                        match (old_idx, new_idx) {
+                            (Some(bi), Some(ai)) => {
+                                self.cells.push(ShiftCell {
+                                    sheet: idx,
+                                    row,
+                                    col,
+                                    before,
+                                    after,
+                                    before_style: None,
+                                    after_style: None,
+                                    before_extras: None,
+                                    after_extras: None,
+                                    before_style_idx: bi,
+                                    after_style_idx: ai,
+                                    palette_ref: ShiftStylePaletteRef::default(),
+                                });
+                            }
+                            _ => {
+                                let old_style = old_id.map(|id| wb.styles.get(id).clone());
+                                let new_style = new_id.map(|id| result.styles.get(id).clone());
+                                let extras = |book: &Workbook, id: Option<u16>| {
+                                    id.map(|id| StyleExtras::read(book, id))
+                                        .filter(|e| *e != StyleExtras::default())
+                                };
+                                self.cells.push(ShiftCell {
+                                    sheet: idx,
+                                    row,
+                                    col,
+                                    before,
+                                    after,
+                                    before_style: old_style,
+                                    after_style: new_style,
+                                    before_extras: extras(wb, old_id),
+                                    after_extras: extras(result, new_id),
+                                    before_style_idx: None,
+                                    after_style_idx: None,
+                                    palette_ref: ShiftStylePaletteRef::default(),
+                                });
+                            }
+                        }
                     }
                 }
+                self.style_palette = palette.into_palette();
+                hydrate_cells_palette(&mut self.cells, &self.style_palette);
             }
             P::CellNotesAndThreads => {
                 self.notes = changes(&a_target.notes, &b_target.notes);
@@ -1199,9 +1598,28 @@ impl CellShiftPatch {
         let names = std::mem::replace(&mut canonical.names, self.names.clone());
         let sources = std::mem::replace(&mut canonical.sources, self.sources.clone());
         let charts = std::mem::replace(&mut canonical.charts, self.charts.clone());
+        let cells_match = canonical.cells.len() == self.cells.len()
+            && canonical.cells.iter().zip(&self.cells).all(|(a, b)| {
+                a.sheet == b.sheet
+                    && a.row == b.row
+                    && a.col == b.col
+                    && a.before == b.before
+                    && a.after == b.after
+                    && a.resolve_style(false, &canonical.style_palette)
+                        == b.resolve_style(false, &self.style_palette)
+                    && a.resolve_style(true, &canonical.style_palette)
+                        == b.resolve_style(true, &self.style_palette)
+            });
+        if !cells_match {
+            return None;
+        }
+        let palette = std::mem::replace(&mut canonical.style_palette, self.style_palette.clone());
+        let cells = std::mem::replace(&mut canonical.cells, self.cells.clone());
         if canonical != *self {
             return None;
         }
+        canonical.style_palette = palette;
+        canonical.cells = cells;
         canonical.sheet_names = sheet_names;
         canonical.sources = sources;
         canonical.names = names;
@@ -1345,11 +1763,11 @@ impl CellShiftPatch {
                 let new_rich = c.before != c.after
                     && sh.rich.contains_key(&(c.row, c.col))
                     && (c.sheet != self.sheet || !rich_changes.contains(&(c.row, c.col)));
+                let (exp_st, exp_ex) = c.resolve_style(!forward, &self.style_palette);
                 !new_rich
                     && ShiftValue::read(sh, c.row, c.col) == *pick(&c.before, &c.after, !forward)
-                    && id.map(|i| wb.styles.get(i))
-                        == pick(&c.before_style, &c.after_style, !forward).as_ref()
-                    && extras == *pick(&c.before_extras, &c.after_extras, !forward)
+                    && id.map(|i| wb.styles.get(i)) == exp_st
+                    && extras.as_ref() == exp_ex
             }),
             P::CellNotesAndThreads => {
                 map_matches(&sheet.notes, &self.notes, forward)
@@ -1596,13 +2014,14 @@ impl CellShiftPatch {
         if !self.can_install(wb) {
             return false;
         }
+        let interned_palette = ShiftCell::intern_style_palette(wb, &self.style_palette);
         for c in &self.cells {
             let sh = &mut wb.sheets[c.sheet];
             let desired = pick(&c.before, &c.after, forward);
             if ShiftValue::read(sh, c.row, c.col) != *desired {
                 sh.set(c.row, c.col, desired.to_cell());
             }
-            c.apply_style(wb, forward);
+            c.apply_style_with_palette(wb, forward, &self.style_palette, Some(&interned_palette));
         }
         self.replay_metadata(wb, forward)
     }
@@ -1775,5 +2194,57 @@ impl CellShiftPatch {
             | P::ScenariosAndProtectedRanges
             | P::LayoutAndPage => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod palette_perf_tests {
+    use super::*;
+    use crate::model::{Cell, Value, Workbook};
+
+    #[test]
+    fn shift_cell_palette_dedup_shrinks_wire_hydrates_legacy_apply_and_reads_inline_json() {
+        let mut before = Workbook::new_blank();
+        let mut bold = CellStyle::default();
+        bold.bold = true;
+        bold.font = "Microsoft YaHei".into();
+        let sid = before.styles.intern(bold.clone());
+        let mut after = before.clone();
+        for r in 0..300u32 {
+            after.sheets[0].set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+            after.sheets[0].set_style(r, 0, sid);
+        }
+        let patch = ConditionalPastePatch::between(&before, &after, 0, false, false).unwrap();
+        assert_eq!(patch.style_palette.len(), 1);
+        assert!(patch.cells.iter().all(|c| c.after_style.is_none() && c.after_style_idx == Some(0)));
+        let paletted_json = serde_json::to_string(&patch).unwrap();
+        // Compare against un-paletted inline representation.
+        let mut inline_patch = patch.clone();
+        inline_patch.style_palette.clear();
+        for c in &mut inline_patch.cells {
+            c.after_style_idx = None;
+            c.after_style = Some(bold.clone());
+        }
+        let inline_json = serde_json::to_string(&inline_patch).unwrap();
+        assert!(
+            paletted_json.len() * 3 < inline_json.len(),
+            "paletted JSON ({}B) should be >3x smaller than inline ({}B)",
+            paletted_json.len(),
+            inline_json.len()
+        );
+        // Deserialize paletted patch and verify per-cell ShiftCell::apply_style works without explicit palette arg.
+        let decoded: ConditionalPastePatch = serde_json::from_str(&paletted_json).unwrap();
+        assert!(decoded.wire_valid());
+        let mut replica = before.clone();
+        for c in &decoded.cells {
+            c.apply_style(&mut replica, true);
+        }
+        assert!(replica.styles.get(replica.sheet(0).style_of(150, 0)).bold);
+        // Legacy inline JSON still deserializes and applies identically.
+        let legacy_decoded: ConditionalPastePatch = serde_json::from_str(&inline_json).unwrap();
+        assert!(legacy_decoded.wire_valid());
+        let mut legacy_rep = before;
+        assert!(legacy_decoded.apply(&mut legacy_rep, true));
+        assert!(legacy_rep.styles.get(legacy_rep.sheet(0).style_of(150, 0)).bold);
     }
 }
