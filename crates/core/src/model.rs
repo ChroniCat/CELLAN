@@ -470,36 +470,56 @@ fn replacement_projection(
     }
 }
 
+fn next_metadata_rev() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Rarely edited per-cell metadata shared by save, calculation and undo snapshots.
 #[derive(Clone, Debug)]
-pub struct CellMetadata<K, V>(std::sync::Arc<HashMap<K, V>>);
+pub struct CellMetadata<K, V> {
+    map: std::sync::Arc<HashMap<K, V>>,
+    rev: u64,
+}
 
 impl<K, V> Default for CellMetadata<K, V> {
-    fn default() -> Self { Self(Default::default()) }
+    fn default() -> Self { Self { map: Default::default(), rev: 0 } }
 }
 
 impl<K, V> From<HashMap<K, V>> for CellMetadata<K, V> {
-    fn from(map: HashMap<K, V>) -> Self { Self(std::sync::Arc::new(map)) }
+    fn from(map: HashMap<K, V>) -> Self {
+        let rev = if map.is_empty() { 0 } else { next_metadata_rev() };
+        Self { map: std::sync::Arc::new(map), rev }
+    }
 }
 
 impl<K: Eq + std::hash::Hash, V> FromIterator<(K, V)> for CellMetadata<K, V> {
     fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
-        Self(std::sync::Arc::new(iter.into_iter().collect()))
+        let map: HashMap<K, V> = iter.into_iter().collect();
+        let rev = if map.is_empty() { 0 } else { next_metadata_rev() };
+        Self { map: std::sync::Arc::new(map), rev }
     }
 }
 
 impl<K, V> CellMetadata<K, V> {
     pub fn new() -> Self { Self::default() }
 
+    #[inline]
+    pub fn revision(&self) -> u64 { self.rev }
+
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
+        std::sync::Arc::ptr_eq(&self.map, &other.map)
     }
 
     pub fn clear(&mut self) {
-        if let Some(unique) = std::sync::Arc::get_mut(&mut self.0) {
-            unique.clear();
-        } else if !self.0.is_empty() {
-            self.0 = Default::default();
+        if let Some(unique) = std::sync::Arc::get_mut(&mut self.map) {
+            if !unique.is_empty() {
+                unique.clear();
+                self.rev = next_metadata_rev();
+            }
+        } else if !self.map.is_empty() {
+            self.map = Default::default();
+            self.rev = next_metadata_rev();
         }
     }
 
@@ -509,16 +529,17 @@ impl<K, V> CellMetadata<K, V> {
         K: Eq + std::hash::Hash + Clone,
         V: Clone,
     {
-        if self.0.is_empty() || !self.0.contains_key(key) {
+        if self.map.is_empty() || !self.map.contains_key(key) {
             return None;
         }
-        std::sync::Arc::make_mut(&mut self.0).remove(key)
+        self.rev = next_metadata_rev();
+        std::sync::Arc::make_mut(&mut self.map).remove(key)
     }
 }
 
 impl<K: Eq + std::hash::Hash, V, const N: usize> From<[(K, V); N]> for CellMetadata<K, V> {
     fn from(entries: [(K, V); N]) -> Self {
-        Self(std::sync::Arc::new(HashMap::from(entries)))
+        Self::from(HashMap::from(entries))
     }
 }
 
@@ -528,7 +549,8 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> Extend<(K, V)> for CellMetadata<
         if iter.peek().is_none() {
             return;
         }
-        std::sync::Arc::make_mut(&mut self.0).extend(iter);
+        self.rev = next_metadata_rev();
+        std::sync::Arc::make_mut(&mut self.map).extend(iter);
     }
 }
 
@@ -536,7 +558,7 @@ impl<K: Eq + std::hash::Hash + serde::Serialize, V: serde::Serialize> serde::Ser
     for CellMetadata<K, V>
 {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
+        self.map.serialize(serializer)
     }
 }
 
@@ -550,25 +572,28 @@ impl<'de, K: Eq + std::hash::Hash + serde::Deserialize<'de>, V: serde::Deseriali
 
 impl<K, V> std::ops::Deref for CellMetadata<K, V> {
     type Target = HashMap<K, V>;
-    fn deref(&self) -> &Self::Target { &self.0 }
+    fn deref(&self) -> &Self::Target { &self.map }
 }
 
 impl<K: Clone, V: Clone> std::ops::DerefMut for CellMetadata<K, V> {
-    fn deref_mut(&mut self) -> &mut Self::Target { std::sync::Arc::make_mut(&mut self.0) }
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.rev = next_metadata_rev();
+        std::sync::Arc::make_mut(&mut self.map)
+    }
 }
 
 impl<K: Clone, V: Clone> IntoIterator for CellMetadata<K, V> {
     type Item = (K, V);
     type IntoIter = std::collections::hash_map::IntoIter<K, V>;
-    fn into_iter(self) -> Self::IntoIter { std::sync::Arc::unwrap_or_clone(self.0).into_iter() }
+    fn into_iter(self) -> Self::IntoIter { std::sync::Arc::unwrap_or_clone(self.map).into_iter() }
 }
 
 impl<K: Eq + std::hash::Hash, V: PartialEq> PartialEq for CellMetadata<K, V> {
-    fn eq(&self, other: &Self) -> bool { std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0 }
+    fn eq(&self, other: &Self) -> bool { std::sync::Arc::ptr_eq(&self.map, &other.map) || self.map == other.map }
 }
 
 impl<K: Eq + std::hash::Hash, V: PartialEq> PartialEq<HashMap<K, V>> for CellMetadata<K, V> {
-    fn eq(&self, other: &HashMap<K, V>) -> bool { &*self.0 == other }
+    fn eq(&self, other: &HashMap<K, V>) -> bool { &*self.map == other }
 }
 
 impl<K: Eq + std::hash::Hash, V: Eq> Eq for CellMetadata<K, V> {}
@@ -748,19 +773,207 @@ impl<'a, T: Clone> IntoIterator for &'a mut SharedList<T> {
     fn into_iter(self) -> Self::IntoIter { std::sync::Arc::make_mut(&mut self.0).iter_mut() }
 }
 
-/// Page-level 256-row bitmap journal (`cleared` and `style_edits`).
-/// Stores 1 bit per cell per `(page, col)` (`[u64; 4]` = 32 bytes for 256 rows),
-/// shrinking 1,000,000 cleared/styled cells from ~48 MB `HashSet<CellRef>` to ~750 KB.
+/// Threshold (in `(page, col)` entries) above which `CellJournal::insert_rect`
+/// stores a compact inclusive rectangle instead of expanding page bitmaps.
+const JOURNAL_COMPACT_RECT_PAGES: u64 = 64;
+
+#[inline]
+fn journal_rect_area((r1, c1, r2, c2): (u32, u32, u32, u32)) -> usize {
+    ((u64::from(r2) - u64::from(r1) + 1) * (u64::from(c2) - u64::from(c1) + 1)) as usize
+}
+
+#[inline]
+fn journal_rects_contain(rects: &[(u32, u32, u32, u32)], key: &CellRef) -> bool {
+    rects
+        .iter()
+        .any(|&(r1, c1, r2, c2)| key.row >= r1 && key.row <= r2 && key.col >= c1 && key.col <= c2)
+}
+
+#[inline]
+fn journal_rects_page_mask(rects: &[(u32, u32, u32, u32)], p: u32, col: u32) -> [u64; 4] {
+    let base = p * crate::store::PAGE_ROWS;
+    let end = base + (crate::store::PAGE_ROWS - 1);
+    let mut mask = [0u64; 4];
+    for &(r1, c1, r2, c2) in rects {
+        if col < c1 || col > c2 || r2 < base || r1 > end {
+            continue;
+        }
+        let lo = r1.saturating_sub(base);
+        let hi = (r2 - base).min(crate::store::PAGE_ROWS - 1);
+        let m = crate::store::row_range_mask(lo, hi);
+        for w in 0..4 {
+            mask[w] |= m[w];
+        }
+        if mask == [u64::MAX; 4] {
+            break;
+        }
+    }
+    mask
+}
+
+/// Subtract `cut` from `base`, appending up to 4 pairwise-disjoint inclusive sub-rectangles.
+fn journal_rect_diff_into(
+    base: (u32, u32, u32, u32),
+    cut: (u32, u32, u32, u32),
+    out: &mut Vec<(u32, u32, u32, u32)>,
+) {
+    let (r1, c1, r2, c2) = base;
+    let (cr1, cc1, cr2, cc2) = cut;
+    if r2 < cr1 || r1 > cr2 || c2 < cc1 || c1 > cc2 {
+        out.push(base);
+        return;
+    }
+    let ir1 = r1.max(cr1);
+    let ir2 = r2.min(cr2);
+    let ic1 = c1.max(cc1);
+    let ic2 = c2.min(cc2);
+    if r1 < ir1 {
+        out.push((r1, c1, ir1 - 1, c2));
+    }
+    if ir2 < r2 {
+        out.push((ir2 + 1, c1, r2, c2));
+    }
+    if c1 < ic1 {
+        out.push((ir1, c1, ir2, ic1 - 1));
+    }
+    if ic2 < c2 {
+        out.push((ir1, ic2 + 1, ir2, c2));
+    }
+}
+
+fn journal_subtract_rects(
+    base: (u32, u32, u32, u32),
+    cuts: &[(u32, u32, u32, u32)],
+) -> Vec<(u32, u32, u32, u32)> {
+    let mut cur = vec![base];
+    let mut next = Vec::new();
+    for &cut in cuts {
+        next.clear();
+        for r in cur.drain(..) {
+            journal_rect_diff_into(r, cut, &mut next);
+        }
+        std::mem::swap(&mut cur, &mut next);
+        if cur.is_empty() {
+            break;
+        }
+    }
+    cur
+}
+
+fn coalesce_journal_rects(rects: &mut Vec<(u32, u32, u32, u32)>) {
+    if rects.len() <= 1 {
+        return;
+    }
+    loop {
+        let mut merged = false;
+        'outer: for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let (ar1, ac1, ar2, ac2) = rects[i];
+                let (br1, bc1, br2, bc2) = rects[j];
+                if ar1 == br1
+                    && ar2 == br2
+                    && (ac2.checked_add(1) == Some(bc1) || bc2.checked_add(1) == Some(ac1))
+                {
+                    rects[i] = (ar1, ac1.min(bc1), ar2, ac2.max(bc2));
+                    rects.swap_remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+                if ac1 == bc1
+                    && ac2 == bc2
+                    && (ar2.checked_add(1) == Some(br1) || br2.checked_add(1) == Some(ar1))
+                {
+                    rects[i] = (ar1.min(br1), ac1, ar2.max(br2), ac2);
+                    rects.swap_remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !merged {
+            break;
+        }
+    }
+}
+
+/// Page-level 256-row bitmap journal (`cleared` and `style_edits`) with compact
+/// pairwise-disjoint rectangle spans for large/whole-axis rectangles.
+/// Invariants:
+/// - `rects` are pairwise disjoint and non-empty (`r1 <= r2 && c1 <= c2`).
+/// - No bit set in `pages` lies inside any rectangle in `rects`.
+/// - `len` equals the exact total number of distinct cells in `pages` and `rects`.
 #[derive(Clone, Debug, Default)]
 pub struct CellJournal {
     pages: std::sync::Arc<HashMap<(u32, u32), [u64; 4]>>,
+    rects: std::sync::Arc<Vec<(u32, u32, u32, u32)>>,
     len: usize,
 }
 
 impl PartialEq for CellJournal {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len
-            && (std::sync::Arc::ptr_eq(&self.pages, &other.pages) || self.pages == other.pages)
+        if self.len != other.len {
+            return false;
+        }
+        if std::sync::Arc::ptr_eq(&self.pages, &other.pages)
+            && std::sync::Arc::ptr_eq(&self.rects, &other.rects)
+        {
+            return true;
+        }
+        if self.rects.is_empty() && other.rects.is_empty() {
+            return self.pages == other.pages;
+        }
+        if self.pages.is_empty() && other.pages.is_empty() {
+            return *self.rects == *other.rects
+                || self
+                    .rects
+                    .iter()
+                    .all(|&r| journal_subtract_rects(r, &other.rects).is_empty());
+        }
+        // Equal cardinalities: `self == other` iff `self ⊆ other`.
+        for (&(p, col), &bits) in self.pages.iter() {
+            let mut covered = other.pages.get(&(p, col)).copied().unwrap_or([0; 4]);
+            if !other.rects.is_empty() {
+                let rm = journal_rects_page_mask(&other.rects, p, col);
+                for w in 0..4 {
+                    covered[w] |= rm[w];
+                }
+            }
+            for w in 0..4 {
+                if (bits[w] & !covered[w]) != 0 {
+                    return false;
+                }
+            }
+        }
+        let max_other_page_cells = other.pages.len().saturating_mul(crate::store::PAGE_ROWS as usize);
+        let mut leftover_cells = 0usize;
+        for &r in self.rects.iter() {
+            for sub in journal_subtract_rects(r, &other.rects) {
+                leftover_cells = leftover_cells.saturating_add(journal_rect_area(sub));
+                if leftover_cells > max_other_page_cells {
+                    return false;
+                }
+                let (sr1, sc1, sr2, sc2) = sub;
+                let fp = sr1 / crate::store::PAGE_ROWS;
+                let lp = sr2 / crate::store::PAGE_ROWS;
+                for p in fp..=lp {
+                    let base = p * crate::store::PAGE_ROWS;
+                    let lo = sr1.saturating_sub(base);
+                    let hi = (sr2 - base).min(crate::store::PAGE_ROWS - 1);
+                    let need = crate::store::row_range_mask(lo, hi);
+                    for col in sc1..=sc2 {
+                        let Some(have) = other.pages.get(&(p, col)) else {
+                            return false;
+                        };
+                        for w in 0..4 {
+                            if (need[w] & !have[w]) != 0 {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -786,8 +999,12 @@ impl Extend<CellRef> for CellJournal {
         if iter.peek().is_none() {
             return;
         }
+        let has_rects = !self.rects.is_empty();
         let pages = std::sync::Arc::make_mut(&mut self.pages);
         for key in iter {
+            if has_rects && journal_rects_contain(&self.rects, &key) {
+                continue;
+            }
             let p = key.row / crate::store::PAGE_ROWS;
             let off = (key.row % crate::store::PAGE_ROWS) as usize;
             let mask = 1u64 << (off % 64);
@@ -819,7 +1036,15 @@ impl CellJournal {
     }
 
     #[inline]
+    pub(crate) fn rects(&self) -> &[(u32, u32, u32, u32)] {
+        &self.rects
+    }
+
+    #[inline]
     pub fn contains(&self, key: &CellRef) -> bool {
+        if !self.rects.is_empty() && journal_rects_contain(&self.rects, key) {
+            return true;
+        }
         let Some(bits) = self.pages.get(&(key.row / crate::store::PAGE_ROWS, key.col)) else {
             return false;
         };
@@ -839,27 +1064,71 @@ impl CellJournal {
         true
     }
 
-    /// Batch-mark an entire rectangle `[r1..=r2, c1..=c2]` using 64-bit word masks.
+    /// Batch-mark an entire rectangle `[r1..=r2, c1..=c2]`.
+    /// Small rectangles use 64-bit word masks per `(page, col)`; large / whole-axis
+    /// rectangles are stored as compact disjoint intervals in O(1) memory & time.
     pub fn insert_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) {
         if r1 > r2 || c1 > c2 {
             return;
         }
         let first_p = r1 / crate::store::PAGE_ROWS;
         let last_p = r2 / crate::store::PAGE_ROWS;
+        let pages_needed =
+            (u64::from(last_p) - u64::from(first_p) + 1) * (u64::from(c2) - u64::from(c1) + 1);
+        if pages_needed > JOURNAL_COMPACT_RECT_PAGES {
+            let pieces = if self.rects.is_empty() {
+                vec![(r1, c1, r2, c2)]
+            } else {
+                journal_subtract_rects((r1, c1, r2, c2), &self.rects)
+            };
+            if pieces.is_empty() {
+                return;
+            }
+            if !self.pages.is_empty() {
+                let mut removed_page_bits = 0usize;
+                let pages = std::sync::Arc::make_mut(&mut self.pages);
+                pages.retain(|&(p, col), bits| {
+                    let rm = journal_rects_page_mask(&pieces, p, col);
+                    if rm != [0; 4] {
+                        for w in 0..4 {
+                            let hit = bits[w] & rm[w];
+                            if hit != 0 {
+                                bits[w] &= !hit;
+                                removed_page_bits += hit.count_ones() as usize;
+                            }
+                        }
+                    }
+                    *bits != [0; 4]
+                });
+                self.len -= removed_page_bits;
+            }
+            let rects = std::sync::Arc::make_mut(&mut self.rects);
+            for piece in pieces {
+                self.len += journal_rect_area(piece);
+                rects.push(piece);
+            }
+            coalesce_journal_rects(rects);
+            return;
+        }
+
+        let has_rects = !self.rects.is_empty();
         let pages = std::sync::Arc::make_mut(&mut self.pages);
         for p in first_p..=last_p {
             let base = p * crate::store::PAGE_ROWS;
-            let lo = r1.saturating_sub(base) as usize;
-            let hi = (r2 - base).min(crate::store::PAGE_ROWS - 1) as usize;
-            let mut mask = [0u64; 4];
-            if lo == 0 && hi == 255 {
-                mask = [u64::MAX; 4];
-            } else {
-                for r in lo..=hi {
-                    mask[r / 64] |= 1u64 << (r % 64);
-                }
-            }
+            let lo = r1.saturating_sub(base);
+            let hi = (r2 - base).min(crate::store::PAGE_ROWS - 1);
+            let base_mask = crate::store::row_range_mask(lo, hi);
             for col in c1..=c2 {
+                let mut mask = base_mask;
+                if has_rects {
+                    let rm = journal_rects_page_mask(&self.rects, p, col);
+                    for w in 0..4 {
+                        mask[w] &= !rm[w];
+                    }
+                    if mask == [0; 4] {
+                        continue;
+                    }
+                }
                 let entry = pages.entry((p, col)).or_default();
                 for w in 0..4 {
                     let added = mask[w] & !entry[w];
@@ -875,6 +1144,17 @@ impl CellJournal {
     pub fn remove(&mut self, key: &CellRef) -> bool {
         if !self.contains(key) {
             return false;
+        }
+        if !self.rects.is_empty() && journal_rects_contain(&self.rects, key) {
+            let mut new_rects = Vec::with_capacity(self.rects.len() + 3);
+            let cut = (key.row, key.col, key.row, key.col);
+            for &rect in self.rects.iter() {
+                journal_rect_diff_into(rect, cut, &mut new_rects);
+            }
+            coalesce_journal_rects(&mut new_rects);
+            self.rects = std::sync::Arc::new(new_rects);
+            self.len -= 1;
+            return true;
         }
         let page_key = (key.row / crate::store::PAGE_ROWS, key.col);
         let off = (key.row % crate::store::PAGE_ROWS) as usize;
@@ -896,15 +1176,22 @@ impl CellJournal {
         } else if !self.pages.is_empty() {
             self.pages = Default::default();
         }
+        if let Some(unique) = std::sync::Arc::get_mut(&mut self.rects) {
+            unique.clear();
+        } else if !self.rects.is_empty() {
+            self.rects = Default::default();
+        }
         self.len = 0;
     }
 
     #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.pages, &other.pages)
+            && std::sync::Arc::ptr_eq(&self.rects, &other.rects)
     }
 
-    /// Page-wise bitwise difference: removes all entries present in `other` without per-cell decoding.
+    /// Page- and rectangle-level bitwise difference: removes all entries present in `other`
+    /// without per-cell decoding or expanding compact rectangles.
     pub fn subtract(&mut self, other: &Self) {
         if self.is_empty() || other.is_empty() {
             return;
@@ -913,13 +1200,67 @@ impl CellJournal {
             self.clear();
             return;
         }
-        self.retain_page_masks(|p, col, bits| {
-            if let Some(other_bits) = other.pages.get(&(p, col)) {
-                for w in 0..4 {
-                    bits[w] &= !other_bits[w];
+        if !other.rects.is_empty() {
+            if !self.rects.is_empty() {
+                let mut new_rects = Vec::with_capacity(self.rects.len());
+                let mut old_area = 0usize;
+                let mut new_area = 0usize;
+                for &r in self.rects.iter() {
+                    old_area += journal_rect_area(r);
+                    for sub in journal_subtract_rects(r, &other.rects) {
+                        new_area += journal_rect_area(sub);
+                        new_rects.push(sub);
+                    }
+                }
+                coalesce_journal_rects(&mut new_rects);
+                self.rects = std::sync::Arc::new(new_rects);
+                self.len -= old_area - new_area;
+            }
+            if !self.pages.is_empty() {
+                let mut removed = 0usize;
+                let pages = std::sync::Arc::make_mut(&mut self.pages);
+                pages.retain(|&(p, col), bits| {
+                    let rm = journal_rects_page_mask(&other.rects, p, col);
+                    if rm != [0; 4] {
+                        for w in 0..4 {
+                            let hit = bits[w] & rm[w];
+                            if hit != 0 {
+                                bits[w] &= !hit;
+                                removed += hit.count_ones() as usize;
+                            }
+                        }
+                    }
+                    *bits != [0; 4]
+                });
+                self.len -= removed;
+            }
+        }
+        if !other.pages.is_empty() {
+            if !self.pages.is_empty() {
+                let mut removed = 0usize;
+                let pages = std::sync::Arc::make_mut(&mut self.pages);
+                pages.retain(|&(p, col), bits| {
+                    if let Some(other_bits) = other.pages.get(&(p, col)) {
+                        for w in 0..4 {
+                            let hit = bits[w] & other_bits[w];
+                            if hit != 0 {
+                                bits[w] &= !hit;
+                                removed += hit.count_ones() as usize;
+                            }
+                        }
+                    }
+                    *bits != [0; 4]
+                });
+                self.len -= removed;
+            }
+            if !self.rects.is_empty() {
+                for (&(p, col), &other_bits) in other.pages.iter() {
+                    if journal_rects_page_mask(&self.rects, p, col) != [0; 4] {
+                        self.clear_page_mask(p, col, other_bits);
+                    }
                 }
             }
-        });
+        }
     }
 
     pub(crate) fn remove_if_present(&mut self, key: &CellRef) {
@@ -927,9 +1268,18 @@ impl CellJournal {
     }
 
     /// Bitwise OR a 256-row mask directly into page `(p, col)` without decoding coordinates.
-    pub(crate) fn or_page_mask(&mut self, p: u32, col: u32, mask: [u64; 4]) {
+    pub(crate) fn or_page_mask(&mut self, p: u32, col: u32, mut mask: [u64; 4]) {
         if mask == [0; 4] {
             return;
+        }
+        if !self.rects.is_empty() {
+            let rm = journal_rects_page_mask(&self.rects, p, col);
+            for w in 0..4 {
+                mask[w] &= !rm[w];
+            }
+            if mask == [0; 4] {
+                return;
+            }
         }
         let pages = std::sync::Arc::make_mut(&mut self.pages);
         let entry = pages.entry((p, col)).or_default();
@@ -944,20 +1294,61 @@ impl CellJournal {
 
     /// Bitwise clear a 256-row mask from page `(p, col)` without decoding coordinates.
     pub(crate) fn clear_page_mask(&mut self, p: u32, col: u32, mask: [u64; 4]) {
-        if self.len == 0 || mask == [0; 4] || !self.pages.contains_key(&(p, col)) {
+        if self.len == 0 || mask == [0; 4] {
             return;
         }
-        let pages = std::sync::Arc::make_mut(&mut self.pages);
-        if let Some(entry) = pages.get_mut(&(p, col)) {
-            for w in 0..4 {
-                let removed = entry[w] & mask[w];
-                if removed != 0 {
-                    entry[w] &= !removed;
-                    self.len -= removed.count_ones() as usize;
+        if self.pages.contains_key(&(p, col)) {
+            let pages = std::sync::Arc::make_mut(&mut self.pages);
+            if let Some(entry) = pages.get_mut(&(p, col)) {
+                for w in 0..4 {
+                    let removed = entry[w] & mask[w];
+                    if removed != 0 {
+                        entry[w] &= !removed;
+                        self.len -= removed.count_ones() as usize;
+                    }
+                }
+                if *entry == [0; 4] {
+                    pages.remove(&(p, col));
                 }
             }
-            if *entry == [0; 4] {
-                pages.remove(&(p, col));
+        }
+        if !self.rects.is_empty() {
+            let base = p * crate::store::PAGE_ROWS;
+            let end = base + (crate::store::PAGE_ROWS - 1);
+            let hits = self
+                .rects
+                .iter()
+                .any(|&(r1, c1, r2, c2)| col >= c1 && col <= c2 && r1 <= end && r2 >= base);
+            if hits {
+                let page_cut = (base, col, end, col);
+                let mut kept_in_page = [0u64; 4];
+                let mut new_rects = Vec::with_capacity(self.rects.len() + 4);
+                let mut rect_removed = 0usize;
+                for &rect in self.rects.iter() {
+                    if col >= rect.1 && col <= rect.3 && rect.0 <= end && rect.2 >= base {
+                        let ir1 = rect.0.max(base);
+                        let ir2 = rect.2.min(end);
+                        let m = crate::store::row_range_mask(ir1 - base, ir2 - base);
+                        for w in 0..4 {
+                            let removed = m[w] & mask[w];
+                            rect_removed += removed.count_ones() as usize;
+                            kept_in_page[w] |= m[w] & !mask[w];
+                        }
+                        journal_rect_diff_into(rect, page_cut, &mut new_rects);
+                    } else {
+                        new_rects.push(rect);
+                    }
+                }
+                coalesce_journal_rects(&mut new_rects);
+                self.rects = std::sync::Arc::new(new_rects);
+                self.len -= rect_removed;
+                if kept_in_page != [0; 4] {
+                    let pages = std::sync::Arc::make_mut(&mut self.pages);
+                    let entry = pages.entry((p, col)).or_default();
+                    for w in 0..4 {
+                        entry[w] |= kept_in_page[w];
+                    }
+                }
             }
         }
     }
@@ -967,25 +1358,70 @@ impl CellJournal {
         if self.len == 0 {
             return;
         }
-        let pages = std::sync::Arc::make_mut(&mut self.pages);
         let mut new_len = 0usize;
-        pages.retain(|&(pi, col), bits| {
-            f(pi, col, bits);
-            let cnt = (bits[0].count_ones()
-                + bits[1].count_ones()
-                + bits[2].count_ones()
-                + bits[3].count_ones()) as usize;
-            new_len += cnt;
-            cnt > 0
-        });
+        if !self.pages.is_empty() {
+            let pages = std::sync::Arc::make_mut(&mut self.pages);
+            pages.retain(|&(pi, col), bits| {
+                f(pi, col, bits);
+                let cnt = (bits[0].count_ones()
+                    + bits[1].count_ones()
+                    + bits[2].count_ones()
+                    + bits[3].count_ones()) as usize;
+                new_len += cnt;
+                cnt > 0
+            });
+        }
+        if !self.rects.is_empty() {
+            let old_rects = std::mem::take(&mut self.rects);
+            let pages = std::sync::Arc::make_mut(&mut self.pages);
+            let mut kept_rects = Vec::new();
+            for &(r1, c1, r2, c2) in old_rects.iter() {
+                let fp = r1 / crate::store::PAGE_ROWS;
+                let lp = r2 / crate::store::PAGE_ROWS;
+                let mut all_unchanged = true;
+                let mut spilled: Vec<(u32, u32, [u64; 4])> = Vec::new();
+                for p in fp..=lp {
+                    let base = p * crate::store::PAGE_ROWS;
+                    let lo = r1.saturating_sub(base);
+                    let hi = (r2 - base).min(crate::store::PAGE_ROWS - 1);
+                    let orig = crate::store::row_range_mask(lo, hi);
+                    for col in c1..=c2 {
+                        let mut bits = orig;
+                        f(p, col, &mut bits);
+                        if bits != orig {
+                            all_unchanged = false;
+                        }
+                        if bits != [0; 4] {
+                            spilled.push((p, col, bits));
+                        }
+                    }
+                }
+                if all_unchanged {
+                    new_len += journal_rect_area((r1, c1, r2, c2));
+                    kept_rects.push((r1, c1, r2, c2));
+                } else {
+                    for (p, col, bits) in spilled {
+                        let entry = pages.entry((p, col)).or_default();
+                        for w in 0..4 {
+                            let added = bits[w] & !entry[w];
+                            entry[w] |= added;
+                            new_len += added.count_ones() as usize;
+                        }
+                    }
+                }
+            }
+            self.rects = std::sync::Arc::new(kept_rects);
+        }
         self.len = new_len;
     }
 
     pub fn payload_bytes(&self) -> usize {
-        self.pages.capacity() * (std::mem::size_of::<(u32, u32)>() + std::mem::size_of::<[u64; 4]>() + 1)
+        self.pages.capacity()
+            * (std::mem::size_of::<(u32, u32)>() + std::mem::size_of::<[u64; 4]>() + 1)
+            + self.rects.capacity() * std::mem::size_of::<(u32, u32, u32, u32)>()
     }
 
-    /// Page-wise bitwise OR union with `other` (zero per-cell decoding).
+    /// Page- and rectangle-level union with `other` (zero per-cell decoding).
     pub fn union_from(&mut self, other: &Self) {
         if other.is_empty() {
             return;
@@ -994,24 +1430,40 @@ impl CellJournal {
             *self = other.clone();
             return;
         }
-        if std::sync::Arc::ptr_eq(&self.pages, &other.pages) {
+        if self.ptr_eq(other) {
             return;
         }
-        let pages = std::sync::Arc::make_mut(&mut self.pages);
-        for (&key, words) in other.pages.iter() {
-            let entry = pages.entry(key).or_default();
-            for w in 0..4 {
-                let added = words[w] & !entry[w];
-                if added != 0 {
-                    entry[w] |= added;
-                    self.len += added.count_ones() as usize;
+        for &(r1, c1, r2, c2) in other.rects.iter() {
+            self.insert_rect(r1, c1, r2, c2);
+        }
+        if !other.pages.is_empty() {
+            let has_rects = !self.rects.is_empty();
+            let pages = std::sync::Arc::make_mut(&mut self.pages);
+            for (&(p, col), words) in other.pages.iter() {
+                let mut mask = *words;
+                if has_rects {
+                    let rm = journal_rects_page_mask(&self.rects, p, col);
+                    for w in 0..4 {
+                        mask[w] &= !rm[w];
+                    }
+                    if mask == [0; 4] {
+                        continue;
+                    }
+                }
+                let entry = pages.entry((p, col)).or_default();
+                for w in 0..4 {
+                    let added = mask[w] & !entry[w];
+                    if added != 0 {
+                        entry[w] |= added;
+                        self.len += added.count_ones() as usize;
+                    }
                 }
             }
         }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = CellRef> + '_ {
-        self.pages.iter().flat_map(|(&(p, col), words)| {
+        let page_iter = self.pages.iter().flat_map(|(&(p, col), words)| {
             let base = p * crate::store::PAGE_ROWS;
             words.iter().enumerate().flat_map(move |(w, &bits)| {
                 let mut bits = bits;
@@ -1024,24 +1476,37 @@ impl CellJournal {
                     Some(CellRef::new(base + w as u32 * 64 + tz, col))
                 })
             })
-        })
+        });
+        let rect_iter = self.rects.iter().flat_map(|&(r1, c1, r2, c2)| {
+            (r1..=r2).flat_map(move |r| (c1..=c2).map(move |c| CellRef::new(r, c)))
+        });
+        page_iter.chain(rect_iter)
     }
 
     pub fn drain(&mut self) -> impl Iterator<Item = CellRef> {
         let old = std::mem::take(self);
-        std::sync::Arc::unwrap_or_clone(old.pages).into_iter().flat_map(|((p, col), words)| {
-            let base = p * crate::store::PAGE_ROWS;
-            words.into_iter().enumerate().flat_map(move |(w, mut bits)| {
-                std::iter::from_fn(move || {
-                    if bits == 0 {
-                        return None;
-                    }
-                    let tz = bits.trailing_zeros();
-                    bits &= bits - 1;
-                    Some(CellRef::new(base + w as u32 * 64 + tz, col))
-                })
-            })
-        })
+        let page_iter =
+            std::sync::Arc::unwrap_or_clone(old.pages)
+                .into_iter()
+                .flat_map(|((p, col), words)| {
+                    let base = p * crate::store::PAGE_ROWS;
+                    words.into_iter().enumerate().flat_map(move |(w, mut bits)| {
+                        std::iter::from_fn(move || {
+                            if bits == 0 {
+                                return None;
+                            }
+                            let tz = bits.trailing_zeros();
+                            bits &= bits - 1;
+                            Some(CellRef::new(base + w as u32 * 64 + tz, col))
+                        })
+                    })
+                });
+        let rect_iter = std::sync::Arc::unwrap_or_clone(old.rects)
+            .into_iter()
+            .flat_map(|(r1, c1, r2, c2)| {
+                (r1..=r2).flat_map(move |r| (c1..=c2).map(move |c| CellRef::new(r, c)))
+            });
+        page_iter.chain(rect_iter)
     }
 
     pub fn retain(&mut self, mut f: impl FnMut(&CellRef) -> bool) {
@@ -1049,27 +1514,86 @@ impl CellJournal {
             return;
         }
         let mut new_len = 0usize;
-        std::sync::Arc::make_mut(&mut self.pages).retain(|&(p, col), words| {
-            let base = p * crate::store::PAGE_ROWS;
-            let mut keep_page = false;
-            for (w, word) in words.iter_mut().enumerate() {
-                let mut bits = *word;
-                let mut kept = 0u64;
-                while bits != 0 {
-                    let tz = bits.trailing_zeros();
-                    let bit = 1u64 << tz;
-                    let cref = CellRef::new(base + w as u32 * 64 + tz, col);
-                    if f(&cref) {
-                        kept |= bit;
-                        new_len += 1;
+        if !self.pages.is_empty() {
+            std::sync::Arc::make_mut(&mut self.pages).retain(|&(p, col), words| {
+                let base = p * crate::store::PAGE_ROWS;
+                let mut keep_page = false;
+                for (w, word) in words.iter_mut().enumerate() {
+                    let mut bits = *word;
+                    let mut kept = 0u64;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        let bit = 1u64 << tz;
+                        let cref = CellRef::new(base + w as u32 * 64 + tz, col);
+                        if f(&cref) {
+                            kept |= bit;
+                            new_len += 1;
+                        }
+                        bits &= bits - 1;
                     }
-                    bits &= bits - 1;
+                    *word = kept;
+                    keep_page |= kept != 0;
                 }
-                *word = kept;
-                keep_page |= kept != 0;
+                keep_page
+            });
+        }
+        if !self.rects.is_empty() {
+            let old_rects = std::mem::take(&mut self.rects);
+            let mut kept_rects = Vec::new();
+            let mut extra_pages: Vec<(u32, u32, [u64; 4])> = Vec::new();
+            for &(r1, c1, r2, c2) in old_rects.iter() {
+                let mut all_kept = true;
+                let mut any_kept = false;
+                let fp = r1 / crate::store::PAGE_ROWS;
+                let lp = r2 / crate::store::PAGE_ROWS;
+                let start_extra = extra_pages.len();
+                for p in fp..=lp {
+                    let base = p * crate::store::PAGE_ROWS;
+                    let lo = r1.saturating_sub(base);
+                    let hi = (r2 - base).min(crate::store::PAGE_ROWS - 1);
+                    for col in c1..=c2 {
+                        let mut bits = [0u64; 4];
+                        let mut page_kept = 0usize;
+                        for off in lo..=hi {
+                            let cref = CellRef::new(base + off, col);
+                            if f(&cref) {
+                                bits[(off / 64) as usize] |= 1u64 << (off % 64);
+                                page_kept += 1;
+                            } else {
+                                all_kept = false;
+                            }
+                        }
+                        if page_kept > 0 {
+                            any_kept = true;
+                            extra_pages.push((p, col, bits));
+                        }
+                    }
+                }
+                if all_kept {
+                    extra_pages.truncate(start_extra);
+                    kept_rects.push((r1, c1, r2, c2));
+                    new_len += journal_rect_area((r1, c1, r2, c2));
+                } else if any_kept {
+                    for &(p, col, bits) in &extra_pages[start_extra..] {
+                        new_len += (bits[0].count_ones()
+                            + bits[1].count_ones()
+                            + bits[2].count_ones()
+                            + bits[3].count_ones()) as usize;
+                        let _ = (p, col);
+                    }
+                }
             }
-            keep_page
-        });
+            if !extra_pages.is_empty() {
+                let pages = std::sync::Arc::make_mut(&mut self.pages);
+                for (p, col, bits) in extra_pages {
+                    let entry = pages.entry((p, col)).or_default();
+                    for w in 0..4 {
+                        entry[w] |= bits[w];
+                    }
+                }
+            }
+            self.rects = std::sync::Arc::new(kept_rects);
+        }
         self.len = new_len;
     }
 }
@@ -1085,13 +1609,16 @@ impl<'a> IntoIterator for &'a CellJournal {
 impl<'a, K, V> IntoIterator for &'a CellMetadata<K, V> {
     type Item = (&'a K, &'a V);
     type IntoIter = std::collections::hash_map::Iter<'a, K, V>;
-    fn into_iter(self) -> Self::IntoIter { self.0.iter() }
+    fn into_iter(self) -> Self::IntoIter { self.map.iter() }
 }
 
 impl<'a, K: Clone, V: Clone> IntoIterator for &'a mut CellMetadata<K, V> {
     type Item = (&'a K, &'a mut V);
     type IntoIter = std::collections::hash_map::IterMut<'a, K, V>;
-    fn into_iter(self) -> Self::IntoIter { std::sync::Arc::make_mut(&mut self.0).iter_mut() }
+    fn into_iter(self) -> Self::IntoIter {
+        self.rev = next_metadata_rev();
+        std::sync::Arc::make_mut(&mut self.map).iter_mut()
+    }
 }
 
 pub(crate) struct RemappedRows {
@@ -1657,6 +2184,148 @@ impl Sheet {
         }
     }
 
+    /// Fill a column segment `[first..=end]` (excluding `skip_row`) with a formula translated
+    /// from `anchor_row`. Uses compact `SharedFormulaSlab` runs for large spans (zero per-cell
+    /// `Arc<str>` allocation), or a single shared `Arc<str>` for row-invariant formulas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_formula_column(
+        &mut self,
+        col: u32,
+        first: u32,
+        end: u32,
+        skip_row: u32,
+        anchor_row: u32,
+        formula: &str,
+        row_invariant: bool,
+    ) -> usize {
+        if col >= crate::sync::MAX_COLS || first > end {
+            return 0;
+        }
+        let end = end.min(crate::sync::MAX_ROWS - 1);
+        let total = (end - first) as usize + 1 - usize::from((first..=end).contains(&skip_row));
+        if total == 0 {
+            return 0;
+        }
+        let tpl = crate::refs::SharedFormulaTemplate::compile_normalized(formula);
+        let can_use_shared = if row_invariant {
+            total >= 32 && !tpl.has_relative() && tpl.render_cow(0, 0).as_ref() == formula
+        } else {
+            total >= 32
+                && !tpl.has_qualified()
+                && !tpl.has_mixed_range()
+                && !tpl.has_relative_col_range()
+                && tpl.render_cow(0, 0).as_ref() == formula
+                && (end <= anchor_row
+                    || tpl.render_cow(1, 0).as_ref()
+                        == crate::refs::translate(formula, 1, 0, &self.name))
+                && (first >= anchor_row
+                    || tpl.render_cow(-1, 0).as_ref()
+                        == crate::refs::translate(formula, -1, 0, &self.name))
+        };
+        if can_use_shared {
+            if !self.rich.is_empty() {
+                let drop_rich: Vec<(u32, u32)> = self
+                    .rich
+                    .keys()
+                    .copied()
+                    .filter(|&(r, c)| c == col && (first..=end).contains(&r) && r != skip_row)
+                    .collect();
+                for key in drop_rich {
+                    self.rich.remove_if_present(&key);
+                }
+            }
+            if !self.spilled.is_empty() {
+                let drop_spilled: Vec<CellRef> = self
+                    .spilled
+                    .iter()
+                    .copied()
+                    .filter(|k| k.col == col && (first..=end).contains(&k.row) && k.row != skip_row)
+                    .collect();
+                for key in drop_spilled {
+                    if self.spilled.remove_if_present(&key) {
+                        self.spill_tail_overwritten = true;
+                    }
+                }
+            }
+            if !self.declared_dynamic_formulas.is_empty() {
+                let drop_dyn: Vec<CellRef> = self
+                    .declared_dynamic_formulas
+                    .iter()
+                    .copied()
+                    .filter(|k| k.col == col && (first..=end).contains(&k.row) && k.row != skip_row)
+                    .collect();
+                for key in drop_dyn {
+                    self.forget_dynamic_declaration(key);
+                }
+            }
+            if !self.cleared.is_empty() {
+                for r in first..=end {
+                    if r != skip_row {
+                        self.cleared.remove_if_present(&CellRef::new(r, col));
+                    }
+                }
+            }
+            let template = std::sync::Arc::new(tpl);
+            for r in first..=end {
+                if r == skip_row {
+                    continue;
+                }
+                let dr = if row_invariant {
+                    0
+                } else {
+                    (i64::from(r) - i64::from(anchor_row)) as i32
+                };
+                self.cells
+                    .set_shared_formula(r, col, Value::Empty, template.clone(), dr, 0);
+            }
+            if !self.loading {
+                self.edited = true;
+            }
+            self.bump_formula_revision();
+            return total;
+        }
+        if row_invariant {
+            let shared_formula: std::sync::Arc<str> = std::sync::Arc::from(formula);
+            for r in first..=end {
+                if r == skip_row {
+                    continue;
+                }
+                self.set(
+                    r,
+                    col,
+                    Cell {
+                        formula: Some(shared_formula.clone()),
+                        value: Value::Empty,
+                    },
+                );
+            }
+        } else {
+            let sheet_name = self.name.clone();
+            let use_fast = !formula.contains('!');
+            let mut fill_cache = crate::refs::FillFormulas::default();
+            for r in first..=end {
+                if r == skip_row {
+                    continue;
+                }
+                let dr = i64::from(r) - i64::from(anchor_row);
+                let f = if use_fast {
+                    fill_cache.translate(formula, dr, 0)
+                } else {
+                    crate::refs::translate(formula, dr, 0, &sheet_name)
+                };
+                self.set(
+                    r,
+                    col,
+                    Cell {
+                        formula: Some(f.into()),
+                        value: Value::Empty,
+                    },
+                );
+            }
+        }
+        total
+    }
+
     pub fn set_dynamic_formula_declaration(&mut self, row: u32, col: u32, declared: bool) {
         if self.is_declared_dynamic_formula(row, col) == declared { return; }
         let key = CellRef::new(row, col);
@@ -2074,6 +2743,133 @@ impl Sheet {
             self.cleared.insert(key);
         }
         out
+    }
+
+    /// Slab-level removal of all cells in `[r1..=r2, c1..=c2]` in `O(occupied pages * cols)`.
+    /// Drops full 256-row column slabs in O(1) without per-cell shifts and records all
+    /// removed cells into `self.cleared` while updating rich text, spills, and formula revision.
+    pub fn remove_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) -> usize {
+        let (r1, r2) = (r1.min(r2), r1.max(r2));
+        let (c1, c2) = (c1.min(c2), c1.max(c2));
+        if !self.loading {
+            self.edited = true;
+            if !self.rich.is_empty()
+                && self
+                    .rich
+                    .keys()
+                    .any(|&(r, c)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
+            {
+                self.rich
+                    .retain(|&(r, c), _| !(r >= r1 && r <= r2 && c >= c1 && c <= c2));
+                self.rich_dirty = true;
+            }
+            if !self.spilled.is_empty()
+                && self
+                    .spilled
+                    .iter()
+                    .any(|k| k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2)
+            {
+                self.spilled
+                    .retain(|k| !(k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2));
+                self.spill_tail_overwritten = true;
+            }
+        }
+        if !self.declared_dynamic_formulas.is_empty() {
+            self.forget_dynamic_rect(r1, c1, r2, c2);
+        }
+        let (removed, removed_formula) =
+            self.cells
+                .remove_rect_recording(r1, c1, r2, c2, Some(&mut self.cleared));
+        if removed_formula {
+            self.bump_formula_revision();
+        }
+        removed
+    }
+
+    /// Stable revision hash of this sheet's row/column outline levels and summary flags.
+    /// Unaffected by ordinary cell edits, allowing UI outline caches to stay hot.
+    #[inline]
+    pub fn outline_revision(&self) -> u64 {
+        let mut h = self.row_levels.revision().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= self.col_levels.revision().rotate_left(17);
+        h ^= (u64::from(self.outline_summary_below) << 1)
+            | (u64::from(self.outline_summary_right) << 2)
+            | (u64::from(self.outline_symbols) << 3);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+
+    /// O(|overlapping row_styles spans|) check whether every cell in `(r1..=r2, col)` has
+    /// inherited axis style (`row_styles.get(r).or(col_styles.get(col)).unwrap_or(0)`) == `expected`.
+    pub(crate) fn is_axis_default_uniform(&self, r1: u32, r2: u32, col: u32, expected: u16) -> bool {
+        if r1 > r2 {
+            return true;
+        }
+        let col_default = self.col_styles.get(&col).copied().unwrap_or(0);
+        if self.row_styles.is_empty() {
+            return col_default == expected;
+        }
+        let mut covered = r1;
+        for sp in self.row_styles.spans_in_range(r1, r2) {
+            if sp.start > covered && col_default != expected {
+                return false;
+            }
+            if sp.style_id != expected {
+                return false;
+            }
+            if sp.end >= r2 {
+                return true;
+            }
+            covered = sp.end + 1;
+        }
+        col_default == expected
+    }
+
+    /// Slab-level check whether every cell in `(r1..=r2, col)` has effective `style_of(r, col) == expected`.
+    pub(crate) fn is_col_rect_uniform_style(&self, r1: u32, r2: u32, col: u32, expected: u16) -> bool {
+        if r1 > r2 {
+            return true;
+        }
+        let p1 = r1 / crate::store::PAGE_ROWS;
+        let p2 = r2 / crate::store::PAGE_ROWS;
+        for pi in p1..=p2 {
+            let base = pi * crate::store::PAGE_ROWS;
+            let lo = r1.saturating_sub(base);
+            let hi = (r2 - base).min(crate::store::PAGE_ROWS - 1);
+            match self.styles.page_col(pi, col).map(|sc| sc.as_ref()) {
+                None => {
+                    if !self.is_axis_default_uniform(base + lo, base + hi, col, expected) {
+                        return false;
+                    }
+                }
+                Some(crate::store::StyleColumn::Uniform(id)) => {
+                    if *id != expected {
+                        return false;
+                    }
+                }
+                Some(sparse) => {
+                    for off in lo..=hi {
+                        let sid = sparse
+                            .get(off)
+                            .copied()
+                            .unwrap_or_else(|| {
+                                self.row_styles
+                                    .get(&(base + off))
+                                    .or_else(|| self.col_styles.get(&col))
+                                    .copied()
+                                    .unwrap_or(0)
+                            });
+                        if sid != expected {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub fn len(&self) -> usize {
@@ -2949,6 +3745,13 @@ impl Sheet {
         }
     }
 
+    /// 批量拆掉与任一给定区域相交的所有合并
+    pub fn unmerge_rects(&mut self, rects: &[(u32, u32, u32, u32)]) {
+        if self.merges.unmerge_rects(rects) {
+            self.merges_dirty = true;
+        }
+    }
+
     /// 命中合并区域时返回该区域（含锚点）；基于惰性区间索引，查询复杂度 O(log M)
     pub fn merge_at(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)> {
         self.merges.at(r, c)
@@ -3013,6 +3816,205 @@ impl Sheet {
         if !self.loading { self.edited = true; self.styles_dirty = true; }
         self.styles.insert_rect(r1, c1, r2, c2, id);
         self.style_edits.insert_rect(r1, c1, r2, c2);
+    }
+
+    /// Remove explicit cell styles in `[r1..=r2, c1..=c2]` without inserting explicit `0`
+    /// overrides for `row_styles`/`col_styles`, recording removed coordinates into `style_edits`.
+    pub fn clear_explicit_styles_in_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) -> usize {
+        let (r1, r2) = (r1.min(r2), r1.max(r2));
+        let (c1, c2) = (c1.min(c2), c1.max(c2));
+        let removed = self.styles.remove_rect_recording(r1, c1, r2, c2, &mut self.style_edits);
+        if removed > 0 {
+            self.display_style_revision = next_sheet_identity();
+            if !self.loading {
+                self.edited = true;
+                self.styles_dirty = true;
+            }
+        }
+        removed
+    }
+
+    /// Span-compressed whole-column range style setter (`id == 0` clears the range).
+    pub fn set_col_style_range(&mut self, c1: u32, c2: u32, id: u16) -> bool {
+        let (c1, c2) = (c1.min(c2), c1.max(c2));
+        let changed = self.col_styles.set_range(c1, c2, id);
+        if changed {
+            self.display_style_revision = next_sheet_identity();
+            if !self.loading {
+                self.edited = true;
+                self.styles_dirty = true;
+                self.col_styles_dirty = true;
+            }
+        }
+        changed
+    }
+
+    /// Span-compressed whole-row range style setter (`id == 0` clears the range).
+    pub fn set_row_style_range(&mut self, r1: u32, r2: u32, id: u16) -> bool {
+        let (r1, r2) = (r1.min(r2), r1.max(r2));
+        let changed = self.row_styles.set_range(r1, r2, id);
+        if changed {
+            self.display_style_revision = next_sheet_identity();
+            if !self.loading {
+                self.edited = true;
+                self.styles_dirty = true;
+                self.row_styles_dirty = true;
+            }
+        }
+        changed
+    }
+
+    /// Clear all styles across full-width row runs `[(r1, r2), ...]` (covering columns `0..=MAX_COLS-1`)
+    /// without expanding `col_styles` across millions of cells into explicit `0` entries.
+    /// When `col_styles` is active, pushes preserved rows into `row_styles` (for uniform full-width
+    /// `col_styles`) or sparse explicit cells (when preserved rows are small) and clears `col_styles`.
+    pub fn clear_full_width_row_styles(&mut self, runs: &[(u32, u32)]) {
+        if runs.is_empty() {
+            return;
+        }
+        let max_r = crate::sync::MAX_ROWS - 1;
+        let max_c = crate::sync::MAX_COLS - 1;
+        let mut cleared: Vec<(u32, u32)> = runs
+            .iter()
+            .map(|&(a, b)| (a.min(b).min(max_r), a.max(b).min(max_r)))
+            .collect();
+        cleared.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(cleared.len());
+        for (lo, hi) in cleared {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        // Whole sheet cleared!
+        if merged.len() == 1 && merged[0] == (0, max_r) {
+            let mut touched = false;
+            if !self.col_styles.is_empty() {
+                self.col_styles.clear();
+                self.col_styles_dirty = true;
+                touched = true;
+            }
+            if !self.row_styles.is_empty() {
+                self.row_styles.clear();
+                self.row_styles_dirty = true;
+                touched = true;
+            }
+            if self.styles.remove_rect_recording(0, 0, max_r, max_c, &mut self.style_edits) > 0 {
+                touched = true;
+            }
+            if touched {
+                self.display_style_revision = next_sheet_identity();
+                if !self.loading {
+                    self.edited = true;
+                    self.styles_dirty = true;
+                }
+            }
+            return;
+        }
+
+        // Compute preserved row intervals = [0..=max_r] \ merged.
+        let mut preserved: Vec<(u32, u32)> = Vec::new();
+        let mut cur = 0u32;
+        for &(lo, hi) in &merged {
+            if cur < lo {
+                preserved.push((cur, lo - 1));
+            }
+            cur = hi.saturating_add(1);
+        }
+        if cur <= max_r && merged.last().is_some_and(|&(_, hi)| hi < max_r) {
+            preserved.push((cur, max_r));
+        }
+
+        if !self.col_styles.is_empty() {
+            let col_spans: Vec<StyleSpan> = self.col_styles.spans().to_vec();
+            let full_uniform_col_sid = (col_spans.len() == 1
+                && col_spans[0].start == 0
+                && col_spans[0].end >= max_c)
+                .then_some(col_spans[0].style_id);
+            let preserved_rows_count: u64 = preserved
+                .iter()
+                .map(|&(a, b)| u64::from(b) - u64::from(a) + 1)
+                .sum();
+            if let Some(col_sid) = full_uniform_col_sid {
+                // O(spans) push-down: transfer uniform full-width col_styles to uncovered preserved rows in row_styles.
+                let mut row_gaps: Vec<(u32, u32)> = Vec::new();
+                for &(pr1, pr2) in &preserved {
+                    let mut c = pr1;
+                    for sp in self.row_styles.spans_in_range(pr1, pr2) {
+                        if sp.start > c {
+                            row_gaps.push((c, sp.start - 1));
+                        }
+                        if sp.end >= pr2 {
+                            c = pr2.saturating_add(1);
+                            break;
+                        }
+                        c = sp.end + 1;
+                    }
+                    if c <= pr2 && (row_gaps.last().is_none_or(|&(_, e)| e < pr2)) {
+                        // Guard against saturating_add overflow at MAX_ROWS-1
+                        let already_done = self
+                            .row_styles
+                            .spans_in_range(pr1, pr2)
+                            .last()
+                            .is_some_and(|sp| sp.end >= pr2);
+                        if !already_done {
+                            row_gaps.push((c, pr2));
+                        }
+                    }
+                }
+                for (g1, g2) in row_gaps {
+                    self.row_styles.set_range(g1, g2, col_sid);
+                    self.row_styles_dirty = true;
+                }
+                self.col_styles.clear();
+                self.col_styles_dirty = true;
+            } else if preserved_rows_count <= 4_096 {
+                // Small preserved row set (e.g. `2:1048576` leaves row 0): push partial col_styles
+                // onto uncovered preserved rows as sparse explicit cells and clear col_styles.
+                let mut uncovered_preserved: Vec<(u32, u32)> = Vec::new();
+                for &(pr1, pr2) in &preserved {
+                    let mut c = pr1;
+                    let mut covered_end = false;
+                    for sp in self.row_styles.spans_in_range(pr1, pr2) {
+                        if sp.start > c {
+                            uncovered_preserved.push((c, sp.start - 1));
+                        }
+                        if sp.end >= pr2 {
+                            covered_end = true;
+                            break;
+                        }
+                        c = sp.end + 1;
+                    }
+                    if !covered_end && c <= pr2 {
+                        uncovered_preserved.push((c, pr2));
+                    }
+                }
+                for &(ur1, ur2) in &uncovered_preserved {
+                    for cs in &col_spans {
+                        self.styles.fill_absent_rect(
+                            ur1,
+                            cs.start,
+                            ur2,
+                            cs.end,
+                            cs.style_id,
+                            &mut self.style_edits,
+                        );
+                    }
+                }
+                self.col_styles.clear();
+                self.col_styles_dirty = true;
+            }
+        }
+
+        for &(lo, hi) in &merged {
+            if self.row_styles.clear_range(lo, hi) {
+                self.row_styles_dirty = true;
+            }
+        }
+        self.clear_styles_in_row_runs(0, max_c, &merged);
     }
 
     /// Clear explicit formats in sorted, disjoint inclusive row runs. When a row or
@@ -6339,5 +7341,301 @@ pub fn resolve_entity(name: &str) -> String {
             }
             String::new()
         }
+    }
+}
+
+impl Workbook {
+    /// Apply a pre-planned Advanced Filter copy-to-location result directly on `self.sheets[sheet]`.
+    pub fn apply_advanced_filter_copy(
+        &mut self,
+        sheet: usize,
+        plan: &crate::sort_filter::AdvancedFilterCopyPlan,
+    ) -> crate::sort_filter::AdvFilterReport {
+        crate::sort_filter::apply_advanced_filter_copy(&mut self.sheets[sheet], plan)
+    }
+
+    /// Stream column-major explicit style runs from `src_sh` inside `src_rect` into `self.sheets[dst_si]`,
+    /// interning styles via `intern_with_quote` (preserves `StyleColumn::Uniform` slabs, zero per-cell allocs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paste_deferred_style_runs_from<F>(
+        &mut self,
+        dst_si: usize,
+        src_sh: &Sheet,
+        src_styles: &crate::style::StyleTable,
+        src_rect: (u32, u32, u32, u32),
+        dst_r: u32,
+        dst_c: u32,
+        unfiltered_contiguous: bool,
+        vis_rows: Option<&[u32]>,
+        mut map_dst_row: F,
+        style_map: &mut Vec<u16>,
+    ) where
+        F: FnMut(u32) -> Option<u32>,
+    {
+        if src_sh.styles.is_empty() || dst_si >= self.sheets.len() {
+            return;
+        }
+        let (sr1, sc1, _, _) = src_rect;
+        let styles = &mut self.styles;
+        let dst_sh = &mut self.sheets[dst_si];
+        let mut map_sid = |src_sid: u16| -> u16 {
+            let idx = src_sid as usize;
+            if idx < style_map.len() {
+                let cached = style_map[idx];
+                if cached != u16::MAX {
+                    return cached;
+                }
+                let mapped = styles.intern_with_quote(
+                    src_styles.get(src_sid).clone(),
+                    src_styles.quote_of(src_sid),
+                );
+                style_map[idx] = mapped;
+                mapped
+            } else {
+                styles.intern_with_quote(
+                    src_styles.get(src_sid).clone(),
+                    src_styles.quote_of(src_sid),
+                )
+            }
+        };
+        let mut pending: Option<(u32, u32, u32, u16)> = None;
+        src_sh.styles.visit_rect_style_runs(src_rect, |src_col, r_lo, r_hi, csid| {
+            if csid == 0 {
+                return std::ops::ControlFlow::Continue(());
+            }
+            let mapped = map_sid(csid);
+            let cc = dst_c + (src_col - sc1);
+            if unfiltered_contiguous {
+                let dr1 = dst_r + (r_lo - sr1);
+                let dr2 = dst_r + (r_hi - sr1);
+                if let Some((pc, pr1, pr2, psid)) = pending {
+                    if pc == cc && psid == mapped && pr2.checked_add(1) == Some(dr1) {
+                        pending = Some((pc, pr1, dr2, psid));
+                        return std::ops::ControlFlow::Continue(());
+                    }
+                    dst_sh.set_style_rect(pr1, pc, pr2, pc, psid);
+                }
+                pending = Some((cc, dr1, dr2, mapped));
+            } else if let Some(vrows) = vis_rows {
+                let lo_idx = vrows.partition_point(|&vr| vr < r_lo);
+                let hi_idx = vrows.partition_point(|&vr| vr <= r_hi);
+                for &vr in &vrows[lo_idx..hi_idx] {
+                    let Some(rr) = map_dst_row(vr) else {
+                        continue;
+                    };
+                    if let Some((pc, pr1, pr2, psid)) = pending {
+                        if pc == cc && psid == mapped && pr2.checked_add(1) == Some(rr) {
+                            pending = Some((pc, pr1, rr, psid));
+                            continue;
+                        }
+                        dst_sh.set_style_rect(pr1, pc, pr2, pc, psid);
+                    }
+                    pending = Some((cc, rr, rr, mapped));
+                }
+            } else {
+                for src_r in r_lo..=r_hi {
+                    let Some(rr) = map_dst_row(src_r) else {
+                        continue;
+                    };
+                    if let Some((pc, pr1, pr2, psid)) = pending {
+                        if pc == cc && psid == mapped && pr2.checked_add(1) == Some(rr) {
+                            pending = Some((pc, pr1, rr, psid));
+                            continue;
+                        }
+                        dst_sh.set_style_rect(pr1, pc, pr2, pc, psid);
+                    }
+                    pending = Some((cc, rr, rr, mapped));
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        if let Some((pc, pr1, pr2, psid)) = pending {
+            dst_sh.set_style_rect(pr1, pc, pr2, pc, psid);
+        }
+    }
+}
+
+#[cfg(test)]
+mod store_edit_perf_regression_tests {
+    use super::*;
+    use crate::style::{CellStyle, StyleTable};
+
+    #[test]
+    fn cell_journal_whole_sheet_rect_stays_compact_and_exact() {
+        let mut j = CellJournal::default();
+        j.insert_rect(0, 0, 1_048_575, 16_383);
+        assert!(j.payload_bytes() < 4_096, "expected O(1) compact rect, got {} bytes", j.payload_bytes());
+        assert_eq!(j.len(), 1_048_576usize * 16_384usize);
+        assert!(!j.is_empty());
+        assert!(j.contains(&CellRef::new(0, 0)));
+        assert!(j.contains(&CellRef::new(500_000, 8_000)));
+        assert!(j.contains(&CellRef::new(1_048_575, 16_383)));
+
+        // Removing a single cell splits the compact rect cleanly and remains exact.
+        assert!(j.remove(&CellRef::new(10, 5)));
+        assert!(!j.contains(&CellRef::new(10, 5)));
+        assert!(j.contains(&CellRef::new(10, 4)));
+        assert!(j.contains(&CellRef::new(10, 6)));
+        assert_eq!(j.len(), 1_048_576usize * 16_384usize - 1);
+
+        // Subtracting another compact journal restores exact emptiness.
+        let mut sub = CellJournal::default();
+        sub.insert_rect(0, 0, 1_048_575, 16_383);
+        j.subtract(&sub);
+        assert!(j.is_empty());
+        assert_eq!(j.len(), 0);
+    }
+
+    #[test]
+    fn cell_styles_remap_ids_preserves_uniform_and_sheet_remove_rect_drops_slabs() {
+        let mut sh = Sheet::new("S1");
+        sh.set_style_rect(0, 2, 10_239, 2, 3);
+        assert_eq!(sh.styles.len(), 10_240);
+        sh.styles.remap_ids(|sid| if sid == 3 { 7 } else { sid });
+        assert_eq!(sh.styles.get(&CellRef::new(0, 2)).copied(), Some(7));
+        assert_eq!(sh.styles.get(&CellRef::new(10_239, 2)).copied(), Some(7));
+        assert_eq!(sh.styles.len(), 10_240);
+
+        for r in 0..1024u32 {
+            sh.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+        }
+        let rev0 = sh.outline_revision();
+        sh.set(0, 1, Cell { value: Value::Number(42.0), formula: None });
+        assert_eq!(sh.outline_revision(), rev0, "cell edit must not bump outline_revision");
+        sh.row_levels.insert(1, 1);
+        assert_ne!(sh.outline_revision(), rev0, "row_levels change must bump outline_revision");
+
+        let removed = sh.remove_rect(256, 0, 767, 0);
+        assert_eq!(removed, 512);
+        assert_eq!(sh.value(255, 0), Value::Number(255.0));
+        assert_eq!(sh.value(256, 0), Value::Empty);
+        assert_eq!(sh.value(768, 0), Value::Number(768.0));
+    }
+
+    #[test]
+    fn fill_formula_column_uses_shared_slabs_and_exact_formulas() {
+        let mut sh = Sheet::new("Calc");
+        sh.set(1, 2, Cell { value: Value::Empty, formula: Some("=A2+B2".into()) });
+        let written = sh.fill_formula_column(2, 1, 500, 1, 1, "=A2+B2", false);
+        assert_eq!(written, 499);
+        assert_eq!(sh.formula_of(1, 2), Some("=A2+B2"));
+        assert_eq!(sh.formula_of(2, 2), Some("=A3+B3"));
+        assert_eq!(sh.formula_of(500, 2), Some("=A501+B501"));
+
+        sh.set(1, 3, Cell { value: Value::Empty, formula: Some("=[@A]*[@B]".into()) });
+        let inv = sh.fill_formula_column(3, 1, 500, 1, 1, "=[@A]*[@B]", true);
+        assert_eq!(inv, 499);
+        assert_eq!(sh.formula_of(250, 3), Some("=[@A]*[@B]"));
+    }
+
+    #[test]
+    fn insert_overflow_preflight_on_uniform_1m_column_is_slab_fast_and_exact() {
+        let mut wb = Workbook::new_blank();
+        let red = wb.styles.intern(CellStyle { fill: Some([255, 0, 0]), ..Default::default() });
+        wb.sheets[0].col_styles.set(0, red);
+        // Explicitly mirror col_style across all 1M rows as Uniform pages: inserting rows must NOT overflow.
+        wb.sheets[0].set_style_rect(0, 0, 1_048_575, 0, red);
+        let t0 = std::time::Instant::now();
+        let insert_intent = crate::tx::TxIntent::from_structural(
+            0,
+            &crate::structural::Structural::InsertRows { at: 0, n: 1 },
+        );
+        assert!(crate::tx::WorkbookTx::preflight(&wb, &insert_intent).is_ok());
+        assert!(!crate::cells::insert_would_overflow(
+            &wb.sheets[0],
+            (0, 0, 10, 0),
+            crate::cells::Shift::Vertical,
+            1,
+        ));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+
+        // Now set a non-default style at the last row -> must detect overflow!
+        let blue = wb.styles.intern(CellStyle { fill: Some([0, 0, 255]), ..Default::default() });
+        wb.sheets[0].set_style(1_048_575, 0, blue);
+        assert!(crate::tx::WorkbookTx::preflight(&wb, &insert_intent).is_err());
+        assert!(crate::cells::insert_would_overflow(
+            &wb.sheets[0],
+            (0, 0, 10, 0),
+            crate::cells::Shift::Vertical,
+            1,
+        ));
+    }
+
+    #[test]
+    fn advanced_filter_clamps_whole_column_and_dedups_zero_alloc() {
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, Cell { value: Value::Text("City".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("Amt".into()), formula: None });
+        for (i, (city, amt)) in [("BJ", 10.0), ("SH", 20.0), ("BJ", 10.0), ("SZ", 30.0)].into_iter().enumerate() {
+            sh.set(i as u32 + 1, 0, Cell { value: Value::Text(city.into()), formula: None });
+            sh.set(i as u32 + 1, 1, Cell { value: Value::Number(amt), formula: None });
+        }
+        // Criteria: Amt >= 10 -> all 4 rows match, unique_only collapses duplicate (BJ, 10).
+        sh.set(0, 4, Cell { value: Value::Text("Amt".into()), formula: None });
+        sh.set(1, 4, Cell { value: Value::Text(">=10".into()), formula: None });
+
+        let plan = crate::sort_filter::plan_advanced_filter_copy(
+            &wb.sheets[0],
+            (0, 0, 1_048_575, 1),
+            Some((0, 4, 1, 4)),
+            (0, 6),
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.matched_rows.len(), 3);
+        assert_eq!(plan.output_rect, (0, 6, 3, 7));
+        let copied = crate::sort_filter::apply_advanced_filter_copy(&mut wb.sheets[0], &plan);
+        assert_eq!(copied.matched, 3);
+        assert_eq!(wb.sheets[0].value(1, 6), Value::Text("BJ".into()));
+        assert_eq!(wb.sheets[0].value(2, 6), Value::Text("SH".into()));
+        assert_eq!(wb.sheets[0].value(3, 6), Value::Text("SZ".into()));
+    }
+
+    #[test]
+    fn search_styled_blanks_caps_uniform_1m_fill_and_wps_split_caps_groups() {
+        let mut wb = Workbook::new_blank();
+        let yellow = wb.styles.intern(CellStyle { fill: Some([255, 255, 0]), ..Default::default() });
+        wb.sheets[0].set_style_rect(0, 0, 200_000, 0, yellow);
+        let opts = crate::search::SearchOpts {
+            match_fill: Some(Some([255, 255, 0])),
+            ..Default::default()
+        };
+        let compiled = crate::search::CompiledSearch::new(&wb, Some(0), &[], "", &opts);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let hits = compiled.scoped_hits(&wb, crate::search::SearchOrder::RowMajor, &cancel);
+        assert_eq!(hits.len(), crate::search::MAX_STYLED_BLANK_SEARCH_HITS);
+
+        // wps_data::split_table rejects > MAX_SPLIT_SHEETS distinct groups early.
+        let mut sh = Sheet::new("BigSplit");
+        sh.set(0, 0, Cell { value: Value::Text("ID".into()), formula: None });
+        for r in 1..=(crate::wps_data::MAX_SPLIT_SHEETS as u32 + 5) {
+            sh.set(r, 0, Cell { value: Value::Text(format!("G{r}").into()), formula: None });
+        }
+        let mut dst_styles = StyleTable::default();
+        let mut taken = std::collections::HashSet::new();
+        let err = crate::wps_data::split_table(&sh, 0, &wb.styles, &mut dst_styles, &mut taken)
+            .unwrap_err();
+        assert!(err.to_string().contains("上限"), "{err}");
+    }
+
+    #[test]
+    fn flashfill_wide_long_text_dag_remains_fast_and_accurate() {
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        let noise = "lorem-ipsum-padding-segment-".repeat(12);
+        for r in 0..5u32 {
+            for c in 0..40u32 {
+                sh.set(r, c, Cell { value: Value::Text(format!("{noise}{c}-{r}").into()), formula: None });
+            }
+            sh.set(r, 39, Cell { value: Value::Text(format!("EMP-2026-{:03}-ZHANG", r + 1).into()), formula: None });
+        }
+        sh.set(0, 40, Cell { value: Value::Text("001".into()), formula: None });
+        sh.set(1, 40, Cell { value: Value::Text("002".into()), formula: None });
+        let t0 = std::time::Instant::now();
+        let (ff, written) = crate::flashfill::auto_flash_fill(&mut wb.sheets[0], 40, 0).unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        assert!(ff.filled >= 3 && !written.is_empty());
+        assert_eq!(wb.sheets[0].value(4, 40), Value::Text("005".into()));
     }
 }

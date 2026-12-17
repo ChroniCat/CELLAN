@@ -2014,7 +2014,7 @@ pub(crate) fn move_axis_headers(
 pub(crate) fn outline_groups(host: &mut impl StructuralOpsHost) -> Arc<OutlineGroups> {
     let ctx = host.ctx_mut();
     let sheet = ctx.wb.sheet(*ctx.sheet_idx);
-    let key = (sheet.identity, ctx.wb_epoch, *ctx.doc_gen);
+    let key = (sheet.identity, ctx.wb_epoch, sheet.outline_revision());
     if let Some((_, groups)) = ctx.outline_cache.as_ref().filter(|(k, _)| *k == key) {
         return groups.clone();
     }
@@ -3145,17 +3145,7 @@ pub(crate) fn transfer_sheet_to_workbook(
                 .entry(sid)
                 .or_insert_with(|| styles.copy_from(&src_styles, sid))
         };
-        let cell_styles: Vec<(sheetcore::CellRef, u16)> = sh
-            .styles
-            .iter()
-            .map(|(k, &sid)| (k, map_sid(&mut dst_wb.styles, sid)))
-            .collect();
-        sh.styles = Default::default();
-        for (k, sid) in cell_styles {
-            if sid != 0 {
-                sh.styles.insert(k, sid);
-            }
-        }
+        sh.styles.remap_ids(|sid| map_sid(&mut dst_wb.styles, sid));
         sh.row_styles = sheetcore::AxisStyles::from_spans(
             sh.row_styles.spans().iter().filter_map(|s| {
                 let sid = map_sid(&mut dst_wb.styles, s.style_id);

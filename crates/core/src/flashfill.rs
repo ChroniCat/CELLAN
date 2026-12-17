@@ -554,9 +554,75 @@ impl Pos {
             }
         }
     }
+
+    fn resolve_indexed(self, ci: &ColIndexed) -> Option<usize> {
+        let len = ci.chars.len();
+        match self {
+            Pos::AbsFromStart(i) => (i <= len).then_some(i),
+            Pos::AbsFromEnd(i) => len.checked_sub(i),
+            Pos::TokenStart(cls, k) => {
+                let spans = ci.token_spans(cls)?;
+                pick_signed(spans, k).map(|(s, _)| s)
+            }
+            Pos::TokenEnd(cls, k) => {
+                let spans = ci.token_spans(cls)?;
+                pick_signed(spans, k).map(|(_, e)| e)
+            }
+            Pos::TokenFirstCharEnd(cls, k) => {
+                let spans = ci.token_spans(cls)?;
+                pick_signed(spans, k).and_then(|(s, e)| (s < e).then_some(s + 1))
+            }
+            Pos::AfterLiteral(ch, k) => {
+                let occs = ci.char_occs.get(&ch)?;
+                pick_signed(occs, k).map(|i| i + 1)
+            }
+            Pos::BeforeLiteral(ch, k) => {
+                let occs = ci.char_occs.get(&ch)?;
+                pick_signed(occs, k)
+            }
+        }
+    }
 }
 
 impl Expr {
+    fn eval_indexed(
+        &self,
+        ex_cols: &HashMap<u32, ColIndexed>,
+        ctx: &DisplayCtx<'_>,
+        row: u32,
+    ) -> Option<String> {
+        match self {
+            Expr::Literal(s) => Some(s.clone()),
+            Expr::WholeCol { col, transform } => {
+                if let Some(ci) = ex_cols.get(col) {
+                    Some(transform.apply(&ci.text))
+                } else {
+                    let s = ctx.text(row, *col);
+                    Some(transform.apply(&s))
+                }
+            }
+            Expr::Substr {
+                col,
+                start,
+                end,
+                transform,
+            } => {
+                if let Some(ci) = ex_cols.get(col) {
+                    let a = start.resolve_indexed(ci)?;
+                    let b = end.resolve_indexed(ci)?;
+                    if a > b || b > ci.chars.len() {
+                        return None;
+                    }
+                    let raw: String = ci.chars[a..b].iter().collect();
+                    Some(transform.apply(&raw))
+                } else {
+                    self.eval_ctx(ctx, row)
+                }
+            }
+            Expr::Sequence { .. } => self.eval_ctx(ctx, row),
+        }
+    }
+
     fn eval_ctx(&self, ctx: &DisplayCtx<'_>, row: u32) -> Option<String> {
         match self {
             Expr::Literal(s) => Some(s.clone()),
@@ -1209,10 +1275,14 @@ fn build_semantic_phase0_candidates(
 struct ColIndexed {
     col: u32,
     prox_cost: i32,
+    text: String,
+    trimmed_chars: Vec<char>,
+    all_ascii_digits: bool,
     chars: Vec<char>,
     lower: Vec<char>,
     tokens: Vec<(TokenClass, Vec<(usize, usize)>)>,
     char_occs: HashMap<char, Vec<usize>>,
+    lower_occs: HashMap<char, Vec<usize>>,
 }
 
 impl ColIndexed {
@@ -1223,9 +1293,15 @@ impl ColIndexed {
             .map(|c| c.to_lowercase().next().unwrap_or(*c))
             .collect();
         let mut char_occs: HashMap<char, Vec<usize>> = HashMap::new();
+        let mut lower_occs: HashMap<char, Vec<usize>> = HashMap::new();
         let mut delim_chars: Vec<char> = Vec::new();
-        for (i, &ch) in chars.iter().enumerate() {
+        let mut all_ascii_digits = !chars.is_empty();
+        for (i, (&ch, &lch)) in chars.iter().zip(&lower).enumerate() {
             char_occs.entry(ch).or_default().push(i);
+            lower_occs.entry(lch).or_default().push(i);
+            if !ch.is_ascii_digit() {
+                all_ascii_digits = false;
+            }
             if is_punct_delim(ch) && !delim_chars.contains(&ch) {
                 delim_chars.push(ch);
             }
@@ -1249,14 +1325,27 @@ impl ColIndexed {
                 tokens.push((cls, spans));
             }
         }
+        let trimmed_chars: Vec<char> = text.trim().chars().collect();
         Self {
             col,
             prox_cost,
+            text: text.to_owned(),
+            trimmed_chars,
+            all_ascii_digits,
             chars,
             lower,
             tokens,
             char_occs,
+            lower_occs,
         }
+    }
+
+    #[inline]
+    fn token_spans(&self, cls: TokenClass) -> Option<&[(usize, usize)]> {
+        self.tokens
+            .iter()
+            .find(|(c, _)| *c == cls)
+            .map(|(_, spans)| spans.as_slice())
     }
 }
 
@@ -1467,20 +1556,54 @@ fn collect_dag_atoms(
     let multi_ex = examples.len() >= 2;
     let check_ex = &examples[..examples.len().min(32)];
 
-    let indexed_cols: Vec<ColIndexed> = cand_cols
+    const MAX_DAG_COLS: usize = 24;
+    const MAX_DAG_SUBSTR_LEN: usize = 512;
+    const MAX_DAG_STEPS: usize = 120_000;
+    const MAX_DAG_MS: u128 = 250;
+
+    let mut ranked_cols: Vec<(u32, bool, u32)> = cand_cols
         .iter()
-        .map(|&col| {
+        .map(|&col| (col.abs_diff(dst_col), col > dst_col, col))
+        .collect();
+    ranked_cols.sort_unstable();
+    ranked_cols.truncate(MAX_DAG_COLS);
+
+    let indexed_cols: Vec<ColIndexed> = ranked_cols
+        .iter()
+        .map(|&(dist, _, col)| {
             let text = ctx.text(*row0, col);
-            let dist = col.abs_diff(dst_col) as i32;
             let side_pen = if col < dst_col { 0 } else { 2 };
-            ColIndexed::build(col, dist.min(12) + side_pen, &text)
+            ColIndexed::build(col, (dist as i32).min(12) + side_pen, &text)
         })
         .filter(|ci| !ci.chars.is_empty())
+        .collect();
+
+    // Precompute per-example `ColIndexed` once so `consider()` evaluates candidate expressions
+    // without repeating `ctx.text` + `chars().collect()` + `find_token_spans` on every atom.
+    let ex_indexed: Vec<HashMap<u32, ColIndexed>> = check_ex
+        .iter()
+        .enumerate()
+        .map(|(ex_i, (r, _, _))| {
+            let mut map = HashMap::with_capacity(indexed_cols.len());
+            if ex_i == 0 {
+                for ci in &indexed_cols {
+                    map.insert(ci.col, ci.clone());
+                }
+            } else {
+                for ci in &indexed_cols {
+                    let text = ctx.text(*r, ci.col);
+                    map.insert(ci.col, ColIndexed::build(ci.col, ci.prox_cost, &text));
+                }
+            }
+            map
+        })
         .collect();
 
     // 去重键：(out0_span, evals) -> 最优原子
     let mut best_by_key: HashMap<((usize, usize), Vec<String>, Option<(u32, usize, usize)>), CandAtom> =
         HashMap::new();
+    let started_at = std::time::Instant::now();
+    let mut dag_steps = 0usize;
 
     let mut consider = |expr: Expr,
                         cost: i32,
@@ -1488,15 +1611,14 @@ fn collect_dag_atoms(
                         src0_span: Option<(u32, usize, usize)>| {
         let mut evals = Vec::with_capacity(check_ex.len());
         for (idx, (r, _, want)) in check_ex.iter().enumerate() {
-            let Some(v) = expr.eval_ctx(ctx, *r) else {
+            let Some(v) = expr.eval_indexed(&ex_indexed[idx], ctx, *r) else {
                 return;
             };
             if v.is_empty() {
                 return;
             }
             if idx == 0 {
-                let want_sub: String = out0_chars[out0_span.0..out0_span.1].iter().collect();
-                if v != want_sub {
+                if !v.chars().eq(out0_chars[out0_span.0..out0_span.1].iter().copied()) {
                     return;
                 }
             } else if !want.contains(v.as_str()) {
@@ -1525,16 +1647,16 @@ fn collect_dag_atoms(
         }
     };
 
-    for ci in &indexed_cols {
+    'cols: for ci in &indexed_cols {
         let slen = ci.chars.len();
-        let src_str: String = ci.chars.iter().collect();
+        let src_str = ci.text.as_str();
+        let trimmed_len = ci.trimmed_chars.len();
 
-        // 1) 整列匹配（含大小写/去空格/补零/去零）
-        for i in 0..m {
-            for j in (i + 1)..=m {
-                let sub_chars = &out0_chars[i..j];
-                let sub: String = sub_chars.iter().collect();
-                if sub == src_str {
+        // 1) 整列匹配（含大小写/去空格/补零/去零）— 先按长度精确剪枝，避免 O(m²) String 分配
+        if slen <= m {
+            for i in 0..=(m - slen) {
+                let j = i + slen;
+                if out0_chars[i..j] == ci.chars[..] {
                     consider(
                         Expr::WholeCol {
                             col: ci.col,
@@ -1544,22 +1666,13 @@ fn collect_dag_atoms(
                         (i, j),
                         Some((ci.col, 0, slen)),
                     );
-                } else if sub == src_str.trim() {
-                    consider(
-                        Expr::WholeCol {
-                            col: ci.col,
-                            transform: TextTransform::Trim,
-                        },
-                        11 + ci.prox_cost,
-                        (i, j),
-                        Some((ci.col, 0, slen)),
-                    );
-                } else if sub_chars.len() == slen && out0_lower[i..j] == ci.lower[..] {
+                } else if out0_lower[i..j] == ci.lower[..] {
+                    let sub: String = out0_chars[i..j].iter().collect();
                     let tf = if sub == src_str.to_uppercase() {
                         Some(TextTransform::Upper)
                     } else if sub == src_str.to_lowercase() {
                         Some(TextTransform::Lower)
-                    } else if sub == title_case(&src_str) {
+                    } else if sub == title_case(src_str) {
                         Some(TextTransform::TitleCase)
                     } else {
                         None
@@ -1575,119 +1688,159 @@ fn collect_dag_atoms(
                             Some((ci.col, 0, slen)),
                         );
                     }
-                } else if sub_chars.len() <= 6
-                    && slen <= 6
-                    && sub_chars.iter().all(|c| c.is_ascii_digit())
-                    && ci.chars.iter().all(|c| c.is_ascii_digit())
-                {
-                    if let (Ok(sv), Ok(dv)) = (src_str.parse::<u64>(), sub.parse::<u64>()) {
-                        if sv == dv {
-                            if sub_chars.len() > slen && sub_chars[0] == '0' {
-                                consider(
-                                    Expr::WholeCol {
-                                        col: ci.col,
-                                        transform: TextTransform::PadLeftZero(sub_chars.len()),
-                                    },
-                                    14 + ci.prox_cost,
-                                    (i, j),
-                                    Some((ci.col, 0, slen)),
-                                );
-                            } else if slen > sub_chars.len() && ci.chars[0] == '0' {
-                                consider(
-                                    Expr::WholeCol {
-                                        col: ci.col,
-                                        transform: TextTransform::StripLeadingZeros,
-                                    },
-                                    14 + ci.prox_cost,
-                                    (i, j),
-                                    Some((ci.col, 0, slen)),
-                                );
-                            }
+                }
+            }
+        }
+        if trimmed_len > 0 && trimmed_len < slen && trimmed_len <= m {
+            for i in 0..=(m - trimmed_len) {
+                let j = i + trimmed_len;
+                if out0_chars[i..j] == ci.trimmed_chars[..] {
+                    consider(
+                        Expr::WholeCol {
+                            col: ci.col,
+                            transform: TextTransform::Trim,
+                        },
+                        11 + ci.prox_cost,
+                        (i, j),
+                        Some((ci.col, 0, slen)),
+                    );
+                }
+            }
+        }
+        if ci.all_ascii_digits && slen <= 6 {
+            if let Ok(sv) = src_str.parse::<u64>() {
+                for i in 0..m {
+                    for j in (i + 1)..=(i + 6).min(m) {
+                        let dlen = j - i;
+                        if dlen == slen || !out0_chars[i..j].iter().all(|c| c.is_ascii_digit()) {
+                            continue;
+                        }
+                        let sub: String = out0_chars[i..j].iter().collect();
+                        let Ok(dv) = sub.parse::<u64>() else { continue };
+                        if sv != dv {
+                            continue;
+                        }
+                        if dlen > slen && out0_chars[i] == '0' {
+                            consider(
+                                Expr::WholeCol {
+                                    col: ci.col,
+                                    transform: TextTransform::PadLeftZero(dlen),
+                                },
+                                14 + ci.prox_cost,
+                                (i, j),
+                                Some((ci.col, 0, slen)),
+                            );
+                        } else if slen > dlen && ci.chars[0] == '0' {
+                            consider(
+                                Expr::WholeCol {
+                                    col: ci.col,
+                                    transform: TextTransform::StripLeadingZeros,
+                                },
+                                14 + ci.prox_cost,
+                                (i, j),
+                                Some((ci.col, 0, slen)),
+                            );
                         }
                     }
                 }
             }
         }
 
-        // 2) 子串匹配（原样 / 大小写变换）
-        for i in 0..m {
-            for j in (i + 1)..=m {
-                let dlen = j - i;
-                if dlen > slen {
-                    break;
-                }
-                let sub_chars = &out0_chars[i..j];
-                let sub_lower = &out0_lower[i..j];
-                let mut matches_found = 0usize;
-                for a in 0..=(slen - dlen) {
-                    let b = a + dlen;
-                    let exact = ci.chars[a..b] == *sub_chars;
-                    let ci_match = !exact && ci.lower[a..b] == *sub_lower;
-                    if !exact && !ci_match {
-                        continue;
-                    }
-                    // 单示例且长度=1 且不在头尾/词边界上时，只保留语义边界上的匹配避免噪声
-                    let tf = if exact {
-                        TextTransform::Identity
-                    } else {
-                        let raw: String = ci.chars[a..b].iter().collect();
-                        let sub: String = sub_chars.iter().collect();
-                        if raw.to_uppercase() == sub {
-                            TextTransform::Upper
-                        } else if raw.to_lowercase() == sub {
-                            TextTransform::Lower
-                        } else if title_case(&raw) == sub {
-                            TextTransform::TitleCase
-                        } else {
-                            continue;
-                        }
-                    };
-                    matches_found += 1;
-                    if matches_found > 6 {
+        // 2) 子串匹配（原样 / 大小写变换）— 基于字符倒排索引 + 增量交集剪枝，避免 O(m³ · slen)
+        if slen <= MAX_DAG_SUBSTR_LEN {
+            let mut active: Vec<usize> = Vec::new();
+            for i in 0..m {
+                let Some(first_occs) = ci.lower_occs.get(&out0_lower[i]) else {
+                    continue;
+                };
+                active.clear();
+                active.extend_from_slice(first_occs);
+                for j in (i + 1)..=m {
+                    let dlen = j - i;
+                    if dlen > slen {
                         break;
                     }
-                    let starts = start_pos_candidates(ci, a, multi_ex);
-                    let ends = end_pos_candidates(ci, a, b, multi_ex);
-                    for &(sp, sc) in &starts {
-                        for &(ep, ec) in &ends {
-                            if !multi_ex && is_single_char_noisy_slice(ci, a, b, sp, ep) {
+                    if dlen > 1 {
+                        let next_lch = out0_lower[j - 1];
+                        active.retain(|&a| a + dlen <= slen && ci.lower[a + dlen - 1] == next_lch);
+                        if active.is_empty() {
+                            break;
+                        }
+                    }
+                    let sub_chars = &out0_chars[i..j];
+                    let mut matches_found = 0usize;
+                    for &a in &active {
+                        dag_steps += 1;
+                        if (dag_steps & 511) == 0
+                            && (dag_steps >= MAX_DAG_STEPS
+                                || started_at.elapsed().as_millis() >= MAX_DAG_MS)
+                        {
+                            break 'cols;
+                        }
+                        let b = a + dlen;
+                        let exact = ci.chars[a..b] == *sub_chars;
+                        let tf = if exact {
+                            TextTransform::Identity
+                        } else {
+                            let raw: String = ci.chars[a..b].iter().collect();
+                            let sub: String = sub_chars.iter().collect();
+                            if raw.to_uppercase() == sub {
+                                TextTransform::Upper
+                            } else if raw.to_lowercase() == sub {
+                                TextTransform::Lower
+                            } else if title_case(&raw) == sub {
+                                TextTransform::TitleCase
+                            } else {
                                 continue;
                             }
-                            // 成对完整词法单元（如同一 TokenClass 的 Start..End）再给显著语义加分
-                            let pair_bonus = match (sp, ep) {
-                                (Pos::TokenStart(c1, k1), Pos::TokenEnd(c2, k2))
-                                    if c1 == c2 && k1 == k2 =>
-                                {
-                                    -5
+                        };
+                        matches_found += 1;
+                        if matches_found > 6 {
+                            break;
+                        }
+                        let starts = start_pos_candidates(ci, a, multi_ex);
+                        let ends = end_pos_candidates(ci, a, b, multi_ex);
+                        for &(sp, sc) in &starts {
+                            for &(ep, ec) in &ends {
+                                if !multi_ex && is_single_char_noisy_slice(ci, a, b, sp, ep) {
+                                    continue;
                                 }
-                                (Pos::TokenStart(c1, k1), Pos::TokenFirstCharEnd(c2, k2))
-                                    if c1 == c2 && k1 == k2 =>
-                                {
-                                    -4
-                                }
-                                (Pos::AbsFromStart(0), Pos::BeforeLiteral(ch, 1))
-                                | (Pos::AfterLiteral(ch, 1), Pos::AbsFromEnd(0))
-                                | (Pos::AfterLiteral(ch, -1), Pos::AbsFromEnd(0))
-                                    if is_punct_delim(ch) =>
-                                {
-                                    -3
-                                }
-                                (Pos::AbsFromEnd(_), Pos::AbsFromEnd(0)) => -1,
-                                _ => 0,
-                            };
-                            let total_cost =
-                                10 + sc + ec + pair_bonus + transform_cost(tf) + ci.prox_cost;
-                            consider(
-                                Expr::Substr {
-                                    col: ci.col,
-                                    start: sp,
-                                    end: ep,
-                                    transform: tf,
-                                },
-                                total_cost,
-                                (i, j),
-                                Some((ci.col, a, b)),
-                            );
+                                // 成对完整词法单元（如同一 TokenClass 的 Start..End）再给显著语义加分
+                                let pair_bonus = match (sp, ep) {
+                                    (Pos::TokenStart(c1, k1), Pos::TokenEnd(c2, k2))
+                                        if c1 == c2 && k1 == k2 =>
+                                    {
+                                        -5
+                                    }
+                                    (Pos::TokenStart(c1, k1), Pos::TokenFirstCharEnd(c2, k2))
+                                        if c1 == c2 && k1 == k2 =>
+                                    {
+                                        -4
+                                    }
+                                    (Pos::AbsFromStart(0), Pos::BeforeLiteral(ch, 1))
+                                    | (Pos::AfterLiteral(ch, 1), Pos::AbsFromEnd(0))
+                                    | (Pos::AfterLiteral(ch, -1), Pos::AbsFromEnd(0))
+                                        if is_punct_delim(ch) =>
+                                    {
+                                        -3
+                                    }
+                                    (Pos::AbsFromEnd(_), Pos::AbsFromEnd(0)) => -1,
+                                    _ => 0,
+                                };
+                                let total_cost =
+                                    10 + sc + ec + pair_bonus + transform_cost(tf) + ci.prox_cost;
+                                consider(
+                                    Expr::Substr {
+                                        col: ci.col,
+                                        start: sp,
+                                        end: ep,
+                                        transform: tf,
+                                    },
+                                    total_cost,
+                                    (i, j),
+                                    Some((ci.col, a, b)),
+                                );
+                            }
                         }
                     }
                 }

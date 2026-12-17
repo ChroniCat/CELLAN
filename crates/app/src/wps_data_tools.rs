@@ -6,7 +6,29 @@ use sheetcore::wps_data;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::{Arc, mpsc},
 };
+
+enum WpsBgOutput {
+    Merge {
+        sheet: Sheet,
+        styles: sheetcore::style::StyleTable,
+        assets: sheetcore::cell_images::Assets,
+    },
+    SplitInsert {
+        sheets: Vec<Sheet>,
+        styles: sheetcore::style::StyleTable,
+    },
+    SplitExport {
+        count: usize,
+        loc: PathBuf,
+    },
+}
+
+struct WpsBgJob {
+    rx: mpsc::Receiver<Result<WpsBgOutput, String>>,
+    label: String,
+}
 
 #[derive(Default)]
 pub(super) struct ToolsDialog {
@@ -23,6 +45,7 @@ pub(super) struct ToolsDialog {
     prefix: String,
     management: u8,
     error: String,
+    bg_job: Option<WpsBgJob>,
 }
 
 impl SheetApp {
@@ -208,6 +231,28 @@ impl SheetApp {
             }
             return Ok(());
         }
+        if sheets.len() > 1 {
+            let mut next_idx = self.wb.sheets.len();
+            let mut ops = Vec::with_capacity(sheets.len());
+            for mut sheet in sheets {
+                sheet.name = wps_data::unique_sheet_name(&sheet.name, &mut taken);
+                ops.push(sheetcore::tx::SheetTabOp::Insert {
+                    index: next_idx,
+                    sheet: Box::new(sheetcore::tx::PortableNewSheet::capture(&self.wb, &sheet)),
+                });
+                next_idx += 1;
+            }
+            let patch = sheetcore::tx::SheetTabPatch::prepare_ops(&self.wb, ops)
+                .ok_or_else(|| anyhow::anyhow!("工作表批量插入无效或名称冲突"))?;
+            self.execute_local_tx(
+                sheetcore::tx::TxIntent::from_local_sheet_tab_patch(Arc::new(patch)),
+                Some(label.into()),
+                (self.sheet_idx, self.sel.0, self.sel.1),
+            )
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            self.status = label.into();
+            return Ok(());
+        }
         for mut sheet in sheets {
             sheet.name = wps_data::unique_sheet_name(&sheet.name, &mut taken);
             let last = self.wb.sheets.len();
@@ -330,34 +375,46 @@ impl SheetApp {
                 ensure!(self.can_change_sheets(), "{}", self.status);
                 ensure!(!d.sheets.is_empty(), "请选择工作表");
                 if d.management == 3 {
-                    if self.net.is_some() {
-                        let mut used: HashSet<String> = self
+                    let mut used: HashSet<String> = self
+                        .wb
+                        .sheets
+                        .iter()
+                        .map(|s| s.name.to_lowercase())
+                        .collect();
+                    let mut next_to = self.wb.sheets.len();
+                    let mut ops = Vec::with_capacity(d.sheets.len());
+                    for &id in &d.sheets {
+                        let i = self
                             .wb
                             .sheets
                             .iter()
-                            .map(|s| s.name.to_lowercase())
-                            .collect();
-                        let mut next_to = self.wb.sheets.len();
-                        let mut ops = Vec::with_capacity(d.sheets.len());
-                        for &id in &d.sheets {
-                            let i = self
-                                .wb
-                                .sheets
-                                .iter()
-                                .position(|s| s.identity == id)
-                                .ok_or_else(|| anyhow::anyhow!("工作表已被删除"))?;
-                            let base = self.wb.sheets[i].name.clone();
-                            let new_name = wps_data::unique_sheet_name(&format!("{base} (2)"), &mut used);
-                            ops.push(sheetcore::tx::SheetTabOp::Duplicate {
-                                from: i,
-                                from_name: base,
-                                to: next_to,
-                                new_name,
-                            });
-                            next_to += 1;
-                        }
+                            .position(|s| s.identity == id)
+                            .ok_or_else(|| anyhow::anyhow!("工作表已被删除"))?;
+                        let base = self.wb.sheets[i].name.clone();
+                        let new_name = wps_data::unique_sheet_name(&format!("{base} (2)"), &mut used);
+                        ops.push(sheetcore::tx::SheetTabOp::Duplicate {
+                            from: i,
+                            from_name: base,
+                            to: next_to,
+                            new_name,
+                        });
+                        next_to += 1;
+                    }
+                    if self.net.is_some() {
                         self.submit_room_sheet_tab_ops(ops, Some("批量复制工作表"))
                             .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        return Ok(());
+                    }
+                    if ops.len() > 1 {
+                        let patch = sheetcore::tx::SheetTabPatch::prepare_ops(&self.wb, ops)
+                            .ok_or_else(|| anyhow::anyhow!("工作表批量复制无效或名称冲突"))?;
+                        self.execute_local_tx(
+                            sheetcore::tx::TxIntent::from_local_sheet_tab_patch(Arc::new(patch)),
+                            Some("批量复制工作表".into()),
+                            (self.sheet_idx, self.sel.0, self.sel.1),
+                        )
+                        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                        self.status = "已批量复制所选工作表".into();
                         return Ok(());
                     }
                     for &id in &d.sheets {
@@ -400,22 +457,34 @@ impl SheetApp {
                     let new = wps_data::unique_sheet_name(&proposed, &mut used);
                     plan.push((i, new));
                 }
-                if self.net.is_some() {
-                    let ops: Vec<sheetcore::tx::SheetTabOp> = plan
-                        .into_iter()
-                        .filter_map(|(index, new_name)| {
-                            let old_name = self.wb.sheets.get(index)?.name.clone();
-                            (old_name != new_name).then_some(sheetcore::tx::SheetTabOp::Rename {
-                                index,
-                                old_name,
-                                new_name,
-                            })
+                let ops: Vec<sheetcore::tx::SheetTabOp> = plan
+                    .iter()
+                    .filter_map(|(index, new_name)| {
+                        let old_name = self.wb.sheets.get(*index)?.name.clone();
+                        (old_name != *new_name).then_some(sheetcore::tx::SheetTabOp::Rename {
+                            index: *index,
+                            old_name,
+                            new_name: new_name.clone(),
                         })
-                        .collect();
+                    })
+                    .collect();
+                if self.net.is_some() {
                     if !ops.is_empty() {
                         self.submit_room_sheet_tab_ops(ops, Some("批量重命名工作表"))
                             .map_err(|e| anyhow::anyhow!("{e}"))?;
                     }
+                    return Ok(());
+                }
+                if ops.len() > 1 {
+                    let patch = sheetcore::tx::SheetTabPatch::prepare_ops(&self.wb, ops)
+                        .ok_or_else(|| anyhow::anyhow!("批量重命名无效或名称冲突"))?;
+                    self.execute_local_tx(
+                        sheetcore::tx::TxIntent::from_local_sheet_tab_patch(Arc::new(patch)),
+                        Some("批量重命名".into()),
+                        (self.sheet_idx, self.sel.0, self.sel.1),
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                    self.status = "已批量重命名工作表".into();
                     return Ok(());
                 }
                 for (index, name) in plan {
@@ -435,6 +504,126 @@ impl SheetApp {
         }
     }
 
+    fn start_wps_bg_job(&mut self, d: &ToolsDialog) -> Result<WpsBgJob> {
+        ensure!(d.document == self.doc_uid, "操作所属工作簿已切换");
+        ensure!(self.finish_pending_edit(), "{}", self.status);
+        match d.action.as_str() {
+            "MergeTables" => {
+                ensure!(self.can_change_sheets(), "{}", self.status);
+                let title = self.tab_title(self.workspace.active_tab);
+                let selected_ids = d.sheets.clone();
+                let files = d.files.clone();
+                let wb_snap = self.wb.clone();
+                let needs_recalc = !wb_snap.calc_manual
+                    && (wb_snap.calc_pending || self.tasks.has_pending_calculation(false));
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let res = wps_data::merge_workbooks_with_external_files(
+                        wb_snap,
+                        &title,
+                        &selected_ids,
+                        &files,
+                        needs_recalc,
+                    )
+                    .map(|(sheet, styles, assets)| WpsBgOutput::Merge {
+                        sheet,
+                        styles,
+                        assets,
+                    })
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                });
+                Ok(WpsBgJob {
+                    rx,
+                    label: "正在后台合并多表…".into(),
+                })
+            }
+            "SplitTable" => {
+                let idx = self
+                    .wb
+                    .sheets
+                    .iter()
+                    .position(|s| s.identity == d.left && !s.hidden)
+                    .ok_or_else(|| anyhow::anyhow!("所选工作表已被删除或隐藏"))?;
+                if d.split_files {
+                    ensure!(d.folder.is_some(), "请选择输出目录");
+                } else {
+                    ensure!(self.can_change_sheets(), "{}", self.status);
+                }
+                let wb_snap = self.wb.clone();
+                let key = d.key;
+                let split_files = d.split_files;
+                let folder = d.folder.clone();
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let res = (|| -> Result<WpsBgOutput> {
+                        let mut assets = wb_snap.cell_images.clone();
+                        let sh = wps_data::image_value_sheet(&wb_snap, idx, &mut assets);
+                        let mut styles = wb_snap.styles.clone();
+                        let mut names = HashSet::new();
+                        let sheets = wps_data::split_table(
+                            &sh,
+                            key,
+                            &wb_snap.styles,
+                            &mut styles,
+                            &mut names,
+                        )?;
+                        if split_files {
+                            let folder = folder.ok_or_else(|| anyhow::anyhow!("请选择输出目录"))?;
+                            let count = sheets.len();
+                            let loc = export_sheets(
+                                &folder,
+                                sheets,
+                                &styles,
+                                wb_snap.date_system,
+                                &assets,
+                            )?;
+                            Ok(WpsBgOutput::SplitExport { count, loc })
+                        } else {
+                            Ok(WpsBgOutput::SplitInsert { sheets, styles })
+                        }
+                    })()
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                });
+                Ok(WpsBgJob {
+                    rx,
+                    label: if d.split_files {
+                        "正在后台拆分并导出文件…".into()
+                    } else {
+                        "正在后台按列拆分工作表…".into()
+                    },
+                })
+            }
+            _ => anyhow::bail!("不支持后台执行该工作表工具"),
+        }
+    }
+
+    fn commit_wps_bg_output(&mut self, doc_uid: u64, output: WpsBgOutput) -> Result<()> {
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        match output {
+            WpsBgOutput::Merge {
+                sheet,
+                styles,
+                assets,
+            } => {
+                ensure!(self.can_change_sheets(), "{}", self.status);
+                self.wb.styles = styles;
+                self.wb.cell_images = assets;
+                self.add_tool_sheets(vec![sheet], "已生成合并总表")
+            }
+            WpsBgOutput::SplitInsert { sheets, styles } => {
+                ensure!(self.can_change_sheets(), "{}", self.status);
+                self.wb.styles = styles;
+                self.add_tool_sheets(sheets, "已按列拆分工作表")
+            }
+            WpsBgOutput::SplitExport { count, loc } => {
+                self.status = format!("已导出 {count} 个文件到 {}", loc.display());
+                Ok(())
+            }
+        }
+    }
+
     pub(super) fn show_wps_data_tools(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.data.wps_data_dialog.take() else {
             return;
@@ -442,6 +631,26 @@ impl SheetApp {
         if d.document != self.doc_uid {
             return;
         }
+        if let Some(job) = d.bg_job.take() {
+            match job.rx.try_recv() {
+                Ok(Ok(output)) => match self.commit_wps_bg_output(d.document, output) {
+                    Ok(()) => return,
+                    Err(e) => d.error = e.to_string(),
+                },
+                Ok(Err(msg)) => {
+                    d.error = msg;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    d.error = "后台任务意外中断".into();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    d.bg_job = Some(job);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        let busy_label = d.bg_job.as_ref().map(|j| j.label.clone());
+        let is_busy = busy_label.is_some();
         let en = crate::i18n::is_en();
         let title = if en {
             match d.action.as_str() {
@@ -679,24 +888,41 @@ impl SheetApp {
                         }
                     }
                 }
+                if let Some(ref msg) = busy_label {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(msg);
+                    });
+                }
                 if !d.error.is_empty() {
                     ui.colored_label(crate::theme::palette().err_fg, &d.error);
                 }
                 let (ok, cancel) = crate::ui_kit::footer_ok_cancel(
                     ui,
                     if en { "Run" } else { "执行" },
-                    true,
+                    !is_busy,
                     if en { "Cancel" } else { "取消" },
                 );
-                apply = ok;
+                apply = ok && !is_busy;
                 if cancel {
                     open = false;
                 }
             });
         if apply {
-            match self.run_data_dialog(&d) {
-                Ok(()) => return,
-                Err(e) => d.error = e.to_string(),
+            d.error.clear();
+            if matches!(d.action.as_str(), "MergeTables" | "SplitTable") {
+                match self.start_wps_bg_job(&d) {
+                    Ok(job) => {
+                        d.bg_job = Some(job);
+                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    }
+                    Err(e) => d.error = e.to_string(),
+                }
+            } else {
+                match self.run_data_dialog(&d) {
+                    Ok(()) => return,
+                    Err(e) => d.error = e.to_string(),
+                }
             }
         }
         if open {
@@ -922,5 +1148,39 @@ mod tests {
         assert_eq!(app.wb.sheets[0].value(3, 0).display(), "11010519491231002X");
         app.ribbon_action("SheetDirectory", &ctx);
         assert!(!app.wb.sheets.last().unwrap().hyperlinks.is_empty());
+    }
+
+    #[test]
+    fn split_table_offline_uses_single_undo_step_and_background_job_commits_cleanly() {
+        let _env = crate::test_env::TestEnv::new("wps-split-single-undo-bg");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(0, 0, wps_data::text_cell("Dept"));
+        app.wb.sheets[0].set(0, 1, wps_data::text_cell("Val"));
+        for (i, (dept, v)) in [("A", 1.0), ("B", 2.0), ("C", 3.0)].into_iter().enumerate() {
+            app.wb.sheets[0].set(i as u32 + 1, 0, wps_data::text_cell(dept));
+            app.wb.sheets[0].set(i as u32 + 1, 1, sheetcore::model::Cell { value: Value::Number(v), formula: None });
+        }
+        let undo_before = app.undo.depth().0;
+        app.ribbon_action("SplitTable", &ctx);
+        let mut dlg = app.dialogs.data.wps_data_dialog.take().unwrap();
+        dlg.key = 0;
+        dlg.split_files = false;
+        let job = app.start_wps_bg_job(&dlg).unwrap();
+        let output = job
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        app.commit_wps_bg_output(dlg.document, output).unwrap();
+        assert_eq!(app.wb.sheets.len(), 4, "1 source + 3 split sheets");
+        assert_eq!(app.undo.depth().0, undo_before + 1, "all split sheets must commit as 1 undo step");
+
+        // Single undo removes all 3 split sheets atomically!
+        app.do_undo(false);
+        assert_eq!(app.wb.sheets.len(), 1);
+        // Single redo restores all 3 split sheets atomically!
+        app.do_undo(true);
+        assert_eq!(app.wb.sheets.len(), 4);
     }
 }

@@ -1451,6 +1451,76 @@ impl SelRectLookup {
     }
 }
 
+/// Subtract `cut` from `base`, appending up to 4 pairwise-disjoint sub-rectangles to `out`.
+fn rect_diff_disjoint(
+    base: (u32, u32, u32, u32),
+    cut: (u32, u32, u32, u32),
+    out: &mut Vec<(u32, u32, u32, u32)>,
+) {
+    let (r1, c1, r2, c2) = base;
+    let (cr1, cc1, cr2, cc2) = cut;
+    if r2 < cr1 || r1 > cr2 || c2 < cc1 || c1 > cc2 {
+        out.push(base);
+        return;
+    }
+    let ir1 = r1.max(cr1);
+    let ir2 = r2.min(cr2);
+    let ic1 = c1.max(cc1);
+    let ic2 = c2.min(cc2);
+    if r1 < ir1 {
+        out.push((r1, c1, ir1 - 1, c2));
+    }
+    if ir2 < r2 {
+        out.push((ir2 + 1, c1, r2, c2));
+    }
+    if c1 < ic1 {
+        out.push((ir1, c1, ir2, ic1 - 1));
+    }
+    if ic2 < c2 {
+        out.push((ir1, ic2 + 1, ir2, c2));
+    }
+}
+
+/// Subtract all rectangles in `cuts` from `base`, returning pairwise-disjoint sub-rectangles.
+fn subtract_rects_disjoint(
+    base: (u32, u32, u32, u32),
+    cuts: &[(u32, u32, u32, u32)],
+) -> Vec<(u32, u32, u32, u32)> {
+    let mut cur = vec![base];
+    let mut next = Vec::new();
+    for &cut in cuts {
+        next.clear();
+        for r in cur.drain(..) {
+            rect_diff_disjoint(r, cut, &mut next);
+        }
+        std::mem::swap(&mut cur, &mut next);
+        if cur.is_empty() {
+            break;
+        }
+    }
+    cur
+}
+
+/// Normalize an arbitrary list of (possibly overlapping) rectangles into pairwise-disjoint
+/// rectangles covering the exact same set of cells.
+fn normalize_disjoint_rects(rects: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)> {
+    if rects.len() <= 1 || crate::selection_index::rects_are_pairwise_disjoint(rects) {
+        return rects.to_vec();
+    }
+    let mut disjoint: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(rects.len());
+    for &raw in rects {
+        let rect = (
+            raw.0.min(raw.2),
+            raw.1.min(raw.3),
+            raw.0.max(raw.2),
+            raw.1.max(raw.3),
+        );
+        let pieces = subtract_rects_disjoint(rect, &disjoint);
+        disjoint.extend(pieces);
+    }
+    disjoint
+}
+
 fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
     host: &mut impl CellStyleHost,
     mut f: F,
@@ -1487,14 +1557,18 @@ fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
     if !host.has_net() && rects.iter().any(|&rc| is_axis_rect(rc)) {
         return apply_axis_style_uniform_offline(host, &rects, f);
     }
-    let total: u64 = rects
+    let disjoint_rects = if !host.has_net() {
+        normalize_disjoint_rects(&rects)
+    } else {
+        rects.clone()
+    };
+    let total: u64 = disjoint_rects
         .iter()
         .map(|&(r1, c1, r2, c2)| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
         .fold(0u64, |a, b| a.saturating_add(b));
-    let pairwise_disjoint = crate::selection_index::rects_are_pairwise_disjoint(&rects);
-    if !host.has_net() && pairwise_disjoint && total > 1_024 {
+    if !host.has_net() && total > 1_024 {
         let si = host.ctx_mut().sheet_idx;
-        for &rect in &rects {
+        for &rect in &disjoint_rects {
             if let Some((holder, row, col)) = host.lock_conflict_rect(si, rect) {
                 *host.ctx_mut().status = format!(
                     "{holder} 正在编辑 {}，不能设置格式",
@@ -1507,7 +1581,7 @@ fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
             let ctx = host.ctx_mut();
             let before_sheet = ctx.wb.sheet(si).clone();
             let mut cache = sheetcore::model::StyleRemapCache::new(&ctx.wb.styles);
-            for &rect in &rects {
+            for &rect in &disjoint_rects {
                 ctx.wb.remap_sheet_style_rect_cached(si, rect, &mut cache, &mut f);
             }
             let focus = (si, ctx.sel.0, ctx.sel.1);
@@ -1520,7 +1594,7 @@ fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
         };
         host.commit_cow_batch_tx("设置格式", si, &before_sheet, focus, recalc, false);
         let undo_id = host.ctx_mut().undo.top_undo_id();
-        host.audit_note_style_rects("设置格式", si, &rects, undo_id);
+        host.audit_note_style_rects("设置格式", si, &disjoint_rects, undo_id);
         return true;
     }
     apply_style_xy(host, move |st, _r, _c| f(st))
@@ -1583,13 +1657,13 @@ pub(crate) fn decompose_rect_edge_bands(
 }
 
 /// Apply edge-dependent styles (borders / format-dialog borders) using O(pages) slab-level
-/// `StyleRemapCache` on large offline rectangular selections instead of per-cell `CellStyle::clone()`.
+/// `StyleRemapCache` on large offline rectangular or multi-rect selections instead of per-cell `CellStyle::clone()`.
 pub(crate) fn apply_style_rect_edges<F: Fn(&mut sheetcore::style::CellStyle, [bool; 4])>(
     host: &mut impl CellStyleHost,
     f: F,
 ) -> bool {
     let sel_rects = host.sel_rects();
-    if sel_rects.len() == 1 && !host.has_net() {
+    if !sel_rects.is_empty() && !host.has_net() {
         {
             let ctx = host.ctx_mut();
             if ctx.deps_pending {
@@ -1621,7 +1695,7 @@ pub(crate) fn apply_style_rect_edges<F: Fn(&mut sheetcore::style::CellStyle, [bo
         let total: u64 = rects
             .iter()
             .map(|(r1, c1, r2, c2)| (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64)
-            .sum();
+            .fold(0u64, |a, b| a.saturating_add(b));
         if !rects.iter().any(|&rc| is_axis_rect(rc))
             && total > sheetcore::undo::COW_BATCH_THRESHOLD as u64
         {
@@ -1635,24 +1709,43 @@ pub(crate) fn apply_style_rect_edges<F: Fn(&mut sheetcore::style::CellStyle, [bo
                     return false;
                 }
             }
-            let outer = sel_rects[0];
+            // Assign each visible sub-rect to its first owning rect in `sel_rects` so
+            // overlapping multi-rect borders match `sel_rects.iter().find(...)` exactly.
+            let mut owned_bands: Vec<((u32, u32, u32, u32), [bool; 4])> = Vec::new();
+            let mut claimed: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(sel_rects.len());
+            for &outer in &sel_rects {
+                let mut vis_list = host.visible_rects_for_filter(&[outer]);
+                {
+                    let ctx = host.ctx_mut();
+                    clamp_unbounded_row_tails(ctx.wb.sheet(ctx.sheet_idx), &mut vis_list);
+                }
+                for vis in vis_list {
+                    let owned_vis = if claimed.is_empty() {
+                        vec![vis]
+                    } else {
+                        subtract_rects_disjoint(vis, &claimed)
+                    };
+                    for sub in owned_vis {
+                        owned_bands.extend(decompose_rect_edge_bands(outer, sub));
+                    }
+                }
+                claimed.push(outer);
+            }
             let (before_sheet, focus, recalc) = {
                 let ctx = host.ctx_mut();
                 let before_sheet = ctx.wb.sheet(si).clone();
                 let mut caches: [Option<sheetcore::model::StyleRemapCache>; 16] =
                     std::array::from_fn(|_| None);
-                for &vis in &rects {
-                    for (sub_rect, edges) in decompose_rect_edge_bands(outer, vis) {
-                        let mask_idx = (edges[0] as usize)
-                            | ((edges[1] as usize) << 1)
-                            | ((edges[2] as usize) << 2)
-                            | ((edges[3] as usize) << 3);
-                        let cache = caches[mask_idx]
-                            .get_or_insert_with(|| sheetcore::model::StyleRemapCache::new(&ctx.wb.styles));
-                        let mut apply_band = |st: &mut sheetcore::style::CellStyle| f(st, edges);
-                        ctx.wb
-                            .remap_sheet_style_rect_cached(si, sub_rect, cache, &mut apply_band);
-                    }
+                for (sub_rect, edges) in owned_bands {
+                    let mask_idx = (edges[0] as usize)
+                        | ((edges[1] as usize) << 1)
+                        | ((edges[2] as usize) << 2)
+                        | ((edges[3] as usize) << 3);
+                    let cache = caches[mask_idx]
+                        .get_or_insert_with(|| sheetcore::model::StyleRemapCache::new(&ctx.wb.styles));
+                    let mut apply_band = |st: &mut sheetcore::style::CellStyle| f(st, edges);
+                    ctx.wb
+                        .remap_sheet_style_rect_cached(si, sub_rect, cache, &mut apply_band);
                 }
                 let focus = (si, ctx.sel.0, ctx.sel.1);
                 let recalc = if ctx.wb.precision_as_displayed {
@@ -1887,10 +1980,11 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
                 return false;
             }
         }
+        let disjoint = normalize_disjoint_rects(&rects);
         let (before_sheet, focus, recalc) = {
             let ctx = host.ctx_mut();
             let before_sheet = ctx.wb.sheet(si).clone();
-            for &(r1, c1, r2, c2) in &rects {
+            for &(r1, c1, r2, c2) in &disjoint {
                 for r in r1..=r2 {
                     for c in c1..=c2 {
                         let old = ctx.wb.sheet(si).style_of(r, c);
@@ -2463,22 +2557,16 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
             {
                 let sheet = ctx.wb.sheet_mut(si);
                 sheet.unmerge_range(r1, c1, r2, c2);
-                for r in r1..=r2 {
-                    for c in (c1 + 1)..=c2 {
-                        if sheet.get(r, c).is_some_and(|cell| !cell.is_blank()) {
-                            sheet.set(
-                                r,
-                                c,
-                                sheetcore::model::Cell {
-                                    value: sheetcore::model::Value::Empty,
-                                    formula: None,
-                                },
-                            );
-                            cleared_keys.push((r, c));
-                        }
-                    }
-                    sheet.merge_range(r, c1, r, c2);
+                cleared_keys.extend(
+                    sheet
+                        .iter_rect_views((r1, c1 + 1, r2, c2))
+                        .filter(|(_, cell)| !cell.is_blank())
+                        .map(|(k, _)| (k.row, k.col)),
+                );
+                if !cleared_keys.is_empty() {
+                    sheet.clear_cells_rect(r1, c1 + 1, r2, c2);
                 }
+                sheet.merge_ranges((r1..=r2).map(|r| (r, c1, r, c2)));
             }
             let after_merges = ctx.wb.sheet(si).merges.clone();
             let deltas = sheetcore::undo::finish(deltas, ctx.wb.sheet(si));
@@ -2835,6 +2923,7 @@ pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
     if !host.write_preflight_on_op(si, &keys, "拆分并填充内容", None) {
         return;
     }
+    let need_style_wire = host.has_peer_and_net();
     let (before_merges, after_merges, deltas, filled_cells, style_wire, focus) = {
         let ctx = host.ctx_mut();
         *ctx.merge_pending = None;
@@ -2842,6 +2931,7 @@ pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
         let deltas = sheetcore::undo::capture(ctx.wb.sheet(si), si, &keys);
         let mut filled_cells: Vec<(u32, u32)> = Vec::new();
         let mut style_wire: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::new();
+        let mut unmerged_bulk = false;
         for &(mr1, mc1, mr2, mc2) in &matching_merges {
             let (anchor_cell, anchor_sid) = {
                 let sh = ctx.wb.sheet(si);
@@ -2850,9 +2940,13 @@ pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
                     sh.style_of(mr1, mc1),
                 )
             };
-            let anchor_style = ctx.wb.styles.get(anchor_sid).clone();
+            let anchor_style = need_style_wire.then(|| ctx.wb.styles.get(anchor_sid).clone());
             let sh = ctx.wb.sheet_mut(si);
-            sh.unmerge_range(mr1, mc1, mr2, mc2);
+            if !unmerged_bulk {
+                // Bulk unmerge once before filling to eliminate O(M^2) per-merge Vec::retain.
+                sh.unmerge_rects(&matching_merges);
+                unmerged_bulk = true;
+            }
             for r in mr1..=mr2 {
                 for c in mc1..=mc2 {
                     if r == mr1 && c == mc1 {
@@ -2871,7 +2965,9 @@ pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
                     sh.set(r, c, next_cell);
                     sh.set_style(r, c, anchor_sid);
                     filled_cells.push((r, c));
-                    style_wire.push((r, c, anchor_style.clone()));
+                    if let Some(st) = anchor_style.as_ref() {
+                        style_wire.push((r, c, st.clone()));
+                    }
                 }
             }
         }
@@ -2998,29 +3094,27 @@ pub(crate) fn apply_painter_merges_and_cf(
     const MAX_PAINTER_TILED_CF_RANGES: usize = 65_536;
     let (tr1, tc1, tr2, tc2) = target;
 
-    // 1. 平铺源区域内的相对合并格：仅与目标区原有合并判冲突，避免平铺自身 O(M²) 退化
+    // 1. 平铺源区域内的相对合并格：用空间索引 `merges.any_overlapping_rect` 判冲突，避免 O(N×M) 线性扫描
     if !p.merges.is_empty() {
-        let existing: Vec<(u32, u32, u32, u32)> = sheet
-            .merges
-            .iter()
-            .copied()
-            .filter(|&(a, b, c, d)| a <= tr2 && tr1 <= c && b <= tc2 && tc1 <= d)
-            .collect();
+        const MAX_PAINTER_MERGE_CHECKS: usize = 200_000;
         let mut to_add: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut checks = 0usize;
         let mut tr_off = 0u32;
         'merges_outer: while tr1.saturating_add(tr_off) <= tr2 {
             let mut tc_off = 0u32;
             while tc1.saturating_add(tc_off) <= tc2 {
                 for &(dr1, dc1, dr2, dc2) in &p.merges {
+                    checks += 1;
+                    if checks > MAX_PAINTER_MERGE_CHECKS {
+                        break 'merges_outer;
+                    }
                     let nr1 = tr1 + tr_off + dr1;
                     let nc1 = tc1 + tc_off + dc1;
                     let nr2 = tr1 + tr_off + dr2;
                     let nc2 = tc1 + tc_off + dc2;
                     if nr2 <= tr2
                         && nc2 <= tc2
-                        && !existing
-                            .iter()
-                            .any(|&(a, b, c, d)| a <= nr2 && nr1 <= c && b <= nc2 && nc1 <= d)
+                        && !sheet.merges.any_overlapping_rect(nr1, nc1, nr2, nc2)
                     {
                         to_add.push((nr1, nc1, nr2, nc2));
                         if to_add.len() >= MAX_PAINTER_TILED_MERGES {
@@ -3307,28 +3401,152 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
         if !host.check_sparse_rect_preflight(si, (tr1, tc1, tr2, tc2), &[], "格式刷") {
             return;
         }
-        let (before_sheet, focus) = {
+        let max_r = sheetcore::sync::MAX_ROWS - 1;
+        let max_c = sheetcore::sync::MAX_COLS - 1;
+        let full_cols = tr1 == 0 && tr2 >= 1_000_000;
+        let full_rows = tc1 == 0 && tc2 >= 16_000;
+        let full_sheet = full_cols && full_rows;
+        let row_uniform = (1..sh as usize).all(|r| p.styles[r] == p.styles[0]);
+        let col_uniform = p.styles.iter().all(|row| row.iter().all(|&sid| sid == row[0]));
+        let all_uniform = row_uniform && col_uniform;
+        let (before_sheet, focus, clamped_note) = {
             let ctx = host.ctx_mut();
             let before_sheet = ctx.wb.sheet(si).clone();
+            let mut clamped_note = false;
             {
                 let sheet = &mut ctx.wb.sheets[si];
-                if sh == 1 && sw == 1 {
+                let mut eff_target = (tr1, tc1, tr2, tc2);
+                if full_sheet && row_uniform {
+                    // Whole-sheet painter with row-uniform source: route via col_styles + slab clear (O(spans)).
+                    if !sheet.row_styles.is_empty() {
+                        sheet.row_styles.clear();
+                        sheet.row_styles_dirty = true;
+                    }
+                    sheet.clear_explicit_styles_in_rect(0, 0, max_r, max_c);
+                    if all_uniform {
+                        sheet.set_col_style_range(0, max_c, p.styles[0][0]);
+                    } else {
+                        sheet.set_col_styles_batch(
+                            (0..=max_c).map(|c| (c, p.styles[0][(c % sw) as usize])),
+                            (max_c + 1) as usize,
+                        );
+                    }
+                } else if full_cols && !full_rows && row_uniform {
+                    // Whole-column painter with row-uniform source: route via col_styles + preserve row_styles precedence.
+                    sheet.clear_explicit_styles_in_rect(0, tc1, max_r, tc2);
+                    if all_uniform {
+                        sheet.set_col_style_range(tc1, tc2, p.styles[0][0]);
+                    } else {
+                        sheet.set_col_styles_batch(
+                            (tc1..=tc2).map(|c| (c, p.styles[0][((c - tc1) % sw) as usize])),
+                            (tc2 - tc1 + 1) as usize,
+                        );
+                    }
+                    if !sheet.row_styles.is_empty() {
+                        let row_spans: Vec<sheetcore::StyleSpan> = sheet.row_styles.spans().to_vec();
+                        for sp in row_spans {
+                            if all_uniform {
+                                if sp.style_id != p.styles[0][0] {
+                                    sheet.set_style_rect(sp.start, tc1, sp.end, tc2, p.styles[0][0]);
+                                }
+                            } else {
+                                for c in tc1..=tc2 {
+                                    let sid = p.styles[0][((c - tc1) % sw) as usize];
+                                    if sp.style_id != sid {
+                                        sheet.set_style_rect(sp.start, c, sp.end, c, sid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if full_rows && !full_cols && all_uniform {
+                    // Whole-row painter with uniform style: route via row_styles (or clear_full_width_row_styles for 0).
+                    let sid = p.styles[0][0];
+                    if sid == 0 {
+                        sheet.clear_full_width_row_styles(&[(tr1, tr2)]);
+                    } else {
+                        sheet.clear_explicit_styles_in_rect(tr1, 0, tr2, max_c);
+                        sheet.set_row_style_range(tr1, tr2, sid);
+                    }
+                } else if all_uniform {
                     sheet.set_style_rect(tr1, tc1, tr2, tc2, p.styles[0][0]);
+                } else if row_uniform {
+                    // Multi-column horizontal pattern (1xK): write 1 slab-level set_style_rect per column.
+                    let eff_c2 = if full_rows {
+                        let used_c = sheet.used_bounds().map(|b| b.3).unwrap_or(0)
+                            .max(sheet.styles.max_coords().map(|c| c.1).unwrap_or(0))
+                            .max(tc1.saturating_add(sw.saturating_sub(1)));
+                        used_c.min(tc2)
+                    } else {
+                        tc2
+                    };
+                    eff_target.3 = eff_c2;
+                    for col in tc1..=eff_c2 {
+                        let sid = p.styles[0][((col - tc1) % sw) as usize];
+                        sheet.set_style_rect(tr1, col, tr2, col, sid);
+                    }
+                } else if full_rows && col_uniform && (tr2 - tr1) < 65_536 && p.styles.iter().all(|r| r[0] != 0) {
+                    // Bounded whole-row vertical zebra pattern without default-0 overrides: route via row_styles.
+                    sheet.clear_explicit_styles_in_rect(tr1, 0, tr2, max_c);
+                    sheet.set_row_styles_batch(
+                        (tr1..=tr2).map(|r| (r, p.styles[((r - tr1) % sh) as usize][0])),
+                        (tr2 - tr1 + 1) as usize,
+                    );
                 } else {
-                    for row in tr1..=tr2 {
-                        let pat_row = &p.styles[((row - tr1) % sh) as usize];
-                        for col in tc1..=tc2 {
-                            let sid = pat_row[((col - tc1) % sw) as usize];
-                            if sheet.style_of(row, col) != sid {
-                                sheet.set_style(row, col, sid);
+                    // Periodic 2D pattern (sh > 1): clamp unbounded empty tails and bound dense writes
+                    // so Ctrl+A / B:B with a multi-row zebra pattern never enters a 17B-cell loop.
+                    const MAX_PAINTER_PERIODIC_CELLS: u64 = 2_000_000;
+                    let mut eff_r2 = tr2;
+                    let mut eff_c2 = tc2;
+                    if tr2 >= 1_000_000 {
+                        let max_used_r = sheet_effective_max_row(sheet)
+                            .unwrap_or(0)
+                            .max(tr1.saturating_add(sh.saturating_sub(1)));
+                        eff_r2 = eff_r2.min(max_used_r);
+                    }
+                    if tc2 >= 16_000 {
+                        let max_used_c = sheet
+                            .used_bounds()
+                            .map(|b| b.3)
+                            .unwrap_or(0)
+                            .max(sheet.styles.max_coords().map(|c| c.1).unwrap_or(0))
+                            .max(tc1.saturating_add(sw.saturating_sub(1)));
+                        eff_c2 = eff_c2.min(max_used_c);
+                    }
+                    let cols_w = u64::from(eff_c2.saturating_sub(tc1) + 1);
+                    if u64::from(eff_r2.saturating_sub(tr1) + 1).saturating_mul(cols_w)
+                        > MAX_PAINTER_PERIODIC_CELLS
+                    {
+                        let max_rows_allowed = (MAX_PAINTER_PERIODIC_CELLS / cols_w.max(1)).max(1);
+                        eff_r2 = tr1.saturating_add((max_rows_allowed as u32).saturating_sub(1)).min(eff_r2);
+                        clamped_note = true;
+                    }
+                    eff_target = (tr1, tc1, eff_r2, eff_c2);
+                    for col in tc1..=eff_c2 {
+                        let pat_c = ((col - tc1) % sw) as usize;
+                        let first_sid = p.styles[0][pat_c];
+                        if (1..sh as usize).all(|pr| p.styles[pr][pat_c] == first_sid) {
+                            sheet.set_style_rect(tr1, col, eff_r2, col, first_sid);
+                        } else {
+                            let mut row = tr1;
+                            while row <= eff_r2 {
+                                let sid = p.styles[((row - tr1) % sh) as usize][pat_c];
+                                let mut run_end = row;
+                                while run_end < eff_r2
+                                    && p.styles[((run_end + 1 - tr1) % sh) as usize][pat_c] == sid
+                                {
+                                    run_end += 1;
+                                }
+                                sheet.set_style_rect(row, col, run_end, col, sid);
+                                row = run_end + 1;
                             }
                         }
                     }
                 }
-                apply_painter_merges_and_cf(sheet, &p_eff, (tr1, tc1, tr2, tc2), sh, sw);
+                apply_painter_merges_and_cf(sheet, &p_eff, eff_target, sh, sw);
             }
             let focus = (si, ctx.sel.0, ctx.sel.1);
-            (before_sheet, focus)
+            (before_sheet, focus, clamped_note)
         };
         host.commit_cow_batch_tx(
             "格式刷",
@@ -3344,6 +3562,9 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
         let ctx = host.ctx_mut();
         if p.continuous {
             *ctx.status = "格式刷（连续）：继续选择目标区域，Esc 结束".into();
+        } else if clamped_note {
+            *ctx.format_painter = None;
+            *ctx.status = "已套用格式（超大重复图案已按数据边界截断）".into();
         } else {
             *ctx.format_painter = None;
             *ctx.status = "已套用格式".into();
@@ -4590,5 +4811,86 @@ mod tests {
         // Interior untouched (style 0!)
         assert_eq!(sh.style_of(1500, 2), 0);
         assert_eq!(b_of(1500, 2), [Default::default(); 4]);
+    }
+
+    #[test]
+    fn format_painter_whole_sheet_and_overlapping_multirect_borders_stay_compact() {
+        let mut host = MockCellStyleHost::new();
+        let red_id = {
+            let mut st = host.wb.styles.get(0).clone();
+            st.fill = Some([255, 0, 0]);
+            host.wb.styles.intern(st)
+        };
+        let blue_id = {
+            let mut st = host.wb.styles.get(0).clone();
+            st.fill = Some([0, 0, 255]);
+            host.wb.styles.intern(st)
+        };
+        host.format_painter = Some(FormatPainter {
+            rect: (0, 0, 0, 0),
+            styles: vec![vec![red_id]],
+            merges: Vec::new(),
+            cf_blocks: Vec::new(),
+            cf_dxfs: Vec::new(),
+            continuous: false,
+            wb_epoch: host.wb_epoch,
+            sheet: 0,
+        });
+        host.sel = (0, 0);
+        host.sel_end = (1_048_575, 16_383);
+
+        // Apply 1x1 painter onto whole-sheet Ctrl+A: must route via col_styles (0 explicit cells).
+        let t0 = std::time::Instant::now();
+        apply_format_painter(&mut host);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(host.wb.sheet(0).styles.len(), 0);
+        assert_eq!(host.wb.sheet(0).style_of(500_000, 8_000), red_id);
+
+        // Apply 2x1 vertical pattern onto whole column B:B: bounded and fast.
+        host.format_painter = Some(FormatPainter {
+            rect: (0, 0, 1, 0),
+            styles: vec![vec![red_id], vec![blue_id]],
+            merges: Vec::new(),
+            cf_blocks: Vec::new(),
+            cf_dxfs: Vec::new(),
+            continuous: false,
+            wb_epoch: host.wb_epoch,
+            sheet: 0,
+        });
+        host.sel = (0, 1);
+        host.sel_end = (1_048_575, 1);
+        let t1 = std::time::Instant::now();
+        apply_format_painter(&mut host);
+        assert!(t1.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(host.wb.sheet(0).style_of(0, 1), red_id);
+        assert_eq!(host.wb.sheet(0).style_of(1, 1), blue_id);
+
+        // Overlapping multi-rect apply_style_cached must NOT toggle bold twice on intersection (1,1).
+        let mut host2 = MockCellStyleHost::new();
+        host2.sel = (0, 0);
+        host2.sel_end = (2, 2);
+        host2.extra_sel = vec![(1, 1, 3, 3)];
+        assert!(apply_style_cached(&mut host2, |st| st.bold = !st.bold));
+        assert!(host2.wb.styles.get(host2.wb.sheet(0).style_of(0, 0)).bold);
+        assert!(host2.wb.styles.get(host2.wb.sheet(0).style_of(1, 1)).bold);
+        assert!(host2.wb.styles.get(host2.wb.sheet(0).style_of(3, 3)).bold);
+
+        // Multi-rect borders preserve first-rect priority and stay interior-clean.
+        let mut host3 = MockCellStyleHost::new();
+        host3.sel = (0, 0);
+        host3.sel_end = (50, 3);
+        host3.extra_sel = vec![(100, 0, 150, 3)];
+        let pen = sheetcore::style::Border { style: 1, color: [1, 2, 3] };
+        assert!(apply_style_rect_edges(&mut host3, move |st, edges| {
+            for (i, at) in edges.into_iter().enumerate() {
+                if at {
+                    st.border[i] = pen;
+                }
+            }
+        }));
+        assert_eq!(host3.wb.styles.get(host3.wb.sheet(0).style_of(0, 0)).border[0], pen);
+        assert_eq!(host3.wb.styles.get(host3.wb.sheet(0).style_of(100, 0)).border[2], pen);
+        assert_eq!(host3.wb.sheet(0).style_of(25, 1), 0);
+        assert_eq!(host3.wb.sheet(0).style_of(125, 1), 0);
     }
 }

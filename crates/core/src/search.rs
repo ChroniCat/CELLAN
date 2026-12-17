@@ -1455,6 +1455,10 @@ fn scan_slab_in_range(
     true
 }
 
+/// Upper bound on styled-blank hits returned by format-only searches so a sheet with
+/// whole-column / whole-sheet `Uniform` fill styles cannot materialize millions of hits.
+pub const MAX_STYLED_BLANK_SEARCH_HITS: usize = 50_000;
+
 /// Scan explicit styled blank cells (cells with an explicit `sh.styles` entry but no stored
 /// entry in `sh.cells()`) when running a format-only search with a concrete non-empty fill color.
 /// Cells already present in `sh.cells()` are masked out via `occupied_mask` to prevent duplicates.
@@ -1472,9 +1476,13 @@ fn scan_styled_blanks_in_range(
     r_hi: u32,
     prior_rects: &[(u32, u32, u32, u32)],
     visited: &mut usize,
+    styled_blank_hits: &AtomicUsize,
     cancelled: Option<&AtomicBool>,
     out: &mut Vec<Hit>,
 ) -> bool {
+    if styled_blank_hits.load(Ordering::Relaxed) >= MAX_STYLED_BLANK_SEARCH_HITS {
+        return true;
+    }
     let start = r_lo as usize;
     let end = (r_hi as usize + 1).min(PAGE_ROWS as usize);
     if start >= end {
@@ -1489,6 +1497,9 @@ fn scan_styled_blanks_in_range(
                 return true;
             }
             for w in start_w..=end_w {
+                if styled_blank_hits.load(Ordering::Relaxed) >= MAX_STYLED_BLANK_SEARCH_HITS {
+                    return true;
+                }
                 let mut bits = !occupied_mask[w];
                 if let Some(hm) = hidden_mask {
                     bits &= !hm[w];
@@ -1513,6 +1524,11 @@ fn scan_styled_blanks_in_range(
                         {
                             return false;
                         }
+                        if styled_blank_hits.fetch_add(1, Ordering::Relaxed)
+                            >= MAX_STYLED_BLANK_SEARCH_HITS
+                        {
+                            return true;
+                        }
                         out.push(Hit { sheet: si, row, col });
                     }
                 }
@@ -1521,6 +1537,9 @@ fn scan_styled_blanks_in_range(
         StyleColumn::Sparse { rows, ids } => {
             let mut rank: usize = rows[..start_w].iter().map(|m| m.count_ones() as usize).sum();
             for w in start_w..=end_w {
+                if styled_blank_hits.load(Ordering::Relaxed) >= MAX_STYLED_BLANK_SEARCH_HITS {
+                    return true;
+                }
                 let word = rows[w];
                 if word == 0 {
                     continue;
@@ -1557,6 +1576,11 @@ fn scan_styled_blanks_in_range(
                             && cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
                         {
                             return false;
+                        }
+                        if styled_blank_hits.fetch_add(1, Ordering::Relaxed)
+                            >= MAX_STYLED_BLANK_SEARCH_HITS
+                        {
+                            return true;
                         }
                         out.push(Hit { sheet: si, row, col });
                     }
@@ -1663,6 +1687,7 @@ fn search_workbook_pages(
     }
 
     let sort_page_row_major = order == SearchOrder::RowMajor;
+    let styled_blank_hits = AtomicUsize::new(0);
     let scan_one_page = |si: usize,
                          pi: u32,
                          page_opt: Option<&crate::store::Page>,
@@ -1716,8 +1741,13 @@ fn search_workbook_pages(
                     }
                 }
             }
-            if let Some(sp) = style_page_opt {
+            if let Some(sp) = style_page_opt
+                && styled_blank_hits.load(Ordering::Relaxed) < MAX_STYLED_BLANK_SEARCH_HITS
+            {
                 for col in sp.iter_nonempty_cols(0, u32::MAX).filter(include_col) {
+                    if styled_blank_hits.load(Ordering::Relaxed) >= MAX_STYLED_BLANK_SEARCH_HITS {
+                        break;
+                    }
                     let Some(scol) = sp.get_col(col) else {
                         continue;
                     };
@@ -1736,6 +1766,7 @@ fn search_workbook_pages(
                         PAGE_ROWS - 1,
                         &[],
                         visited,
+                        &styled_blank_hits,
                         cancelled,
                         out,
                     ) {
@@ -1778,8 +1809,13 @@ fn search_workbook_pages(
                         }
                     }
                 }
-                if let Some(sp) = style_page_opt {
+                if let Some(sp) = style_page_opt
+                    && styled_blank_hits.load(Ordering::Relaxed) < MAX_STYLED_BLANK_SEARCH_HITS
+                {
                     for col in sp.iter_nonempty_cols(c1, c2).filter(include_col) {
+                        if styled_blank_hits.load(Ordering::Relaxed) >= MAX_STYLED_BLANK_SEARCH_HITS {
+                            break;
+                        }
                         let Some(scol) = sp.get_col(col) else {
                             continue;
                         };
@@ -1798,6 +1834,7 @@ fn search_workbook_pages(
                             r_hi,
                             prior,
                             visited,
+                            &styled_blank_hits,
                             cancelled,
                             out,
                         ) {

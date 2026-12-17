@@ -535,26 +535,7 @@ impl CoordParticipant {
                 let cells_hit = sheet
                     .used_bounds()
                     .is_some_and(|b| overflows(if rows { b.2 } else { b.3 }));
-                let styles_hit = sheet.styles.iter_from(rows, tail_start).any(|(k, &sid)| {
-                    let pos = if rows { k.row } else { k.col };
-                    let after_sid = match insert_pre_image(tx, pos) {
-                        Some(src) => {
-                            if rows {
-                                sheet.style_of(src, k.col)
-                            } else {
-                                sheet.style_of(k.row, src)
-                            }
-                        }
-                        None => {
-                            if rows {
-                                sheet.col_styles.get(&k.col).copied().unwrap_or(0)
-                            } else {
-                                sheet.row_styles.get(&k.row).copied().unwrap_or(0)
-                            }
-                        }
-                    };
-                    sid != after_sid
-                });
+                let styles_hit = cell_styles_tail_overflows(sheet, tx, rows, tail_start, last_valid);
                 let axis_styles_hit = if rows {
                     axis_styles_tail_overflows(&sheet.row_styles, tx, tail_start, last_valid)
                 } else {
@@ -1277,6 +1258,170 @@ fn insert_pre_image(tx: &CoordTransform, pos: u32) -> Option<u32> {
         }
         _ => None,
     }
+}
+
+/// Slab-level tail style overflow check: inspects `StyleColumn::Uniform` runs in O(1)
+/// instead of decompressing `1,048,576 * n` cells.
+fn cell_styles_tail_overflows(
+    sheet: &Sheet,
+    tx: &CoordTransform,
+    rows: bool,
+    tail_start: u32,
+    last_valid: u32,
+) -> bool {
+    if sheet.styles.is_empty() {
+        return false;
+    }
+    let tail_rect = if rows {
+        (tail_start, 0, last_valid, crate::sync::MAX_COLS - 1)
+    } else {
+        (0, tail_start, crate::sync::MAX_ROWS - 1, last_valid)
+    };
+    let mut hit = false;
+    if !rows {
+        let mut pre_cache: Option<(u32, Option<u32>)> = None;
+        let row_styles_empty = sheet.row_styles.is_empty();
+        let mut ok_pages = std::collections::HashSet::<usize>::new();
+        let p1 = tail_rect.0 / crate::store::PAGE_ROWS;
+        let p2 = tail_rect.2 / crate::store::PAGE_ROWS;
+        for (pi, page) in sheet.styles.iter_pages_in(p1, p2) {
+            let page_ptr = std::sync::Arc::as_ptr(page) as usize;
+            if row_styles_empty && ok_pages.contains(&page_ptr) {
+                continue;
+            }
+            let base = pi * crate::store::PAGE_ROWS;
+            for col in page.iter_nonempty_cols(tail_rect.1, tail_rect.3) {
+                let Some(slab) = page.get_col(col) else {
+                    continue;
+                };
+                let pre = match pre_cache {
+                    Some((c, p)) if c == col => p,
+                    _ => {
+                        let p = insert_pre_image(tx, col);
+                        pre_cache = Some((col, p));
+                        p
+                    }
+                };
+                match slab.as_ref() {
+                    crate::store::StyleColumn::Uniform(sid) => {
+                        let ok = match pre {
+                            Some(src_col) => {
+                                sheet.is_col_rect_uniform_style(base, base + crate::store::PAGE_ROWS - 1, src_col, *sid)
+                            }
+                            None => {
+                                if row_styles_empty {
+                                    *sid == 0
+                                } else {
+                                    let mut covered = base;
+                                    let end = base + crate::store::PAGE_ROWS - 1;
+                                    let mut all_match = true;
+                                    for sp in sheet.row_styles.spans_in_range(base, end) {
+                                        if sp.start > covered && *sid != 0 {
+                                            all_match = false;
+                                            break;
+                                        }
+                                        if sp.style_id != *sid {
+                                            all_match = false;
+                                            break;
+                                        }
+                                        if sp.end >= end {
+                                            covered = end.saturating_add(1);
+                                            break;
+                                        }
+                                        covered = sp.end + 1;
+                                    }
+                                    if all_match && covered <= end && *sid != 0 {
+                                        all_match = false;
+                                    }
+                                    all_match
+                                }
+                            }
+                        };
+                        if !ok {
+                            return true;
+                        }
+                    }
+                    sparse => {
+                        for (k, &sid) in sparse.iter_entries_in(pi, col, 0, crate::store::PAGE_ROWS - 1) {
+                            let after_sid = match pre {
+                                Some(src_col) => sheet.style_of(k.row, src_col),
+                                None => sheet.row_styles.get(&k.row).copied().unwrap_or(0),
+                            };
+                            if sid != after_sid {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            if row_styles_empty {
+                ok_pages.insert(page_ptr);
+            }
+        }
+        return false;
+    }
+
+    sheet.styles.visit_rect_style_runs(tail_rect, |col, r1, r2, sid| {
+        if r1 == r2 {
+            let after_sid = match insert_pre_image(tx, r1) {
+                Some(src) => sheet.style_of(src, col),
+                None => sheet.col_styles.get(&col).copied().unwrap_or(0),
+            };
+            if sid != after_sid {
+                hit = true;
+                return std::ops::ControlFlow::Break(());
+            }
+            return std::ops::ControlFlow::Continue(());
+        }
+        if let CoordTransform::AxisShift {
+            at,
+            n,
+            delete: false,
+            band: None,
+            ..
+        } = tx
+        {
+            let blank_end = at.saturating_add(*n);
+            let col_default = sheet.col_styles.get(&col).copied().unwrap_or(0);
+            // Sub-run 1: rows < at (unshifted; never happens when at <= tail_start, handled cleanly anyway)
+            if r1 < *at {
+                let s_hi = r2.min(at - 1);
+                if !sheet.is_col_rect_uniform_style(r1, s_hi, col, sid) {
+                    hit = true;
+                    return std::ops::ControlFlow::Break(());
+                }
+            }
+            // Sub-run 2: newly inserted blank slots [at .. at + n)
+            let b_lo = r1.max(*at);
+            let b_hi = r2.min(blank_end.saturating_sub(1));
+            if b_lo <= b_hi && blank_end > *at && sid != col_default {
+                hit = true;
+                return std::ops::ControlFlow::Break(());
+            }
+            // Sub-run 3: shifted rows >= at + n
+            let sh_lo = r1.max(blank_end);
+            if sh_lo <= r2 {
+                if !sheet.is_col_rect_uniform_style(sh_lo - *n, r2 - *n, col, sid) {
+                    hit = true;
+                    return std::ops::ControlFlow::Break(());
+                }
+            }
+            return std::ops::ControlFlow::Continue(());
+        }
+        // MultiInsert fallback (small segment count per 256-row run)
+        for r in r1..=r2 {
+            let after_sid = match insert_pre_image(tx, r) {
+                Some(src) => sheet.style_of(src, col),
+                None => sheet.col_styles.get(&col).copied().unwrap_or(0),
+            };
+            if sid != after_sid {
+                hit = true;
+                return std::ops::ControlFlow::Break(());
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    hit
 }
 
 fn axis_styles_tail_overflows(

@@ -1234,36 +1234,75 @@ impl SheetApp {
         };
         let si = self.sheet_idx;
         if let Some((dr, dc)) = copy_to {
-            let h = list_rect.2.saturating_sub(list_rect.0) + 1;
-            let w = list_rect.3.saturating_sub(list_rect.1) + 1;
-            let keys = sheetcore::undo::rect_keys(
-                dr,
-                dc,
-                (dr + h - 1).min(1_048_575),
-                (dc + w - 1).min(16_383),
-            );
-            if !self.write_preflight(&keys, tr("高级筛选", "Advanced Filter")) {
-                return Err(self.status.clone());
-            }
-            let txn = self.txn_begin(&keys);
-            let rep = sheetcore::sort_filter::advanced_filter(
-                self.wb.sheet_mut(si),
+            // Evaluate matches read-only FIRST so preflight & undo cover ONLY the actual
+            // `(matched_rows.len() + 1) × w` output rect instead of the full input range.
+            let plan = sheetcore::sort_filter::plan_advanced_filter_copy(
+                self.wb.sheet(si),
                 list_rect,
                 crit_rect,
-                Some((dr, dc)),
+                (dr, dc),
                 d.unique_only,
             )?;
-            self.txn_end(
-                tr("高级筛选（复制到新位置）", "Advanced Filter (Copy to Location)"),
-                txn,
-            );
-            if let Some((cr1, cc1, cr2, cc2)) = rep.copied_range {
-                let copied_keys: Vec<(usize, u32, u32)> =
-                    sheetcore::undo::rect_keys(cr1, cc1, cr2, cc2)
-                        .into_iter()
-                        .map(|(r, c)| (si, r, c))
-                        .collect();
-                self.fast_recalc_cells(&copied_keys);
+            let (cr1, cc1, cr2, cc2) = plan.output_rect;
+            let out_area = u64::from(cr2 - cr1 + 1) * u64::from(cc2 - cc1 + 1);
+            let in_room = self.net.is_some() || self.doc.collab.room_lost;
+            if in_room && out_area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
+                return Err(tr(
+                    "高级筛选输出结果过大（协作模式单次最多支持 50 万个单元格）",
+                    "Advanced Filter output is too large (max 500,000 cells in collaboration)",
+                )
+                .into());
+            }
+            const MAX_OFFLINE_ADV_FILTER_COPY_CELLS: u64 = 2_000_000;
+            if out_area > MAX_OFFLINE_ADV_FILTER_COPY_CELLS {
+                return Err(tr(
+                    "高级筛选输出结果过大（单次最多复制 200 万个单元格），请增加筛选条件缩小结果",
+                    "Advanced Filter output exceeds 2,000,000 cells; narrow the criteria first",
+                )
+                .into());
+            }
+            let use_cow = !in_room && out_area > sheetcore::undo::COW_BATCH_THRESHOLD as u64;
+            let (cow_before, small_txn) = if use_cow {
+                if !self.check_sparse_rect_preflight(
+                    si,
+                    plan.output_rect,
+                    &[],
+                    tr("高级筛选", "Advanced Filter"),
+                ) {
+                    return Err(self.status.clone());
+                }
+                (Some(self.wb.sheet(si).clone()), None)
+            } else {
+                let keys = sheetcore::undo::rect_keys(cr1, cc1, cr2, cc2);
+                if !self.write_preflight(&keys, tr("高级筛选", "Advanced Filter")) {
+                    return Err(self.status.clone());
+                }
+                (None, Some(self.txn_begin(&keys)))
+            };
+            let rep = self.wb.apply_advanced_filter_copy(si, &plan);
+            if let Some(before_sheet) = cow_before {
+                self.commit_cow_batch_tx(
+                    tr("高级筛选（复制到新位置）", "Advanced Filter (Copy to Location)"),
+                    si,
+                    &before_sheet,
+                    (si, dr, dc),
+                    sheetcore::tx::RecalcScope::Full,
+                    false,
+                );
+                std::thread::spawn(move || drop(before_sheet));
+            } else if let Some(txn) = small_txn {
+                self.txn_end(
+                    tr("高级筛选（复制到新位置）", "Advanced Filter (Copy to Location)"),
+                    txn,
+                );
+                if let Some((or1, oc1, or2, oc2)) = rep.copied_range {
+                    let copied_keys: Vec<(usize, u32, u32)> =
+                        sheetcore::undo::rect_keys(or1, oc1, or2, oc2)
+                            .into_iter()
+                            .map(|(r, c)| (si, r, c))
+                            .collect();
+                    self.fast_recalc_cells(&copied_keys);
+                }
             }
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);

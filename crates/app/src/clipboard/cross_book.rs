@@ -510,10 +510,300 @@ impl LinkStager {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParsedA1Token {
+    start: usize,
+    end: usize,
+    row: u32,
+    col: u32,
+    row_abs: bool,
+    col_abs: bool,
+}
+
+/// Cached cross-workbook qualifier template: splits a formula into static literal segments
+/// (both source and qualifier-rewritten) around plain A1 cell tokens so repeated cross-sheet
+/// formulas (`=VLOOKUP(A2, Sheet2!$A$2:$D$50000, 2, FALSE)`) translate without re-lexing or
+/// re-scanning workbook qualifiers per cell.
+struct CrossBookFormulaTemplate {
+    src_literals: Vec<String>,
+    dst_literals: Vec<String>,
+}
+
+fn parse_a1_cell_token(s: &str) -> Option<(u32, u32, bool, bool)> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let col_abs = b.get(i) == Some(&b'$');
+    if col_abs {
+        i += 1;
+    }
+    let c_start = i;
+    while i < b.len() && b[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    let c_len = i - c_start;
+    if c_len == 0 || c_len > 3 {
+        return None;
+    }
+    let mut col: u32 = 0;
+    for &ch in &b[c_start..i] {
+        col = col * 26 + u32::from(ch.to_ascii_uppercase() - b'A') + 1;
+    }
+    col -= 1;
+    if col >= sheetcore::sync::MAX_COLS {
+        return None;
+    }
+    let row_abs = b.get(i) == Some(&b'$');
+    if row_abs {
+        i += 1;
+    }
+    let r_start = i;
+    if r_start >= b.len() || b[r_start] == b'0' {
+        return None;
+    }
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i != b.len() || i - r_start > 7 {
+        return None;
+    }
+    let row: u32 = s[r_start..i].parse::<u32>().ok()?.checked_sub(1)?;
+    if row >= sheetcore::sync::MAX_ROWS {
+        return None;
+    }
+    Some((row, col, row_abs, col_abs))
+}
+
+fn append_a1_col(out: &mut String, mut col: u32) {
+    let mut buf = [0u8; 4];
+    let mut n = 0usize;
+    loop {
+        buf[n] = b'A' + (col % 26) as u8;
+        n += 1;
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    for i in (0..n).rev() {
+        out.push(buf[i] as char);
+    }
+}
+
+/// Extract plain A1 cell tokens outside quotes/brackets, returning `None` if the formula
+/// contains colon ranges whose sides are not plain A1 tokens (e.g. `A:B` / `1:5` whole-axis refs)
+/// or ambiguous constructs.
+fn extract_cross_book_a1_tokens(s: &str) -> Option<Vec<ParsedA1Token>> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'"' {
+                        i += 1;
+                        if b.get(i) == Some(&b'"') {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\'' {
+                        i += 1;
+                        if b.get(i) == Some(&b'\'') {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'[' => {
+                let mut depth = 1usize;
+                i += 1;
+                while i < b.len() && depth > 0 {
+                    match b[i] {
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            c if c.is_ascii_alphabetic() || c == b'$' => {
+                let start = i;
+                let prev_ident = start > 0
+                    && (b[start - 1].is_ascii_alphanumeric()
+                        || matches!(b[start - 1], b'_' | b'.'));
+                i += 1;
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'$' | b'_' | b'.'))
+                {
+                    i += 1;
+                }
+                let next_ch = b.get(i).copied();
+                if !prev_ident
+                    && !matches!(next_ch, Some(b'(' | b'!'))
+                    && let Some((row, col, row_abs, col_abs)) = parse_a1_cell_token(&s[start..i])
+                {
+                    out.push(ParsedA1Token {
+                        start,
+                        end: i,
+                        row,
+                        col,
+                        row_abs,
+                        col_abs,
+                    });
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    // Reject if any unquoted `:` is not directly bounded by extracted A1 tokens (e.g. `A:A`, `1:5`, `Sheet1:Sheet3!`).
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut bracket_depth = 0usize;
+    let mut idx = 0usize;
+    while idx < b.len() {
+        match b[idx] {
+            b'"' if !in_sq && bracket_depth == 0 => {
+                in_dq = !in_dq;
+                idx += 1;
+            }
+            b'\'' if !in_dq && bracket_depth == 0 => {
+                in_sq = !in_sq;
+                idx += 1;
+            }
+            b'[' if !in_dq && !in_sq => {
+                bracket_depth += 1;
+                idx += 1;
+            }
+            b']' if !in_dq && !in_sq && bracket_depth > 0 => {
+                bracket_depth -= 1;
+                idx += 1;
+            }
+            b':' if !in_dq && !in_sq && bracket_depth == 0 => {
+                let left_ok = out.iter().any(|t| t.end == idx);
+                let right_ok = out.iter().any(|t| t.start == idx + 1);
+                if !left_ok || !right_ok {
+                    return None;
+                }
+                idx += 1;
+            }
+            _ => idx += 1,
+        }
+    }
+    Some(out)
+}
+
+impl CrossBookFormulaTemplate {
+    fn try_compile(src: &str, rewritten: &str) -> Option<Self> {
+        let src_toks = extract_cross_book_a1_tokens(src)?;
+        let dst_toks = extract_cross_book_a1_tokens(rewritten)?;
+        if src_toks.len() != dst_toks.len() {
+            return None;
+        }
+        for (a, b) in src_toks.iter().zip(&dst_toks) {
+            if (a.row, a.col, a.row_abs, a.col_abs) != (b.row, b.col, b.row_abs, b.col_abs) {
+                return None;
+            }
+        }
+        let mut src_literals = Vec::with_capacity(src_toks.len() + 1);
+        let mut pos = 0usize;
+        for t in &src_toks {
+            src_literals.push(src[pos..t.start].to_owned());
+            pos = t.end;
+        }
+        src_literals.push(src[pos..].to_owned());
+
+        let mut dst_literals = Vec::with_capacity(dst_toks.len() + 1);
+        pos = 0;
+        for t in &dst_toks {
+            dst_literals.push(rewritten[pos..t.start].to_owned());
+            pos = t.end;
+        }
+        dst_literals.push(rewritten[pos..].to_owned());
+        Some(Self {
+            src_literals,
+            dst_literals,
+        })
+    }
+
+    fn try_apply(&self, src: &str, row_shift: i64, col_shift: i64) -> Option<String> {
+        use std::fmt::Write;
+        let first = &self.src_literals[0];
+        if !src.starts_with(first.as_str()) {
+            return None;
+        }
+        let mut pos = first.len();
+        let n_refs = self.src_literals.len() - 1;
+        let mut out = String::with_capacity(src.len() + 24);
+        out.push_str(&self.dst_literals[0]);
+        let sb = src.as_bytes();
+        for k in 0..n_refs {
+            let next_lit = &self.src_literals[k + 1];
+            let tok_start = pos;
+            while pos < sb.len() && (sb[pos].is_ascii_alphanumeric() || sb[pos] == b'$') {
+                pos += 1;
+            }
+            if pos == tok_start {
+                return None;
+            }
+            let (row, col, row_abs, col_abs) = parse_a1_cell_token(&src[tok_start..pos])?;
+            if !src[pos..].starts_with(next_lit.as_str()) {
+                return None;
+            }
+            pos += next_lit.len();
+            let nr = if row_abs {
+                i64::from(row)
+            } else {
+                i64::from(row) + row_shift
+            };
+            let nc = if col_abs {
+                i64::from(col)
+            } else {
+                i64::from(col) + col_shift
+            };
+            if nr < 0
+                || nr >= i64::from(sheetcore::sync::MAX_ROWS)
+                || nc < 0
+                || nc >= i64::from(sheetcore::sync::MAX_COLS)
+            {
+                return None;
+            }
+            if col_abs {
+                out.push('$');
+            }
+            append_a1_col(&mut out, nc as u32);
+            if row_abs {
+                out.push('$');
+            }
+            let _ = write!(out, "{}", nr + 1);
+            out.push_str(&self.dst_literals[k + 1]);
+        }
+        (pos == src.len()).then_some(out)
+    }
+}
+
 /// Staged external-link registry shared by deferred cross-workbook paste and XMLSS paste.
 pub(crate) struct CrossBookPasteSession {
     source_meta: Option<CrossBookSourceMeta>,
     stager: LinkStager,
+    exact_rewrite_cache: HashMap<String, String>,
+    templates: Vec<CrossBookFormulaTemplate>,
 }
 
 impl CrossBookPasteSession {
@@ -590,6 +880,8 @@ impl CrossBookPasteSession {
                 new_resolved: Vec::new(),
                 touched_links: false,
             },
+            exact_rewrite_cache: HashMap::new(),
+            templates: Vec::new(),
         }
     }
 
@@ -606,11 +898,47 @@ impl CrossBookPasteSession {
         if !formula.as_bytes().contains(&b'!') {
             return fill_cache.translate(formula, row_shift, col_shift);
         }
-        let shifted = if row_shift == 0 && col_shift == 0 {
-            formula.to_owned()
-        } else {
-            sheetcore::refs::translate(formula, row_shift, col_shift, target_sheet)
-        };
+        if row_shift == 0 && col_shift == 0 {
+            if let Some(cached) = self.exact_rewrite_cache.get(formula) {
+                return cached.clone();
+            }
+        }
+        for i in (0..self.templates.len()).rev() {
+            if let Some(res) = self.templates[i].try_apply(formula, row_shift, col_shift) {
+                if i + 1 < self.templates.len() {
+                    let last = self.templates.len() - 1;
+                    self.templates.swap(i, last);
+                }
+                return res;
+            }
+        }
+        // Cache compiled template on the unshifted source formula so subsequent rows/cols
+        // sharing the same cross-sheet formula skeleton skip lexing & qualifier rewriting.
+        let rewritten_unshifted = self.rewrite_deferred_qualifiers(formula);
+        if row_shift == 0 && col_shift == 0 {
+            if self.exact_rewrite_cache.len() < 2048 {
+                self.exact_rewrite_cache
+                    .insert(formula.to_owned(), rewritten_unshifted.clone());
+            }
+            if let Some(tpl) = CrossBookFormulaTemplate::try_compile(formula, &rewritten_unshifted) {
+                if self.templates.len() >= 32 {
+                    self.templates.remove(0);
+                }
+                self.templates.push(tpl);
+            }
+            return rewritten_unshifted;
+        }
+        if let Some(tpl) = CrossBookFormulaTemplate::try_compile(formula, &rewritten_unshifted) {
+            let applied = tpl.try_apply(formula, row_shift, col_shift);
+            if self.templates.len() >= 32 {
+                self.templates.remove(0);
+            }
+            self.templates.push(tpl);
+            if let Some(res) = applied {
+                return res;
+            }
+        }
+        let shifted = sheetcore::refs::translate(formula, row_shift, col_shift, target_sheet);
         self.rewrite_deferred_qualifiers(&shifted)
     }
 

@@ -3171,20 +3171,58 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                     if policy.writes_cells() {
                         cells_removed += sh.clear_cells_rect(r1, c1, r2, c2);
                     }
-                    if policy.writes_styles() {
+                }
+                if policy.writes_styles() {
+                    let mut full_sheet = false;
+                    let mut full_width_rows: Vec<(u32, u32)> = Vec::new();
+                    let mut full_height_cols: Vec<(u32, u32)> = Vec::new();
+                    let mut other_style_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+                    for &(r1, c1, r2, c2) in &rects {
                         if r1 == 0 && r2 >= 1_000_000 && c1 == 0 && c2 >= 16_000 {
-                            sh.col_styles.clear();
-                            sh.row_styles.clear();
-                            sh.col_styles_dirty = true;
-                            sh.row_styles_dirty = true;
-                        } else if r1 == 0 && r2 >= 1_000_000 {
-                            sh.col_styles.clear_range(c1, c2);
-                            sh.col_styles_dirty = true;
+                            full_sheet = true;
                         } else if c1 == 0 && c2 >= 16_000 {
-                            sh.row_styles.clear_range(r1, r2);
-                            sh.row_styles_dirty = true;
+                            full_width_rows.push((r1, r2));
+                        } else if r1 == 0 && r2 >= 1_000_000 {
+                            full_height_cols.push((c1, c2));
+                        } else {
+                            other_style_rects.push((r1, c1, r2, c2));
                         }
-                        sh.set_style_rect(r1, c1, r2, c2, 0);
+                    }
+                    if full_sheet {
+                        sh.clear_full_width_row_styles(&[(0, sheetcore::sync::MAX_ROWS - 1)]);
+                    } else {
+                        if !full_width_rows.is_empty() {
+                            sh.clear_full_width_row_styles(&full_width_rows);
+                        }
+                        for (c1, c2) in full_height_cols {
+                            if sh.col_styles.clear_range(c1, c2) {
+                                sh.col_styles_dirty = true;
+                            }
+                            sh.set_style_rect(0, c1, sheetcore::sync::MAX_ROWS - 1, c2, 0);
+                        }
+                        for (r1, c1, r2, c2) in other_style_rects {
+                            // Clamp unbounded empty row tails (e.g. filtered whole-column tails)
+                            // when no col_styles/row_styles/styles exist past the data boundary.
+                            let mut eff_r2 = r2;
+                            if r1 > 0 && r2 >= 1_000_000 {
+                                let col_styled =
+                                    sh.col_styles.spans_in_range(c1, c2).next().is_some();
+                                if !col_styled {
+                                    let max_styled_r = sh
+                                        .styles
+                                        .max_coords()
+                                        .map(|(r, _)| r)
+                                        .into_iter()
+                                        .chain(sh.row_styles.max_index())
+                                        .max();
+                                    match max_styled_r {
+                                        Some(mr) if mr >= r1 => eff_r2 = eff_r2.min(mr),
+                                        _ => continue,
+                                    }
+                                }
+                            }
+                            sh.set_style_rect(r1, c1, eff_r2, c2, 0);
+                        }
                     }
                 }
                 if policy.writes_comments() {
@@ -6495,5 +6533,39 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(5, 1), Value::Text("from-a".into()));
         assert_eq!(app.wb.sheet(0).col_styles.get(&1).copied(), Some(bold_sid));
         assert_eq!(app.undo.depth().0, undo0.0 + 1);
+    }
+
+    #[test]
+    fn clear_rects_full_width_tail_with_col_styles_stays_compact_and_undoes() {
+        use crate::SheetApp;
+        use eframe::egui;
+        use sheetcore::model::{Cell, Value};
+        use sheetcore::sync::MAX_ROWS;
+        let _env = crate::test_env::TestEnv::new("clear-rects-full-width-col-styles");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let fill_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            fill: Some([200, 220, 255]),
+            ..Default::default()
+        });
+        app.wb.sheet_mut(0).set_col_style_range(0, 16_383, fill_sid);
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("Header".into()), formula: None });
+        app.wb.sheet_mut(0).set(5, 0, Cell { value: Value::Text("Body".into()), formula: None });
+
+        // Clear formats on rows 2:1048576 (0-based 1..=1_048_575) with full-sheet col_styles.
+        let t0 = std::time::Instant::now();
+        app.sel = (1, 0);
+        app.sel_end = (MAX_ROWS - 1, 16_383);
+        app.clear_formats();
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(app.wb.sheet(0).styles.len(), 0, "must not expand 67M explicit styles");
+        assert_eq!(app.wb.sheet(0).style_of(0, 0), fill_sid, "header row style preserved");
+        assert_eq!(app.wb.sheet(0).style_of(0, 16_383), fill_sid);
+        assert_eq!(app.wb.sheet(0).style_of(1, 0), 0, "cleared row 1 must have style 0");
+        assert_eq!(app.wb.sheet(0).style_of(500_000, 500), 0);
+
+        // Undo restores full-sheet col_styles exactly.
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).style_of(500_000, 500), fill_sid);
     }
 }

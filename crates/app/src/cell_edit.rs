@@ -707,13 +707,36 @@ impl SheetApp {
             if let Some(input) = cell.formula.as_deref() {
                 self.note_committed_formula_fns(input);
             }
-            let room_original = ((rich_edit || table_grew) && (self.net.is_some() || self.doc.collab.room_lost)).then(|| self.wb.clone());
-            let fill_keys: Vec<_> = growth.iter().flat_map(|g| g.additional_cells()).collect();
+            // Large offline Table calculated column (>4,096 rows): commit via CoW batch +
+            // SharedFormula slabs instead of materializing 200k+ `fill_keys` & `CellDelta`s.
+            let large_calc_cow_before = if self.net.is_none()
+                && !self.doc.collab.room_lost
+                && !is_cse
+                && extra_sheets.is_empty()
+                && !rich_edit
+                && let Some(fill_rect) = growth.as_ref().and_then(|g| g.large_calc_col_rect())
+            {
+                let si = self.sheet_idx;
+                if !self.check_sparse_rect_preflight(si, fill_rect, &[(r, c)], "延续表格计算列") {
+                    self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
+                    return false;
+                }
+                Some(self.wb.sheet(si).clone())
+            } else {
+                None
+            };
+            let fill_keys: Vec<_> = if large_calc_cow_before.is_some() {
+                Vec::new()
+            } else {
+                growth.iter().flat_map(|g| g.additional_cells()).collect()
+            };
             if !fill_keys.is_empty() && !self.write_preflight(&fill_keys, "延续表格计算列") {
                 self.editing = Some(ed);
                 self.restore_edit_origin_markers();
                 return false;
             }
+            let room_original = (large_calc_cow_before.is_none() && (rich_edit || table_grew) && (self.net.is_some() || self.doc.collab.room_lost)).then(|| self.wb.clone());
             // 改表格标题行的文字 = 原子重命名该列（含跨表结构化引用改写、1步撤销与全对等协作同步）
             if !is_cse
                 && extra_sheets.is_empty()
@@ -741,30 +764,23 @@ impl SheetApp {
                         new_name: new_hdr.to_string(),
                         header_style: style_update.as_ref().map(|(_, st)| st.clone()),
                     };
-                    match sheetcore::table_sync::TablePatch::prepare(&self.wb, &intent) {
-                        Ok(_) => match self.execute_table_intent(intent) {
-                            Ok(applied_offline) => {
-                                if applied_offline {
-                                    self.status =
-                                        format!("已重命名表格列：{old_col} → {new_hdr}");
-                                }
-                                self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
-                                self.editor.edit_picked_books.clear();
-                                self.release_lock();
-                                if let Some((dr, dc)) = advance {
-                                    self.advance_active(dr, dc);
-                                }
-                                return true;
+                    // Prepare TablePatch ONCE and reuse it across validation + commit.
+                    match self.execute_table_intent_once(intent) {
+                        Ok(Some(applied_offline)) => {
+                            if applied_offline {
+                                self.status =
+                                    format!("已重命名表格列：{old_col} → {new_hdr}");
                             }
-                            Err(_) => {
-                                self.editing = Some(ed);
-                                self.restore_edit_origin_markers();
-                                return false;
+                            self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
+                            self.editor.edit_picked_books.clear();
+                            self.release_lock();
+                            if let Some((dr, dc)) = advance {
+                                self.advance_active(dr, dc);
                             }
-                        },
-                        Err(sheetcore::table_sync::TablePatchError::NoChange) => {}
-                        Err(err) => {
-                            self.status = err.message();
+                            return true;
+                        }
+                        Ok(None) => {} // TablePatchError::NoChange: fall through to ordinary edit
+                        Err(_) => {
                             self.editing = Some(ed);
                             self.restore_edit_origin_markers();
                             return false;
@@ -855,6 +871,30 @@ impl SheetApp {
             if let Some(g) = &growth { g.apply(self.wb.sheet_mut(self.sheet_idx)); }
             if let Some((new_sid, _)) = &style_update {
                 self.wb.sheet_mut(self.sheet_idx).set_style(r, c, *new_sid);
+            }
+            if let Some(before_sheet) = large_calc_cow_before {
+                let si = self.sheet_idx;
+                self.caches.cf_inputs.grid.mark_cells_dirty([(r, c)]);
+                self.commit_cow_batch_tx(
+                    "设置表格计算列",
+                    si,
+                    &before_sheet,
+                    (si, r, c),
+                    sheetcore::tx::RecalcScope::Full,
+                    true,
+                );
+                self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
+                self.tasks.last_edit = Some(std::time::Instant::now());
+                if has_ext_formula {
+                    self.sync_external_links_after_formula_write();
+                }
+                self.editor.edit_picked_books.clear();
+                self.release_lock();
+                if let Some((dr, dc)) = advance {
+                    self.advance_active(dr, dc);
+                }
+                std::thread::spawn(move || drop(before_sheet));
+                return true;
             }
             for &si in &extra_sheets {
                 let sh = self.wb.sheet_mut(si);
@@ -956,14 +996,11 @@ impl SheetApp {
                     let data_r1 = if tb.header_row { tb.range.0 + 1 } else { tb.range.0 };
                     let data_r2 = if tb.totals_row { tb.range.2.saturating_sub(1) } else { tb.range.2 };
                     let col_idx = (c - tb.range.1) as usize;
-                    let others_empty = (data_r1..=data_r2).all(|rr| {
-                        rr == r
-                            || self
-                                .wb
-                                .sheet(self.sheet_idx)
-                                .get(rr, c)
-                                .is_none_or(|x| x.is_blank())
-                    });
+                    let others_empty = !self
+                        .wb
+                        .sheet(self.sheet_idx)
+                        .iter_rect_views((data_r1, c, data_r2, c))
+                        .any(|(k, v)| k.row != r && !v.is_blank());
                     if others_empty
                         && let Some(col_name) = tb.columns.get(col_idx)
                     {

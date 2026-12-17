@@ -43,28 +43,56 @@ fn apply_col_style_intervals(
         }
         return;
     }
-    let mut fix: Vec<u32> = Vec::new();
+    // `src_st == col_style`: only explicit styles != src_st and row_styles != src_st need updating.
+    // Use slab-level `visit_rect_style_runs` so 1M Uniform explicit styles are fixed in O(pages).
+    let mut fix_runs: Vec<(u32, u32)> = Vec::new();
     for &(vr1, vr2) in vis_intervals {
-        for (k, st) in sh.styles.iter_rect((vr1, cc, vr2, cc)) {
-            if st != src_st {
-                fix.push(k.row);
-            }
-        }
+        sh.styles
+            .visit_rect_style_runs((vr1, cc, vr2, cc), |_col, r_lo, r_hi, st| {
+                if st != src_st {
+                    if let Some(last) = fix_runs.last_mut()
+                        && last.1.checked_add(1) == Some(r_lo)
+                    {
+                        last.1 = r_hi;
+                    } else {
+                        fix_runs.push((r_lo, r_hi));
+                    }
+                }
+                std::ops::ControlFlow::Continue(())
+            });
     }
     if !sh.row_styles.is_empty() {
         for &(vr1, vr2) in vis_intervals {
             for span in sh.row_styles.spans_in_range(vr1, vr2) {
                 if span.style_id != src_st {
-                    fix.extend(span.start..=span.end);
+                    let lo = span.start.max(vr1);
+                    let hi = span.end.min(vr2);
+                    if lo <= hi {
+                        fix_runs.push((lo, hi));
+                    }
                 }
             }
         }
     }
-    fix.sort_unstable();
-    fix.dedup();
-    for rr in fix {
-        if sh.style_of(rr, cc) != src_st {
-            sh.set_style(rr, cc, src_st);
+    if fix_runs.is_empty() {
+        return;
+    }
+    fix_runs.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(fix_runs.len());
+    for (lo, hi) in fix_runs {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    if src_st == 0 {
+        sh.clear_styles_in_row_runs(cc, cc, &merged);
+    } else {
+        for (lo, hi) in merged {
+            sh.set_style_rect(lo, cc, hi, cc, src_st);
         }
     }
 }
@@ -613,36 +641,65 @@ impl SheetApp {
                         ) != 0
                     }));
             let mut sparse_keys: Vec<(u32, u32)> = Vec::new();
-            if all_blank {
+            if all_blank && in_room {
+                // Only collab rooms need enumerated `sparse_keys` (capped at MAX_ROOM_PASTE_ENTRIES);
+                // abort early during run scanning so a wide selection with row_styles never OOMs.
                 let sh = self.wb.sheet(si);
-                for &(vr1, vr2) in &vis_intervals {
+                let mut exceeded = false;
+                'collect_room: for &(vr1, vr2) in &vis_intervals {
                     for (k, _) in sh.iter_rect((vr1, sel_c1, vr2, sel_c2)) {
                         sparse_keys.push((k.row, k.col));
+                        if sparse_keys.len() > MAX_ROOM_PASTE_ENTRIES {
+                            exceeded = true;
+                            break 'collect_room;
+                        }
                     }
                     if policy.writes_styles() {
-                        for (k, st) in sh.styles.iter_rect((vr1, sel_c1, vr2, sel_c2)) {
-                            let src_st = rows[0]
-                                .get(((k.col - sel_c1) % clip_base_w) as usize)
-                                .map_or(0, |&(_, s)| s);
-                            if st != src_st {
-                                sparse_keys.push((k.row, k.col));
-                            }
+                        sh.styles.visit_rect_style_runs(
+                            (vr1, sel_c1, vr2, sel_c2),
+                            |col, r_lo, r_hi, st| {
+                                let src_st = rows[0]
+                                    .get(((col - sel_c1) % clip_base_w) as usize)
+                                    .map_or(0, |&(_, s)| s);
+                                if st != src_st {
+                                    let run_len = (r_hi - r_lo + 1) as usize;
+                                    if sparse_keys.len().saturating_add(run_len)
+                                        > MAX_ROOM_PASTE_ENTRIES
+                                    {
+                                        exceeded = true;
+                                        return std::ops::ControlFlow::Break(());
+                                    }
+                                    for rr in r_lo..=r_hi {
+                                        sparse_keys.push((rr, col));
+                                    }
+                                }
+                                std::ops::ControlFlow::Continue(())
+                            },
+                        );
+                        if exceeded {
+                            break 'collect_room;
                         }
                     }
                 }
-                if policy.writes_styles() && !sh.row_styles.is_empty() {
-                    for &(vr1, vr2) in &vis_intervals {
+                if !exceeded && policy.writes_styles() && !sh.row_styles.is_empty() {
+                    'row_styles_room: for &(vr1, vr2) in &vis_intervals {
                         for span in sh.row_styles.spans_in_range(vr1, vr2) {
                             let rst = span.style_id;
+                            let r_lo = span.start.max(vr1);
+                            let r_hi = span.end.min(vr2);
                             for j in 0..sel_w {
                                 let cc = sel_c1 + j;
                                 let src_st = rows[0]
                                     .get((j % clip_base_w) as usize)
                                     .map_or(0, |&(_, s)| s);
                                 if rst != src_st {
-                                    for rr in span.start..=span.end {
+                                    for rr in r_lo..=r_hi {
                                         if sh.explicit_style_of(rr, cc).is_none() {
                                             sparse_keys.push((rr, cc));
+                                            if sparse_keys.len() > MAX_ROOM_PASTE_ENTRIES {
+                                                exceeded = true;
+                                                break 'row_styles_room;
+                                            }
                                         }
                                     }
                                 }
@@ -650,18 +707,26 @@ impl SheetApp {
                         }
                     }
                 }
-                if !sh.rich.is_empty() {
+                if !exceeded && !sh.rich.is_empty() {
                     for &(rr, cc) in sh.rich.keys() {
                         if (sel_c1..=sel_c2).contains(&cc)
                             && row_in_intervals(rr, &vis_intervals)
                         {
                             sparse_keys.push((rr, cc));
+                            if sparse_keys.len() > MAX_ROOM_PASTE_ENTRIES {
+                                exceeded = true;
+                                break;
+                            }
                         }
                     }
                 }
+                if exceeded {
+                    self.status = "粘贴内容过大（单次最多支持 20 万个单元格）".into();
+                    return;
+                }
                 sparse_keys.sort_unstable();
                 sparse_keys.dedup();
-                if in_room && sparse_keys.len() > MAX_ROOM_PASTE_ENTRIES {
+                if sparse_keys.len() > MAX_ROOM_PASTE_ENTRIES {
                     self.status = "粘贴内容过大（单次最多支持 20 万个单元格）".into();
                     return;
                 }
@@ -718,26 +783,128 @@ impl SheetApp {
             {
                 let sh = self.wb.sheet_mut(si);
                 if all_blank {
-                    let mut rich_removed = false;
-                    for &(rr, cc) in &sparse_keys {
-                        if !sh.rich.is_empty() && sh.rich.contains_key(&(rr, cc)) {
-                            rich_removed = true;
-                        }
-                        sh.remove(rr, cc);
-                        if in_room {
+                    if in_room {
+                        let mut rich_removed = false;
+                        for &(rr, cc) in &sparse_keys {
+                            if !sh.rich.is_empty() && sh.rich.contains_key(&(rr, cc)) {
+                                rich_removed = true;
+                            }
+                            sh.remove_rect(rr, cc, rr, cc);
                             touched_cells.push((si, rr, cc));
                         }
-                    }
-                    if rich_removed {
-                        sh.bump_display_style_revision();
-                    }
-                    if policy.writes_styles() {
-                        for j in 0..sel_w {
-                            let cc = sel_c1 + j;
-                            let src_st = rows[0]
-                                .get((j % clip_base_w) as usize)
-                                .map_or(0, |&(_, st)| st);
-                            apply_col_style_intervals(sh, cc, &vis_intervals, src_st);
+                        if rich_removed {
+                            sh.bump_display_style_revision();
+                        }
+                        if policy.writes_styles() {
+                            for j in 0..sel_w {
+                                let cc = sel_c1 + j;
+                                let src_st = rows[0]
+                                    .get((j % clip_base_w) as usize)
+                                    .map_or(0, |&(_, st)| st);
+                                apply_col_style_intervals(sh, cc, &vis_intervals, src_st);
+                            }
+                        }
+                    } else {
+                        // Offline blank oversized paste: O(occupied pages) cell removal +
+                        // axis-compressed style updates (no 67M style_edits / sparse_keys OOM).
+                        let rich_before = sh.rich.len();
+                        for &(vr1, vr2) in &vis_intervals {
+                            sh.remove_rect(vr1, sel_c1, vr2, sel_c2);
+                        }
+                        if sh.rich.len() != rich_before {
+                            sh.bump_display_style_revision();
+                        }
+                        if policy.writes_styles() {
+                            let max_r = sheetcore::sync::MAX_ROWS - 1;
+                            let max_c = sheetcore::sync::MAX_COLS - 1;
+                            let full_cols = vis_intervals.len() == 1
+                                && vis_intervals[0].0 == 0
+                                && vis_intervals[0].1 >= 1_000_000;
+                            let full_rows = sel_c1 == 0 && sel_c2 >= 16_000;
+                            let full_sheet = full_cols && full_rows;
+                            let first_st = rows[0].first().map_or(0, |&(_, st)| st);
+                            let all_same_st = rows[0].iter().all(|&(_, st)| st == first_st);
+                            if full_sheet {
+                                if !sh.row_styles.is_empty() {
+                                    sh.row_styles.clear();
+                                    sh.row_styles_dirty = true;
+                                }
+                                sh.clear_explicit_styles_in_rect(0, 0, max_r, max_c);
+                                if all_same_st {
+                                    sh.set_col_style_range(0, max_c, first_st);
+                                } else {
+                                    sh.set_col_styles_batch(
+                                        (0..=max_c).map(|cc| {
+                                            (
+                                                cc,
+                                                rows[0]
+                                                    .get((cc % clip_base_w) as usize)
+                                                    .map_or(0, |&(_, st)| st),
+                                            )
+                                        }),
+                                        (max_c + 1) as usize,
+                                    );
+                                }
+                            } else if full_cols && !full_rows {
+                                sh.clear_explicit_styles_in_rect(0, sel_c1, max_r, sel_c2);
+                                if all_same_st {
+                                    sh.set_col_style_range(sel_c1, sel_c2, first_st);
+                                } else {
+                                    sh.set_col_styles_batch(
+                                        (0..sel_w).map(|j| {
+                                            (
+                                                sel_c1 + j,
+                                                rows[0]
+                                                    .get((j % clip_base_w) as usize)
+                                                    .map_or(0, |&(_, st)| st),
+                                            )
+                                        }),
+                                        sel_w as usize,
+                                    );
+                                }
+                                if !sh.row_styles.is_empty() {
+                                    let row_spans: Vec<sheetcore::StyleSpan> =
+                                        sh.row_styles.spans().to_vec();
+                                    for sp in row_spans {
+                                        if all_same_st {
+                                            if sp.style_id != first_st {
+                                                sh.set_style_rect(
+                                                    sp.start, sel_c1, sp.end, sel_c2, first_st,
+                                                );
+                                            }
+                                        } else {
+                                            for j in 0..sel_w {
+                                                let cc = sel_c1 + j;
+                                                let src_st = rows[0]
+                                                    .get((j % clip_base_w) as usize)
+                                                    .map_or(0, |&(_, st)| st);
+                                                if sp.style_id != src_st {
+                                                    sh.set_style_rect(
+                                                        sp.start, cc, sp.end, cc, src_st,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if full_rows && !full_cols && all_same_st {
+                                if first_st == 0 {
+                                    sh.clear_full_width_row_styles(&vis_intervals);
+                                } else {
+                                    for &(vr1, vr2) in &vis_intervals {
+                                        sh.clear_explicit_styles_in_rect(vr1, 0, vr2, max_c);
+                                        sh.set_row_style_range(vr1, vr2, first_st);
+                                    }
+                                }
+                            } else {
+                                for j in 0..sel_w {
+                                    let cc = sel_c1 + j;
+                                    let src_st = rows[0]
+                                        .get((j % clip_base_w) as usize)
+                                        .map_or(0, |&(_, st)| st);
+                                    apply_col_style_intervals(sh, cc, &vis_intervals, src_st);
+                                }
+                            }
                         }
                     }
                 } else {
@@ -793,7 +960,7 @@ impl SheetApp {
                                     .map(|(k, _)| (k.row, k.col))
                                     .collect();
                                 for (rr, cc) in to_rm {
-                                    sh.remove(rr, cc);
+                                    sh.remove_rect(rr, cc, rr, cc);
                                 }
                             } else if policy.evaluates_formulas_to_values() || src_cell.formula.is_none() {
                                 for rr in vr1..=vr2 {
@@ -2477,7 +2644,7 @@ impl SheetApp {
             return;
         }
         let target_sheet_name = self.wb.sheet(si).name.clone();
-        let (cells, merges, axis_sizes, axis_styles, clear_source) = {
+        let (cells, style_runs, merges, axis_sizes, axis_styles, clear_source) = {
             let Some(clip) = self.clipboard.clip.as_ref() else {
                 return;
             };
@@ -2498,6 +2665,8 @@ impl SheetApp {
                 .collect();
 
             let mut out_cells: Vec<sheetcore::tx::StyledCellWrite> = Vec::new();
+            let mut out_style_runs: Vec<(u32, u32, u32, u32, sheetcore::style::CellStyle)> =
+                Vec::new();
             let mut out_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
             let mut out_sizes: Vec<(u32, f32)> = Vec::new();
             let mut out_axis_styles: Vec<(u32, sheetcore::style::CellStyle)> = Vec::new();
@@ -2575,30 +2744,44 @@ impl SheetApp {
                         }
                     }
                 }
-                for (cr, sid) in src_sh.styles.iter_rect(clip_rect) {
+                // Carry explicit/uniform styles as slab-level runs (`visit_rect_style_runs`)
+                // instead of decompressing millions of uniform styled cells into `cell_map`.
+                let mut raw_runs: Vec<(u32, u32, u32, u16)> = Vec::new(); // (dst_col, r1, r2, sid)
+                src_sh.styles.visit_rect_style_runs(clip_rect, |src_c, r_lo, r_hi, sid| {
                     if sid == 0 {
-                        continue;
+                        return std::ops::ControlFlow::Continue(());
                     }
-                    let (dst_r, dst_c) = if is_col {
-                        let Some(&dc) = idx_map.get(&cr.col) else { continue };
-                        (cr.row, dc)
+                    if is_col {
+                        let Some(&dc) = idx_map.get(&src_c) else {
+                            return std::ops::ControlFlow::Continue(());
+                        };
+                        raw_runs.push((dc, r_lo, r_hi, sid));
                     } else {
-                        let Some(&dr) = idx_map.get(&cr.row) else { continue };
-                        (dr, cr.col)
-                    };
-                    cell_map
-                        .entry((dst_r, dst_c))
-                        .and_modify(|e| {
-                            if e.style.is_none() {
-                                e.style = Some(src_styles.get(sid).clone());
+                        for src_r in r_lo..=r_hi {
+                            if let Some(&dr) = idx_map.get(&src_r) {
+                                raw_runs.push((src_c, dr, dr, sid));
                             }
-                        })
-                        .or_insert_with(|| sheetcore::tx::StyledCellWrite {
-                            row: dst_r,
-                            col: dst_c,
-                            cell: None,
-                            style: Some(src_styles.get(sid).clone()),
-                        });
+                        }
+                    }
+                    std::ops::ControlFlow::Continue(())
+                });
+                if !raw_runs.is_empty() {
+                    raw_runs.sort_unstable_by_key(|&(col, r1, r2, sid)| (col, sid, r1, r2));
+                    let mut coalesced: Vec<(u32, u32, u32, u16)> = Vec::with_capacity(raw_runs.len().min(4096));
+                    for (col, r1, r2, sid) in raw_runs {
+                        if let Some(last) = coalesced.last_mut()
+                            && last.0 == col
+                            && last.3 == sid
+                            && r1 <= last.2.saturating_add(1)
+                        {
+                            last.2 = last.2.max(r2);
+                        } else {
+                            coalesced.push((col, r1, r2, sid));
+                        }
+                    }
+                    for (col, r1, r2, sid) in coalesced {
+                        out_style_runs.push((r1, col, r2, col, src_styles.get(sid).clone()));
+                    }
                 }
                 out_cells.extend(cell_map.into_values());
                 // 3) 完整落在所选行/列内的合并单元格
@@ -2711,7 +2894,7 @@ impl SheetApp {
             } else {
                 None
             };
-            (out_cells, out_merges, out_sizes, out_axis_styles, clear_src)
+            (out_cells, out_style_runs, out_merges, out_sizes, out_axis_styles, clear_src)
         };
 
         let label = match kind {
@@ -2740,6 +2923,7 @@ impl SheetApp {
                 target,
                 count,
                 cells,
+                style_runs,
                 merges,
                 axis_sizes,
                 axis_styles,
