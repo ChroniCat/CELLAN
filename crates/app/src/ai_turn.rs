@@ -10404,4 +10404,50 @@ impl SheetApp {
         self.ai.runtime_write_recalc_rev = None;
         dt
     }
+
+    pub(crate) fn perf_blindspot_inspect_and_drift(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> (f64, u32, u32) {
+        let harness = tests::RuntimeToolHarness::attach(self, ctx);
+        let t0 = std::time::Instant::now();
+        let res = harness.run_tool(
+            self,
+            ctx,
+            "blindspot_insp",
+            "inspect_sheet",
+            json!({"sheet": "Sheet1"}),
+        );
+        assert!(res.ok, "blindspot inspect_sheet failed: {:?}", res.output);
+        let (win_rows, win_cols) = match self.ai.runtime_turn_reads.last() {
+            Some(RuntimeReadObs::UsedBounds { window, .. }) => (
+                window.2.saturating_sub(window.0) + 1,
+                window.3.saturating_sub(window.1) + 1,
+            ),
+            other => panic!(
+                "expected UsedBounds observation after inspect_sheet, got {}",
+                other.is_some()
+            ),
+        };
+        for _ in 0..10 {
+            self.refresh_runtime_read_baselines();
+        }
+        // Mutating an unrelated sheet must short-circuit unchanged Sheet1 with zero drift.
+        self.wb.sheet_mut(1).set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: Value::Number(42.0),
+                formula: None,
+            },
+        );
+        self.doc_gen = self.doc_gen.wrapping_add(1);
+        assert!(
+            self.check_runtime_read_drift().is_none(),
+            "unrelated Sheet2 mutation must not trigger Sheet1 drift"
+        );
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.ai.runtime_turn_reads.clear();
+        (elapsed_ms, win_rows, win_cols)
+    }
 }
