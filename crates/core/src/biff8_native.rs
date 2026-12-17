@@ -3632,7 +3632,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
                     fast_complete,
                     "原文件存在未完整解析的字符格式或单元格值，无法原包结构写回，请另存副本"
                 );
-                let out = stage_structural_row_ops(
+                match stage_structural_row_ops(
                     staged,
                     part,
                     &data,
@@ -3644,9 +3644,35 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
                     IN_MEMORY_LIMIT,
                     &mut in_mem_cfb,
                     &mut staged_on_disk,
-                )?;
-                cache_baseline(out.0, wb, fast_diag, true);
-                return Ok(out);
+                ) {
+                    Ok(out) => return Ok(out),
+                    Err(err) if cached_hit => {
+                        if let Some((re_base, re_diag, re_complete)) =
+                            load_biff_fast_for_stage(staged, &data, has_vba)?
+                        {
+                            ensure!(
+                                re_complete,
+                                "原文件存在未完整解析的字符格式或单元格值，无法原包结构写回，请另存副本"
+                            );
+                            let out = stage_structural_row_ops(
+                                staged,
+                                part,
+                                &data,
+                                &layout,
+                                wb,
+                                &re_base,
+                                &re_diag,
+                                true,
+                                IN_MEMORY_LIMIT,
+                                &mut in_mem_cfb,
+                                &mut staged_on_disk,
+                            )?;
+                            return Ok(out);
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk)?;
             let (fb_base, fb_diag) = super::load_rust(staged, None)?;
@@ -3666,7 +3692,6 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
                     &mut in_mem_cfb,
                     &mut staged_on_disk,
                 )?;
-                cache_baseline(out.0, wb, &fb_diag, false);
                 return Ok(out);
             }
         }
