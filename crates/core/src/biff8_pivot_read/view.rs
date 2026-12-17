@@ -478,22 +478,19 @@ fn validate(
         let row_bound = (r1 - r0) as usize * m.spec.rows.len().max(1) * value_count;
         ensure!(row_bound <= 2_000_000, "透视表重算范围过大");
         if !m.spec.cols.is_empty() {
-            let mut keys = HashSet::new();
-            for y in r0 + 1..=r1 {
-                let key = m
-                    .spec
-                    .cols
-                    .iter()
-                    .map(|f| {
-                        pivot_engine::source_member_key(src, &wb.styles, y, f.col, &GroupBy::None)
-                    })
-                    .collect::<Vec<_>>();
-                keys.insert(key);
-                ensure!(
-                    keys.len() <= 256 && keys.len() * row_bound * m.spec.cols.len() <= 2_000_000,
-                    "透视项目过多"
-                );
-            }
+            pivot_engine::count_source_members(
+                src,
+                &wb.styles,
+                r0 + 1..=r1,
+                m.spec.cols.iter().map(|f| (f.col, &GroupBy::None)),
+                |keys| {
+                    ensure!(
+                        keys <= 256 && keys * row_bound * m.spec.cols.len() <= 2_000_000,
+                        "透视项目过多"
+                    );
+                    Ok(())
+                },
+            )?;
         }
         let computed = pivot_engine::compute_table_with_styles(src, &wb.styles, m);
         let mut meta = computed.meta;

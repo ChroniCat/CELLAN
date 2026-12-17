@@ -1644,6 +1644,8 @@ pub(crate) struct RelocResult {
     pub(crate) new_xf_count: usize,
     /// True if any pre-existing SST entry `< orig_unique` was scrubbed or reclaimed in place.
     pub(crate) sst_slots_mutated: bool,
+    /// Structure of exactly `bytes`, as parsed by the closing self-check.
+    pub(crate) layout: WorkbookLayout,
 }
 
 /// Non-reflected MSB-first CRC-32 with MS-XLS §2.4.354 `XFCRC` polynomial `0x0000_00AF`.
@@ -2350,6 +2352,7 @@ impl WorkbookLayout {
             old_xf_count,
             new_xf_count,
             sst_slots_mutated,
+            layout: verify,
         })
     }
 }

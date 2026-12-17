@@ -376,13 +376,19 @@ fn build_cache(
         if field.axis & 7 != 0 || field.parent.is_some() {
             indexed.push(i);
             field.flags |= 1;
+            ensure!(field.members.is_empty(), ".xls 透视表字段重复编码");
+            let mut ids =
+                pivot_engine::SourceMembers::new(source, &wb.styles, col, &GroupBy::None);
             for row in r0 + 1..=r1 {
-                let key =
-                    pivot_engine::source_member_key(source, &wb.styles, row, col, &GroupBy::None);
-                let index = if let Some(index) = field.members.get(&key) {
-                    *index
-                } else {
-                    let index = field.members.len();
+                let index = ids.id(row) as usize;
+                if index == field.members.len() {
+                    let key = pivot_engine::source_member_key(
+                        source,
+                        &wb.styles,
+                        row,
+                        col,
+                        &GroupBy::None,
+                    );
                     ensure!(
                         index < 32500,
                         ".xls 透视表字段「{}」的项目超过 32500 个",
@@ -396,10 +402,9 @@ fn build_cache(
                         &mut field.flags,
                     )?;
                     field.members.insert(key, index as u16);
-                    index as u16
-                };
+                }
                 if save {
-                    field.indices.push(index);
+                    field.indices.push(index as u16);
                 }
             }
             if field.members.len() > 255 {

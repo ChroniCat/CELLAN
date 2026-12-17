@@ -86,6 +86,7 @@ try {
         '--test', 'biff8_cf12_structural',
         '--test', 'biff8_incremental_patch',
         '--test', 'biff8_advanced',
+        '--test', 'displayed_precision_incremental',
         '--test', 'm41_integrity',
         '--test', 'm4_cross_invariants',
         '--test', 'm5_input_semantics',
@@ -105,6 +106,10 @@ try {
         "biff8_pivot::tests::manual_order_collapse_and_show_as_reference_view_slots",
         "biff8_pivot::tests::numeric_groups_keep_raw_items_and_reject_excessive_intervals",
         "biff8_pivot::tests::compact_layout_and_filters_preserve_native_member_visibility",
+        "biff8_pivot_extra::tests::member_numbering_matches_the_typed_keys",
+        "biff8_pivot_extra::tests::verification_returns_the_same_model_as_rehydration",
+        "biff8_pivot_extra::tests::column_member_limit_is_still_enforced",
+        "ole_write::tests::in_memory_container_matches_the_file_byte_for_byte",
         "biff8_pivot_read::tests::recovers_cached_report_without_cellan_stream",
         "biff8_pivot_read::tests::classic_header_alignment_is_idempotent_and_preserves_the_report_footprint",
         "biff8_pivot_read::tests::ambiguous_native_reports_stay_opaque",
@@ -541,7 +546,17 @@ try {
         "external_cached_pivot_preserves_original_stream_until_edited_then_removes_cleanly",
         "save_receipt_follows_tab_identity_across_inflight_rename_and_reorder",
         "catalog_cannot_expand_page_rows_or_remove_a_partial_view",
+        "checked_grid_and_discussions_survive_fresh_and_incremental_saves",
+        "catalog_grid_cannot_claim_other_cells_or_a_native_report",
         "row_replay_allows_new_note_without_managed_reports"
+    )
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "displayed_precision_incremental") @(
+        "random_edits_match_a_full_recalculation",
+        "edited_constants_are_rounded_before_dependents_read_them",
+        "spilled_results_keep_the_format_of_each_cell",
+        "format_changes_and_enabling_the_mode_require_a_full_recalculation",
+        "values_loaded_from_a_file_are_rounded_by_the_first_edit",
+        "large_workbook_edits_are_scheduled_as_incremental_work"
     )
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "biff8_incremental_patch") @(
         "biff8_wps_foreign_cache_survives_report_insert_refresh_and_removal",
@@ -634,6 +649,7 @@ try {
         "open_formulas::tests::closed_book_releases_shared_open_slot_before_hash_finishes",
         "recalc_sched::tests::foreground_work_yields_to_parked_books_without_reordering",
         "document_tasks::partial_calc_tests::concurrent_recalc_checks_only_forked_formula_slabs",
+        "document_tasks::partial_calc_tests::displayed_precision_follow_up_is_full_after_partial_adoption",
         "document_tasks::partial_calc_tests::concurrent_recalc_budget_defers_atomically_and_preserves_inputs",
         "document_tasks::partial_calc_tests::save_over_budget_keeps_original_and_concurrent_dirty_seeds",
         "doc_io::xlinks::tests::open_link_repoint_same_named_workbooks_and_close_bound_source",

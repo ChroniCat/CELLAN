@@ -4574,6 +4574,95 @@ pub fn source_member_key(sheet: &Sheet, styles: &StyleTable, row: u32, col: u32,
     crate::pivot::typed_member_key(raw.as_ref(), group, date)
 }
 
+/// Numbers the distinct [`source_member_key`] values of one source field in order
+/// of first appearance. A repeated source value is recognized without building
+/// its key string again, which matters on sources with one row per transaction.
+pub(crate) struct SourceMembers<'a> {
+    sheet: &'a Sheet,
+    styles: &'a StyleTable,
+    col: u32,
+    group: &'a GroupBy,
+    ids: FxHashMap<String, u32>,
+    texts: FxHashMap<Box<str>, u32>,
+    numbers: FxHashMap<(u64, bool), u32>,
+    empty: Option<u32>,
+    calendar: FxHashMap<u16, bool>,
+}
+
+impl<'a> SourceMembers<'a> {
+    pub(crate) fn new(sheet: &'a Sheet, styles: &'a StyleTable, col: u32, group: &'a GroupBy) -> Self {
+        Self {
+            sheet, styles, col, group,
+            ids: Default::default(), texts: Default::default(), numbers: Default::default(),
+            empty: None, calendar: Default::default(),
+        }
+    }
+
+    pub(crate) fn id(&mut self, row: u32) -> u32 {
+        let raw = self.sheet.value_ref(row, self.col);
+        match raw.as_ref() {
+            Value::Number(n) => {
+                let styles = self.styles;
+                let calendar = *self.calendar.entry(self.sheet.style_of(row, self.col))
+                    .or_insert_with_key(|&id| crate::style::is_calendar_format(&styles.get(id).format));
+                let slot = (n.to_bits(), calendar);
+                if let Some(&id) = self.numbers.get(&slot) {
+                    return id;
+                }
+                let date = calendar && crate::formula::serial_to_date_pub(*n).is_some();
+                let id = self.intern(raw.as_ref(), date);
+                self.numbers.insert(slot, id);
+                id
+            }
+            Value::Text(text) => {
+                if let Some(&id) = self.texts.get(text.as_ref()) {
+                    return id;
+                }
+                let id = self.intern(raw.as_ref(), false);
+                self.texts.insert(text.as_ref().into(), id);
+                id
+            }
+            Value::Empty => match self.empty {
+                Some(id) => id,
+                None => {
+                    let id = self.intern(&Value::Empty, false);
+                    self.empty = Some(id);
+                    id
+                }
+            },
+            Value::Bool(_) | Value::Error(_) => self.intern(raw.as_ref(), false),
+        }
+    }
+
+    fn intern(&mut self, value: &Value, date: bool) -> u32 {
+        let next = self.ids.len() as u32;
+        *self.ids.entry(crate::pivot::typed_member_key(value, self.group, date)).or_insert(next)
+    }
+}
+
+/// Visit the source rows once and report the running number of distinct member
+/// combinations whenever it grows, so that a caller can stop at its limit.
+pub(crate) fn count_source_members<'a, E>(
+    sheet: &'a Sheet,
+    styles: &'a StyleTable,
+    rows: std::ops::RangeInclusive<u32>,
+    fields: impl Iterator<Item = (u32, &'a GroupBy)>,
+    mut grown: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut fields: Vec<_> = fields.map(|(col, group)| SourceMembers::new(sheet, styles, col, group)).collect();
+    let mut seen: FxHashSet<Box<[u32]>> = Default::default();
+    let mut key = Vec::with_capacity(fields.len());
+    for row in rows {
+        key.clear();
+        key.extend(fields.iter_mut().map(|field| field.id(row)));
+        if !seen.contains(key.as_slice()) {
+            seen.insert(key.as_slice().into());
+            grown(seen.len())?;
+        }
+    }
+    Ok(())
+}
+
 fn cached_source_key(sheet: &Sheet, styles: Option<&crate::pivot_field_filter::date::DateStyles>,
     row: u32, col: u32, group: &GroupBy) -> String {
     let raw = sheet.value_ref(row, col);

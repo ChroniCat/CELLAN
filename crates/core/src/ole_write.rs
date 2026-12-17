@@ -51,12 +51,31 @@ fn dir_entry(name: &str, kind: u8, start: u32, size: u64, child: u32) -> [u8; 12
 
 /// 写一个只含 `Workbook` 流的 CFB。`stream` 必须 ≥ 4096 字节。
 pub fn write(path: &Path, stream: &[u8]) -> Result<()> {
+    check_len(stream)?;
+    let file = std::fs::File::create(path)?;
+    write_to(BufWriter::with_capacity(256 * 1024, file), stream)
+}
+
+/// 与 [`write`] 逐字节相同的容器，留在内存里供后续继续编辑。
+pub(crate) fn to_bytes(stream: &[u8]) -> Result<Vec<u8>> {
+    check_len(stream)?;
+    // 容器开销约为每 128 个扇区一个 FAT 扇区，另加文件头和目录。
+    let mut out = Vec::with_capacity(stream.len() + stream.len() / PER_FAT + 4 * SECTOR);
+    write_to(&mut out, stream)?;
+    Ok(out)
+}
+
+fn check_len(stream: &[u8]) -> Result<()> {
     if stream.len() < 4096 {
         bail!("Workbook 流太小（{} 字节），会落进 mini-stream", stream.len());
     }
     if stream.len() > u32::MAX as usize {
         bail!("Workbook 流超过 CFB v3 4GB 上限");
     }
+    Ok(())
+}
+
+fn write_to(mut w: impl Write, stream: &[u8]) -> Result<()> {
     let n_stream = stream.len().div_ceil(SECTOR);
 
     // FAT 扇区与 DIFAT 扇区自己也占 FAT 条目，迭代到不动点
@@ -105,8 +124,6 @@ pub fn write(path: &Path, stream: &[u8]) -> Result<()> {
         );
     }
 
-    let file = std::fs::File::create(path)?;
-    let mut w = BufWriter::with_capacity(256 * 1024, file);
     w.write_all(&header)?;
 
     // 按扇区顺序流式写出 FAT（无需把整个 FAT Vec<u32> 再拷贝一次）
@@ -179,4 +196,23 @@ pub fn write(path: &Path, stream: &[u8]) -> Result<()> {
     }
     w.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn in_memory_container_matches_the_file_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("container.xls");
+        // The last size needs more FAT sectors than the header can list.
+        for len in [4096, 4097, 70_000, 8 * 1024 * 1024 + 3] {
+            let stream: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            super::write(&path, &stream).unwrap();
+            let bytes = super::to_bytes(&stream).unwrap();
+            assert!(bytes == std::fs::read(&path).unwrap(), "{len}");
+            let parsed = crate::cfb::parse_biff_container_bytes(&bytes).unwrap();
+            assert!(parsed.stream == stream, "{len}");
+        }
+        assert!(super::to_bytes(&[0; 4095]).is_err());
+    }
 }

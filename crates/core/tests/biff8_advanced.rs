@@ -377,3 +377,160 @@ fn row_replay_allows_new_note_without_managed_reports() {
     let saved = write_and_reload(&path, &wb);
     assert_eq!(saved.sheets[0].notes, wb.sheets[0].notes);
 }
+
+fn discussion(row: u32, col: u32, texts: &[&str]) -> sheetcore::notes::ThreadedComment {
+    sheetcore::notes::ThreadedComment {
+        r: row,
+        c: col,
+        resolved: false,
+        entries: texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| sheetcore::notes::ThreadEntry {
+                id: format!("{{00000000-0000-0000-0000-{:012}}}", i + 1),
+                author: "Reviewer".into(),
+                timestamp: "2026-12-17T00:00:00Z".into(),
+                text: (*text).into(),
+            })
+            .collect(),
+    }
+}
+
+/// A native report and a checked grid on one sheet.
+fn mixed_reports() -> Workbook {
+    let mut wb = report(|_| {});
+    let mut grid = report(|m| {
+        m.name = "Distinct".into();
+        m.anchor = (2, 6);
+        m.spec.values[0].agg = Agg::DistinctCount;
+    })
+    .pivots
+    .remove(0);
+    grid.id = wb.pivots[0].id + 1;
+    grid.source_sheet_id = Some(wb.sheets[0].identity);
+    let computed = compute_table_with_styles(&wb.sheets[0], &wb.styles, &grid);
+    grid.rect = write_table_styled(
+        &mut wb.sheets[1],
+        &mut wb.styles,
+        grid.anchor,
+        &computed,
+        &grid,
+    );
+    grid.last_meta = computed.meta;
+    wb.pivots.push(grid);
+    wb
+}
+
+#[test]
+fn checked_grid_and_discussions_survive_fresh_and_incremental_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    for mixed in [false, true] {
+        let path = dir.path().join(format!("discussion{mixed}.xls"));
+        let mut wb = if mixed {
+            mixed_reports()
+        } else {
+            report(|m| m.spec.values[0].agg = Agg::Median)
+        };
+        let key = sheetcore::CellRef::new;
+        wb.sheets[0]
+            .threads
+            .insert(key(1, 1), discussion(1, 1, &["Is this final?"]));
+        wb.sheets[1]
+            .threads
+            .insert(key(20, 1), discussion(20, 1, &["Outside the report"]));
+        let mut first = write_and_reload(&path, &wb);
+        assert_eq!(xlsx::biff8_grid_report_count(&first), 1);
+        for (saved, live) in first.sheets.iter().zip(&wb.sheets) {
+            assert_eq!(saved.threads, live.threads);
+            assert!(saved.notes.is_empty());
+        }
+        // Reply, start another discussion and edit a cell next to the reports.
+        first.sheets[0]
+            .threads
+            .insert(key(1, 1), discussion(1, 1, &["Is this final?", "Yes"]));
+        first.sheets[1]
+            .threads
+            .insert(key(30, 2), discussion(30, 2, &["New"]));
+        for sheet in &mut first.sheets {
+            sheet.threads_dirty = true;
+        }
+        first.sheets[1].set(
+            40,
+            0,
+            Cell {
+                value: Value::Number(7.),
+                formula: None,
+            },
+        );
+        let second = write_and_reload(&path, &first);
+        let copy = dir.path().join(format!("copy{mixed}.xls"));
+        xlsx::save_atomic(&copy, &second).unwrap();
+        for saved in [second, xlsx::load(&copy).unwrap()] {
+            assert_eq!(saved.pivots.len(), wb.pivots.len());
+            for (a, b) in saved.pivots.iter().zip(&wb.pivots) {
+                assert_eq!((&a.spec, a.rect), (&b.spec, b.rect));
+            }
+            for (a, b) in saved.sheets.iter().zip(&first.sheets) {
+                assert_eq!(a.threads, b.threads);
+                assert!(a.notes.is_empty());
+            }
+            assert_eq!(saved.sheets[1].value(40, 0), Value::Number(7.));
+        }
+    }
+}
+
+#[test]
+fn catalog_grid_cannot_claim_other_cells_or_a_native_report() {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("mixed.xls");
+    let wb = mixed_reports();
+    xlsx::save_atomic(&src, &wb).unwrap();
+    assert_eq!(xlsx::load(&src).unwrap().pivots.len(), 2);
+    let magic = b"CELLAN-BIFF8-2\n";
+    let bytes = stream(&src, "/CELLAN.BIFF8");
+    let native = wb.pivots[0].rect;
+    let grid = wb.pivots[1].rect;
+    for mode in 0..4 {
+        let p = dir.path().join(format!("claim{mode}.xls"));
+        std::fs::copy(&src, &p).unwrap();
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&bytes[magic.len() + 32..]).unwrap();
+        let model = &mut data["grids"][0][1];
+        match mode {
+            // One more row of cells which the report never wrote.
+            0 => model["rect"] = serde_json::json!([grid.0, grid.1, grid.2 + 1, grid.3]),
+            // Over the neighbouring native report.
+            1 => {
+                model["anchor"] = serde_json::json!([native.0, native.1]);
+                model["rect"] = serde_json::json!([native.0, native.1, grid.2, grid.3]);
+            }
+            // A different calculation than the one behind the stored values.
+            2 => {
+                model["spec"]["values"][0]["agg"] = serde_json::to_value(Agg::Median).unwrap();
+            }
+            // Relative merges beyond the stored report.
+            _ => model["label_merges"] = serde_json::json!([[0, 0, 1, 0]]),
+        }
+        let changed = serde_json::to_vec(&data).unwrap();
+        assert_ne!(changed, bytes[magic.len() + 32..], "mode {mode}");
+        {
+            let mut cf = cfb::open_rw(&p).unwrap();
+            let mut stream = cf.create_stream("/CELLAN.BIFF8").unwrap();
+            stream.write_all(magic).unwrap();
+            stream.write_all(&Sha256::digest(&changed)).unwrap();
+            stream.write_all(&changed).unwrap();
+            stream.flush().unwrap();
+        }
+        let original = std::fs::read(&p).unwrap();
+        let (read, diag) = xlsx::load_diag(&p).unwrap();
+        assert!(
+            diag.has_fatal() && read.biff8_source.is_none() && read.pivots.is_empty(),
+            "mode {mode}"
+        );
+        assert_eq!(read.sheets[1].value(3, 2), wb.sheets[1].value(3, 2));
+        assert!(xlsx::save_atomic(&p, &read).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), original);
+    }
+}
