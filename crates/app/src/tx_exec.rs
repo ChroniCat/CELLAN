@@ -498,6 +498,7 @@ impl SheetApp {
             intent,
             TxIntent::SheetTab(
                 SheetTabIntent::Append { .. }
+                    | SheetTabIntent::AppendMany { .. }
                     | SheetTabIntent::Insert { .. }
                     | SheetTabIntent::Duplicate { .. }
             )

@@ -323,6 +323,47 @@ fn b1_forecast_and_scenario_summary_sync_via_sheet_tab_tx_and_respect_structure_
 }
 
 #[test]
+fn b1_split_sheets_sync_as_one_room_transaction_with_inherited_styles() {
+    let _env = crate::test_env::TestEnv::new("b1-split-sheets");
+    let mut wb = Workbook::new_blank();
+    let shade = wb.styles.intern(sheetcore::style::CellStyle {
+        fill: Some([10, 20, 30]),
+        ..Default::default()
+    });
+    let sh = &mut wb.sheets[0];
+    for (r, (dept, n)) in [("部门", 0.0), ("甲", 1.0), ("乙", 2.0), ("甲", 3.0)].iter().enumerate() {
+        sh.set(r as u32, 0, cell_text(dept));
+        sh.set(r as u32, 1, if r == 0 { cell_text("金额") } else { cell_num(*n) });
+    }
+    sh.col_styles.set(1, shade);
+    wb.dirty = false;
+    let (mut host, mut guest, _port) = connect_room(wb, "split.xlsx", None);
+    let ctx = egui::Context::default();
+    crate::wps_data_tools::split_tests::run_default_split(&mut guest, &ctx).unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "split sheets converge on host & guest",
+        |p| p.iter().all(|a| a.wb.sheets.len() == 3),
+    );
+    for app in [&host, &guest] {
+        assert_eq!((app.wb.sheets[1].name.as_str(), app.wb.sheets[2].name.as_str()), ("甲", "乙"));
+        assert_eq!(app.wb.sheets[1].value(2, 1), Value::Number(3.0));
+        let style = app.wb.styles.get(app.wb.sheets[1].style_of(2, 1));
+        assert_eq!(style.fill, Some([10, 20, 30]), "整列底色在协作结果里也要保留");
+    }
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "one undo removes every split sheet on both peers",
+        |p| p.iter().all(|a| a.wb.sheets.len() == 1),
+    );
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
 fn b1_remote_freeze_survives_stale_save_receipt_without_local_writes() {
     let env = crate::test_env::TestEnv::new("remote-freeze-receipt");
     let path = env.path("freeze.xlsx");

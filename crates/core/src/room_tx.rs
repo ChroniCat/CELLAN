@@ -30,8 +30,8 @@ use crate::transform::CoordTransform;
 use crate::tx::{DefinedNameIntent, SheetTabIntent, TxIntent, TxPatch, WorkbookTx};
 
 const MAX_DEFINED_NAMES: usize = 16_384;
-const MAX_SHEET_TAB_OPS: usize = 256;
-const MAX_SHEET_TAB_CELLS: usize = 200_000;
+pub const MAX_SHEET_TAB_OPS: usize = 256;
+pub const MAX_SHEET_TAB_CELLS: usize = 200_000;
 const MAX_SHEET_TAB_MERGES: usize = 65_536;
 const MAX_SHEET_TAB_IMAGES: usize = 512;
 const MAX_SHEET_TAB_AXIS_SIZE: f32 = 100_000.0;
@@ -1027,6 +1027,17 @@ impl SheetTabPatch {
                 index: wb.sheets.len(),
                 sheet: Box::new(PortableNewSheet::capture(wb, sheet)),
             },
+            SheetTabIntent::AppendMany { sheets } => {
+                let ops = sheets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, sheet)| SheetTabOp::Insert {
+                        index: wb.sheets.len() + i,
+                        sheet: Box::new(PortableNewSheet::capture(wb, sheet)),
+                    })
+                    .collect();
+                return Self::prepare_ops(wb, ops);
+            }
             SheetTabIntent::Insert { index, sheet } => SheetTabOp::Insert {
                 index: *index,
                 sheet: Box::new(PortableNewSheet::capture(wb, sheet)),

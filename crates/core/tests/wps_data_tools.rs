@@ -12,6 +12,25 @@ fn data(sheet: &mut Sheet, rows: &[&[&str]]) {
         }
     }
 }
+
+fn split_by_column(sheet: &Sheet, col: u32, styles: &sheetcore::style::StyleTable) -> Vec<Sheet> {
+    use sheetcore::sheet_split::*;
+    let ctl = SplitControl::default();
+    let request = SplitRequest {
+        layout: detect_layout(sheet, (0, 0)).unwrap(),
+        by: SplitBy::Columns(vec![SplitKey { col, part: DatePart::Value }]),
+        blanks: BlankKeys::Separate,
+        skip_totals: true,
+        visible_only: false,
+        keep_titles: true,
+        keep_formulas: false,
+    };
+    let plan = plan_split(sheet, styles, Default::default(), &request, &ctl).unwrap();
+    let all: Vec<usize> = (0..plan.groups.len()).collect();
+    let parts = name_parts(&plan, &all, "", &sheet.name, &mut HashSet::new());
+    build_sheets(sheet, &plan, &parts, &ctl).unwrap()
+}
+
 #[test]
 fn combine_split_reconcile_and_index_keep_sources_and_report_duplicate_keys() {
     let mut first = Workbook::new_blank();
@@ -57,8 +76,7 @@ fn combine_split_reconcile_and_index_keep_sources_and_report_duplicate_keys() {
     assert_eq!(total.value(4, 1).display(), "年末");
     assert_eq!(total.value(4, 2).display(), "003");
     assert_eq!(total.value(4, 4).display(), "42");
-    let parts = wps_data::split_table(&total, 3, &styles, &mut styles.clone(), &mut HashSet::new())
-        .unwrap();
+    let parts = split_by_column(&total, 3, &styles);
     assert_eq!(parts.len(), 2);
     assert!(
         parts

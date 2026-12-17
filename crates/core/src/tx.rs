@@ -34,6 +34,8 @@ pub use crate::room_tx::{
 #[derive(Clone, Debug)]
 pub enum SheetTabIntent {
     Append { sheet: Sheet },
+    /// Append prepared worksheets after the last tab as one atomic, single-undo change.
+    AppendMany { sheets: Vec<Sheet> },
     Insert { index: usize, sheet: Sheet },
     Delete { index: usize },
     Move { from: usize, to: usize },
@@ -476,7 +478,9 @@ impl TxIntent {
                 },
             },
             Self::SheetTab(tab) => match tab {
-                SheetTabIntent::Append { .. } => "新建工作表".into(),
+                SheetTabIntent::Append { .. } | SheetTabIntent::AppendMany { .. } => {
+                    "新建工作表".into()
+                }
                 SheetTabIntent::Insert { .. } => "插入工作表".into(),
                 SheetTabIntent::Delete { .. } => "删除工作表".into(),
                 SheetTabIntent::Move { .. } => "移动工作表".into(),
@@ -871,6 +875,11 @@ impl fmt::Debug for StructureHistory {
 pub enum SheetTabChange {
     Append {
         removed: Option<Box<Sheet>>,
+    },
+    /// `identities` lists the appended tail in order; `removed` holds it while undone.
+    AppendMany {
+        identities: Vec<u64>,
+        removed: Vec<Sheet>,
     },
     Insert {
         removed: Option<Box<Sheet>>,
@@ -2812,6 +2821,15 @@ impl WorkbookTx {
                     }
                     Ok(())
                 }
+                SheetTabIntent::AppendMany { sheets } => {
+                    if sheets.is_empty() {
+                        return Err(TxError::NoOp);
+                    }
+                    if !crate::sheet_ops::can_append_sheets(wb, sheets) {
+                        return Err(TxError::InvalidSheetName);
+                    }
+                    Ok(())
+                }
                 SheetTabIntent::Insert { index, sheet } => {
                     if *index > wb.sheets.len() {
                         return Err(TxError::InvalidSheet);
@@ -4518,6 +4536,56 @@ impl WorkbookTx {
                         detached_sources: false,
                         revision_deltas: Default::default(),
                         touched_sheets: vec![index],
+                        new_focus: Some((index, 0, 0)),
+                    },
+                    delivery: TxDeliveryState::LocalCommitted,
+                    by_site: 0,
+                })
+            }
+            SheetTabIntent::AppendMany { sheets } => {
+                let index = wb.sheets.len();
+                let count = sheets.len();
+                if count == 0 || !crate::sheet_ops::insert_sheets(wb, index, sheets) {
+                    return Err(TxError::InvalidSheetName);
+                }
+                let identities: Vec<u64> = wb.sheets[index..].iter().map(|s| s.identity).collect();
+                let meta: Vec<_> = wb.sheets[index..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let add = SheetTabSync::Add { name: s.name.clone() };
+                        (index + i, SheetMetaKind::SheetTab(add))
+                    })
+                    .collect();
+                Ok(TxCommit {
+                    label,
+                    focus,
+                    delta: TxDelta::SheetTab {
+                        index,
+                        identity: identities[0],
+                        previous_focus: focus,
+                        change: SheetTabChange::AppendMany { identities, removed: Vec::new() },
+                    },
+                    changes: TxChangeSet {
+                        meta: TxMetaChanges {
+                            sheet_meta: meta.clone(),
+                            ..TxMetaChanges::default()
+                        },
+                        ..TxChangeSet::default()
+                    },
+                    collab_sync: TxCollabSync {
+                        meta,
+                        ..TxCollabSync::default()
+                    },
+                    effects: TxEffects {
+                        recalc: RecalcScope::Full,
+                        invalidate_deps: true,
+                        invalidate_render_caches: true,
+                        coord_changed: true,
+                        structural: true,
+                        detached_sources: false,
+                        revision_deltas: Default::default(),
+                        touched_sheets: (index..index + count).collect(),
                         new_focus: Some((index, 0, 0)),
                     },
                     delivery: TxDeliveryState::LocalCommitted,

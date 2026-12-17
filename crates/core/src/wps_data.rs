@@ -341,56 +341,6 @@ pub fn merge_workbooks_with_external_files(
     Ok((sheet, styles, assets))
 }
 
-/// Maximum number of sheets produced by a single `split_table` operation to prevent
-/// accidental high-cardinality key columns (e.g. transaction IDs) from creating tens of
-/// thousands of worksheets or files.
-pub const MAX_SPLIT_SHEETS: usize = 256;
-
-pub fn split_table(
-    sh: &Sheet,
-    key: u32,
-    styles: &StyleTable,
-    dest: &mut StyleTable,
-    taken: &mut HashSet<String>,
-) -> Result<Vec<Sheet>> {
-    let (header, cols) = column_headers(sh)?;
-    ensure!(cols.iter().any(|(c, _)| *c == key), "拆分列超出数据表");
-    let mut groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-    for r in rows(sh, header) {
-        let label = sh.value(r, key).display();
-        if !groups.contains_key(&label) {
-            ensure!(
-                groups.len() < MAX_SPLIT_SHEETS,
-                "拆分结果超过 {} 张工作表上限，请选择分组较少的拆分列或先筛选数据",
-                MAX_SPLIT_SHEETS
-            );
-        }
-        groups.entry(label).or_default().push(r);
-    }
-    ensure!(!groups.is_empty(), "没有可拆分的数据行");
-    let mut result = Vec::new();
-    let mut map = HashMap::new();
-    for (label, rows) in groups {
-        let mut part = Sheet::new(&unique_sheet_name(&label, taken));
-        for (dr, r) in std::iter::once(header).chain(rows).enumerate() {
-            for (dc, (c, _)) in cols.iter().enumerate() {
-                snapshot_cell(
-                    sh,
-                    (r, *c),
-                    &mut part,
-                    (dr as u32, dc as u32),
-                    &mut map,
-                    styles,
-                    dest,
-                    (DateSystem::D1900, DateSystem::D1900),
-                );
-            }
-        }
-        result.push(part);
-    }
-    Ok(result)
-}
-
 fn record_key(value: &Value) -> Option<String> {
     match value {
         Value::Empty => None,

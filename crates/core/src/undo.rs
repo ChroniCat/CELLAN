@@ -4101,6 +4101,33 @@ impl TxAction {
                         wb.calc_pending_sheets.remove(index);
                         wb.bump_coord_epoch();
                     }
+                    SheetTabChange::AppendMany { identities, removed } if redo => {
+                        if wb.sheets.len() != *index
+                            || removed.len() != identities.len()
+                            || !crate::sheet_ops::can_append_sheets(wb, removed)
+                        {
+                            return None;
+                        }
+                        wb.sheets.append(removed);
+                        wb.bump_coord_epoch();
+                        focus = (*index, 0, 0);
+                    }
+                    SheetTabChange::AppendMany { identities, removed } => {
+                        if *index == 0
+                            || wb.sheets.len() != *index + identities.len()
+                            || !wb.sheets[*index..]
+                                .iter()
+                                .map(|s| s.identity)
+                                .eq(identities.iter().copied())
+                            || wb.names.iter().any(|(_, scope, _)| scope.is_some_and(|i| i >= *index))
+                            || wb.pivots.iter().any(|p| p.target_sheet >= *index)
+                        {
+                            return None;
+                        }
+                        *removed = wb.sheets.split_off(*index);
+                        wb.calc_pending_sheets.retain(|i| i < index);
+                        wb.bump_coord_epoch();
+                    }
                     SheetTabChange::Insert { removed } if redo => {
                         if *index > wb.sheets.len()
                             || !removed
@@ -9829,6 +9856,9 @@ impl UndoStack {
                 } => {
                     sheet.as_ref().map_or(0, |s| s.allocated_bytes() + 1024)
                         + references.payload_bytes()
+                }
+                SheetTabChange::AppendMany { identities, removed } => {
+                    identities.len() * 8 + removed.iter().map(Sheet::allocated_bytes).sum::<usize>()
                 }
                 SheetTabChange::Append { .. }
                 | SheetTabChange::Insert { .. }

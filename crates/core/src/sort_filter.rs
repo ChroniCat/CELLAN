@@ -1609,7 +1609,7 @@ fn row_looks_like_column_header(
         || (num_count > 0 && data_num_count == 0)
 }
 
-fn skip_super_header_rows(
+pub(crate) fn skip_super_header_rows(
     sheet: &Sheet,
     mut r1: u32,
     c1: u32,

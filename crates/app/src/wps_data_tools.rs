@@ -1,8 +1,11 @@
+mod split;
+
 use crate::SheetApp;
 use anyhow::{Result, ensure};
 use eframe::egui;
-use sheetcore::model::{Sheet, Value, Workbook};
+use sheetcore::model::{Sheet, Value};
 use sheetcore::wps_data;
+use split::{SplitEvent, SplitOutput, SplitPanel, SplitTarget, SplitView};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -14,14 +17,6 @@ enum WpsBgOutput {
         sheet: Sheet,
         styles: sheetcore::style::StyleTable,
         assets: sheetcore::cell_images::Assets,
-    },
-    SplitInsert {
-        sheets: Vec<Sheet>,
-        styles: sheetcore::style::StyleTable,
-    },
-    SplitExport {
-        count: usize,
-        loc: PathBuf,
     },
 }
 
@@ -36,12 +31,11 @@ pub(super) struct ToolsDialog {
     action: String,
     sheets: Vec<u64>,
     files: Vec<PathBuf>,
-    folder: Option<PathBuf>,
     left: u64,
     right: u64,
     key: u32,
     other_key: u32,
-    split_files: bool,
+    split: Option<Box<SplitPanel>>,
     prefix: String,
     management: u8,
     error: String,
@@ -131,6 +125,10 @@ impl SheetApp {
             .map(|s| s.identity)
             .collect();
         let left = self.wb.sheets[self.sheet_idx].identity;
+        let split = (action == "SplitTable").then(|| {
+            let folder = self.wb.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+            Box::new(SplitPanel::new(left, self.sel, folder))
+        });
         self.dialogs.data.wps_data_dialog = Some(ToolsDialog {
             document: self.doc_uid,
             action: action.into(),
@@ -143,6 +141,7 @@ impl SheetApp {
             sheets: visible,
             key: self.sel.1,
             other_key: self.sel.1,
+            split,
             ..Default::default()
         });
     }
@@ -333,29 +332,6 @@ impl SheetApp {
                 self.wb.cell_images = assets;
                 self.add_tool_sheets(vec![sheet], "已生成合并总表")
             }
-            "SplitTable" => {
-                let idx = sheet_index(d.left)?;
-                let mut assets = self.wb.cell_images.clone();
-                let sh = wps_data::image_value_sheet(&self.wb, idx, &mut assets);
-                let mut styles = self.wb.styles.clone();
-                let mut names = HashSet::new();
-                let sheets =
-                    wps_data::split_table(&sh, d.key, &self.wb.styles, &mut styles, &mut names)?;
-                if d.split_files {
-                    let folder = d
-                        .folder
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("请选择输出目录"))?;
-                    let count = sheets.len();
-                    let loc = export_sheets(folder, sheets, &styles, self.wb.date_system, &assets)?;
-                    self.status = format!("已导出 {count} 个文件到 {}", loc.display());
-                    Ok(())
-                } else {
-                    ensure!(self.can_change_sheets(), "{}", self.status);
-                    self.wb.styles = styles;
-                    self.add_tool_sheets(sheets, "已按列拆分工作表")
-                }
-            }
             "ReconcileTables" => {
                 let (a, b) = (sheet_index(d.left)?, sheet_index(d.right)?);
                 ensure!(a != b, "请选择两张不同的工作表");
@@ -538,63 +514,6 @@ impl SheetApp {
                     label: "正在后台合并多表…".into(),
                 })
             }
-            "SplitTable" => {
-                let idx = self
-                    .wb
-                    .sheets
-                    .iter()
-                    .position(|s| s.identity == d.left && !s.hidden)
-                    .ok_or_else(|| anyhow::anyhow!("所选工作表已被删除或隐藏"))?;
-                if d.split_files {
-                    ensure!(d.folder.is_some(), "请选择输出目录");
-                } else {
-                    ensure!(self.can_change_sheets(), "{}", self.status);
-                }
-                let wb_snap = self.wb.clone();
-                let key = d.key;
-                let split_files = d.split_files;
-                let folder = d.folder.clone();
-                let (tx, rx) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let res = (|| -> Result<WpsBgOutput> {
-                        let mut assets = wb_snap.cell_images.clone();
-                        let sh = wps_data::image_value_sheet(&wb_snap, idx, &mut assets);
-                        let mut styles = wb_snap.styles.clone();
-                        let mut names = HashSet::new();
-                        let sheets = wps_data::split_table(
-                            &sh,
-                            key,
-                            &wb_snap.styles,
-                            &mut styles,
-                            &mut names,
-                        )?;
-                        if split_files {
-                            let folder = folder.ok_or_else(|| anyhow::anyhow!("请选择输出目录"))?;
-                            let count = sheets.len();
-                            let loc = export_sheets(
-                                &folder,
-                                sheets,
-                                &styles,
-                                wb_snap.date_system,
-                                &assets,
-                            )?;
-                            Ok(WpsBgOutput::SplitExport { count, loc })
-                        } else {
-                            Ok(WpsBgOutput::SplitInsert { sheets, styles })
-                        }
-                    })()
-                    .map_err(|e| e.to_string());
-                    let _ = tx.send(res);
-                });
-                Ok(WpsBgJob {
-                    rx,
-                    label: if d.split_files {
-                        "正在后台拆分并导出文件…".into()
-                    } else {
-                        "正在后台按列拆分工作表…".into()
-                    },
-                })
-            }
             _ => anyhow::bail!("不支持后台执行该工作表工具"),
         }
     }
@@ -616,18 +535,103 @@ impl SheetApp {
                 }
                 self.add_tool_sheets(vec![sheet], "已生成合并总表")
             }
-            WpsBgOutput::SplitInsert { mut sheets, styles } => {
-                ensure!(self.can_change_sheets(), "{}", self.status);
-                for sh in sheets.iter_mut() {
-                    self.wb.remap_sheet_styles_from(sh, &styles);
+        }
+    }
+
+    fn split_view(&self) -> SplitView<'_> {
+        SplitView {
+            book: &self.wb,
+            recalc: !self.wb.calc_manual
+                && (self.wb.calc_pending || self.tasks.has_pending_calculation(false)),
+            room: self.net.is_some(),
+        }
+    }
+
+    fn show_split_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
+        let Some(panel) = d.split.as_mut() else { return };
+        match panel.show(ctx, &self.split_view()) {
+            SplitEvent::None => {}
+            SplitEvent::Close => return,
+            SplitEvent::PickFolder => {
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(folder) = &panel.folder {
+                    dialog = dialog.set_directory(folder);
                 }
-                self.add_tool_sheets(sheets, "已按列拆分工作表")
+                if let Some(folder) = dialog.pick_folder() {
+                    panel.folder = Some(folder);
+                }
             }
-            WpsBgOutput::SplitExport { count, loc } => {
-                self.status = format!("已导出 {count} 个文件到 {}", loc.display());
-                Ok(())
+            SplitEvent::OpenFolder(folder) => {
+                if let Err(e) = crate::backup_center::open_folder_in_explorer(&folder) {
+                    panel.error = e;
+                }
+            }
+            SplitEvent::Start => {
+                panel.error = self.start_split(panel).err().unwrap_or_default();
+                ctx.request_repaint();
+            }
+            SplitEvent::Commit(output) => match self.commit_split(d.document, output) {
+                Ok(()) if panel.stays_open() => {}
+                Ok(()) => return,
+                Err(e) => panel.error = e.to_string(),
+            },
+        }
+        self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    fn start_split(&mut self, panel: &mut SplitPanel) -> Result<(), String> {
+        if !self.finish_pending_edit()
+            || (panel.target == SplitTarget::Sheets && !self.can_change_sheets())
+        {
+            return Err(self.status.clone());
+        }
+        panel.start(&self.split_view())
+    }
+
+    /// 后台结果落到当前工作簿。整批新表是一笔事务，一次撤销全部移除。
+    fn commit_split(&mut self, doc_uid: u64, output: SplitOutput) -> Result<()> {
+        ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
+        match output {
+            SplitOutput::Files { count, folder } => {
+                self.status = format!("已导出 {count} 个文件到 {}", folder.display());
+            }
+            SplitOutput::Workbook { book, rows } => {
+                let count = book.sheets.len();
+                crate::structural_ops::StructuralOpsHost::open_transferred_workbook_in_new_tab(
+                    self, *book,
+                );
+                self.status = format!("已在新工作簿中拆成 {count} 张表，共 {rows} 行");
+            }
+            SplitOutput::Sheets { sheets, styles, images, rows } => {
+                ensure!(self.can_change_sheets(), "{}", self.status);
+                // 后台执行期间可能有人加了样式或同名表，按当前状态换算。
+                let sheets = sheetcore::sheet_split::settle_sheets(
+                    sheets,
+                    &styles,
+                    &self.wb.sheets,
+                    &mut self.wb.styles,
+                );
+                for (id, image) in images {
+                    self.wb.cell_images.entry(id).or_insert(image);
+                }
+                let count = sheets.len();
+                self.execute_local_tx(
+                    sheetcore::tx::TxIntent::from_sheet_tab(
+                        sheetcore::tx::SheetTabIntent::AppendMany { sheets },
+                    ),
+                    Some("拆分工作表".into()),
+                    (self.sheet_idx, self.sel.0, self.sel.1),
+                )
+                .map_err(|e| match e {
+                    sheetcore::tx::TxError::CollabRejected => anyhow::anyhow!("{}", self.status),
+                    e => anyhow::anyhow!("未能加入结果表：{e:?}"),
+                })?;
+                if self.net.is_none() {
+                    self.status = format!("已拆成 {count} 张表，共 {rows} 行");
+                }
             }
         }
+        Ok(())
     }
 
     pub(super) fn show_wps_data_tools(&mut self, ctx: &egui::Context) {
@@ -636,6 +640,9 @@ impl SheetApp {
         };
         if d.document != self.doc_uid {
             return;
+        }
+        if d.split.is_some() {
+            return self.show_split_panel(ctx, d);
         }
         if let Some(job) = d.bg_job.take() {
             match job.rx.try_recv() {
@@ -661,14 +668,12 @@ impl SheetApp {
         let title = if en {
             match d.action.as_str() {
                 "MergeTables" => "Merge Worksheets",
-                "SplitTable" => "Split by Column",
                 "ReconcileTables" => "Reconcile Two Sheets",
                 _ => "Batch Worksheet Manager",
             }
         } else {
             match d.action.as_str() {
                 "MergeTables" => "合并多表",
-                "SplitTable" => "按列拆分",
                 "ReconcileTables" => "两表核对",
                 _ => "批量工作表管理",
             }
@@ -843,56 +848,16 @@ impl SheetApp {
                         };
                     select(
                         ui,
-                        if d.action == "SplitTable" {
-                            if en { "Source Sheet" } else { "源表" }
-                        } else if en {
-                            "Left Sheet"
-                        } else {
-                            "左表"
-                        },
+                        if en { "Left Sheet" } else { "左表" },
                         &mut d.left,
                         &mut d.key,
                     );
-                    if d.action == "ReconcileTables" {
-                        select(
-                            ui,
-                            if en { "Right Sheet" } else { "右表" },
-                            &mut d.right,
-                            &mut d.other_key,
-                        );
-                    } else {
-                        ui.radio_value(
-                            &mut d.split_files,
-                            false,
-                            if en {
-                                "Split into worksheets in this workbook"
-                            } else {
-                                "拆分到本工作簿的多个工作表"
-                            },
-                        );
-                        ui.radio_value(
-                            &mut d.split_files,
-                            true,
-                            if en {
-                                "Split into separate XLSX files"
-                            } else {
-                                "拆分成多个 XLSX 文件"
-                            },
-                        );
-                        if d.split_files
-                            && crate::ui_kit::compact_button(ui, if en {
-                                    "Choose Output Folder..."
-                                } else {
-                                    "选择输出目录…"
-                                })
-                                .clicked()
-                        {
-                            d.folder = rfd::FileDialog::new().pick_folder();
-                        }
-                        if let Some(p) = &d.folder {
-                            ui.label(p.display().to_string());
-                        }
-                    }
+                    select(
+                        ui,
+                        if en { "Right Sheet" } else { "右表" },
+                        &mut d.right,
+                        &mut d.other_key,
+                    );
                 }
                 if let Some(ref msg) = busy_label {
                     ui.horizontal(|ui| {
@@ -916,7 +881,7 @@ impl SheetApp {
             });
         if apply {
             d.error.clear();
-            if matches!(d.action.as_str(), "MergeTables" | "SplitTable") {
+            if d.action == "MergeTables" {
                 match self.start_wps_bg_job(&d) {
                     Ok(job) => {
                         d.bg_job = Some(job);
@@ -937,50 +902,13 @@ impl SheetApp {
     }
 }
 
-/// All files are written into a fresh directory, so existing customer files are never replaced.
-fn export_sheets(
-    folder: &Path,
-    sheets: Vec<Sheet>,
-    styles: &sheetcore::style::StyleTable,
-    date: sheetcore::model::DateSystem,
-    assets: &sheetcore::cell_images::Assets,
-) -> Result<PathBuf> {
-    sheetcore::xlsx::export_folder(folder, "拆分结果", 1, |stage| {
-        for (i, sh) in sheets.into_iter().enumerate() {
-            let safe: String = sh
-                .name
-                .chars()
-                .map(|c| {
-                    if r#"<>:"/\|?*"#.contains(c) || c.is_control() {
-                        '_'
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            let file = stage.join(format!(
-                "{:03}-{}.xlsx",
-                i + 1,
-                safe.trim_end_matches([' ', '.'])
-            ));
-            let mut book = Workbook::new_blank();
-            book.cell_images = assets.clone();
-            book.styles = styles.clone();
-            book.date_system = date;
-            book.sheets = vec![sh];
-            if !book.cell_images.is_empty() {
-                let ids = sheetcore::cell_images::formula_image_ids(&book);
-                book.cell_images.retain(|id, _| ids.contains(id));
-            }
-            sheetcore::xlsx::save_atomic(&file, &book)?;
-        }
-        Ok(())
-    })
-}
+#[cfg(test)]
+pub(crate) mod split_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sheetcore::model::Workbook;
     #[test]
     fn merge_external_invoice_uses_recalculated_amount_before_values_only_copy() {
         let env = crate::test_env::TestEnv::new("merge-external-invoice");
@@ -1080,12 +1008,12 @@ mod tests {
             Some("_xlfn.DISPIMG(\"001\",1)")
         );
         app.switch_sheet_view(0);
-        app.ribbon_action("SplitTable", &ctx);
-        let mut dlg = app.dialogs.data.wps_data_dialog.take().unwrap();
-        dlg.key = 1;
-        dlg.split_files = true;
-        dlg.folder = Some(env.root().to_owned());
-        app.run_data_dialog(&dlg).unwrap();
+        split_tests::run_split(&mut app, &ctx, |panel| {
+            panel.keys[0].col = 1;
+            panel.target = SplitTarget::Files;
+            panel.folder = Some(env.root().to_owned());
+        })
+        .unwrap();
         let files: Vec<_> = std::fs::read_dir(env.path("拆分结果"))
             .unwrap()
             .collect::<std::io::Result<_>>()
@@ -1170,21 +1098,17 @@ mod tests {
         let undo_before = app.undo.depth().0;
         app.ribbon_action("SplitTable", &ctx);
         let mut dlg = app.dialogs.data.wps_data_dialog.take().unwrap();
-        dlg.key = 0;
-        dlg.split_files = false;
-        let job = app.start_wps_bg_job(&dlg).unwrap();
+        let panel = dlg.split.as_mut().unwrap();
+        panel.settle(&app.split_view());
+        app.start_split(panel).unwrap();
         // Simulate a concurrent style added to live `app.wb.styles` while the bg worker is in flight.
         let concurrent_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
             fill: Some([12, 34, 56]),
             ..Default::default()
         });
         app.wb.sheets[0].set_style(0, 0, concurrent_sid);
-        let output = job
-            .rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        app.commit_wps_bg_output(dlg.document, output).unwrap();
+        let output = panel.job.take().unwrap().wait().unwrap();
+        app.commit_split(dlg.document, output).unwrap();
         assert_eq!(app.wb.sheets.len(), 4, "1 source + 3 split sheets");
         assert_eq!(app.wb.styles.get(concurrent_sid).fill, Some([12, 34, 56]), "concurrent live style must not be clobbered");
         assert_eq!(app.wb.sheet(0).style_of(0, 0), concurrent_sid);

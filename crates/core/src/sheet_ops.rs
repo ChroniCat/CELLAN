@@ -31,18 +31,21 @@ pub fn insert_sheet(wb: &mut Workbook, idx: usize, mut sheet: Sheet) -> bool {
 
 /// Insert a contiguous set of prepared worksheets or leave the workbook untouched.
 pub fn insert_sheets(wb: &mut Workbook, idx: usize, sheets: Vec<Sheet>) -> bool {
-    if idx > wb.sheets.len() || sheets.is_empty() { return false; }
-    let mut names: std::collections::HashSet<_> = wb.sheets.iter().map(|s| s.name.to_ascii_lowercase()).collect();
-    let mut identities: std::collections::HashSet<_> = wb.sheets.iter().map(|s| s.identity).collect();
-    if sheets.iter().any(|sh| !valid_sheet_label(&sh.name)
-        || !names.insert(sh.name.to_ascii_lowercase()) || !identities.insert(sh.identity)) {
-        return false;
-    }
+    if idx > wb.sheets.len() || sheets.is_empty() || !can_append_sheets(wb, &sheets) { return false; }
     shift_inserted_sheet_indices(wb, idx, sheets.len());
     wb.sheets.splice(idx..idx, sheets);
     wb.bump_coord_epoch();
     wb.dirty = true;
     true
+}
+
+/// Every prepared sheet has a legal name and identity that collides with neither the workbook
+/// nor another prepared sheet.
+pub(crate) fn can_append_sheets(wb: &Workbook, sheets: &[Sheet]) -> bool {
+    let mut names: std::collections::HashSet<_> = wb.sheets.iter().map(|s| s.name.to_ascii_lowercase()).collect();
+    let mut identities: std::collections::HashSet<_> = wb.sheets.iter().map(|s| s.identity).collect();
+    sheets.iter().all(|sh| valid_sheet_label(&sh.name)
+        && names.insert(sh.name.to_ascii_lowercase()) && identities.insert(sh.identity))
 }
 
 fn shift_inserted_sheet_indices(wb: &mut Workbook, idx: usize, count: usize) {

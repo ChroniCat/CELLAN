@@ -1,0 +1,1055 @@
+//! 「拆分工作表」弹窗：选项、后台预览和后台执行。
+//!
+//! 这里只读工作簿快照。扫描、建表、写文件都在工作线程，界面线程只轮询结果；
+//! 往当前工作簿加表由宿主通过统一事务提交。
+
+use crate::i18n::{is_en, pick};
+use crate::ui_kit;
+use eframe::egui;
+use sheetcore::model::{Sheet, Workbook, col_label};
+use sheetcore::sheet_split::{
+    self, BlankKeys, DatePart, SplitBy, SplitColumn, SplitControl, SplitKey, SplitLayout,
+    SplitPlan, SplitRequest,
+};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+const POLL: Duration = Duration::from_millis(50);
+/// 预览很快就出来时不闪「正在统计」。
+const BUSY_HINT_AFTER: Duration = Duration::from_millis(250);
+const MAX_PART_ROWS: f64 = 1_048_576.0;
+
+/// 弹窗每帧看到的工作簿状态。
+pub(super) struct SplitView<'a> {
+    pub book: &'a Workbook,
+    /// 有未完成的重算，执行前要先在快照上算完
+    pub recalc: bool,
+    pub room: bool,
+}
+
+impl SplitView<'_> {
+    fn sheet(&self, identity: u64) -> Option<(usize, &Sheet)> {
+        self.book
+            .sheets
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.identity == identity && !s.hidden)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SplitTarget {
+    #[default]
+    Sheets,
+    Workbook,
+    Files,
+}
+
+pub(super) enum SplitOutput {
+    Sheets {
+        sheets: Vec<Sheet>,
+        styles: sheetcore::style::StyleTable,
+        images: sheetcore::cell_images::Assets,
+        rows: usize,
+    },
+    Workbook { book: Box<Workbook>, rows: usize },
+    Files { count: usize, folder: PathBuf },
+}
+
+/// 宿主要做的事。
+pub(super) enum SplitEvent {
+    None,
+    Close,
+    Start,
+    PickFolder,
+    OpenFolder(PathBuf),
+    Commit(SplitOutput),
+}
+
+/// 后台任务。丢弃即取消，关弹窗、切文档都不会留下空跑的线程。
+pub(super) struct SplitJob<T> {
+    ctl: Arc<SplitControl>,
+    rx: mpsc::Receiver<Result<T, String>>,
+    since: Instant,
+}
+
+impl<T> Drop for SplitJob<T> {
+    fn drop(&mut self) {
+        self.ctl.cancel();
+    }
+}
+
+impl<T: Send + 'static> SplitJob<T> {
+    fn spawn(work: impl FnOnce(&SplitControl) -> anyhow::Result<T> + Send + 'static) -> Self {
+        let ctl = Arc::new(SplitControl::default());
+        let (tx, rx) = mpsc::channel();
+        let worker = ctl.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(work(&worker).map_err(|e| format!("{e:#}")));
+        });
+        Self { ctl, rx, since: Instant::now() }
+    }
+
+    fn poll(&self) -> Option<Result<T, String>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("后台任务意外中断".into())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait(self) -> Result<T, String> {
+        self.rx
+            .recv_timeout(Duration::from_secs(120))
+            .unwrap_or_else(|e| Err(e.to_string()))
+    }
+}
+
+/// 源表的表头、列名等，内容没变就不重新识别。
+struct Source {
+    layout: SplitLayout,
+    auto: SplitLayout,
+    columns: Vec<SplitColumn>,
+    titles: u32,
+    hidden_rows: bool,
+    formulas: bool,
+    left_behind: Vec<&'static str>,
+}
+
+#[derive(Clone, PartialEq)]
+struct PlanKey {
+    sheet: u64,
+    revision: u64,
+    request: SplitRequest,
+}
+
+struct GroupRow {
+    key: String,
+    caption: String,
+    search: String,
+}
+
+struct Preview {
+    key: PlanKey,
+    plan: Result<Arc<SplitPlan>, String>,
+    rows: Vec<GroupRow>,
+}
+
+pub(super) struct SplitPanel {
+    pub source: u64,
+    active: (u32, u32),
+    info: Option<((u64, u64, Option<Option<u32>>), Option<Source>)>,
+    /// `None` 自动识别；`Some(None)` 没有表头
+    pub header: Option<Option<u32>>,
+    pub by_rows: bool,
+    pub keys: Vec<SplitKey>,
+    pub part_rows: u32,
+    pub blanks: BlankKeys,
+    pub skip_totals: bool,
+    pub visible_only: bool,
+    pub keep_titles: bool,
+    pub keep_formulas: bool,
+    pub target: SplitTarget,
+    pub folder: Option<PathBuf>,
+    pub template: String,
+    search: String,
+    pub selected: HashSet<String>,
+    preview: Option<Preview>,
+    planning: Option<(PlanKey, SplitJob<SplitPlan>)>,
+    pub job: Option<SplitJob<SplitOutput>>,
+    finished: Option<(usize, PathBuf)>,
+    pub error: String,
+    /// 识别表头与启动统计的次数，供工作量回归检查
+    #[cfg(test)]
+    work: (usize, usize),
+}
+
+impl SplitPanel {
+    pub(super) fn new(source: u64, active: (u32, u32), folder: Option<PathBuf>) -> Self {
+        Self {
+            source,
+            active,
+            info: None,
+            header: None,
+            by_rows: false,
+            keys: vec![SplitKey { col: active.1, part: DatePart::Value }],
+            part_rows: 500,
+            blanks: BlankKeys::Separate,
+            skip_totals: true,
+            visible_only: false,
+            keep_titles: true,
+            keep_formulas: false,
+            target: SplitTarget::Sheets,
+            folder,
+            template: "{组名}".into(),
+            search: String::new(),
+            selected: HashSet::new(),
+            preview: None,
+            planning: None,
+            job: None,
+            finished: None,
+            error: String::new(),
+            #[cfg(test)]
+            work: (0, 0),
+        }
+    }
+
+    /// 导出完成后弹窗留着，方便打开文件夹或接着换一列再导。
+    pub(super) fn stays_open(&self) -> bool {
+        self.finished.is_some()
+    }
+
+    fn source_info(&self) -> Option<&Source> {
+        self.info.as_ref()?.1.as_ref()
+    }
+
+    /// 识别表头和列。列名缓存在弹窗里，不逐帧扫描。
+    pub(super) fn refresh_source(&mut self, view: &SplitView<'_>) {
+        let Some((_, sh)) = view.sheet(self.source) else {
+            self.info = None;
+            return;
+        };
+        let stamp = (sh.identity, sh.cell_revision(), self.header);
+        if self.info.as_ref().is_some_and(|(old, _)| *old == stamp) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.work.0 += 1;
+        }
+        let source = sheet_split::detect_layout(sh, self.active).map(|auto| {
+            let layout = self.header.map_or(auto, |h| auto.with_header(h));
+            let book = view.book;
+            Source {
+                layout,
+                auto,
+                columns: sheet_split::columns(sh, &book.styles, book.date_system, &layout),
+                titles: sheet_split::title_rows(sh, &layout),
+                hidden_rows: !sh.hidden_rows.is_empty() || !sh.hidden_rows_user.is_empty(),
+                formulas: sh.has_formulas(),
+                left_behind: sheet_split::left_behind(sh),
+            }
+        });
+        if let Some(source) = &source {
+            let columns = &source.columns;
+            let fresh = self.info.as_ref().is_none_or(|((sheet, ..), _)| *sheet != sh.identity);
+            self.keys.retain(|k| columns.iter().any(|c| c.col == k.col));
+            if let (true, Some(first)) = (self.keys.is_empty(), columns.first()) {
+                self.keys.push(key_for(first));
+            }
+            for key in &mut self.keys {
+                match columns.iter().find(|c| c.col == key.col) {
+                    Some(c) if c.date && !fresh => {}
+                    Some(c) => *key = key_for(c),
+                    None => {}
+                }
+            }
+        }
+        self.info = Some((stamp, source));
+    }
+
+    fn plan_key(&self, view: &SplitView<'_>) -> Option<PlanKey> {
+        let source = self.source_info()?;
+        let (_, sh) = view.sheet(self.source)?;
+        Some(PlanKey {
+            sheet: sh.identity,
+            revision: sh.cell_revision(),
+            request: SplitRequest {
+                layout: source.layout,
+                by: if self.by_rows {
+                    SplitBy::Rows(self.part_rows)
+                } else {
+                    SplitBy::Columns(self.keys.clone())
+                },
+                blanks: self.blanks,
+                skip_totals: self.skip_totals,
+                visible_only: self.visible_only && source.hidden_rows,
+                keep_titles: self.keep_titles,
+                keep_formulas: self.keep_formulas && source.formulas,
+            },
+        })
+    }
+
+    /// 选项变了就在后台重新分组。同一时间只留一个统计线程，旧的先取消。
+    pub(super) fn refresh_preview(&mut self, view: &SplitView<'_>) {
+        let wanted = self.plan_key(view);
+        if let Some((key, job)) = &self.planning {
+            let Some(result) = job.poll() else {
+                if Some(key) != wanted.as_ref() {
+                    job.ctl.cancel();
+                }
+                return;
+            };
+            let key = key.clone();
+            self.planning = None;
+            if Some(&key) == wanted.as_ref() {
+                self.install_preview(key, result);
+            }
+        }
+        let Some(key) = wanted else {
+            self.preview = None;
+            return;
+        };
+        if self.preview.as_ref().is_some_and(|p| p.key == key) {
+            return;
+        }
+        let Some((_, sh)) = view.sheet(self.source) else { return };
+        let (sheet, styles, sys) = (sh.clone(), view.book.styles.clone(), view.book.date_system);
+        let request = key.request.clone();
+        #[cfg(test)]
+        {
+            self.work.1 += 1;
+        }
+        let job = SplitJob::spawn(move |ctl| {
+            sheet_split::plan_split(&sheet, &styles, sys, &request, ctl)
+        });
+        self.planning = Some((key, job));
+    }
+
+    fn install_preview(&mut self, key: PlanKey, result: Result<SplitPlan, String>) {
+        let rows = result.as_ref().map(group_rows).unwrap_or_default();
+        // 只是数据或附加选项变化时，保留用户取消勾选的组。
+        let off: HashSet<String> = self
+            .preview
+            .take()
+            .filter(|old| old.key.sheet == key.sheet && old.key.request.by == key.request.by)
+            .map(|old| {
+                old.rows.into_iter().map(|r| r.key).filter(|k| !self.selected.contains(k)).collect()
+            })
+            .unwrap_or_default();
+        self.selected =
+            rows.iter().map(|r| &r.key).filter(|k| !off.contains(*k)).cloned().collect();
+        self.preview = Some(Preview { key, plan: result.map(Arc::new), rows });
+    }
+
+    /// 阻塞到预览完成，只给测试用。
+    #[cfg(test)]
+    pub(super) fn settle(&mut self, view: &SplitView<'_>) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        self.refresh_source(view);
+        loop {
+            self.refresh_preview(view);
+            if self.planning.is_none() || Instant::now() > deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn work_counts(&self) -> (usize, usize) {
+        self.work
+    }
+
+    #[cfg(test)]
+    pub(super) fn group_keys(&self) -> Vec<String> {
+        self.preview.iter().flat_map(|p| &p.rows).map(|r| r.key.clone()).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn column_titles(&self) -> Vec<String> {
+        self.source_info().map(|s| s.columns.iter().map(column_caption).collect()).unwrap_or_default()
+    }
+
+    /// 选中的组数，以及为什么现在不能执行。
+    fn blocker(&self, view: &SplitView<'_>) -> Result<usize, String> {
+        let waiting = || pick("正在统计分组…", "Counting groups…").to_owned();
+        let Some(preview) = &self.preview else { return Err(waiting()) };
+        let plan = preview.plan.as_ref().map_err(Clone::clone)?;
+        if self.planning.is_some() || Some(&preview.key) != self.plan_key(view).as_ref() {
+            return Err(waiting());
+        }
+        let count = self.selected.len().min(plan.groups.len());
+        if count == 0 {
+            return Err(pick("请至少勾选一组", "Select at least one group").into());
+        }
+        let cap = match self.target {
+            SplitTarget::Files => sheet_split::MAX_FILES,
+            SplitTarget::Sheets if view.room => sheetcore::room_tx::MAX_SHEET_TAB_OPS,
+            _ => sheet_split::MAX_SHEETS,
+        };
+        if count > cap {
+            return Err(match (self.target, is_en()) {
+                (SplitTarget::Files, false) => {
+                    format!("一次最多导出 {cap} 个文件，当前勾选 {count} 组")
+                }
+                (SplitTarget::Files, true) => {
+                    format!("{count} groups selected; at most {cap} files can be exported at once")
+                }
+                (_, false) => format!(
+                    "一次最多生成 {cap} 张表，当前勾选 {count} 组；可以减少勾选，或改为每组一个文件"
+                ),
+                (_, true) => format!(
+                    "{count} groups selected; at most {cap} sheets can be added. Select fewer, or export files"
+                ),
+            });
+        }
+        if self.target == SplitTarget::Files && self.folder.is_none() {
+            return Err(pick("请选择输出文件夹", "Choose an output folder").into());
+        }
+        Ok(count)
+    }
+
+    /// 在快照上执行。工作簿内容按页共享，快照本身不复制单元格。
+    pub(super) fn start(&mut self, view: &SplitView<'_>) -> Result<(), String> {
+        self.blocker(view)?;
+        let (index, sheet) = view.sheet(self.source).ok_or("所选工作表已被删除或隐藏")?;
+        let preview = self.preview.as_ref().ok_or("请等待分组统计完成")?;
+        let work = SplitWork {
+            book: view.book.clone(),
+            index,
+            source: sheet.name.clone(),
+            recalc: view.recalc,
+            room: view.room,
+            plan: preview.plan.clone()?,
+            selected: self.selected.clone(),
+            target: self.target,
+            folder: self.folder.clone(),
+            template: self.template.clone(),
+        };
+        self.error.clear();
+        self.finished = None;
+        self.job = Some(SplitJob::spawn(move |ctl| work.run(ctl)));
+        Ok(())
+    }
+
+    pub(super) fn show(&mut self, ctx: &egui::Context, view: &SplitView<'_>) -> SplitEvent {
+        let mut landed = None;
+        if let Some(job) = &self.job {
+            match job.poll() {
+                None => ctx.request_repaint_after(POLL),
+                Some(result) => {
+                    let cancelled = job.ctl.is_cancelled();
+                    self.job = None;
+                    match result {
+                        // 文件已经写好就如实告知；还没进工作簿的结果按取消处理。
+                        Ok(output @ SplitOutput::Files { .. }) => landed = Some(output),
+                        Ok(output) if !cancelled => landed = Some(output),
+                        Ok(_) => {}
+                        Err(e) if !cancelled => self.error = e,
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        if let Some(SplitOutput::Files { count, folder }) = &landed {
+            self.finished = Some((*count, folder.clone()));
+        }
+        self.refresh_source(view);
+        if self.job.is_none() {
+            self.refresh_preview(view);
+        }
+        if self.planning.is_some() {
+            ctx.request_repaint_after(POLL);
+        }
+
+        let mut open = true;
+        let mut event = SplitEvent::None;
+        ui_kit::window(ctx, pick("拆分工作表", "Split Worksheet"), 560.0)
+            .id_salt("sheet_split")
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                event = self.body(ui, view);
+            });
+        match landed {
+            // 结果落地的这一帧照常画完弹窗，不闪烁。
+            Some(output) => SplitEvent::Commit(output),
+            None if !open => SplitEvent::Close,
+            None => event,
+        }
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) -> SplitEvent {
+        let running = self.job.is_some();
+        let mut event = SplitEvent::None;
+        ui.add_enabled_ui(!running, |ui| {
+            self.source_rows(ui, view);
+            if self.source_info().is_none() {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Empty,
+                    pick("这张表没有数据", "This sheet is empty"),
+                    pick("请选择有数据的源表。", "Choose a sheet with data."),
+                );
+                return;
+            }
+            self.rule_rows(ui);
+            self.group_list(ui);
+            if self.output_rows(ui, view) {
+                event = SplitEvent::PickFolder;
+            }
+        });
+        if let Some((count, folder)) = &self.finished {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Info,
+                &if is_en() {
+                    format!("{count} files exported")
+                } else {
+                    format!("已导出 {count} 个文件")
+                },
+                &folder.display().to_string(),
+            );
+            if ui_kit::small_action(ui, pick("打开文件夹", "Open Folder")).clicked() {
+                event = SplitEvent::OpenFolder(folder.clone());
+            }
+        }
+        if !self.error.is_empty() {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Error,
+                pick("没有完成拆分", "Split did not finish"),
+                &self.error,
+            );
+        }
+        if let Some(job) = &self.job {
+            let (done, total) = job.ctl.progress();
+            let label = if job.ctl.is_cancelled() {
+                pick("正在取消…", "Cancelling…").to_owned()
+            } else if total == 0 {
+                pick("正在准备数据…", "Preparing…").to_owned()
+            } else {
+                format!("{} {done}/{total}", pick("正在拆分", "Splitting"))
+            };
+            ui_kit::progress_bar(ui, done as f32 / total.max(1) as f32, &label);
+            let stoppable = !job.ctl.is_cancelled();
+            ui_kit::footer(ui, |ui| {
+                let stop = ui.add_enabled_ui(stoppable, |ui| {
+                    ui_kit::secondary_button(ui, pick("停止拆分", "Stop"))
+                });
+                if stop.inner.clicked() {
+                    job.ctl.cancel();
+                }
+            });
+            return event;
+        }
+        let ready = self.blocker(view);
+        if let Err(reason) = &ready {
+            ui.label(egui::RichText::new(reason).color(crate::theme::palette().text_weak));
+        }
+        let count = *ready.as_ref().unwrap_or(&0);
+        let action = match (self.target, count, is_en()) {
+            (_, 0, false) => "开始拆分".into(),
+            (_, 0, true) => "Split".into(),
+            (SplitTarget::Files, n, false) => format!("导出 {n} 个文件"),
+            (SplitTarget::Files, n, true) => format!("Export {n} Files"),
+            (_, n, false) => format!("拆成 {n} 张表"),
+            (_, n, true) => format!("Split into {n} Sheets"),
+        };
+        let dismiss = if self.finished.is_some() {
+            pick("关闭", "Close")
+        } else {
+            pick("取消", "Cancel")
+        };
+        let (ok, cancel) = ui_kit::footer_ok_cancel(ui, &action, ready.is_ok(), dismiss);
+        if cancel {
+            SplitEvent::Close
+        } else if ok {
+            SplitEvent::Start
+        } else {
+            event
+        }
+    }
+
+    fn source_rows(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) {
+        let name = view.sheet(self.source).map_or("", |(_, s)| s.name.as_str());
+        let mut picked = None;
+        ui_kit::field(ui, pick("源表", "Source"), |ui| {
+            let _ = ui_kit::combo_box_custom(ui, "split_source", name, 300.0, |ui, close| {
+                for s in view.book.sheets.iter().filter(|s| !s.hidden) {
+                    if ui_kit::combo_option_row(ui, &s.name, s.identity == self.source, 288.0)
+                        .clicked()
+                    {
+                        picked = Some(s.identity);
+                        *close = true;
+                    }
+                }
+            });
+        });
+        if let Some(id) = picked.filter(|&id| id != self.source) {
+            self.source = id;
+            self.active = (0, 0);
+            self.header = None;
+            self.error.clear();
+            self.finished = None;
+            self.refresh_source(view);
+        }
+        let Some((layout, auto, titles)) = self.source_info().map(|s| {
+            (s.layout, s.auto, s.columns.iter().map(column_name).collect::<Vec<_>>())
+        }) else {
+            return;
+        };
+        let weak = crate::theme::palette().text_weak;
+        ui_kit::field(ui, pick("表头行", "Header Row"), |ui| {
+            let mut row = layout.header.map_or(0.0, |h| f64::from(h + 1));
+            let top = f64::from(layout.rows.1 + 1);
+            if ui_kit::spin(ui, &mut row, 0.0, top, 1.0, 84.0) {
+                let row = row as u32;
+                let first = layout.rows.0 + 1;
+                // 内容从第 3 行才开始时，从「没有表头」往上调应直接到第 3 行，反之亦然。
+                let header = match (row, layout.header) {
+                    (0, _) => None,
+                    (r, None) => Some(r.max(first) - 1),
+                    (r, Some(_)) if r < first => None,
+                    (r, Some(_)) => Some(r - 1),
+                };
+                self.header = (header != auto.header).then_some(header);
+            }
+            if self.header.is_some()
+                && ui_kit::small_action(ui, pick("恢复自动识别", "Detect Again")).clicked()
+            {
+                self.header = None;
+            }
+            let names = titles.join(pick("、", ", "));
+            let note = match layout.header {
+                None => pick("没有表头，所有行都是数据", "No header; every row is data").to_owned(),
+                Some(_) if self.header.is_none() => {
+                    format!("{}{names}", pick("已识别：", "Detected: "))
+                }
+                Some(_) => names,
+            };
+            ui.add(egui::Label::new(egui::RichText::new(&note).color(weak)).truncate())
+                .on_hover_text(&note);
+        });
+    }
+
+    fn rule_rows(&mut self, ui: &mut egui::Ui) {
+        ui_kit::field(ui, pick("拆分方式", "Split By"), |ui| {
+            if let Some(v) = ui_kit::dialog_segmented_pills(
+                ui,
+                Some(self.by_rows),
+                &[(false, pick("按列内容", "Column Values")), (true, pick("按行数", "Row Count"))],
+            ) {
+                self.by_rows = v;
+            }
+        });
+        if self.by_rows {
+            ui_kit::field(ui, pick("每份行数", "Rows Each"), |ui| {
+                let mut n = f64::from(self.part_rows);
+                if ui_kit::spin(ui, &mut n, 1.0, MAX_PART_ROWS, 100.0, 110.0) {
+                    self.part_rows = n as u32;
+                }
+                ui.label(
+                    egui::RichText::new(pick("每份都带表头", "Each part keeps the header"))
+                        .color(crate::theme::palette().text_weak),
+                );
+            });
+        } else {
+            self.key_rows(ui);
+        }
+        let Some((titles, hidden_rows, formulas)) =
+            self.source_info().map(|s| (s.titles, s.hidden_rows, s.formulas))
+        else {
+            return;
+        };
+        ui_kit::field(ui, pick("选项", "Options"), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.skip_totals, pick("跳过合计、小计行", "Skip total rows"));
+                if titles > 0 {
+                    ui.checkbox(
+                        &mut self.keep_titles,
+                        pick("保留表头上方的标题", "Keep titles above the header"),
+                    );
+                }
+                if hidden_rows {
+                    ui.checkbox(
+                        &mut self.visible_only,
+                        pick("只拆分可见行", "Visible rows only"),
+                    );
+                }
+                if formulas {
+                    ui.checkbox(
+                        &mut self.keep_formulas,
+                        pick("保留只引用本行的公式", "Keep same-row formulas"),
+                    )
+                    .on_hover_text(pick(
+                        "例如 =B2*C2。引用其他行或其他表的公式会转成结果，避免拆开后算错。",
+                        "For example =B2*C2. Formulas that use other rows or sheets become values.",
+                    ));
+                }
+            });
+        });
+    }
+
+    fn key_rows(&mut self, ui: &mut egui::Ui) {
+        let Some(source) = self.info.as_ref().and_then(|(_, s)| s.as_ref()) else { return };
+        let columns = &source.columns;
+        let mut remove = None;
+        let count = self.keys.len();
+        for i in 0..count {
+            let label = match i {
+                0 => pick("拆分列", "Column"),
+                _ => pick("再按", "Then By"),
+            };
+            ui_kit::field(ui, label, |ui| {
+                let key = self.keys[i];
+                let current = columns.iter().find(|c| c.col == key.col);
+                let caption = current.map(column_caption).unwrap_or_default();
+                let _ = ui_kit::combo_box_custom(ui, ("split_col", i), &caption, 220.0, |ui, close| {
+                    for c in columns {
+                        if self.keys.iter().enumerate().any(|(n, k)| n != i && k.col == c.col) {
+                            continue;
+                        }
+                        if ui_kit::combo_option_row(ui, &column_caption(c), c.col == key.col, 208.0)
+                            .clicked()
+                        {
+                            self.keys[i] = key_for(c);
+                            *close = true;
+                        }
+                    }
+                });
+                if current.is_some_and(|c| c.date) {
+                    let parts = [
+                        (DatePart::Value, pick("按原值", "As Shown")),
+                        (DatePart::Year, pick("按年", "By Year")),
+                        (DatePart::Quarter, pick("按季度", "By Quarter")),
+                        (DatePart::Month, pick("按月", "By Month")),
+                        (DatePart::Day, pick("按日", "By Day")),
+                    ];
+                    let _ = ui_kit::combo_box(
+                        ui,
+                        ("split_part", i),
+                        &mut self.keys[i].part,
+                        &parts,
+                        100.0,
+                    );
+                }
+                if count > 1 && ui_kit::small_action(ui, pick("移除", "Remove")).clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            self.keys.remove(i);
+        }
+        let spare = columns.iter().find(|c| self.keys.iter().all(|k| k.col != c.col));
+        ui_kit::field(ui, pick("空白单元格", "Blanks"), |ui| {
+            let _ = ui_kit::combo_box(
+                ui,
+                "split_blanks",
+                &mut self.blanks,
+                &[
+                    (BlankKeys::Separate, pick("单独成一组", "Own Group")),
+                    (BlankKeys::FillDown, pick("沿用上一行的值", "Use Value Above")),
+                    (BlankKeys::Skip, pick("不输出", "Leave Out")),
+                ],
+                150.0,
+            );
+            if let Some(next) = spare
+                && self.keys.len() < sheet_split::MAX_KEYS
+                && ui_kit::small_action(ui, pick("+ 再加一列", "+ Add Column")).clicked()
+            {
+                self.keys.push(key_for(next));
+            }
+        });
+    }
+
+    fn group_list(&mut self, ui: &mut egui::Ui) {
+        let weak = crate::theme::palette().text_weak;
+        ui.horizontal(|ui| {
+            ui_kit::dialog_section_title(ui, pick("拆分预览", "Preview"));
+            let slow = self.planning.as_ref().is_some_and(|(_, j)| j.since.elapsed() > BUSY_HINT_AFTER);
+            if slow {
+                ui.spinner();
+            }
+            if let Some(Preview { plan: Ok(plan), .. }) = &self.preview {
+                ui.label(egui::RichText::new(summary(plan)).color(weak));
+            }
+        });
+        // 小屏上先压缩列表，保证底部按钮不用滚动就能看到。
+        let extra = self.keys.len().saturating_sub(1)
+            + usize::from(self.target == SplitTarget::Files)
+            + usize::from(self.source_info().is_some_and(|s| !s.left_behind.is_empty()))
+            + 3 * usize::from(self.finished.is_some() || !self.error.is_empty());
+        let room = ui.ctx().screen_rect().height() - 640.0 - 34.0 * extra as f32;
+        let list_height = room.clamp(70.0, 220.0);
+        let Some(preview) = &self.preview else {
+            // 第一次统计还没出来，先占好位置，弹窗不会忽高忽低。
+            ui.add_space(list_height + 84.0);
+            return;
+        };
+        match &preview.plan {
+            Err(e) => {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    pick("按当前设置无法拆分", "Cannot split with these settings"),
+                    e,
+                );
+            }
+            Ok(_) => {
+                let _ = ui_kit::filter_list_box(
+                    ui,
+                    ui_kit::FilterListConfig {
+                        scroll_salt: "split_groups",
+                        width: ui.available_width(),
+                        list_height,
+                        search_hint: pick("搜索组名…", "Search groups…"),
+                        empty_text: pick("没有匹配的组", "No matching groups"),
+                        row_height: 22.0,
+                    },
+                    &mut self.search,
+                    &preview.rows,
+                    |r| r.key.as_str(),
+                    |r| r.caption.as_str(),
+                    |r, q| r.search.contains(&q.trim().to_lowercase()),
+                    &mut self.selected,
+                );
+            }
+        }
+    }
+
+    /// 返回是否点了「选择文件夹」。
+    fn output_rows(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) -> bool {
+        let mut pick_folder = false;
+        ui_kit::field(ui, pick("输出到", "Output"), |ui| {
+            if let Some(t) = ui_kit::dialog_segmented_pills(
+                ui,
+                Some(self.target),
+                &[
+                    (SplitTarget::Sheets, pick("本工作簿", "This Workbook")),
+                    (SplitTarget::Workbook, pick("新工作簿", "New Workbook")),
+                    (SplitTarget::Files, pick("每组一个文件", "One File per Group")),
+                ],
+            ) {
+                self.target = t;
+                self.finished = None;
+                self.error.clear();
+            }
+        });
+        if self.target == SplitTarget::Files {
+            ui_kit::field(ui, pick("文件夹", "Folder"), |ui| {
+                if ui_kit::compact_button(ui, pick("选择…", "Choose…")).clicked() {
+                    pick_folder = true;
+                }
+                if let Some(folder) = &self.folder {
+                    let path = folder.display().to_string();
+                    ui.label(crate::small_dialogs::elide_middle(&path, 48)).on_hover_text(&path);
+                }
+            });
+        }
+        ui_kit::field(ui, pick("命名", "Name"), |ui| {
+            let _ = ui_kit::text_input_sized(
+                ui,
+                None,
+                &mut self.template,
+                "{组名}",
+                egui::vec2(170.0, 26.0),
+            );
+            for (token, label) in [
+                ("{组名}", pick("组名", "Group")),
+                ("{源表}", pick("源表", "Source")),
+                ("{序号}", pick("序号", "No.")),
+            ] {
+                if ui_kit::action_chip(ui, label, false).clicked() {
+                    self.template.push_str(token);
+                }
+            }
+            if let Some(example) = self.example(view) {
+                let text = format!("{}{example}", pick("示例：", "Example: "));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&text).color(crate::theme::palette().text_weak),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&text);
+            }
+        });
+        let mut lost = self.source_info().map(|s| s.left_behind.clone()).unwrap_or_default();
+        if view.room && self.target == SplitTarget::Sheets {
+            lost.extend(["条件格式", "数据验证", "打印设置"]);
+        }
+        if !lost.is_empty() {
+            ui.label(
+                egui::RichText::new(if is_en() {
+                    format!("Not copied to the results: {}", lost.join(", "))
+                } else {
+                    format!("拆分结果不含：{}", lost.join("、"))
+                })
+                .color(crate::theme::palette().text_weak),
+            );
+        }
+        pick_folder
+    }
+
+    fn example(&self, view: &SplitView<'_>) -> Option<String> {
+        let preview = self.preview.as_ref()?;
+        let plan = preview.plan.as_ref().ok()?;
+        let first = preview.rows.iter().position(|r| self.selected.contains(&r.key))?;
+        let (_, sheet) = view.sheet(self.source)?;
+        let raw = sheet_split::render_name(
+            &self.template,
+            &plan.groups[first].label,
+            &sheet.name,
+            0,
+            self.selected.len(),
+        );
+        let mut taken = HashSet::new();
+        Some(if self.target == SplitTarget::Files {
+            format!("{}.xlsx", sheet_split::unique_file_stem(&raw, &mut taken))
+        } else {
+            sheetcore::wps_data::unique_sheet_name(&raw, &mut taken)
+        })
+    }
+}
+
+/// 日期列先按月：逐日拆往往得到几百张表，很少是本意。
+fn key_for(c: &SplitColumn) -> SplitKey {
+    SplitKey { col: c.col, part: if c.date { DatePart::Month } else { DatePart::Value } }
+}
+
+fn column_name(c: &SplitColumn) -> String {
+    if c.title.is_empty() {
+        if is_en() { format!("Column {}", col_label(c.col)) } else { format!("{} 列", col_label(c.col)) }
+    } else {
+        c.title.clone()
+    }
+}
+
+fn column_caption(c: &SplitColumn) -> String {
+    if c.title.is_empty() {
+        column_name(c)
+    } else {
+        format!("{} · {}", col_label(c.col), c.title)
+    }
+}
+
+/// 每组一个不重复的键。文字完全相同的两组（如真正的「空白」和空单元格）也能分别勾选。
+fn group_rows(plan: &SplitPlan) -> Vec<GroupRow> {
+    let by_rows = matches!(plan.request.by, SplitBy::Rows(_));
+    let mut seen = std::collections::HashMap::<&str, usize>::new();
+    plan.groups
+        .iter()
+        .map(|g| {
+            let n = seen.entry(g.label.as_str()).or_default();
+            *n += 1;
+            let key = if *n == 1 { g.label.clone() } else { format!("{}\u{1}{n}", g.label) };
+            let caption = match (by_rows, is_en()) {
+                (true, false) => format!("第 {} 份（{} 行）", g.label, g.rows()),
+                (true, true) => format!("Part {} ({} rows)", g.label, g.rows()),
+                (false, false) => format!("{}（{} 行）", g.label, g.rows()),
+                (false, true) => format!("{} ({} rows)", g.label, g.rows()),
+            };
+            GroupRow { key, search: g.label.to_lowercase(), caption }
+        })
+        .collect()
+}
+
+fn summary(plan: &SplitPlan) -> String {
+    let (groups, rows) = (plan.groups.len(), plan.data_rows);
+    let skipped = [
+        (plan.skipped_totals, pick("合计行", "total")),
+        (plan.skipped_hidden, pick("隐藏行", "hidden")),
+        (plan.skipped_blank, pick("空白行", "blank")),
+    ];
+    let skipped: Vec<_> = skipped
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {}{what}", pick("个", "")))
+        .collect();
+    let mut text = if is_en() {
+        format!("{groups} groups, {rows} rows")
+    } else {
+        format!("共 {groups} 组，{rows} 行")
+    };
+    if !skipped.is_empty() {
+        text.push_str(pick("；跳过 ", "; skipped "));
+        text.push_str(&skipped.join(pick("、", ", ")));
+    }
+    text
+}
+
+struct SplitWork {
+    book: Workbook,
+    index: usize,
+    source: String,
+    recalc: bool,
+    room: bool,
+    plan: Arc<SplitPlan>,
+    selected: HashSet<String>,
+    target: SplitTarget,
+    folder: Option<PathBuf>,
+    template: String,
+}
+
+impl SplitWork {
+    fn run(self, ctl: &SplitControl) -> anyhow::Result<SplitOutput> {
+        let mut plan = self.plan;
+        let (book, source) = sheet_split::prepare_source(self.book, self.index, self.recalc);
+        if self.recalc {
+            plan = Arc::new(sheet_split::plan_split(
+                &source,
+                &book.styles,
+                book.date_system,
+                &plan.request,
+                ctl,
+            )?);
+        }
+        let chosen: Vec<usize> = group_rows(&plan)
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| self.selected.contains(&r.key))
+            .map(|(i, _)| i)
+            .collect();
+        anyhow::ensure!(!chosen.is_empty(), "请至少勾选一组");
+        let rows = chosen.iter().map(|&g| plan.groups[g].rows()).sum();
+        match self.target {
+            SplitTarget::Files => {
+                let folder = self.folder.ok_or_else(|| anyhow::anyhow!("请选择输出文件夹"))?;
+                let parts = sheet_split::name_parts(
+                    &plan,
+                    &chosen,
+                    "{组名}",
+                    &self.source,
+                    &mut HashSet::new(),
+                );
+                let stems = sheet_split::name_files(&plan, &chosen, &self.template, &self.source);
+                let folder = sheetcore::xlsx::export_folder(&folder, "拆分结果", 1, |stage| {
+                    sheet_split::export_files(&book, &source, &plan, &parts, &stems, stage, ctl)
+                })?;
+                Ok(SplitOutput::Files { count: parts.len(), folder })
+            }
+            SplitTarget::Workbook => {
+                let parts = sheet_split::name_parts(
+                    &plan,
+                    &chosen,
+                    &self.template,
+                    &self.source,
+                    &mut HashSet::new(),
+                );
+                let sheets = sheet_split::build_sheets(&source, &plan, &parts, ctl)?;
+                let mut out = sheet_split::detached_workbook(&book, sheets);
+                out.draft_title = Some(format!("{} 拆分结果", self.source));
+                Ok(SplitOutput::Workbook { book: Box::new(out), rows })
+            }
+            SplitTarget::Sheets => {
+                let mut taken: HashSet<_> =
+                    book.sheets.iter().map(|s| s.name.to_lowercase()).collect();
+                let parts = sheet_split::name_parts(
+                    &plan,
+                    &chosen,
+                    &self.template,
+                    &self.source,
+                    &mut taken,
+                );
+                let mut sheets = sheet_split::build_sheets(&source, &plan, &parts, ctl)?;
+                if self.room {
+                    sheets = sheet_split::prepare_for_room(sheets)?;
+                }
+                Ok(SplitOutput::Sheets {
+                    sheets,
+                    styles: book.styles,
+                    images: book.cell_images,
+                    rows,
+                })
+            }
+        }
+    }
+}

@@ -7592,7 +7592,7 @@ impl Workbook {
 #[cfg(test)]
 mod store_edit_perf_regression_tests {
     use super::*;
-    use crate::style::{CellStyle, StyleTable};
+    use crate::style::CellStyle;
 
     #[test]
     fn cell_journal_whole_sheet_rect_stays_compact_and_exact() {
@@ -7740,16 +7740,30 @@ mod store_edit_perf_regression_tests {
         let hits = compiled.scoped_hits(&wb, crate::search::SearchOrder::RowMajor, &cancel);
         assert_eq!(hits.len(), crate::search::MAX_STYLED_BLANK_SEARCH_HITS);
 
-        // wps_data::split_table rejects > MAX_SPLIT_SHEETS distinct groups early.
+        // Splitting rejects more than MAX_GROUPS distinct groups early.
         let mut sh = Sheet::new("BigSplit");
         sh.set(0, 0, Cell { value: Value::Text("ID".into()), formula: None });
-        for r in 1..=(crate::wps_data::MAX_SPLIT_SHEETS as u32 + 5) {
+        for r in 1..=(crate::sheet_split::MAX_GROUPS as u32 + 5) {
             sh.set(r, 0, Cell { value: Value::Text(format!("G{r}").into()), formula: None });
         }
-        let mut dst_styles = StyleTable::default();
-        let mut taken = std::collections::HashSet::new();
-        let err = crate::wps_data::split_table(&sh, 0, &wb.styles, &mut dst_styles, &mut taken)
-            .unwrap_err();
+        use crate::sheet_split::{BlankKeys, DatePart, SplitBy, SplitKey, SplitRequest};
+        let request = SplitRequest {
+            layout: crate::sheet_split::detect_layout(&sh, (0, 0)).unwrap(),
+            by: SplitBy::Columns(vec![SplitKey { col: 0, part: DatePart::Value }]),
+            blanks: BlankKeys::Separate,
+            skip_totals: true,
+            visible_only: false,
+            keep_titles: true,
+            keep_formulas: false,
+        };
+        let err = crate::sheet_split::plan_split(
+            &sh,
+            &wb.styles,
+            wb.date_system,
+            &request,
+            &Default::default(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("上限"), "{err}");
     }
 
