@@ -1445,6 +1445,8 @@ struct CfStatsJob {
     snapshot: Sheet,
     /// 仅当工作表存在 `CfvoKind::Formula` 阈值时才填充轻量计算快照，避免对普通 CF 产生克隆开销。
     calc_wb: Option<Workbook>,
+    /// 跨表/命名区域或强制刷新时强制重算 `formula_cfvos`（即使本表 `cell_version()` 未变化）。
+    force_formula_cfvos: bool,
     wake: egui::Context,
     reply: mpsc::Sender<CfStatsDone>,
 }
@@ -1524,9 +1526,14 @@ impl CfStatsWorker {
                     let mut formulas = sheetcore::formula::RuleFormulas::default();
                     let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
                     let si = job.sheet_idx;
-                    cf::refresh_stats_with_eval(&job.snapshot, stats, |f, r0, c0| {
-                        eval_cfvo_formula_with(calc_wb, si, &mut formulas, &mut calc, f, r0, c0)
-                    })
+                    cf::refresh_stats_with_eval_opts(
+                        &job.snapshot,
+                        stats,
+                        |f, r0, c0| {
+                            eval_cfvo_formula_with(calc_wb, si, &mut formulas, &mut calc, f, r0, c0)
+                        },
+                        job.force_formula_cfvos,
+                    )
                 } else {
                     cf::refresh_stats(&job.snapshot, stats)
                 };
@@ -1558,6 +1565,7 @@ impl CfStatsWorker {
             cf: sh.cf.clone(),
             snapshot: sh.search_snapshot(),
             calc_wb: None,
+            force_formula_cfvos: false,
             wake: ctx.clone(),
             reply,
         });
@@ -1575,6 +1583,7 @@ impl CfStatsWorker {
         wb: &Workbook,
         sheet_idx: usize,
         has_formula_cfvo: bool,
+        force_formula_cfvos: bool,
         ctx: &egui::Context,
     ) -> bool {
         let sh = wb.sheet(sheet_idx);
@@ -1587,6 +1596,7 @@ impl CfStatsWorker {
             cf: sh.cf.clone(),
             snapshot: sh.search_snapshot(),
             calc_wb: has_formula_cfvo.then(|| wb.clone_for_calc()),
+            force_formula_cfvos,
             wake: ctx.clone(),
             reply,
         });
@@ -2639,7 +2649,9 @@ impl Rules {
         let dirty = local_changed || definitions_changed || self.expressions;
         if dirty {
             if local_changed || definitions_changed || forced {
-                cf::refresh_stats(sh, stats);
+                if cf::refresh_stats(sh, stats) {
+                    stats.bump_visual_rev();
+                }
             }
             self.generation = self.generation.wrapping_add(1);
         }
@@ -2726,29 +2738,41 @@ impl Rules {
             || (self.has_formula_cfvo && ext_expr);
         if has_rules && need_stats_refresh && self.stat_area > 0 {
             let offload = !dumping && self.stat_area > 8_192;
+            let force_formula_cfvos = self.has_formula_cfvo && (ext_expr || forced);
             let sync_refresh = |stats: &mut cf::CfStats,
                                 formulas: &mut sheetcore::formula::RuleFormulas,
                                 has_formula_cfvo: bool| {
-                if has_formula_cfvo {
+                let changed = if has_formula_cfvo {
                     let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
-                    cf::refresh_stats_with_eval(sh, stats, |f, r0, c0| {
-                        eval_cfvo_formula_with(wb, sheet_idx, formulas, &mut calc, f, r0, c0)
-                    })
+                    cf::refresh_stats_with_eval_opts(
+                        sh,
+                        stats,
+                        |f, r0, c0| {
+                            eval_cfvo_formula_with(wb, sheet_idx, formulas, &mut calc, f, r0, c0)
+                        },
+                        force_formula_cfvos,
+                    )
                 } else {
                     cf::refresh_stats(sh, stats)
+                };
+                if changed {
+                    // 同步路径改写 UI `stats` 后必须推进 `visual_rev`，避免切回异步 Worker 路径时与旧 Worker 版本号误判相等。
+                    stats.bump_visual_rev();
                 }
+                changed
             };
             if offload {
                 let target = (sh.identity, sh.cell_version().clone());
                 let worker = self.cf_worker.get_or_insert_with(CfStatsWorker::new);
                 let submit_needed =
-                    worker.in_flight.as_ref() != Some(&target) || (self.has_formula_cfvo && ext_expr);
+                    worker.in_flight.as_ref() != Some(&target) || force_formula_cfvos;
                 if submit_needed
                     && !worker.submit_with_wb(
                         self.active_doc_uid,
                         wb,
                         sheet_idx,
                         self.has_formula_cfvo,
+                        force_formula_cfvos,
                         ctx,
                     )
                 {
@@ -6388,5 +6412,64 @@ mod tests {
         rules.stat_area = 100_000;
         assert!(!rules.allow_dup_fallback(false), "large stat_area must never trigger sync Dup fallback");
         assert!(rules.allow_dup_fallback(true), "dumping mode may evaluate synchronously");
+    }
+
+    #[test]
+    fn cross_sheet_formula_cfvo_and_sync_to_async_visual_rev_stay_consistent() {
+        let _env = crate::test_env::TestEnv::new("cf-cross-sheet-cfvo-sync-async");
+        let ctx = egui::Context::default();
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Sheet1"));
+        wb.sheets.push(Sheet::new("Sheet2"));
+        wb.sheet_mut(1).set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(100.0), formula: None });
+        for r in 0..5u32 {
+            wb.sheet_mut(0).set(r, 0, sheetcore::Cell { value: sheetcore::Value::Number((r + 1) as f64 * 10.0), formula: None });
+        }
+        wb.sheet_mut(0).cf.blocks.push(cf::CfBlock {
+            ranges: vec![(0, 0, 4, 0)],
+            rules: vec![cf::CfRule {
+                priority: 1,
+                stop: false,
+                kind: cf::CfKind::Bar {
+                    color: [80, 140, 220],
+                    neg_color: None,
+                    min: cf::Cfvo { kind: cf::CfvoKind::Num, val: 0.0, formula: String::new() },
+                    max: cf::Cfvo { kind: cf::CfvoKind::Formula, val: 0.0, formula: "=Sheet2!$A$1".into() },
+                    show_value: true,
+                },
+            }],
+            pivot: false,
+        });
+
+        let mut rules = Rules::default();
+        let mut stats = cf::CfStats::default();
+        let out1 = rules.refresh_responsive(&wb, 0, wb.date_system, (1, 0), false, false, false, &ctx, &mut stats);
+        assert_eq!(out1, CfRefreshOutcome::Full);
+        let rev_after_sync = stats.visual_rev();
+        assert_ne!(rev_after_sync, 0, "sync refresh must bump visual_rev to prevent async desync");
+
+        // 编辑 Sheet2!$A$1（Sheet1 本身 cell_version 不变）：refresh_responsive 必须返回 Full 以刷新跨表 CFVO
+        wb.sheet_mut(1).set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(200.0), formula: None });
+        let out2 = rules.refresh_responsive(&wb, 0, wb.date_system, (2, 0), false, false, false, &ctx, &mut stats);
+        assert_eq!(out2, CfRefreshOutcome::Full);
+
+        // 验证 sync -> async 转换：先大范围走后台算得 rev_w，再模拟同步路径改写 UI stats（新 rev_s != rev_w），
+        // 下一次后台返回相同旧数据的 worker 结果时不得因 visual_rev 撞等而被丢弃。
+        wb.sheet_mut(0).cf.blocks[0].ranges = vec![(0, 0, 9_999, 0)];
+        let _ = rules.refresh_responsive(&wb, 0, wb.date_system, (3, 0), true, false, false, &ctx, &mut stats);
+        // 等待 worker 完成
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut applied = false;
+        while std::time::Instant::now() < deadline {
+            if rules.refresh_responsive(&wb, 0, wb.date_system, (3, 0), false, false, false, &ctx, &mut stats)
+                == CfRefreshOutcome::Full
+            {
+                applied = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(applied, "async worker stats must apply after sync->async transition");
+        assert_ne!(stats.visual_rev(), rev_after_sync);
     }
 }

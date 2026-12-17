@@ -719,7 +719,7 @@ fn collect_rect(sheet: &Sheet, rect: (u32, u32, u32, u32)) -> Vec<String> {
                             while bits != 0 {
                                 let tz = bits.trailing_zeros() as usize;
                                 bits &= bits - 1;
-                                if let Some(v) = vs.get_val(w * 64 + tz) {
+                                if let Some(v) = vs.get_val_cow(w * 64 + tz) {
                                     v.with_display_str(|s| {
                                         if !s.is_empty() && !seen_str.contains(s) {
                                             let owned = s.to_owned();
@@ -751,8 +751,8 @@ fn collect_rect(sheet: &Sheet, rect: (u32, u32, u32, u32)) -> Vec<String> {
                         while bits != 0 {
                             let tz = bits.trailing_zeros() as usize;
                             bits &= bits - 1;
-                            if let Some(cell) = cs.get_cell(w * 64 + tz) {
-                                match &cell.value {
+                            if let Some(val_cow) = cs.value_ref(w * 64 + tz) {
+                                match val_cow.as_ref() {
                                     Value::Empty => {}
                                     Value::Number(n) => {
                                         let nb = if *n == 0.0 { 0u64 } else { n.to_bits() };
@@ -2785,5 +2785,47 @@ mod wave5_dv_cache_tests {
         assert_eq!(got, vec!["华东", "华北", "华南", "10", "2"]);
         sort_items(&mut got);
         assert_eq!(got, vec!["2", "10", "华东", "华北", "华南"]);
+    }
+
+    #[test]
+    fn collect_rect_does_not_materialize_shared_formula_slabs() {
+        let mut sh = Sheet::new("SharedDv");
+        let tpl = std::sync::Arc::new(
+            crate::refs::SharedFormulaTemplate::compile_normalized("=A1*2"),
+        );
+        for r in 0..512u32 {
+            sh.set_loaded_shared_formula(
+                r,
+                1,
+                Value::Number(f64::from((r % 5) * 2)),
+                tpl.clone(),
+                r as i32,
+                0,
+            );
+        }
+        let got = collect_rect(&sh, (0, 1, 511, 1));
+        assert_eq!(got, vec!["0", "2", "4", "6", "8"]);
+        let mut checked_slabs = 0usize;
+        for (_, page) in sh.cells().iter_pages_in(0, 1) {
+            if let Some(slab) = page.cols.get(1) {
+                checked_slabs += 1;
+                match slab.as_ref() {
+                    crate::store::ColSlab::Mixed(cs) => {
+                        assert!(
+                            !cs.is_materialized(),
+                            "collect_rect must not trigger dense_cache materialization on Shared formula slabs"
+                        );
+                    }
+                    crate::store::ColSlab::Values(vs) => {
+                        assert!(
+                            !vs.is_materialized(),
+                            "collect_rect must not trigger dense_cache materialization on Values slabs"
+                        );
+                    }
+                    crate::store::ColSlab::Numbers(_) => {}
+                }
+            }
+        }
+        assert!(checked_slabs >= 2, "must cover at least 2 shared formula pages");
     }
 }

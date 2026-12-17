@@ -835,47 +835,129 @@ fn hash_formula_skeleton<H: std::hash::Hasher>(s: &str, h: &mut H) {
         }
         let prev_ident = i > 0
             && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.');
-        if !prev_ident && (b == b'$' || b.is_ascii_alphabetic()) {
-            let mut j = i;
-            let col_abs = j < bytes.len() && bytes[j] == b'$';
-            if col_abs {
-                j += 1;
-            }
-            let letters_start = j;
-            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-                j += 1;
-            }
-            let letters_len = j - letters_start;
-            if (1..=3).contains(&letters_len) {
-                let row_abs = j < bytes.len() && bytes[j] == b'$';
-                if row_abs {
+        if !prev_ident && (b == b'$' || b.is_ascii_alphabetic() || b.is_ascii_digit()) {
+            // 1. 尝试匹配标准 A1 单元格引用 `$?[A-Za-z]{1,3}$?[0-9]{1,7}`
+            if b == b'$' || b.is_ascii_alphabetic() {
+                let mut j = i;
+                let col_abs = j < bytes.len() && bytes[j] == b'$';
+                if col_abs {
                     j += 1;
                 }
-                let digits_start = j;
+                let letters_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                let letters_len = j - letters_start;
+                if (1..=3).contains(&letters_len) {
+                    let row_abs = j < bytes.len() && bytes[j] == b'$';
+                    if row_abs {
+                        j += 1;
+                    }
+                    let digits_start = j;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    let digits_len = j - digits_start;
+                    let next_ok = j == bytes.len()
+                        || !(bytes[j].is_ascii_alphanumeric()
+                            || bytes[j] == b'_'
+                            || bytes[j] == b'('
+                            || bytes[j] == b'!');
+                    if (1..=7).contains(&digits_len) && next_ok {
+                        // 单元格引用：绝对部分保留原文，相对部分归一为哨兵标记
+                        0xFFu8.hash(h);
+                        col_abs.hash(h);
+                        if col_abs {
+                            for &ch in &bytes[letters_start..letters_start + letters_len] {
+                                ch.to_ascii_uppercase().hash(h);
+                            }
+                        }
+                        row_abs.hash(h);
+                        if row_abs {
+                            bytes[digits_start..digits_start + digits_len].hash(h);
+                        }
+                        i = j;
+                        continue;
+                    }
+                    // 2. 尝试匹配整列引用 `$?[A-Za-z]{1,3}:$?[A-Za-z]{1,3}`（如 `A:A`, `$A:B`）
+                    if !row_abs && digits_len == 0 && j < bytes.len() && bytes[j] == b':' {
+                        let mut k = j + 1;
+                        let col2_abs = k < bytes.len() && bytes[k] == b'$';
+                        if col2_abs {
+                            k += 1;
+                        }
+                        let l2_start = k;
+                        while k < bytes.len() && bytes[k].is_ascii_alphabetic() {
+                            k += 1;
+                        }
+                        let l2_len = k - l2_start;
+                        let end_ok = k == bytes.len()
+                            || !(bytes[k].is_ascii_alphanumeric()
+                                || bytes[k] == b'_'
+                                || bytes[k] == b'('
+                                || bytes[k] == b'!'
+                                || bytes[k] == b'$');
+                        if (1..=3).contains(&l2_len) && end_ok {
+                            0xFEu8.hash(h);
+                            col_abs.hash(h);
+                            if col_abs {
+                                for &ch in &bytes[letters_start..letters_start + letters_len] {
+                                    ch.to_ascii_uppercase().hash(h);
+                                }
+                            }
+                            col2_abs.hash(h);
+                            if col2_abs {
+                                for &ch in &bytes[l2_start..l2_start + l2_len] {
+                                    ch.to_ascii_uppercase().hash(h);
+                                }
+                            }
+                            i = k;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // 3. 尝试匹配整行引用 `$?[0-9]{1,7}:$?[0-9]{1,7}`（如 `1:1`, `$1:2`）
+            if b == b'$' || b.is_ascii_digit() {
+                let mut j = i;
+                let r1_abs = j < bytes.len() && bytes[j] == b'$';
+                if r1_abs {
+                    j += 1;
+                }
+                let d1_start = j;
                 while j < bytes.len() && bytes[j].is_ascii_digit() {
                     j += 1;
                 }
-                let digits_len = j - digits_start;
-                let next_ok = j == bytes.len()
-                    || !(bytes[j].is_ascii_alphanumeric()
-                        || bytes[j] == b'_'
-                        || bytes[j] == b'('
-                        || bytes[j] == b'!');
-                if (1..=7).contains(&digits_len) && next_ok {
-                    // 单元格引用：绝对部分保留原文，相对部分归一为哨兵标记
-                    0xFFu8.hash(h);
-                    col_abs.hash(h);
-                    if col_abs {
-                        for &ch in &bytes[letters_start..letters_start + letters_len] {
-                            ch.to_ascii_uppercase().hash(h);
+                let d1_len = j - d1_start;
+                if (1..=7).contains(&d1_len) && j < bytes.len() && bytes[j] == b':' {
+                    let mut k = j + 1;
+                    let r2_abs = k < bytes.len() && bytes[k] == b'$';
+                    if r2_abs {
+                        k += 1;
+                    }
+                    let d2_start = k;
+                    while k < bytes.len() && bytes[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    let d2_len = k - d2_start;
+                    let end_ok = k == bytes.len()
+                        || !(bytes[k].is_ascii_alphanumeric()
+                            || bytes[k] == b'_'
+                            || bytes[k] == b'.'
+                            || bytes[k] == b'$');
+                    if (1..=7).contains(&d2_len) && end_ok {
+                        0xFDu8.hash(h);
+                        r1_abs.hash(h);
+                        if r1_abs {
+                            bytes[d1_start..d1_start + d1_len].hash(h);
                         }
+                        r2_abs.hash(h);
+                        if r2_abs {
+                            bytes[d2_start..d2_start + d2_len].hash(h);
+                        }
+                        i = k;
+                        continue;
                     }
-                    row_abs.hash(h);
-                    if row_abs {
-                        bytes[digits_start..digits_start + digits_len].hash(h);
-                    }
-                    i = j;
-                    continue;
                 }
             }
         }
@@ -5253,5 +5335,53 @@ mod tests {
         let got = cf_united_rule_groups(&blocks, &dxfs, "Sheet1");
         let expected = reference_groups(&blocks, &dxfs, "Sheet1");
         assert_eq!(got, expected);
+
+        // 整列相对引用（A:A -> C:C, $A:B -> $A:D）与整行相对引用（1:1 -> 5:5, $1:2 -> $1:6）分裂规则必须与参考实现完全一致地合并
+        let whole_axis_blocks = vec![
+            CfBlock {
+                ranges: vec![(0, 0, 2, 0)],
+                rules: vec![CfRule { priority: 1, stop: false, kind: CfKind::Expr { formula: "=SUM(A:A)>0".into(), dxf: 0 } }],
+                pivot: false,
+            },
+            CfBlock {
+                ranges: vec![(0, 2, 2, 2)],
+                rules: vec![CfRule { priority: 2, stop: false, kind: CfKind::Expr { formula: "=SUM(C:C)>0".into(), dxf: 0 } }],
+                pivot: false,
+            },
+            CfBlock {
+                ranges: vec![(4, 1, 5, 1)],
+                rules: vec![CfRule { priority: 3, stop: false, kind: CfKind::Expr { formula: "=SUM($A:B)>0".into(), dxf: 0 } }],
+                pivot: false,
+            },
+            CfBlock {
+                ranges: vec![(4, 3, 5, 3)],
+                rules: vec![CfRule { priority: 4, stop: false, kind: CfKind::Expr { formula: "=SUM($A:D)>0".into(), dxf: 0 } }],
+                pivot: false,
+            },
+            CfBlock {
+                ranges: vec![(0, 5, 0, 6)],
+                rules: vec![CfRule { priority: 5, stop: false, kind: CfKind::Expr { formula: "=SUM(1:1)>0".into(), dxf: 1 } }],
+                pivot: false,
+            },
+            CfBlock {
+                ranges: vec![(4, 5, 4, 6)],
+                rules: vec![CfRule { priority: 6, stop: false, kind: CfKind::Expr { formula: "=SUM(5:5)>0".into(), dxf: 1 } }],
+                pivot: false,
+            },
+            CfBlock {
+                ranges: vec![(1, 8, 1, 9)],
+                rules: vec![CfRule { priority: 7, stop: false, kind: CfKind::Expr { formula: "=SUM($1:2)>0".into(), dxf: 1 } }],
+                pivot: false,
+            },
+            CfBlock {
+                ranges: vec![(5, 8, 5, 9)],
+                rules: vec![CfRule { priority: 8, stop: false, kind: CfKind::Expr { formula: "=SUM($1:6)>0".into(), dxf: 1 } }],
+                pivot: false,
+            },
+        ];
+        let got_axis = cf_united_rule_groups(&whole_axis_blocks, &dxfs, "Sheet1");
+        let exp_axis = reference_groups(&whole_axis_blocks, &dxfs, "Sheet1");
+        assert_eq!(got_axis, exp_axis);
+        assert_eq!(got_axis.len(), 4, "4 pairs of relative whole-col/whole-row rules must unite into 4 groups");
     }
 }

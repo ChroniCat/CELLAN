@@ -1379,6 +1379,20 @@ pub fn refresh_stats_with_eval<FV>(sheet: &Sheet, into: &mut CfStats, eval_val: 
 where
     FV: FnMut(&str, u32, u32) -> Option<Value>,
 {
+    refresh_stats_with_eval_opts(sheet, into, eval_val, false)
+}
+
+/// 同 `refresh_stats_with_eval`，`force_formula_cfvos = true` 时即使本表 `cell_version()` 未变化
+/// （如跨工作表或命名区域变更）也强制重新求值 `formula_cfvos`，避免缓存长期过期。
+pub fn refresh_stats_with_eval_opts<FV>(
+    sheet: &Sheet,
+    into: &mut CfStats,
+    eval_val: FV,
+    force_formula_cfvos: bool,
+) -> bool
+where
+    FV: FnMut(&str, u32, u32) -> Option<Value>,
+{
     let stats_changed = refresh_stats(sheet, into);
     let has_formula_cfvo = sheet
         .cf
@@ -1390,10 +1404,11 @@ where
         into.clear_formula_cfvos();
         return stats_changed || had;
     }
-    let version_matches = into
-        .formula_cfvos_version
-        .as_ref()
-        .is_some_and(|(id, ver)| *id == sheet.identity && ver == sheet.cell_version());
+    let version_matches = !force_formula_cfvos
+        && into
+            .formula_cfvos_version
+            .as_ref()
+            .is_some_and(|(id, ver)| *id == sheet.identity && ver == sheet.cell_version());
     if stats_changed || !version_matches {
         let prev = into.formula_cfvos.clone();
         into.precompute_formula_cfvos(&sheet.cf, sheet, eval_val);
@@ -4813,5 +4828,38 @@ mod wave5_cf_incremental_tests {
         assert!(st.visual_eq(&snap));
         let ready = rr.overlay_at_with_eval_gated(&snap, &sh, 0, |_, _, _| None, false);
         assert_eq!(ready.fill, Some([255, 200, 200]));
+    }
+
+    #[test]
+    fn refresh_stats_with_eval_opts_force_updates_formula_cfvos_without_sheet_mutation() {
+        let mut sh = Sheet::new("ForceCfvo");
+        for r in 0..5u32 {
+            sh.set(r, 0, crate::model::Cell { value: Value::Number((r + 1) as f64 * 10.0), formula: None });
+        }
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 4, 0)],
+            rules: vec![CfRule {
+                priority: 1,
+                stop: false,
+                kind: CfKind::Bar {
+                    color: [80, 140, 220],
+                    neg_color: None,
+                    min: Cfvo { kind: CfvoKind::Num, val: 0.0, formula: String::new() },
+                    max: Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=MAX($A$1:$A$5)*2".into() },
+                    show_value: true,
+                },
+            }],
+            pivot: false,
+        });
+        let mut st = CfStats::default();
+        assert!(refresh_stats_with_eval_opts(&sh, &mut st, |_, _, _| Some(Value::Number(100.0)), false));
+        let mut called = 0usize;
+        assert!(!refresh_stats_with_eval_opts(&sh, &mut st, |_, _, _| { called += 1; Some(Value::Number(200.0)) }, false));
+        assert_eq!(called, 0);
+        assert!(refresh_stats_with_eval_opts(&sh, &mut st, |_, _, _| { called += 1; Some(Value::Number(200.0)) }, true));
+        assert_eq!(called, 1);
+        let idx = RuleIndex::new(&sh.cf);
+        let ov = idx.row(&sh.cf, 4).overlay_at_with_eval(&st, &sh, 0, |_, _, _| panic!("must hit refreshed formula_cfvos cache"));
+        assert!((ov.bar.unwrap().0 - 0.25).abs() < 1e-5, "50 / 200 = 0.25");
     }
 }
