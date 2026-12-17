@@ -6,7 +6,7 @@ mod bessel;
 mod binomial_inverse;
 mod regex;
 use super::functions::{
-    arg, current_date_system, date_to_serial_in, first_numbers, int_arg, match_criteria, num,
+    arg, current_date_system, date_to_serial_in, first_numbers, int_arg, num,
     numbers, opt_num, r, range_dims, range_get, serial_to_date_in, text,
 };
 use super::{Arg, ErrKind, FValue};
@@ -4903,55 +4903,82 @@ impl RoundTo for f64 {
 
 // ---------------------------------------------------------------- 数据库函数
 
+/// Pre-compiled database criteria matcher hoisted above the row loop in `database_fn` and
+/// `try_eval_db_with_formula_criteria` so `Crit::parse` / wildcard pattern strings are built ONCE.
+pub(super) enum CompiledDbMatcher {
+    Always,
+    EmptyOnly,
+    NonEmpty,
+    Crit(super::functions::Crit),
+    PrefixWild(String),
+    Bool(bool),
+    Error(ErrKind),
+}
+
+impl CompiledDbMatcher {
+    pub(super) fn compile(cond: &FValue) -> Self {
+        match cond {
+            FValue::Empty => Self::Always,
+            FValue::Text(s) => {
+                if s.is_empty() {
+                    return Self::Always;
+                }
+                if s.as_ref() == "=" {
+                    return Self::EmptyOnly;
+                }
+                if s.as_ref() == "<>" {
+                    return Self::NonEmpty;
+                }
+                if s.starts_with("<>")
+                    || s.starts_with("<=")
+                    || s.starts_with(">=")
+                    || s.starts_with('=')
+                    || s.starts_with('<')
+                    || s.starts_with('>')
+                    || s.trim().parse::<f64>().is_ok_and(|x| x.is_finite())
+                    || s.eq_ignore_ascii_case("TRUE")
+                    || s.eq_ignore_ascii_case("FALSE")
+                {
+                    return Self::Crit(super::functions::Crit::parse(s));
+                }
+                let trailing_tildes = s.chars().rev().take_while(|&c| c == '~').count();
+                let pat = if trailing_tildes % 2 == 1 {
+                    format!("{s}~*")
+                } else {
+                    format!("{s}*")
+                };
+                Self::PrefixWild(pat)
+            }
+            FValue::Bool(b) => Self::Bool(*b),
+            FValue::Error(e) => Self::Error(*e),
+            other => Self::Crit(super::functions::Crit::parse(&other.display())),
+        }
+    }
+
+    #[inline]
+    pub(super) fn matches(&self, target: &FValue) -> bool {
+        match self {
+            Self::Always => true,
+            Self::EmptyOnly => matches!(target, FValue::Empty),
+            Self::NonEmpty => !matches!(target, FValue::Empty),
+            Self::Crit(c) => c.matches(target),
+            Self::PrefixWild(pat) => match target {
+                FValue::Text(ts) => super::functions::wildcard_match_ci(pat, ts),
+                _ => false,
+            },
+            Self::Bool(b) => matches!(target, FValue::Bool(tb) if tb == b),
+            Self::Error(e) => matches!(target, FValue::Error(te) if te == e),
+        }
+    }
+}
+
 /// Excel 数据库条件匹配：
 /// - 带前导比较符（`=`、`<>`、`<=`、`>=`、`<`、`>`）：按精确/比较规则匹配（如 `"=Ap"` 仅精确匹配 `"Ap"`）；
 /// - 纯文本条件（非数值、非布尔）：大小写不敏感前缀匹配（如 `"Ap"` 匹配 `"Apple"`）；
 /// - 数值/布尔/错误：精确匹配。
+#[allow(dead_code)]
 pub(super) fn match_db_criteria(target: &FValue, cond: &FValue) -> bool {
-    match cond {
-        FValue::Empty => true,
-        FValue::Text(s) => {
-            if s.is_empty() {
-                return true;
-            }
-            if s.as_ref() == "=" {
-                return matches!(target, FValue::Empty);
-            }
-            if s.as_ref() == "<>" {
-                return !matches!(target, FValue::Empty);
-            }
-            if s.starts_with("<>")
-                || s.starts_with("<=")
-                || s.starts_with(">=")
-                || s.starts_with('=')
-                || s.starts_with('<')
-                || s.starts_with('>')
-            {
-                return match_criteria(target, s);
-            }
-            if s.trim().parse::<f64>().is_ok_and(|x| x.is_finite())
-                || s.eq_ignore_ascii_case("TRUE")
-                || s.eq_ignore_ascii_case("FALSE")
-            {
-                return match_criteria(target, s);
-            }
-            let FValue::Text(ts) = target else {
-                return false;
-            };
-            // 若尾部存在奇数个 `~`，先补一个 `~` 使尾部 `~` 保持字面义，再追加 `*` 实现前缀匹配
-            let trailing_tildes = s.chars().rev().take_while(|&c| c == '~').count();
-            let pat = if trailing_tildes % 2 == 1 {
-                format!("{s}~*")
-            } else {
-                format!("{s}*")
-            };
-            super::functions::wildcard_match_ci(&pat, ts)
-        }
-        FValue::Bool(b) => matches!(target, FValue::Bool(tb) if tb == b),
-        FValue::Error(e) => matches!(target, FValue::Error(te) if te == e),
-        FValue::Number(_) => match_criteria(target, &cond.display()),
-        _ => match_criteria(target, &cond.display()),
-    }
+    CompiledDbMatcher::compile(cond).matches(target)
 }
 
 fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
@@ -5008,17 +5035,28 @@ fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
         return Err(ErrKind::Value);
     }
 
-    let row_matches = |r: usize| -> bool {
-        // 条件行之间是 OR，同一行内是 AND
-        for cr in 1..crows {
-            let mut all = true;
-            for (cc, dc) in &crit_cols {
-                let cond = range_get(crit, cr, *cc);
+    // Hoist criteria compilation above the row loop so `Crit::parse` & wildcard patterns run ONCE.
+    let compiled_rows: Vec<Vec<(usize, CompiledDbMatcher)>> = (1..crows)
+        .map(|cr| {
+            let mut row_preds = Vec::with_capacity(crit_cols.len());
+            for &(cc, dc) in &crit_cols {
+                let cond = range_get(crit, cr, cc);
                 if matches!(cond, FValue::Empty) {
                     continue;
                 }
+                row_preds.push((dc, CompiledDbMatcher::compile(&cond)));
+            }
+            row_preds
+        })
+        .collect();
+
+    let row_matches = |r: usize| -> bool {
+        // 条件行之间是 OR，同一行内是 AND
+        for row_preds in &compiled_rows {
+            let mut all = true;
+            for (dc, matcher) in row_preds {
                 let target = range_get(db, r, *dc);
-                if !match_db_criteria(&target, &cond) {
+                if !matcher.matches(&target) {
                     all = false;
                     break;
                 }
@@ -5399,7 +5437,8 @@ fn odd_first_periods(
 
 // ---------------------------------------------------------------- ETS
 
-struct EtsFit {
+#[derive(Clone, Debug)]
+pub(super) struct EtsFit {
     alpha: f64,
     beta: f64,
     gamma: f64,
@@ -5481,17 +5520,104 @@ fn ets_forecast_variance(fit: &EtsFit, h: f64) -> f64 {
 mod ets_step;
 use ets_step::ets_timeline_step;
 
+#[cfg(test)]
+pub(crate) static ETS_FIT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Clone, Debug)]
+pub(super) struct CachedEtsModel {
+    pub(super) first_time: f64,
+    pub(super) last_time: f64,
+    pub(super) step: f64,
+    pub(super) calendar: Option<i32>,
+    pub(super) period: usize,
+    pub(super) fit: Option<EtsFit>,
+}
+
+/// Iterative in-place radix-2 Cooley-Tukey FFT/IFFT over `(re, im)` arrays of power-of-2 length.
+/// Checks `check_abort` at each butterfly stage so large transforms cancel promptly.
+fn fft_in_place(
+    re: &mut [f64],
+    im: &mut [f64],
+    inverse: bool,
+    check_abort: &mut dyn FnMut() -> bool,
+) -> bool {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut len = 2usize;
+    while len <= n {
+        if check_abort() {
+            return false;
+        }
+        let half = len >> 1;
+        let ang = sign * std::f64::consts::TAU / len as f64;
+        let (w_sin, w_cos) = ang.sin_cos();
+        let mut i = 0usize;
+        while i < n {
+            let (mut wr, mut wi) = (1.0f64, 0.0f64);
+            for k in 0..half {
+                let u_r = re[i + k];
+                let u_i = im[i + k];
+                let v_r = re[i + k + half] * wr - im[i + k + half] * wi;
+                let v_i = re[i + k + half] * wi + im[i + k + half] * wr;
+                re[i + k] = u_r + v_r;
+                im[i + k] = u_i + v_i;
+                re[i + k + half] = u_r - v_r;
+                im[i + k + half] = u_i - v_i;
+                let nwr = wr * w_cos - wi * w_sin;
+                let nwi = wr * w_sin + wi * w_cos;
+                wr = nwr;
+                wi = nwi;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+    if inverse {
+        let inv_n = 1.0 / n as f64;
+        for k in 0..n {
+            re[k] *= inv_n;
+            im[k] *= inv_n;
+        }
+    }
+    true
+}
+
 fn detect_seasonality(vals: &[f64]) -> usize {
+    detect_seasonality_cancellable(vals, &mut || false).unwrap_or(1)
+}
+
+pub(super) fn detect_seasonality_cancellable(
+    vals: &[f64],
+    check_abort: &mut dyn FnMut() -> bool,
+) -> Option<usize> {
     let n = vals.len();
     if n < 5 {
-        return 1;
+        return Some(1);
+    }
+    if check_abort() {
+        return None;
     }
     // Normalize before removing the linear trend. The period is invariant to
     // the units of the observations and the mean square of the residuals can
     // otherwise underflow for a perfectly periodic, low-amplitude series.
     let (min, max) = vals.iter().fold((f64::INFINITY, f64::NEG_INFINITY),
         |(min, max), &y| (min.min(y), max.max(y)));
-    if min == max { return 1; }
+    if min == max { return Some(1); }
     let span = max - min;
     let mut dev: Vec<_> = vals.iter().map(|&y| if span.is_finite() {
         (y - min) / span
@@ -5513,7 +5639,7 @@ fn detect_seasonality(vals: &[f64]) -> usize {
     }
     let total: f64 = dev.iter().map(|d| d * d).sum();
     if total <= n as f64 * (8.0 * f64::EPSILON).powi(2) {
-        return 1;
+        return Some(1);
     }
     // For short histories the native detector resolves a period from the
     // strongest Fourier bin. At ten observations the first and last samples
@@ -5543,30 +5669,202 @@ fn detect_seasonality(vals: &[f64]) -> usize {
         }
         // Round the period to the nearest integer, breaking half ties down.
         let p = (2 * n + frequency - 1) / (2 * frequency);
-        return if 5 * p <= 2 * n && peak > runner_up * (2.0 - 3.0 / n as f64) { p } else { 1 };
+        return Some(if 5 * p <= 2 * n && peak > runner_up * (2.0 - 3.0 / n as f64) { p } else { 1 });
     }
     // A period needs at least two and a half observed cycles. Check both
     // neighbors of the last admissible lag to distinguish a peak from a slope.
-    let acf = |lag: usize| {
+    let max_lag = (n * 2 / 5).min(8784);
+    let acf_direct = |lag: usize| -> f64 {
         let mut acc = 0.0;
         for i in 0..(n - lag) {
             acc += dev[i] * dev[i + lag];
         }
         acc / total
     };
-    let (mut left, mut peak) = (acf(1), acf(2));
-    for lag in 2..=(n * 2 / 5).min(8784) {
-        let right = acf(lag + 1);
+    // Fast direct check for common short lags (2..=32) so daily/weekly/monthly/24h cycles
+    // return in O(N) without even allocating an FFT buffer.
+    let direct_limit = if max_lag <= 64 { max_lag } else { 32 };
+    let (mut left, mut peak) = (acf_direct(1), acf_direct(2));
+    for lag in 2..=direct_limit {
+        if (lag & 3) == 0 && check_abort() {
+            return None;
+        }
+        let right = acf_direct(lag + 1);
         if peak > 0.3 && peak >= left && peak > right {
-            return lag;
+            return Some(lag);
         }
         (left, peak) = (peak, right);
     }
-    1
+    if direct_limit >= max_lag {
+        return Some(1);
+    }
+    // O(N log N) Wiener-Khinchin autocorrelation via zero-padded radix-2 FFT for remaining lags!
+    let fft_len = (2 * n).next_power_of_two();
+    let mut re = vec![0.0f64; fft_len];
+    let mut im = vec![0.0f64; fft_len];
+    re[..n].copy_from_slice(&dev);
+    if !fft_in_place(&mut re, &mut im, false, check_abort) {
+        return None;
+    }
+    for k in 0..fft_len {
+        re[k] = re[k] * re[k] + im[k] * im[k];
+        im[k] = 0.0;
+    }
+    if !fft_in_place(&mut re, &mut im, true, check_abort) {
+        return None;
+    }
+    let inv_total = 1.0 / total;
+    for lag in (direct_limit + 1)..=max_lag {
+        let p_est = re[lag] * inv_total;
+        if p_est > 0.2999 {
+            let l_est = re[lag - 1] * inv_total;
+            let r_est = re[lag + 1] * inv_total;
+            if p_est + 1e-6 >= l_est && p_est + 1e-6 >= r_est {
+                // Exact direct verification on the 3-point stencil preserves bit-exact parity.
+                let l_ex = acf_direct(lag - 1);
+                let p_ex = acf_direct(lag);
+                let r_ex = acf_direct(lag + 1);
+                if p_ex > 0.3 && p_ex >= l_ex && p_ex > r_ex {
+                    return Some(lag);
+                }
+            }
+        }
+    }
+    Some(1)
 }
 
 mod ets_model;
-use ets_model::ets_fit;
+use ets_model::{ets_fit, ets_fit_cancellable};
+
+/// Build & fit an ETS model (or seasonality-only summary when `need_fit == false`) with periodic
+/// cancellation checks, suitable for cross-cell caching in `SharedCalcCaches`.
+pub(super) fn fit_ets_model_cancellable(
+    vals_in: Vec<f64>,
+    times_in: Vec<f64>,
+    season_arg: f64,
+    completion: f64,
+    aggregation: f64,
+    need_fit: bool,
+    check_abort: &mut dyn FnMut() -> bool,
+) -> Result<CachedEtsModel, ErrKind> {
+    if times_in.len() != vals_in.len() {
+        return Err(ErrKind::Na);
+    }
+    if times_in.len() < 2 {
+        return Err(ErrKind::Div0);
+    }
+    if !matches!(completion, 0.0 | 1.0)
+        || aggregation.fract() != 0.0
+        || !(1.0..=7.0).contains(&aggregation)
+    {
+        return Err(ErrKind::Num);
+    }
+    if season_arg.fract() != 0.0 || !(0.0..=8784.0).contains(&season_arg) {
+        return Err(ErrKind::Num);
+    }
+    let mut observations: Vec<_> = times_in.into_iter().zip(vals_in).collect();
+    observations.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (times, vals) = ets_aggregate(&mut observations, aggregation as u8);
+    let mut gaps: Vec<_> = times
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|gap| *gap > 0.0)
+        .collect();
+    if gaps.is_empty() {
+        return Err(ErrKind::Num);
+    }
+    gaps.sort_by(f64::total_cmp);
+    let step = ets_timeline_step(&gaps, &times)?;
+    let calendar = ets_calendar_months(&times, &gaps);
+    let span = times[times.len() - 1] - times[0];
+    let varied = gaps[gaps.len() - 1] - gaps[0] >= 0.12 * gaps[0];
+    let vals = if calendar.is_none() && varied && (span / step).round() > (times.len() - 1) as f64 {
+        ets_complete_grid(&times, &vals, step, completion == 1.0)
+    } else {
+        vals
+    };
+    let period = if season_arg >= 2.0 {
+        let requested = season_arg as usize;
+        if requested < vals.len() * 7 / 10 {
+            requested
+        } else {
+            1
+        }
+    } else if season_arg == 0.0 {
+        1
+    } else {
+        detect_seasonality_cancellable(&vals, check_abort).ok_or(ErrKind::Value)?
+    };
+    let fit = if need_fit {
+        #[cfg(test)]
+        ETS_FIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(ets_fit_cancellable(&vals, period, check_abort)?)
+    } else {
+        None
+    };
+    Ok(CachedEtsModel {
+        first_time: times[0],
+        last_time: times[times.len() - 1],
+        step,
+        calendar,
+        period,
+        fit,
+    })
+}
+
+pub(super) fn eval_ets_from_model(
+    sys: crate::model::DateSystem,
+    name: &str,
+    model: &CachedEtsModel,
+    target: Option<f64>,
+    conf_or_which: Option<f64>,
+) -> Result<FValue, ErrKind> {
+    if name == "FORECAST.ETS.SEASONALITY" {
+        return Ok(FValue::number(if model.period == 1 {
+            0.0
+        } else {
+            model.period as f64
+        }));
+    }
+    if name == "FORECAST.ETS.STAT" && conf_or_which == Some(8.0) {
+        return Ok(FValue::number(model.step));
+    }
+    let fit = model.fit.as_ref().ok_or(ErrKind::Value)?;
+    if name == "FORECAST.ETS" {
+        let t = target.ok_or(ErrKind::Value)?;
+        if t < model.first_time {
+            return Err(ErrKind::Num);
+        }
+        let h = ets_horizon(sys, model.last_time, model.calendar, model.step, t);
+        return Ok(FValue::number(ets_predict(fit, model.period, h)));
+    }
+    if name == "FORECAST.ETS.CONFINT" {
+        let t = target.ok_or(ErrKind::Value)?;
+        let conf = conf_or_which.unwrap_or(0.95);
+        let h = ets_horizon(sys, model.last_time, model.calendar, model.step, t);
+        if !(0.0..1.0).contains(&conf) || h == 0.0 || h <= -1.0 {
+            return Err(ErrKind::Num);
+        }
+        if h < 0.0 {
+            return Ok(FValue::number(0.0));
+        }
+        let z = super::dist::norm_inv(0.5 + conf / 2.0);
+        return Ok(FValue::number(
+            z * fit.innovation_rmse * ets_forecast_variance(fit, h).sqrt(),
+        ));
+    }
+    let which = conf_or_which.ok_or(ErrKind::Value)?.trunc() as i64;
+    Ok(FValue::number(match which {
+        1 => fit.alpha,
+        2 => fit.beta,
+        3 => fit.gamma,
+        4 => fit.mase,
+        5 => fit.smape,
+        6 => fit.mae,
+        7 => fit.rmse,
+        _ => return Err(ErrKind::Num),
+    }))
+}
 
 /// Calendar forecasts advance from the final observation. STAT(8) still
 /// reports a physical interval in days, including on a calendar axis.

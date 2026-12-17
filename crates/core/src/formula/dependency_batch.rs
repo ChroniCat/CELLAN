@@ -450,9 +450,13 @@ impl<'a> ReadOnlyFormulaIndex<'a> {
         r: Rect,
         local_vcache: &mut FxHashMap<VKey, LocalRangeResult>,
         shared_vcache: &SharedVCache,
+        budget: &BuildBudget<'_>,
         direct_out: &mut Vec<usize>,
         virt_out: &mut Vec<VKey>,
     ) -> bool {
+        if budget.is_aborted() {
+            return false;
+        }
         let Some(sheet) = self.by_sheet.get(r.sheet).and_then(Option::as_ref) else {
             return true;
         };
@@ -492,21 +496,33 @@ impl<'a> ReadOnlyFormulaIndex<'a> {
             return true;
         }
 
-        let mut buf: Vec<usize> = Vec::new();
-        for (_, col_rows) in sheet.range_cols(left, right) {
-            for &(_, slot) in col_rows.range_slice(top, bottom) {
-                buf.push(slot);
-            }
-        }
+        // Count exact matching formula slots in O(cols) BEFORE allocating or sorting.
+        let count: usize = sheet
+            .range_cols(left, right)
+            .iter()
+            .map(|(_, col_rows)| col_rows.range_slice(top, bottom).len())
+            .sum();
 
-        if buf.is_empty() {
+        if count == 0 {
             shared_vcache.insert(vkey, LocalRangeResult::Empty);
             local_vcache.insert(vkey, LocalRangeResult::Empty);
             return true;
         }
-        if buf.len() <= DIRECT_RANGE_FORMULA_CAP {
-            direct_out.extend_from_slice(&buf);
-            if buf.len() > 8 {
+        if count <= DIRECT_RANGE_FORMULA_CAP {
+            if count <= 8 {
+                for (_, col_rows) in sheet.range_cols(left, right) {
+                    for &(_, slot) in col_rows.range_slice(top, bottom) {
+                        direct_out.push(slot);
+                    }
+                }
+            } else {
+                let mut buf = Vec::with_capacity(count);
+                for (_, col_rows) in sheet.range_cols(left, right) {
+                    for &(_, slot) in col_rows.range_slice(top, bottom) {
+                        buf.push(slot);
+                    }
+                }
+                direct_out.extend_from_slice(&buf);
                 let res = LocalRangeResult::Direct(Arc::new(buf));
                 shared_vcache.insert(vkey, res.clone());
                 local_vcache.insert(vkey, res);
@@ -514,13 +530,83 @@ impl<'a> ReadOnlyFormulaIndex<'a> {
             return true;
         }
 
+        // Single-flight claim per large virtual VKey so concurrent workers referencing the
+        // same range neither double-build nor double-charge the global virtual-edge budget.
+        let cell = match shared_vcache.get_or_claim_virtual(vkey) {
+            VirtualClaim::Existing(cached) => {
+                match &cached {
+                    LocalRangeResult::Empty => {}
+                    LocalRangeResult::Direct(slots) => direct_out.extend_from_slice(slots),
+                    LocalRangeResult::Virtual(_) => virt_out.push(vkey),
+                }
+                local_vcache.insert(vkey, cached);
+                return true;
+            }
+            VirtualClaim::Claim(cell) => cell,
+        };
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            let cloned = cached.clone();
+            drop(guard);
+            match &cloned {
+                LocalRangeResult::Empty => {}
+                LocalRangeResult::Direct(slots) => direct_out.extend_from_slice(slots),
+                LocalRangeResult::Virtual(_) => virt_out.push(vkey),
+            }
+            local_vcache.insert(vkey, cloned);
+            return true;
+        }
+        if budget.is_aborted() || budget.charge(count) {
+            drop(guard);
+            shared_vcache.release_inflight(&vkey);
+            return false;
+        }
+
+        let mut buf = Vec::with_capacity(count);
+        for (_, col_rows) in sheet.range_cols(left, right) {
+            for &(_, slot) in col_rows.range_slice(top, bottom) {
+                buf.push(slot);
+            }
+        }
         buf.sort_unstable();
         buf.dedup();
+        #[cfg(test)]
+        budget.virtual_allocs.fetch_add(buf.len(), Ordering::Relaxed);
         let res = LocalRangeResult::Virtual(Arc::new(buf));
-        shared_vcache.insert(vkey, res.clone());
+        *guard = Some(res.clone());
+        drop(guard);
+        shared_vcache.finish_virtual(vkey, res.clone());
         local_vcache.insert(vkey, res);
         virt_out.push(vkey);
         true
+    }
+}
+
+struct BuildBudget<'a> {
+    total_edges: &'a AtomicUsize,
+    edge_limit: usize,
+    aborted: &'a AtomicBool,
+    #[cfg(test)]
+    virtual_allocs: &'a AtomicUsize,
+}
+
+impl BuildBudget<'_> {
+    #[inline]
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn charge(&self, added: usize) -> bool {
+        if added == 0 {
+            return self.is_aborted();
+        }
+        let prev = self.total_edges.fetch_add(added, Ordering::Relaxed);
+        if prev.saturating_add(added) > self.edge_limit {
+            self.aborted.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 }
 
@@ -531,35 +617,71 @@ enum LocalRangeResult {
     Virtual(Arc<Vec<usize>>),
 }
 
+enum VirtualClaim {
+    Existing(LocalRangeResult),
+    Claim(Arc<Mutex<Option<LocalRangeResult>>>),
+}
+
 const VCACHE_SHARDS: usize = 16;
 
+#[derive(Default)]
+struct SharedVShard {
+    map: FxHashMap<VKey, LocalRangeResult>,
+    inflight: FxHashMap<VKey, Arc<Mutex<Option<LocalRangeResult>>>>,
+}
+
 struct SharedVCache {
-    shards: [RwLock<FxHashMap<VKey, LocalRangeResult>>; VCACHE_SHARDS],
+    shards: [RwLock<SharedVShard>; VCACHE_SHARDS],
 }
 
 impl Default for SharedVCache {
     fn default() -> Self {
         Self {
-            shards: std::array::from_fn(|_| RwLock::new(FxHashMap::default())),
+            shards: std::array::from_fn(|_| RwLock::new(SharedVShard::default())),
         }
     }
 }
 
 impl SharedVCache {
     #[inline]
-    fn shard_of(&self, k: &VKey) -> &RwLock<FxHashMap<VKey, LocalRangeResult>> {
+    fn shard_of(&self, k: &VKey) -> &RwLock<SharedVShard> {
         &self.shards[(super::fxhash::fx_hash_one(k) as usize) & (VCACHE_SHARDS - 1)]
     }
 
     #[inline]
     fn get(&self, k: &VKey) -> Option<LocalRangeResult> {
-        self.shard_of(k).read().ok()?.get(k).cloned()
+        self.shard_of(k).read().ok()?.map.get(k).cloned()
     }
 
     #[inline]
     fn insert(&self, k: VKey, v: LocalRangeResult) {
         if let Ok(mut g) = self.shard_of(&k).write() {
-            g.entry(k).or_insert(v);
+            g.map.entry(k).or_insert(v);
+        }
+    }
+
+    fn get_or_claim_virtual(&self, k: VKey) -> VirtualClaim {
+        let mut g = self.shard_of(&k).write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = g.map.get(&k) {
+            return VirtualClaim::Existing(existing.clone());
+        }
+        let cell = g
+            .inflight
+            .entry(k)
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone();
+        VirtualClaim::Claim(cell)
+    }
+
+    fn finish_virtual(&self, k: VKey, v: LocalRangeResult) {
+        let mut g = self.shard_of(&k).write().unwrap_or_else(|e| e.into_inner());
+        g.map.entry(k).or_insert(v);
+        g.inflight.remove(&k);
+    }
+
+    fn release_inflight(&self, k: &VKey) {
+        if let Ok(mut g) = self.shard_of(k).write() {
+            g.inflight.remove(k);
         }
     }
 }
@@ -617,6 +739,7 @@ fn resolve_sheet_idx(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_slot_prerequisites(
     wb: &Workbook,
     sheet_index: Option<&super::SheetNameIndex>,
@@ -628,6 +751,7 @@ fn collect_slot_prerequisites(
     lambda_names: &FxHashSet<String>,
     local_vcache: &mut FxHashMap<VKey, LocalRangeResult>,
     shared_vcache: &SharedVCache,
+    budget: &BuildBudget<'_>,
     delta_hints: &mut [isize; 2],
     direct_slots: &mut Vec<usize>,
     virt_keys: &mut Vec<VKey>,
@@ -706,8 +830,14 @@ fn collect_slot_prerequisites(
                             r2,
                             c2,
                         };
-                        if !index.collect(area, local_vcache, shared_vcache, direct_slots, virt_keys)
-                        {
+                        if !index.collect(
+                            area,
+                            local_vcache,
+                            shared_vcache,
+                            budget,
+                            direct_slots,
+                            virt_keys,
+                        ) {
                             return FastPlan::Reject;
                         }
                     }
@@ -759,7 +889,14 @@ fn collect_slot_prerequisites(
                     areas_ok = false;
                     return;
                 }
-                if !index.collect(area, local_vcache, shared_vcache, direct_slots, virt_keys) {
+                if !index.collect(
+                    area,
+                    local_vcache,
+                    shared_vcache,
+                    budget,
+                    direct_slots,
+                    virt_keys,
+                ) {
                     areas_ok = false;
                 }
             }
@@ -815,6 +952,17 @@ impl Plan {
         workers: usize,
         cancel: Option<&AtomicBool>,
     ) -> Option<Self> {
+        Self::build_with_budget_stats(wb, keys, values, workers, cancel, None)
+    }
+
+    fn build_with_budget_stats(
+        wb: &Workbook,
+        keys: &[CellKey],
+        values: &[Option<FValue>],
+        workers: usize,
+        cancel: Option<&AtomicBool>,
+        stats_out: Option<&mut (usize, bool)>,
+    ) -> Option<Self> {
         let index = ReadOnlyFormulaIndex::new(wb, keys, values);
         let lambda_names = collect_lambda_names(wb);
         let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
@@ -833,6 +981,39 @@ impl Plan {
 
         let num_chunks = n_real.div_ceil(BUILD_CHUNK);
         let aborted = AtomicBool::new(false);
+        let total_edges = AtomicUsize::new(0);
+        #[cfg(test)]
+        let virtual_allocs = AtomicUsize::new(0);
+        let budget = BuildBudget {
+            total_edges: &total_edges,
+            edge_limit,
+            aborted: &aborted,
+            #[cfg(test)]
+            virtual_allocs: &virtual_allocs,
+        };
+        struct StatsDrop<'a> {
+            out: Option<&'a mut (usize, bool)>,
+            aborted: &'a AtomicBool,
+            #[cfg(test)]
+            virtual_allocs: &'a AtomicUsize,
+        }
+        impl Drop for StatsDrop<'_> {
+            fn drop(&mut self) {
+                if let Some(slot) = self.out.as_deref_mut() {
+                    #[cfg(test)]
+                    let allocs = self.virtual_allocs.load(Ordering::Relaxed);
+                    #[cfg(not(test))]
+                    let allocs = 0usize;
+                    *slot = (allocs, self.aborted.load(Ordering::Relaxed));
+                }
+            }
+        }
+        let _stats_guard = StatsDrop {
+            out: stats_out,
+            aborted: &aborted,
+            #[cfg(test)]
+            virtual_allocs: &virtual_allocs,
+        };
         let shared_vcache = SharedVCache::default();
         let chunk_results: Vec<Mutex<Option<ChunkBuildOut>>> =
             (0..num_chunks).map(|_| Mutex::new(None)).collect();
@@ -848,7 +1029,7 @@ impl Plan {
             let mut v_scratch = Vec::new();
             let mut delta_hints = [0isize; 2];
             for (slot, &key) in keys.iter().enumerate() {
-                if slot % 256 == 0 && cancelled(cancel) {
+                if budget.is_aborted() || (slot % 256 == 0 && cancelled(cancel)) {
                     return None;
                 }
                 direct_offsets.push(direct_slots.len());
@@ -869,15 +1050,17 @@ impl Plan {
                     &lambda_names,
                     &mut local_vcache,
                     &shared_vcache,
+                    &budget,
                     &mut delta_hints,
                     &mut d_scratch,
                     &mut v_scratch,
                 ) {
+                    if budget.is_aborted() {
+                        return None;
+                    }
                     continue;
                 }
-                if direct_slots.len() + d_scratch.len() + virt_keys.len() + v_scratch.len()
-                    > edge_limit
-                {
+                if budget.charge(d_scratch.len() + v_scratch.len()) {
                     return None;
                 }
                 eligible[slot] = true;
@@ -896,8 +1079,8 @@ impl Plan {
             });
         } else {
             let next_chunk = AtomicUsize::new(0);
-            let total_edges = AtomicUsize::new(0);
             let shared_vcache_ref = &shared_vcache;
+            let budget_ref = &budget;
             pool::run_parallel(build_workers, |_| {
                 let mut local_vcache: FxHashMap<VKey, LocalRangeResult> = FxHashMap::default();
                 let mut d_scratch = Vec::new();
@@ -944,10 +1127,14 @@ impl Plan {
                             &lambda_names,
                             &mut local_vcache,
                             shared_vcache_ref,
+                            budget_ref,
                             &mut delta_hints,
                             &mut d_scratch,
                             &mut v_scratch,
                         ) {
+                            if aborted.load(Ordering::Relaxed) {
+                                return;
+                            }
                             continue;
                         }
                         eligible[local_i] = true;
@@ -957,8 +1144,7 @@ impl Plan {
                     direct_offsets.push(direct_slots.len());
                     virt_offsets.push(virt_keys.len());
                     let added = direct_slots.len() + virt_keys.len();
-                    if total_edges.fetch_add(added, Ordering::Relaxed) + added > edge_limit {
-                        aborted.store(true, Ordering::Relaxed);
+                    if budget_ref.charge(added) {
                         return;
                     }
                     *chunk_results[ci].lock().unwrap() = Some(ChunkBuildOut {
@@ -2659,5 +2845,77 @@ mod tests {
                 "zero dynamic arrays should fall back to serial evaluation"
             );
         }
+    }
+
+    #[test]
+    fn pf_track2_plan_build_aborts_before_quadratic_virtual_alloc_and_shares_single_range() {
+        // Case A: 8,000 rows of expanding formula-backed ranges `=SUM($A$1:A{r})` where A is a
+        // formula column. Without pre-count + atomic budget abort, building virtual members would
+        // allocate ~32M entries (O(N^2)). With the budget check, `Plan::build` aborts immediately
+        // once `edge_limit = (n_real * 16).max(200_000)` is exceeded, with bounded allocations.
+        let n = 8_000u32;
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..n {
+                set_formula(sh, r, 0, "=1", FValue::Empty);
+                set_formula(sh, r, 1, &format!("=SUM($A$1:A{})", r + 1), FValue::Empty);
+            }
+        }
+        let mut keys: Vec<CellKey> = Vec::with_capacity((n as usize) * 2);
+        for r in 0..n {
+            keys.push((0, r, 0));
+            keys.push((0, r, 1));
+        }
+        let init = vec![None; keys.len()];
+        let mut stats = (0usize, false);
+        let plan = Plan::build_with_budget_stats(&wb, &keys, &init, 4, None, Some(&mut stats));
+        let (allocs, aborted_early) = stats;
+        assert!(plan.is_none(), "expanding formula-backed range must abort Plan::build early");
+        assert!(
+            aborted_early,
+            "Plan::build must record early budget abort before allocating full O(N^2) virtual edges"
+        );
+        let edge_limit = (keys.len().saturating_mul(24)).clamp(16_384, 8_388_608);
+        assert!(
+            allocs <= edge_limit + 64_000,
+            "virtual member allocations ({allocs}) exceeded bounded budget ({edge_limit})"
+        );
+
+        // Full recalculation still computes exact prefix sums via fallback.
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(1.0));
+        assert_eq!(wb.sheet(0).value(99, 1), Value::Number(100.0));
+        assert_eq!(wb.sheet(0).value(n - 1, 1), Value::Number(n as f64));
+
+        // Case B: 3,000 rows sharing ONE identical large formula-backed range `=SUM($A$1:$A$3000)`
+        // must deduplicate via single-flight `SharedVCache` and NOT falsely abort!
+        let m = 3_000u32;
+        let mut wb_shared = Workbook::new_blank();
+        {
+            let sh = wb_shared.sheet_mut(0);
+            for r in 0..m {
+                set_formula(sh, r, 0, &format!("={}", r + 1), FValue::Empty);
+                set_formula(sh, r, 1, &format!("=SUM($A$1:$A${m})+{r}"), FValue::Empty);
+            }
+        }
+        let mut keys_b: Vec<CellKey> = Vec::with_capacity((m as usize) * 2);
+        for r in 0..m {
+            keys_b.push((0, r, 0));
+            keys_b.push((0, r, 1));
+        }
+        let init_b = vec![None; keys_b.len()];
+        let plan_b = Plan::build(&wb_shared, &keys_b, &init_b, 4, None);
+        assert!(
+            plan_b.is_some(),
+            "shared identical large range must reuse single virtual node without false abort"
+        );
+        recalc_all_force(&mut wb_shared);
+        let expected_sum = (m as f64) * ((m + 1) as f64) / 2.0;
+        assert_eq!(wb_shared.sheet(0).value(0, 1), Value::Number(expected_sum));
+        assert_eq!(
+            wb_shared.sheet(0).value(m - 1, 1),
+            Value::Number(expected_sum + (m - 1) as f64)
+        );
     }
 }

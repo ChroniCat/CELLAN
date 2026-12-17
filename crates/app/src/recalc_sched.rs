@@ -2180,8 +2180,22 @@ pub(crate) fn jump_precedents_or_dependents(
 ) {
     let rects = host.sel_rects();
     if !precedents {
-        let need_build = !host.ctx_mut().calc.deps_built;
+        let (need_build, bg_running, is_large) = {
+            let ctx = host.ctx_mut();
+            let bg = ctx.calc.bg_deps_rx.is_some()
+                || ctx.calc.bg_recalc_rx.is_some()
+                || (ctx.tasks.open_rx.is_some() && !ctx.joined_doc && !ctx.in_snapshot);
+            let total_cells: usize = ctx.wb.sheets.iter().map(|s| s.len()).sum();
+            (!ctx.calc.deps_built, bg, total_cells > 1_200)
+        };
         if need_build {
+            if bg_running || is_large {
+                if !bg_running {
+                    ensure_deps_ready_or_bg(host);
+                }
+                *host.ctx_mut().status = "正在后台构建公式依赖索引，请稍后再试".into();
+                return;
+            }
             let built: Arc<Deps> = Deps::build(host.ctx_mut().wb).into();
             set_deps(host, built);
             host.ctx_mut().calc.deps_built = true;
@@ -2468,35 +2482,61 @@ pub(crate) fn trace_precedents(host: &mut impl RecalcSchedHost) {
 /// 追踪从属单元格：找出本表及其他工作表中哪些公式引用了选区，画「本格 → 它们」的箭头（含跨表虚线图标）
 pub(crate) fn trace_dependents(host: &mut impl RecalcSchedHost) {
     let (r1, c1, r2, c2) = host.sel_rect();
+    let use_deps = if host.ctx_mut().calc.deps_built {
+        flush_pending_dep_updates(host)
+    } else {
+        false
+    };
     let ctx = host.ctx_mut();
+    let cur_si = ctx.sheet_idx;
     let mut arrows: Vec<((u32, u32, u32, u32), (u32, u32))> = Vec::new();
     let mut cross_targets: Vec<(usize, u32, u32, u32, u32)> = Vec::new();
-    for si in 0..ctx.wb.sheets.len() {
-        let keys: Vec<(u32, u32, String)> = ctx
-            .wb
-            .sheet(si)
-            .formula_cells()
-            .filter_map(|(k, view)| {
-                view.formula_ref()
-                    .map(|f| (k.row, k.col, f.as_cow().into_owned()))
-            })
-            .collect();
-        for (r, c, f) in keys {
-            let refs = sheetcore::formula::deps::refs_of(ctx.wb, si, &f);
-            let hit = refs.iter().any(|x| {
-                x.sheet == ctx.sheet_idx
-                    && x.r1 <= r2 as i64
-                    && x.r2 >= r1 as i64
-                    && x.c1 <= c2 as i64
-                    && x.c2 >= c1 as i64
-            });
-            if hit {
-                if si == ctx.sheet_idx {
-                    if arrows.len() < 64 {
-                        arrows.push(((r1, c1, r2, c2), (r, c)));
+    if use_deps {
+        let (local_deps, cross_deps) =
+            ctx.calc
+                .deps
+                .direct_dependents_of_rect(cur_si, r1, c1, r2, c2, 64, 64);
+        for (r, c) in local_deps {
+            arrows.push(((r1, c1, r2, c2), (r, c)));
+        }
+        for (si, r, c) in cross_deps {
+            cross_targets.push((si, r, c, r, c));
+        }
+    } else {
+        for si in 0..ctx.wb.sheets.len() {
+            if arrows.len() >= 64 && cross_targets.len() >= 64 {
+                break;
+            }
+            if (si == cur_si && arrows.len() >= 64)
+                || (si != cur_si && cross_targets.len() >= 64)
+            {
+                continue;
+            }
+            for (k, view) in ctx.wb.sheet(si).formula_cells() {
+                let Some(f_ref) = view.formula_ref() else {
+                    continue;
+                };
+                let f_cow = f_ref.as_cow();
+                let refs = sheetcore::formula::deps::refs_of(ctx.wb, si, f_cow.as_ref());
+                let hit = refs.iter().any(|x| {
+                    x.sheet == cur_si
+                        && x.r1 <= r2 as i64
+                        && x.r2 >= r1 as i64
+                        && x.c1 <= c2 as i64
+                        && x.c2 >= c1 as i64
+                });
+                if hit {
+                    if si == cur_si {
+                        arrows.push(((r1, c1, r2, c2), (k.row, k.col)));
+                        if arrows.len() >= 64 {
+                            break;
+                        }
+                    } else {
+                        cross_targets.push((si, k.row, k.col, k.row, k.col));
+                        if cross_targets.len() >= 64 {
+                            break;
+                        }
                     }
-                } else if cross_targets.len() < 64 {
-                    cross_targets.push((si, r, c, r, c));
                 }
             }
         }
@@ -4295,6 +4335,72 @@ mod tests {
                 .deps
                 .edit_closure(&[(0, new_count - 1, 0)])
                 .contains(&(0, new_count - 1, 2))
+        );
+    }
+
+    #[test]
+    fn pf_track2_trace_dependents_uses_deps_caps_and_jump_skips_sync_build_when_bg_running() {
+        let mut host = MockRecalcHost::new();
+        host.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+        host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        // 90 local dependents on Sheet1 + 90 cross-sheet dependents on Sheet2
+        for r in 1..=90u32 {
+            host.wb.sheet_mut(0).set(
+                r,
+                1,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=A1+1".into()),
+                },
+            );
+            host.wb.sheet_mut(1).set(
+                r,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=Sheet1!A1*2".into()),
+                },
+            );
+        }
+        host.sheet_idx = 0;
+        host.sel = (0, 0);
+        host.sel_end = (0, 0);
+
+        // Part A: With `deps_built = true`, `trace_dependents` queries `Deps::direct_dependents_of_rect`
+        // directly and caps at 64 local + 64 cross-sheet arrows.
+        let built: Arc<Deps> = Deps::build(&host.wb).into();
+        set_deps(&mut host, built);
+        host.calc.deps_built = true;
+        trace_dependents(&mut host);
+        let local_arrows = host.analysis.trace_arrows.len();
+        let cross_arrows: usize = host.analysis.cross_sheet_traces.iter().map(|(_, v)| v.len()).sum();
+        assert_eq!(local_arrows, 64, "local dependent arrows must cap at 64 via Deps fast path");
+        assert_eq!(cross_arrows, 64, "cross-sheet dependent arrows must cap at 64 via Deps fast path");
+
+        // Part B: With `deps_built = false`, streaming fallback also caps at 64 + 64 without Vec<String> clone.
+        host.calc.deps_built = false;
+        host.analysis.trace_arrows.clear();
+        host.analysis.cross_sheet_traces.clear();
+        trace_dependents(&mut host);
+        let local_fb = host.analysis.trace_arrows.len();
+        let cross_fb: usize = host.analysis.cross_sheet_traces.iter().map(|(_, v)| v.len()).sum();
+        assert_eq!(local_fb, 64, "streaming fallback must cap local arrows at 64");
+        assert_eq!(cross_fb, 64, "streaming fallback must cap cross-sheet arrows at 64");
+
+        // Part C: `jump_precedents_or_dependents` must NOT run synchronous `Deps::build` on UI thread
+        // when a background dependency build (`bg_deps_rx`) is already in flight.
+        let (_tx, rx) = std::sync::mpsc::channel();
+        host.calc.bg_deps_rx = Some(DependencyBuild::new(rx, Arc::default()));
+        host.calc.deps_built = false;
+        host.status.clear();
+        jump_precedents_or_dependents(&mut host, false, false);
+        assert!(
+            !host.calc.deps_built,
+            "jump_precedents_or_dependents must not run sync Deps::build while bg_deps_rx is active"
+        );
+        assert!(
+            !host.status.is_empty(),
+            "jump_precedents_or_dependents should inform user that background index is building"
         );
     }
 }

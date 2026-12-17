@@ -108,32 +108,60 @@ fn validation_len(n: usize, m: usize) -> usize {
     if n <= 10 { 0 } else { (2 * n / 5).min(10.max(2 * m).max(n.div_ceil(5))) }
 }
 
-fn search_cost(initial: &State, series: &[f64], cut: usize, rates: Rates) -> f64 {
+fn search_cost(
+    initial: &State,
+    series: &[f64],
+    cut: usize,
+    rates: Rates,
+    check_abort: &mut dyn FnMut() -> bool,
+) -> Option<f64> {
     let mut state = initial.clone();
     let mut cost = 0.0;
     for (i, &y) in series[..cut].iter().enumerate() {
+        if (i & 1023) == 1023 && check_abort() {
+            return None;
+        }
         cost += state.observe(i, y, rates).powi(2);
     }
     for (j, &y) in series[cut..].iter().enumerate() {
+        if (j & 1023) == 1023 && check_abort() {
+            return None;
+        }
         cost += (y - state.forecast(cut + j, j + 1)).powi(2);
     }
-    cost
+    Some(cost)
 }
 
+#[allow(dead_code)]
 pub(super) fn ets_fit(values: &[f64], m: usize) -> Result<EtsFit, ErrKind> {
+    ets_fit_cancellable(values, m, &mut || false)
+}
+
+pub(super) fn ets_fit_cancellable(
+    values: &[f64],
+    m: usize,
+    check_abort: &mut dyn FnMut() -> bool,
+) -> Result<EtsFit, ErrKind> {
     let n = values.len();
     if n < 2 { return Err(ErrKind::Num); }
+    if check_abort() {
+        return Err(ErrKind::Value);
+    }
     let extended = history(values, m);
     let initial = initial_state(&extended, m);
     let cut = extended.len() - validation_len(extended.len(), m);
     let mut best = if m == 1 { (0.9, 0.001, f64::EPSILON) } else { (0.751, 0.001, 0.001) };
-    let mut cost = search_cost(&initial, &extended, cut, best);
+    let mut cost = search_cost(&initial, &extended, cut, best, check_abort).ok_or(ErrKind::Value)?;
     if n == 3 && cost > 0.0 {
         // The lone curvature cannot identify two separate smoothing rates.
         best = (0.1, 0.099, f64::EPSILON);
     } else if cost > 0.0 {
         for &rates in if m == 1 { HOLT } else { SEASONAL } {
-            let next = search_cost(&initial, &extended, cut, rates);
+            if check_abort() {
+                return Err(ErrKind::Value);
+            }
+            let next = search_cost(&initial, &extended, cut, rates, check_abort)
+                .ok_or(ErrKind::Value)?;
             if next < cost { cost = next; best = rates; }
         }
     }
@@ -150,6 +178,9 @@ pub(super) fn ets_fit(values: &[f64], m: usize) -> Result<EtsFit, ErrKind> {
     let trend_start = if n <= 10 { 1 } else { n / 2 + 1 };
     let (mut trend_mean, mut trend_m2) = (0.0, 0.0);
     for (i, &y) in values.iter().enumerate() {
+        if (i & 2047) == 2047 && check_abort() {
+            return Err(ErrKind::Value);
+        }
         let prediction = state.forecast(i, 1);
         let error = state.observe(i, y, best);
         if i >= trend_start {

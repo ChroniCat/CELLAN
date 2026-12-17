@@ -2140,6 +2140,7 @@ fn wildcard_unicode_ci(text: &str, pat: &str) -> bool {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn match_criteria(v: &FValue, crit: &str) -> bool {
     Crit::parse(crit).matches(v)
 }

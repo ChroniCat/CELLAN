@@ -18,7 +18,7 @@ pub(crate) mod lookup_cache;
 mod conditional_index;
 mod criteria_ranges;
 mod func_id;
-mod fxhash;
+pub(crate) mod fxhash;
 pub(crate) mod pool;
 
 /// Initialize the persistent calculation workers before a latency-sensitive frame.
@@ -2002,6 +2002,8 @@ impl ExprColTerm {
 
 type ExprLookupKey = Vec<ExprColTerm>;
 type CompositeLookupKey = Vec<RangeKey>;
+pub(super) type ExtCondRangeKey = (usize, usize, u32, u32, u32, u32);
+pub(super) type ExtCriteriaCacheKey = (u8, Vec<ExtCondRangeKey>, Vec<String>);
 
 #[derive(Clone, Debug)]
 struct StaticNameRange {
@@ -2025,6 +2027,12 @@ struct SharedCacheShard {
     composite_lookups: FxHashMap<CompositeLookupKey, lookup_cache::CompositeIndex>,
     grouped: FxHashMap<(Option<RangeKey>, Vec<RangeKey>, Vec<bool>), std::sync::Arc<functions::BuiltGroups>>,
     ordered: FxHashMap<(Option<RangeKey>, RangeKey, bool), std::sync::Arc<conditional_index::BuiltOrdered>>,
+    grouped_ordered: FxHashMap<GroupedOrderedKey, std::sync::Arc<conditional_index::BuiltGroupedOrdered>>,
+    sumproduct_groups: FxHashMap<
+        array_prefix::SumProductIndexKey,
+        Option<std::sync::Arc<array_prefix::SumProductGroupIndex>>,
+    >,
+    ets_models: FxHashMap<EtsCacheKey, std::sync::Arc<extra::CachedEtsModel>>,
     cond_cols: FxHashMap<RangeKey, conditional_index::ColumnIndex>,
     /// Pass-local cache of resolved `SharedCondColumn`s (including transient dirty/full-recalc overlays
     /// AND negative `None` for structurally ineligible columns) so concurrent workers build each column ONCE.
@@ -2041,11 +2049,38 @@ struct SharedCacheShard {
     ext_lookups: FxHashMap<(usize, usize, i64, i64, i64, i64, bool), lookup_cache::Index>,
     ext_ranges: FxHashMap<(usize, usize, u32, u32, u32, u32), std::sync::Arc<Vec<FValue>>>,
     ext_range_vals: usize,
+    ext_cond_cols: FxHashMap<ExtCondRangeKey, std::sync::Arc<lookup_cache::SharedCondColumn>>,
+    ext_grouped: FxHashMap<
+        (Option<ExtCondRangeKey>, Vec<ExtCondRangeKey>, Vec<bool>),
+        std::sync::Arc<functions::BuiltGroups>,
+    >,
+    ext_ordered: FxHashMap<
+        (Option<ExtCondRangeKey>, ExtCondRangeKey, bool),
+        std::sync::Arc<conditional_index::BuiltOrdered>,
+    >,
+    ext_grouped_ordered: FxHashMap<
+        ExtGroupedOrderedKey,
+        std::sync::Arc<conditional_index::BuiltGroupedOrdered>,
+    >,
+    ext_criteria: FxHashMap<ExtCriteriaCacheKey, FValue>,
 }
+
+type GroupedOrderedKey = (Option<RangeKey>, Vec<RangeKey>, Vec<bool>, RangeKey);
+pub(super) type ExtGroupedOrderedKey = (
+    Option<ExtCondRangeKey>,
+    Vec<ExtCondRangeKey>,
+    Vec<bool>,
+    ExtCondRangeKey,
+);
+type EtsCacheKey = (RangeKey, Option<RangeKey>, u64, u64, u64);
 
 pub(crate) struct SharedCalcCaches {
     shards: [std::sync::RwLock<SharedCacheShard>; SHARED_SHARDS],
     ext_bounds: std::sync::RwLock<FxHashMap<(usize, usize), (u32, u32)>>,
+    /// Optional set of `(sheet, col)` pairs whose values vary per scenario (e.g. What-If Data Table
+    /// input/dependent columns). Ranges intersecting these columns are never stored in shared caches
+    /// so parallel scenario workers can safely share all unaffected workbook columns.
+    exclude_cols: Option<(FxHashSet<usize>, FxHashSet<(usize, u32)>)>,
     /// Sharded single-flight locks so different columns/groups build in parallel while workers
     /// requesting the same key never duplicate O(N) overlay/group/ordered builds.
     cond_build_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
@@ -2071,6 +2106,7 @@ impl Default for SharedCalcCaches {
         Self {
             shards: std::array::from_fn(|_| std::sync::RwLock::new(SharedCacheShard::default())),
             ext_bounds: std::sync::RwLock::new(FxHashMap::default()),
+            exclude_cols: None,
             cond_build_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
             grouped_build_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
             ordered_cond_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
@@ -2087,6 +2123,43 @@ impl Default for SharedCalcCaches {
 }
 
 impl SharedCalcCaches {
+    fn with_excluded_cells(cells: impl IntoIterator<Item = deps::CellKey>) -> Self {
+        let mut sheets = FxHashSet::default();
+        let mut cols = FxHashSet::default();
+        for (si, _, c) in cells {
+            sheets.insert(si);
+            cols.insert((si, c));
+        }
+        Self {
+            exclude_cols: (!cols.is_empty()).then_some((sheets, cols)),
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn is_excluded_sheet(&self, si: usize) -> bool {
+        self.exclude_cols
+            .as_ref()
+            .is_some_and(|(sheets, _)| sheets.contains(&si))
+    }
+
+    #[inline]
+    fn is_excluded_range(&self, rk: &RangeKey) -> bool {
+        let Some((sheets, cols)) = self.exclude_cols.as_ref() else {
+            return false;
+        };
+        let (si, _, c1, _, c2) = *rk;
+        if !sheets.contains(&si) {
+            return false;
+        }
+        if c1 == c2 {
+            c1 >= 0 && cols.contains(&(si, c1 as u32))
+        } else {
+            cols.iter()
+                .any(|&(ds, dc)| ds == si && (dc as i64) >= c1 && (dc as i64) <= c2)
+        }
+    }
+
     #[inline]
     fn shard_idx<T: std::hash::Hash>(key: &T) -> usize {
         (fxhash::fx_hash_one(key) as usize) & (SHARED_SHARDS - 1)
@@ -2130,6 +2203,9 @@ impl SharedCalcCaches {
         rk: RangeKey,
         col: Option<std::sync::Arc<lookup_cache::SharedCondColumn>>,
     ) {
+        if self.is_excluded_range(&rk) {
+            return;
+        }
         if let Ok(mut g) = self.shard_of(&rk).write() {
             if g.shared_cond_cols.len() >= 128 && !g.shared_cond_cols.contains_key(&rk) {
                 g.shared_cond_cols.clear();
@@ -2143,6 +2219,9 @@ impl SharedCalcCaches {
     }
 
     fn put_sorted_nums(&self, rk: RangeKey, nums: Option<std::sync::Arc<Vec<f64>>>) {
+        if self.is_excluded_range(&rk) {
+            return;
+        }
         if let Ok(mut g) = self.shard_of(&rk).write() {
             if g.sorted_nums.len() >= 64 && !g.sorted_nums.contains_key(&rk) {
                 g.sorted_nums.clear();
@@ -2156,6 +2235,9 @@ impl SharedCalcCaches {
     }
 
     fn put_summary_col(&self, key: (usize, u32), rows: std::sync::Arc<Vec<u32>>) {
+        if self.is_excluded_sheet(key.0) {
+            return;
+        }
         if let Ok(mut g) = self.shard_of(&key).write() {
             if g.summary_cols.len() >= 256 && !g.summary_cols.contains_key(&key) {
                 g.summary_cols.clear();
@@ -2174,6 +2256,9 @@ impl SharedCalcCaches {
     }
 
     fn put_summary_spill_rects(&self, si: usize, rects: std::sync::Arc<Vec<(u32, u32, u32, u32)>>) {
+        if self.is_excluded_sheet(si) {
+            return;
+        }
         if let Ok(mut g) = self.shard_of(&si).write() {
             g.summary_spill_rects.entry(si).or_insert(rects);
         }
@@ -2184,6 +2269,9 @@ impl SharedCalcCaches {
     }
 
     fn put_range(&self, key: RangeKey, vals: &std::sync::Arc<Vec<FValue>>) {
+        if self.is_excluded_range(&key) {
+            return;
+        }
         const SHARD_VAL_CAP: usize = 1_048_576;
         if vals.len() > SHARD_VAL_CAP {
             return;
@@ -2206,6 +2294,9 @@ impl SharedCalcCaches {
     }
 
     fn put_lookup(&self, key: (RangeKey, bool), ix: &lookup_cache::Index) {
+        if self.is_excluded_range(&key.0) {
+            return;
+        }
         if let Ok(mut g) = self.shard_of(&key).write() {
             if g.lookups.len() >= 256 {
                 g.lookups.clear();
@@ -2226,6 +2317,9 @@ impl SharedCalcCaches {
         key: (RangeKey, usize, functions::LookupKind),
         pos: lookup_cache::ApproxPosResult,
     ) {
+        if self.is_excluded_range(&key.0) {
+            return;
+        }
         if let Ok(mut g) = self.shard_of(&key).write() {
             if g.approx.len() >= 256 {
                 g.approx.clear();
@@ -2246,6 +2340,9 @@ impl SharedCalcCaches {
         key: (RangeKey, usize),
         sorted: lookup_cache::XLookupSortedIndex,
     ) {
+        if self.is_excluded_range(&key.0) {
+            return;
+        }
         if let Ok(mut g) = self.shard_of(&key).write() {
             if g.xlookup_sorted.len() >= 128 {
                 g.xlookup_sorted.clear();
@@ -2259,6 +2356,9 @@ impl SharedCalcCaches {
     }
 
     fn put_wildcard_hit(&self, key: (RangeKey, bool, String), hit: Option<usize>) {
+        if self.is_excluded_range(&key.0) {
+            return;
+        }
         if let Ok(mut g) = self.shard_of(&key).write() {
             if g.wildcard_hits.len() >= 512 {
                 g.wildcard_hits.clear();
@@ -2272,6 +2372,14 @@ impl SharedCalcCaches {
     }
 
     fn put_expr_lookup(&self, key: ExprLookupKey, ix: &lookup_cache::Index) {
+        if self.exclude_cols.is_some()
+            && key.iter().any(|t| match t {
+                ExprColTerm::Col(rk) | ExprColTerm::Transformed(_, rk) => self.is_excluded_range(rk),
+                ExprColTerm::Lit(_) => false,
+            })
+        {
+            return;
+        }
         if let Ok(mut g) = self.shard_of(&key).write() {
             if g.expr_lookups.len() >= 64 {
                 g.expr_lookups.clear();
@@ -2297,6 +2405,9 @@ impl SharedCalcCaches {
         key: CompositeLookupKey,
         ix: &lookup_cache::CompositeIndex,
     ) {
+        if self.exclude_cols.is_some() && key.iter().any(|rk| self.is_excluded_range(rk)) {
+            return;
+        }
         if let Ok(mut g) = self.shard_of(&key).write() {
             if g.composite_lookups.len() >= 64 {
                 g.composite_lookups.clear();
@@ -2325,6 +2436,12 @@ impl SharedCalcCaches {
         numeric: Vec<bool>,
         built: std::sync::Arc<functions::BuiltGroups>,
     ) {
+        if self.exclude_cols.is_some()
+            && (val_range.as_ref().is_some_and(|r| self.is_excluded_range(r))
+                || cond_ranges.iter().any(|r| self.is_excluded_range(r)))
+        {
+            return;
+        }
         let shard = self.shard_of(&(val_range, cond_ranges.as_slice()));
         if let Ok(mut g) = shard.write() {
             if g.grouped.len() >= 64 {
@@ -2351,6 +2468,12 @@ impl SharedCalcCaches {
         need_minmax: bool,
         built: std::sync::Arc<conditional_index::BuiltOrdered>,
     ) {
+        if self.exclude_cols.is_some()
+            && (val_range.as_ref().is_some_and(|r| self.is_excluded_range(r))
+                || self.is_excluded_range(&cond_range))
+        {
+            return;
+        }
         let k = (val_range, cond_range, need_minmax);
         if let Ok(mut g) = self.shard_of(&k).write() {
             if g.ordered.len() >= 64 {
@@ -2360,12 +2483,88 @@ impl SharedCalcCaches {
         }
     }
 
+    fn get_grouped_ordered(
+        &self,
+        key: &GroupedOrderedKey,
+    ) -> Option<std::sync::Arc<conditional_index::BuiltGroupedOrdered>> {
+        self.shard_of(key).read().ok()?.grouped_ordered.get(key).cloned()
+    }
+
+    fn put_grouped_ordered(
+        &self,
+        key: GroupedOrderedKey,
+        built: std::sync::Arc<conditional_index::BuiltGroupedOrdered>,
+    ) {
+        if self.exclude_cols.is_some()
+            && (key.0.as_ref().is_some_and(|r| self.is_excluded_range(r))
+                || key.1.iter().any(|r| self.is_excluded_range(r))
+                || self.is_excluded_range(&key.3))
+        {
+            return;
+        }
+        if let Ok(mut g) = self.shard_of(&key).write() {
+            if g.grouped_ordered.len() >= 32 {
+                g.grouped_ordered.clear();
+            }
+            g.grouped_ordered.entry(key).or_insert(built);
+        }
+    }
+
+    fn get_sumproduct_group(
+        &self,
+        key: &array_prefix::SumProductIndexKey,
+    ) -> Option<Option<std::sync::Arc<array_prefix::SumProductGroupIndex>>> {
+        self.shard_of(key).read().ok()?.sumproduct_groups.get(key).cloned()
+    }
+
+    fn put_sumproduct_group(
+        &self,
+        key: array_prefix::SumProductIndexKey,
+        built: Option<std::sync::Arc<array_prefix::SumProductGroupIndex>>,
+    ) {
+        if self.exclude_cols.is_some()
+            && (key.0.iter().any(|r| self.is_excluded_range(r))
+                || key.1.as_ref().is_some_and(|r| self.is_excluded_range(r))
+                || key.2.iter().any(|(r, _)| self.is_excluded_range(r)))
+        {
+            return;
+        }
+        if let Ok(mut g) = self.shard_of(&key).write() {
+            if g.sumproduct_groups.len() >= 32 {
+                g.sumproduct_groups.clear();
+            }
+            g.sumproduct_groups.entry(key).or_insert(built);
+        }
+    }
+
+    fn get_ets_model(&self, key: &EtsCacheKey) -> Option<std::sync::Arc<extra::CachedEtsModel>> {
+        self.shard_of(key).read().ok()?.ets_models.get(key).cloned()
+    }
+
+    fn put_ets_model(&self, key: EtsCacheKey, model: std::sync::Arc<extra::CachedEtsModel>) {
+        if self.exclude_cols.is_some()
+            && (self.is_excluded_range(&key.0)
+                || key.1.as_ref().is_some_and(|r| self.is_excluded_range(r)))
+        {
+            return;
+        }
+        if let Ok(mut g) = self.shard_of(&key).write() {
+            if g.ets_models.len() >= 64 && !g.ets_models.contains_key(&key) {
+                g.ets_models.clear();
+            }
+            g.ets_models.insert(key, model);
+        }
+    }
+
     fn get_cond_col(&self, rk: RangeKey) -> Option<conditional_index::ColumnIndex> {
         self.shard_of(&rk).read().ok()?.cond_cols.get(&rk).cloned()
     }
 
     fn put_cond_col(&self, col: &conditional_index::ColumnIndex) {
         let rk = col.range;
+        if self.is_excluded_range(&rk) {
+            return;
+        }
         if let Ok(mut g) = self.shard_of(&rk).write() {
             if let Some(existing) = g.cond_cols.get_mut(&rk) {
                 if existing.shared_col.is_none() && col.shared_col.is_some() {
@@ -2393,6 +2592,9 @@ impl SharedCalcCaches {
     }
 
     fn put_criteria(&self, key: CriteriaKey, val: FValue) {
+        if self.exclude_cols.is_some() && key.ranges.iter().any(|r| self.is_excluded_range(r)) {
+            return;
+        }
         let shard = self.shard_of(&key);
         if let Ok(mut g) = shard.write() {
             if g.criteria.len() >= 2048 {
@@ -2461,6 +2663,116 @@ impl SharedCalcCaches {
         }
     }
 
+    fn get_ext_cond_col(
+        &self,
+        key: &ExtCondRangeKey,
+    ) -> Option<std::sync::Arc<lookup_cache::SharedCondColumn>> {
+        self.shard_of(key).read().ok()?.ext_cond_cols.get(key).cloned()
+    }
+
+    fn put_ext_cond_col(
+        &self,
+        key: ExtCondRangeKey,
+        col: std::sync::Arc<lookup_cache::SharedCondColumn>,
+    ) {
+        if let Ok(mut g) = self.shard_of(&key).write() {
+            if g.ext_cond_cols.len() >= 128 && !g.ext_cond_cols.contains_key(&key) {
+                g.ext_cond_cols.clear();
+            }
+            g.ext_cond_cols.entry(key).or_insert(col);
+        }
+    }
+
+    fn get_ext_grouped(
+        &self,
+        val: Option<ExtCondRangeKey>,
+        conds: &[ExtCondRangeKey],
+        numeric: &[bool],
+    ) -> Option<std::sync::Arc<functions::BuiltGroups>> {
+        let k = (val, conds.to_vec(), numeric.to_vec());
+        self.shard_of(&k).read().ok()?.ext_grouped.get(&k).cloned()
+    }
+
+    fn put_ext_grouped(
+        &self,
+        val: Option<ExtCondRangeKey>,
+        conds: Vec<ExtCondRangeKey>,
+        numeric: Vec<bool>,
+        built: std::sync::Arc<functions::BuiltGroups>,
+    ) {
+        let k = (val, conds, numeric);
+        if let Ok(mut g) = self.shard_of(&k).write() {
+            if g.ext_grouped.len() >= 32 {
+                g.ext_grouped.clear();
+            }
+            g.ext_grouped.entry(k).or_insert(built);
+        }
+    }
+
+    fn get_ext_ordered(
+        &self,
+        val: Option<ExtCondRangeKey>,
+        cond: ExtCondRangeKey,
+        need_minmax: bool,
+    ) -> Option<std::sync::Arc<conditional_index::BuiltOrdered>> {
+        let k = (val, cond, need_minmax);
+        self.shard_of(&k).read().ok()?.ext_ordered.get(&k).cloned()
+    }
+
+    fn put_ext_ordered(
+        &self,
+        val: Option<ExtCondRangeKey>,
+        cond: ExtCondRangeKey,
+        need_minmax: bool,
+        built: std::sync::Arc<conditional_index::BuiltOrdered>,
+    ) {
+        let k = (val, cond, need_minmax);
+        if let Ok(mut g) = self.shard_of(&k).write() {
+            if g.ext_ordered.len() >= 32 {
+                g.ext_ordered.clear();
+            }
+            g.ext_ordered.entry(k).or_insert(built);
+        }
+    }
+
+    fn get_ext_grouped_ordered(
+        &self,
+        key: &ExtGroupedOrderedKey,
+    ) -> Option<std::sync::Arc<conditional_index::BuiltGroupedOrdered>> {
+        self.shard_of(key)
+            .read()
+            .ok()?
+            .ext_grouped_ordered
+            .get(key)
+            .cloned()
+    }
+
+    fn put_ext_grouped_ordered(
+        &self,
+        key: ExtGroupedOrderedKey,
+        built: std::sync::Arc<conditional_index::BuiltGroupedOrdered>,
+    ) {
+        if let Ok(mut g) = self.shard_of(&key).write() {
+            if g.ext_grouped_ordered.len() >= 32 {
+                g.ext_grouped_ordered.clear();
+            }
+            g.ext_grouped_ordered.entry(key).or_insert(built);
+        }
+    }
+
+    fn get_ext_criteria(&self, key: &ExtCriteriaCacheKey) -> Option<FValue> {
+        self.shard_of(key).read().ok()?.ext_criteria.get(key).cloned()
+    }
+
+    fn put_ext_criteria(&self, key: ExtCriteriaCacheKey, val: FValue) {
+        if let Ok(mut g) = self.shard_of(&key).write() {
+            if g.ext_criteria.len() >= 2048 {
+                g.ext_criteria.clear();
+            }
+            g.ext_criteria.insert(key, val);
+        }
+    }
+
     /// Invalidate only entries intersecting columns modified by `cells`, allowing multi-hop
     /// dirty recalc and local convergence loops to reuse all unmodified cached columns.
     fn invalidate_cells(&self, cells: &[deps::CellKey]) {
@@ -2512,6 +2824,19 @@ impl SharedCalcCaches {
                 });
                 g.ordered.retain(|(vr, cr, _), _| {
                     !vr.as_ref().is_some_and(&touches_range) && !touches_range(cr)
+                });
+                g.grouped_ordered.retain(|(vr, crs, _, or), _| {
+                    !vr.as_ref().is_some_and(&touches_range)
+                        && !crs.iter().any(&touches_range)
+                        && !touches_range(or)
+                });
+                g.sumproduct_groups.retain(|(eqs, ord, vals), _| {
+                    !eqs.iter().any(&touches_range)
+                        && !ord.as_ref().is_some_and(&touches_range)
+                        && !vals.iter().any(|(rk, _)| touches_range(rk))
+                });
+                g.ets_models.retain(|(vrk, trk, _, _, _), _| {
+                    !touches_range(vrk) && !trk.as_ref().is_some_and(&touches_range)
                 });
                 g.criteria.clear();
             }
@@ -2944,6 +3269,8 @@ pub struct Calc<'a> {
     ext_bounds: FxHashMap<(usize, usize), (u32, u32)>,
     ext_range_cache: FxHashMap<(usize, usize, u32, u32, u32, u32), std::sync::Arc<Vec<FValue>>>,
     ext_lookup_index: FxHashMap<(usize, usize, i64, i64, i64, i64, bool), lookup_cache::Index>,
+    ext_cond_col_cache: FxHashMap<ExtCondRangeKey, std::sync::Arc<lookup_cache::SharedCondColumn>>,
+    ext_criteria_cache: FxHashMap<ExtCriteriaCacheKey, FValue>,
     /// 递归深度：整列引用会把循环引用放大成深递归，超过就返回错误而不是爆栈
     depth: usize,
     approx_positions: FxHashMap<(RangeKey, usize, functions::LookupKind), lookup_cache::ApproxPosResult>,
@@ -2960,7 +3287,7 @@ pub struct Calc<'a> {
     pub(super) cancel: Option<&'a std::sync::atomic::AtomicBool>,
     pub(super) deadline: Option<std::time::Instant>,
     pub(super) aborted: bool,
-    pub(super) deps_watch: Option<&'a self::deps::Deps>,
+    pub(super) deps_watch: Option<self::deps::DynamicWatchTarget<'a>>,
     /// 区域物化实际读取的单元格数（测试/诊断用）
     pub range_reads: usize,
     /// 区域聚合结果缓存
@@ -2994,6 +3321,8 @@ pub struct Calc<'a> {
     expanding_sumif_floats: usize,
     /// Per-recalc cached pivot source column scans for `GETPIVOTDATA`.
     pivot_src_col_scans: FxHashMap<(usize, u32, u32, u32), grouped::PivotSrcColScan>,
+    /// Per-Calc cache of fitted ETS models (`FORECAST.ETS*`), backed by `SharedCalcCaches::ets_models`.
+    ets_cache: FxHashMap<EtsCacheKey, std::sync::Arc<extra::CachedEtsModel>>,
     pub agg_hits: u64,
     pub agg_miss: u64,
 }
@@ -3491,6 +3820,8 @@ impl<'a> Calc<'a> {
             ext_bounds: FxHashMap::default(),
             ext_range_cache: FxHashMap::default(),
             ext_lookup_index: FxHashMap::default(),
+            ext_cond_col_cache: FxHashMap::default(),
+            ext_criteria_cache: FxHashMap::default(),
             lookup_index: FxHashMap::default(),
             expr_lookup_index: FxHashMap::default(),
             composite_lookup_index: FxHashMap::default(),
@@ -3535,6 +3866,7 @@ impl<'a> Calc<'a> {
             expanding_sumif_prefixes: FxHashMap::default(),
             expanding_sumif_floats: 0,
             pivot_src_col_scans: FxHashMap::default(),
+            ets_cache: FxHashMap::default(),
             agg_hits: 0,
             agg_miss: 0,
             cur_sheet: 0,
@@ -3757,17 +4089,7 @@ impl<'a> Calc<'a> {
             }
             return b;
         }
-        let mut max_r = 0u32;
-        let mut max_c = 0u32;
-        for &(_, r, c) in link
-            .cache
-            .range((slot, 0, 0)..=(slot, u32::MAX, u32::MAX))
-            .map(|(k, _)| k)
-        {
-            max_r = max_r.max(r);
-            max_c = max_c.max(c);
-        }
-        let b = (max_r, max_c);
+        let b = link.cache.col_index().bounds(slot);
         self.ext_bounds.insert((li, slot), b);
         if let Some(sh) = self.wb.sheets.first() {
             sh.shared_lookup.put_ext_bounds(&link.cache.0, slot, b);
@@ -7996,6 +8318,8 @@ impl<'a> Calc<'a> {
                 let multi_floor = self.collect_full_axis_bounds(nodes, si);
                 let out = if let Some(v) = self.try_sparse_sumproduct(nodes, si) {
                     v
+                } else if let Some(v) = self.try_indexed_sumproduct(nodes, si) {
+                    v
                 } else if nodes.len() >= 2
                     && {
                         if let Some((fr, fc)) = multi_floor {
@@ -8225,6 +8549,11 @@ impl<'a> Calc<'a> {
                             return self.call_generic_id(id, name.as_str(), nodes, si);
                         }
                         if rr.is_ext() {
+                            if matches!(id, FuncId::SumIf | FuncId::CountIf)
+                                && let Some(v) = self.try_eval_ext_if(id, name.as_str(), nodes, si)
+                            {
+                                return v;
+                            }
                             return self.call_generic_id(id, name.as_str(), nodes, si);
                         }
                         let si2 = match self.sheet_index(rr.sheet.as_deref(), si) {
@@ -8675,6 +9004,18 @@ impl<'a> Calc<'a> {
             && let Some(db_res) = self.try_eval_db_with_formula_criteria(name.as_str(), nodes, si)
         {
             return db_res;
+        }
+        if bound.is_none()
+            && matches!(
+                name.as_str(),
+                "FORECAST.ETS"
+                    | "FORECAST.ETS.CONFINT"
+                    | "FORECAST.ETS.SEASONALITY"
+                    | "FORECAST.ETS.STAT"
+            )
+            && let Some(ets_res) = self.try_eval_ets_cached(name.as_str(), nodes, si)
+        {
+            return ets_res;
         }
         let mut args = self.function_args_named(id, name.as_str(), nodes, si);
         if self.requested.is_some() { return FValue::Error(ErrKind::Ref); }
@@ -14701,6 +15042,43 @@ impl<'a> Calc<'a> {
             }
         }
 
+        // 4. Wildcard text equality (`"pfx*"`, `"*mid*"`) via sorted unique texts (prefix binary search + literal prefilter)
+        if let conditional_index::CondCritKind::Text {
+            op: "=",
+            lower,
+            wild: true,
+        } = &crit.kind
+        {
+            if !cond_sc.has_non_num && !cond_sc.has_coerced_non_strict {
+                return Some(FValue::number(0.0));
+            }
+            if let Some(sorted) = cond_sc.sorted_lower_texts() {
+                let (prefix, best_sub) = conditional_index::extract_wildcard_anchors(lower);
+                let slice = if !prefix.is_empty() {
+                    let lo = sorted.partition_point(|(s, _)| s.as_ref() < prefix.as_str());
+                    let mut hi = lo;
+                    while hi < sorted.len() && sorted[hi].0.starts_with(prefix.as_str()) {
+                        hi += 1;
+                    }
+                    &sorted[lo..hi]
+                } else {
+                    &sorted[..]
+                };
+                let mut sum = 0.0f64;
+                for (s, rows) in slice {
+                    if !best_sub.is_empty() && !s.contains(best_sub.as_str()) {
+                        continue;
+                    }
+                    if functions::wildcard_match_ci(lower, s) {
+                        for &row_off in rows.iter() {
+                            sum += val_sc.strict_number_at(row_off as usize);
+                        }
+                    }
+                }
+                return Some(FValue::number(sum));
+            }
+        }
+
         None
     }
 
@@ -14783,23 +15161,44 @@ impl<'a> Calc<'a> {
                 Some(FValue::number(n as f64))
             }
             CondCritKind::Text {
-                op: "=",
+                op: op @ ("=" | "<>"),
                 lower,
                 wild: true,
-            } => {
+            } if *op == "=" || !lower.is_empty() => {
                 if !cond_sc.has_non_num && !cond_sc.has_coerced_non_strict {
-                    return Some(FValue::number(0.0));
+                    return Some(FValue::number(if *op == "=" {
+                        0.0
+                    } else {
+                        cond_sc.len as f64
+                    }));
                 }
-                let dict = cond_sc.typed_dict()?;
-                let mut total = 0usize;
-                for (k, rows) in dict.iter() {
-                    if let lookup_cache::CondKey::Text(s) = k
-                        && functions::wildcard_match_ci(lower, s)
-                    {
-                        total += rows.len();
+                let sorted = cond_sc.sorted_lower_texts()?;
+                let (prefix, best_sub) = conditional_index::extract_wildcard_anchors(lower);
+                let slice = if !prefix.is_empty() {
+                    let lo = sorted.partition_point(|(s, _)| s.as_ref() < prefix.as_str());
+                    let mut hi = lo;
+                    while hi < sorted.len() && sorted[hi].0.starts_with(prefix.as_str()) {
+                        hi += 1;
+                    }
+                    &sorted[lo..hi]
+                } else {
+                    &sorted[..]
+                };
+                let mut matched = 0usize;
+                for (s, rows) in slice {
+                    if !best_sub.is_empty() && !s.contains(best_sub.as_str()) {
+                        continue;
+                    }
+                    if functions::wildcard_match_ci(lower, s) {
+                        matched += rows.len();
                     }
                 }
-                Some(FValue::number(total as f64))
+                let count = if *op == "=" {
+                    matched
+                } else {
+                    cond_sc.len.saturating_sub(matched)
+                };
+                Some(FValue::number(count as f64))
             }
             CondCritKind::ExactBool { op: "=", val } => {
                 if !cond_sc.has_bool {
@@ -16491,7 +16890,18 @@ impl<'a> Calc<'a> {
                 if is_3d_ref_node(node) {
                     return Some(FValue::Error(ErrKind::Value));
                 }
-                raw_ranges.push(self.ifs_range_key(node, si)?);
+                match self.ifs_range_key(node, si) {
+                    Some(rk) => raw_ranges.push(rk),
+                    None => {
+                        if self
+                            .resolve_range_node(node, si)
+                            .is_some_and(|rr| rr.is_ext() && !rr.is_3d())
+                        {
+                            return self.try_eval_ext_criteria_lazy(id, name, nodes, si);
+                        }
+                        return None;
+                    }
+                }
             }
         }
         if id == FuncId::AverageIf && let [criteria, amounts] = raw_ranges.as_mut_slice() {
@@ -16886,79 +17296,154 @@ impl<'a> Calc<'a> {
             return Some(FValue::Error(ErrKind::Value));
         }
 
-        // 1. OrderedCriteria (<, <=, >, >=, <>) via typed `query_typed_lazy`
+        // 1. OrderedCriteria: single numeric inequality OR multiple numeric bounds targeting the SAME column!
         if ans.is_none() {
+            let same_cond_col = !conditions.is_empty()
+                && conditions.iter().all(|c| *c == conditions[0]);
+            let folded_same_col = if same_cond_col && conditions.len() >= 2 {
+                conditional_index::fold_numeric_bounds(&crits)
+            } else {
+                None
+            };
             ans = if sparse_average.is_some() {
                 sparse_average
             } else if c2 > c1 && area > 200_000 {
                 self.scan_sparse_ifs_typed(function, amounts, conditions, &crits, area)
-            } else if conditions.len() == 1 && crits[0].numeric_bounds().is_some() {
+            } else if (conditions.len() == 1 && crits[0].numeric_bounds().is_some())
+                || folded_same_col.is_some()
+            {
                 let mut ordered = std::mem::take(&mut self.ordered_criteria);
                 let shared_ref = self.shared;
                 let wb_ref = self.wb;
                 let need_mm = matches!(key.function, 4 | 5);
                 let pre_cols = &resolved_cond_cols;
-                let res = ordered.query_typed_lazy(
-                    function,
-                    amounts,
-                    conditions[0],
-                    &crits[0],
-                    false,
-                    &mut |vr, cr| shared_ref.and_then(|s| s.get_ordered(vr, cr, need_mm)),
-                    &mut |vr, cr, built| {
-                        if let Some(s) = shared_ref {
-                            s.put_ordered(vr, cr, need_mm, built);
-                        }
-                    },
-                    &mut |rk| {
-                        rk.2 == rk.4
-                            && wb_ref
+                let res = if let Some(interval) = folded_same_col {
+                    ordered.query_interval_lazy(
+                        function,
+                        amounts,
+                        conditions[0],
+                        interval,
+                        false,
+                        &mut |vr, cr| shared_ref.and_then(|s| s.get_ordered(vr, cr, need_mm)),
+                        &mut |vr, cr, built| {
+                            if let Some(s) = shared_ref {
+                                s.put_ordered(vr, cr, need_mm, built);
+                            }
+                        },
+                        &mut |rk| {
+                            rk.2 == rk.4
+                                && wb_ref
+                                    .sheets
+                                    .get(rk.0)
+                                    .is_some_and(|sh| sh.shared_lookup.has_cond_column(rk))
+                        },
+                        &mut |vr, cr, mm| {
+                            let _sf = shared_ref.map(|s| {
+                                s.ordered_cond_mu[SharedCalcCaches::shard_idx(&(vr, cr, mm))]
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                            });
+                            if let Some(s) = shared_ref
+                                && let Some(hit) = s.get_ordered(vr, cr, mm)
+                            {
+                                return Some(hit);
+                            }
+                            let cond_sc = pre_cols.iter().find(|(k, _)| *k == cr).map(|(_, c)| c)?;
+                            let val_sc = match vr {
+                                Some(v) => Some(pre_cols.iter().find(|(k, _)| *k == v).map(|(_, c)| c)?),
+                                None => None,
+                            };
+                            wb_ref
                                 .sheets
-                                .get(rk.0)
-                                .is_some_and(|sh| sh.shared_lookup.has_cond_column(rk))
-                    },
-                    &mut |vr, cr, mm| {
-                        let _sf = shared_ref.map(|s| {
-                            s.ordered_cond_mu[SharedCalcCaches::shard_idx(&(vr, cr, mm))]
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                        });
-                        if let Some(s) = shared_ref
-                            && let Some(hit) = s.get_ordered(vr, cr, mm)
-                        {
-                            return Some(hit);
-                        }
-                        let cond_sc = pre_cols.iter().find(|(k, _)| *k == cr).map(|(_, c)| c)?;
-                        let val_sc = match vr {
-                            Some(v) => Some(pre_cols.iter().find(|(k, _)| *k == v).map(|(_, c)| c)?),
-                            None => None,
-                        };
-                        wb_ref
-                            .sheets
-                            .get(cr.0)
-                            .and_then(|sh| {
-                                sh.shared_lookup.get_or_build_ordered_persistent(
-                                    vr,
-                                    cr,
-                                    mm,
-                                    cond_sc,
-                                    val_sc,
-                                )
-                            })
-                            .or_else(|| {
-                                conditional_index::BuiltOrdered::build_from_cond(
-                                    cond_sc,
-                                    val_sc.map(std::sync::Arc::as_ref),
-                                    mm,
-                                )
-                                .map(std::sync::Arc::new)
-                            })
-                    },
-                    &mut |rk| {
-                        let len = ((rk.3 - rk.1 + 1) as usize).saturating_mul((rk.4 - rk.2 + 1) as usize);
-                        self.materialize_range(rk, len).ok()
-                    },
-                );
+                                .get(cr.0)
+                                .and_then(|sh| {
+                                    sh.shared_lookup.get_or_build_ordered_persistent(
+                                        vr,
+                                        cr,
+                                        mm,
+                                        cond_sc,
+                                        val_sc,
+                                    )
+                                })
+                                .or_else(|| {
+                                    conditional_index::BuiltOrdered::build_from_cond(
+                                        cond_sc,
+                                        val_sc.map(std::sync::Arc::as_ref),
+                                        mm,
+                                    )
+                                    .map(std::sync::Arc::new)
+                                })
+                        },
+                        &mut |rk| {
+                            let len = ((rk.3 - rk.1 + 1) as usize)
+                                .saturating_mul((rk.4 - rk.2 + 1) as usize);
+                            self.materialize_range(rk, len).ok()
+                        },
+                    )
+                } else {
+                    ordered.query_typed_lazy(
+                        function,
+                        amounts,
+                        conditions[0],
+                        &crits[0],
+                        false,
+                        &mut |vr, cr| shared_ref.and_then(|s| s.get_ordered(vr, cr, need_mm)),
+                        &mut |vr, cr, built| {
+                            if let Some(s) = shared_ref {
+                                s.put_ordered(vr, cr, need_mm, built);
+                            }
+                        },
+                        &mut |rk| {
+                            rk.2 == rk.4
+                                && wb_ref
+                                    .sheets
+                                    .get(rk.0)
+                                    .is_some_and(|sh| sh.shared_lookup.has_cond_column(rk))
+                        },
+                        &mut |vr, cr, mm| {
+                            let _sf = shared_ref.map(|s| {
+                                s.ordered_cond_mu[SharedCalcCaches::shard_idx(&(vr, cr, mm))]
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                            });
+                            if let Some(s) = shared_ref
+                                && let Some(hit) = s.get_ordered(vr, cr, mm)
+                            {
+                                return Some(hit);
+                            }
+                            let cond_sc = pre_cols.iter().find(|(k, _)| *k == cr).map(|(_, c)| c)?;
+                            let val_sc = match vr {
+                                Some(v) => Some(pre_cols.iter().find(|(k, _)| *k == v).map(|(_, c)| c)?),
+                                None => None,
+                            };
+                            wb_ref
+                                .sheets
+                                .get(cr.0)
+                                .and_then(|sh| {
+                                    sh.shared_lookup.get_or_build_ordered_persistent(
+                                        vr,
+                                        cr,
+                                        mm,
+                                        cond_sc,
+                                        val_sc,
+                                    )
+                                })
+                                .or_else(|| {
+                                    conditional_index::BuiltOrdered::build_from_cond(
+                                        cond_sc,
+                                        val_sc.map(std::sync::Arc::as_ref),
+                                        mm,
+                                    )
+                                    .map(std::sync::Arc::new)
+                                })
+                        },
+                        &mut |rk| {
+                            let len = ((rk.3 - rk.1 + 1) as usize)
+                                .saturating_mul((rk.4 - rk.2 + 1) as usize);
+                            self.materialize_range(rk, len).ok()
+                        },
+                    )
+                };
                 self.ordered_criteria = ordered;
                 res
             } else {
@@ -16970,6 +17455,163 @@ impl<'a> Calc<'a> {
         }
         if self.aborted {
             return Some(FValue::Error(ErrKind::Value));
+        }
+
+        // 1b. Grouped-Ordered index: (1+ exact equality columns, 1 ordered numeric/date column)
+        // Answers `(Region = X, Date >= lo, Date <= hi)` in O(1) hash + O(log G) prefix lookup!
+        if ans.is_none()
+            && !grouped_eligible
+            && !resolved_cond_cols.is_empty()
+            && conditions.len() >= 2
+        {
+            let mut exact_rks: Vec<RangeKey> = Vec::new();
+            let mut exact_num: Vec<bool> = Vec::new();
+            let mut exact_crits: Vec<conditional_index::CondCrit> = Vec::new();
+            let mut ord_rk: Option<RangeKey> = None;
+            let mut ord_crits: Vec<conditional_index::CondCrit> = Vec::new();
+            let mut go_ok = true;
+            for (&rk, cc) in conditions.iter().zip(crits.iter()) {
+                if cc.numeric_bounds().is_some() {
+                    if let Some(prev) = ord_rk {
+                        if prev != rk {
+                            go_ok = false;
+                            break;
+                        }
+                    } else {
+                        ord_rk = Some(rk);
+                    }
+                    ord_crits.push(cc.clone());
+                } else {
+                    match &cc.kind {
+                        conditional_index::CondCritKind::Number { op: "=", val }
+                            if val.is_finite() =>
+                        {
+                            exact_rks.push(rk);
+                            exact_num.push(true);
+                            exact_crits.push(cc.clone());
+                        }
+                        conditional_index::CondCritKind::Text {
+                            op: "=",
+                            lower,
+                            wild: false,
+                        } if !lower.is_empty() => {
+                            exact_rks.push(rk);
+                            exact_num.push(false);
+                            exact_crits.push(cc.clone());
+                        }
+                        _ => {
+                            go_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if go_ok
+                && !exact_rks.is_empty()
+                && let Some(ork) = ord_rk
+                && !exact_rks.contains(&ork)
+                && let Some(interval) = conditional_index::fold_numeric_bounds(&ord_crits)
+            {
+                let go_key: GroupedOrderedKey =
+                    (amounts, exact_rks.clone(), exact_num.clone(), ork);
+                let built = if let Some(s) = self.shared {
+                    if let Some(hit) = s.get_grouped_ordered(&go_key) {
+                        Some(hit)
+                    } else {
+                        let _sf = s.grouped_build_mu[SharedCalcCaches::shard_idx(&go_key)]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(hit) = s.get_grouped_ordered(&go_key) {
+                            Some(hit)
+                        } else {
+                            let exact_scs: Option<Vec<_>> = exact_rks
+                                .iter()
+                                .map(|rk| {
+                                    resolved_cond_cols
+                                        .iter()
+                                        .find(|(k, _)| k == rk)
+                                        .map(|(_, c)| c.clone())
+                                })
+                                .collect();
+                            let ord_sc = resolved_cond_cols
+                                .iter()
+                                .find(|(k, _)| *k == ork)
+                                .map(|(_, c)| c);
+                            let amt_sc = match amounts {
+                                Some(ark) => Some(
+                                    resolved_cond_cols
+                                        .iter()
+                                        .find(|(k, _)| *k == ark)
+                                        .map(|(_, c)| c),
+                                ),
+                                None => None,
+                            };
+                            if let (Some(escs), Some(osc)) = (exact_scs, ord_sc)
+                                && amt_sc.as_ref().is_none_or(|o| o.is_some())
+                            {
+                                let b = conditional_index::BuiltGroupedOrdered::build_from_cond_cols(
+                                    &escs,
+                                    &exact_num,
+                                    osc,
+                                    amt_sc.flatten().map(std::sync::Arc::as_ref),
+                                    262_144,
+                                    self.cancel,
+                                    self.deadline,
+                                )
+                                .map(std::sync::Arc::new);
+                                if let Some(ref arc) = b {
+                                    s.put_grouped_ordered(go_key, arc.clone());
+                                }
+                                b
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                } else {
+                    let exact_scs: Option<Vec<_>> = exact_rks
+                        .iter()
+                        .map(|rk| {
+                            resolved_cond_cols
+                                .iter()
+                                .find(|(k, _)| k == rk)
+                                .map(|(_, c)| c.clone())
+                        })
+                        .collect();
+                    let ord_sc = resolved_cond_cols
+                        .iter()
+                        .find(|(k, _)| *k == ork)
+                        .map(|(_, c)| c);
+                    let amt_sc = match amounts {
+                        Some(ark) => Some(
+                            resolved_cond_cols
+                                .iter()
+                                .find(|(k, _)| *k == ark)
+                                .map(|(_, c)| c),
+                        ),
+                        None => None,
+                    };
+                    if let (Some(escs), Some(osc)) = (exact_scs, ord_sc)
+                        && amt_sc.as_ref().is_none_or(|o| o.is_some())
+                    {
+                        conditional_index::BuiltGroupedOrdered::build_from_cond_cols(
+                            &escs,
+                            &exact_num,
+                            osc,
+                            amt_sc.flatten().map(std::sync::Arc::as_ref),
+                            262_144,
+                            self.cancel,
+                            self.deadline,
+                        )
+                        .map(std::sync::Arc::new)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(b) = built {
+                    ans = b.query(function, &exact_crits, interval);
+                }
+            }
         }
 
         // 2. GroupedCriteria (multi-column exact equality group-by hash table, direct typed zero-roundtrip!)
@@ -20331,6 +20973,240 @@ impl<'a> Calc<'a> {
         Ok((idx, re.row, re.col, re.row, re.col))
     }
 
+    /// Cached, cancellable `FORECAST.ETS*` fast path: fits the ETS model once per
+    /// `(values_range, timeline_range, seasonality, completion, aggregation)` across all dragged
+    /// forecast / confidence-interval / statistic / seasonality cells and threads `check_abort()`.
+    fn try_eval_ets_cached(
+        &mut self,
+        name: &str,
+        nodes: &[Node],
+        si: usize,
+    ) -> Option<FValue> {
+        let eval_opt_num = |calc: &mut Self, idx: usize, default: f64| -> Option<f64> {
+            match nodes.get(idx) {
+                None | Some(Node::Empty) => Some(default),
+                Some(n) => {
+                    let v = calc.eval_node(n, si);
+                    if matches!(v, FValue::Array(ref a) if a.rows > 1 || a.cols > 1) {
+                        return None;
+                    }
+                    let sc = v.scalar();
+                    if matches!(sc, FValue::Empty) {
+                        Some(default)
+                    } else {
+                        sc.to_number().ok()
+                    }
+                }
+            }
+        };
+        let eval_req_num = |calc: &mut Self, idx: usize| -> Option<f64> {
+            let n = nodes.get(idx)?;
+            let v = calc.eval_node(n, si);
+            if matches!(v, FValue::Array(ref a) if a.rows > 1 || a.cols > 1) {
+                return None;
+            }
+            v.scalar().to_number().ok()
+        };
+
+        let (v_idx, t_idx, target, conf_or_which, season_arg, completion, aggregation) = match name {
+            "FORECAST.ETS" => {
+                if nodes.len() < 3 {
+                    return None;
+                }
+                let target = eval_req_num(self, 0)?;
+                let season = eval_opt_num(self, 3, 1.0)?;
+                let comp = eval_opt_num(self, 4, 1.0)?;
+                let agg = eval_opt_num(self, 5, 1.0)?;
+                (1usize, Some(2usize), Some(target), None, season, comp, agg)
+            }
+            "FORECAST.ETS.CONFINT" => {
+                if nodes.len() < 3 {
+                    return None;
+                }
+                let target = eval_req_num(self, 0)?;
+                let conf = eval_opt_num(self, 3, 0.95)?;
+                let season = eval_opt_num(self, 4, 1.0)?;
+                let comp = eval_opt_num(self, 5, 1.0)?;
+                let agg = eval_opt_num(self, 6, 1.0)?;
+                (1usize, Some(2usize), Some(target), Some(conf), season, comp, agg)
+            }
+            "FORECAST.ETS.SEASONALITY" => {
+                if nodes.is_empty() {
+                    return None;
+                }
+                let t_idx = if nodes.get(1).is_some_and(|n| !matches!(n, Node::Empty)) {
+                    Some(1usize)
+                } else {
+                    None
+                };
+                let comp = eval_opt_num(self, 2, 1.0)?;
+                let agg = eval_opt_num(self, 3, 1.0)?;
+                (0usize, t_idx, None, None, 1.0, comp, agg)
+            }
+            "FORECAST.ETS.STAT" => {
+                if nodes.len() < 3 {
+                    return None;
+                }
+                let which = eval_req_num(self, 2)?;
+                let season = eval_opt_num(self, 3, 1.0)?;
+                let comp = eval_opt_num(self, 4, 1.0)?;
+                let agg = eval_opt_num(self, 5, 1.0)?;
+                (0usize, Some(1usize), None, Some(which), season, comp, agg)
+            }
+            _ => return None,
+        };
+        if self.requested.is_some() {
+            return Some(FValue::Error(ErrKind::Ref));
+        }
+        if self.aborted {
+            return Some(FValue::Error(ErrKind::Value));
+        }
+
+        let need_fit = !matches!(name, "FORECAST.ETS.SEASONALITY")
+            && !(name == "FORECAST.ETS.STAT" && conf_or_which == Some(8.0));
+
+        let val_rk = self.resolve_node_rect(&nodes[v_idx], si).ok();
+        let time_rk = match t_idx {
+            Some(ti) => Some(self.resolve_node_rect(&nodes[ti], si).ok()),
+            None => None,
+        };
+        let cache_key: Option<EtsCacheKey> = match (val_rk, time_rk) {
+            (Some(vrk), Some(Some(trk))) => Some((
+                vrk,
+                Some(trk),
+                season_arg.to_bits(),
+                completion.to_bits(),
+                aggregation.to_bits(),
+            )),
+            (Some(vrk), None) => Some((
+                vrk,
+                None,
+                season_arg.to_bits(),
+                completion.to_bits(),
+                aggregation.to_bits(),
+            )),
+            _ => None,
+        };
+
+        if let Some(ref ck) = cache_key {
+            if let Some(m) = self.ets_cache.get(ck)
+                && (!need_fit || m.fit.is_some())
+            {
+                return Some(
+                    extra::eval_ets_from_model(self.ctx.date_system, name, m, target, conf_or_which)
+                        .unwrap_or_else(FValue::Error),
+                );
+            }
+            if let Some(s) = self.shared
+                && let Some(m) = s.get_ets_model(ck)
+                && (!need_fit || m.fit.is_some())
+            {
+                if self.ets_cache.len() >= 64 {
+                    self.ets_cache.clear();
+                }
+                self.ets_cache.insert(*ck, m.clone());
+                return Some(
+                    extra::eval_ets_from_model(self.ctx.date_system, name, &m, target, conf_or_which)
+                        .unwrap_or_else(FValue::Error),
+                );
+            }
+        }
+
+        // Materialize inputs with no locks held so nested formula evaluation cannot deadlock.
+        let eval_range_arg = |calc: &mut Self, n: &Node| -> Arg {
+            if let Node::Range(a, b) = n && a.sheet2.is_none() && b.sheet2.is_none() {
+                calc.range_values(a, b, si)
+                    .unwrap_or_else(|e| Arg::Val(FValue::Error(e)))
+            } else {
+                Arg::Val(calc.eval_node(n, si))
+            }
+        };
+        let v_arg = eval_range_arg(self, &nodes[v_idx]);
+        let t_arg = t_idx.map(|ti| eval_range_arg(self, &nodes[ti]));
+        if self.requested.is_some() {
+            return Some(FValue::Error(ErrKind::Ref));
+        }
+        if self.aborted {
+            return Some(FValue::Error(ErrKind::Value));
+        }
+        let (vals_in, times_in) = match t_arg {
+            Some(ta) => {
+                if v_arg.slice().len() != ta.slice().len() {
+                    return Some(FValue::Error(ErrKind::Na));
+                }
+                let v = match v_arg.numbers() {
+                    Ok(v) => v,
+                    Err(e) => return Some(FValue::Error(e)),
+                };
+                let t = match ta.numbers() {
+                    Ok(t) => t,
+                    Err(e) => return Some(FValue::Error(e)),
+                };
+                (v, t)
+            }
+            None => {
+                let v = match v_arg.numbers() {
+                    Ok(v) => v,
+                    Err(e) => return Some(FValue::Error(e)),
+                };
+                let t: Vec<f64> = (1..=v.len()).map(|i| i as f64).collect();
+                (v, t)
+            }
+        };
+
+        let shared_ref = self.shared;
+        let _sf = cache_key.as_ref().and_then(|ck| {
+            shared_ref.map(|s| {
+                s.sorted_nums_mu[SharedCalcCaches::shard_idx(ck)]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            })
+        });
+        if let (Some(ck), Some(s)) = (cache_key.as_ref(), shared_ref)
+            && let Some(m) = s.get_ets_model(ck)
+            && (!need_fit || m.fit.is_some())
+        {
+            if self.ets_cache.len() >= 64 {
+                self.ets_cache.clear();
+            }
+            self.ets_cache.insert(*ck, m.clone());
+            return Some(
+                extra::eval_ets_from_model(self.ctx.date_system, name, &m, target, conf_or_which)
+                    .unwrap_or_else(FValue::Error),
+            );
+        }
+
+        let model_res = extra::fit_ets_model_cancellable(
+            vals_in,
+            times_in,
+            season_arg,
+            completion,
+            aggregation,
+            need_fit,
+            &mut || self.check_abort(),
+        );
+        if self.aborted {
+            return Some(FValue::Error(ErrKind::Value));
+        }
+        let model = match model_res {
+            Ok(m) => std::sync::Arc::new(m),
+            Err(e) => return Some(FValue::Error(e)),
+        };
+        if let Some(ck) = cache_key {
+            if let Some(s) = shared_ref {
+                s.put_ets_model(ck, model.clone());
+            }
+            if self.ets_cache.len() >= 64 {
+                self.ets_cache.clear();
+            }
+            self.ets_cache.insert(ck, model.clone());
+        }
+        Some(
+            extra::eval_ets_from_model(self.ctx.date_system, name, &model, target, conf_or_which)
+                .unwrap_or_else(FValue::Error),
+        )
+    }
+
     /// 数据库函数（`DSUM`/`DGET`/`DCOUNT` 等）支持公式条件列：
     /// 当条件区域某列的表头为空或不在数据库列头中且条件格包含公式（如 `=B2>100`）时，
     /// 按行偏移 `(db_row - 1, 0)` 逐行求值该公式判断行是否命中。
@@ -20408,46 +21284,255 @@ impl<'a> Calc<'a> {
             }
         };
 
-        // 逐行过滤
-        let mut matched_rows = 0usize;
-        let mut vals: Vec<FValue> = Vec::new();
-        for r in 1..drows {
-            let mut matched_any_row = false;
-            for cr in 1..crows {
-                let mut all_ok = true;
-                for (cc, kind) in col_kinds.iter().enumerate() {
-                    let crit_r = (cr1 + cr as i64) as u32;
-                    let crit_c = (cc1 + cc as i64) as u32;
-                    match kind {
-                        CritCol::Header(dc) => {
-                            let cond = self.cell_value(cr_si, crit_r, crit_c).scalar();
-                            if matches!(cond, FValue::Empty) {
-                                continue;
+        // Hoist `compile_at` and header `CompiledDbMatcher` above the row loop, and inspect whether
+        // the formula criteria are row-position-independent so trailing blank rows in whole-column
+        // databases (`A:D`) can be collapsed into a single blank prototype row.
+        fn inspect_db_formula_node(
+            node: &Node,
+            default_si: usize,
+            calc: &Calc<'_>,
+            row_sensitive: &mut bool,
+            min_rel_row: &mut Option<i64>,
+            ref_sheets: &mut Vec<usize>,
+        ) {
+            if *row_sensitive {
+                return;
+            }
+            match node {
+                Node::Ref(a) => {
+                    if a.book.is_some() || a.sheet2.is_some() {
+                        *row_sensitive = true;
+                        return;
+                    }
+                    let s = match a.sheet.as_deref() {
+                        Some(name) => match calc.sheet_index(Some(name), default_si) {
+                            Ok(idx) => idx,
+                            Err(_) => {
+                                *row_sensitive = true;
+                                return;
                             }
-                            let target = self
+                        },
+                        None => default_si,
+                    };
+                    if !ref_sheets.contains(&s) {
+                        ref_sheets.push(s);
+                    }
+                    if !a.row_abs {
+                        *min_rel_row = Some(match *min_rel_row {
+                            Some(prev) => prev.min(a.row),
+                            None => a.row,
+                        });
+                    }
+                }
+                Node::Range(a, b) => {
+                    if a.book.is_some() || a.sheet2.is_some() || a.row_abs != b.row_abs {
+                        *row_sensitive = true;
+                        return;
+                    }
+                    let s = match a.sheet.as_deref() {
+                        Some(name) => match calc.sheet_index(Some(name), default_si) {
+                            Ok(idx) => idx,
+                            Err(_) => {
+                                *row_sensitive = true;
+                                return;
+                            }
+                        },
+                        None => default_si,
+                    };
+                    if !ref_sheets.contains(&s) {
+                        ref_sheets.push(s);
+                    }
+                    if !a.row_abs {
+                        let lo = a.row.min(b.row);
+                        *min_rel_row = Some(match *min_rel_row {
+                            Some(prev) => prev.min(lo),
+                            None => lo,
+                        });
+                    }
+                }
+                Node::Func(fname, args) => {
+                    if matches!(
+                        fname.as_str(),
+                        "ROW"
+                            | "ROWS"
+                            | "COLUMN"
+                            | "COLUMNS"
+                            | "OFFSET"
+                            | "INDIRECT"
+                            | "RAND"
+                            | "RANDBETWEEN"
+                            | "RANDARRAY"
+                            | "CELL"
+                            | "INFO"
+                            | "ADDRESS"
+                            | "AREAS"
+                    ) {
+                        *row_sensitive = true;
+                        return;
+                    }
+                    for arg in args {
+                        inspect_db_formula_node(
+                            arg,
+                            default_si,
+                            calc,
+                            row_sensitive,
+                            min_rel_row,
+                            ref_sheets,
+                        );
+                    }
+                }
+                Node::Unary(_, inner)
+                | Node::Percent(inner)
+                | Node::Implicit(inner) => {
+                    inspect_db_formula_node(
+                        inner,
+                        default_si,
+                        calc,
+                        row_sensitive,
+                        min_rel_row,
+                        ref_sheets,
+                    );
+                }
+                Node::Binary(_, a, b) | Node::Intersect(a, b) => {
+                    inspect_db_formula_node(
+                        a,
+                        default_si,
+                        calc,
+                        row_sensitive,
+                        min_rel_row,
+                        ref_sheets,
+                    );
+                    inspect_db_formula_node(
+                        b,
+                        default_si,
+                        calc,
+                        row_sensitive,
+                        min_rel_row,
+                        ref_sheets,
+                    );
+                }
+                Node::Spill(_) | Node::DynRange(_, _) | Node::Name(_) | Node::ScopedName { .. } => {
+                    *row_sensitive = true;
+                }
+                Node::Union(items) => {
+                    for it in items {
+                        inspect_db_formula_node(
+                            it,
+                            default_si,
+                            calc,
+                            row_sensitive,
+                            min_rel_row,
+                            ref_sheets,
+                        );
+                    }
+                }
+                Node::Number(_) | Node::Text(_) | Node::Bool(_) | Node::Err(_) | Node::Empty | Node::Array(_, _, _) => {}
+            }
+        }
+
+        enum CompiledDbPred {
+            Header(usize, extra::CompiledDbMatcher),
+            Formula(u32, u32, std::sync::Arc<Node>),
+        }
+
+        let mut compiled_rows: Vec<Option<Vec<CompiledDbPred>>> = Vec::with_capacity(crows - 1);
+        let mut row_sensitive = false;
+        let mut min_rel_row: Option<i64> = None;
+        let mut ref_sheets: Vec<usize> = vec![db_si];
+        if !ref_sheets.contains(&cr_si) {
+            ref_sheets.push(cr_si);
+        }
+        for cr in 1..crows {
+            let mut preds = Vec::with_capacity(ccols);
+            let mut parse_failed = false;
+            for (cc, kind) in col_kinds.iter().enumerate() {
+                let crit_r = (cr1 + cr as i64) as u32;
+                let crit_c = (cc1 + cc as i64) as u32;
+                match kind {
+                    CritCol::Header(dc) => {
+                        let cond = self.cell_value(cr_si, crit_r, crit_c).scalar();
+                        if matches!(cond, FValue::Empty) {
+                            continue;
+                        }
+                        preds.push(CompiledDbPred::Header(
+                            *dc,
+                            extra::CompiledDbMatcher::compile(&cond),
+                        ));
+                    }
+                    CritCol::Formula => {
+                        let Some(f_str) = self.wb.sheets[cr_si].formula_of(crit_r, crit_c) else {
+                            continue;
+                        };
+                        let raw = f_str.strip_prefix('=').unwrap_or(f_str);
+                        let Ok(parsed) = compile_at(raw, crit_r, crit_c) else {
+                            parse_failed = true;
+                            break;
+                        };
+                        inspect_db_formula_node(
+                            &parsed,
+                            cr_si,
+                            self,
+                            &mut row_sensitive,
+                            &mut min_rel_row,
+                            &mut ref_sheets,
+                        );
+                        preds.push(CompiledDbPred::Formula(crit_r, crit_c, parsed));
+                    }
+                }
+            }
+            if parse_failed {
+                compiled_rows.push(None);
+            } else {
+                compiled_rows.push(Some(preds));
+            }
+        }
+
+        let (eval_drows, tail_blanks) = if !row_sensitive && drows > 1024 {
+            let mut max_used_row = 0i64;
+            for &s_idx in &ref_sheets {
+                let (mr, _) = self.sheet_bounds(s_idx);
+                max_used_row = max_used_row.max(mr as i64);
+            }
+            let db_safe = (max_used_row - dr1 + 2).max(1);
+            let ref_safe = match min_rel_row {
+                Some(mrr) => (max_used_row + 2 - mrr).max(1),
+                None => 1,
+            };
+            let clamp_rows = (db_safe.max(ref_safe) as usize).min(drows);
+            if clamp_rows + 1 < drows {
+                (clamp_rows, drows - clamp_rows)
+            } else {
+                (drows, 0)
+            }
+        } else {
+            (drows, 0)
+        };
+
+        let eval_row_matches = |calc: &mut Self, r: usize| -> bool {
+            for row_opt in &compiled_rows {
+                let Some(preds) = row_opt else {
+                    continue;
+                };
+                let mut all_ok = true;
+                for pred in preds {
+                    match pred {
+                        CompiledDbPred::Header(dc, matcher) => {
+                            let target = calc
                                 .cell_value(db_si, (dr1 + r as i64) as u32, (dc1 + *dc as i64) as u32)
                                 .scalar();
-                            if !extra::match_db_criteria(&target, &cond) {
+                            if !matcher.matches(&target) {
                                 all_ok = false;
                                 break;
                             }
                         }
-                        CritCol::Formula => {
-                            let Some(f_str) = self.wb.sheets[cr_si].formula_of(crit_r, crit_c).map(str::to_owned) else {
-                                continue;
-                            };
-                            let raw = f_str.strip_prefix('=').unwrap_or(&f_str);
-                            let Ok(parsed) = compile_at(raw, crit_r, crit_c) else {
-                                all_ok = false;
-                                break;
-                            };
+                        CompiledDbPred::Formula(crit_r, crit_c, parsed) => {
                             let shift_r = (r as i64) - 1;
-                            let prev = (self.cur_sheet, self.cur, self.ref_offset);
-                            self.cur_sheet = cr_si;
-                            self.cur = (crit_r, crit_c);
-                            self.ref_offset = (shift_r, 0);
-                            let res = self.eval_node(&parsed, cr_si).scalar();
-                            (self.cur_sheet, self.cur, self.ref_offset) = prev;
+                            let prev = (calc.cur_sheet, calc.cur, calc.ref_offset);
+                            calc.cur_sheet = cr_si;
+                            calc.cur = (*crit_r, *crit_c);
+                            calc.ref_offset = (shift_r, 0);
+                            let res = calc.eval_node(parsed, cr_si).scalar();
+                            (calc.cur_sheet, calc.cur, calc.ref_offset) = prev;
                             if !res.to_bool().unwrap_or(false) {
                                 all_ok = false;
                                 break;
@@ -20456,11 +21541,20 @@ impl<'a> Calc<'a> {
                     }
                 }
                 if all_ok {
-                    matched_any_row = true;
-                    break;
+                    return true;
                 }
             }
-            if matched_any_row {
+            false
+        };
+
+        // 逐行过滤
+        let mut matched_rows = 0usize;
+        let mut vals: Vec<FValue> = Vec::new();
+        for r in 1..eval_drows {
+            if (r & 255) == 0 && self.check_abort() {
+                return Some(FValue::Error(ErrKind::Value));
+            }
+            if eval_row_matches(self, r) {
                 matched_rows += 1;
                 if let Some(fi) = field_idx {
                     vals.push(
@@ -20469,6 +21563,11 @@ impl<'a> Calc<'a> {
                     );
                 }
             }
+        }
+        let mut blank_tail_matched = 0usize;
+        if tail_blanks > 0 && eval_row_matches(self, eval_drows) {
+            matched_rows += tail_blanks;
+            blank_tail_matched = tail_blanks;
         }
 
         let res = match name {
@@ -20483,12 +21582,15 @@ impl<'a> Calc<'a> {
                 vals.iter().filter(|v| !matches!(v, FValue::Empty)).count() as f64
             })),
             "DGET" => {
-                if vals.is_empty() {
+                let total_matched = vals.len() + blank_tail_matched;
+                if total_matched == 0 {
                     Err(ErrKind::Value)
-                } else if vals.len() > 1 {
+                } else if total_matched > 1 {
                     Err(ErrKind::Num)
-                } else {
+                } else if vals.len() == 1 {
                     Ok(vals[0].clone())
+                } else {
+                    Ok(FValue::Empty)
                 }
             }
             _ => {
@@ -21988,6 +23090,9 @@ fn spill_edit_seeds<'a>(
             return None;
         }
         for &(anchor, (r1, c1, r2, c2)) in &sheet.arrays {
+            if sheet.formula_of(anchor.row, anchor.col).is_some_and(is_table_formula) {
+                continue;
+            }
             let single_scalar = (anchor.row, anchor.col) == (r1, c1)
                 && (r1, c1) == (r2, c2)
                 && !sheet.spill_shapes.contains_key(&anchor)
@@ -22433,7 +23538,10 @@ fn recalc_dirty_impl(
     // TABLE reads scenario headers and the master formula implicitly.
     // The parallel evaluators operate on unformatted values. Use the cell evaluator when
     // the workbook quantizes each formula before its dependents can read the result.
-    let use_dirty = !wb.precision_as_displayed && !deps.requires_full_recalc() && !has_registered_data_tables(wb);
+    let has_tables = has_registered_data_tables(wb);
+    let use_dirty = !wb.precision_as_displayed
+        && !deps.requires_full_recalc()
+        && !(wb.calc_iterate && has_tables);
     let Some(seeds) = use_dirty.then(|| spill_edit_seeds(wb,deps,seeds,true)).flatten() else {
         if small_interactive && wb.sheets.iter().any(|sh| sh.formula_cells().any(|(key, view)| {
             view.formula_ref().is_some_and(|src| sequence_needs_budget(sh, src, key.row, key.col))
@@ -22456,7 +23564,12 @@ fn recalc_dirty_impl(
             order.push(key);
         }
     }
-    if order.is_empty() {
+    let touched_tables = if has_tables {
+        find_touched_data_table_anchors(wb, seeds, order.iter().copied())
+    } else {
+        FxHashSet::default()
+    };
+    if order.is_empty() && touched_tables.is_empty() {
         wb.mark_recalc_synced();
         return Some(0);
     }
@@ -22474,9 +23587,26 @@ fn recalc_dirty_impl(
     let prev_now = functions::ensure_now_snapshot_in(wb.date_system);
     let eval_ctx = functions::EvalCtx::from_workbook(wb);
 
+    // If only Data Table scenario headers changed (plain constants with empty formula `order`),
+    // run only the touched Data Tables and their downstream dependents directly.
+    if order.is_empty() {
+        let changed = eval_data_tables_with_deps(
+            wb,
+            None,
+            Some(deps),
+            Some(&touched_tables),
+            cancel,
+            true,
+        )?;
+        functions::set_now_snapshot(prev_now);
+        wb.mark_recalc_synced();
+        return Some(changed.len());
+    }
+
     // Ultra-fast path for width-1 sequential chains (`chain 1M`): skips building both 32 MB
     // `HashSet<CellKey>` AND `Plan::build` CSR structures completely!
     if !wb.calc_iterate
+        && touched_tables.is_empty()
         && !profile_enabled()
         && order.len() >= 256
         && let Some(chain_batch) =
@@ -22601,7 +23731,7 @@ fn recalc_dirty_impl(
                     calc.scope = Some(&dirty);
                     calc.fast_scope = fast_scope.as_ref();
                     calc.cancel = cancel;
-                    calc.deps_watch = Some(deps);
+                    calc.deps_watch = Some(deps::DynamicWatchTarget::Deps(deps));
                     calc.shared = Some(&shared_caches);
                     calc.batch_results = Some(BatchResults {
                         values: &batch.values,
@@ -22644,7 +23774,7 @@ fn recalc_dirty_impl(
             calc.scope = Some(&dirty);
             calc.fast_scope = fast_scope.as_ref();
             calc.cancel = cancel;
-            calc.deps_watch = Some(deps);
+            calc.deps_watch = Some(deps::DynamicWatchTarget::Deps(deps));
             calc.shared = Some(&shared_caches);
             calc.volatile_values = std::mem::take(&mut volatile_values);
             let mut results = Vec::with_capacity(order.len());
@@ -22690,6 +23820,20 @@ fn recalc_dirty_impl(
         dirty = next_dirty;
         order = dirty.iter().copied().collect();
         order.sort_unstable();
+    }
+    if !touched_tables.is_empty() {
+        let Some(table_changed) = eval_data_tables_with_deps(
+            wb,
+            None,
+            Some(deps),
+            Some(&touched_tables),
+            cancel,
+            true,
+        ) else {
+            functions::set_now_snapshot(prev_now);
+            return None;
+        };
+        total_evaluated += table_changed.len();
     }
     if profile_enabled() {
         for (n, c, t) in prof_dump().into_iter().take(6) {
@@ -22810,7 +23954,7 @@ fn eval_formula_seeds_until(
         calc.scope = Some(&scope);
         calc.fast_scope = fast_scope.as_ref();
         calc.deadline = deadline;
-        calc.deps_watch = deps_watch;
+        calc.deps_watch = deps_watch.map(deps::DynamicWatchTarget::Deps);
         for &(si, r, c) in &formula_seeds {
             if calc.check_abort() {
                 return Err(());
@@ -22993,7 +24137,7 @@ fn eval_viewport_priority_subset(
             calc.scope = Some(&subset);
             calc.fast_scope = Some(&fast_scope);
             calc.deadline = Some(deadline);
-            calc.deps_watch = Some(deps);
+            calc.deps_watch = Some(deps::DynamicWatchTarget::Deps(deps));
             calc.shared = Some(&shared_caches);
             for &(si, r, c) in &sub_order {
                 if calc.check_abort() {
@@ -23267,7 +24411,7 @@ fn eval_viewport_priority_subset(
         calc.scope = Some(&scope_set);
         calc.fast_scope = Some(&fast_scope);
         calc.deadline = Some(deadline);
-        calc.deps_watch = Some(deps);
+        calc.deps_watch = Some(deps::DynamicWatchTarget::Deps(deps));
         calc.shared = Some(&shared_caches);
         for &(si, r, c) in &eval_order {
             if calc.check_abort() {
@@ -23378,7 +24522,11 @@ fn recalc_interactive_plan_inner(
     {
         return Complete;
     }
-    if wb.precision_as_displayed || has_registered_data_tables(wb) {
+    if wb.precision_as_displayed {
+        return BackgroundFull;
+    }
+    let has_tables = has_registered_data_tables(wb);
+    if has_tables && (!deps_ready || wb.calc_iterate) {
         return BackgroundFull;
     }
     let spill_seeds = spill_edit_seeds(wb, deps, seeds, deps_ready);
@@ -23430,6 +24578,12 @@ fn recalc_interactive_plan_inner(
         }
         return BackgroundDirty;
     };
+    if has_tables {
+        let touched = find_touched_data_table_anchors(wb, seeds, dirty.iter().copied());
+        if !touched.is_empty() {
+            return BackgroundDirty;
+        }
+    }
     // Large materialized arrays can take longer than a frame to compare.
     let mut has_tail = false;
     for &(s, r, c) in &dirty {
@@ -23477,7 +24631,7 @@ fn recalc_interactive_plan_inner(
         calc.scope = Some(&dirty);
         calc.fast_scope = fast_scope.as_ref();
         calc.deadline = Some(deadline);
-        calc.deps_watch = Some(deps);
+        calc.deps_watch = Some(deps::DynamicWatchTarget::Deps(deps));
         calc.shared = Some(&shared_caches);
         for &(si, r, c) in &order {
             if calc.check_abort() {
@@ -23565,7 +24719,7 @@ fn recalc_interactive_plan_inner(
                 calc.scope = Some(&next_dirty);
                 calc.fast_scope = next_fast_scope.as_ref();
                 calc.deadline = Some(deadline);
-                calc.deps_watch = Some(deps);
+                calc.deps_watch = Some(deps::DynamicWatchTarget::Deps(deps));
                 calc.shared = Some(&shared_caches);
                 for &(si, r, c) in &next_order {
                     if calc.check_abort() {
@@ -23794,10 +24948,12 @@ fn recalc_selected(
     // 迭代模式：记录环上格子每遍的数值，用来判收敛
     let mut prev_nums: HashMap<deps::CellKey, f64> = HashMap::new();
     let shared_caches = SharedCalcCaches::default();
+    let watch_recorder = deps::DynamicWatchRecorder::default();
     for _pass in 0..passes {
         if _pass > 0 {
             shared_caches.clear_all();
         }
+        watch_recorder.clear();
         shared_caches
             .respect_earlier_spills
             .store(_pass > 0, Ordering::Relaxed);
@@ -23859,6 +25015,9 @@ fn recalc_selected(
                 calc.scope = scope.as_ref();
                 calc.cancel = cancel;
                 calc.shared = Some(&shared_caches);
+                if selected.is_none() {
+                    calc.deps_watch = Some(deps::DynamicWatchTarget::Recorder(&watch_recorder));
+                }
                 if let Some(ref pend_vec) = pending {
                     // Sequential formulas may refer to any parallel batch result, even across sheets.
                     // Borrow the sorted parallel batch slice directly via O(log N) lookup instead of
@@ -24065,6 +25224,10 @@ fn recalc_selected(
                                 calc.fast_scope = fast_scope.as_ref();
                                 calc.cancel = cancel;
                                 calc.shared = Some(&shared_caches);
+                                if selected.is_none() {
+                                    calc.deps_watch =
+                                        Some(deps::DynamicWatchTarget::Recorder(&watch_recorder));
+                                }
                                 calc.batch_results = Some(BatchResults {
                                     values: &batch.values,
                                     pending: &batch.pending,
@@ -24105,6 +25268,10 @@ fn recalc_selected(
                         calc.fast_scope = fast_scope.as_ref();
                         calc.cancel = cancel;
                         calc.shared = Some(&shared_caches);
+                        if selected.is_none() {
+                            calc.deps_watch =
+                                Some(deps::DynamicWatchTarget::Recorder(&watch_recorder));
+                        }
                         calc.volatile_values = std::mem::take(&mut volatile_values);
                         let mut sub_results = Vec::with_capacity(sub_order.len());
                         for &(si, r, c) in &sub_order {
@@ -24300,7 +25467,9 @@ fn recalc_selected(
     }
     // 动态模拟运算表 `{=TABLE(row_in, col_in)}` 原生实时求值：修改输入或源公式后自动重算结果表！
     // P2-1: skip unconditional 1.46M-cell post-recalc scan when no `=TABLE(...)` formula exists!
-    if has_table_formulas && eval_data_tables_cancellable(wb, selected, cancel).is_none() {
+    if has_table_formulas
+        && eval_data_tables_with_deps(wb, selected, cached_graph.as_ref(), None, cancel, true).is_none()
+    {
         return mark_cancelled(wb);
     }
     mark!("结束");
@@ -24322,6 +25491,17 @@ fn recalc_selected(
             sheet.removed_spill_requires_recalc = false;
         }
         wb.mark_recalc_synced();
+        if !wb.sheets.is_empty() {
+            let versions: Vec<crate::store::CellVersion> = wb
+                .sheets
+                .iter()
+                .map(|s| s.cell_version().clone())
+                .collect();
+            wb.sheets[0].shared_lookup.set_recalc_dynamic_watches(
+                versions,
+                std::sync::Arc::new(watch_recorder.into_inner()),
+            );
+        }
     }
     true
 }
@@ -24444,20 +25624,201 @@ pub fn compute_data_table_snapshot(
     cells
 }
 
+#[cfg(test)]
+pub(crate) static DATA_TABLE_EVAL_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+type TableSpec = (Option<(u32, u32)>, Option<(u32, u32)>);
+type DataTableBlock = ((u32, u32), TableSpec, Vec<(u32, u32)>);
+
+fn collect_sheet_data_table_blocks(sh: &Sheet, include_loose: bool) -> Vec<DataTableBlock> {
+    let mut blocks: Vec<DataTableBlock> = Vec::new();
+    let mut covered: HashSet<(u32, u32)> = HashSet::new();
+    for &(anchor, (r1, c1, r2, c2)) in &sh.arrays {
+        if let Some(f) = sh.formula_of(anchor.row, anchor.col)
+            && let Some(spec) = parse_table_formula(f)
+        {
+            let points: Vec<_> = sh
+                .iter_rect_views((r1, c1, r2, c2))
+                .filter(|(_, cell)| cell.formula().is_some_and(is_table_formula))
+                .map(|(p, _)| (p.row, p.col))
+                .collect();
+            covered.extend(points.iter().copied());
+            blocks.push(((r1, c1), spec, points));
+        }
+    }
+    if !include_loose {
+        return blocks;
+    }
+    let mut loose: HashMap<TableSpec, Vec<(u32, u32)>> = HashMap::new();
+    for (cr, view) in sh.formula_cells() {
+        let (r, c) = (cr.row, cr.col);
+        if covered.contains(&(r, c)) {
+            continue;
+        }
+        if let Some(fr) = view.formula_ref() {
+            let probe: &str = match fr {
+                crate::store::FormulaRef::Arc(a) => a.as_ref(),
+                crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
+            };
+            if is_table_formula(probe) {
+                let f_cow = fr.as_cow();
+                if let Some(spec) = parse_table_formula(f_cow.as_ref()) {
+                    loose.entry(spec).or_default().push((r, c));
+                }
+            }
+        }
+    }
+    for (spec, pts) in loose {
+        // 按连通分量（4 邻域）分组，防止同表两个独立运算表误合并
+        let pt_set: HashSet<(u32, u32)> = pts.iter().copied().collect();
+        let mut seen: HashSet<(u32, u32)> = HashSet::new();
+        for start in pts {
+            if !seen.insert(start) {
+                continue;
+            }
+            let mut stack = vec![start];
+            let (mut r1, mut c1) = start;
+            let mut points = Vec::new();
+            while let Some((cr, cc)) = stack.pop() {
+                r1 = r1.min(cr);
+                c1 = c1.min(cc);
+                points.push((cr, cc));
+                for (nr, nc) in [
+                    (cr.wrapping_sub(1), cc),
+                    (cr + 1, cc),
+                    (cr, cc.wrapping_sub(1)),
+                    (cr, cc + 1),
+                ] {
+                    if pt_set.contains(&(nr, nc)) && seen.insert((nr, nc)) {
+                        stack.push((nr, nc));
+                    }
+                }
+            }
+            blocks.push(((r1, c1), spec, points));
+        }
+    }
+    blocks
+}
+
+fn data_table_block_is_touched(
+    si: usize,
+    (r1, c1): (u32, u32),
+    (row_in, col_in): TableSpec,
+    points: &[(u32, u32)],
+    touched_cells: &FxHashSet<deps::CellKey>,
+) -> bool {
+    if r1 == 0 || c1 == 0 {
+        return false;
+    }
+    if let Some((rr, rc)) = row_in
+        && touched_cells.contains(&(si, rr, rc))
+    {
+        return true;
+    }
+    if let Some((cr, cc)) = col_in
+        && touched_cells.contains(&(si, cr, cc))
+    {
+        return true;
+    }
+    match (row_in, col_in) {
+        (Some(_), Some(_)) => {
+            if touched_cells.contains(&(si, r1 - 1, c1 - 1)) {
+                return true;
+            }
+            for &(r, c) in points {
+                if touched_cells.contains(&(si, r, c))
+                    || touched_cells.contains(&(si, r1 - 1, c))
+                    || touched_cells.contains(&(si, r, c1 - 1))
+                {
+                    return true;
+                }
+            }
+        }
+        (None, Some(_)) => {
+            for &(r, c) in points {
+                if touched_cells.contains(&(si, r, c))
+                    || touched_cells.contains(&(si, r1 - 1, c))
+                    || touched_cells.contains(&(si, r, c1 - 1))
+                {
+                    return true;
+                }
+            }
+        }
+        (Some(_), None) => {
+            for &(r, c) in points {
+                if touched_cells.contains(&(si, r, c))
+                    || touched_cells.contains(&(si, r1 - 1, c))
+                    || touched_cells.contains(&(si, r, c1 - 1))
+                {
+                    return true;
+                }
+            }
+        }
+        (None, None) => {}
+    }
+    false
+}
+
+/// Return the `(sheet, r1, c1)` anchors of registered Data Tables affected by `seeds` or `dirty_order`.
+fn find_touched_data_table_anchors(
+    wb: &Workbook,
+    seeds: &[deps::CellKey],
+    dirty_order: impl IntoIterator<Item = deps::CellKey>,
+) -> FxHashSet<deps::CellKey> {
+    let mut touched_cells: FxHashSet<deps::CellKey> =
+        FxHashSet::with_capacity_and_hasher(seeds.len(), fxhash::FxBuildHasher);
+    touched_cells.extend(seeds.iter().copied());
+    touched_cells.extend(dirty_order);
+    let mut anchors = FxHashSet::default();
+    for (si, sh) in wb.sheets.iter().enumerate() {
+        for ((r1, c1), spec, points) in collect_sheet_data_table_blocks(sh, false) {
+            if data_table_block_is_touched(si, (r1, c1), spec, &points, &touched_cells) {
+                anchors.insert((si, r1, c1));
+            }
+        }
+    }
+    anchors
+}
+
 fn eval_data_tables_cancellable(
     wb: &mut Workbook,
     selected: Option<&[bool]>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<Vec<deps::CellKey>> {
+    let base_caches_valid = !wb.needs_full_calc_on_load();
+    eval_data_tables_with_deps(wb, selected, None, None, cancel, base_caches_valid)
+}
+
+fn eval_data_tables_with_deps(
+    wb: &mut Workbook,
+    selected: Option<&[bool]>,
+    deps_opt: Option<&deps::Deps>,
+    only_anchors: Option<&FxHashSet<deps::CellKey>>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    base_caches_valid: bool,
+) -> Option<Vec<deps::CellKey>> {
     let mut all_changed = Vec::new();
-    let mut graph = None;
+    let mut owned_graph: Option<deps::Deps> = None;
     let mut pass = 0;
+    let mut active_anchors: Option<FxHashSet<deps::CellKey>> = only_anchors.cloned();
     loop {
-        let (changed, table_count) = eval_data_table_pass(wb, selected, cancel)?;
+        let (changed, table_count) = eval_data_table_pass(
+            wb,
+            selected,
+            deps_opt,
+            &mut owned_graph,
+            active_anchors.as_ref(),
+            cancel,
+            base_caches_valid,
+        )?;
         if changed.is_empty() {
             break;
         }
-        let g = graph.get_or_insert_with(|| deps::Deps::build_filtered(wb, selected));
+        let g: &deps::Deps = match deps_opt {
+            Some(d) => d,
+            None => owned_graph.get_or_insert_with(|| deps::Deps::build_filtered(wb, selected)),
+        };
         let downstream = g.closure(&changed);
         if !downstream.is_empty() {
             let mut down_order: Vec<deps::CellKey> = downstream.iter().copied().collect();
@@ -24472,11 +25833,17 @@ fn eval_data_tables_cancellable(
             drop(calc);
             write_back(wb, down_res);
         }
+        if active_anchors.is_some() {
+            let next_anchors = find_touched_data_table_anchors(wb, &changed, downstream.iter().copied());
+            active_anchors = Some(next_anchors);
+        }
         all_changed.extend(changed);
         pass += 1;
         // The master or scenario headers can depend on other TABLE results.
         // An acyclic chain settles within one pass per table in any storage order.
-        if pass >= table_count { break; }
+        if pass >= table_count || active_anchors.as_ref().is_some_and(FxHashSet::is_empty) {
+            break;
+        }
     }
     all_changed.sort_unstable();
     all_changed.dedup();
@@ -24486,109 +25853,199 @@ fn eval_data_tables_cancellable(
 fn eval_data_table_pass(
     wb: &mut Workbook,
     selected: Option<&[bool]>,
+    deps_opt: Option<&deps::Deps>,
+    owned_graph: &mut Option<deps::Deps>,
+    only_anchors: Option<&FxHashSet<deps::CellKey>>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    base_caches_valid: bool,
 ) -> Option<(Vec<deps::CellKey>, usize)> {
     let mut table_count = 0;
     let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
-    type TableSpec = (Option<(u32, u32)>, Option<(u32, u32)>);
     let mut changed: Vec<deps::CellKey> = Vec::new();
     let n_sheets = wb.sheets.len();
+    let include_loose = only_anchors.is_none();
     for si in 0..n_sheets {
         if let Some(mask) = selected
             && !mask.get(si).copied().unwrap_or(false)
         {
             continue;
         }
-        // 1) 优先收集 `sheet.arrays` 中登记的 TABLE 区域，再补扫未登记的相邻 `=TABLE(...)` 单元格。
-        let mut blocks: Vec<((u32, u32), TableSpec, Vec<(u32, u32)>)> = Vec::new();
-        let mut covered: HashSet<(u32, u32)> = HashSet::new();
-        {
-            let sh = &wb.sheets[si];
-            for &(anchor, (r1, c1, r2, c2)) in &sh.arrays {
-                if let Some(f) = sh.formula_of(anchor.row, anchor.col)
-                    && let Some(spec) = parse_table_formula(f)
-                {
-                    let points: Vec<_> = sh.iter_rect_views((r1, c1, r2, c2))
-                        .filter(|(_, cell)| cell.formula().is_some_and(is_table_formula))
-                        .map(|(p, _)| (p.row, p.col))
-                        .collect();
-                    covered.extend(points.iter().copied());
-                    blocks.push(((r1, c1), spec, points));
-                }
-            }
-            // 扫描散落未在 sheet.arrays 登记的 `=TABLE(...)` 单元格并按签名聚合矩形
-            let mut loose: HashMap<TableSpec, Vec<(u32, u32)>> = HashMap::new();
-            for (cr, view) in sh.formula_cells() {
-                let (r, c) = (cr.row, cr.col);
-                if covered.contains(&(r, c)) {
-                    continue;
-                }
-                if let Some(fr) = view.formula_ref() {
-                    let probe: &str = match fr {
-                        crate::store::FormulaRef::Arc(a) => a.as_ref(),
-                        crate::store::FormulaRef::Shared { template, .. } => {
-                            template.master_arc().as_ref()
-                        }
-                    };
-                    if is_table_formula(probe) {
-                        let f_cow = fr.as_cow();
-                        if let Some(spec) = parse_table_formula(f_cow.as_ref()) {
-                            loose.entry(spec).or_default().push((r, c));
-                        }
-                    }
-                }
-            }
-            for (spec, pts) in loose {
-                // 按连通分量（4 邻域）分组，防止同表两个独立运算表误合并
-                let pt_set: HashSet<(u32, u32)> = pts.iter().copied().collect();
-                let mut seen: HashSet<(u32, u32)> = HashSet::new();
-                for start in pts {
-                    if !seen.insert(start) {
-                        continue;
-                    }
-                    let mut stack = vec![start];
-                    let (mut r1, mut c1) = start;
-                    let mut points = Vec::new();
-                    while let Some((cr, cc)) = stack.pop() {
-                        r1 = r1.min(cr);
-                        c1 = c1.min(cc);
-                        points.push((cr, cc));
-                        for (nr, nc) in [
-                            (cr.wrapping_sub(1), cc),
-                            (cr + 1, cc),
-                            (cr, cc.wrapping_sub(1)),
-                            (cr, cc + 1),
-                        ] {
-                            if pt_set.contains(&(nr, nc)) && seen.insert((nr, nc)) {
-                                stack.push((nr, nc));
-                            }
-                        }
-                    }
-                    blocks.push(((r1, c1), spec, points));
-                }
-            }
-        }
+        let blocks = collect_sheet_data_table_blocks(&wb.sheets[si], include_loose);
         table_count += blocks.len();
+        if blocks.is_empty() {
+            continue;
+        }
+        let eval_ctx = functions::EvalCtx::from_workbook(wb);
         for ((r1, c1), (row_in, col_in), mut points) in blocks {
-            if r1 == 0 || c1 == 0 {
+            if r1 == 0 || c1 == 0 || points.is_empty() {
                 continue;
             }
-            // Set scenario inputs on a snapshot so cancellation or normal evaluation
-            // preserves the original formulas and metadata on the input cells.
-            let mut scenario = wb.clone();
-            let mut computed = Vec::new();
+            if let Some(filter) = only_anchors
+                && !filter.contains(&(si, r1, c1))
+            {
+                continue;
+            }
+            if row_in.is_none() && col_in.is_none() {
+                continue;
+            }
+            if cancelled() {
+                return None;
+            }
+            #[cfg(test)]
+            DATA_TABLE_EVAL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+            // Build exact forward dependency scope from `(row_in, col_in)` so unaffected workbook
+            // formulas reuse cached values in O(1) instead of re-evaluating the entire workbook.
+            let mut input_seeds: Vec<deps::CellKey> = Vec::with_capacity(2);
+            if let Some((rr, rc)) = row_in {
+                input_seeds.push((si, rr, rc));
+            }
+            if let Some((cr, cc)) = col_in {
+                input_seeds.push((si, cr, cc));
+            }
+            let g: &deps::Deps = match deps_opt {
+                Some(d) => d,
+                None => owned_graph.get_or_insert_with(|| deps::Deps::build_filtered(wb, selected)),
+            };
+            let table_scope: Option<HashSet<deps::CellKey>> =
+                if base_caches_valid && !wb.calc_iterate && !wb.precision_as_displayed && !g.requires_full_recalc() {
+                    Some(g.closure_with_dynamic(&input_seeds))
+                } else {
+                    None
+                };
+            let fast_scope: Option<FastScope> = table_scope
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(FastScope::from_std);
+            let shared_base = if let Some(ref ts) = table_scope {
+                Some(SharedCalcCaches::with_excluded_cells(
+                    input_seeds.iter().copied().chain(ts.iter().copied()),
+                ))
+            } else {
+                None
+            };
+            let wb_base = wb.clone_for_calc();
+
+            let mut computed: Vec<(u32, u32, crate::model::Value)> = Vec::with_capacity(points.len());
             match (row_in, col_in) {
                 (Some((rr, rc)), Some((cr, cc))) => {
-                    for (r, c) in points {
-                        if cancelled() { return None; }
-                        scenario.sheets[si].set(rr, rc, Cell {
-                            value: wb.sheets[si].value(r1 - 1, c), formula: None,
+                    let workers = if !wb.calc_iterate && !wb.precision_as_displayed && points.len() >= 4 {
+                        pool::max_workers().min(points.len() / 2).clamp(1, 8)
+                    } else {
+                        1
+                    };
+                    if workers >= 2 {
+                        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+                        let next_idx = AtomicUsize::new(0);
+                        let aborted = AtomicBool::new(false);
+                        let results: Vec<std::sync::Mutex<Vec<(u32, u32, crate::model::Value)>>> =
+                            (0..workers).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+                        let pts_ref = &points;
+                        let base_ref = &wb_base;
+                        let ts_ref = table_scope.as_ref();
+                        let fs_ref = fast_scope.as_ref();
+                        let sh_ref = shared_base.as_ref();
+                        pool::run_parallel(workers, |wid| {
+                            let _tls = TlsCtxGuard::enter(eval_ctx);
+                            let mut scenario = base_ref.clone_for_calc();
+                            let mut local = Vec::new();
+                            loop {
+                                if aborted.load(Ordering::Relaxed)
+                                    || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                                {
+                                    aborted.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if i >= pts_ref.len() {
+                                    break;
+                                }
+                                let (r, c) = pts_ref[i];
+                                scenario.sheets[si].set(
+                                    rr,
+                                    rc,
+                                    Cell {
+                                        value: base_ref.sheets[si].value(r1 - 1, c),
+                                        formula: None,
+                                    },
+                                );
+                                scenario.sheets[si].set(
+                                    cr,
+                                    cc,
+                                    Cell {
+                                        value: base_ref.sheets[si].value(r, c1 - 1),
+                                        formula: None,
+                                    },
+                                );
+                                let mut calc = Calc::with_ctx(
+                                    &scenario,
+                                    eval_ctx,
+                                    false,
+                                    eval_ctx.date_system,
+                                    eval_ctx.now_snapshot,
+                                    ts_ref,
+                                    sh_ref,
+                                );
+                                calc.fast_scope = fs_ref;
+                                calc.cancel = cancel;
+                                let v = calc.cell_value(si, r1 - 1, c1 - 1);
+                                if calc.aborted {
+                                    aborted.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                                local.push((r, c, from_fvalue(&v)));
+                            }
+                            if let Ok(mut slot) = results[wid].lock() {
+                                *slot = local;
+                            }
                         });
-                        scenario.sheets[si].set(cr, cc, Cell {
-                            value: wb.sheets[si].value(r, c1 - 1), formula: None,
-                        });
-                        let mut calc = Calc::new(&scenario);
-                        computed.push((r, c, from_fvalue(&calc.cell_value(si, r1 - 1, c1 - 1))));
+                        if aborted.load(Ordering::Relaxed) || cancelled() {
+                            return None;
+                        }
+                        for slot in results {
+                            if let Ok(mut v) = slot.into_inner() {
+                                computed.append(&mut v);
+                            }
+                        }
+                    } else {
+                        let mut scenario = wb_base;
+                        for (r, c) in points {
+                            if cancelled() {
+                                return None;
+                            }
+                            scenario.sheets[si].set(
+                                rr,
+                                rc,
+                                Cell {
+                                    value: wb.sheets[si].value(r1 - 1, c),
+                                    formula: None,
+                                },
+                            );
+                            scenario.sheets[si].set(
+                                cr,
+                                cc,
+                                Cell {
+                                    value: wb.sheets[si].value(r, c1 - 1),
+                                    formula: None,
+                                },
+                            );
+                            let mut calc = Calc::with_ctx(
+                                &scenario,
+                                eval_ctx,
+                                false,
+                                eval_ctx.date_system,
+                                eval_ctx.now_snapshot,
+                                table_scope.as_ref(),
+                                shared_base.as_ref(),
+                            );
+                            calc.fast_scope = fast_scope.as_ref();
+                            calc.cancel = cancel;
+                            let v = calc.cell_value(si, r1 - 1, c1 - 1);
+                            if calc.aborted {
+                                return None;
+                            }
+                            computed.push((r, c, from_fvalue(&v)));
+                        }
                     }
                 }
                 (None, Some(input)) | (Some(input), None) => {
@@ -24596,19 +26053,120 @@ fn eval_data_table_pass(
                     let column_table = col_in.is_some();
                     let axis = |&(r, c): &(u32, u32)| if column_table { r } else { c };
                     points.sort_unstable_by_key(axis);
-                    for group in points.chunk_by(|a, b| axis(a) == axis(b)) {
-                        if cancelled() { return None; }
-                        let (row, col) = group[0];
-                        let value = if column_table {
-                            wb.sheets[si].value(row, c1 - 1)
-                        } else {
-                            wb.sheets[si].value(r1 - 1, col)
-                        };
-                        scenario.sheets[si].set(input.0, input.1, Cell { value, formula: None });
-                        let mut calc = Calc::new(&scenario);
-                        for &(r, c) in group {
-                            let (mr, mc) = if column_table { (r1 - 1, c) } else { (r, c1 - 1) };
-                            computed.push((r, c, from_fvalue(&calc.cell_value(si, mr, mc))));
+                    let groups: Vec<&[(u32, u32)]> =
+                        points.chunk_by(|a, b| axis(a) == axis(b)).collect();
+                    let workers = if !wb.calc_iterate && !wb.precision_as_displayed && groups.len() >= 4 {
+                        pool::max_workers().min(groups.len() / 2).clamp(1, 8)
+                    } else {
+                        1
+                    };
+                    if workers >= 2 {
+                        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+                        let next_idx = AtomicUsize::new(0);
+                        let aborted = AtomicBool::new(false);
+                        let results: Vec<std::sync::Mutex<Vec<(u32, u32, crate::model::Value)>>> =
+                            (0..workers).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+                        let groups_ref = &groups;
+                        let base_ref = &wb_base;
+                        let ts_ref = table_scope.as_ref();
+                        let fs_ref = fast_scope.as_ref();
+                        let sh_ref = shared_base.as_ref();
+                        pool::run_parallel(workers, |wid| {
+                            let _tls = TlsCtxGuard::enter(eval_ctx);
+                            let mut scenario = base_ref.clone_for_calc();
+                            let mut local = Vec::new();
+                            loop {
+                                if aborted.load(Ordering::Relaxed)
+                                    || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                                {
+                                    aborted.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                                let gi = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if gi >= groups_ref.len() {
+                                    break;
+                                }
+                                let group = groups_ref[gi];
+                                let (row, col) = group[0];
+                                let value = if column_table {
+                                    base_ref.sheets[si].value(row, c1 - 1)
+                                } else {
+                                    base_ref.sheets[si].value(r1 - 1, col)
+                                };
+                                scenario.sheets[si].set(
+                                    input.0,
+                                    input.1,
+                                    Cell { value, formula: None },
+                                );
+                                let mut calc = Calc::with_ctx(
+                                    &scenario,
+                                    eval_ctx,
+                                    false,
+                                    eval_ctx.date_system,
+                                    eval_ctx.now_snapshot,
+                                    ts_ref,
+                                    sh_ref,
+                                );
+                                calc.fast_scope = fs_ref;
+                                calc.cancel = cancel;
+                                for &(r, c) in group {
+                                    let (mr, mc) = if column_table { (r1 - 1, c) } else { (r, c1 - 1) };
+                                    let v = calc.cell_value(si, mr, mc);
+                                    if calc.aborted {
+                                        aborted.store(true, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    local.push((r, c, from_fvalue(&v)));
+                                }
+                            }
+                            if let Ok(mut slot) = results[wid].lock() {
+                                *slot = local;
+                            }
+                        });
+                        if aborted.load(Ordering::Relaxed) || cancelled() {
+                            return None;
+                        }
+                        for slot in results {
+                            if let Ok(mut v) = slot.into_inner() {
+                                computed.append(&mut v);
+                            }
+                        }
+                    } else {
+                        let mut scenario = wb_base;
+                        for group in groups {
+                            if cancelled() {
+                                return None;
+                            }
+                            let (row, col) = group[0];
+                            let value = if column_table {
+                                wb.sheets[si].value(row, c1 - 1)
+                            } else {
+                                wb.sheets[si].value(r1 - 1, col)
+                            };
+                            scenario.sheets[si].set(
+                                input.0,
+                                input.1,
+                                Cell { value, formula: None },
+                            );
+                            let mut calc = Calc::with_ctx(
+                                &scenario,
+                                eval_ctx,
+                                false,
+                                eval_ctx.date_system,
+                                eval_ctx.now_snapshot,
+                                table_scope.as_ref(),
+                                shared_base.as_ref(),
+                            );
+                            calc.fast_scope = fast_scope.as_ref();
+                            calc.cancel = cancel;
+                            for &(r, c) in group {
+                                let (mr, mc) = if column_table { (r1 - 1, c) } else { (r, c1 - 1) };
+                                let v = calc.cell_value(si, mr, mc);
+                                if calc.aborted {
+                                    return None;
+                                }
+                                computed.push((r, c, from_fvalue(&v)));
+                            }
                         }
                     }
                 }
@@ -26419,5 +27977,361 @@ mod calc_sheet_tests {
         assert_eq!(reloaded.sheet(0).value(0, 1), crate::Value::Number(20.0));
         assert_eq!(reloaded.sheet(0).value(1, 1), crate::Value::Number(40.0));
         assert_eq!(reloaded.sheet(0).value(2, 1), crate::Value::Error(ErrKind::Name));
+    }
+
+    #[test]
+    fn pf_track2_ext_link_ifs_uses_col_index_and_matches_local_parity() {
+        use std::sync::atomic::Ordering;
+        use crate::model::{Cell, Value, Workbook};
+        use crate::xlinks::ExternalBook;
+
+        let mut ext_wb = Workbook::new_blank();
+        ext_wb.sheets[0].name = "Ledger".into();
+        let rows = 1_500u32;
+        let regions = ["Alpha-1", "Beta-2", "Gamma-3", "Alpha-9"];
+        let depts = ["Sales", "Ops", "Fin"];
+        {
+            let sh = ext_wb.sheet_mut(0);
+            for r in 0..rows {
+                let reg = regions[(r as usize) % regions.len()];
+                let dep = depts[((r as usize) / 2) % depts.len()];
+                let dt = 45_000.0 + ((r * 5) % 200) as f64;
+                let amt = ((r % 73) as f64) * 2.0 + 1.0;
+                sh.set(r, 0, Cell { value: Value::Text(reg.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Text(dep.into()), formula: None });
+                sh.set(r, 2, Cell { value: Value::Number(dt), formula: None });
+                sh.set(r, 3, Cell { value: Value::Number(amt), formula: None });
+                // Extra wide columns to ensure single-col reads don't scan full width
+                for extra_c in 4..10u32 {
+                    sh.set(r, extra_c, Cell { value: Value::Number((r + extra_c) as f64), formula: None });
+                }
+            }
+        }
+
+        // Build local reference workbook AND external-link workbook with identical queries
+        let mut local_wb = Workbook::new_blank();
+        local_wb.sheets[0] = ext_wb.sheets[0].clone();
+        local_wb.sheets.push(crate::model::Sheet::new("Report"));
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Report".into();
+        wb.links.push(ExternalBook {
+            index: 1,
+            target: "ledger.xlsx".into(),
+            sheets: vec!["Ledger".into()],
+            ..Default::default()
+        });
+        let queries = [
+            ("=SUMIFS('{P}Ledger'!$D$1:$D$1500,'{P}Ledger'!$A$1:$A$1500,\"Alpha-1\",'{P}Ledger'!$B$1:$B$1500,\"Sales\")"),
+            ("=COUNTIFS('{P}Ledger'!$A$1:$A$1500,\"Alpha-1\",'{P}Ledger'!$B$1:$B$1500,\"Sales\")"),
+            ("=AVERAGEIFS('{P}Ledger'!$D$1:$D$1500,'{P}Ledger'!$C$1:$C$1500,\">=45040\",'{P}Ledger'!$C$1:$C$1500,\"<=45140\")"),
+            ("=MINIFS('{P}Ledger'!$D$1:$D$1500,'{P}Ledger'!$A$1:$A$1500,\"Beta-2\",'{P}Ledger'!$C$1:$C$1500,\">=45020\",'{P}Ledger'!$C$1:$C$1500,\"<=45160\")"),
+            ("=MAXIFS('{P}Ledger'!$D$1:$D$1500,'{P}Ledger'!$A$1:$A$1500,\"Beta-2\",'{P}Ledger'!$C$1:$C$1500,\">=45020\",'{P}Ledger'!$C$1:$C$1500,\"<=45160\")"),
+            ("=SUMIFS('{P}Ledger'!$D$1:$D$1500,'{P}Ledger'!$A$1:$A$1500,\"Alpha*\")"),
+            ("=SUMIF('{P}Ledger'!$A$1:$A$1500,\"Alpha*\",'{P}Ledger'!$D$1:$D$1500)"),
+            ("=COUNTIF('{P}Ledger'!$C$1:$C$1500,\">=45100\")"),
+            ("=SUMIFS('{P}Ledger'!$D:$D,'{P}Ledger'!$A:$A,\"Gamma-3\",'{P}Ledger'!$C:$C,\">=45050\")"),
+        ];
+        for (i, tpl) in queries.iter().enumerate() {
+            let f_loc = tpl.replace("{P}", "");
+            let f_ext = tpl.replace("{P}", "[1]");
+            local_wb.sheet_mut(1).set(i as u32, 0, Cell { value: Value::Empty, formula: Some(f_loc.into()) });
+            wb.sheet_mut(0).set(i as u32, 0, Cell { value: Value::Empty, formula: Some(f_ext.into()) });
+        }
+        // Add 60 grouped-ordered external queries to verify index reuse
+        for q in 0..60u32 {
+            let reg = regions[(q as usize) % regions.len()];
+            let lo = 45_010 + (q % 10) * 10;
+            let hi = lo + 80;
+            let f_loc = format!("=SUMIFS(Ledger!$D$1:$D$1500,Ledger!$A$1:$A$1500,\"{reg}\",Ledger!$C$1:$C$1500,\">={lo}\",Ledger!$C$1:$C$1500,\"<={hi}\")");
+            let f_ext = format!("=SUMIFS('[1]Ledger'!$D$1:$D$1500,'[1]Ledger'!$A$1:$A$1500,\"{reg}\",'[1]Ledger'!$C$1:$C$1500,\">={lo}\",'[1]Ledger'!$C$1:$C$1500,\"<={hi}\")");
+            local_wb.sheet_mut(1).set(20 + q, 0, Cell { value: Value::Empty, formula: Some(f_loc.into()) });
+            wb.sheet_mut(0).set(20 + q, 0, Cell { value: Value::Empty, formula: Some(f_ext.into()) });
+        }
+        // Sync external cache from `ext_wb`
+        let bf = &crate::xlinks::build_book_filters(&wb)[0];
+        let mut sync_state = None;
+        assert!(crate::xlinks::sync_open_link(&mut wb.links[0], &ext_wb, bf, &mut sync_state));
+
+        recalc_all_force(&mut local_wb);
+        let builds_before = crate::xlinks::EXT_COL_INDEX_BUILDS.load(Ordering::Relaxed);
+        recalc_all_force(&mut wb);
+        let builds_delta = crate::xlinks::EXT_COL_INDEX_BUILDS
+            .load(Ordering::Relaxed)
+            .saturating_sub(builds_before);
+        assert!(
+            builds_delta >= 1 && builds_delta <= 4,
+            "ExtColIndex should be built lazily once per cache, not per query: builds_delta={builds_delta}"
+        );
+
+        let check_eq = |got: Value, exp: Value, label: &str| match (got, exp) {
+            (Value::Number(a), Value::Number(b)) => assert!(
+                (a - b).abs() <= 1e-6 * b.abs().max(1.0),
+                "{label}: ext={a}, local={b}"
+            ),
+            (a, b) => assert_eq!(a, b, "{label}"),
+        };
+        for i in 0..queries.len() {
+            check_eq(wb.sheet(0).value(i as u32, 0), local_wb.sheet(1).value(i as u32, 0), queries[i]);
+        }
+        for q in 0..60u32 {
+            check_eq(
+                wb.sheet(0).value(20 + q, 0),
+                local_wb.sheet(1).value(20 + q, 0),
+                "ext grouped-ordered",
+            );
+        }
+
+        // Unrefreshed link with empty cache still returns `#REF!` when unrefreshed
+        let mut unref = Workbook::new_blank();
+        unref.links.push(ExternalBook {
+            index: 1,
+            target: "missing.xlsx".into(),
+            sheets: vec!["Ledger".into()],
+            ..Default::default()
+        });
+        unref.sheet_mut(0).set(0, 0, Cell {
+            value: Value::Empty,
+            formula: Some("=SUMIFS('[1]Ledger'!$D$1:$D$10,'[1]Ledger'!$A$1:$A$10,\"X\")".into()),
+        });
+        recalc_all_force(&mut unref);
+        assert_eq!(unref.sheet(0).value(0, 0), Value::Error(ErrKind::Ref));
+    }
+
+    #[test]
+    fn pf_track2_forecast_ets_fft_seasonality_caching_and_abort() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::model::{Cell, Value, Workbook};
+
+        // Part A: FFT `detect_seasonality_cancellable` detects true periods cleanly across scales
+        for period in [4usize, 7, 12, 24, 52, 96] {
+            let n = period * 5;
+            let series: Vec<f64> = (0..n)
+                .map(|i| {
+                    let phase = 2.0 * std::f64::consts::PI * (i as f64) / (period as f64);
+                    100.0 + 0.1 * (i as f64) + 25.0 * phase.sin()
+                })
+                .collect();
+            let det = extra::detect_seasonality_cancellable(&series, &mut || false);
+            assert_eq!(det, Some(period), "FFT seasonality detection failed for period={period}");
+        }
+        let non_seasonal: Vec<f64> = (0..120).map(|i| 10.0 + 3.0 * (i as f64)).collect();
+        assert_eq!(
+            extra::detect_seasonality_cancellable(&non_seasonal, &mut || false),
+            Some(1),
+            "pure linear trend must be non-seasonal"
+        );
+
+        // Part B: 40 dragged FORECAST.ETS / CONFINT / STAT / SEASONALITY formulas share ONE fit!
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            for i in 0..72u32 {
+                let phase = 2.0 * std::f64::consts::PI * (i as f64) / 12.0;
+                sh.set(i, 0, Cell { value: Value::Number((i + 1) as f64), formula: None });
+                sh.set(i, 1, Cell { value: Value::Number(100.0 + 2.0 * (i as f64) + 15.0 * phase.sin()), formula: None });
+            }
+            for k in 0..30u32 {
+                let target = 73 + k;
+                sh.set(k, 3, Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=FORECAST.ETS({target},$B$1:$B$72,$A$1:$A$72)").into()),
+                });
+            }
+            for k in 0..5u32 {
+                let target = 73 + k;
+                sh.set(k, 4, Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=FORECAST.ETS.CONFINT({target},$B$1:$B$72,$A$1:$A$72,0.95)").into()),
+                });
+            }
+            for s in 1..=8u32 {
+                sh.set(s - 1, 5, Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=FORECAST.ETS.STAT($B$1:$B$72,$A$1:$A$72,{s})").into()),
+                });
+            }
+            sh.set(0, 6, Cell {
+                value: Value::Empty,
+                formula: Some("=FORECAST.ETS.SEASONALITY($B$1:$B$72,$A$1:$A$72)".into()),
+            });
+        }
+        let fits_before = extra::ETS_FIT_COUNT.load(Ordering::Relaxed);
+        recalc_all_force(&mut wb);
+        let fits_delta = extra::ETS_FIT_COUNT
+            .load(Ordering::Relaxed)
+            .saturating_sub(fits_before);
+        assert!(
+            fits_delta >= 1 && fits_delta <= 3,
+            "40+ dragged FORECAST.ETS* formulas should share cached ETS fit, got fits_delta={fits_delta}"
+        );
+        assert_eq!(wb.sheet(0).value(0, 6), Value::Number(12.0));
+        assert_eq!(wb.sheet(0).value(7, 5), Value::Number(1.0)); // STAT(8) = step = 1.0
+        assert!(matches!(wb.sheet(0).value(0, 3), Value::Number(v) if v.is_finite() && v > 200.0));
+        assert!(matches!(wb.sheet(0).value(0, 4), Value::Number(v) if v.is_finite() && v > 0.0));
+
+        // Part C: Pre-set cancel flag aborts FORECAST.ETS immediately
+        let cancel = AtomicBool::new(true);
+        let res = eval_formula_cancelable(
+            &wb,
+            0,
+            "=FORECAST.ETS(80,$B$1:$B$72,$A$1:$A$72)",
+            Some(&cancel),
+            None,
+        );
+        assert!(res.is_none(), "pre-set cancel flag must abort FORECAST.ETS");
+    }
+
+    #[test]
+    fn pf_track2_data_tables_skip_unrelated_edits_and_parallel_scoped_eval() {
+        use std::sync::atomic::AtomicBool;
+        use crate::model::{Cell, CellRef, Value, Workbook};
+
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            // Model inputs: B1 (row_in) = 10, B2 (col_in) = 2; helper C1 = B1*B2, unrelated Z1 = 777
+            sh.set(0, 1, Cell { value: Value::Number(10.0), formula: None }); // B1
+            sh.set(1, 1, Cell { value: Value::Number(2.0), formula: None }); // B2
+            sh.set(0, 2, Cell { value: Value::Empty, formula: Some("=B1*B2".into()) }); // C1
+            sh.set(0, 25, Cell { value: Value::Number(777.0), formula: None }); // Z1 (unrelated)
+            sh.set(1, 25, Cell { value: Value::Empty, formula: Some("=Z1+3".into()) }); // Z2 (unrelated formula)
+            // 2-var Data Table at E5:L12 (8x8 = 64 scenario points), master at D4 = C1+100
+            sh.set(3, 3, Cell { value: Value::Empty, formula: Some("=C1+100".into()) }); // D4 master
+            for c in 0..8u32 {
+                sh.set(3, 4 + c, Cell { value: Value::Number(((c + 1) * 10) as f64), formula: None });
+            }
+            for r in 0..8u32 {
+                sh.set(4 + r, 3, Cell { value: Value::Number((r + 1) as f64), formula: None });
+            }
+            let tbl_f: std::sync::Arc<str> = "=TABLE(B1,B2)".into();
+            for r in 4..12u32 {
+                for c in 4..12u32 {
+                    sh.set(r, c, Cell { value: Value::Empty, formula: Some(tbl_f.clone()) });
+                }
+            }
+            sh.arrays.push((CellRef::new(4, 4), (4, 4, 11, 11)));
+            // Downstream formula depending on a Data Table output cell E5 (= 10*1 + 100 = 110)
+            sh.set(15, 4, Cell { value: Value::Empty, formula: Some("=E5*2".into()) });
+
+            // 1-var column Data Table at B20:B27 (8 points) with master B19 = B2*B2+5
+            sh.set(18, 1, Cell { value: Value::Empty, formula: Some("=B2*B2+5".into()) });
+            let tbl1_f: std::sync::Arc<str> = "=TABLE(,B2)".into();
+            for r in 0..8u32 {
+                sh.set(19 + r, 0, Cell { value: Value::Number((r + 2) as f64), formula: None });
+                sh.set(19 + r, 1, Cell { value: Value::Empty, formula: Some(tbl1_f.clone()) });
+            }
+            sh.arrays.push((CellRef::new(19, 1), (19, 1, 26, 1)));
+        }
+
+        recalc_all_force(&mut wb);
+        for r in 0..8u32 {
+            for c in 0..8u32 {
+                let exp = ((c + 1) * 10) as f64 * (r + 1) as f64 + 100.0;
+                assert_eq!(wb.sheet(0).value(4 + r, 4 + c), Value::Number(exp));
+            }
+        }
+        assert_eq!(wb.sheet(0).value(15, 4), Value::Number(220.0));
+        for r in 0..8u32 {
+            let x = (r + 2) as f64;
+            assert_eq!(wb.sheet(0).value(19 + r, 1), Value::Number(x * x + 5.0));
+        }
+
+        // Unrelated edit at Z1 must NOT re-evaluate Data Tables!
+        let deps = deps::Deps::build_after_recalc(&wb);
+        // Put a sentinel cache in E5 to prove the Data Table was NOT re-run on unrelated edit
+        wb.sheet_mut(0).set_formula_cache(4, 4, Value::Number(-999.0));
+        wb.sheet_mut(0).set(0, 25, Cell { value: Value::Number(888.0), formula: None });
+        let n_unrel = recalc_dirty(&mut wb, &deps, &[(0, 0, 25)]);
+        assert_eq!(n_unrel, 1, "only unrelated Z2 should recalc, not the Data Tables");
+        assert_eq!(wb.sheet(0).value(1, 25), Value::Number(891.0));
+        assert_eq!(
+            wb.sheet(0).value(4, 4),
+            Value::Number(-999.0),
+            "sentinel proves Data Table was completely skipped on unrelated edit"
+        );
+
+        // Editing a scenario header (E4: 10 -> 20) MUST re-evaluate the 2-var Data Table & downstream E16!
+        wb.sheet_mut(0).set(3, 4, Cell { value: Value::Number(20.0), formula: None });
+        let n_hdr = recalc_dirty(&mut wb, &deps, &[(0, 3, 4)]);
+        assert!(n_hdr > 0);
+        assert_eq!(wb.sheet(0).value(4, 4), Value::Number(120.0)); // 20*1 + 100
+        assert_eq!(wb.sheet(0).value(15, 4), Value::Number(240.0)); // E5*2 downstream updated!
+
+        // Editing master formula D4 (=C1+100 -> =C1+200) updates the entire 2-var table
+        wb.sheet_mut(0).set(3, 3, Cell { value: Value::Empty, formula: Some("=C1+200".into()) });
+        let mut deps2 = deps;
+        deps2.update_cell(&wb, (0, 3, 3));
+        recalc_dirty(&mut wb, &deps2, &[(0, 3, 3)]);
+        assert_eq!(wb.sheet(0).value(4, 4), Value::Number(220.0));
+        assert_eq!(wb.sheet(0).value(11, 11), Value::Number(80.0 * 8.0 + 200.0));
+        assert_eq!(wb.sheet(0).value(15, 4), Value::Number(440.0));
+
+        // Cancellation honored immediately
+        let cancel = AtomicBool::new(true);
+        assert!(eval_data_tables_cancellable(&mut wb, None, Some(&cancel)).is_none());
+    }
+
+    #[test]
+    fn pf_track2_db_formula_criteria_clamps_whole_column_and_honors_abort() {
+        use std::sync::atomic::AtomicBool;
+        use crate::model::{Cell, Value, Workbook};
+
+        let mut wb = Workbook::new_blank();
+        let rows = 200u32;
+        let mut exp_sum = 0.0;
+        let mut exp_cnt = 0usize;
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Region".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Sales".into()), formula: None });
+            for r in 1..=rows {
+                let reg = if r % 2 == 0 { "East" } else { "West" };
+                let sales = (r * 3) as f64;
+                if reg == "East" && sales > 300.0 {
+                    exp_sum += sales;
+                    exp_cnt += 1;
+                }
+                sh.set(r, 0, Cell { value: Value::Text(reg.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(sales), formula: None });
+            }
+            // Criteria 1 (F1:G2): header "Region"="East" + blank-header formula `=B2>300`
+            sh.set(0, 5, Cell { value: Value::Text("Region".into()), formula: None });
+            sh.set(1, 5, Cell { value: Value::Text("East".into()), formula: None });
+            sh.set(1, 6, Cell { value: Value::Empty, formula: Some("=B2>300".into()) });
+            // Criteria 2 (I1:I2): blank-matching formula `=B2=""` on whole-column `A:B` (1,048,576 rows)
+            sh.set(1, 8, Cell { value: Value::Empty, formula: Some("=B2=\"\"".into()) });
+            // Criteria 3 (K1:K2): unique row match for DGET `=B2=600` (only row 200 has 600)
+            sh.set(1, 10, Cell { value: Value::Empty, formula: Some("=B2=600".into()) });
+
+            sh.set(5, 5, Cell { value: Value::Empty, formula: Some("=DSUM(A:B,\"Sales\",F1:G2)".into()) });
+            sh.set(6, 5, Cell { value: Value::Empty, formula: Some("=DCOUNT(A:B,\"Sales\",F1:G2)".into()) });
+            sh.set(7, 5, Cell { value: Value::Empty, formula: Some("=DAVERAGE(A:B,\"Sales\",F1:G2)".into()) });
+            sh.set(8, 5, Cell { value: Value::Empty, formula: Some("=DCOUNT(A:B,,I1:I2)".into()) });
+            sh.set(9, 5, Cell { value: Value::Empty, formula: Some("=DGET(A:B,\"Sales\",K1:K2)".into()) });
+        }
+
+        let t0 = std::time::Instant::now();
+        recalc_all_force(&mut wb);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "whole-column DSUM/DCOUNT with formula criteria must clamp tail blanks: took {elapsed:?}"
+        );
+
+        let sh = wb.sheet(0);
+        assert_eq!(sh.value(5, 5), Value::Number(exp_sum));
+        assert_eq!(sh.value(6, 5), Value::Number(exp_cnt as f64));
+        assert_eq!(sh.value(7, 5), Value::Number(exp_sum / exp_cnt as f64));
+        // Total data rows in A:B = 1_048_575; populated rows = 200 -> 1_048_375 blank rows match `=B2=""`
+        assert_eq!(sh.value(8, 5), Value::Number((1_048_575 - rows) as f64));
+        assert_eq!(sh.value(9, 5), Value::Number(600.0));
+
+        // Abort check honored
+        let cancel = AtomicBool::new(true);
+        assert!(
+            eval_formula_cancelable(&wb, 0, "=DSUM(A:B,\"Sales\",F1:G2)", Some(&cancel), None)
+                .is_none()
+        );
     }
 }

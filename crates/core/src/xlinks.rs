@@ -22,17 +22,78 @@ use quick_xml::Reader;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+/// Lazy per-`(slot, col)` columnar index over `ExternalCache` built once in a single linear pass.
+/// Eliminates full-width row-major `BTreeMap` scans on single-column external SUMIFS/VLOOKUP reads.
+#[derive(Debug, Default)]
+pub(crate) struct ExtColIndex {
+    pub(crate) cols: crate::formula::fxhash::FxHashMap<(usize, u32), Vec<(u32, Value)>>,
+    pub(crate) sheet_bounds: crate::formula::fxhash::FxHashMap<usize, (u32, u32)>,
+}
+
+impl ExtColIndex {
+    #[inline]
+    pub fn col_slice(&self, slot: usize, col: u32, r1: u32, r2: u32) -> &[(u32, Value)] {
+        let Some(entries) = self.cols.get(&(slot, col)) else {
+            return &[];
+        };
+        if r1 > r2 {
+            return &[];
+        }
+        let lo = entries.partition_point(|&(r, _)| r < r1);
+        let hi = entries[lo..].partition_point(|&(r, _)| r <= r2) + lo;
+        &entries[lo..hi]
+    }
+
+    #[inline]
+    pub fn col_max_row(&self, slot: usize, col: u32) -> Option<u32> {
+        self.cols.get(&(slot, col)).and_then(|v| v.last().map(|&(r, _)| r))
+    }
+
+    #[inline]
+    pub fn bounds(&self, slot: usize) -> (u32, u32) {
+        self.sheet_bounds.get(&slot).copied().unwrap_or((0, 0))
+    }
+}
+
+#[cfg(test)]
+pub(crate) static EXT_COL_INDEX_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+type ExtColIndexSlot = std::sync::Arc<
+    std::sync::RwLock<
+        Option<(
+            std::sync::Weak<BTreeMap<(usize, u32, u32), Value>>,
+            std::sync::Arc<ExtColIndex>,
+        )>,
+    >,
+>;
+
 /// 引用计数写时复制的外部工作簿单元格缓存，使 `Workbook::clone()`（后台重算、自动保存）为 O(1)。
-#[derive(Clone, Debug, Default)]
-pub struct ExternalCache(pub std::sync::Arc<BTreeMap<(usize, u32, u32), Value>>);
+#[derive(Clone, Debug)]
+pub struct ExternalCache(
+    pub std::sync::Arc<BTreeMap<(usize, u32, u32), Value>>,
+    ExtColIndexSlot,
+);
+
+impl Default for ExternalCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl ExternalCache {
     pub fn new() -> Self {
-        Self(std::sync::Arc::new(BTreeMap::new()))
+        Self(
+            std::sync::Arc::new(BTreeMap::new()),
+            std::sync::Arc::new(std::sync::RwLock::new(None)),
+        )
     }
 
     pub fn from_map(map: BTreeMap<(usize, u32, u32), Value>) -> Self {
-        Self(std::sync::Arc::new(map))
+        Self(
+            std::sync::Arc::new(map),
+            std::sync::Arc::new(std::sync::RwLock::new(None)),
+        )
     }
 
     pub fn is_empty(&self) -> bool {
@@ -40,13 +101,68 @@ impl ExternalCache {
     }
 
     pub fn insert(&mut self, k: (usize, u32, u32), v: Value) -> Option<Value> {
+        self.invalidate_col_index();
         std::sync::Arc::make_mut(&mut self.0).insert(k, v)
+    }
+
+    pub fn remove(&mut self, k: &(usize, u32, u32)) -> Option<Value> {
+        if !self.0.contains_key(k) {
+            return None;
+        }
+        self.invalidate_col_index();
+        std::sync::Arc::make_mut(&mut self.0).remove(k)
+    }
+
+    #[inline]
+    pub fn invalidate_col_index(&mut self) {
+        self.1 = std::sync::Arc::new(std::sync::RwLock::new(None));
     }
 
     pub fn clear(&mut self) {
         if !self.0.is_empty() {
             self.0 = std::sync::Arc::new(BTreeMap::new());
+            self.invalidate_col_index();
         }
+    }
+
+    /// Lazily build and cache a per-`(slot, col)` columnar index for this `ExternalCache` snapshot.
+    /// Automatically invalidates if `self.0` was mutated via `Arc::make_mut`.
+    pub(crate) fn col_index(&self) -> std::sync::Arc<ExtColIndex> {
+        let ptr = std::sync::Arc::as_ptr(&self.0);
+        if let Ok(rg) = self.1.read()
+            && let Some((weak, idx)) = rg.as_ref()
+            && weak.as_ptr() == ptr
+            && weak.strong_count() > 0
+        {
+            return idx.clone();
+        }
+        let mut cols: crate::formula::fxhash::FxHashMap<(usize, u32), Vec<(u32, Value)>> =
+            Default::default();
+        let mut sheet_bounds: crate::formula::fxhash::FxHashMap<usize, (u32, u32)> =
+            Default::default();
+        for (&(slot, row, col), val) in self.0.iter() {
+            cols.entry((slot, col)).or_default().push((row, val.clone()));
+            sheet_bounds
+                .entry(slot)
+                .and_modify(|(mr, mc)| {
+                    *mr = (*mr).max(row);
+                    *mc = (*mc).max(col);
+                })
+                .or_insert((row, col));
+        }
+        #[cfg(test)]
+        EXT_COL_INDEX_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let built = std::sync::Arc::new(ExtColIndex { cols, sheet_bounds });
+        if let Ok(mut wg) = self.1.write() {
+            if let Some((weak, idx)) = wg.as_ref()
+                && weak.as_ptr() == ptr
+                && weak.strong_count() > 0
+            {
+                return idx.clone();
+            }
+            *wg = Some((std::sync::Arc::downgrade(&self.0), built.clone()));
+        }
+        built
     }
 }
 
@@ -1149,6 +1265,33 @@ fn has_bracketed_book_token(formula: &str) -> bool {
     false
 }
 
+#[inline]
+fn formula_may_mention_link(
+    f: &str,
+    matchers: &[LinkNameMatcher],
+    all_matchers_have_dot: bool,
+) -> bool {
+    let bytes = f.as_bytes();
+    let Some(last_bang) = bytes.iter().rposition(|&b| b == b'!') else {
+        return false;
+    };
+    let prefix = &f[..last_bang];
+    let has_bracket_before_bang = bytes[..last_bang].contains(&b'[');
+    if !has_bracket_before_bang {
+        if (all_matchers_have_dot && !bytes[..last_bang].contains(&b'.'))
+            || !formula_mentions_any_link_name(prefix, matchers)
+        {
+            return false;
+        }
+    } else if !has_bracketed_book_token(f)
+        && ((all_matchers_have_dot && !bytes[..last_bang].contains(&b'.'))
+            || !formula_mentions_any_link_name(prefix, matchers))
+    {
+        return false;
+    }
+    true
+}
+
 fn scan_formula_for_links(
     wb: &Workbook,
     row: u32,
@@ -1161,26 +1304,7 @@ fn scan_formula_for_links(
 ) {
     // All external workbook references (refs, ranges, spills, scoped names) contain `!`.
     // Rejecting formulas without `!` up front avoids scanning local formulas and Excel Table refs like `=Table1[Amount]`.
-    let bytes = f.as_bytes();
-    let Some(last_bang) = bytes.iter().rposition(|&b| b == b'!') else {
-        return;
-    };
-    let prefix = &f[..last_bang];
-    let has_bracket_before_bang = bytes[..last_bang].contains(&b'[');
-    if !has_bracket_before_bang {
-        // Unbracketed external link names (e.g. `Book.xlsx!Sheet!A1`) must match at least one
-        // registered link filename. When every link filename contains `.` (99.9% of saved files),
-        // any cross-sheet formula like `=VLOOKUP(A2, Sheet2!A:D, 3, FALSE)` with no `.` before `!`
-        // can be rejected in a single byte scan without allocating `to_lowercase()` per row.
-        if (all_matchers_have_dot && !bytes[..last_bang].contains(&b'.'))
-            || !formula_mentions_any_link_name(prefix, matchers)
-        {
-            return;
-        }
-    } else if !has_bracketed_book_token(f)
-        && ((all_matchers_have_dot && !bytes[..last_bang].contains(&b'.'))
-            || !formula_mentions_any_link_name(prefix, matchers))
-    {
+    if !formula_may_mention_link(f, matchers, all_matchers_have_dot) {
         return;
     }
     let raw = f.strip_prefix('=').unwrap_or(f);
@@ -1509,11 +1633,40 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
             SHEET_FORMULA_SCAN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut sheet_filters = vec![BookFilter::default(); wb.links.len()];
             let mut depends_on_full_path = false;
+            // Inspect each shared formula template ONCE via `master_arc()` so 100k local cross-sheet
+            // shared formulas (e.g. `=VLOOKUP(A2, Sheet2!$A:$D, 3, 0)`) skip without calling `fr.as_cow()`.
+            let mut shared_tmpl_may_ref: crate::formula::fxhash::FxHashMap<usize, bool> =
+                Default::default();
+            let mut arc_no_link: crate::formula::fxhash::FxHashSet<usize> = Default::default();
             for (cref, view) in sheet.formula_cells() {
                 if let Some(fr) = view.formula_ref() {
                     if !fr.contains_bang() {
                         continue;
                     }
+                    match fr {
+                        crate::store::FormulaRef::Shared { template, .. } => {
+                            let master = template.master_arc();
+                            let ptr = std::sync::Arc::as_ptr(master) as *const () as usize;
+                            let may_ref = *shared_tmpl_may_ref.entry(ptr).or_insert_with(|| {
+                                formula_may_mention_link(master, matchers, all_matchers_have_dot)
+                            });
+                            if !may_ref {
+                                continue;
+                            }
+                        }
+                        crate::store::FormulaRef::Arc(arc) => {
+                            let ptr = std::sync::Arc::as_ptr(arc) as *const () as usize;
+                            if arc_no_link.contains(&ptr) {
+                                continue;
+                            }
+                            if !formula_may_mention_link(arc, matchers, all_matchers_have_dot) {
+                                arc_no_link.insert(ptr);
+                                continue;
+                            }
+                        }
+                    }
+                    #[cfg(test)]
+                    BUILD_FILTERS_COW_CALLS.with(|c| c.set(c.get() + 1));
                     let f = fr.as_cow();
                     scan_formula_for_links(
                         wb,
@@ -2678,40 +2831,169 @@ impl OpenLinkSync {
         })
     }
 
-    fn still_matches(&mut self, link: &ExternalBook, src: &Workbook, filter: &ResolvedFilter) -> bool {
+    /// Incrementally patch `link.cache` from `src` when `filter` and sheet identities are unchanged:
+    /// skips unchanged sheets in O(1) via `cell_version` and unchanged 256-row slabs via `Weak::as_ptr`,
+    /// patching only modified cells/sheets instead of rebuilding an 800k-entry `BTreeMap` on UI thread.
+    /// Returns `None` if structural metadata/filter changed and a full sync is needed.
+    fn sync_incremental(
+        &mut self,
+        link: &mut ExternalBook,
+        src: &Workbook,
+        filter: &ResolvedFilter,
+    ) -> Option<bool> {
         if self.filter != *filter
             || self.cache.as_ptr() != std::sync::Arc::as_ptr(&link.cache.0)
             || (!link.refreshed && link.cache.is_empty())
             || (filter.fallback_all && src.sheets.len() != self.sheets.len())
         {
-            return false;
+            return None;
         }
-        for prior in &mut self.sheets {
-            let Some(sheet) = src.sheets.get(prior.slot) else { return false };
-            if prior.identity != sheet.identity { return false; }
-            if prior.version == *sheet.cell_version() { continue; }
-            let Some(slabs) = prior.slabs.as_mut() else { return false };
-            let mut old = slabs.iter_mut();
-            for (start, end, col, live) in open_link_slabs(sheet, Self::rects(filter, prior.slot)) {
-                let Some((row, c, weak)) = old.next() else { return false };
-                if *row != start || *c != col { return false; }
-                if weak.as_ptr() == std::sync::Arc::as_ptr(live) { continue; }
-                // A write outside the range may still have forked the same
-                // 256-row slab. Compare only the covered rows, including blanks.
-                for r in start..=end {
-                    let cached = link.cache.get(&(prior.slot, r, col));
-                    let same = match live.get_view(r % crate::store::PAGE_ROWS) {
-                        Some(view) if !cell_view_is_empty(view) => cell_view_eq_value(view, cached),
-                        _ => cached.is_none(),
-                    };
-                    if !same { return false; }
-                }
-                *weak = std::sync::Arc::downgrade(live);
+        // Verify all tracked slots still exist with matching sheet identity before mutating.
+        for prior in &self.sheets {
+            let sheet = src.sheets.get(prior.slot)?;
+            if prior.identity != sheet.identity {
+                return None;
             }
-            if old.next().is_some() { return false; }
+        }
+        let mut any_changed = false;
+        let mut detached_weak = false;
+        let mut remaining_slab_budget = MAX_OPEN_LINK_SLABS;
+        for prior in &self.sheets {
+            if let Some(ref s) = prior.slabs {
+                remaining_slab_budget = remaining_slab_budget.saturating_sub(s.len());
+            }
+        }
+
+        for prior in &mut self.sheets {
+            let sheet = &src.sheets[prior.slot];
+            if prior.version == *sheet.cell_version() {
+                continue;
+            }
+            let rects = Self::rects(filter, prior.slot);
+            let mut need_sheet_rebuild = prior.slabs.is_none();
+            if let Some(slabs) = prior.slabs.as_mut() {
+                let mut old_idx = 0usize;
+                let mut live_iter = open_link_slabs(sheet, rects);
+                let mut pending_patches: Vec<(u32, u32, Option<Value>)> = Vec::new();
+                let mut updated_weaks: Vec<(usize, std::sync::Weak<crate::store::ColSlab>)> =
+                    Vec::new();
+                while let Some((start, end, col, live)) = live_iter.next() {
+                    let Some((row, c, weak)) = slabs.get(old_idx) else {
+                        need_sheet_rebuild = true;
+                        break;
+                    };
+                    if *row != start || *c != col {
+                        need_sheet_rebuild = true;
+                        break;
+                    }
+                    if weak.as_ptr() != std::sync::Arc::as_ptr(live) {
+                        for r in start..=end {
+                            let cached = link.cache.get(&(prior.slot, r, col));
+                            match live.get_view(r % crate::store::PAGE_ROWS) {
+                                Some(view) if !cell_view_is_empty(view) => {
+                                    if !cell_view_eq_value(view, cached) {
+                                        pending_patches
+                                            .push((r, col, Some(view.value().into_owned())));
+                                    }
+                                }
+                                _ => {
+                                    if cached.is_some() {
+                                        pending_patches.push((r, col, None));
+                                    }
+                                }
+                            }
+                        }
+                        updated_weaks.push((old_idx, std::sync::Arc::downgrade(live)));
+                    }
+                    old_idx += 1;
+                }
+                if !need_sheet_rebuild && old_idx != slabs.len() {
+                    need_sheet_rebuild = true;
+                }
+                if !need_sheet_rebuild {
+                    for (idx, new_weak) in updated_weaks {
+                        slabs[idx].2 = new_weak;
+                    }
+                    if !pending_patches.is_empty() {
+                        if !detached_weak {
+                            // Drop our own Weak observer before `Arc::make_mut` so a sole owner
+                            // mutates the `BTreeMap` in-place in O(changed_cells * log N) instead
+                            // of cloning 800k entries (external observers still force CoW detach!).
+                            self.cache = std::sync::Weak::new();
+                            detached_weak = true;
+                        }
+                        link.cache.invalidate_col_index();
+                        let map = std::sync::Arc::make_mut(&mut link.cache.0);
+                        for (r, col, val_opt) in pending_patches {
+                            match val_opt {
+                                Some(v) => {
+                                    map.insert((prior.slot, r, col), v);
+                                }
+                                None => {
+                                    map.remove(&(prior.slot, r, col));
+                                }
+                            }
+                        }
+                        any_changed = true;
+                    }
+                }
+            }
+
+            if need_sheet_rebuild {
+                let rects_opt = if filter.fallback_all { None } else { Some(rects) };
+                let mut sheet_vals: BTreeMap<(u32, u32), Value> = BTreeMap::new();
+                let _ = for_each_filtered_sheet_cell(sheet, rects_opt, |row, col, view| {
+                    sheet_vals.insert((row, col), view.value().into_owned());
+                    true
+                });
+                let old_count = link
+                    .cache
+                    .range((prior.slot, 0, 0)..=(prior.slot, u32::MAX, u32::MAX))
+                    .count();
+                let sheet_same = old_count == sheet_vals.len()
+                    && sheet_vals
+                        .iter()
+                        .all(|(&(r, c), v)| link.cache.get(&(prior.slot, r, c)) == Some(v));
+                if !sheet_same {
+                    if !detached_weak {
+                        self.cache = std::sync::Weak::new();
+                        detached_weak = true;
+                    }
+                    link.cache.invalidate_col_index();
+                    let map = std::sync::Arc::make_mut(&mut link.cache.0);
+                    let old_keys: Vec<(usize, u32, u32)> = map
+                        .range((prior.slot, 0, 0)..=(prior.slot, u32::MAX, u32::MAX))
+                        .map(|(&k, _)| k)
+                        .collect();
+                    for k in old_keys {
+                        map.remove(&k);
+                    }
+                    for ((r, c), v) in sheet_vals {
+                        map.insert((prior.slot, r, c), v);
+                    }
+                    any_changed = true;
+                }
+                let prev_len = prior.slabs.as_ref().map_or(0, Vec::len);
+                let mut avail = remaining_slab_budget.saturating_add(prev_len);
+                let new_slabs = open_link_slabs(sheet, rects)
+                    .map(|(row, _, col, slab)| {
+                        avail = avail.checked_sub(1)?;
+                        Some((row, col, std::sync::Arc::downgrade(slab)))
+                    })
+                    .collect::<Option<Vec<_>>>();
+                remaining_slab_budget = avail;
+                prior.slabs = new_slabs;
+            }
             prior.version = sheet.cell_version().clone();
         }
-        true
+
+        if detached_weak {
+            self.cache = std::sync::Arc::downgrade(&link.cache.0);
+        }
+        if any_changed {
+            link.refreshed = true;
+        }
+        Some(any_changed)
     }
 }
 
@@ -2737,10 +3019,10 @@ pub fn sync_open_link(
         && (src.names.is_empty() || link.defined_names == src.names);
     let resolved = metadata_matches.then(|| filter.resolve(&link.sheets, &link.defined_names));
     if let (Some(prior), Some(ranges)) = (previous.as_mut(), resolved.as_ref())
-        && prior.still_matches(link, src, ranges)
+        && let Some(changed) = prior.sync_incremental(link, src, ranges)
     {
         prior.source_had_names = !src.names.is_empty();
-        return false;
+        return changed;
     }
     let changed = sync_link_from_workbook_filtered(link, src, Some(filter));
     let ranges = resolved.unwrap_or_else(|| filter.resolve(&link.sheets, &link.defined_names));
@@ -2782,38 +3064,62 @@ pub fn sync_link_from_workbook_filtered(
     let sheets_same = link.sheets == live_sheets;
     let dnames_diff = !src_wb.names.is_empty() && link.defined_names != src_wb.names;
     if sheets_same && !dnames_diff {
-        let mut non_empty = 0usize;
-        let mut all_match = true;
+        let mut dirty_slots: Vec<usize> = Vec::new();
         for (sid, sh) in src_wb.sheets.iter().enumerate() {
+            let existing_in_slot = link
+                .cache
+                .range((sid, 0, 0)..=(sid, u32::MAX, u32::MAX))
+                .count();
             let Some(rects_opt) = rects_for_sheet(sid) else {
+                if existing_in_slot > 0 {
+                    dirty_slots.push(sid);
+                }
                 continue;
             };
+            let mut non_empty = 0usize;
             let ok = for_each_filtered_sheet_cell(sh, rects_opt, |row, col, view| {
                 non_empty += 1;
                 cell_view_eq_value(view, link.cache.get(&(sid, row, col)))
             });
-            if !ok {
-                all_match = false;
-                break;
+            if !ok || non_empty != existing_in_slot {
+                dirty_slots.push(sid);
             }
         }
-        let expected_existing = match &resolved {
-            Some(rf) => link
-                .cache
-                .keys()
-                .filter(|&&(sid, r, c)| rf.includes_cell(sid, r, c))
-                .count(),
-            None => link.cache.len(),
-        };
-        if all_match && non_empty == expected_existing {
-            // Only an empty unrefreshed link needs marking `refreshed = true` so formula eval
-            // distinguishes a verified-empty open workbook (#N/A) from an unloaded link (#REF!).
-            // If `link.cache` already holds matching values, skip spurious dirtying/recalc.
+        // Check if any stale slot >= src_wb.sheets.len() exists in cache.
+        let has_extra_slots = link
+            .cache
+            .range((src_wb.sheets.len(), 0, 0)..)
+            .next()
+            .is_some();
+        if dirty_slots.is_empty() && !has_extra_slots {
             if !link.refreshed && link.cache.is_empty() {
                 link.refreshed = true;
                 return true;
             }
             return false;
+        }
+        // Only patch dirty sheets when a minority of sheets changed, preserving unchanged sheets.
+        if !has_extra_slots && dirty_slots.len() < src_wb.sheets.len() {
+            link.cache.invalidate_col_index();
+            let map = std::sync::Arc::make_mut(&mut link.cache.0);
+            for sid in dirty_slots {
+                let old_keys: Vec<(usize, u32, u32)> = map
+                    .range((sid, 0, 0)..=(sid, u32::MAX, u32::MAX))
+                    .map(|(&k, _)| k)
+                    .collect();
+                for k in old_keys {
+                    map.remove(&k);
+                }
+                if let Some(rects_opt) = rects_for_sheet(sid) {
+                    let sh = &src_wb.sheets[sid];
+                    let _ = for_each_filtered_sheet_cell(sh, rects_opt, |row, col, view| {
+                        map.insert((sid, row, col), view.value().into_owned());
+                        true
+                    });
+                }
+            }
+            link.refreshed = true;
+            return true;
         }
     }
     let mut live_cache: BTreeMap<(usize, u32, u32), Value> = BTreeMap::new();
@@ -2885,11 +3191,116 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+#[cfg(test)]
+thread_local! {
+    static BUILD_FILTERS_COW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OOXML_LINK_ZIP_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn parse_ooxml_sheet_names(wb_xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut r = Reader::from_str(wb_xml);
+    loop {
+        match r.read_event() {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.local_name().as_ref() == "sheet" => {
+                for a in e.attributes().flatten() {
+                    if a.key.as_ref() == "name" {
+                        let name = crate::model::xml_unescape(a.value.as_ref());
+                        if !name.is_empty() {
+                            out.push(name);
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn load_ooxml_sheet_values_filtered<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    sheets: &mut Vec<String>,
+    filter: Option<&BookFilter>,
+) -> Result<(BTreeMap<(usize, u32, u32), Value>, Vec<(String, Option<usize>, String)>)> {
+    let wb_xml = crate::xlsx::read_zip_text(zip, "xl/workbook.xml")?;
+    let rels_xml = if zip.index_for_name("xl/_rels/workbook.xml.rels").is_some() {
+        Some(crate::xlsx::read_zip_text(zip, "xl/_rels/workbook.xml.rels")?)
+    } else {
+        None
+    };
+    let live_names = parse_ooxml_sheet_names(&wb_xml);
+    if !live_names.is_empty() {
+        *sheets = live_names.clone();
+    }
+    let dnames = crate::patch::defined_names_xml(&wb_xml);
+    if let Some(bf) = filter
+        && !bf.any_ref
+    {
+        return Ok((BTreeMap::new(), dnames));
+    }
+    let resolved = filter.map(|bf| bf.resolve(sheets, &dnames));
+    let targets = crate::patch::sheet_targets_xml(Some(&wb_xml), rels_xml.as_deref());
+    let mut shared_ss: Option<Vec<String>> = None;
+    let mut out = BTreeMap::new();
+    for (sid, want) in sheets.iter().enumerate() {
+        if let Some(ref rf) = resolved
+            && !rf.includes_sheet(sid)
+        {
+            continue;
+        }
+        let Some(name) = live_names.iter().find(|n| n.eq_ignore_ascii_case(want)) else {
+            continue;
+        };
+        let Some(part) = targets.get(name) else {
+            anyhow::bail!("外部工作表缺少有效的 XML 关系：{name}");
+        };
+        let max_wanted_row = resolved.as_ref().and_then(|rf| {
+            if rf.fallback_all {
+                None
+            } else {
+                rf.by_slot
+                    .get(&sid)
+                    .and_then(|rects| rects.iter().map(|r| r.2).max())
+            }
+        });
+        let include = |r, c| resolved.as_ref().is_none_or(|rf| rf.includes_cell(sid, r, c));
+        let cells = crate::sparse::read_link_values_from_zip(
+            zip,
+            part,
+            &include,
+            max_wanted_row,
+            &mut shared_ss,
+        )?;
+        for ((r, c), v) in cells {
+            if !v.is_empty() {
+                out.insert((sid, r, c), v);
+            }
+        }
+    }
+    Ok((out, dnames))
+}
+
 fn load_sheet_values_filtered(
     path: &Path,
     sheets: &mut Vec<String>,
     filter: Option<&BookFilter>,
 ) -> Result<(BTreeMap<(usize, u32, u32), Value>, Vec<(String, Option<usize>, String)>)> {
+    // Fast single-open-ZIP streaming path for OOXML `.xlsx`/`.xlsm` workbooks:
+    // avoids `calamine::open_workbook_auto` (which opened the ZIP and parsed all of sharedStrings.xml
+    // upfront) plus 3+S extra ZIP opens!
+    if let Ok(file) = std::fs::File::open(path)
+        && let Ok(mut zip) = zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, file))
+        && zip.index_for_name("xl/workbook.xml").is_some()
+    {
+        #[cfg(test)]
+        OOXML_LINK_ZIP_OPENS.with(|c| c.set(c.get() + 1));
+        return load_ooxml_sheet_values_filtered(&mut zip, sheets, filter);
+    }
+
+    // Non-OOXML fallback (.xls, .xlsb, .ods): preserve native calamine reader.
     use calamine::{open_workbook_auto, Reader};
     let mut book = open_workbook_auto(path)?;
     // 总是与源文件最新工作表顺序同步，保证外部三维区间 `First:Third` 能感知插入/重排的中间表。
@@ -2911,15 +3322,6 @@ fn load_sheet_values_filtered(
         }
     }
     let resolved = filter.map(|bf| bf.resolve(sheets, &dnames));
-    // XLSB and ODS are also ZIP containers. Preserve their native calamine
-    // readers, but never expand a broken XML workbook into a dense range.
-    let is_ooxml = matches!(&book, calamine::Sheets::Xlsx(_));
-    let targets = if is_ooxml {
-        crate::patch::sheet_targets(path)?
-    } else {
-        HashMap::new()
-    };
-    let mut shared_ss: Option<Vec<String>> = None;
     let mut out = BTreeMap::new();
     for (sid, want) in sheets.iter().enumerate() {
         if let Some(ref rf) = resolved {
@@ -2930,24 +3332,6 @@ fn load_sheet_values_filtered(
         let Some(name) = live_names.iter().find(|n| n.eq_ignore_ascii_case(want)) else {
             continue;
         };
-        // OOXML 外部工作簿统一走流式稀疏读取，不依赖可能缺失或伪造的 `<dimension>` 标签，
-        // 避免 A1 + XFD1048576 触发 calamine 稠密网格数 GB OOM。
-        if is_ooxml {
-            if let Some(part) = targets.get(name) {
-                let ss = shared_ss.get_or_insert_with(|| crate::sparse::shared_strings(path));
-                let include = |r, c| resolved.as_ref().is_none_or(|rf| rf.includes_cell(sid, r, c));
-                // A known XML part that failed validation must not silently replace
-                // a valid cache with empty values or fall back to a dense range.
-                let cells = crate::sparse::read_link_values(path, part, ss, &include)?;
-                for ((r, c), cell) in cells {
-                    if !cell.value.is_empty() {
-                        out.insert((sid, r, c), cell.value);
-                    }
-                }
-                continue;
-            }
-            anyhow::bail!("外部工作表缺少有效的 XML 关系：{name}");
-        }
         let range = match book.worksheet_range(name) {
             Ok(r) => r,
             Err(_) => continue,
@@ -3928,5 +4312,155 @@ mod tests {
         let shown = display_formula(&dst, "=VLOOKUP(A2,'[1]价格表'!$A$1:$B$100,2,0)");
         assert_eq!(shown, "=VLOOKUP(A2,'[2026 报价单.xlsx]价格表'!$A$1:$B$100,2,0)");
         assert_eq!(raw_formula(&dst, &shown), "=VLOOKUP(A2,'[1]价格表'!$A$1:$B$100,2,0)");
+    }
+
+    #[test]
+    fn pf_track2_build_filters_zero_cow_incremental_sync_and_single_zip_stream() {
+        use crate::model::{Cell, Sheet, Value, Workbook};
+
+        // Part A: `build_book_filters` skips shared local cross-sheet formulas without `fr.as_cow()`
+        let mut wb_local = Workbook::new_blank();
+        wb_local.sheets.push(Sheet::new("Data"));
+        wb_local.links.push(ExternalBook {
+            index: 1,
+            target: "ext.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        });
+        {
+            let sh = wb_local.sheet_mut(0);
+            let tmpl = std::sync::Arc::new(crate::refs::SharedFormulaTemplate::compile_normalized(
+                "=VLOOKUP(A2,Data!$A$1:$D$3000,3,0)",
+            ));
+            for r in 1..3_000u32 {
+                sh.load_shared_formula_template(r, 1, tmpl.clone(), (r - 1) as i32, 0);
+            }
+            sh.set(0, 2, Cell { value: Value::Empty, formula: Some("='[1]Sheet1'!A1".into()) });
+        }
+        BUILD_FILTERS_COW_CALLS.with(|c| c.set(0));
+        let filters = build_book_filters(&wb_local);
+        let cow_calls = BUILD_FILTERS_COW_CALLS.with(|c| c.get());
+        assert_eq!(filters.len(), 1);
+        assert!(filters[0].any_ref);
+        assert!(
+            cow_calls <= 1,
+            "shared local cross-sheet formulas must not materialize via as_cow(): cow_calls={cow_calls}"
+        );
+
+        // Part B: `sync_open_link` incremental patch skips unchanged sheets & updates dirty cells
+        let mut src = Workbook::new_blank();
+        src.sheets[0].name = "S1".into();
+        let mut s2 = Sheet::new("S2");
+        for r in 0..1_000u32 {
+            src.sheets[0].set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+            s2.set(r, 0, Cell { value: Value::Number((r * 10) as f64), formula: None });
+        }
+        src.sheets.push(s2);
+
+        let mut dst = Workbook::new_blank();
+        dst.links.push(ExternalBook {
+            index: 1,
+            target: "src.xlsx".into(),
+            sheets: vec!["S1".into(), "S2".into()],
+            ..Default::default()
+        });
+        dst.sheets[0].set(0, 0, Cell { value: Value::Empty, formula: Some("=SUM('[1]S1'!A1:A1000)".into()) });
+        dst.sheets[0].set(1, 0, Cell { value: Value::Empty, formula: Some("=SUM('[1]S2'!A1:A1000)".into()) });
+
+        let bf = &build_book_filters(&dst)[0];
+        let mut state = None;
+        assert!(sync_open_link(&mut dst.links[0], &src, bf, &mut state));
+        // No-op re-sync must return false immediately
+        assert!(!sync_open_link(&mut dst.links[0], &src, bf, &mut state));
+        crate::formula::recalc_all_force(&mut dst);
+        let sum_s1: f64 = (0..1_000).map(|r| r as f64).sum();
+        let sum_s2: f64 = (0..1_000).map(|r| (r * 10) as f64).sum();
+        assert_eq!(dst.sheets[0].value(0, 0), Value::Number(sum_s1));
+        assert_eq!(dst.sheets[0].value(1, 0), Value::Number(sum_s2));
+
+        // Mutate 1 cell on S1 only; S2 untouched -> incremental patch updates in-place (preserving
+        // Arc pointer even after `col_index()` installed a Weak) & invalidates ExtColIndex
+        let _ = dst.links[0].cache.col_index();
+        let cache_ptr_before = std::sync::Arc::as_ptr(&dst.links[0].cache.0);
+        src.sheets[0].set(5, 0, Cell { value: Value::Number(500.0), formula: None });
+        assert!(sync_open_link(&mut dst.links[0], &src, bf, &mut state));
+        assert_eq!(
+            std::sync::Arc::as_ptr(&dst.links[0].cache.0),
+            cache_ptr_before,
+            "incremental open-link sync must mutate BTreeMap in-place without CoW deep clone after col_index()"
+        );
+        assert!(!sync_open_link(&mut dst.links[0], &src, bf, &mut state));
+        crate::formula::recalc_all_force(&mut dst);
+        assert_eq!(dst.sheets[0].value(0, 0), Value::Number(sum_s1 - 5.0 + 500.0));
+        assert_eq!(dst.sheets[0].value(1, 0), Value::Number(sum_s2));
+
+        // Part C: `load_sheet_values_filtered` single-ZIP streaming, lazy SST, and early row stop
+        let mut disk_wb = Workbook::new_blank();
+        disk_wb.sheets[0].name = "Data".into();
+        for r in 0..1_500u32 {
+            disk_wb.sheets[0].set(r, 0, Cell { value: Value::Number((r + 1) as f64), formula: None });
+            disk_wb.sheets[0].set(r, 1, Cell { value: Value::Text(format!("A&B-{r}").into()), formula: None });
+            disk_wb.sheets[0].set(r, 2, Cell { value: Value::Bool(r % 2 == 0), formula: None });
+        }
+        disk_wb.sheets[0].set(3, 2, Cell { value: Value::Error(crate::formula::ErrKind::Div0), formula: None });
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let xlsx_path = tmp.path().join("ext_stream_test.xlsx");
+        crate::xlsx::save(&xlsx_path, &disk_wb).expect("save xlsx");
+
+        // C1: Wanted range is purely numeric (`A1:A10`) -> 1 ZIP open, 0 SST loads, early row stop!
+        let mut ref_wb_num = Workbook::new_blank();
+        ref_wb_num.links.push(ExternalBook {
+            index: 1,
+            target: "ext_stream_test.xlsx".into(),
+            sheets: vec!["Data".into()],
+            ..Default::default()
+        });
+        ref_wb_num.sheets[0].set(0, 0, Cell { value: Value::Empty, formula: Some("=SUM('[1]Data'!A1:A10)".into()) });
+        let bf_num = &build_book_filters(&ref_wb_num)[0];
+        let mut sheets_num = vec!["Data".to_string()];
+
+        OOXML_LINK_ZIP_OPENS.with(|c| c.set(0));
+        crate::sparse::STREAM_SST_LOADS.with(|c| c.set(0));
+        crate::sparse::STREAM_ROWS_SCANNED.with(|c| c.set(0));
+        let (vals_num, _) = load_sheet_values_filtered(&xlsx_path, &mut sheets_num, Some(bf_num))
+            .expect("load filtered num");
+        assert_eq!(OOXML_LINK_ZIP_OPENS.with(|c| c.get()), 1, "must open ZIP exactly once");
+        assert_eq!(
+            crate::sparse::STREAM_SST_LOADS.with(|c| c.get()),
+            0,
+            "must NOT parse sharedStrings.xml when wanted cells contain no t=\"s\""
+        );
+        let rows_scanned = crate::sparse::STREAM_ROWS_SCANNED.with(|c| c.get());
+        assert!(
+            rows_scanned < 50,
+            "must stop streaming early once row > max_wanted_row: scanned={rows_scanned} of 1500"
+        );
+        assert_eq!(vals_num.len(), 10);
+        assert_eq!(vals_num.get(&(0, 0, 0)), Some(&Value::Number(1.0)));
+        assert_eq!(vals_num.get(&(0, 9, 0)), Some(&Value::Number(10.0)));
+
+        // C2: Wanted range includes strings with `&`, bools, and errors (`A1:C10`)
+        let mut ref_wb_mix = Workbook::new_blank();
+        ref_wb_mix.links.push(ExternalBook {
+            index: 1,
+            target: "ext_stream_test.xlsx".into(),
+            sheets: vec!["Data".into()],
+            ..Default::default()
+        });
+        ref_wb_mix.sheets[0].set(0, 0, Cell { value: Value::Empty, formula: Some("=COUNTA('[1]Data'!A1:C10)".into()) });
+        let bf_mix = &build_book_filters(&ref_wb_mix)[0];
+        let mut sheets_mix = vec!["Data".to_string()];
+
+        OOXML_LINK_ZIP_OPENS.with(|c| c.set(0));
+        crate::sparse::STREAM_SST_LOADS.with(|c| c.set(0));
+        let (vals_mix, _) = load_sheet_values_filtered(&xlsx_path, &mut sheets_mix, Some(bf_mix))
+            .expect("load filtered mix");
+        assert_eq!(OOXML_LINK_ZIP_OPENS.with(|c| c.get()), 1);
+        assert_eq!(crate::sparse::STREAM_SST_LOADS.with(|c| c.get()), 1);
+        assert_eq!(vals_mix.get(&(0, 0, 1)), Some(&Value::Text("A&B-0".into())));
+        assert_eq!(vals_mix.get(&(0, 9, 1)), Some(&Value::Text("A&B-9".into())));
+        assert_eq!(vals_mix.get(&(0, 0, 2)), Some(&Value::Bool(true)));
+        assert_eq!(vals_mix.get(&(0, 1, 2)), Some(&Value::Bool(false)));
+        assert_eq!(vals_mix.get(&(0, 3, 2)), Some(&Value::Error(crate::formula::ErrKind::Div0)));
     }
 }
