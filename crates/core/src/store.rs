@@ -1624,7 +1624,7 @@ impl StyleColumn {
         self.iter_entries_in(p, col, 0, PAGE_ROWS - 1)
     }
 
-    fn iter_entries_in<'a>(&'a self, p: u32, col: u32, lo: u32, hi: u32) -> StyleColumnIter<'a> {
+    pub(crate) fn iter_entries_in<'a>(&'a self, p: u32, col: u32, lo: u32, hi: u32) -> StyleColumnIter<'a> {
         let base = p * PAGE_ROWS;
         let hi = hi.min(PAGE_ROWS - 1);
         if lo > hi {
@@ -1665,7 +1665,7 @@ impl StyleColumn {
     }
 }
 
-enum StyleColumnIter<'a> {
+pub(crate) enum StyleColumnIter<'a> {
     Uniform {
         base: u32,
         col: u32,
@@ -1963,7 +1963,9 @@ impl CellStyles {
     }
 
     /// Batch-insert style `id` across `[r1..=r2, c1..=c2]`.
-    /// Complete 256-row column pages share a single `Arc<StyleColumn::Uniform(id)>`!
+    /// Complete 256-row column pages share a single `Arc<StyleColumn::Uniform(id)>`,
+    /// and multi-page full-height spans share a single template `Arc<StylePage>` so
+    /// whole-sheet writes stay O(pages + cols) instead of O(pages * cols).
     pub fn insert_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32, id: u16) {
         if r1 > r2 || c1 > c2 {
             return;
@@ -1972,10 +1974,34 @@ impl CellStyles {
         let first_p = r1 / PAGE_ROWS;
         let last_p = r2 / PAGE_ROWS;
         let uniform = Arc::new(StyleColumn::Uniform(id));
+        let col_span_len = (c2 - c1 + 1) as usize * PAGE_ROWS as usize;
+        let mut shared_full_page: Option<Arc<StylePage>> = None;
         for p in first_p..=last_p {
             let base = p * PAGE_ROWS;
             let lo = r1.saturating_sub(base);
             let hi = (r2 - base).min(PAGE_ROWS - 1);
+            if lo == 0 && hi == PAGE_ROWS - 1 {
+                let can_share_whole_page = first_p < last_p
+                    && match self.page(p) {
+                        None => true,
+                        Some(existing) => c1 == 0 && existing.max_col().is_none_or(|mc| mc <= c2),
+                    };
+                if can_share_whole_page {
+                    let prev_len: usize = self
+                        .page(p)
+                        .map_or(0, |existing| existing.cols.iter_entries().map(|(_, sc)| sc.len()).sum());
+                    let tpl = shared_full_page.get_or_insert_with(|| {
+                        let mut tpl_page = StylePage::default();
+                        for col in c1..=c2 {
+                            tpl_page.set_col(col, uniform.clone());
+                        }
+                        Arc::new(tpl_page)
+                    });
+                    self.insert_page_arc(p, Arc::clone(tpl));
+                    self.len = (self.len as isize + col_span_len as isize - prev_len as isize) as usize;
+                    continue;
+                }
+            }
             let page = self.page_mut_or_insert(p);
             let mut delta: isize = 0;
             if lo == 0 && hi == PAGE_ROWS - 1 {
@@ -2004,6 +2030,205 @@ impl CellStyles {
                 }
             }
             self.len = (self.len as isize + delta) as usize;
+        }
+    }
+
+    /// Batch-insert style `id` across `[r1..=r2]` for multiple sorted column spans `(c1, c2)`.
+    /// Coalesces adjacent/overlapping spans and builds ONE shared template `Arc<StylePage>`
+    /// across all full 256-row pages whose existing columns are subsumed by `col_spans`,
+    /// avoiding O(pages * cols) writes when clearing multi-span `col_styles`.
+    pub fn insert_rect_col_spans(
+        &mut self,
+        r1: u32,
+        r2: u32,
+        col_spans: &[(u32, u32)],
+        id: u16,
+    ) {
+        if r1 > r2 || col_spans.is_empty() {
+            return;
+        }
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(col_spans.len());
+        for &(c1, c2) in col_spans {
+            if c1 > c2 {
+                continue;
+            }
+            if let Some(last) = merged.last_mut()
+                && c1 <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(c2);
+                continue;
+            }
+            merged.push((c1, c2));
+        }
+        if merged.is_empty() {
+            return;
+        }
+        if merged.len() == 1 {
+            let (c1, c2) = merged[0];
+            self.insert_rect(r1, c1, r2, c2, id);
+            return;
+        }
+        self.version.advance();
+        let first_p = r1 / PAGE_ROWS;
+        let last_p = r2 / PAGE_ROWS;
+        let uniform = Arc::new(StyleColumn::Uniform(id));
+        let total_cols: usize = merged.iter().map(|&(c1, c2)| (c2 - c1 + 1) as usize).sum();
+        let full_page_len = total_cols * PAGE_ROWS as usize;
+        let mut shared_full_page: Option<Arc<StylePage>> = None;
+        let covers_existing = |existing: &StylePage| -> bool {
+            existing.cols.iter_entries().all(|(col, _)| {
+                let idx = merged.partition_point(|&(c1, _)| c1 <= col);
+                idx > 0 && merged[idx - 1].1 >= col
+            })
+        };
+        for p in first_p..=last_p {
+            let base = p * PAGE_ROWS;
+            let lo = r1.saturating_sub(base);
+            let hi = (r2 - base).min(PAGE_ROWS - 1);
+            if lo == 0 && hi == PAGE_ROWS - 1 && first_p < last_p {
+                let can_share = match self.page(p) {
+                    None => true,
+                    Some(existing) => covers_existing(existing),
+                };
+                if can_share {
+                    let prev_len: usize = self
+                        .page(p)
+                        .map_or(0, |existing| existing.cols.iter_entries().map(|(_, sc)| sc.len()).sum());
+                    let tpl = shared_full_page.get_or_insert_with(|| {
+                        let mut tpl_page = StylePage::default();
+                        for &(c1, c2) in &merged {
+                            for col in c1..=c2 {
+                                tpl_page.set_col(col, uniform.clone());
+                            }
+                        }
+                        Arc::new(tpl_page)
+                    });
+                    self.insert_page_arc(p, Arc::clone(tpl));
+                    self.len = (self.len as isize + full_page_len as isize - prev_len as isize) as usize;
+                    continue;
+                }
+            }
+            let page = self.page_mut_or_insert(p);
+            let mut delta: isize = 0;
+            if lo == 0 && hi == PAGE_ROWS - 1 {
+                for &(c1, c2) in &merged {
+                    for col in c1..=c2 {
+                        let prev_len = page.set_col(col, uniform.clone());
+                        delta += PAGE_ROWS as isize - prev_len as isize;
+                    }
+                }
+            } else {
+                for &(c1, c2) in &merged {
+                    for col in c1..=c2 {
+                        let slot = page
+                            .cols
+                            .get_or_insert_with(col, || Arc::new(StyleColumn::default()));
+                        if let StyleColumn::Uniform(cur) = slot.as_ref()
+                            && *cur == id
+                        {
+                            continue;
+                        }
+                        let col_mut = Arc::make_mut(slot);
+                        let added = col_mut.insert_range(lo, hi, id);
+                        delta += added as isize;
+                        if let StyleColumn::Uniform(cur) = col_mut
+                            && *cur == id
+                        {
+                            *slot = uniform.clone();
+                        }
+                    }
+                }
+            }
+            self.len = (self.len as isize + delta) as usize;
+        }
+    }
+
+    /// Slab-level remap of every stored style ID in `self`, preserving `StyleColumn::Uniform`
+    /// and shared `Arc<StylePage>` slabs in `O(unique pages * cols)` without per-cell expansion.
+    pub fn remap_ids(&mut self, mut map: impl FnMut(u16) -> u16) {
+        if self.len == 0 {
+            return;
+        }
+        let page_ids: Vec<u32> = self.iter_pages().map(|(pi, _)| pi).collect();
+        let mut page_cache: std::collections::HashMap<usize, (Arc<StylePage>, bool)> =
+            std::collections::HashMap::new();
+        let mut uniform_cache: std::collections::HashMap<u16, Arc<StyleColumn>> =
+            std::collections::HashMap::new();
+        let mut any_changed = false;
+        for pi in page_ids {
+            let Some(page_arc) = self.page(pi).cloned() else {
+                continue;
+            };
+            let ptr = Arc::as_ptr(&page_arc) as usize;
+            if let Some((mapped_page, page_changed)) = page_cache.get(&ptr) {
+                if *page_changed {
+                    self.insert_page_arc(pi, Arc::clone(mapped_page));
+                    any_changed = true;
+                }
+                continue;
+            }
+            let mut page_changed = false;
+            let mut new_cols = PageCols::default();
+            for (col, sc) in page_arc.cols.iter_entries() {
+                match sc.as_ref() {
+                    StyleColumn::Uniform(old_id) => {
+                        let new_id = map(*old_id);
+                        if new_id != *old_id {
+                            page_changed = true;
+                            let mapped = uniform_cache
+                                .entry(new_id)
+                                .or_insert_with(|| Arc::new(StyleColumn::Uniform(new_id)));
+                            new_cols.set(col, Arc::clone(mapped));
+                        } else {
+                            new_cols.set(col, Arc::clone(sc));
+                        }
+                    }
+                    StyleColumn::Sparse { rows, ids } => {
+                        let mut col_changed = false;
+                        let mut new_ids: Vec<u16> = Vec::with_capacity(ids.len());
+                        for &old_id in ids {
+                            let new_id = map(old_id);
+                            if new_id != old_id {
+                                col_changed = true;
+                            }
+                            new_ids.push(new_id);
+                        }
+                        if col_changed {
+                            page_changed = true;
+                            if *rows == [u64::MAX; 4]
+                                && let Some(&first) = new_ids.first()
+                                && new_ids.iter().all(|&x| x == first)
+                            {
+                                let mapped = uniform_cache
+                                    .entry(first)
+                                    .or_insert_with(|| Arc::new(StyleColumn::Uniform(first)));
+                                new_cols.set(col, Arc::clone(mapped));
+                            } else {
+                                new_cols.set(
+                                    col,
+                                    Arc::new(StyleColumn::Sparse {
+                                        rows: *rows,
+                                        ids: new_ids,
+                                    }),
+                                );
+                            }
+                        } else {
+                            new_cols.set(col, Arc::clone(sc));
+                        }
+                    }
+                }
+            }
+            if page_changed {
+                let mapped_page = Arc::new(StylePage { cols: new_cols });
+                page_cache.insert(ptr, (Arc::clone(&mapped_page), true));
+                self.insert_page_arc(pi, mapped_page);
+                any_changed = true;
+            } else {
+                page_cache.insert(ptr, (page_arc, false));
+            }
+        }
+        if any_changed {
+            self.version.advance();
         }
     }
 
@@ -2106,6 +2331,84 @@ impl CellStyles {
             self.version.advance();
         }
         total_removed
+    }
+
+    /// Insert `id` into `[r1..=r2, c1..=c2]` ONLY at cells that currently have no explicit style,
+    /// preserving any existing explicit cell styles and recording newly written cells into `journal`.
+    pub(crate) fn fill_absent_rect(
+        &mut self,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        id: u16,
+        journal: &mut CellJournal,
+    ) -> usize {
+        if r1 > r2 || c1 > c2 {
+            return 0;
+        }
+        let first_p = r1 / PAGE_ROWS;
+        let last_p = r2 / PAGE_ROWS;
+        let uniform = Arc::new(StyleColumn::Uniform(id));
+        let mut total_added = 0usize;
+        for p in first_p..=last_p {
+            let base = p * PAGE_ROWS;
+            let lo = r1.saturating_sub(base);
+            let hi = (r2 - base).min(PAGE_ROWS - 1);
+            let rm = row_range_mask(lo, hi);
+            let full_page = lo == 0 && hi == PAGE_ROWS - 1;
+            let page = self.page_mut_or_insert(p);
+            for col in c1..=c2 {
+                if !page.cols.has_col(col) {
+                    if full_page {
+                        page.set_col(col, uniform.clone());
+                        journal.or_page_mask(p, col, [u64::MAX; 4]);
+                        total_added += PAGE_ROWS as usize;
+                    } else {
+                        let slot = page
+                            .cols
+                            .get_or_insert_with(col, || Arc::new(StyleColumn::default()));
+                        let added = Arc::make_mut(slot).insert_range(lo, hi, id);
+                        if added > 0 {
+                            journal.or_page_mask(p, col, rm);
+                            total_added += added;
+                        }
+                    }
+                } else if let Some(slot) = page.cols.get_mut(col) {
+                    let existing_mask = slot.row_mask();
+                    let missing = [
+                        rm[0] & !existing_mask[0],
+                        rm[1] & !existing_mask[1],
+                        rm[2] & !existing_mask[2],
+                        rm[3] & !existing_mask[3],
+                    ];
+                    if missing == [0; 4] {
+                        continue;
+                    }
+                    let sc = Arc::make_mut(slot);
+                    let mut added = 0usize;
+                    for w in 0..4 {
+                        let mut bits = missing[w];
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros();
+                            bits &= bits - 1;
+                            if sc.insert(w as u32 * 64 + tz, id).is_none() {
+                                added += 1;
+                            }
+                        }
+                    }
+                    if added > 0 {
+                        journal.or_page_mask(p, col, missing);
+                        total_added += added;
+                    }
+                }
+            }
+        }
+        if total_added > 0 {
+            self.len += total_added;
+            self.version.advance();
+        }
+        total_added
     }
 
     /// Maximum `(row, col)` among all explicit cell styles in `O(style_pages)` time.
@@ -3608,6 +3911,30 @@ impl CellStyles {
                 ];
                 if both != [0; 4] {
                     out.or_page_mask(pi, col, both);
+                }
+            }
+        }
+        for &(r1, c1, r2, c2) in journal.rects() {
+            let p1 = r1 / PAGE_ROWS;
+            let p2 = r2 / PAGE_ROWS;
+            for (pi, page) in self.iter_pages_in(p1, p2) {
+                let base = pi * PAGE_ROWS;
+                let lo = r1.saturating_sub(base);
+                let hi = (r2 - base).min(PAGE_ROWS - 1);
+                let rm = row_range_mask(lo, hi);
+                for col in page.iter_nonempty_cols(c1, c2) {
+                    if let Some(sc) = page.get_col(col) {
+                        let s_mask = sc.row_mask();
+                        let both = [
+                            rm[0] & s_mask[0],
+                            rm[1] & s_mask[1],
+                            rm[2] & s_mask[2],
+                            rm[3] & s_mask[3],
+                        ];
+                        if both != [0; 4] {
+                            out.or_page_mask(pi, col, both);
+                        }
+                    }
                 }
             }
         }
@@ -12193,6 +12520,124 @@ impl Store {
             Self::invalidate_boundary(&mut self.bounds, r, c);
         }
         Some(old)
+    }
+
+    /// Slab-level removal of all cells in `[r1..=r2, c1..=c2]` in `O(occupied pages * cols)`.
+    pub fn remove_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) -> usize {
+        self.remove_rect_recording(r1, c1, r2, c2, None).0
+    }
+
+    /// Slab-level removal of all cells in `[r1..=r2, c1..=c2]`, recording removed coordinates
+    /// into `cleared` via page bitmasks. Returns `(removed_cells, removed_any_formula)`.
+    pub(crate) fn remove_rect_recording(
+        &mut self,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        mut cleared: Option<&mut CellJournal>,
+    ) -> (usize, bool) {
+        self.finish_cell_edit();
+        if r1 > r2 || c1 > c2 || self.len == 0 {
+            return (0, false);
+        }
+        let first_p = r1 / PAGE_ROWS;
+        let last_p = r2 / PAGE_ROWS;
+        let hit_pages: Vec<u32> = self
+            .iter_pages_in(first_p, last_p)
+            .filter(|(_, page)| page.iter_nonempty_cols(c1, c2).next().is_some())
+            .map(|(pi, _)| pi)
+            .collect();
+        if hit_pages.is_empty() {
+            return (0, false);
+        }
+        let mut total_removed = 0usize;
+        let mut removed_formulas = 0usize;
+        for pi in hit_pages {
+            let base = pi * PAGE_ROWS;
+            let lo = r1.saturating_sub(base);
+            let hi = (r2 - base).min(PAGE_ROWS - 1);
+            let full_page = lo == 0 && hi == PAGE_ROWS - 1;
+            let rm = if full_page {
+                [u64::MAX; 4]
+            } else {
+                row_range_mask(lo, hi)
+            };
+            let Some(page) = self.page_mut_existing(pi) else {
+                continue;
+            };
+            let cols: Vec<u32> = page.iter_nonempty_cols(c1, c2).collect();
+            let mut page_changed = false;
+            for col in cols {
+                if full_page {
+                    if let Some(old) = page.cols.remove(col) {
+                        let cnt = old.occupied_count();
+                        if cnt > 0 {
+                            total_removed += cnt;
+                            if let ColSlab::Mixed(cs) = old.as_ref() {
+                                removed_formulas += cs.formula_count();
+                            }
+                            if let Some(j) = cleared.as_deref_mut() {
+                                j.or_page_mask(pi, col, old.row_mask());
+                            }
+                            page_changed = true;
+                        }
+                    }
+                } else if let Some(slot) = page.cols.get_mut(col) {
+                    let pm = slot.row_mask();
+                    if (pm[0] & rm[0]) == 0
+                        && (pm[1] & rm[1]) == 0
+                        && (pm[2] & rm[2]) == 0
+                        && (pm[3] & rm[3]) == 0
+                    {
+                        continue;
+                    }
+                    let slab = Arc::make_mut(slot);
+                    let f_before = if let ColSlab::Mixed(cs) = slab {
+                        cs.formula_count()
+                    } else {
+                        0
+                    };
+                    let (removed, mask) = slab.clear_range(lo as usize, hi as usize);
+                    if removed > 0 {
+                        let f_after = if let ColSlab::Mixed(cs) = slab {
+                            cs.formula_count()
+                        } else {
+                            0
+                        };
+                        removed_formulas += f_before.saturating_sub(f_after);
+                        total_removed += removed;
+                        if let Some(j) = cleared.as_deref_mut() {
+                            j.or_page_mask(pi, col, mask);
+                        }
+                        if slab.is_empty() {
+                            page.cols.remove(col);
+                        }
+                        page_changed = true;
+                    }
+                }
+            }
+            if page_changed {
+                if page.is_empty() {
+                    self.remove_page(pi);
+                } else {
+                    page.rebuild_masks();
+                }
+            }
+        }
+        if total_removed > 0 {
+            if let Some(fc) = self.formula_count.get_mut() {
+                *fc = fc.saturating_sub(removed_formulas);
+            }
+            self.len = self.len.saturating_sub(total_removed);
+            if self.len == 0 {
+                self.clear();
+            } else {
+                self.bounds.take();
+                self.bump_input_and_version();
+            }
+        }
+        (total_removed, removed_formulas > 0)
     }
 
     /// 单列按页零分配类型化切片迭代：按升序页号返回 `(本段起始行号, ColSlice<'_>)`

@@ -1660,18 +1660,74 @@ impl SheetApp {
             self.status = format!("正在等待主持人确认{wait_label}");
             return Ok(false);
         }
-        if let Err(err) = sheetcore::table_sync::TablePatch::prepare(&self.wb, &intent) {
-            if matches!(err, sheetcore::table_sync::TablePatchError::NoChange) {
-                return Ok(false);
+        let patch = match sheetcore::table_sync::TablePatch::prepare(&self.wb, &intent) {
+            Ok(p) => p,
+            Err(sheetcore::table_sync::TablePatchError::NoChange) => return Ok(false),
+            Err(err) => {
+                let msg = err.message();
+                self.status = msg.clone();
+                return Err(msg);
             }
-            let msg = err.message();
+        };
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        match self.execute_local_tx(TxIntent::from_prepared_table_patch(patch), None, focus) {
+            Ok(_) => Ok(true),
+            Err(TxError::NoOp) => Ok(false),
+            Err(err) => {
+                let msg = err.message().to_string();
+                self.status = msg.clone();
+                Err(msg)
+            }
+        }
+    }
+
+    /// Single-prepare helper for table header rename in `cell_edit.rs`:
+    /// prepares `TablePatch` once, returning `Ok(None)` on `NoChange`,
+    /// `Ok(Some(applied_offline))` when committed/submitted, or `Err(msg)` on rejection.
+    pub(crate) fn execute_table_intent_once(
+        &mut self,
+        intent: sheetcore::table_sync::TableIntent,
+    ) -> Result<Option<bool>, String> {
+        let patch = match sheetcore::table_sync::TablePatch::prepare(&self.wb, &intent) {
+            Ok(p) => p,
+            Err(sheetcore::table_sync::TablePatchError::NoChange) => return Ok(None),
+            Err(err) => {
+                let msg = err.message();
+                self.status = msg.clone();
+                return Err(msg);
+            }
+        };
+        if self.waiting_for_shared_snapshot() {
+            return Err(self.status.clone());
+        }
+        if self.net.as_ref().is_some_and(crate::net::Net::pending_structure) {
+            let msg = "正在等待宿主确认插删操作".to_string();
             self.status = msg.clone();
             return Err(msg);
         }
+        if self.doc.calc.deps_pending {
+            let msg = "大型工作簿正在后台构建依赖图，请稍候再操作".to_string();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        if self.net.is_some() {
+            if self.doc.collab.room_lost {
+                let msg = "协作连接已断开，请重连后再修改表格".to_string();
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            let wait_label = patch.label().to_owned();
+            if let Err(reason) = self.request_room_tx(RoomTxPatch::Table(patch)) {
+                self.status = reason.clone();
+                return Err(reason);
+            }
+            self.status = format!("正在等待主持人确认{wait_label}");
+            return Ok(Some(false));
+        }
         let focus = (self.sheet_idx, self.sel.0, self.sel.1);
-        match self.execute_local_tx(TxIntent::from_table(intent), None, focus) {
-            Ok(_) => Ok(true),
-            Err(TxError::NoOp) => Ok(false),
+        match self.execute_local_tx(TxIntent::from_prepared_table_patch(patch), None, focus) {
+            Ok(_) => Ok(Some(true)),
+            Err(TxError::NoOp) => Ok(None),
             Err(err) => {
                 let msg = err.message().to_string();
                 self.status = msg.clone();

@@ -976,7 +976,16 @@ impl SheetApp {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| query.sheet.is_none_or(|si| si == *i))
-                .map(|(_, sh)| sh.len())
+                .map(|(_, sh)| {
+                    let mut n = sh.len();
+                    if query.options.includes_styled_blanks(&query.needle) {
+                        n = n.saturating_add(sh.styles.len());
+                    }
+                    if query.options.in_comments {
+                        n = n.saturating_add(sh.notes.len()).saturating_add(sh.threads.len());
+                    }
+                    n
+                })
                 .sum();
             let gate = query.gate;
             let query = Arc::new(query);

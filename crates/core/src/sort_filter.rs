@@ -4949,14 +4949,48 @@ fn parse_adv_cell_criterion(expr: &str) -> Criterion {
     }
 }
 
-/// Pure evaluation helper for Excel Advanced Filter: validates list/criteria ranges and
-/// returns `(matched_rows, total_data_rows)` without mutating `sheet`.
+/// Zero-allocation hash of a row's display values across `lc1..=lc2`.
+#[inline]
+fn hash_row_display_values(sheet: &Sheet, row: u32, lc1: u32, lc2: u32) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for c in lc1..=lc2 {
+        sheet.value_ref(row, c).with_display_str(|s| {
+            h ^= (s.len() as u64).wrapping_add(1);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            for &b in s.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        });
+    }
+    h
+}
+
+/// Zero-allocation equality check of two rows' display values across `lc1..=lc2`.
+#[inline]
+fn rows_display_values_equal(sheet: &Sheet, r_a: u32, r_b: u32, lc1: u32, lc2: u32) -> bool {
+    for c in lc1..=lc2 {
+        let same = sheet.value_ref(r_a, c).with_display_str(|a| {
+            sheet.value_ref(r_b, c).with_display_str(|b| a == b)
+        });
+        if !same {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pure evaluation helper for Excel Advanced Filter: validates list/criteria ranges,
+/// clamps trailing empty rows to `sheet.used_bounds()`, and returns
+/// `(matched_rows, total_data_rows, effective_lr2)` without mutating `sheet`.
 fn eval_advanced_filter_matches(
     sheet: &Sheet,
     list_range: (u32, u32, u32, u32),
     criteria_range: Option<(u32, u32, u32, u32)>,
     unique_only: bool,
-) -> Result<(Vec<u32>, usize), String> {
+) -> Result<(Vec<u32>, usize, u32), String> {
     let (lr1, lc1, lr2, lc2) = list_range;
     if lr2 <= lr1 || lc2 < lc1 {
         return Err("列表区域至少包含表头和一行数据".into());
@@ -4974,7 +5008,10 @@ fn eval_advanced_filter_matches(
         let crit_cols: Vec<Option<u32>> = (cc1..=cc2)
             .map(|c| {
                 let h = sheet.value(cr1, c).display().trim().to_lowercase();
-                headers.iter().position(|lh| !h.is_empty() && lh == &h).map(|off| lc1 + off as u32)
+                headers
+                    .iter()
+                    .position(|lh| !h.is_empty() && lh == &h)
+                    .map(|off| lc1 + off as u32)
             })
             .collect();
         for r in (cr1 + 1)..=cr2 {
@@ -4997,10 +5034,20 @@ fn eval_advanced_filter_matches(
         }
     }
 
+    // Clamp `lr2` to `sheet.used_bounds()` so whole-column list ranges (e.g. `A:J`)
+    // never scan 1,048,575 trailing blank rows.
+    let eff_lr2 = match sheet.used_bounds() {
+        Some((_, _, ur2, _)) => lr2.min(ur2),
+        None => lr1,
+    };
+    if eff_lr2 <= lr1 {
+        return Ok((Vec::new(), 0, eff_lr2));
+    }
+
     let mut matched_rows: Vec<u32> = Vec::new();
-    let mut seen_unique: HashSet<Vec<String>> = HashSet::new();
-    let total = (lr2 - lr1) as usize;
-    for r in (lr1 + 1)..=lr2 {
+    let mut unique_buckets: HashMap<u64, Vec<u32>> = HashMap::new();
+    let total = (eff_lr2 - lr1) as usize;
+    for r in (lr1 + 1)..=eff_lr2 {
         let passes = if or_branches.is_empty() {
             true
         } else {
@@ -5014,14 +5061,111 @@ fn eval_advanced_filter_matches(
             continue;
         }
         if unique_only {
-            let sig: Vec<String> = (lc1..=lc2).map(|c| sheet.value(r, c).display()).collect();
-            if !seen_unique.insert(sig) {
+            let h = hash_row_display_values(sheet, r, lc1, lc2);
+            let bucket = unique_buckets.entry(h).or_default();
+            if bucket
+                .iter()
+                .any(|&prev_r| rows_display_values_equal(sheet, r, prev_r, lc1, lc2))
+            {
                 continue;
             }
+            bucket.push(r);
         }
         matched_rows.push(r);
     }
-    Ok((matched_rows, total))
+    Ok((matched_rows, total, eff_lr2))
+}
+
+/// Pre-evaluated read-only plan for Advanced Filter "Copy to Another Location", allowing callers
+/// to preflight and allocate undo snapshots strictly for the exact `output_rect` (`(matched + 1) × w`).
+#[derive(Clone, Debug)]
+pub struct AdvancedFilterCopyPlan {
+    pub list_range: (u32, u32, u32, u32),
+    pub copy_to: (u32, u32),
+    pub matched_rows: Vec<u32>,
+    pub total: usize,
+    pub output_rect: (u32, u32, u32, u32),
+}
+
+/// Evaluate Advanced Filter matches read-only and validate output bounds without mutating `sheet`.
+pub fn plan_advanced_filter_copy(
+    sheet: &Sheet,
+    list_range: (u32, u32, u32, u32),
+    criteria_range: Option<(u32, u32, u32, u32)>,
+    copy_to: (u32, u32),
+    unique_only: bool,
+) -> Result<AdvancedFilterCopyPlan, String> {
+    let (_, lc1, _, lc2) = list_range;
+    let (matched_rows, total, _) =
+        eval_advanced_filter_matches(sheet, list_range, criteria_range, unique_only)?;
+    let (dr, dc) = copy_to;
+    let width = lc2 - lc1 + 1;
+    let total_rows = matched_rows.len() as u64 + 1;
+    let end_r_u64 = u64::from(dr) + total_rows - 1;
+    let end_c_u64 = u64::from(dc) + u64::from(width) - 1;
+    if end_r_u64 >= u64::from(crate::sync::MAX_ROWS)
+        || end_c_u64 >= u64::from(crate::sync::MAX_COLS)
+    {
+        return Err(format!(
+            "高级筛选复制目标超出工作表行列上限（需写入 {total_rows} 行 × {width} 列，超出最大行 {} / 最大列 {}）",
+            crate::sync::MAX_ROWS,
+            crate::sync::MAX_COLS
+        ));
+    }
+    let output_rect = (dr, dc, end_r_u64 as u32, end_c_u64 as u32);
+    Ok(AdvancedFilterCopyPlan {
+        list_range,
+        copy_to,
+        matched_rows,
+        total,
+        output_rect,
+    })
+}
+
+/// Apply a previously computed [`AdvancedFilterCopyPlan`] to `sheet` without re-evaluating criteria.
+pub fn apply_advanced_filter_copy(
+    sheet: &mut Sheet,
+    plan: &AdvancedFilterCopyPlan,
+) -> AdvFilterReport {
+    let (lr1, lc1, _, lc2) = plan.list_range;
+    let (dr, dc) = plan.copy_to;
+    let width = lc2 - lc1 + 1;
+    // 先完整快照表头与命中行，避免 copy_to 与源区重叠时读到刚覆写的新值
+    let mut snapshot: Vec<Vec<(crate::model::Cell, u16)>> =
+        Vec::with_capacity(plan.matched_rows.len() + 1);
+    let header_row: Vec<(crate::model::Cell, u16)> = (0..width)
+        .map(|off| {
+            let src_c = lc1 + off;
+            let cell = sheet.get(lr1, src_c).map(|c| c.into_owned()).unwrap_or_default();
+            let sid = sheet.style_of(lr1, src_c);
+            (cell, sid)
+        })
+        .collect();
+    snapshot.push(header_row);
+    for &src_r in &plan.matched_rows {
+        let row_cells: Vec<(crate::model::Cell, u16)> = (0..width)
+            .map(|off| {
+                let src_c = lc1 + off;
+                let cell = sheet.get(src_r, src_c).map(|c| c.into_owned()).unwrap_or_default();
+                let sid = sheet.style_of(src_r, src_c);
+                (cell, sid)
+            })
+            .collect();
+        snapshot.push(row_cells);
+    }
+    for (row_off, row_cells) in snapshot.into_iter().enumerate() {
+        let dst_r = dr + row_off as u32;
+        for (col_off, (cell, sid)) in row_cells.into_iter().enumerate() {
+            sheet.set(dst_r, dc + col_off as u32, cell);
+            sheet.set_style(dst_r, dc + col_off as u32, sid);
+        }
+    }
+    sheet.edited = true;
+    AdvFilterReport {
+        matched: plan.matched_rows.len(),
+        total: plan.total,
+        copied_range: Some(plan.output_rect),
+    }
 }
 
 /// Pure in-place Advanced Filter evaluation: returns `(AdvFilterReport, hidden_rows)`
@@ -5032,12 +5176,12 @@ pub(crate) fn compute_advanced_filter_hidden(
     criteria_range: Option<(u32, u32, u32, u32)>,
     unique_only: bool,
 ) -> Result<(AdvFilterReport, crate::layout::HiddenIndices), String> {
-    let (lr1, _, lr2, _) = list_range;
-    let (matched_rows, total) =
+    let (lr1, _, _, _) = list_range;
+    let (matched_rows, total, eff_lr2) =
         eval_advanced_filter_matches(sheet, list_range, criteria_range, unique_only)?;
     let kept: HashSet<u32> = matched_rows.iter().copied().collect();
     let mut ivs: Vec<(u32, u32)> = Vec::new();
-    for r in (lr1 + 1)..=lr2 {
+    for r in (lr1 + 1)..=eff_lr2 {
         if !kept.contains(&r) {
             if let Some(last) = ivs.last_mut()
                 && r == last.1.saturating_add(1)
@@ -5066,85 +5210,34 @@ pub fn advanced_filter(
     copy_to: Option<(u32, u32)>,
     unique_only: bool,
 ) -> Result<AdvFilterReport, String> {
-    let (lr1, lc1, lr2, lc2) = list_range;
-    let (matched_rows, total) =
-        eval_advanced_filter_matches(sheet, list_range, criteria_range, unique_only)?;
-
-    if let Some((dr, dc)) = copy_to {
-        // 先校验完整输出范围（含表头行）是否落在工作表最大行列上限内，绝不写入越界坐标或留下半截结果
-        let width = lc2 - lc1 + 1;
-        let total_rows = matched_rows.len() as u64 + 1;
-        let end_r_u64 = u64::from(dr) + total_rows - 1;
-        let end_c_u64 = u64::from(dc) + u64::from(width) - 1;
-        if end_r_u64 >= u64::from(crate::sync::MAX_ROWS)
-            || end_c_u64 >= u64::from(crate::sync::MAX_COLS)
-        {
-            return Err(format!(
-                "高级筛选复制目标超出工作表行列上限（需写入 {total_rows} 行 × {width} 列，超出最大行 {} / 最大列 {}）",
-                crate::sync::MAX_ROWS,
-                crate::sync::MAX_COLS
-            ));
-        }
-        // 先完整快照表头与命中行，避免 copy_to 与源区重叠时读到刚覆写的新值
-        let mut snapshot: Vec<Vec<(crate::model::Cell, u16)>> = Vec::with_capacity(matched_rows.len() + 1);
-        let header_row: Vec<(crate::model::Cell, u16)> = (0..width)
-            .map(|off| {
-                let src_c = lc1 + off;
-                let cell = sheet.get(lr1, src_c).map(|c| c.into_owned()).unwrap_or_default();
-                let sid = sheet.style_of(lr1, src_c);
-                (cell, sid)
-            })
-            .collect();
-        snapshot.push(header_row);
-        for &src_r in &matched_rows {
-            let row_cells: Vec<(crate::model::Cell, u16)> = (0..width)
-                .map(|off| {
-                    let src_c = lc1 + off;
-                    let cell = sheet.get(src_r, src_c).map(|c| c.into_owned()).unwrap_or_default();
-                    let sid = sheet.style_of(src_r, src_c);
-                    (cell, sid)
-                })
-                .collect();
-            snapshot.push(row_cells);
-        }
-        for (row_off, row_cells) in snapshot.into_iter().enumerate() {
-            let dst_r = dr + row_off as u32;
-            for (col_off, (cell, sid)) in row_cells.into_iter().enumerate() {
-                sheet.set(dst_r, dc + col_off as u32, cell);
-                sheet.set_style(dst_r, dc + col_off as u32, sid);
-            }
-        }
-        let end_r = dr + matched_rows.len() as u32;
-        let end_c = dc + width - 1;
-        sheet.edited = true;
-        Ok(AdvFilterReport {
-            matched: matched_rows.len(),
-            total,
-            copied_range: Some((dr, dc, end_r, end_c)),
-        })
-    } else {
-        // 原地筛选：隐藏未命中的行（O(N) 合并闭区间，避免逐行 O(K) 插入）
-        let kept: HashSet<u32> = matched_rows.iter().copied().collect();
-        let mut ivs: Vec<(u32, u32)> = Vec::new();
-        for r in (lr1 + 1)..=lr2 {
-            if !kept.contains(&r) {
-                if let Some(last) = ivs.last_mut()
-                    && r == last.1.saturating_add(1)
-                {
-                    last.1 = r;
-                } else {
-                    ivs.push((r, r));
-                }
-            }
-        }
-        sheet.hidden_rows = crate::layout::HiddenIndices::from_intervals(ivs);
-        sheet.filter_dirty = true;
-        Ok(AdvFilterReport {
-            matched: matched_rows.len(),
-            total,
-            copied_range: None,
-        })
+    if let Some(dst) = copy_to {
+        let plan = plan_advanced_filter_copy(sheet, list_range, criteria_range, dst, unique_only)?;
+        return Ok(apply_advanced_filter_copy(sheet, &plan));
     }
+    let (lr1, _, _, _) = list_range;
+    let (matched_rows, total, eff_lr2) =
+        eval_advanced_filter_matches(sheet, list_range, criteria_range, unique_only)?;
+    // 原地筛选：隐藏未命中的行（O(N) 合并闭区间，避免逐行 O(K) 插入）
+    let kept: HashSet<u32> = matched_rows.iter().copied().collect();
+    let mut ivs: Vec<(u32, u32)> = Vec::new();
+    for r in (lr1 + 1)..=eff_lr2 {
+        if !kept.contains(&r) {
+            if let Some(last) = ivs.last_mut()
+                && r == last.1.saturating_add(1)
+            {
+                last.1 = r;
+            } else {
+                ivs.push((r, r));
+            }
+        }
+    }
+    sheet.hidden_rows = crate::layout::HiddenIndices::from_intervals(ivs);
+    sheet.filter_dirty = true;
+    Ok(AdvFilterReport {
+        matched: matched_rows.len(),
+        total,
+        copied_range: None,
+    })
 }
 
 /// 扫描筛选列内的日期层级（年 -> 月 -> 日）、各日期/颜色计数、出现的填充色/字体色以及空白格状态。

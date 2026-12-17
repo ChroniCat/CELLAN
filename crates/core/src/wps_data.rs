@@ -234,6 +234,118 @@ pub fn merge_tables(
     Ok(out)
 }
 
+/// Remap all style IDs on `sheet` (explicit `styles`, `row_styles`, `col_styles`) from
+/// `src_styles` into `dst_styles` without overwriting `dst_styles`, preserving any styles
+/// concurrently added to `dst_styles` while a background worker ran.
+pub fn remap_sheet_styles_into(
+    sheet: &mut Sheet,
+    src_styles: &StyleTable,
+    dst_styles: &mut StyleTable,
+) {
+    let mut cache: Vec<u16> = vec![u16::MAX; src_styles.len()];
+    let mut map_sid = |sid: u16| -> u16 {
+        if sid == 0 {
+            return 0;
+        }
+        let idx = sid as usize;
+        if idx < cache.len() && cache[idx] != u16::MAX {
+            return cache[idx];
+        }
+        let mapped = dst_styles.copy_from(src_styles, sid);
+        if idx < cache.len() {
+            cache[idx] = mapped;
+        }
+        mapped
+    };
+    sheet.styles.remap_ids(&mut map_sid);
+    if !sheet.row_styles.is_empty() {
+        let spans: Vec<_> = sheet.row_styles.spans().to_vec();
+        sheet.row_styles.clear();
+        for sp in spans {
+            let mapped = map_sid(sp.style_id);
+            if mapped != 0 {
+                sheet.row_styles.set_range(sp.start, sp.end, mapped);
+            }
+        }
+    }
+    if !sheet.col_styles.is_empty() {
+        let spans: Vec<_> = sheet.col_styles.spans().to_vec();
+        sheet.col_styles.clear();
+        for sp in spans {
+            let mapped = map_sid(sp.style_id);
+            if mapped != 0 {
+                sheet.col_styles.set_range(sp.start, sp.end, mapped);
+            }
+        }
+    }
+}
+
+/// Load external `.xlsx` files, recalculate pending formulas on the cloned snapshot & loaded
+/// workbooks, and merge selected sheets off the UI thread.
+pub fn merge_workbooks_with_external_files(
+    mut current: crate::Workbook,
+    title: &str,
+    selected_ids: &[u64],
+    files: &[std::path::PathBuf],
+    needs_recalc: bool,
+) -> Result<(Sheet, StyleTable, crate::cell_images::Assets)> {
+    let mut extra = Vec::with_capacity(files.len());
+    for path in files {
+        let (mut book, diag) = crate::xlsx::load_diag(path)?;
+        ensure!(
+            !diag.has_fatal(),
+            "无法完整读取 {}：{}",
+            path.display(),
+            diag.summary()
+        );
+        if book.calc_pending {
+            crate::formula::recalc_all(&mut book);
+        }
+        extra.push((path.display().to_string(), book));
+    }
+    if needs_recalc {
+        crate::formula::recalc_all(&mut current);
+    }
+    let mut assets = current.cell_images.clone();
+    let mut inputs = Vec::new();
+    for (si, sheet) in current.sheets.iter().enumerate() {
+        if selected_ids.contains(&sheet.identity) && !sheet.hidden {
+            inputs.push((
+                title,
+                image_value_sheet(&current, si, &mut assets),
+                &current.styles,
+                current.date_system,
+            ));
+        }
+    }
+    for (label, book) in &extra {
+        let filename = std::path::Path::new(label)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(label);
+        for (si, _) in book.sheets.iter().enumerate().filter(|(_, s)| !s.hidden) {
+            inputs.push((
+                filename,
+                image_value_sheet(book, si, &mut assets),
+                &book.styles,
+                book.date_system,
+            ));
+        }
+    }
+    let sources: Vec<_> = inputs
+        .iter()
+        .map(|(t, sh, styles, epoch)| (*t, sh.as_ref(), *styles, *epoch))
+        .collect();
+    let mut styles = current.styles.clone();
+    let sheet = merge_tables(&sources, &mut styles, current.date_system)?;
+    Ok((sheet, styles, assets))
+}
+
+/// Maximum number of sheets produced by a single `split_table` operation to prevent
+/// accidental high-cardinality key columns (e.g. transaction IDs) from creating tens of
+/// thousands of worksheets or files.
+pub const MAX_SPLIT_SHEETS: usize = 256;
+
 pub fn split_table(
     sh: &Sheet,
     key: u32,
@@ -245,10 +357,15 @@ pub fn split_table(
     ensure!(cols.iter().any(|(c, _)| *c == key), "拆分列超出数据表");
     let mut groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     for r in rows(sh, header) {
-        groups
-            .entry(sh.value(r, key).display())
-            .or_default()
-            .push(r);
+        let label = sh.value(r, key).display();
+        if !groups.contains_key(&label) {
+            ensure!(
+                groups.len() < MAX_SPLIT_SHEETS,
+                "拆分结果超过 {} 张工作表上限，请选择分组较少的拆分列或先筛选数据",
+                MAX_SPLIT_SHEETS
+            );
+        }
+        groups.entry(label).or_default().push(r);
     }
     ensure!(!groups.is_empty(), "没有可拆分的数据行");
     let mut result = Vec::new();
