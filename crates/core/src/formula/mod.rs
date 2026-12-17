@@ -23539,9 +23539,13 @@ fn recalc_dirty_impl(
     // The parallel evaluators operate on unformatted values. Use the cell evaluator when
     // the workbook quantizes each formula before its dependents can read the result.
     let has_tables = has_registered_data_tables(wb);
-    let use_dirty = !wb.precision_as_displayed
+    let displayed = wb.precision_as_displayed;
+    let use_dirty = (!displayed || displayed_precision_can_use_closure(wb, has_tables))
         && !deps.requires_full_recalc()
         && !(wb.calc_iterate && has_tables);
+    if use_dirty {
+        normalize_displayed_seeds(wb, seeds);
+    }
     let Some(seeds) = use_dirty.then(|| spill_edit_seeds(wb,deps,seeds,true)).flatten() else {
         if small_interactive && wb.sheets.iter().any(|sh| sh.formula_cells().any(|(key, view)| {
             view.formula_ref().is_some_and(|src| sequence_needs_budget(sh, src, key.row, key.col))
@@ -23606,6 +23610,7 @@ fn recalc_dirty_impl(
     // Ultra-fast path for width-1 sequential chains (`chain 1M`): skips building both 32 MB
     // `HashSet<CellKey>` AND `Plan::build` CSR structures completely!
     if !wb.calc_iterate
+        && !displayed
         && touched_tables.is_empty()
         && !profile_enabled()
         && order.len() >= 256
@@ -23711,7 +23716,7 @@ fn recalc_dirty_impl(
     let mut volatile_values: FxHashMap<VolatileKey, FValue> = FxHashMap::default();
     let shared_caches = SharedCalcCaches::default();
     for hop in 0..8usize {
-        let parallel = if profile_enabled() {
+        let parallel = if profile_enabled() || displayed {
             None
         } else {
             dependency_batch::dirty(wb, &order, &dirty, &shared_caches, eval_ctx, cancel)
@@ -24522,10 +24527,14 @@ fn recalc_interactive_plan_inner(
     {
         return Complete;
     }
-    if wb.precision_as_displayed {
-        return BackgroundFull;
-    }
     let has_tables = has_registered_data_tables(wb);
+    if wb.precision_as_displayed {
+        let closure = deps_ready
+            && !deps.requires_full_recalc()
+            && displayed_precision_can_use_closure(wb, has_tables)
+            && spill_edit_seeds(wb, deps, seeds, deps_ready).is_some();
+        return if closure { BackgroundDirty } else { BackgroundFull };
+    }
     if has_tables && (!deps_ready || wb.calc_iterate) {
         return BackgroundFull;
     }
@@ -24784,6 +24793,12 @@ fn spill_shapes_snapshot(
         out.sort_unstable_by_key(|&(si, k, _)| (si, k.row, k.col));
     }
     out
+}
+
+/// Data tables and iteration still use the whole-workbook evaluator. So does any workbook
+/// which has not been rounded as a whole since it was opened or since a number format changed.
+fn displayed_precision_can_use_closure(wb: &Workbook, has_tables: bool) -> bool {
+    !has_tables && !wb.calc_iterate && wb.displayed_precision_synced()
 }
 
 fn normalize_displayed_seeds(wb: &mut Workbook, seeds: &[deps::CellKey]) {
@@ -25491,6 +25506,7 @@ fn recalc_selected(
             sheet.removed_spill_requires_recalc = false;
         }
         wb.mark_recalc_synced();
+        wb.mark_displayed_precision_synced();
         if !wb.sheets.is_empty() {
             let versions: Vec<crate::store::CellVersion> = wb
                 .sheets
