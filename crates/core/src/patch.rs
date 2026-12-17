@@ -4187,16 +4187,18 @@ pub(crate) fn apply_layout_except(
     wb: &crate::model::Workbook,
     handled: &std::collections::HashSet<u64>,
 ) -> anyhow::Result<()> {
-    apply_layout_except_cols_only_for(path, wb, handled, &std::collections::HashSet::new())
+    apply_layout_except_cols_only_for(path, wb, handled, &std::collections::HashSet::new(), false)
 }
 
 /// 同 `apply_layout_except`，对 `cols_only` 集合中的工作表只补列宽/隐藏列，
 /// 跳过 `<row>` 壳写入（适用于流式 Fresh 写盘前，`RowMetaCursor` 会在写盘时写出全部行属性）。
+/// 当 `fresh_base == true` 时目标 XML 为全新骨架，不以 `source_cells.layout` 做差量跳过。
 pub(crate) fn apply_layout_except_cols_only_for(
     path: &std::path::Path,
     wb: &crate::model::Workbook,
     handled: &std::collections::HashSet<u64>,
     cols_only: &std::collections::HashSet<u64>,
+    fresh_base: bool,
 ) -> anyhow::Result<()> {
     if !wb
         .sheets
@@ -4212,10 +4214,10 @@ pub(crate) fn apply_layout_except_cols_only_for(
         .iter()
         .filter(|s| s.layout_dirty && !handled.contains(&s.identity))
     {
-        let mut ch = layout_xml::Changes::from_sheet(
-            sheet,
-            sheet.source_cells.as_ref().map(|s| &s.layout),
-        );
+        let base = (!fresh_base && sheet.source_part.is_some())
+            .then(|| sheet.source_cells.as_ref().map(|s| &s.layout))
+            .flatten();
+        let mut ch = layout_xml::Changes::from_sheet(sheet, base);
         if cols_only.contains(&sheet.identity) {
             ch.rows.clear();
         }

@@ -3424,6 +3424,14 @@ pub(crate) fn cache_baseline(digest: [u8; 32], wb: &Workbook, diag: &LoadDiag, c
     let mut snap = wb.clone();
     snap.biff8_source = Some(digest);
     snap.biff8_row_ops.clear();
+    snap.pivot_shifts.clear();
+    snap.chart_edits.clear();
+    snap.pivot_calc_fields.clear();
+    snap.pivots_removed_parts.clear();
+    snap.protection_dirty = false;
+    snap.links_removed = false;
+    snap.names_dirty = false;
+    snap.dirty = false;
     let cache = BIFF8_BASELINE_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|e| e.digest != digest);

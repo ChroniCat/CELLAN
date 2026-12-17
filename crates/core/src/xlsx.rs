@@ -8409,6 +8409,7 @@ fn save_plain_at(
                 wb,
                 &handled_layout_sheets,
                 &cols_only_sheets,
+                fresh_base,
             )
         );
     }
