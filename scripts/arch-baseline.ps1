@@ -914,13 +914,14 @@ function Run-PerfBaseline {
             throw "perf_wave_bench (core) emitted 0 PERF_WAVE_JSON records"
         }
 
-        # 2. Core release perf regression assertions (pre-compile all 5 targets in one parallel cargo invocation)
+        # 2. Core release perf regression assertions (pre-compile all targets in one parallel cargo invocation)
         $perfRegTargets = @(
             "perf_calc_regressions",
             "perf_formula_regressions",
             "perf_io_regressions",
             "perf_storage_regressions",
-            "perf_data_ops_regressions"
+            "perf_data_ops_regressions",
+            "perf_blindspot_regressions"
         )
         $buildPerfRegArgs = New-Object System.Collections.Generic.List[string]
         foreach ($a in @("test", "--release", "--locked", "--offline", "-p", "sheetcore", "--no-run")) {

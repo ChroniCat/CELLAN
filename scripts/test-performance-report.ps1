@@ -101,6 +101,25 @@ Write-CellanPerformanceReport $ok $root
 $roundtrip = Read-CellanPerformanceReference $summary
 Assert-ReportTest ($roundtrip.commit -ceq $commit -and $roundtrip.metrics.'example.ms' -eq 110) 'JSON roundtrip'
 Assert-ReportTest ((Get-Content -LiteralPath (Join-Path $root 'report.md') -Raw -Encoding UTF8) -match 'example.ms') 'Markdown report'
+$withBlindspot = New-Sample 110 115
+$withBlindspot | Add-Member -NotePropertyName blindspot -NotePropertyValue ([pscustomobject]@{
+    schema_version = 1
+    passed = $true
+    case_count = 1
+    cases = @(
+        [pscustomobject]@{
+            case = 'rich_collab_host_idle_frames'
+            label = '富对象协作 Host 空闲/悬停 60 帧零重哈希'
+            passed = $true
+            metrics = [pscustomobject]@{ frame_p95_ms = 2.4; frame_peak_ms = 6.1; idle_rehash_count = 0 }
+        }
+    )
+})
+$bsReport = New-CellanPerformanceReport $commit $false $machine @($withBlindspot) $base $base
+Write-CellanPerformanceReport $bsReport $root
+$bsMd = Get-Content -LiteralPath (Join-Path $root 'report.md') -Raw -Encoding UTF8
+Assert-ReportTest ($bsMd -match '## 反盲区专项门禁' -and $bsMd -match 'rich_collab_host_idle_frames' -and $bsMd -match 'idle_rehash_count=0') 'Markdown blindspot gate section'
+Write-CellanPerformanceReport $ok $root
 Assert-ReportFailure { Save-CellanReleasePerformance $root $commit $summary } 'Missing required reference metric'
 $complete = $legacy.metrics
 foreach ($key in (Get-CellanSharedMetricNames)) { $complete | Add-Member -NotePropertyName "shared.$key" -NotePropertyValue 5 }

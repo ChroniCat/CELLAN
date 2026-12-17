@@ -19503,6 +19503,9 @@ mod perf_typing_input_tests;
 mod shared_perf_tests;
 
 #[cfg(test)]
+mod perf_blindspot_tests;
+
+#[cfg(test)]
 mod m41_integrity_tests;
 
 #[cfg(test)]

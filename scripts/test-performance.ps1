@@ -30,11 +30,17 @@ function Invoke-PerformanceSample([int]$Index) {
     $script:phase = "wave-$Index"
     $wavePath = Join-Path $out "wave-$Index.json"
     $sharedPath = Join-Path $out "shared-$Index.json"
+    $blindspotPath = Join-Path $out "blindspot-$Index.json"
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'arch-baseline.ps1') -Mode Perf -OutJson $wavePath |
         Out-Host
     if ($LASTEXITCODE) { throw "Performance benchmarks or assertions failed ($LASTEXITCODE)" }
     $wave = Get-Content -LiteralPath $wavePath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($wave.commit -cne $sha -or $wave.mode -ne 'Perf') { throw 'Wrong performance sample commit or mode' }
+    $coreBlindspot = @($wave.perf.core_perf_regressions | Where-Object { $_.suite -ceq 'sheetcore::release::perf_blindspot_regressions' })
+    if ($coreBlindspot.Count -ne 1 -or $coreBlindspot[0].status -cne 'PASS' -or
+        [int]$coreBlindspot[0].failed -ne 0 -or [int]$coreBlindspot[0].ignored -ne 0 -or [int]$coreBlindspot[0].passed -lt 5) {
+        throw 'Missing or failed core anti-blind-spot performance regressions (perf_blindspot_regressions)'
+    }
     $metrics = Get-CellanWaveMetrics $wave
 
     $script:phase = "shared-$Index"
@@ -46,8 +52,18 @@ function Invoke-PerformanceSample([int]$Index) {
     if ($shared.metrics.join_peak_ms -gt 50 -or $shared.metrics.frame_p95_ms -gt 50) {
         throw 'Shared workbook measurements exceed the 50 ms admission limit'
     }
+
+    $script:phase = "blindspot-$Index"
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test-blindspot-performance.ps1') -OutJson $blindspotPath |
+        Out-Host
+    if ($LASTEXITCODE) { throw "Anti-blind-spot performance gate failed ($LASTEXITCODE)" }
+    $blindspot = Get-Content -LiteralPath $blindspotPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($blindspot.schema_version -ne 1 -or !$blindspot.passed -or [int]$blindspot.case_count -lt 7) {
+        throw 'Incomplete or failed anti-blind-spot performance sample'
+    }
+
     $script:phase = "comparison-$Index"
-    [pscustomobject]@{index=$Index; metrics=[pscustomobject]$metrics; shared=$shared.metrics}
+    [pscustomobject]@{index=$Index; metrics=[pscustomobject]$metrics; shared=$shared.metrics; blindspot=$blindspot}
 }
 
 # Keep the official Release profile unchanged outside this child process.

@@ -5,7 +5,7 @@
 function Invoke-CellanPerformanceAdmission {
     param([string]$Commit, [string]$Directory)
     $ErrorActionPreference = 'Stop'
-    foreach ($name in @('test-performance-inventory','test-shared-performance-results','test-performance-report')) {
+    foreach ($name in @('test-performance-inventory','test-shared-performance-results','test-blindspot-performance-results','test-performance-report')) {
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "$name.ps1") | Out-Host
         if ($LASTEXITCODE) { throw "Performance checks failed: $name" }
     }
@@ -415,6 +415,23 @@ function Write-CellanPerformanceReport($Report, [string]$Directory) {
         foreach ($run in $Report.runs) {
             $m = $run.shared
             "| $($run.index) | $($m.join_peak_ms) | $($m.pairs) | $($m.frames) | $($m.gt50) | $($m.frame_peak_ms) | $($m.frame_p95_ms) | $($m.converge_p95_ms) | $($m.rss_peak_mb) |"
+        }
+        if ($Report.runs.Count -gt 0 -and $Report.runs[0].PSObject.Properties['blindspot'] -and $null -ne $Report.runs[0].blindspot) {
+            ''
+            '## 反盲区专项门禁'
+            ''
+            '覆盖 Core 5 组核心反盲区回归（`perf_blindspot_regressions`）与 App 7 组真实场景硬门禁（`perf_blindspot_tests`）；任一用例失败、缺项或超硬上限即直接 `NO-GO`。'
+            ''
+            '| 轮次 | 用例 | 场景 | 结果 | 关键实测指标 |'
+            '| ---: | --- | --- | --- | --- |'
+            foreach ($run in $Report.runs) {
+                if (!$run.PSObject.Properties['blindspot'] -or $null -eq $run.blindspot) { continue }
+                foreach ($c in $run.blindspot.cases) {
+                    $pairs = @($c.metrics.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ', '
+                    $st = if ($c.passed) { 'PASS' } else { 'FAIL' }
+                    "| $($run.index) | $($c.case) | $($c.label) | $st | $pairs |"
+                }
+            }
         }
         ''
         '## 指标明细'
