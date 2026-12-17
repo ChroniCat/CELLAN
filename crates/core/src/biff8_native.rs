@@ -932,6 +932,7 @@ struct CellIncrementalDiff {
 
 #[derive(Clone, Debug, Default)]
 struct SheetIncrementalDiff {
+    added_sheet: bool,
     cells: HashMap<Pos, CellIncrementalDiff>,
     rows: HashMap<u32, RowLayoutPatch>,
     cols: HashMap<u32, ColLayoutPatch>,
@@ -2510,6 +2511,14 @@ fn verify_one_sheet_roundtrip(
     style_equiv: &StyleEquiv,
     verify_structural_meta: bool,
 ) -> Result<()> {
+    if diff.added_sheet {
+        ensure!(
+            s_wb.name == s_rt.name && s_wb.visibility() == s_rt.visibility()
+                && s_wb.hyperlinks == s_rt.hyperlinks,
+            "新增工作表「{}」名称、可见性或超链接不一致",
+            s_wb.name
+        );
+    }
     // 1. Cells & formulas.
     ensure!(
         s_wb.len() == s_rt.len(),
@@ -2821,38 +2830,16 @@ fn verify_incremental_roundtrip(
     Ok((final_digest, staged_len))
 }
 
-/// Apply Phase 2 incremental diffs to `data` (already on disk in `staged`, or in memory from
-/// Stage A structural row ops), relocating Globals/substreams, syncing `/ETExtData` if XFs grew,
-/// writing `staged`, and verifying roundtrip fidelity.
-#[allow(clippy::too_many_arguments)]
-fn apply_phase2_incremental(
-    staged: &Path,
-    part: &'static str,
+type ProjectedStyles = Vec<HashMap<Pos, CellStyle>>;
+
+fn build_phase2(
     data: &[u8],
     layout: &WorkbookLayout,
     base_wb: &Workbook,
     wb: &Workbook,
     diffs: &[SheetIncrementalDiff],
-    used_fast_loader: bool,
-    in_memory_limit: u64,
-    verify_structural_meta: bool,
     force_reset_recalc: bool,
-    in_mem_cfb: &mut Option<Vec<u8>>,
-    staged_on_disk: &mut bool,
-) -> Result<([u8; 32], u64)> {
-    layout.ensure_relocatable().map_err(|e| {
-        anyhow::anyhow!("原包写回只接受常量单元格的原位更改（工作簿流不可重定位：{e:#}）")
-    })?;
-    check_relocatable_cfb_source(
-        staged,
-        in_mem_cfb.as_deref(),
-        Some(layout.xf_locked.len()),
-        Some(layout.substreams.len()),
-    )
-    .map_err(|e| {
-        anyhow::anyhow!("原包写回只接受常量单元格的原位更改（容器不可重定位：{e:#}）")
-    })?;
-
+) -> Result<(crate::biff8_reloc::RelocResult, ProjectedStyles)> {
     let mut sst = SstAppender::from_stream(data, layout)?;
     let mut style_appender = StyleAppender::from_stream(data, layout)?;
     let mut formula_appender = FormulaGlobalsAppender::from_stream(data, layout)?;
@@ -2979,6 +2966,45 @@ fn apply_phase2_incremental(
         RelocOptions {
             reset_recalc_id: reset_recalc,
         },
+    )?;
+
+    Ok((reloc, projected_styles))
+}
+
+/// Apply Phase 2 incremental diffs to `data` (already on disk in `staged`, or in memory from
+/// Stage A structural row ops), relocating Globals/substreams, syncing `/ETExtData` if XFs grew,
+/// writing `staged`, and verifying roundtrip fidelity.
+#[allow(clippy::too_many_arguments)]
+fn apply_phase2_incremental(
+    staged: &Path,
+    part: &'static str,
+    data: &[u8],
+    layout: &WorkbookLayout,
+    base_wb: &Workbook,
+    wb: &Workbook,
+    diffs: &[SheetIncrementalDiff],
+    used_fast_loader: bool,
+    in_memory_limit: u64,
+    verify_structural_meta: bool,
+    force_reset_recalc: bool,
+    in_mem_cfb: &mut Option<Vec<u8>>,
+    staged_on_disk: &mut bool,
+) -> Result<([u8; 32], u64)> {
+    layout.ensure_relocatable().map_err(|e| {
+        anyhow::anyhow!("原包写回只接受常量单元格的原位更改（工作簿流不可重定位：{e:#}）")
+    })?;
+    check_relocatable_cfb_source(
+        staged,
+        in_mem_cfb.as_deref(),
+        Some(layout.xf_locked.len()),
+        Some(layout.substreams.len()),
+    )
+    .map_err(|e| {
+        anyhow::anyhow!("原包写回只接受常量单元格的原位更改（容器不可重定位：{e:#}）")
+    })?;
+
+    let (reloc, projected_styles) = build_phase2(
+        data, layout, base_wb, wb, diffs, force_reset_recalc,
     )?;
 
     let committed = commit_cfb_workbook_stream(
@@ -3428,6 +3454,11 @@ pub(crate) fn cache_baseline(digest: [u8; 32], wb: &Workbook, diag: &LoadDiag, c
     snap.chart_edits.clear();
     snap.pivot_calc_fields.clear();
     snap.pivots_removed_parts.clear();
+    // The incremental baseline models the on-disk grid, before adopting
+    // validated SXVIEWs. The object writer separately verifies their ranges.
+    if snap.sheets.iter().any(|s| s.biff8_imports.is_some()) {
+        snap.pivots.clear();
+    }
     snap.protection_dirty = false;
     snap.links_removed = false;
     snap.names_dirty = false;
@@ -3469,6 +3500,49 @@ pub(crate) fn clear_baseline_cache_for_test() {
     }
 }
 
+#[path = "biff8_objects.rs"]
+pub(super) mod objects;
+#[path = "biff8_sheet_order.rs"]
+mod sheet_order;
+#[path = "biff8_pivot_storage.rs"]
+mod pivot_storage;
+
+fn check_original(wb: &Workbook, base: &Workbook, diag: &LoadDiag) -> Result<()> {
+    ensure!(known_diagnostics(diag), "工作表数据读取不完整");
+    ensure!(
+        wb.sheets.len() == base.sheets.len()
+            && wb.date_system == base.date_system
+            && wb.precision_as_displayed == base.precision_as_displayed
+            && wb.calc_manual == base.calc_manual
+            && wb.calc_iterate == base.calc_iterate
+            && wb.calc_max_iterations == base.calc_max_iterations
+            && wb.calc_max_change == base.calc_max_change
+            && same_biff8_defined_names(&wb.names, &base.names)
+            && wb.has_vba == base.has_vba
+            && wb.protection.is_none()
+            && base.protection.is_none()
+            && !wb.protection_dirty
+            && wb.file_sharing == base.file_sharing
+            && wb.encryption.is_none()
+            && wb.source_encryption.is_none()
+            && wb.cell_images.is_empty()
+            && wb.audit.log.is_none()
+            && !wb.audit.strip_on_save
+            && !wb.audit.has_anomaly()
+            && wb.chart_edits.is_empty()
+            && wb.links == base.links
+            && !wb.links_removed
+            && wb.sources == base.sources
+            && wb.pivot_shifts.is_empty()
+            && wb.pivot_calc_fields.is_empty()
+            && wb.pivots == base.pivots
+            && wb.external_pivots == base.external_pivots
+            && wb.pivots_removed_parts.is_empty(),
+        "工作簿的保护、设置或对象已改变"
+    );
+    Ok(())
+}
+
 pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8; 32], u64)> {
     const IN_MEMORY_LIMIT: u64 = 64 * 1024 * 1024;
     let src_len = std::fs::metadata(source)?.len();
@@ -3506,40 +3580,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
 
     let layout = WorkbookLayout::parse(&data)?;
 
-    let check_wb_invariants = |base: &Workbook, diag: &LoadDiag| -> Result<()> {
-        ensure!(known_diagnostics(diag), "工作表数据读取不完整");
-        ensure!(
-            wb.sheets.len() == base.sheets.len()
-                && wb.date_system == base.date_system
-                && wb.precision_as_displayed == base.precision_as_displayed
-                && wb.calc_manual == base.calc_manual
-                && wb.calc_iterate == base.calc_iterate
-                && wb.calc_max_iterations == base.calc_max_iterations
-                && wb.calc_max_change == base.calc_max_change
-                && same_biff8_defined_names(&wb.names, &base.names)
-                && wb.has_vba == base.has_vba
-                && wb.protection.is_none()
-                && !wb.protection_dirty
-                && wb.file_sharing == base.file_sharing
-                && wb.encryption.is_none()
-                && wb.source_encryption.is_none()
-                && wb.cell_images.is_empty()
-                && wb.audit.log.is_none()
-                && !wb.audit.strip_on_save
-                && !wb.audit.has_anomaly()
-                && wb.chart_edits.is_empty()
-                && wb.links == base.links
-                && !wb.links_removed
-                && wb.sources == base.sources
-                && wb.pivot_shifts.is_empty()
-                && wb.pivot_calc_fields.is_empty()
-                && wb.pivots == base.pivots
-                && wb.external_pivots == base.external_pivots
-                && wb.pivots_removed_parts.is_empty(),
-            "工作簿的保护、设置或对象已改变"
-        );
-        Ok(())
-    };
+    let check_wb_invariants = |base: &Workbook, diag: &LoadDiag| check_original(wb, base, diag);
 
     // Strict scalar-only check used solely to detect when `biff8_row_ops` was undone back to baseline.
     let collect_strict_scalar_changes = |base: &Workbook| -> Result<Vec<HashMap<Pos, Value>>> {
@@ -3613,12 +3654,23 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
     // Prefer the CoW baseline cached on open/previous save (shares immutable
     // `Arc<ColSlab>`s with `wb`, activating the O(1) `Arc::ptr_eq` fast path
     // and skipping unchanged sheets without re-parsing the entire `.xls`).
-    let cached_baseline = lookup_baseline(src_digest);
+    let catalog = objects::read_catalog(staged, in_mem_cfb.as_deref(), &data)?;
+    // The normal cached model can contain rehydrated threads and reports. The
+    // object writer needs the original BIFF8 grid with the actual NOTE bodies.
+    let cached_baseline = if catalog.is_none() { lookup_baseline(src_digest) } else { None };
     let cached_hit = cached_baseline.is_some();
     let fast_loaded = match cached_baseline {
         Some(hit) => Some(hit),
         None => load_biff_fast_for_stage(staged, &data, has_vba)?,
     };
+
+    if catalog.is_some() || objects::needs_extension(wb, &layout, fast_loaded.as_ref().map(|b| &b.0)) {
+        let (base, diag, complete) = fast_loaded.context("原件包含未完整解析的公式，无法写回 .xls 对象，请另存为 .xlsx")?;
+        ensure!(complete, "原文件存在未完整解析的格式或数据，无法安全写回 .xls 对象");
+        return objects::stage(
+            staged, part, data, layout, wb, base, diag, catalog, in_mem_cfb,
+        ).context("无法原包写回 .xls 工作表、透视表或批注");
+    }
 
     // If whole-row structural ops were recorded (InsertRows / DeleteRows), verify whether they
     // were undone back to baseline scalar edits; otherwise dispatch to structural (+ Phase 2) pipeline.

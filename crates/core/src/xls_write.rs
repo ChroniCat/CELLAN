@@ -8,7 +8,7 @@
 //!
 //! 短且唯一的纯文本用 LABEL 内联。重复、较长或带分段字体的文本存入 SST，按 BIFF8 记录上限续写。
 
-mod notes;
+pub(crate) mod notes;
 mod office_resources;
 mod office_stream;
 mod text_resources;
@@ -81,7 +81,7 @@ const NAME: u16 = 0x0018;
 const RECALCID: u16 = 0x01C1;
 
 /// 合法骨架：Excel 生成的空工作簿里的 全局流前缀 / 字体+XF 块 / STYLE 记录
-const TPL_PREFIX: &[u8] = include_bytes!("xls_tpl/prefix.bin");
+pub(crate) const TPL_PREFIX: &[u8] = include_bytes!("xls_tpl/prefix.bin");
 const TPL_FONTS_XFS: &[u8] = include_bytes!("xls_tpl/fonts_xfs.bin");
 const TPL_STYLE: &[u8] = include_bytes!("xls_tpl/style.bin");
 
@@ -1152,30 +1152,37 @@ fn style_column_get(sc: &crate::store::StyleColumn, ro: u32) -> Option<u16> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sheet_stream_with_xf(
-    sheet: &Sheet,
-    sheet_index: usize,
-    all_sheets: &[String],
-    mut formula_env: Option<(&mut crate::xls_formula::Externs, &mut crate::xls_formula::NameSpace)>,
-    books: &[crate::xls_formula::BookSheets],
-    cell_xf: &mut dyn FnMut(u16) -> u16,
-    ro_xf_table: Option<&[u16]>,
-    sst: &XlsSst<'_>,
-    note_drawings: &notes::NoteDrawings,
-    calc_manual: bool,
-    cf_tail: &[u8],
-    table_tail: &[u8],
-) -> Result<Vec<u8>> {
-    let use_parallel_bands = !sheet.has_formulas()
-        && ro_xf_table.is_some()
-        && (sheet.len() + sheet.styles.len()) >= 16_384;
-    // Avoid pre-allocating a full-size `out` buffer before parallel band chunks exist (cuts peak 2× RAM).
-    let mut out = Vec::with_capacity(if use_parallel_bands {
-        4096
-    } else {
-        256 + sheet.len().saturating_mul(14)
-    });
+/// Give the incremental BIFF8 writer the same BOF, calculation and page records
+/// as a fresh workbook. The row-block writer fills INDEX and DIMENSIONS.
+pub(crate) fn added_worksheet_shell(sheet: &Sheet, calc_manual: bool) -> Result<Vec<u8>> {
+    let mut out = sheet_header(sheet, calc_manual, 512, true);
+    rec(&mut out, DIMENSIONS, &[0; 14]);
+    write_window2(&mut out, false, false);
+    for (&(r, c), link) in sheet.hyperlinks.iter() {
+        let body = crate::xls_hyperlink::encode(r, c, link)
+            .context("新增工作表的超链接无法写入 .xls，请另存为 .xlsx")?;
+        rec(&mut out, 0x01b8, &body);
+    }
+    rec(&mut out, EOF, &[]);
+    Ok(out)
+}
+
+fn write_window2(out: &mut Vec<u8>, selected: bool, frozen: bool) {
+    let mut flags = 0x00b6u16;
+    if frozen {
+        flags |= 0x0108;
+    }
+    if selected {
+        flags |= 0x0600;
+    }
+    let mut window = [0u8; 18];
+    window[..2].copy_from_slice(&flags.to_le_bytes());
+    window[6] = 0x40;
+    rec(out, crate::xls_layout::WINDOW2, &window);
+}
+
+fn sheet_header(sheet: &Sheet, calc_manual: bool, capacity: usize, indexed: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(capacity);
     {
         let s = begin_rec(&mut out, BOF);
         push_u16(&mut out, 0x0600);
@@ -1183,8 +1190,13 @@ fn sheet_stream_with_xf(
         push_u16(&mut out, 0x0DBB);
         push_u16(&mut out, 0x07CC);
         push_u32(&mut out, 0);
-        push_u32(&mut out, 0);
+        // BOF.verLowestBiff = BIFF8. Excel rejects a sheet containing SxView
+        // if the minimum reader version is left at zero.
+        push_u32(&mut out, 6);
         end_rec(&mut out, s);
+    }
+    if indexed {
+        rec(&mut out, crate::biff8_reloc::INDEX, &[0; 16]);
     }
     // Excel 16 的实际行为：CALCMODE 放在工作表 BOF 之后才生效；放在全局流里
     // Excel/WPS 都按自动计算打开（缓存值虽在，模式提示错误）。0=手动，1=自动。
@@ -1301,6 +1313,34 @@ fn sheet_stream_with_xf(
         }
     }
 
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sheet_stream_with_xf(
+    sheet: &Sheet,
+    sheet_index: usize,
+    all_sheets: &[String],
+    mut formula_env: Option<(&mut crate::xls_formula::Externs, &mut crate::xls_formula::NameSpace)>,
+    books: &[crate::xls_formula::BookSheets],
+    cell_xf: &mut dyn FnMut(u16) -> u16,
+    ro_xf_table: Option<&[u16]>,
+    sst: &XlsSst<'_>,
+    note_drawings: &notes::NoteDrawings,
+    calc_manual: bool,
+    cf_tail: &[u8],
+    table_tail: &[u8],
+) -> Result<Vec<u8>> {
+    let use_parallel_bands = !sheet.has_formulas()
+        && ro_xf_table.is_some()
+        && (sheet.len() + sheet.styles.len()) >= 16_384;
+    // Avoid pre-allocating a full-size `out` buffer before parallel band chunks exist (cuts peak 2× RAM).
+    let capacity = if use_parallel_bands {
+        4096
+    } else {
+        256 + sheet.len().saturating_mul(14)
+    };
+    let mut out = sheet_header(sheet, calc_manual, capacity, false);
     // AutoFilter (FILTERMODE / AUTOFILTERINFO / AUTOFILTER) placed before DIMENSIONS.
     crate::xls_autofilter::encode_sheet_autofilter(sheet, &mut |id, body| rec(&mut out, id, body));
 
@@ -1957,24 +1997,12 @@ fn sheet_stream_with_xf(
 
     let freeze = sheet.freeze.filter(|&(r, c)| r != 0 || c != 0);
     let zoom = sheet.zoom_scale.clamp(10, 400);
-    if freeze.is_some() || zoom != 100 {
-        let mut flags = 0x00B6u16;
-        if freeze.is_some() {
-            flags |= 0x0108;
-        }
-        if sheet_index == 0 {
-            flags |= 0x0600;
-        }
-        let mut window = [0u8; 18];
-        window[..2].copy_from_slice(&flags.to_le_bytes());
-        window[6] = 0x40;
-        rec(&mut out, crate::xls_layout::WINDOW2, &window);
-        if zoom != 100 {
-            let record = begin_rec(&mut out, crate::xls_layout::SCL);
-            push_u16(&mut out, zoom);
-            push_u16(&mut out, 100);
-            end_rec(&mut out, record);
-        }
+    write_window2(&mut out, sheet_index == 0, freeze.is_some());
+    if zoom != 100 {
+        let record = begin_rec(&mut out, crate::xls_layout::SCL);
+        push_u16(&mut out, zoom);
+        push_u16(&mut out, 100);
+        end_rec(&mut out, record);
     }
     if let Some((r, c)) = freeze {
         anyhow::ensure!(r<=65535 && c<=255,"冻结窗格超出 XLS 范围");
@@ -2086,6 +2114,15 @@ fn degraded_defined_names(wb: &Workbook) -> Vec<String> {
 
 /// 检查工作簿另存为旧版 `.xls`（BIFF8）时的兼容性降级风险，返回面向用户的中文提醒列表。
 pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
+    compatibility_issues(wb, true)
+}
+
+/// Report and discussion objects are checked separately by the SX/NOTE encoder.
+pub(crate) fn unsupported_grid_features(wb: &Workbook) -> Vec<String> {
+    compatibility_issues(wb, false)
+}
+
+fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
     let mut warns = Vec::new();
     let mut has_sparks = false;
     let mut has_charts = false;
@@ -2138,8 +2175,8 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     if over_bounds {
         warns.push("存在超出 .xls 上限（65536 行 / 256 列）的数据，将无法保存为 .xls".into());
     }
-    if !wb.pivots.is_empty() || !wb.external_pivots.is_empty() {
-        warns.push("数据透视表在旧版 .xls 写入器中不会被保留，仅保留当前网格值".into());
+    if (include_reports && !wb.pivots.is_empty()) || !wb.external_pivots.is_empty() {
+        warns.push(PIVOT_WARNING.into());
     }
     if !wb.cell_images.is_empty() {
         warns.push("嵌入式单元格图片（DISPIMG）在旧版 .xls 中不会被保留".into());
@@ -2190,7 +2227,7 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     if has_charts || has_pics || has_tbs {
         warns.push("图表、图片与形状/文本框在旧版 .xls 写入器中不会被保留".into());
     }
-    if has_threads {
+    if include_reports && has_threads {
         warns.push(THREAD_WARNING.into());
     }
     if has_diff_hf {
@@ -2226,8 +2263,14 @@ pub(crate) fn legacy_encryption_upgrade(wb:&Workbook)->Option<&'static str> {
 }
 pub fn compatibility_warnings(wb: &Workbook) -> Vec<String> {
     let mut warns = if crate::xlsx::will_use_native_xls(wb) {
-        wb.sheets.iter().any(|sheet| !sheet.threads.is_empty())
-            .then(|| THREAD_WARNING.to_owned()).into_iter().collect()
+        let mut warnings = Vec::new();
+        if !wb.pivots.is_empty() || !wb.external_pivots.is_empty() {
+            warnings.push(PIVOT_WARNING.to_owned());
+        }
+        if wb.sheets.iter().any(|sheet| !sheet.threads.is_empty()) {
+            warnings.push(THREAD_WARNING.to_owned());
+        }
+        warnings
     } else {
         lossy_features(wb)
     };
@@ -2238,7 +2281,8 @@ pub fn compatibility_warnings(wb: &Workbook) -> Vec<String> {
     warns
 }
 
-const THREAD_WARNING: &str = "旧版 .xls 无法保存线程批注，请另存为 .xlsx 以保留对话、作者及解决状态";
+const PIVOT_WARNING: &str = "旧版 .xls 的原生数据透视表仅支持部分布局。复杂布局建议另存为 .xlsx。";
+const THREAD_WARNING: &str = "对话批注在 .xls 中显示为传统批注摘要。只有 CELLAN 会保留完整回复和解决状态，用其他软件另存时这些信息可能丢失。";
 
 pub fn write(path: &Path, wb: &Workbook) -> Result<()> {
     if wb.path.as_deref().is_some_and(|p| crate::xlsx::same_file(p, path)) {
@@ -2619,7 +2663,14 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
             let value=match typ {0x0012=>Some(p.lock_structure as u16), 0x0019=>Some(p.lock_windows as u16), 0x0013=>Some(p.legacy.unwrap_or(0)), _=>None};
             if let Some(value)=value && len==2 {prefix[globals+4..globals+6].copy_from_slice(&w16(value));}
         }
-        g.extend_from_slice(&prefix[globals..globals+4+len]);
+        // The template contains only one TabId. Keep tab identities aligned
+        // with the BoundSheet directory for subsequent insertions and moves.
+        if typ == 0x013d {
+            let body: Vec<_> = (1..=wb.sheets.len() as u16).flat_map(u16::to_le_bytes).collect();
+            rec(&mut g, typ, &body);
+        } else {
+            g.extend_from_slice(&prefix[globals..globals+4+len]);
+        }
         if typ==0x0809 && let Some(cipher)=&cipher {rec(&mut g,0x002f,&cipher.header);}
         globals+=4+len;
     }
@@ -2830,6 +2881,38 @@ mod tests {
         }
         assert_eq!(sh.merges, vec![(0, 0, 0, 1)], "合并区应保留");
         assert!((sh.cols.size(0) - 140.0).abs() < 1.5, "列宽 {}", sh.cols.size(0));
+    }
+
+    #[test]
+    fn fresh_xls_has_matching_tab_ids_and_one_window_per_sheet() {
+        let mut wb = sample();
+        wb.sheets.push(Sheet::new("默认"));
+        let mut frozen = Sheet::new("冻结");
+        frozen.freeze = Some((1, 2));
+        wb.sheets.push(frozen);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("views.xls");
+        write_atomic_payload(&path, &wb).unwrap();
+        let cf = crate::cfb::Compound::open(std::fs::read(&path).unwrap()).unwrap();
+        let data = cf.stream_by_path("Workbook").unwrap();
+        let layout = crate::biff8_reloc::WorkbookLayout::parse(&data).unwrap();
+        let mut tab_ids = Vec::new();
+        let mut windows = Vec::new();
+        let mut off = 0;
+        while off < layout.trailing_start {
+            let tag = u16::from_le_bytes(data[off..off + 2].try_into().unwrap());
+            let len = u16::from_le_bytes(data[off + 2..off + 4].try_into().unwrap()) as usize;
+            let body = &data[off + 4..off + 4 + len];
+            if tag == 0x013d {
+                tab_ids.extend_from_slice(body);
+            } else if tag == crate::xls_layout::WINDOW2 {
+                assert_eq!(body.len(), 18);
+                windows.push(u16::from_le_bytes([body[0], body[1]]));
+            }
+            off += 4 + len;
+        }
+        assert_eq!(tab_ids, [1, 0, 2, 0, 3, 0]);
+        assert_eq!(windows, [0x06b6, 0x00b6, 0x01be]);
     }
 
     #[test]
@@ -3174,6 +3257,13 @@ mod tests {
             },
         ));
         assert!(lossy_features(&wb).iter().any(|w| w.contains("数据透视表")));
+        wb.sheets[0].threads.insert(
+            crate::model::CellRef::new(0, 0),
+            crate::notes::ThreadedComment { r: 0, c: 0, resolved: false, entries: Vec::new() },
+        );
+        let warnings = compatibility_warnings(&wb);
+        assert!(warnings.iter().any(|w| w.contains("数据透视表仅支持部分布局")));
+        assert!(warnings.iter().any(|w| w.contains("传统批注摘要") && w.contains("解决状态")));
     }
 
     #[test]

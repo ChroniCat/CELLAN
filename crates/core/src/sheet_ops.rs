@@ -46,6 +46,10 @@ pub fn insert_sheets(wb: &mut Workbook, idx: usize, sheets: Vec<Sheet>) -> bool 
 }
 
 fn shift_inserted_sheet_indices(wb: &mut Workbook, idx: usize, count: usize) {
+    for op in &mut wb.biff8_row_ops {
+        let i = op.sheet_index_mut();
+        if *i >= idx { *i = i.saturating_add(count); }
+    }
     for (_, local, _) in &mut wb.names {
         if let Some(i) = local.as_mut() && *i >= idx {
             *i += count;
@@ -110,6 +114,7 @@ pub fn delete_sheet(wb: &mut Workbook, idx: usize) -> bool {
 
 #[derive(Clone, Default)]
 pub struct DeletedSheetPivots {
+    pub(crate) row_ops: Vec<(usize, crate::model::BiffRowOp)>,
     pub(crate) local_name_positions: Vec<usize>,
     pub(crate) local_hidden_names: Vec<String>,
     pub(crate) pivots: Vec<(usize, crate::pivot_engine::PivotTableModel)>,
@@ -140,6 +145,16 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
     // 不能用全局 prev/next（反向区间/唯一成员会取错）。
     let order: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
     let removed_sheet = wb.sheets.remove(idx);
+    let mut row_ops = Vec::new();
+    for (pos,mut op) in std::mem::take(&mut wb.biff8_row_ops).into_iter().enumerate() {
+        let i = op.sheet_index_mut();
+        if *i == idx {
+            row_ops.push((pos,op));
+        } else {
+            if *i > idx { *i -= 1; }
+            wb.biff8_row_ops.push(op);
+        }
+    }
     let old = removed_sheet.name.clone();
     let mut local_names = Vec::new();
     let mut local_name_positions = Vec::new();
@@ -234,6 +249,7 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
         local_names,
         references,
         pivots: DeletedSheetPivots {
+            row_ops,
             local_name_positions,
             local_hidden_names,
             pivots: deleted_pivots,
@@ -325,6 +341,10 @@ pub(crate) fn restore_deleted_sheet(
         let pos = (*orig_pos).min(wb.pivot_calc_fields.len());
         wb.pivot_calc_fields.insert(pos, entry);
     }
+    for &(pos, mut op) in &deleted_pivots.row_ops {
+        *op.sheet_index_mut() = idx;
+        wb.biff8_row_ops.insert(pos.min(wb.biff8_row_ops.len()), op);
+    }
     for (orig_pos, entry) in deleted_pivots.pivot_shifts.iter() {
         let pos = (*orig_pos).min(wb.pivot_shifts.len());
         wb.pivot_shifts.insert(pos, entry.clone());
@@ -373,6 +393,10 @@ pub fn move_sheet(wb: &mut Workbook, from: usize, to: usize) -> bool {
             .into_iter()
             .map(|(n, local)| (n, local.map(remap)))
             .collect();
+    }
+    for op in &mut wb.biff8_row_ops {
+        let i = op.sheet_index_mut();
+        *i = remap(*i);
     }
     for p in &mut wb.pivots { p.target_sheet = remap(p.target_sheet); }
     for (si, ..) in &mut wb.pivot_calc_fields { *si = remap(*si); }

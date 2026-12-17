@@ -3276,8 +3276,19 @@ fn cat3_biff8_lossy_overwrite_incomplete_stream_and_inplace_guard_preserve_origi
                 }),
             ),
             (
-                "threaded_comment",
+                "threaded_comment_conflicting_with_independent_note",
                 Box::new(|w| {
+                    // A thread alone now round-trips. Projecting one over a distinct
+                    // native note in the same cell would lose the original text.
+                    w.sheets[0].notes.insert(
+                        CellRef::new(0, 0),
+                        sheetcore::notes::Note {
+                            r: 0,
+                            c: 0,
+                            author: "B".into(),
+                            text: "independent".into(),
+                        },
+                    );
                     w.sheets[0].threads.insert(
                         CellRef::new(0, 0),
                         ThreadedComment {

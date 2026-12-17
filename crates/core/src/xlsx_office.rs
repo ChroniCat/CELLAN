@@ -334,6 +334,11 @@ pub(super) fn uses_provider(wb: &Workbook, target: &Path) -> bool {
     let Some(fmt) = office::format(target) else {
         return false;
     };
+    if fmt == 56 && biff8::objects::has_reports(wb)
+        && (biff8::objects::patch_source(wb, target).is_some()
+            || biff8::objects::can_create(wb)) {
+        return false;
+    }
     if !office::enabled() || wb.load_incomplete {
         return false;
     }

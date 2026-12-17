@@ -652,6 +652,196 @@ fn biff8_seamless_autosave_works_for_single_user_host_active_and_parked_tabs_and
 }
 
 #[test]
+fn biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again() {
+    use crate::note_editor_dialog::{
+        NoteDialogAction, NoteDialogTarget, apply_note_dialog_actions,
+    };
+    use sheetcore::model::CellRef;
+    use sheetcore::pivot::Agg;
+    use sheetcore::pivot_multi::{AxisField, ShowAs, ValueField};
+
+    fn save_original(app: &mut SheetApp) {
+        assert!(app.wb.dirty);
+        let before = app.wb.biff8_source.unwrap();
+        app.save(false);
+        wait_for_saves_idle(app);
+        assert!(
+            !app.wb.dirty,
+            "save failed: {:?} {}",
+            app.doc.load.notice, app.status
+        );
+        assert!(app.tasks.autosave_paused_for_format.is_none());
+        assert!(app.tasks.autosave_retry_at.is_none());
+        assert!(
+            app.doc
+                .load
+                .notice
+                .as_ref()
+                .is_none_or(|n| n.tag != Some("save_err"))
+        );
+        assert_ne!(app.wb.biff8_source.unwrap(), before);
+    }
+
+    fn check_reports(wb: &Workbook, expected: f64) {
+        assert_eq!(wb.pivots.len(), 2);
+        for (p, anchor) in wb.pivots.iter().zip([(2, 0), (22, 0)]) {
+            assert_eq!(p.source_sheet_id, Some(wb.sheet(0).identity));
+            assert_eq!(p.spec.source, (100, 0, 103, 1));
+            assert_eq!(p.target_sheet, 1);
+            assert_eq!(p.anchor, anchor);
+            assert_eq!(
+                wb.sheet(1).value(p.rect.2, p.rect.3),
+                Value::Number(expected)
+            );
+        }
+    }
+
+    let env = TestEnv::new("biff8-wizard-reports-and-replies");
+    env.sc("SC_USER_NAME", "财务复核");
+    let path = copy_xls_fixture(
+        &env,
+        "../core/tests/fixtures/office-compat/metadata.xls",
+        "报表.xls",
+    );
+    let mut app = new_test_app("财务复核");
+    open_path_until_ready(&mut app, path.clone());
+    assert!(app.wb.load_incomplete && app.wb.biff8_source.is_some());
+    assert!(
+        app.doc
+            .load
+            .load_diag
+            .as_ref()
+            .is_some_and(|d| doc_io::open::is_biff8_seamless_open(&app.wb, d))
+    );
+    let original_count = app.wb.sheets.len();
+    let original_notes = app.wb.sheet(0).notes.clone();
+    assert!(!original_notes.is_empty());
+    app.load_sheet_view(0);
+    for (row, (region, amount)) in [
+        (100, ("地区", "金额")),
+        (101, ("东", "10")),
+        (102, ("西", "20")),
+        (103, ("东", "30")),
+    ] {
+        edit_cell_text(&mut app, row, 0, region);
+        edit_cell_text(&mut app, row, 1, amount);
+    }
+    for new_sheet in [true, false] {
+        app.load_sheet_view(0);
+        app.sel = (100, 0);
+        app.sel_end = (103, 1);
+        app.open_pivot_create_wizard(None);
+        let mut wizard = app
+            .pivot_ui
+            .create_wizard
+            .take()
+            .expect("open pivot wizard");
+        wizard.source_text = "A101:B104".into();
+        wizard.dest_new_sheet = new_sheet;
+        if !new_sheet {
+            wizard.dest_sheet_idx = 1;
+            wizard.dest_cell_text = "A23".into();
+        }
+        app.try_create_pivot_from_plan(&wizard, None)
+            .expect("create pivot");
+        let model = app.wb.pivots.last_mut().unwrap();
+        model.spec.rows = vec![AxisField::plain(0)];
+        model.spec.values = vec![ValueField {
+            col: 1,
+            agg: Agg::Sum,
+            label: None,
+            show_as: ShowAs::Normal,
+            base: None,
+        }];
+        model.ensure_ext_synced();
+        let id = model.id;
+        assert!(
+            app.recompute_pivot_by_id_checked(id, "配置透视表字段", true),
+            "{}",
+            app.status
+        );
+    }
+    assert_eq!(app.wb.sheets.len(), original_count + 1);
+    check_reports(&app.wb, 60.0);
+
+    // Commit a classic note, then reply from the same cell to create a discussion.
+    assert_eq!(app.sheet_idx, 1);
+    app.sel = (1, 6);
+    app.sel_end = app.sel;
+    let key = CellRef::new(1, 6);
+    let target = NoteDialogTarget {
+        sheet_idx: 1,
+        row: 1,
+        col: 6,
+    };
+    app.open_note_editor(None);
+    assert!(app.dialogs.note.note_edit.take().is_some());
+    apply_note_dialog_actions(
+        &mut app,
+        None,
+        target,
+        vec![NoteDialogAction::CommitNote {
+            text: "请核对合计".into(),
+            apply: true,
+            step_dir: None,
+        }],
+    );
+    assert_eq!(app.wb.sheet(1).notes[&key].text, "请核对合计");
+    app.open_note_editor(None);
+    let (_, _, text) = app.dialogs.note.note_edit.take().unwrap();
+    apply_note_dialog_actions(
+        &mut app,
+        None,
+        target,
+        vec![NoteDialogAction::SendReply {
+            text,
+            reply_text: "已核对".into(),
+        }],
+    );
+    assert!(app.dialogs.note.note_edit.take().is_some());
+    apply_note_dialog_actions(&mut app, None, target, vec![NoteDialogAction::Cancel]);
+    let thread = app.wb.sheet(1).threads[&key].clone();
+    assert_eq!(thread.entries.len(), 2);
+    assert_eq!(thread.entries[1].text, "已核对");
+    save_original(&mut app);
+    assert!(!app.wb.sheet(1).threads_dirty && !app.wb.sheet(1).notes_dirty);
+    drop(app);
+
+    let mut reopened = new_test_app("财务复核");
+    open_path_until_ready(&mut reopened, path.clone());
+    check_reports(&reopened.wb, 60.0);
+    assert_eq!(reopened.wb.sheet(1).threads[&key], thread);
+    reopened.load_sheet_view(0);
+    edit_cell_text(&mut reopened, 101, 1, "15");
+    let ids: Vec<_> = reopened.wb.pivots.iter().map(|p| p.id).collect();
+    for id in ids {
+        assert!(
+            reopened.recompute_pivot_by_id_checked(id, "刷新透视表", true),
+            "{}",
+            reopened.status
+        );
+    }
+    check_reports(&reopened.wb, 65.0);
+    save_original(&mut reopened);
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    check_reports(&saved, 65.0);
+    assert_eq!(saved.sheet(1).threads[&key], thread);
+    assert_eq!(saved.sheet(0).notes, original_notes);
+
+    // Mixed workbook: a BIFF8 report plus a CELLAN-only calculation.
+    let model = &mut reopened.wb.pivots[0];
+    model.options.calc_items = vec![("差额".into(), "=东-西".into())];
+    let id = model.id;
+    assert!(reopened.recompute_pivot_by_id_checked(id, "添加计算项", true));
+    save_original(&mut reopened);
+    assert_eq!(reopened.doc.load.notice.as_ref().and_then(|n| n.tag), Some("biff8_report_compat"));
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    check_reports(&saved, 65.0);
+    assert_eq!(saved.pivots[0].options.calc_items[0].0,"差额");
+    assert_eq!(saved.sheet(1).threads[&key], thread);
+}
+
+#[test]
 fn biff8_autosave_format_ceiling_pauses_without_spinning_preserves_dirty_and_resumes_on_edit() {
     let env = TestEnv::new("biff8-autosave-ceiling-pause");
     let xls = copy_xls_fixture(
@@ -714,6 +904,10 @@ fn biff8_autosave_format_ceiling_pauses_without_spinning_preserves_dirty_and_res
         app.doc.load.notice
     );
 
+    assert!(matches!(
+        app.doc.load.notice.as_ref().unwrap().actions.as_slice(),
+        [(_, NoticeAction::SaveAs)]
+    ), "a format limitation should offer Save As without a futile retry");
     // Subsequent autosave ticks (even far in the future) must NOT spin.
     for _ in 0..5 {
         app.tick_autosave(None);

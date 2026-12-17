@@ -667,16 +667,20 @@ fn m4_offline_all_11_corpus_fixtures_matrix() {
         assert!(rdiag.problems.iter().any(|pr| pr.detail.contains("图表")));
 
         // Phase 2 supports lossless freeze mutation on BIFF8, while genuinely unsupported
-        // edits (sheet rename, modern LAMBDA formula) MUST still reject & keep bytes untouched.
+        // edits (invalid sheet name, modern LAMBDA formula) MUST still reject & keep bytes untouched.
         let mut freeze_wb = wb.clone();
         freeze_wb.sheets[0].freeze = None;
         let r3 = xlsx::save_atomic_with_receipt(&p, &freeze_wb).unwrap();
         r3.apply_to(&mut freeze_wb);
         assert_eq!(xlsx::load(&p).unwrap().sheets[0].freeze, None);
 
+        assert!(sheetcore::sheet_ops::rename_sheet(&mut freeze_wb, 0, "RenamedSheet"));
+        let receipt = xlsx::save_atomic_with_receipt(&p, &freeze_wb).unwrap();
+        receipt.apply_to(&mut freeze_wb);
+        assert_eq!(xlsx::load(&p).unwrap().sheets[0].name, "RenamedSheet");
         let before = sha256_file(&p);
         let mut tampered_rename = freeze_wb.clone();
-        tampered_rename.sheets[0].name = "RenamedSheet".into();
+        tampered_rename.sheets[0].name = "Invalid/Name".into();
         assert!(xlsx::save_atomic(&p, &tampered_rename).is_err());
         assert_eq!(sha256_file(&p), before);
 
@@ -720,10 +724,14 @@ fn m4_offline_all_11_corpus_fixtures_matrix() {
         assert!(reloaded_cf12.sheets[0].cf.unknown_ext);
         assert!(!reloaded_cf12.sheets[0].dv.is_empty());
 
-        // Refusal guard: genuinely unsupported metadata change (sheet rename) still rejects cleanly.
+        // After a row insertion, rebind the original sheet and reject illegal names.
+        assert!(sheetcore::sheet_ops::rename_sheet(&mut structural_wb, 0, "RenamedFeatures"));
+        let receipt = xlsx::save_atomic_with_receipt(&p, &structural_wb).unwrap();
+        receipt.apply_to(&mut structural_wb);
+        assert_eq!(xlsx::load(&p).unwrap().sheets[0].name, "RenamedFeatures");
         let before = sha256_file(&p);
         let mut bad_rename = structural_wb.clone();
-        bad_rename.sheets[0].name = "RenamedFeatures".into();
+        bad_rename.sheets[0].name = "Invalid/Name".into();
         assert!(xlsx::save_atomic(&p, &bad_rename).is_err());
         assert_eq!(sha256_file(&p), before);
     }

@@ -2486,7 +2486,7 @@ impl RichAcc {
 // =========================================================================
 
 #[derive(Clone, Copy, Debug)]
-enum CalcBinOp {
+pub(crate) enum CalcBinOp {
     Add,
     Sub,
     Mul,
@@ -2501,7 +2501,7 @@ enum CalcBinOp {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum CalcFunc {
+pub(crate) enum CalcFunc {
     If,
     IfError,
     Abs,
@@ -2570,7 +2570,7 @@ impl CalcFunc {
 }
 
 #[derive(Clone, Debug)]
-enum CalcExpr {
+pub(crate) enum CalcExpr {
     Num(f64),
     Bool(bool),
     Text(Arc<str>),
@@ -3110,7 +3110,7 @@ fn parse_year_week_label(s: &str) -> Option<(i32, u32)> {
     Some((y, w))
 }
 
-fn parse_calc_formula(
+pub(crate) fn parse_calc_formula(
     expr: &str,
     col_names: &[String],
     prev_calc_names: &[String],

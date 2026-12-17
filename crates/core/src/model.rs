@@ -1670,6 +1670,12 @@ pub struct Sheet {
     /// sheet must retain its original relationships and other unmodeled content.
     /// A duplicated/new sheet has no source part.
     pub source_part: Option<String>,
+    /// Independently parsed tail of the native cache directory, shared by all
+    /// source sheets so deleting a target cannot orphan its SXVIEW.
+    pub(crate) biff8_imports: Option<std::sync::Arc<[u16]>>,
+    /// Source digest and zero-based tab ordinal. This binding survives moves
+    /// and renames, but cannot identify a copied sheet or another generation.
+    pub(crate) biff8_origin: Option<([u8; 32], usize)>,
     /// The source has implicit row/cell coordinates or out-of-range column
     /// dimensions that require normalization before umya reads a temporary copy.
     pub(crate) source_needs_dom_repair: bool,
@@ -1922,6 +1928,8 @@ impl Sheet {
             audit_sheet_idx: None,
             shared_lookup: Default::default(),
             source_part: None,
+            biff8_imports: None,
+            biff8_origin: None,
             source_needs_dom_repair: false,
             cells: Store::default(),
             saved_cells: None,
@@ -2085,6 +2093,8 @@ impl Sheet {
         self.identity = next_sheet_identity();
         self.audit_sheet_idx = None;
         self.source_part = None;
+        self.biff8_imports = None;
+        self.biff8_origin = None;
         self.source_needs_dom_repair = false;
         self.saved_cells = None;
         self.source_cells = None;
@@ -5081,6 +5091,12 @@ pub enum BiffRowOp {
 }
 
 impl BiffRowOp {
+    pub(crate) fn sheet_index_mut(&mut self) -> &mut usize {
+        match self {
+            Self::InsertRows { sheet_idx, .. } | Self::DeleteRows { sheet_idx, .. } => sheet_idx,
+        }
+    }
+
     #[inline]
     pub const fn invert(self) -> Self {
         match self {
@@ -5358,6 +5374,17 @@ pub struct Workbook {
 }
 
 impl Workbook {
+    /// Only after a shared save acknowledgement covers this exact workbook.
+    /// A digest alone does not confirm the current tab order.
+    pub fn confirm_biff8_saved_tabs(&mut self, digest: [u8; 32]) {
+        if self.biff8_source == Some(digest) && !self.dirty && self.biff8_row_ops.is_empty() {
+            for (i,s) in self.sheets.iter_mut().enumerate() {
+                s.biff8_origin = Some((digest,i));
+                if self.pivots.is_empty() { s.biff8_imports = None; }
+            }
+        }
+    }
+
     /// Expected digest from the loader, writer or an accepted shared save.
     /// Skip filesystem alias resolution on the UI thread. A missing or
     /// renamed source cannot serve as an incremental collaboration base.
