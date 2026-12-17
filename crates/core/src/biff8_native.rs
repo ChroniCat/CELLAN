@@ -4423,7 +4423,11 @@ mod structural_metadata_parity_tests {
         // Warm path: load_diag caches the CoW baseline sharing Arc<ColSlab>s.
         clear_baseline_cache_for_test();
         let (mut wb_warm, diag_w) = crate::xlsx::load_diag(&warm_path).unwrap();
-        assert!(!diag_w.has_fatal());
+        assert!(
+            known_diagnostics(&diag_w),
+            "unexpected fatal diagnostics: {:?}",
+            diag_w.problems
+        );
         let src_digest = wb_warm.biff8_source.expect("biff8_source digest set on open");
         assert!(
             lookup_baseline(src_digest).is_some(),

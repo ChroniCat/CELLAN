@@ -209,49 +209,42 @@ impl Changes {
                 }
             });
         }
-        // Hidden rows: diff the interval sets instead of probing every hidden
-        // row (filters or manual hide can cover ~1M rows).
+        // Hidden rows: diff the interval sets via O(intervals) sweep instead of probing every hidden
+        // row (filters or manual hide can cover ~1M rows). Never use `symmetric_difference_intervals`
+        // here because it coalesces adjacent opposite-polarity intervals (e.g. [10,20] vs [21,30]).
         let hidden_same = old.manual.revision() == s.hidden_rows_user.revision()
             && old.hidden.revision() == s.hidden_rows.revision();
         if !hidden_same {
-            if old.manual.is_empty() && s.hidden_rows_user.is_empty() {
-                for (lo, hi) in old.hidden.symmetric_difference_intervals(&s.hidden_rows) {
-                    if lo == 0 && hi >= MAX_ROW {
-                        continue;
-                    }
-                    let now = s.hidden_rows.contains(&lo);
+            let (old_iv, new_iv): (Vec<(u32, u32, ())>, Vec<(u32, u32, ())>) =
+                if old.manual.is_empty() && s.hidden_rows_user.is_empty() {
+                    (
+                        old.hidden.intervals().iter().map(|&(a, b)| (a, b, ())).collect(),
+                        s.hidden_rows.intervals().iter().map(|&(a, b)| (a, b, ())).collect(),
+                    )
+                } else if old.hidden.is_empty() && s.hidden_rows.is_empty() {
+                    (
+                        old.manual.intervals().iter().map(|&(a, b)| (a, b, ())).collect(),
+                        s.hidden_rows_user.intervals().iter().map(|&(a, b)| (a, b, ())).collect(),
+                    )
+                } else {
+                    (
+                        hidden_union(&old.manual, &old.hidden)
+                            .into_iter()
+                            .map(|(a, b)| (a, b, ()))
+                            .collect(),
+                        hidden_union(&s.hidden_rows_user, &s.hidden_rows)
+                            .into_iter()
+                            .map(|(a, b)| (a, b, ()))
+                            .collect(),
+                    )
+                };
+            sweep_runs(&old_iv, &new_iv, |lo, hi, was, now| {
+                if was.is_some() != now.is_some() && !(lo == 0 && hi >= MAX_ROW) {
                     for r in lo..=hi {
-                        out.rows.entry(r).or_default().hidden = Some(now);
+                        out.rows.entry(r).or_default().hidden = Some(now.is_some());
                     }
                 }
-            } else if old.hidden.is_empty() && s.hidden_rows.is_empty() {
-                for (lo, hi) in old.manual.symmetric_difference_intervals(&s.hidden_rows_user) {
-                    if lo == 0 && hi >= MAX_ROW {
-                        continue;
-                    }
-                    let now = s.hidden_rows_user.contains(&lo);
-                    for r in lo..=hi {
-                        out.rows.entry(r).or_default().hidden = Some(now);
-                    }
-                }
-            } else {
-                let old_hidden: Vec<(u32, u32, ())> = hidden_union(&old.manual, &old.hidden)
-                    .into_iter()
-                    .map(|(a, b)| (a, b, ()))
-                    .collect();
-                let new_hidden: Vec<(u32, u32, ())> =
-                    hidden_union(&s.hidden_rows_user, &s.hidden_rows)
-                        .into_iter()
-                        .map(|(a, b)| (a, b, ()))
-                        .collect();
-                sweep_runs(&old_hidden, &new_hidden, |lo, hi, was, now| {
-                    if was.is_some() != now.is_some() && !(lo == 0 && hi >= MAX_ROW) {
-                        for r in lo..=hi {
-                            out.rows.entry(r).or_default().hidden = Some(now.is_some());
-                        }
-                    }
-                });
-            }
+            });
         }
         for &r in &old.row_levels {
             if !s.row_levels.contains_key(&r) {
@@ -1440,5 +1433,34 @@ mod tests {
         assert!(t1.elapsed() < std::time::Duration::from_millis(50));
         assert_eq!(ch2.rows.len(), 2);
         assert_eq!(ch2.rows.get(&500_000).and_then(|c| c.hidden), Some(false));
+
+        // Adjacent opposite-polarity hidden intervals: old = [10,20], new = [21,30]
+        // must unhide 10..=20 and hide 21..=30 (both filter-hidden and user-hidden single-source paths).
+        for use_manual in [false, true] {
+            let mut adj = crate::Sheet::new("AdjacentHidden");
+            if use_manual {
+                adj.hidden_rows_user = vec![(10, 20)].into();
+            } else {
+                adj.hidden_rows = vec![(10, 20)].into();
+            }
+            let adj_base = Baseline::capture(&adj);
+            if use_manual {
+                adj.hidden_rows_user = vec![(21, 30)].into();
+            } else {
+                adj.hidden_rows = vec![(21, 30)].into();
+            }
+            let fast_adj = Changes::diff_from_sheet(&adj, &adj_base);
+            let ref_adj = Changes::diff_from_sheet_reference(&adj, &adj_base);
+            assert_eq!(fast_adj.rows.len(), ref_adj.rows.len());
+            assert_eq!(fast_adj.rows.len(), 21);
+            for r in 10..=20u32 {
+                assert_eq!(fast_adj.rows.get(&r).and_then(|c| c.hidden), Some(false));
+                assert_eq!(ref_adj.rows.get(&r).and_then(|c| c.hidden), Some(false));
+            }
+            for r in 21..=30u32 {
+                assert_eq!(fast_adj.rows.get(&r).and_then(|c| c.hidden), Some(true));
+                assert_eq!(ref_adj.rows.get(&r).and_then(|c| c.hidden), Some(true));
+            }
+        }
     }
 }

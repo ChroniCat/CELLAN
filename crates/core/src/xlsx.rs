@@ -625,7 +625,7 @@ fn load_biff_native_stream(
     path: &Path,
     pf: &crate::office_compat::BiffPreflight,
     ctrl: Option<std::sync::Arc<LoadControl>>,
-) -> Result<(Workbook, LoadDiag, bool)> {
+) -> Result<(Workbook, LoadDiag, bool, bool)> {
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
     }
@@ -673,14 +673,19 @@ fn load_biff_native_stream(
             diag.open_formula_cache.dirty_formulas = res.dirty_formulas;
             wb.load_incomplete = diag.has_fatal();
             mark_uncalculated_import(&mut wb, pf.has_uncalced);
-            return Ok((wb, diag, res.text_complete && res.values_complete));
+            return Ok((
+                wb,
+                diag,
+                res.text_complete && res.values_complete,
+                res.formulas_complete,
+            ));
         }
         Err(_) if cancel_fn() => anyhow::bail!(LOAD_CANCELLED_ERR),
         Err(e) => return Err(e),
         Ok(None) => {}
     }
     if pf.uses_default_password {
-        return load_rust(path, ctrl).map(|(wb, diag)| (wb, diag, true));
+        return load_rust(path, ctrl).map(|(wb, diag)| (wb, diag, true, false));
     }
     let mut diag = LoadDiag::default();
     diag.biff8_relocatable = pf.biff8_relocatable;
@@ -707,7 +712,7 @@ fn load_biff_native_stream(
             }
             binary::diagnose_biff(stream, &mut diag);
             wb.load_incomplete = diag.has_fatal();
-            return Ok((wb, diag, true));
+            return Ok((wb, diag, true, false));
         }
     };
     set_load_kind(LOAD_KIND_BIFF_CALAMINE);
@@ -755,7 +760,7 @@ fn load_biff_native_stream(
     }
     wb.load_incomplete = diag.has_fatal();
     mark_uncalculated_import(&mut wb, pf.has_uncalced);
-    Ok((wb, diag, true))
+    Ok((wb, diag, true, false))
 }
 
 fn load_document_contents_xlsb(
@@ -841,7 +846,8 @@ fn load_document_contents(
             } else {
                 None
             };
-            let (mut wb, mut diag, cells_complete) = load_biff_native_stream(path, &pf, ctrl.clone())?;
+            let (mut wb, mut diag, cells_complete, fast_formulas_complete) =
+                load_biff_native_stream(path, &pf, ctrl.clone())?;
 
             // Without a converter, a fully modeled validation workbook may still
             // have passive CFB properties. Retain its original container so that
@@ -964,8 +970,10 @@ fn load_document_contents(
                 let _ = handle.join();
             }
             wb.load_incomplete = diag.has_fatal();
-            if let Some(digest) = wb.biff8_source {
-                biff8::cache_baseline(digest, &wb, &diag, true);
+            if let Some(digest) = wb.biff8_source
+                && fast_formulas_complete
+            {
+                biff8::cache_baseline(digest, &wb, &diag, cells_complete);
             }
             return Ok((wb, diag));
         }
@@ -1010,7 +1018,6 @@ fn load_document_contents(
                     });
                     diag.push(None, "Workbook", "BIFF8 原包写回",
                         "已保留原文件。普通工作表中可原位修改数值、布尔值、错误值、任意长度文本、清空单元格，并支持未保护工作表的整行增删；其他复杂编辑请另存副本。".into(), false);
-                    biff8::cache_baseline(digest, &wb, &diag, false);
                 }
                 Err(e) => {
                     diag.biff8_relocatable = false;
@@ -8613,7 +8620,7 @@ fn save_plain_at(
         }
     }
     let mut created_charts = std::collections::HashMap::new();
-    if any_pivot_rebuild || !wb.pivot_calc_fields.is_empty() || !pending_new_charts.is_empty() {
+    if any_pivot_rebuild || !pending_new_charts.is_empty() {
         crate::patch::begin_stage_for(path);
         let stage_res: Result<()> = (|| {
             // 一等公民数据透视表对象：仅对新建或已修改的透视表写出真 pivotTable 部件（未改动的导入透视表原样保留）
@@ -8636,26 +8643,6 @@ fn save_plain_at(
                     wb.pivot_session.token(),
                 )
                 .context("数据透视表部件写入失败")?;
-            }
-            // C12.4 计算字段：紧跟在透视表部件之后写缓存定义
-            if !wb.pivot_calc_fields.is_empty() {
-                let mut by_sheet: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
-                    std::collections::BTreeMap::new();
-                for (si, n, f) in &wb.pivot_calc_fields {
-                    let name = wb
-                        .sheets
-                        .get(*si)
-                        .map(|s| s.name.as_str())
-                        .unwrap_or_default();
-                    by_sheet
-                        .entry(name)
-                        .or_default()
-                        .push((n.as_str(), f.as_str()));
-                }
-                for (sheet, refs) in by_sheet {
-                    crate::pivot_xml::add_calculated_fields_on(path, sheet, &refs)
-                        .context("计算字段写入失败")?;
-                }
             }
             for (si, new_charts) in &pending_new_charts {
                 let sheet = &wb.sheets[*si];
@@ -8698,9 +8685,30 @@ fn save_plain_at(
             Ok((sh, on_disk))
         })
         .collect::<Result<Vec<_>>>()?;
-    if !layout_sheets.is_empty() {
+    if !wb.pivot_calc_fields.is_empty() || !layout_sheets.is_empty() {
         crate::patch::begin_stage_for(path);
-        let layout_res: Result<()> = (|| {
+        let post_share_res: Result<()> = (|| {
+            // C12.4 计算字段：必须在 `controls::share` / `controls::prune` 重定向共享缓存之后写入，
+            // 避免次透视表的计算字段被写到已孤立的旧缓存里。
+            if !wb.pivot_calc_fields.is_empty() {
+                let mut by_sheet: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
+                    std::collections::BTreeMap::new();
+                for (si, n, f) in &wb.pivot_calc_fields {
+                    let name = wb
+                        .sheets
+                        .get(*si)
+                        .map(|s| s.name.as_str())
+                        .unwrap_or_default();
+                    by_sheet
+                        .entry(name)
+                        .or_default()
+                        .push((n.as_str(), f.as_str()));
+                }
+                for (sheet, refs) in by_sheet {
+                    crate::pivot_xml::add_calculated_fields_on(path, sheet, &refs)
+                        .context("计算字段写入失败")?;
+                }
+            }
             for (sheet, on_disk) in &layout_sheets {
                 let drawings: std::collections::HashSet<_> =
                     on_disk.iter().map(|c| c.drawing.as_str()).collect();
@@ -8736,11 +8744,11 @@ fn save_plain_at(
             }
             Ok(())
         })();
-        if let Err(e) = layout_res {
+        if let Err(e) = post_share_res {
             crate::patch::clear_stage();
             return Err(e);
         }
-        crate::patch::commit_stage(path).context("图表布局补丁落盘失败")?;
+        crate::patch::commit_stage(path).context("计算字段与图表布局补丁落盘失败")?;
     }
     crate::excel_multiselect::sync(path, wb)?;
     if !handled_audit {

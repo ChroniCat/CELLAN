@@ -134,7 +134,7 @@ pub fn read_date1904(path: &Path) -> bool {
 
 fn workbook_xml(path: &Path) -> Option<String> {
     let name = "xl/workbook.xml";
-    let bytes = crate::fixups::read_part_file(path, name)?;
+    let bytes = stage_read_part(path, name)?;
     crate::xlsx::patch_xml_text(&bytes, name).ok().map(|xml| xml.into_owned())
 }
 
