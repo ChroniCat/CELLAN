@@ -119,6 +119,7 @@ pub(crate) trait DocIoHost {
     fn focus_editing_for_cross_book_ref(&mut self, move_to_fx: bool);
     fn ai_is_busy(&self) -> bool;
     fn ai_sync_sandbox_mounts(&mut self, doc_uid: u64);
+    fn ai_recalculated(&mut self, _previous_gen: u64) {}
     fn try_drop_on_ai_panel(
         &mut self,
         drop_pos: Option<egui::Pos2>,

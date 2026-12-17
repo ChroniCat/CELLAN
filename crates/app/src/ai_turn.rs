@@ -528,9 +528,15 @@ impl SheetApp {
         default_unsaved_ai_export_dir().map(|p| (p, false))
     }
 
-    /// Invalidates any cached uncalculated Python snapshot when live workbook recalculation finishes.
-    pub(crate) fn ai_recalculated(&mut self, _previous_gen: u64) {
+    /// Invalidates cached Python snapshots when live workbook recalculation finishes,
+    /// and advances read baselines when that recalculation completes an AI write.
+    pub(crate) fn ai_recalculated(&mut self, previous_gen: u64) {
         self.ai.runtime_python_snapshot = None;
+        if self.ai.bound_doc_uid == Some(self.doc_uid)
+            && self.ai.runtime_write_recalc_rev == Some((previous_gen, self.workspace.wb_epoch))
+        {
+            self.refresh_runtime_read_baselines();
+        }
     }
 
     fn ai_view_now(&self) -> AiView {
@@ -1261,17 +1267,50 @@ pub(super) struct EvalPreviewCacheKey {
 #[derive(Clone)]
 pub(super) enum PendingReadObsSpec {
     Query(ReadQuery),
+    Overview {
+        sheet_id: u64,
+        selection: Rect,
+        calc_pending_only: bool,
+        hash: u64,
+    },
+    Search {
+        query: String,
+        target_sheet_id: Option<u64>,
+    },
+    Comments {
+        target_sheet_id: Option<u64>,
+        args: JsonValue,
+    },
     UsedBounds(u64),
     Range(RuntimeReadKind, u64, Rect),
     EvalPreview { sheet_id: u64, formula: String },
 }
 
-#[derive(Clone)]
 pub(super) enum RuntimeReadObs {
-    // Searches, comments and overviews can also depend on previously empty
-    // cells. Only repeating the same query refreshes its revision.
+    // Fallback for any query without a content-level verifier.
     Query {
         query: ReadQuery,
+        read_rev: (u64, u64),
+    },
+    Overview {
+        sheet_id: u64,
+        selection: Rect,
+        calc_pending_only: bool,
+        hash: u64,
+        read_rev: (u64, u64),
+    },
+    Search {
+        query: String,
+        target_sheet_id: Option<u64>,
+        prepared: super::sheet_results::PreparedSearchQuery,
+        cache: std::cell::RefCell<Option<super::sheet_results::SearchCacheState>>,
+        result_hash: u64,
+        read_rev: (u64, u64),
+    },
+    Comments {
+        target_sheet_id: Option<u64>,
+        args: JsonValue,
+        result_hash: u64,
         read_rev: (u64, u64),
     },
     Range {
@@ -2408,6 +2447,7 @@ impl SheetApp {
         self.ai.runtime_turn_view = Some(self.ai_view_now());
         self.ai.runtime_turn_reads.clear();
         self.ai.runtime_read_fence = None;
+        self.ai.runtime_write_recalc_rev = None;
         self.ai.runtime_stop_after_receipt = false;
         self.ai.runtime_turn_calls.clear();
         self.ai.runtime_buffered_room_text.clear();
@@ -2897,6 +2937,7 @@ impl SheetApp {
         self.ai.runtime_turn_view = None;
         self.ai.runtime_turn_reads.clear();
         self.ai.runtime_read_fence = None;
+        self.ai.runtime_write_recalc_rev = None;
         self.ai.busy = false;
         finalize_aborted_timeline_in_ai(&mut self.ai);
         if let Some(last) = self.ai.messages.last_mut()
@@ -3307,6 +3348,8 @@ impl SheetApp {
                         }
                         CalcPoll::Ready(_, val) => {
                             receipt.details = val;
+                            receipt.revision_after =
+                                WorkbookRevision::from_triple(self.ai_calc_revision());
                             let _ = reply.send(Ok(receipt));
                         }
                         CalcPoll::Failed(err) => {
@@ -3603,6 +3646,7 @@ impl SheetApp {
                             };
                             self.ai.calc_base = None;
                             self.ai.runtime_python_snapshot = None;
+                            self.refresh_runtime_read_baselines();
                             let active_sheet = self.wb.sheet(self.sheet_idx).name.clone();
                             details["active_sheet"] = json!(active_sheet);
                             let receipt = PatchCommitReceipt {
@@ -3850,13 +3894,30 @@ impl SheetApp {
             ReadQuery::VerifyWorkbookResult { args } => {
                 let sheet_name = args.get("sheet").and_then(JsonValue::as_str);
                 let si = self.runtime_resolve_sheet_index(sheet_name)?;
-                let range_str = args.get("range").and_then(JsonValue::as_str)?;
+                let range_str = args.get("range").and_then(JsonValue::as_str)?.trim();
                 let rect = checked_ai_range(range_str)?;
                 Some(PendingReadObsSpec::Range(
                     RuntimeReadKind::VerifyWorkbookResult,
                     self.wb.sheet(si).identity,
                     rect,
                 ))
+            }
+            ReadQuery::SearchCells { query, sheet } => {
+                let trimmed = query.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let target_sheet_id = match sheet.as_deref() {
+                    None => None,
+                    Some(name) => {
+                        let si = self.runtime_resolve_sheet_index(Some(name))?;
+                        Some(self.wb.sheet(si).identity)
+                    }
+                };
+                Some(PendingReadObsSpec::Search {
+                    query: trimmed.to_owned(),
+                    target_sheet_id,
+                })
             }
             ReadQuery::EvalPreview { formula, sheet } => {
                 let si = self.runtime_resolve_sheet_index(sheet.as_deref())?;
@@ -3893,6 +3954,9 @@ impl SheetApp {
         let evicted_rev = match self.ai.runtime_turn_reads.remove(0) {
             RuntimeReadObs::Range { read_rev, .. }
             | RuntimeReadObs::Query { read_rev, .. }
+            | RuntimeReadObs::Overview { read_rev, .. }
+            | RuntimeReadObs::Search { read_rev, .. }
+            | RuntimeReadObs::Comments { read_rev, .. }
             | RuntimeReadObs::UsedBounds { read_rev, .. }
             | RuntimeReadObs::EvalPreview { read_rev, .. } => read_rev,
         };
@@ -3931,6 +3995,90 @@ impl SheetApp {
                 });
                 self.reserve_runtime_observation();
                 self.ai.runtime_turn_reads.push(RuntimeReadObs::Query { query, read_rev });
+            }
+            PendingReadObsSpec::Overview {
+                sheet_id,
+                selection,
+                calc_pending_only,
+                hash,
+            } => {
+                self.ai
+                    .runtime_turn_reads
+                    .retain(|obs| !matches!(obs, RuntimeReadObs::Overview { .. }));
+                self.reserve_runtime_observation();
+                self.ai.runtime_turn_reads.push(RuntimeReadObs::Overview {
+                    sheet_id,
+                    selection,
+                    calc_pending_only,
+                    hash,
+                    read_rev,
+                });
+            }
+            PendingReadObsSpec::Search {
+                query,
+                target_sheet_id,
+            } => {
+                let prepared = super::sheet_results::PreparedSearchQuery::new(&query);
+                let stopped_early = val["has_more"].as_bool().unwrap_or(false);
+                let result_hash = super::sheet_results::read_json_hash(val);
+                let cached_state = self
+                    .ai
+                    .pending_search_cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| {
+                        if g.as_ref().is_some_and(|(p, _)| p.q_low == prepared.q_low) {
+                            g.take().map(|(_, entries)| super::sheet_results::SearchCacheState {
+                                entries,
+                                stopped_early,
+                                cached_hash: result_hash,
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                self.ai.runtime_turn_reads.retain(|obs| {
+                    !matches!(
+                        obs,
+                        RuntimeReadObs::Search {
+                            prepared: prior,
+                            target_sheet_id: prior_sh,
+                            ..
+                        } if prior.q_low == prepared.q_low && *prior_sh == target_sheet_id
+                    )
+                });
+                self.reserve_runtime_observation();
+                self.ai.runtime_turn_reads.push(RuntimeReadObs::Search {
+                    query,
+                    target_sheet_id,
+                    prepared,
+                    cache: std::cell::RefCell::new(cached_state),
+                    result_hash,
+                    read_rev,
+                });
+            }
+            PendingReadObsSpec::Comments {
+                target_sheet_id,
+                args,
+            } => {
+                let result_hash = super::sheet_results::read_json_hash(val);
+                self.ai.runtime_turn_reads.retain(|obs| {
+                    !matches!(
+                        obs,
+                        RuntimeReadObs::Comments {
+                            target_sheet_id: prior_sh,
+                            args: prior_args,
+                            ..
+                        } if *prior_sh == target_sheet_id && prior_args == &args
+                    )
+                });
+                self.reserve_runtime_observation();
+                self.ai.runtime_turn_reads.push(RuntimeReadObs::Comments {
+                    target_sheet_id,
+                    args,
+                    result_hash,
+                    read_rev,
+                });
             }
             PendingReadObsSpec::Range(kind, sheet_id, rect) => {
                 let Some(si) = self.ai_sheet_by_identity(sheet_id) else {
@@ -4087,6 +4235,118 @@ impl SheetApp {
                         return Some("工作簿已变化，请重新执行此前的查询以核对来源后再写入。".into());
                     }
                 }
+                RuntimeReadObs::Overview {
+                    sheet_id,
+                    selection,
+                    calc_pending_only,
+                    hash,
+                    read_rev,
+                } => {
+                    if cur_rev == *read_rev {
+                        continue;
+                    }
+                    let Some(si) = self.ai_sheet_by_identity(*sheet_id) else {
+                        return Some(
+                            "此前读取工作簿概览时的目标工作表已不存在，已中止依赖写入，请重新查看后再操作。"
+                                .to_owned(),
+                        );
+                    };
+                    let cur_text = if *calc_pending_only {
+                        build_workbook_context_header(self, si, *selection)
+                    } else {
+                        build_workbook_context(self, si, *selection)
+                    };
+                    if Self::eval_preview_hash(&cur_text) != *hash {
+                        return Some(
+                            "此前读取的工作簿概览已发生变化，已中止依赖写入，请重新查看后再操作。"
+                                .to_owned(),
+                        );
+                    }
+                }
+                RuntimeReadObs::Search {
+                    query,
+                    target_sheet_id,
+                    prepared,
+                    cache,
+                    result_hash,
+                    read_rev,
+                } => {
+                    if cur_rev == *read_rev {
+                        continue;
+                    }
+                    let Some(wb) = self.ai_calculated_workbook() else {
+                        return Some(format!(
+                            "此前搜索「{query}」的结果待重算核对，已中止依赖写入，请重新搜索后再操作。"
+                        ));
+                    };
+                    let sheet_indices: Vec<usize> = match target_sheet_id {
+                        Some(id) => {
+                            let Some(si) = wb.sheets.iter().position(|s| s.identity == *id) else {
+                                return Some(format!(
+                                    "此前搜索「{query}」的目标工作表已不存在，已中止依赖写入，请重新搜索后再操作。"
+                                ));
+                            };
+                            vec![si]
+                        }
+                        None => (0..wb.sheets.len()).collect(),
+                    };
+                    let mut cache_guard = cache.borrow_mut();
+                    let Some(state) = cache_guard.as_mut() else {
+                        return Some(format!(
+                            "工作簿已变化，无法核对此前搜索「{query}」的结果，请重新搜索后再操作。"
+                        ));
+                    };
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(25);
+                    match super::sheet_results::verify_or_update_search_cache(
+                        wb,
+                        &sheet_indices,
+                        prepared,
+                        state,
+                        deadline,
+                    ) {
+                        super::sheet_results::SearchVerifyOutcome::Computed { hash }
+                            if hash == *result_hash => {}
+                        super::sheet_results::SearchVerifyOutcome::Computed { .. } => {
+                            return Some(format!(
+                                "此前搜索「{query}」的结果已发生变化，已中止依赖写入，请重新搜索后再操作。"
+                            ));
+                        }
+                        super::sheet_results::SearchVerifyOutcome::TimedOut => {
+                            *cache_guard = None;
+                            return Some(format!(
+                                "工作簿变化较大，无法快速核对此前搜索「{query}」的结果，已中止依赖写入，请重新搜索后再操作。"
+                            ));
+                        }
+                    }
+                }
+                RuntimeReadObs::Comments {
+                    target_sheet_id,
+                    args,
+                    result_hash,
+                    read_rev,
+                } => {
+                    if cur_rev == *read_rev {
+                        continue;
+                    }
+                    if let Some(id) = target_sheet_id
+                        && self.ai_sheet_by_identity(*id).is_none()
+                    {
+                        return Some(
+                            "此前读取批注的工作表已不存在，已中止依赖写入，请重新查看批注后再操作。"
+                                .to_owned(),
+                        );
+                    }
+                    let (_, cur_val) = self.tool_inspect_comments(args);
+                    if cur_val["ok"] != true
+                        || super::sheet_results::read_json_hash(&cur_val) != *result_hash
+                    {
+                        return Some(
+                            "此前读取的批注列表已发生变化，已中止依赖写入，请重新查看批注后再操作。"
+                                .to_owned(),
+                        );
+                    }
+                }
                 RuntimeReadObs::Range {
                     kind,
                     sheet_id,
@@ -4206,6 +4466,89 @@ impl SheetApp {
                 RuntimeReadObs::Query { query, .. } => {
                     updated.push(RuntimeReadObs::Query { query, read_rev: cur_rev });
                 }
+                RuntimeReadObs::Overview {
+                    sheet_id,
+                    selection,
+                    ..
+                } => {
+                    if let Some(si) = self.ai_sheet_by_identity(sheet_id) {
+                        let calc_pending_only = !self.ai_values_calculated();
+                        let text = if calc_pending_only {
+                            build_workbook_context_header(self, si, selection)
+                        } else {
+                            build_workbook_context(self, si, selection)
+                        };
+                        updated.push(RuntimeReadObs::Overview {
+                            sheet_id,
+                            selection,
+                            calc_pending_only,
+                            hash: Self::eval_preview_hash(&text),
+                            read_rev: cur_rev,
+                        });
+                    }
+                }
+                RuntimeReadObs::Search {
+                    query,
+                    target_sheet_id,
+                    prepared,
+                    cache,
+                    mut result_hash,
+                    ..
+                } => {
+                    let sheet_indices: Option<Vec<usize>> = match target_sheet_id {
+                        Some(id) => self.ai_sheet_by_identity(id).map(|si| vec![si]),
+                        None => Some((0..self.wb.sheets.len()).collect()),
+                    };
+                    if let Some(indices) = sheet_indices {
+                        let mut cache_inner = cache.into_inner();
+                        if let Some(wb) = self.ai_calculated_workbook()
+                            && let Some(mut state) = cache_inner.take()
+                        {
+                            let deadline = std::time::Instant::now()
+                                + std::time::Duration::from_millis(25);
+                            match super::sheet_results::verify_or_update_search_cache(
+                                wb,
+                                &indices,
+                                &prepared,
+                                &mut state,
+                                deadline,
+                            ) {
+                                super::sheet_results::SearchVerifyOutcome::Computed { hash } => {
+                                    result_hash = hash;
+                                    cache_inner = Some(state);
+                                }
+                                super::sheet_results::SearchVerifyOutcome::TimedOut => {
+                                    cache_inner = None;
+                                }
+                            }
+                        }
+                        updated.push(RuntimeReadObs::Search {
+                            query,
+                            target_sheet_id,
+                            prepared,
+                            cache: std::cell::RefCell::new(cache_inner),
+                            result_hash,
+                            read_rev: cur_rev,
+                        });
+                    }
+                }
+                RuntimeReadObs::Comments {
+                    target_sheet_id,
+                    args,
+                    ..
+                } => {
+                    if target_sheet_id.is_none_or(|id| self.ai_sheet_by_identity(id).is_some()) {
+                        let (_, cur_val) = self.tool_inspect_comments(&args);
+                        if cur_val["ok"] == true {
+                            updated.push(RuntimeReadObs::Comments {
+                                target_sheet_id,
+                                args,
+                                result_hash: super::sheet_results::read_json_hash(&cur_val),
+                                read_rev: cur_rev,
+                            });
+                        }
+                    }
+                }
                 RuntimeReadObs::Range {
                     kind,
                     sheet_id,
@@ -4261,6 +4604,11 @@ impl SheetApp {
         if self.ai.runtime_read_fence.is_some() {
             self.ai.runtime_read_fence = Some(cur_rev);
         }
+        self.ai.runtime_write_recalc_rev = if !self.ai_values_calculated() {
+            Some(cur_rev)
+        } else {
+            None
+        };
     }
 
     fn abort_runtime_turn_with_error(&mut self, error: String) {
@@ -4277,6 +4625,7 @@ impl SheetApp {
         self.ai.runtime_turn_view = None;
         self.ai.runtime_turn_reads.clear();
         self.ai.runtime_read_fence = None;
+        self.ai.runtime_write_recalc_rev = None;
         self.ai.busy = false;
         self.ai.status_hint = split_ai_error(&error).0.to_owned();
         if let Some(last) = self.ai.messages.last_mut()
@@ -4293,7 +4642,8 @@ impl SheetApp {
         reply: mpsc::SyncSender<Result<JsonValue, String>>,
         ctx: &egui::Context,
     ) {
-        let read_obs = self.extract_read_obs_spec(&query)
+        let mut read_obs = self
+            .extract_read_obs_spec(&query)
             .or_else(|| Some(PendingReadObsSpec::Query(query.clone())));
         let default_sheet = self.runtime_default_sheet_name();
         let output = match query {
@@ -4304,7 +4654,19 @@ impl SheetApp {
                     .runtime_turn_view
                     .map(|v| v.rect)
                     .unwrap_or_else(|| self.sel_rect());
+                let calc_pending_only = !self.ai_values_calculated();
                 let overview = build_workbook_context(self, sheet_idx, selection);
+                let hash_text = if calc_pending_only {
+                    build_workbook_context_header(self, sheet_idx, selection)
+                } else {
+                    overview.clone()
+                };
+                read_obs = Some(PendingReadObsSpec::Overview {
+                    sheet_id: self.wb.sheet(sheet_idx).identity,
+                    selection,
+                    calc_pending_only,
+                    hash: Self::eval_preview_hash(&hash_text),
+                });
                 AiToolOutput::Ready(
                     "读取工作簿概览".into(),
                     json!({"ok": true, "overview": overview}),
@@ -4378,12 +4740,18 @@ impl SheetApp {
                 limit,
             } => {
                 let mut obj = serde_json::Map::new();
+                let mut target_sheet_id = None;
                 if let Some(s) = sheet {
                     let target = if s.trim().is_empty() {
                         default_sheet
                     } else {
                         s
                     };
+                    if target.trim() != "*" {
+                        target_sheet_id = self
+                            .resolve_sheet_index(Some(&target))
+                            .map(|si| self.wb.sheet(si).identity);
+                    }
                     obj.insert("sheet".into(), json!(target));
                 }
                 if let Some(st) = status {
@@ -4398,7 +4766,12 @@ impl SheetApp {
                 if let Some(lim) = limit {
                     obj.insert("limit".into(), json!(lim));
                 }
-                self.tool_inspect_comments(&JsonValue::Object(obj)).into()
+                let args = JsonValue::Object(obj);
+                read_obs = Some(PendingReadObsSpec::Comments {
+                    target_sheet_id,
+                    args: args.clone(),
+                });
+                self.tool_inspect_comments(&args).into()
             }
             ReadQuery::VerifyWorkbookResult { mut args } => {
                 if let Some(obj) = args.as_object_mut()
@@ -5893,6 +6266,7 @@ impl SheetApp {
         }
         self.ai.calc_base = None;
         self.ai.runtime_python_snapshot = None;
+        self.refresh_runtime_read_baselines();
         if remaining.is_empty() {
             format!("{err}（已自动回滚前序步骤，工作簿未发生部分修改）")
         } else {
@@ -6744,6 +7118,7 @@ impl SheetApp {
                         self.ai.runtime_turn_view = None;
                         self.ai.runtime_turn_reads.clear();
                         self.ai.runtime_read_fence = None;
+                        self.ai.runtime_write_recalc_rev = None;
                     }
                     self.ai.runtime_stop_after_receipt = false;
                     self.ai.pending_approval = None;
@@ -6891,9 +7266,13 @@ mod tests {
         }
 
         pub(super) fn accept(&self, app: &mut SheetApp, ctx: &egui::Context) -> (TcpStream, JsonValue) {
+            self.accept_while(|| app.poll_ai(ctx))
+        }
+
+        pub(super) fn accept_while(&self, mut tick: impl FnMut()) -> (TcpStream, JsonValue) {
             let deadline = Instant::now() + Duration::from_secs(15);
             let stream = loop {
-                app.poll_ai(ctx);
+                tick();
                 match self.listener.accept() {
                     Ok((s, _)) => break s,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -6901,8 +7280,7 @@ mod tests {
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "timed out waiting for LLM request; status={}",
-                    app.ai.status_hint
+                    "timed out waiting for LLM request"
                 );
                 std::thread::sleep(Duration::from_millis(5));
             };
@@ -8306,6 +8684,7 @@ impl SheetApp {
         self.refresh_runtime_read_baselines();
         let dt = t.elapsed();
         self.ai.runtime_turn_reads.clear();
+        self.ai.runtime_write_recalc_rev = None;
         dt
     }
 }

@@ -970,7 +970,6 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
 
     enum RecalcFollowup {
         None,
-        AiRecalculated(u64),
         SpawnWorker(Option<egui::Context>),
         RequestFullBg,
     }
@@ -1023,7 +1022,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
     };
 
     let deps_fresh = flush_pending_dep_updates(host);
-    let (followup, gen_transition) = {
+    let (followup, gen_transition, ai_recalc_prev_gen) = {
         let ctx = host.ctx_mut();
         let doc_gen_before = *ctx.doc_gen;
         let was_shared_gen_covered =
@@ -1045,13 +1044,8 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 // `cell_version` only when its values changed, which conditional formatting
                 // already detects (`Rules::refresh_responsive`); cross-sheet CF formulas follow
                 // the `doc_gen` bump below.
-                let same_gen = gen_at == *ctx.doc_gen;
                 *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-                if same_gen {
-                    RecalcFollowup::AiRecalculated(gen_at)
-                } else {
-                    RecalcFollowup::None
-                }
+                RecalcFollowup::None
             }
             ApplyOutcome::PartialUntaintedAdopted
                 if !concurrent.is_empty() && ctx.calc.deps_built =>
@@ -1205,19 +1199,20 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
         }
         let gen_transition = (*ctx.doc_gen != doc_gen_before && !ctx.room_lost)
             .then_some((doc_gen_before, *ctx.doc_gen));
-        (follow, gen_transition)
+        let ai_recalc_prev_gen = (*ctx.doc_gen != doc_gen_before).then_some(doc_gen_before);
+        (follow, gen_transition, ai_recalc_prev_gen)
     };
     if let Some((prev_gen, next_gen)) = gen_transition {
         host.advance_pending_outbox_coverage_gen(prev_gen, next_gen);
     }
+    if let Some(prev_gen) = ai_recalc_prev_gen
+        && !host.processing_parked_book()
+    {
+        host.ai_recalculated(prev_gen);
+    }
 
     match followup {
         RecalcFollowup::None => {}
-        RecalcFollowup::AiRecalculated(g) => {
-            if !host.processing_parked_book() {
-                host.ai_recalculated(g);
-            }
-        }
         RecalcFollowup::SpawnWorker(wake) => spawn_silent_recalc_worker(host, wake),
         RecalcFollowup::RequestFullBg => request_silent_bg_recalc(host),
     }
