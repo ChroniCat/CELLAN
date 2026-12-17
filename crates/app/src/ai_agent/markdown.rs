@@ -60,6 +60,7 @@ pub(crate) fn read_test_galley_builds() -> usize {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn reset_test_galley_builds() {
     TEST_GALLEY_BUILDS.with(|c| c.set(0));
 }

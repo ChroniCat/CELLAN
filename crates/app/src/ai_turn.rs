@@ -320,6 +320,7 @@ pub(super) struct CompoundPreviewState {
     risk: RiskLevel,
     summary_parts: Vec<String>,
     notes: Vec<String>,
+    settled_pending_calc: bool,
     prepared_objects: std::collections::HashMap<usize, workbook_commands::PreparedObject>,
 }
 
@@ -1567,6 +1568,14 @@ pub(super) enum PendingHostOp {
         stop_after_receipt: bool,
         cancel: CancelToken,
         reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
+    },
+    PreviewCalcBeforePatch {
+        job: AiToolCalculation,
+        patch: WorkbookPatch,
+        before_rev: (u64, u64, u64),
+        before_undo_cp: u64,
+        cancel: CancelToken,
+        reply: mpsc::SyncSender<Result<PatchPreview, String>>,
     },
     PreviewReorder {
         job: confirmation::BackgroundDiff,
@@ -3242,7 +3251,8 @@ impl SheetApp {
                 PendingHostOp::RoomReceipt { reply, .. } => {
                     let _ = reply.send(Err("已停止生成".to_owned()));
                 }
-                PendingHostOp::PreviewReorder { reply, .. }
+                PendingHostOp::PreviewCalcBeforePatch { reply, .. }
+                | PendingHostOp::PreviewReorder { reply, .. }
                 | PendingHostOp::PreviewObjectAfterCalc { reply, .. }
                 | PendingHostOp::PreviewObject { reply, .. } => {
                     let _ = reply.send(Err("已停止生成".to_owned()));
@@ -4261,11 +4271,60 @@ impl SheetApp {
                         }
                     }
                 }
+                PendingHostOp::PreviewCalcBeforePatch {
+                    mut job,
+                    patch,
+                    before_rev,
+                    before_undo_cp,
+                    cancel,
+                    reply,
+                } => {
+                    if cancel.is_cancelled() {
+                        let _ = reply.send(Err("已停止生成".to_owned()));
+                        continue;
+                    }
+                    match self.poll_ai_calculation(&mut job, ctx) {
+                        CalcPoll::Pending(_) => {
+                            self.ai.status_hint = "正在核对分析数据的公式结果…".into();
+                            remaining.push(PendingHostOp::PreviewCalcBeforePatch {
+                                job,
+                                patch,
+                                before_rev,
+                                before_undo_cp,
+                                cancel,
+                                reply,
+                            });
+                        }
+                        CalcPoll::Failed(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                        CalcPoll::Ready(_, _) => {
+                            let cur_rev = self.ai_calc_revision();
+                            if cur_rev.0 != before_rev.0
+                                || cur_rev.2 != before_rev.2
+                                || self.undo.checkpoint() != before_undo_cp
+                            {
+                                let _ = reply.send(Err(
+                                    "准备分析期间工作簿已变更，请重新生成预览".to_owned(),
+                                ));
+                                continue;
+                            }
+                            let settled_calc = cur_rev != before_rev;
+                            self.execute_host_preview_patch_after_calc(
+                                patch,
+                                settled_calc,
+                                cancel,
+                                reply,
+                                ctx,
+                            );
+                        }
+                    }
+                }
                 PendingHostOp::PreviewObjectAfterCalc {
                     mut job,
                     spec,
                     op_idx,
-                    state,
+                    mut state,
                     cancel,
                     reply,
                 } => {
@@ -4289,6 +4348,17 @@ impl SheetApp {
                             let _ = reply.send(Err(e));
                         }
                         CalcPoll::Ready(_, _) => {
+                            let cur_rev = self.ai_calc_revision();
+                            if cur_rev != state.rev_triple {
+                                if op_idx == 0 {
+                                    state.rev_triple = cur_rev;
+                                } else {
+                                    let _ = reply.send(Err(
+                                        "准备分析期间工作簿已变更，请重新生成预览".to_owned(),
+                                    ));
+                                    continue;
+                                }
+                            }
                             match workbook_commands::prepare_ai_object(self, &spec, ctx) {
                                 Ok(rx) => {
                                     self.ai.status_hint =
@@ -4296,7 +4366,7 @@ impl SheetApp {
                                     remaining.push(PendingHostOp::PreviewObject {
                                         job: ObjectPreviewJob {
                                             rx,
-                                            revision: self.ai_calc_revision(),
+                                            revision: state.rev_triple,
                                         },
                                         op_idx,
                                         state,
@@ -5452,6 +5522,44 @@ impl SheetApp {
         }
         self.ai.pending_objects.clear();
         self.ai.pending_command_revision = None;
+        // If any Chart/Pivot op needs calculation, settle calc BEFORE capturing `rev_triple`
+        // so `captured_revision` and `pending_command_revision` stay strictly consistent even
+        // when `CalcKind::Live` bumps `doc_gen` in auto-calc mode.
+        let needs_calc = patch
+            .ops
+            .iter()
+            .any(|op| matches!(op, PatchOp::Chart { .. } | PatchOp::Pivot { .. }));
+        if needs_calc && self.ai_calculated_workbook().is_none() {
+            let before_rev = self.ai_calc_revision();
+            let before_undo_cp = self.undo.checkpoint();
+            if let AiToolOutput::Calculating(job) =
+                self.with_calculated_ai_view(ctx, Box::new(|_| (String::new(), JsonValue::Null)))
+            {
+                self.ai.status_hint = "正在核对分析数据的公式结果…".into();
+                self.ai
+                    .runtime_pending_host_ops
+                    .push(PendingHostOp::PreviewCalcBeforePatch {
+                        job,
+                        patch,
+                        before_rev,
+                        before_undo_cp,
+                        cancel,
+                        reply,
+                    });
+                return;
+            }
+        }
+        self.execute_host_preview_patch_after_calc(patch, false, cancel, reply, ctx);
+    }
+
+    fn execute_host_preview_patch_after_calc(
+        &mut self,
+        patch: WorkbookPatch,
+        settled_pending_calc: bool,
+        cancel: CancelToken,
+        reply: mpsc::SyncSender<Result<PatchPreview, String>>,
+        ctx: &egui::Context,
+    ) {
         let rev_triple = self.ai_calc_revision();
         let default_sheet = self.runtime_default_sheet_name();
         let risk = patch.max_risk_hint();
@@ -5466,6 +5574,7 @@ impl SheetApp {
             risk,
             summary_parts: Vec::new(),
             notes: Vec::new(),
+            settled_pending_calc,
             prepared_objects: std::collections::HashMap::new(),
         };
         self.advance_compound_preview(state, cancel, reply, ctx);
@@ -5901,9 +6010,13 @@ impl SheetApp {
             state.next_op_idx += 1;
         }
 
+        if self.ai_calc_revision() != state.rev_triple {
+            let _ = reply.send(Err("准备分析期间工作簿已变更，请重新生成预览".to_owned()));
+            return;
+        }
         if !state.prepared_objects.is_empty() {
             self.ai.pending_objects = state.prepared_objects;
-            self.ai.pending_command_revision = Some(self.ai_calc_revision());
+            self.ai.pending_command_revision = Some(state.rev_triple);
         }
 
         // Show the actual ordered host operations, even when a model supplied
@@ -5921,6 +6034,7 @@ impl SheetApp {
             requires_private_parts_consent: state.requires_private_parts_consent,
             sheet_previews: state.sheet_previews,
             captured_revision: WorkbookRevision::from_triple(state.rev_triple),
+            settled_pending_calc: state.settled_pending_calc,
             notes: state.notes,
         }));
     }
@@ -9781,6 +9895,87 @@ mod tests {
         );
         let lazy = crate::ai_runtime::os_python::OsPythonBackend::new_lazy(Default::default());
         assert!(lazy.detected_cached().is_none(), "lazy backend must not probe synchronously");
+    }
+
+    #[test]
+    fn perf_chart_and_pivot_preview_commit_succeeds_when_calc_pending() {
+        let _env = crate::test_env::TestEnv::new("ai-perf-chart-pivot-calc-pending");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, sheetcore::Cell { value: Value::Text("区域".into()), formula: None });
+            sh.set(0, 1, sheetcore::Cell { value: Value::Text("金额".into()), formula: None });
+            sh.set(1, 0, sheetcore::Cell { value: Value::Text("华东".into()), formula: None });
+            sh.set(1, 1, sheetcore::Cell { value: Value::Empty, formula: Some("10+20".into()) });
+            sh.set(2, 0, sheetcore::Cell { value: Value::Text("华南".into()), formula: None });
+            sh.set(2, 1, sheetcore::Cell { value: Value::Empty, formula: Some("15+25".into()) });
+        }
+        app.wb.calc_manual = false;
+        app.wb.calc_pending = true;
+        let harness = RuntimeToolHarness::attach(&mut app, &ctx);
+
+        // 1) Single-op Chart preview -> commit with `calc_pending = true` must succeed.
+        let r_chart = harness.run_tool(
+            &mut app,
+            &ctx,
+            "c_chart_calc",
+            "apply_workbook_patch",
+            json!({
+                "summary": "生成柱状图",
+                "ops": [{
+                    "op": "chart",
+                    "range": "A1:B3",
+                    "operation": "create",
+                    "kind": "column",
+                    "title": "区域金额"
+                }]
+            }),
+        );
+        assert!(r_chart.ok, "single-op chart with calc_pending failed: {:?}", r_chart.output);
+        assert_eq!(app.wb.sheet(0).charts.len(), 1);
+        assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(30.0));
+
+        // 2) Compound [SetCells, Pivot] preview -> commit with `calc_pending = true` must succeed.
+        app.wb.sheet_mut(0).set(
+            2,
+            1,
+            sheetcore::Cell {
+                value: Value::Empty,
+                formula: Some("20+30".into()),
+            },
+        );
+        app.wb.calc_pending = true;
+        let r_compound = harness.run_tool(
+            &mut app,
+            &ctx,
+            "c_pivot_calc",
+            "apply_workbook_patch",
+            json!({
+                "summary": "更新说明并生成透视表",
+                "ops": [
+                    { "op": "set_cells", "edits": [{ "cell": "D1", "value": "备注" }] },
+                    {
+                        "op": "pivot",
+                        "range": "A1:B3",
+                        "operation": "create",
+                        "group_column": 1,
+                        "value_column": 2,
+                        "aggregation": "sum",
+                        "destination": "E1"
+                    }
+                ]
+            }),
+        );
+        assert!(
+            r_compound.ok,
+            "compound [set_cells, pivot] with calc_pending failed: {:?}",
+            r_compound.output
+        );
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("备注".into()));
+        assert_eq!(app.wb.pivots.len(), 1);
+        assert_eq!(app.wb.sheet(0).value(2, 1), Value::Number(50.0));
     }
 }
 

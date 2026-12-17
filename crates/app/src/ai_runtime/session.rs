@@ -2022,6 +2022,7 @@ mod tests {
                 requires_private_parts_consent: false,
                 sheet_previews: Vec::new(),
                 captured_revision: *self.revision.lock().unwrap(),
+                settled_pending_calc: false,
                 notes: Vec::new(),
             })
         }

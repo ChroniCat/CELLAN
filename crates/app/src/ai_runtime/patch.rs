@@ -525,6 +525,10 @@ pub struct PatchPreview {
     pub requires_private_parts_consent: bool,
     pub sheet_previews: Vec<SheetPatchPreview>,
     pub captured_revision: WorkbookRevision,
+    /// `true` when `preview_patch` settled a pending auto-calc (`CalcKind::Live`)
+    /// without any user mutation, advancing `doc_gen` cleanly before previewing ops.
+    #[serde(default)]
+    pub settled_pending_calc: bool,
     #[serde(default)]
     pub notes: Vec<String>,
 }
