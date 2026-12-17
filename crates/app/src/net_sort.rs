@@ -861,23 +861,17 @@ pub(crate) fn from_sheet(
     let active_offsets: Option<Vec<u32>> = if !plan.horizontal
         && !sh.row_styles.intersects_range(r1, r2)
     {
+        // Vertical sort moves `(src_row, c) -> (dst_row, c)` within the same column `c`.
+        // Orthogonal `col_styles` are identical for `src_row` and `dst_row`, so empty columns
+        // with only a column default style are strict no-ops and must NOT be scanned.
         let offset_len = (c2 - c1 + 1) as usize;
         let mut used = vec![false; offset_len];
         let mut count = 0usize;
-        for span in sh.col_styles.spans_in_range(c1, c2) {
-            for c in span.start..=span.end {
-                if !std::mem::replace(&mut used[(c - c1) as usize], true) {
-                    count += 1;
-                }
-            }
-        }
-        if count < offset_len {
-            for (k, _) in sh.iter_rect(plan.region) {
-                if !std::mem::replace(&mut used[(k.col - c1) as usize], true) {
-                    count += 1;
-                    if count == offset_len {
-                        break;
-                    }
+        for (k, _) in sh.iter_rect(plan.region) {
+            if !std::mem::replace(&mut used[(k.col - c1) as usize], true) {
+                count += 1;
+                if count == offset_len {
+                    break;
                 }
             }
         }
@@ -895,6 +889,36 @@ pub(crate) fn from_sheet(
             used.into_iter()
                 .enumerate()
                 .filter_map(|(i, on)| on.then_some(c1 + i as u32))
+                .collect(),
+        )
+    } else if plan.horizontal && !sh.col_styles.intersects_range(c1, c2) {
+        // Symmetric fast path for horizontal sorts: orthogonal `row_styles` are identical
+        // across columns within the same row, so empty rows with only row styles are no-ops.
+        let offset_len = (r2 - r1 + 1) as usize;
+        let mut used = vec![false; offset_len];
+        let mut count = 0usize;
+        for (k, _) in sh.iter_rect(plan.region) {
+            if !std::mem::replace(&mut used[(k.row - r1) as usize], true) {
+                count += 1;
+                if count == offset_len {
+                    break;
+                }
+            }
+        }
+        if count < offset_len {
+            for (k, _) in sh.styles.iter_rect(plan.region) {
+                if !std::mem::replace(&mut used[(k.row - r1) as usize], true) {
+                    count += 1;
+                    if count == offset_len {
+                        break;
+                    }
+                }
+            }
+        }
+        Some(
+            used.into_iter()
+                .enumerate()
+                .filter_map(|(i, on)| on.then_some(r1 + i as u32))
                 .collect(),
         )
     } else {
@@ -1072,16 +1096,44 @@ pub(crate) type Grid<V> = immutable_chunkmap::map::MapM<Key, Arc<V>>;
 pub(crate) type SharedGrid<V> = Arc<std::sync::Mutex<Arc<Grid<V>>>>;
 pub(crate) type SharedBaseline = Arc<std::sync::Mutex<Option<Arc<sheetcore::sync::BaselineBook>>>>;
 
+/// Sorted, non-overlapping span-compressed row/column default styles for a sheet.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SheetAxisStyles {
-    pub rows: std::collections::BTreeMap<u32, Arc<CellStyle>>,
-    pub cols: std::collections::BTreeMap<u32, Arc<CellStyle>>,
+    pub rows: Vec<(u32, u32, Arc<CellStyle>)>,
+    pub cols: Vec<(u32, u32, Arc<CellStyle>)>,
 }
 
 impl SheetAxisStyles {
     #[inline]
+    fn lookup_span(spans: &[(u32, u32, Arc<CellStyle>)], idx: u32) -> Option<&Arc<CellStyle>> {
+        let pos = spans.partition_point(|&(_, hi, _)| hi < idx);
+        spans
+            .get(pos)
+            .filter(|&&(lo, hi, _)| idx >= lo && idx <= hi)
+            .map(|(_, _, st)| st)
+    }
+
+    #[inline]
+    fn spans_intersect(spans: &[(u32, u32, Arc<CellStyle>)], lo: u32, hi: u32) -> bool {
+        let pos = spans.partition_point(|&(_, span_hi, _)| span_hi < lo);
+        spans
+            .get(pos)
+            .is_some_and(|&(span_lo, _, _)| span_lo <= hi)
+    }
+
+    #[inline]
     pub fn get(&self, row: u32, col: u32) -> Option<&Arc<CellStyle>> {
-        self.rows.get(&row).or_else(|| self.cols.get(&col))
+        Self::lookup_span(&self.rows, row).or_else(|| Self::lookup_span(&self.cols, col))
+    }
+
+    #[inline]
+    pub fn rows_intersect(&self, r1: u32, r2: u32) -> bool {
+        Self::spans_intersect(&self.rows, r1, r2)
+    }
+
+    #[inline]
+    pub fn cols_intersect(&self, c1: u32, c2: u32) -> bool {
+        Self::spans_intersect(&self.cols, c1, c2)
     }
 }
 
@@ -1142,20 +1194,16 @@ impl RoomGrids {
         let mut fill_all_offsets = false;
         if let Some(ax) = sheet_axis {
             if plan.horizontal {
-                if ax.cols.range(c1..=c2).next().is_some() {
+                if ax.cols_intersect(c1, c2) {
                     fill_all_offsets = true;
-                } else {
-                    for (&r, _) in ax.rows.range(r1..=r2) {
-                        mark_slot(&mut occupied_offset, &mut occupied_count, r, c1);
-                    }
                 }
-            } else if ax.rows.range(r1..=r2).next().is_some() {
+                // Orthogonal `ax.rows` give identical styles across columns in the same row,
+                // so empty rows without cells or explicit styles are no-ops and stay excluded.
+            } else if ax.rows_intersect(r1, r2) {
                 fill_all_offsets = true;
-            } else {
-                for (&c, _) in ax.cols.range(c1..=c2) {
-                    mark_slot(&mut occupied_offset, &mut occupied_count, r1, c);
-                }
             }
+            // Orthogonal `ax.cols` give identical styles across rows in the same column,
+            // so empty columns without cells or explicit styles are no-ops and stay excluded.
         }
 
         let mut has_cell_overlay = false;
@@ -2082,5 +2130,85 @@ mod tests {
                 assert!(saw_palette_style && !saw_plain_style);
             }
         }
+    }
+
+    #[test]
+    fn vertical_sort_on_ctrl_a_col_styled_sheet_skips_orthogonal_empty_columns() {
+        use super::*;
+        use sheetcore::style::CellStyle;
+        use sheetcore::sync::{Op, SortPermutation, ValueWire};
+        use std::sync::Arc;
+        let mut wb = sheetcore::Workbook::new_blank();
+        let mut bold = CellStyle::default();
+        bold.bold = true;
+        let bold_sid = wb.styles.intern(bold.clone());
+        // Style all 16,384 columns (Ctrl+A column style) while only col 0 has 4 rows of data.
+        wb.sheets[0].set_col_styles_ranges([(0, sheetcore::sync::MAX_COLS - 1, bold_sid)]);
+        for (r, v) in [(0u32, 30.0), (1, 10.0), (2, 40.0), (3, 20.0)] {
+            wb.sheets[0].set(
+                r,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(v),
+                    formula: None,
+                },
+            );
+        }
+        let region = (0, 0, 3, sheetcore::sync::MAX_COLS - 1);
+        let order = vec![1, 3, 0, 2];
+        let mut plan = SortPermutation {
+            structural_revision: 0,
+            sheet: 0,
+            name: wb.sheets[0].name.clone(),
+            region,
+            horizontal: false,
+            order: order.clone(),
+            first_ts: 10,
+            site: 2,
+            digest: [0; 32],
+        };
+        // Build reference batch directly on sheet via `from_sheet` (with expected digest).
+        let mut ref_ops = Vec::new();
+        for (i, &src) in order.iter().enumerate() {
+            let dst = i as u32;
+            let val = ValueWire::from(&wb.sheets[0].value(src, 0));
+            ref_ops.push(Arc::new(Op {
+                sheet: 0,
+                row: dst,
+                col: 0,
+                value: val,
+                formula: None,
+                ts: 10 + i as u64,
+                site: 2,
+            }));
+        }
+        plan.digest = digest(&ref_ops, &SortStyles::new());
+        let batch_sheet = from_sheet(&wb.sheets[0], &wb.styles, &plan, || true)
+            .expect("from_sheet must match digest while skipping 16,383 empty col-styled cols");
+        assert_eq!(batch_sheet.ops.len(), 4);
+        assert!(batch_sheet.styles.is_empty());
+
+        let base = Arc::new(sheetcore::sync::BaselineBook::from_workbook(1, &wb));
+        let mut axis_map = std::collections::HashMap::new();
+        axis_map.insert(
+            0,
+            SheetAxisStyles {
+                rows: Vec::new(),
+                cols: vec![(0, sheetcore::sync::MAX_COLS - 1, Arc::new(bold))],
+            },
+        );
+        let grids = RoomGrids {
+            baseline: Some(base),
+            axis_styles: Arc::new(axis_map),
+            cells: Arc::new(Grid::new()),
+            delta: Arc::new(Grid::new()),
+            styles: Arc::new(Grid::new()),
+            delta_styles: Arc::new(Grid::new()),
+        };
+        let batch_room = grids
+            .expand(&plan)
+            .expect("RoomGrids::expand must skip orthogonal col_styles and match from_sheet");
+        assert_eq!(batch_room.ops.len(), 4);
+        assert!(batch_room.styles.is_empty());
     }
 }

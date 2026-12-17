@@ -26,8 +26,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::cell_shift_patch::{
-    OverlayFilter, ShiftCell, ShiftValue, runs_match_value, valid_cell, valid_excel_label,
-    valid_point, valid_rect, valid_style, valid_table,
+    OverlayFilter, ShiftCell, ShiftStylePaletteBuilder, ShiftStylePaletteEntry, ShiftValue,
+    runs_match_value, valid_cell_with_palette, valid_excel_label, valid_point, valid_rect,
+    valid_style, valid_style_palette, valid_table,
 };
 use crate::model::{Cell, CellJournal, CellRef, Sheet, Value, Workbook, cell_name};
 use crate::protection::ProtOp;
@@ -435,6 +436,7 @@ pub struct TableSheetState {
 /// Top-level required field `table_op` + `table_sheet` is strictly disjoint from all
 /// other [`crate::tx::TxPatch`] variants so untagged serde roundtrips unambiguously.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "TablePatchWire")]
 pub struct TablePatch {
     pub table_op: TablePatchOp,
     pub table_sheet: usize,
@@ -447,6 +449,8 @@ pub struct TablePatch {
     #[serde(default, skip_serializing_if = "is_false")]
     pub filter_changed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub style_palette: Vec<ShiftStylePaletteEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cells: Vec<ShiftCell>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rich: Vec<TableRichDelta>,
@@ -454,6 +458,51 @@ pub struct TablePatch {
     pub affected_range: (u32, u32, u32, u32),
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+}
+
+#[derive(Deserialize)]
+struct TablePatchWire {
+    table_op: TablePatchOp,
+    table_sheet: usize,
+    sheet_names: Vec<(usize, String)>,
+    sheet_tables: Vec<TableSheetState>,
+    #[serde(default)]
+    before_filter: Option<OverlayFilter>,
+    #[serde(default)]
+    after_filter: Option<OverlayFilter>,
+    #[serde(default)]
+    filter_changed: bool,
+    #[serde(default)]
+    style_palette: Vec<ShiftStylePaletteEntry>,
+    #[serde(default)]
+    cells: Vec<ShiftCell>,
+    #[serde(default)]
+    rich: Vec<TableRichDelta>,
+    table_name: String,
+    affected_range: (u32, u32, u32, u32),
+    #[serde(default)]
+    label: String,
+}
+
+impl From<TablePatchWire> for TablePatch {
+    fn from(mut w: TablePatchWire) -> Self {
+        crate::cell_shift_patch::hydrate_cells_palette(&mut w.cells, &w.style_palette);
+        Self {
+            table_op: w.table_op,
+            table_sheet: w.table_sheet,
+            sheet_names: w.sheet_names,
+            sheet_tables: w.sheet_tables,
+            before_filter: w.before_filter,
+            after_filter: w.after_filter,
+            filter_changed: w.filter_changed,
+            style_palette: w.style_palette,
+            cells: w.cells,
+            rich: w.rich,
+            table_name: w.table_name,
+            affected_range: w.affected_range,
+            label: w.label,
+        }
+    }
 }
 
 fn apply_make_table_on_draft(
@@ -1067,6 +1116,7 @@ impl TablePatch {
         ref_sheets.insert(table_sheet);
 
         let mut sheet_tables: Vec<TableSheetState> = Vec::new();
+        let mut style_palette = ShiftStylePaletteBuilder::new();
         let mut cells: Vec<ShiftCell> = Vec::new();
         let mut rich: Vec<TableRichDelta> = Vec::new();
 
@@ -1101,17 +1151,27 @@ impl TablePatch {
                 let mut coords: Vec<CellRef> = touched.iter().collect();
                 coords.sort_unstable();
                 for key in coords {
-                    if let Some(sc) =
-                        ShiftCell::capture_authored_between(before, after, si, key.row, key.col)
-                    {
+                    if let Some(sc) = ShiftCell::capture_authored_between_paletted(
+                        before,
+                        after,
+                        si,
+                        key.row,
+                        key.col,
+                        &mut style_palette,
+                    ) {
                         ref_sheets.insert(si);
                         cells.push(sc);
                         if cells.len() > MAX_TABLE_PATCH_CELLS {
                             return Err(TablePatchError::TooManyCells);
                         }
                     } else if rich_keys.contains(&(key.row, key.col))
-                        && let Some(anchor) =
-                            ShiftCell::anchor_authored(before, si, key.row, key.col)
+                        && let Some(anchor) = ShiftCell::anchor_authored_paletted(
+                            before,
+                            si,
+                            key.row,
+                            key.col,
+                            &mut style_palette,
+                        )
                     {
                         // Rich-only change still needs an anchor ShiftCell so wire validation
                         // binds runs to exact authored input and CAS checks the cell.
@@ -1181,6 +1241,8 @@ impl TablePatch {
             .map(|si| (si, before.sheets[si].name.clone()))
             .collect();
 
+        let palette = style_palette.into_palette();
+        crate::cell_shift_patch::hydrate_cells_palette(&mut cells, &palette);
         let patch = Self {
             table_op,
             table_sheet,
@@ -1189,6 +1251,7 @@ impl TablePatch {
             before_filter,
             after_filter,
             filter_changed,
+            style_palette: palette,
             cells,
             rich,
             table_name,
@@ -1334,11 +1397,13 @@ impl TablePatch {
         {
             return false;
         }
-        if !self
-            .cells
-            .iter()
-            .all(|c| known_sheets.contains(&c.sheet) && valid_cell(c, false))
-        {
+        if !valid_style_palette(&self.style_palette) {
+            return false;
+        }
+        if !self.cells.iter().all(|c| {
+            known_sheets.contains(&c.sheet)
+                && valid_cell_with_palette(c, &self.style_palette, false)
+        }) {
             return false;
         }
         if !self
@@ -1572,7 +1637,7 @@ impl TablePatch {
         if !self
             .cells
             .iter()
-            .all(|c| c.matches_workbook(wb, forward))
+            .all(|c| c.matches_workbook_with_palette(wb, forward, &self.style_palette))
         {
             return false;
         }
@@ -1667,6 +1732,7 @@ impl TablePatch {
             before_filter,
             after_filter,
             filter_changed,
+            style_palette: self.style_palette.clone(),
             cells: self.cells.clone(),
             rich: self.rich.clone(),
             table_name: chosen_name,
@@ -1709,6 +1775,7 @@ impl TablePatch {
         } else {
             Vec::new()
         };
+        let interned_palette = ShiftCell::intern_style_palette(wb, &self.style_palette);
         for c in &self.cells {
             let prev_cell = if collect_deltas {
                 wb.sheets[c.sheet]
@@ -1731,8 +1798,8 @@ impl TablePatch {
                     sh.apply_collab_cell(c.row, c.col, target_cell.clone());
                 }
             }
-            if c.changes_style() {
-                c.apply_style(wb, forward);
+            if c.changes_style_with_palette(&self.style_palette) {
+                c.apply_style_with_palette(wb, forward, &self.style_palette, Some(&interned_palette));
             }
             if collect_deltas {
                 let after_sid = wb.sheets[c.sheet].style_of(c.row, c.col);

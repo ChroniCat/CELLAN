@@ -28,6 +28,14 @@ pub struct Picture {
     pub crop: [f32; 4],
 }
 
+impl Picture {
+    /// Cached SHA-256 digest of in-memory `data` (`None` for lazy disk-backed pictures).
+    #[inline]
+    pub fn media_digest(&self) -> Option<MediaDigest> {
+        self.data.as_ref().map(MediaDigest::of_arc)
+    }
+}
+
 impl Default for Picture {
     fn default() -> Self {
         Self {
@@ -331,6 +339,50 @@ impl MediaDigest {
             byte_len: bytes.len() as u64,
         }
     }
+
+    /// Compute or return the cached SHA-256 digest of an immutable `Arc<Vec<u8>>`.
+    ///
+    /// Keyed by `(Arc::as_ptr, Weak)` so each unique in-memory image allocation is hashed at most
+    /// once across repeated overlay captures, host media registrations, and joiner checks without
+    /// ABA pointer-reuse risk or unbounded memory growth.
+    pub fn of_arc(bytes: &std::sync::Arc<Vec<u8>>) -> Self {
+        use std::sync::{Arc, OnceLock, RwLock, Weak};
+
+        const PRUNE_THRESHOLD: usize = 512;
+        const MAX_ENTRIES: usize = 4_096;
+
+        static CACHE: OnceLock<RwLock<HashMap<usize, (Weak<Vec<u8>>, MediaDigest)>>> =
+            OnceLock::new();
+        let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        let ptr = Arc::as_ptr(bytes) as usize;
+        let len = bytes.len() as u64;
+
+        if let Ok(guard) = cache.read()
+            && let Some((weak, digest)) = guard.get(&ptr)
+            && weak.strong_count() > 0
+            && weak.as_ptr() as usize == ptr
+            && digest.byte_len == len
+        {
+            return *digest;
+        }
+
+        let digest = Self::of_bytes(bytes.as_slice());
+        if let Ok(mut guard) = cache.write() {
+            if guard.len() >= PRUNE_THRESHOLD {
+                guard.retain(|_, (w, _)| w.strong_count() > 0);
+                if guard.len() >= MAX_ENTRIES {
+                    // Evict an arbitrary half of entries if live distinct blobs exceed cap.
+                    let drop_n = guard.len() / 2;
+                    let victims: Vec<usize> = guard.keys().take(drop_n).copied().collect();
+                    for k in victims {
+                        guard.remove(&k);
+                    }
+                }
+            }
+            guard.insert(ptr, (Arc::downgrade(bytes), digest));
+        }
+        digest
+    }
 }
 
 /// Validate that a ZIP media part name is bounded, relative, and free of path traversal or control bytes.
@@ -614,5 +666,21 @@ mod tests {
             loaded_enc.read_picture_bytes(&loaded_enc.sheets[0].pictures[0]),
             Some(sample_png)
         );
+    }
+
+    #[test]
+    fn media_digest_of_arc_caches_by_allocation_and_matches_bytes() {
+        let payload = std::sync::Arc::new(vec![0x42u8; 4096]);
+        let d1 = MediaDigest::of_arc(&payload);
+        let d2 = MediaDigest::of_arc(&payload);
+        assert_eq!(d1, d2);
+        assert_eq!(d1, MediaDigest::of_bytes(&payload));
+        let pic = Picture {
+            data: Some(std::sync::Arc::clone(&payload)),
+            ..Picture::default()
+        };
+        assert_eq!(pic.media_digest(), Some(d1));
+        let other = std::sync::Arc::new(vec![0x99u8; 4096]);
+        assert_ne!(MediaDigest::of_arc(&other), d1);
     }
 }

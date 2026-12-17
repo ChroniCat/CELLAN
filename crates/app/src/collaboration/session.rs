@@ -2795,26 +2795,117 @@ impl SheetApp {
         if self.editing.is_some() && !self.finish_pending_edit() {
             return;
         }
-        let prev_has_open_workbook = self.workspace.has_open_workbook;
-        let started_from_home = self.workspace.show_start || !self.workspace.has_open_workbook;
         let is_invite_link =
             invite_secret.is_some() || raw_input.to_ascii_lowercase().contains("cellan://");
-        let matching_lock = if force_new_tab {
-            None
-        } else {
-            self.wb
-                .path
-                .as_ref()
-                .filter(|_| !is_invite_link)
-                .and_then(|p| session_lock::read(p).map(|info| (p, info)))
-                .filter(|(p, info)| {
-                    info.matches_addr(&addr)
-                        && (session_lock::is_fresh(info)
-                            || session_lock::probe_host_for_file(p, info)
-                                == session_lock::HostLiveness::Reachable)
-                })
-                .map(|(_, info)| info)
+        // Offload SMB lock file read + up to 1.2s TCP liveness probe off the UI thread whenever
+        // a GUI context is bound so clicking Join on a file-backed workbook never stalls rendering.
+        // Headless callers without a repaint context complete synchronously.
+        if !force_new_tab
+            && !is_invite_link
+            && let Some(probe_path) = self.wb.path.clone()
+        {
+            if let Some(wake_ctx) = self.async_host_start_wake_ctx() {
+                let doc_uid = self.doc_uid;
+                let addr_bg = addr.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name("cellan-join-probe".into())
+                    .spawn(move || {
+                        let matching_lock = session_lock::read(&probe_path).filter(|info| {
+                            info.matches_addr(&addr_bg)
+                                && (session_lock::is_fresh(info)
+                                    || session_lock::probe_host_for_file(&probe_path, info)
+                                        == session_lock::HostLiveness::Reachable)
+                        });
+                        let _ = tx.send(matching_lock);
+                        wake_ctx.request_repaint();
+                    })
+                    .ok();
+                pending_join_probes()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        doc_uid,
+                        PendingJoinProbe {
+                            addr: addr.clone(),
+                            invite_secret,
+                            is_invite_link,
+                            protect_unrelated_workbook,
+                            force_new_tab,
+                            expected_path: self.wb.path.clone(),
+                            rx,
+                        },
+                    );
+                self.status = format!("正在检查共享状态并连接 {addr} …");
+                return;
+            }
+            let matching_lock = session_lock::read(&probe_path).filter(|info| {
+                info.matches_addr(&addr)
+                    && (session_lock::is_fresh(info)
+                        || session_lock::probe_host_for_file(&probe_path, info)
+                            == session_lock::HostLiveness::Reachable)
+            });
+            self.finish_join_shared_with_lock(
+                addr,
+                invite_secret,
+                is_invite_link,
+                protect_unrelated_workbook,
+                force_new_tab,
+                matching_lock,
+            );
+            return;
+        }
+        self.finish_join_shared_with_lock(
+            addr,
+            invite_secret,
+            is_invite_link,
+            protect_unrelated_workbook,
+            force_new_tab,
+            None,
+        );
+    }
+
+    pub(crate) fn poll_pending_join_probe(&mut self) {
+        let ready = {
+            let mut map = pending_join_probes()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(probe) = map.get(&self.doc_uid) else {
+                return;
+            };
+            match probe.rx.try_recv() {
+                Ok(lock_opt) => map.remove(&self.doc_uid).map(|p| (p, lock_opt)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    map.remove(&self.doc_uid).map(|p| (p, None))
+                }
+            }
         };
+        let Some((probe, matching_lock)) = ready else {
+            return;
+        };
+        let valid_lock = matching_lock.filter(|_| self.wb.path == probe.expected_path);
+        self.finish_join_shared_with_lock(
+            probe.addr,
+            probe.invite_secret,
+            probe.is_invite_link,
+            probe.protect_unrelated_workbook,
+            probe.force_new_tab,
+            valid_lock,
+        );
+    }
+
+    fn finish_join_shared_with_lock(
+        &mut self,
+        addr: String,
+        invite_secret: Option<String>,
+        is_invite_link: bool,
+        protect_unrelated_workbook: bool,
+        force_new_tab: bool,
+        matching_lock: Option<session_lock::LockInfo>,
+    ) {
+        let prev_has_open_workbook = self.workspace.has_open_workbook;
+        let started_from_home = self.workspace.show_start || !self.workspace.has_open_workbook;
         if let Some(reason) = matching_lock
             .as_ref()
             .and_then(|info| info.negotiate_protocol())
@@ -2993,6 +3084,23 @@ impl SheetApp {
             }
         }
     }
+}
+
+struct PendingJoinProbe {
+    addr: String,
+    invite_secret: Option<String>,
+    is_invite_link: bool,
+    protect_unrelated_workbook: bool,
+    force_new_tab: bool,
+    expected_path: Option<PathBuf>,
+    rx: std::sync::mpsc::Receiver<Option<session_lock::LockInfo>>,
+}
+
+fn pending_join_probes() -> &'static std::sync::Mutex<std::collections::HashMap<u64, PendingJoinProbe>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, PendingJoinProbe>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 #[cfg(test)]

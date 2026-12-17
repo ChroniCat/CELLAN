@@ -337,8 +337,7 @@ impl SheetApp {
                             net.set_shift_seq(seq);
                         }
                     }
-                    self.doc.collab.shift_intro.synced_pivots_digest =
-                        Some(sheetcore::pivot_sync::pivots_digest(&self.wb));
+                    self.doc.collab.shift_intro.synced_pivots_digest = Some(post_digest);
                 }
                 Err(reason) => {
                     eprintln!("[pivot_sync] host commit failed: {reason}");

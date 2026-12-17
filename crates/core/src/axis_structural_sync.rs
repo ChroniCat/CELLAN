@@ -643,6 +643,10 @@ pub struct PortableStructuralUndoDelta {
     pub row_styles: Vec<(u32, Option<u16>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub col_styles: Vec<(u32, Option<u16>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_style_spans: Vec<(u32, u32, Option<u16>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub col_style_spans: Vec<(u32, u32, Option<u16>)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_rows: Option<Vec<(u32, u32)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -909,8 +913,10 @@ impl PortableStructuralUndoDelta {
                         },
                         None => None,
                     };
-                    for k in lo..=hi {
-                        out.row_styles.push((k, idx));
+                    if lo == hi {
+                        out.row_styles.push((lo, idx));
+                    } else {
+                        out.row_style_spans.push((lo, hi, idx));
                     }
                     std::ops::ControlFlow::Continue(())
                 });
@@ -932,8 +938,10 @@ impl PortableStructuralUndoDelta {
                         },
                         None => None,
                     };
-                    for k in lo..=hi {
-                        out.col_styles.push((k, idx));
+                    if lo == hi {
+                        out.col_styles.push((lo, idx));
+                    } else {
+                        out.col_style_spans.push((lo, hi, idx));
                     }
                     std::ops::ControlFlow::Continue(())
                 });
@@ -1100,6 +1108,8 @@ impl PortableStructuralUndoDelta {
             || self.declared_dynamic.len() > MAX_STRUCTURAL_UNDO_CELLS
             || self.row_styles.len() > MAX_STRUCTURAL_UNDO_CELLS
             || self.col_styles.len() > MAX_COLS as usize
+            || self.row_style_spans.len() > MAX_STRUCTURAL_UNDO_CELLS
+            || self.col_style_spans.len() > MAX_COLS as usize
             || self.merge_deltas.len() > 65_536
             || self.cf.len() > sheet_count
             || self.dv.len() > sheet_count
@@ -1193,6 +1203,12 @@ impl PortableStructuralUndoDelta {
                 .col_styles
                 .iter()
                 .all(|&(c, idx)| c < MAX_COLS && idx.is_none_or(|i| (i as usize) < palette_len))
+            || !self.row_style_spans.iter().all(|&(lo, hi, idx)| {
+                lo <= hi && hi < MAX_ROWS && idx.is_none_or(|i| (i as usize) < palette_len)
+            })
+            || !self.col_style_spans.iter().all(|&(lo, hi, idx)| {
+                lo <= hi && hi < MAX_COLS && idx.is_none_or(|i| (i as usize) < palette_len)
+            })
         {
             return false;
         }
@@ -1551,7 +1567,7 @@ impl PortableStructuralUndoDelta {
             if apply_axis_span_diffs(&mut sh.cols, &self.col_sizes) {
                 sh.layout_dirty = true;
             }
-            if !self.row_styles.is_empty() {
+            if !self.row_styles.is_empty() || !self.row_style_spans.is_empty() {
                 for &(r, idx) in &self.row_styles {
                     match idx.and_then(|i| palette_ids.get(i as usize).copied()) {
                         Some(sid) => {
@@ -1562,10 +1578,20 @@ impl PortableStructuralUndoDelta {
                         }
                     }
                 }
+                for &(lo, hi, idx) in &self.row_style_spans {
+                    match idx.and_then(|i| palette_ids.get(i as usize).copied()) {
+                        Some(sid) => {
+                            sh.row_styles.set_range(lo, hi, sid);
+                        }
+                        None => {
+                            sh.row_styles.clear_range(lo, hi);
+                        }
+                    }
+                }
                 sh.row_styles_dirty = true;
                 sh.styles_dirty = true;
             }
-            if !self.col_styles.is_empty() {
+            if !self.col_styles.is_empty() || !self.col_style_spans.is_empty() {
                 for &(c, idx) in &self.col_styles {
                     match idx.and_then(|i| palette_ids.get(i as usize).copied()) {
                         Some(sid) => {
@@ -1573,6 +1599,16 @@ impl PortableStructuralUndoDelta {
                         }
                         None => {
                             sh.col_styles.remove(&c);
+                        }
+                    }
+                }
+                for &(lo, hi, idx) in &self.col_style_spans {
+                    match idx.and_then(|i| palette_ids.get(i as usize).copied()) {
+                        Some(sid) => {
+                            sh.col_styles.set_range(lo, hi, sid);
+                        }
+                        None => {
+                            sh.col_styles.clear_range(lo, hi);
                         }
                     }
                 }
@@ -1786,10 +1822,14 @@ impl PortableStructuralUndoDelta {
         &self,
         palette: &[(CellStyle, StyleExtras)],
     ) -> Option<AxisStylePatch> {
-        if self.row_styles.is_empty() && self.col_styles.is_empty() {
+        if self.row_styles.is_empty()
+            && self.col_styles.is_empty()
+            && self.row_style_spans.is_empty()
+            && self.col_style_spans.is_empty()
+        {
             return None;
         }
-        let rows = self
+        let mut rows: Vec<(u32, Option<CellStyle>)> = self
             .row_styles
             .iter()
             .map(|&(r, idx)| {
@@ -1799,7 +1839,13 @@ impl PortableStructuralUndoDelta {
                 )
             })
             .collect();
-        let cols = self
+        for &(lo, hi, idx) in &self.row_style_spans {
+            let st = idx.and_then(|i| palette.get(i as usize).map(|(s, _)| s.clone()));
+            for r in lo..=hi {
+                rows.push((r, st.clone()));
+            }
+        }
+        let mut cols: Vec<(u32, Option<CellStyle>)> = self
             .col_styles
             .iter()
             .map(|&(c, idx)| {
@@ -1809,7 +1855,58 @@ impl PortableStructuralUndoDelta {
                 )
             })
             .collect();
+        for &(lo, hi, idx) in &self.col_style_spans {
+            let st = idx.and_then(|i| palette.get(i as usize).map(|(s, _)| s.clone()));
+            for c in lo..=hi {
+                cols.push((c, st.clone()));
+            }
+        }
         Some(AxisStylePatch { rows, cols })
+    }
+
+    fn undo_axis_style_span_changes(
+        &self,
+        palette: &[(CellStyle, StyleExtras)],
+    ) -> Option<crate::sync::AxisStyleSpanPatch> {
+        if self.row_styles.is_empty()
+            && self.col_styles.is_empty()
+            && self.row_style_spans.is_empty()
+            && self.col_style_spans.is_empty()
+        {
+            return None;
+        }
+        let mut out_palette: Vec<CellStyle> = Vec::new();
+        let mut idx_map: Vec<Option<u16>> = vec![None; palette.len()];
+        let mut map_idx = |raw: Option<u16>| -> Option<u16> {
+            let i = raw? as usize;
+            let (st, _) = palette.get(i)?;
+            if let Some(mapped) = idx_map[i] {
+                return Some(mapped);
+            }
+            let next = u16::try_from(out_palette.len()).ok()?;
+            out_palette.push(st.clone());
+            idx_map[i] = Some(next);
+            Some(next)
+        };
+        let mut rows = Vec::with_capacity(self.row_styles.len() + self.row_style_spans.len());
+        for &(r, idx) in &self.row_styles {
+            rows.push((r, r, map_idx(idx)));
+        }
+        for &(lo, hi, idx) in &self.row_style_spans {
+            rows.push((lo, hi, map_idx(idx)));
+        }
+        let mut cols = Vec::with_capacity(self.col_styles.len() + self.col_style_spans.len());
+        for &(c, idx) in &self.col_styles {
+            cols.push((c, c, map_idx(idx)));
+        }
+        for &(lo, hi, idx) in &self.col_style_spans {
+            cols.push((lo, hi, map_idx(idx)));
+        }
+        Some(crate::sync::AxisStyleSpanPatch {
+            palette: out_palette,
+            rows,
+            cols,
+        })
     }
 }
 
@@ -3603,6 +3700,17 @@ impl AxisStructuralPatch {
         }
     }
 
+    pub fn axis_style_span_changes(
+        &self,
+        forward: bool,
+    ) -> Option<crate::sync::AxisStyleSpanPatch> {
+        if forward {
+            None
+        } else {
+            self.undo.undo_axis_style_span_changes(&self.style_palette)
+        }
+    }
+
     pub fn merge_changes(&self, forward: bool) -> Vec<(usize, u32, u32, u32, u32, bool)> {
         if forward {
             Vec::new()
@@ -4611,6 +4719,17 @@ impl SubtotalPatch {
             None
         } else {
             self.undo.undo_axis_style_changes(&self.style_palette)
+        }
+    }
+
+    pub fn axis_style_span_changes(
+        &self,
+        forward: bool,
+    ) -> Option<crate::sync::AxisStyleSpanPatch> {
+        if forward {
+            None
+        } else {
+            self.undo.undo_axis_style_span_changes(&self.style_palette)
         }
     }
 
@@ -6226,5 +6345,30 @@ mod tests {
         assert_sheets_bit_equal(&wb_dup_fast, &wb_dup_ref, "duplicate-fallback");
         assert!(wb_dup_fast.sheets[0].get(5, 0).is_none());
         assert_eq!(wb_dup_fast.sheets[0].explicit_style_of(5, 0), Some(italic_sid));
+    }
+
+    #[test]
+    fn ctrl_a_row_style_spans_stay_compressed_in_structural_undo_delta() {
+        let mut wb = Workbook::new_blank();
+        let mut bold = CellStyle::default();
+        bold.bold = true;
+        let bold_sid = wb.styles.intern(bold);
+        wb.sheets[0].set_row_styles_ranges([(0, 120_000, bold_sid)]);
+        let op = Structural::DeleteRows { at: 10, n: 50_000 };
+        let patch = AxisStructuralPatch::prepare(&wb, 0, op).expect("prepare 50k delete over 120k span");
+        assert!(patch.wire_valid());
+        assert!(
+            patch.undo.row_styles.is_empty(),
+            "span-compressed row styles must NOT expand into per-row entries"
+        );
+        assert!(
+            !patch.undo.row_style_spans.is_empty() && patch.undo.row_style_spans.len() <= 4,
+            "expected compact row_style_spans, got {}",
+            patch.undo.row_style_spans.len()
+        );
+        let mut replica = wb.clone();
+        assert!(patch.apply(&mut replica, true));
+        assert!(patch.apply(&mut replica, false));
+        assert_eq!(replica.sheets[0].row_styles, wb.sheets[0].row_styles);
     }
 }

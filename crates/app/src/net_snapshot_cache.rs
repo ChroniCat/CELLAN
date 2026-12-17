@@ -85,6 +85,8 @@ pub(crate) enum SnapshotKind {
     Cells,
     Styles,
     Merges,
+    AxisStyles,
+    AxisStylesLegacy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1144,6 +1146,42 @@ pub(crate) fn build_snapshot_merges_iter<I>(
             };
             if let Ok(line) = serde_json::to_string(&msg) {
                 emit(sheetcore::wire::prepare_payload(&line, true));
+            }
+        }
+    }
+}
+
+/// Build span-compressed (`Msg::AxisStyleSpanSnapshot`, Gen 9+) or chunked legacy
+/// (`Msg::AxisStyleSnapshot`, Gen 8) axis-style snapshot frames for caching in `HostSnapshotCache`.
+pub(crate) fn build_snapshot_axis_styles_chunks(
+    sheets: &[(usize, sheetcore::sync::AxisStyleSpanPatch)],
+    profile: SnapshotProfile,
+    use_span_wire: bool,
+    emit: &mut dyn FnMut(Arc<PreparedPayload>),
+) {
+    const LEGACY_AXIS_STYLE_CHUNK_ENTRIES: usize = 2_048;
+    let codec = profile.compression();
+    for (sheet, span_patch) in sheets {
+        if span_patch.is_empty() {
+            continue;
+        }
+        if use_span_wire {
+            let msg = Msg::AxisStyleSpanSnapshot {
+                sheet: *sheet,
+                patch: span_patch.clone(),
+            };
+            if let Ok(line) = serde_json::to_string(&msg) {
+                emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
+            }
+        } else {
+            for legacy_chunk in span_patch.to_legacy_chunks(LEGACY_AXIS_STYLE_CHUNK_ENTRIES) {
+                let msg = Msg::AxisStyleSnapshot {
+                    sheet: *sheet,
+                    patch: legacy_chunk,
+                };
+                if let Ok(line) = serde_json::to_string(&msg) {
+                    emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
+                }
             }
         }
     }

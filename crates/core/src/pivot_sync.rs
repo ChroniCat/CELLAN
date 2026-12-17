@@ -699,19 +699,22 @@ impl PortableChartSeries {
         let to_opt = |v: &[f64]| -> Vec<Option<f64>> {
             v.iter().map(|&n| n.is_finite().then_some(n)).collect()
         };
+        let keep_cats = s.cat_ref.is_empty();
+        let keep_vals = s.val_ref.is_empty();
+        let keep_sizes = s.size_ref.is_empty();
         Self {
             name: s.name.clone(),
-            cats: s.cats.clone(),
-            vals: to_opt(&s.vals),
+            cats: if keep_cats { s.cats.clone() } else { Vec::new() },
+            vals: if keep_vals { to_opt(&s.vals) } else { Vec::new() },
             name_ref: s.name_ref.clone(),
             cat_ref: s.cat_ref.clone(),
             val_ref: s.val_ref.clone(),
             color: s.color,
-            xv: to_opt(&s.xv),
+            xv: if keep_cats { to_opt(&s.xv) } else { Vec::new() },
             kind: s.kind,
             secondary: s.secondary,
             size_ref: s.size_ref.clone(),
-            sizes: to_opt(&s.sizes),
+            sizes: if keep_sizes { to_opt(&s.sizes) } else { Vec::new() },
             smooth: s.smooth,
             stepped: s.stepped,
             marker: s.marker,
@@ -1977,6 +1980,7 @@ impl PivotSyncPatch {
         }
 
         // 8. Apply linked PivotChart updates.
+        let mut linked_chart_targets: Vec<(usize, usize)> = Vec::new();
         for patch in &self.linked_charts {
             if let Some(sh) = wb.sheets.get_mut(patch.sheet) {
                 if let Some(target_idx) = patch.target_index(sh, &self.linked_charts)
@@ -1991,6 +1995,21 @@ impl PivotSyncPatch {
                         .collect();
                     ch.content_dirty = true;
                     sh.charts_dirty = true;
+                    linked_chart_targets.push((patch.sheet, target_idx));
+                }
+            }
+        }
+        for (si, ci) in linked_chart_targets {
+            if let Some(mut ch) = wb.sheets.get_mut(si).and_then(|sh| sh.charts.get(ci).cloned()) {
+                crate::charts::refresh_chart_from_sheets(
+                    &mut ch,
+                    &wb.sheets,
+                    si,
+                    Some(&wb.styles),
+                    wb.date_system,
+                );
+                if let Some(slot) = wb.sheets.get_mut(si).and_then(|sh| sh.charts.get_mut(ci)) {
+                    *slot = ch;
                 }
             }
         }

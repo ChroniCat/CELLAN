@@ -585,7 +585,13 @@ pub(super) fn workbook_overlay_hash(
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
-    if wb.names.len() > MAX_FP_COLLECTION_ENTRIES {
+    if wb.names.len() > MAX_FP_COLLECTION_ENTRIES
+        || wb.biff8_row_ops.len() > MAX_FP_COLLECTION_ENTRIES
+        || wb.links.len() > MAX_FP_COLLECTION_ENTRIES
+        || wb.sources.len() > MAX_FP_COLLECTION_ENTRIES
+        || wb.cell_images.len() > MAX_FP_COLLECTION_ENTRIES
+        || wb.cell_image_catalog.len() > MAX_FP_COLLECTION_ENTRIES
+    {
         return None;
     }
 
@@ -621,8 +627,18 @@ pub(super) fn workbook_overlay_hash(
     wb.names.hash(&mut h);
     wb.links_removed.hash(&mut h);
     wb.links.len().hash(&mut h);
-    if !wb.links.is_empty() {
-        hash_debug(&mut h, &wb.links);
+    for link in &wb.links {
+        link.index.hash(&mut h);
+        link.part.hash(&mut h);
+        link.target.hash(&mut h);
+        link.abs.hash(&mut h);
+        link.sheets.hash(&mut h);
+        link.defined_names.hash(&mut h);
+        link.refreshed.hash(&mut h);
+        // ExternalCache is CoW Arc<BTreeMap<...>>: hash Arc pointer + len in O(1) instead
+        // of formatting 100k+ cached external cells via Debug::fmt.
+        (Arc::as_ptr(&link.cache.0) as usize).hash(&mut h);
+        link.cache.0.len().hash(&mut h);
     }
     wb.sources.len().hash(&mut h);
     if !wb.sources.is_empty() {
@@ -659,8 +675,8 @@ pub(super) fn workbook_overlay_hash(
     let mut any_lazy_picture = false;
     wb.sheets.len().hash(&mut h);
     for sh in &wb.sheets {
-        if sh.row_styles.len() > MAX_FP_COLLECTION_ENTRIES
-            || sh.col_styles.len() > MAX_FP_COLLECTION_ENTRIES
+        if sh.row_styles.span_count() > MAX_FP_COLLECTION_ENTRIES
+            || sh.col_styles.span_count() > MAX_FP_COLLECTION_ENTRIES
             || sh.notes.len() > MAX_FP_COLLECTION_ENTRIES
             || sh.threads.len() > MAX_FP_COLLECTION_ENTRIES
             || sh.rich.len() > MAX_FP_COLLECTION_ENTRIES
@@ -672,6 +688,15 @@ pub(super) fn workbook_overlay_hash(
             || sh.spilled.len() > MAX_FP_COLLECTION_ENTRIES
             || sh.dynamic_formula_declarations().len() > MAX_FP_COLLECTION_ENTRIES
             || sh.spill_shapes.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.cf.blocks.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.dv.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.tables.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.sparklines.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.scenarios.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.protected_ranges.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.charts.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.textboxes.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.pictures.len() > MAX_FP_COLLECTION_ENTRIES
         {
             return None;
         }
@@ -889,6 +914,10 @@ pub(super) fn workbook_overlay_hash(
         }
         sh.filter.is_some().hash(&mut h);
         if let Some(f) = &sh.filter {
+            let allows_entries: usize = f.allows.values().map(std::collections::HashSet::len).sum();
+            if allows_entries > MAX_FP_COLLECTION_ENTRIES {
+                return None;
+            }
             hash_debug(&mut h, f);
         }
         sh.sparklines.len().hash(&mut h);
@@ -917,17 +946,39 @@ pub(super) fn workbook_overlay_hash(
             hash_debug(&mut h, &sh.page);
         }
 
-        // Canvas objects: charts via O(1)/bounded `content_hash()` + PortableChart refs/anchor
-        // (never calls `Debug::fmt` on chart series value arrays), textboxes, pictures.
+        // Canvas objects: hash chart metadata + refs (and inline literal points ONLY when
+        // the corresponding `*_ref` is empty, already bounded <= MAX_FP_COLLECTION_ENTRIES),
+        // avoiding full `Chart::content_hash()` scans over 100k ref-backed series points.
         sh.charts.len().hash(&mut h);
         for ch in &sh.charts {
-            ch.content_hash().hash(&mut h);
-            ch.anchor.hash(&mut h);
+            ch.rotation.hash(&mut h);
             ch.picture_depth.hash(&mut h);
+            std::mem::discriminant(&ch.kind).hash(&mut h);
+            ch.title.hash(&mut h);
+            ch.legend.hash(&mut h);
+            ch.anchor.hash(&mut h);
+            ch.legend_pos.hash(&mut h);
             ch.part.hash(&mut h);
             ch.drawing.hash(&mut h);
+            ch.show_labels.hash(&mut h);
+            hash_debug(&mut h, &ch.label_opts);
+            ch.radar_style.hash(&mut h);
+            ch.axis_x.hash(&mut h);
+            ch.axis_y.hash(&mut h);
+            ch.y_fmt.hash(&mut h);
+            ch.y_min.map(f64::to_bits).hash(&mut h);
+            ch.y_max.map(f64::to_bits).hash(&mut h);
+            ch.subtitle.hash(&mut h);
             ch.source_range.hash(&mut h);
             ch.pivot_source.hash(&mut h);
+            hash_debug(&mut h, &ch.style);
+            hash_debug(&mut h, &ch.x_axis);
+            hash_debug(&mut h, &ch.y_axis);
+            hash_debug(&mut h, &ch.y2_axis);
+            hash_debug(&mut h, &ch.ref_lines);
+            hash_debug(&mut h, &ch.analytics);
+            ch.is_chartex.hash(&mut h);
+            ch.series.len().hash(&mut h);
             for s in &ch.series {
                 if (s.val_ref.is_empty() && s.vals.len() > MAX_FP_COLLECTION_ENTRIES)
                     || (s.cat_ref.is_empty()
@@ -937,10 +988,42 @@ pub(super) fn workbook_overlay_hash(
                 {
                     return None;
                 }
+                s.name.hash(&mut h);
                 s.name_ref.hash(&mut h);
                 s.cat_ref.hash(&mut h);
                 s.val_ref.hash(&mut h);
                 s.size_ref.hash(&mut h);
+                if s.cat_ref.is_empty() {
+                    s.cats.hash(&mut h);
+                    s.xv.len().hash(&mut h);
+                    for &v in &s.xv {
+                        v.to_bits().hash(&mut h);
+                    }
+                }
+                if s.val_ref.is_empty() {
+                    s.vals.len().hash(&mut h);
+                    for &v in &s.vals {
+                        v.to_bits().hash(&mut h);
+                    }
+                }
+                if s.size_ref.is_empty() {
+                    s.sizes.len().hash(&mut h);
+                    for &v in &s.sizes {
+                        v.to_bits().hash(&mut h);
+                    }
+                }
+                s.color.hash(&mut h);
+                s.kind.map(|k| std::mem::discriminant(&k)).hash(&mut h);
+                s.secondary.hash(&mut h);
+                s.smooth.hash(&mut h);
+                s.stepped.hash(&mut h);
+                hash_debug(&mut h, &s.marker);
+                s.line_width.to_bits().hash(&mut h);
+                hash_debug(&mut h, &s.dash);
+                s.hidden.hash(&mut h);
+                hash_debug(&mut h, &s.trendlines);
+                hash_debug(&mut h, &s.error_bars);
+                s.point_colors.hash(&mut h);
                 s.raw_dpts.hash(&mut h);
                 s.raw_dlbls.hash(&mut h);
                 s.raw_dlbls_ext.hash(&mut h);
@@ -983,6 +1066,111 @@ pub(super) fn workbook_overlay_hash(
     }
 
     Some(h.finish())
+}
+
+/// O(sheets) scalar-only stamp (~20 ns/sheet, zero Debug::fmt, zero pivots_digest, zero
+/// chart/filter/link traversal) gating `sync_app_overlay_state` on idle/hover/scroll/paint frames.
+fn workbook_fast_sync_stamp(
+    wb: &sheetcore::Workbook,
+    doc_gen: u64,
+    wb_epoch: u64,
+    manual_calc: bool,
+) -> (u64, u64, bool, u64) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut h = DefaultHasher::new();
+    wb.dirty.hash(&mut h);
+    wb.calc_manual.hash(&mut h);
+    (wb.date_system as u8).hash(&mut h);
+    wb.compatibility_version.hash(&mut h);
+    wb.precision_as_displayed.hash(&mut h);
+    wb.calc_iterate.hash(&mut h);
+    wb.calc_max_iterations.hash(&mut h);
+    wb.calc_max_change.to_bits().hash(&mut h);
+    wb.coord_epoch().hash(&mut h);
+    wb.styles.len().hash(&mut h);
+    wb.names.len().hash(&mut h);
+    wb.names_dirty.hash(&mut h);
+    wb.links.len().hash(&mut h);
+    wb.links_removed.hash(&mut h);
+    wb.sources.len().hash(&mut h);
+    wb.pivots.len().hash(&mut h);
+    wb.pivots_removed_parts.len().hash(&mut h);
+    wb.pivot_calc_fields.len().hash(&mut h);
+    wb.pivot_shifts.len().hash(&mut h);
+    wb.cell_images.len().hash(&mut h);
+    wb.cell_image_catalog.len().hash(&mut h);
+    wb.biff8_row_ops.len().hash(&mut h);
+    wb.protection_dirty.hash(&mut h);
+    wb.protection.is_some().hash(&mut h);
+    wb.file_sharing.is_some().hash(&mut h);
+    wb.sheets.len().hash(&mut h);
+    for sh in &wb.sheets {
+        sh.identity.hash(&mut h);
+        sh.display_style_revision().hash(&mut h);
+        sh.coordinate_revision().hash(&mut h);
+        sh.formula_revision().hash(&mut h);
+        sh.merges.revision().hash(&mut h);
+        sh.merges.len().hash(&mut h);
+        sh.rows.revision().hash(&mut h);
+        sh.cols.revision().hash(&mut h);
+        sh.hidden_rows.revision().hash(&mut h);
+        sh.hidden_rows_user.revision().hash(&mut h);
+        sh.hidden_cols.revision().hash(&mut h);
+        sh.styles.len().hash(&mut h);
+        sh.row_styles.span_count().hash(&mut h);
+        sh.col_styles.span_count().hash(&mut h);
+        sh.charts.len().hash(&mut h);
+        sh.deleted_charts.len().hash(&mut h);
+        sh.cf.blocks.len().hash(&mut h);
+        sh.dv.len().hash(&mut h);
+        sh.tables.len().hash(&mut h);
+        sh.filter.is_some().hash(&mut h);
+        sh.pictures.len().hash(&mut h);
+        sh.textboxes.len().hash(&mut h);
+        sh.notes.len().hash(&mut h);
+        sh.threads.len().hash(&mut h);
+        sh.rich.len().hash(&mut h);
+        sh.hyperlinks.len().hash(&mut h);
+        sh.ignored_errors.len().hash(&mut h);
+        sh.row_levels.len().hash(&mut h);
+        sh.col_levels.len().hash(&mut h);
+        sh.arrays.len().hash(&mut h);
+        sh.spilled.len().hash(&mut h);
+        sh.dynamic_formula_declarations().len().hash(&mut h);
+        sh.spill_shapes.len().hash(&mut h);
+        let dirty_bits: u32 = (u32::from(sh.styles_dirty))
+            | (u32::from(sh.row_styles_dirty) << 1)
+            | (u32::from(sh.col_styles_dirty) << 2)
+            | (u32::from(sh.merges_dirty) << 3)
+            | (u32::from(sh.cf_dirty) << 4)
+            | (u32::from(sh.dv_dirty) << 5)
+            | (u32::from(sh.notes_dirty) << 6)
+            | (u32::from(sh.threads_dirty) << 7)
+            | (u32::from(sh.rich_dirty) << 8)
+            | (u32::from(sh.hyperlinks_dirty) << 9)
+            | (u32::from(sh.ignored_errors_dirty) << 10)
+            | (u32::from(sh.freeze_dirty) << 11)
+            | (u32::from(sh.filter_dirty) << 12)
+            | (u32::from(sh.layout_dirty) << 13)
+            | (u32::from(sh.scenarios_dirty) << 14)
+            | (u32::from(sh.outline_pr_dirty) << 15)
+            | (u32::from(sh.page_dirty) << 16)
+            | (u32::from(sh.charts_dirty) << 17)
+            | (u32::from(sh.tab_color_dirty) << 18)
+            | (u32::from(sh.tables_dirty) << 19)
+            | (u32::from(sh.protect_dirty) << 20)
+            | (u32::from(sh.protected_ranges_dirty) << 21)
+            | (u32::from(sh.sparklines_dirty) << 22)
+            | (u32::from(sh.pictures_dirty) << 23)
+            | (u32::from(sh.textboxes_dirty) << 24)
+            | (u32::from(sh.foreign_anchors_dirty) << 25)
+            | (u32::from(sh.hidden_dirty) << 26)
+            | (u32::from(sh.view_dirty) << 27);
+        dirty_bits.hash(&mut h);
+    }
+    (doc_gen, wb_epoch, manual_calc, h.finish())
 }
 
 pub(super) fn workbook_overlay_fingerprint(
@@ -1033,12 +1221,17 @@ pub(super) struct CellShiftHost {
     pub(super) app_overlay_uncacheable: AtomicBool,
     pub(super) app_overlay_rev: AtomicU64,
     pub(super) app_overlay_fp: Mutex<Option<AppOverlayFingerprint>>,
+    pub(super) app_overlay_sync_stamp: Mutex<Option<(u64, u64, bool, u64)>>,
     #[cfg(test)]
     pub(super) overlay_capture_requests: AtomicU64,
     #[cfg(test)]
     pub(super) overlay_cache_hits: AtomicU64,
     #[cfg(test)]
     pub(super) overlay_coalesced_waits: AtomicU64,
+    #[cfg(test)]
+    pub(super) overlay_hash_runs: AtomicU64,
+    #[cfg(test)]
+    pub(super) bg_pivot_sync_json_serializations: Arc<AtomicU64>,
 }
 
 pub(crate) fn cell_shift_ops(
@@ -1308,7 +1501,7 @@ fn phase_wire_str(phase: CellShiftPhase) -> &'static str {
 }
 
 /// Encode `Msg::RoomTxRequest` JSON directly in one pass while enforcing `patch_len <= limit`.
-fn encode_room_tx_request_line_bounded(
+pub(super) fn encode_room_tx_request_line_bounded(
     site: u32,
     id: u64,
     phase: CellShiftPhase,
@@ -1356,7 +1549,7 @@ pub(super) fn encode_room_tx_committed_line(
 }
 
 /// Encode `Msg::CellShiftRequest` JSON directly in one pass while enforcing `patch_len <= limit`.
-fn encode_cell_shift_request_line_bounded(
+pub(super) fn encode_cell_shift_request_line_bounded(
     site: u32,
     id: u64,
     phase: CellShiftPhase,
@@ -1404,7 +1597,7 @@ pub(super) fn encode_cell_shift_committed_line(
 }
 
 /// Encode `Msg::PivotSyncRequest` JSON directly in one pass while enforcing `patch_len <= limit`.
-fn encode_pivot_sync_request_line_bounded(
+pub(super) fn encode_pivot_sync_request_line_bounded(
     site: u32,
     id: u64,
     revision: usize,
@@ -1511,16 +1704,21 @@ fn conditional_paste_wire_identical(
     if a != b {
         return false;
     }
-    a.cells.iter().zip(b.cells.iter()).all(|(ca, cb)| {
-        value_wire_bit_eq(&ca.before.value, &cb.before.value)
-            && value_wire_bit_eq(&ca.after.value, &cb.after.value)
-            && opt_style_bit_eq(ca.before_style.as_ref(), cb.before_style.as_ref())
-            && opt_style_bit_eq(ca.after_style.as_ref(), cb.after_style.as_ref())
-    }) && a.sheets.iter().zip(b.sheets.iter()).all(|(sa, sb)| {
-        sa.widths.iter().zip(sb.widths.iter()).all(|(wa, wb)| {
-            wa.0 == wb.0 && wa.1.to_bits() == wb.1.to_bits() && wa.2.to_bits() == wb.2.to_bits()
+    a.style_palette
+        .iter()
+        .zip(b.style_palette.iter())
+        .all(|((sa, _), (sb, _))| sa.size.to_bits() == sb.size.to_bits())
+        && a.cells.iter().zip(b.cells.iter()).all(|(ca, cb)| {
+            value_wire_bit_eq(&ca.before.value, &cb.before.value)
+                && value_wire_bit_eq(&ca.after.value, &cb.after.value)
+                && opt_style_bit_eq(ca.before_style.as_ref(), cb.before_style.as_ref())
+                && opt_style_bit_eq(ca.after_style.as_ref(), cb.after_style.as_ref())
         })
-    })
+        && a.sheets.iter().zip(b.sheets.iter()).all(|(sa, sb)| {
+            sa.widths.iter().zip(sb.widths.iter()).all(|(wa, wb)| {
+                wa.0 == wb.0 && wa.1.to_bits() == wb.1.to_bits() && wa.2.to_bits() == wb.2.to_bits()
+            })
+        })
 }
 
 /// Returns `true` only when `a` and `b` are guaranteed to produce bit-for-bit identical
@@ -1530,12 +1728,16 @@ fn cell_shift_wire_identical(a: &CellShiftPatch, b: &CellShiftPatch) -> bool {
     if a != b {
         return false;
     }
-    a.cells.iter().zip(b.cells.iter()).all(|(ca, cb)| {
-        value_wire_bit_eq(&ca.before.value, &cb.before.value)
-            && value_wire_bit_eq(&ca.after.value, &cb.after.value)
-            && opt_style_bit_eq(ca.before_style.as_ref(), cb.before_style.as_ref())
-            && opt_style_bit_eq(ca.after_style.as_ref(), cb.after_style.as_ref())
-    })
+    a.style_palette
+        .iter()
+        .zip(b.style_palette.iter())
+        .all(|((sa, _), (sb, _))| sa.size.to_bits() == sb.size.to_bits())
+        && a.cells.iter().zip(b.cells.iter()).all(|(ca, cb)| {
+            value_wire_bit_eq(&ca.before.value, &cb.before.value)
+                && value_wire_bit_eq(&ca.after.value, &cb.after.value)
+                && opt_style_bit_eq(ca.before_style.as_ref(), cb.before_style.as_ref())
+                && opt_style_bit_eq(ca.after_style.as_ref(), cb.after_style.as_ref())
+        })
 }
 
 fn check_pivot_sync_wire_len(
@@ -1548,7 +1750,7 @@ fn check_pivot_sync_wire_len(
     )
 }
 
-fn serialize_pivot_sync_bounded(
+pub(super) fn serialize_pivot_sync_bounded(
     patch: &sheetcore::pivot_sync::PivotSyncPatch,
 ) -> Result<String, String> {
     serialize_bounded_json(
@@ -1618,6 +1820,7 @@ impl CellShiftHost {
             }
         }
         *lock_unpoison(&self.app_overlay_fp) = None;
+        *lock_unpoison(&self.app_overlay_sync_stamp) = None;
         lock_unpoison(&self.transactions).clear_for_drop();
     }
 
@@ -1661,6 +1864,7 @@ impl CellShiftHost {
         self.app_overlay_uncacheable
             .store(uncacheable, Ordering::Release);
         *lock_unpoison(&self.app_overlay_fp) = fp;
+        *lock_unpoison(&self.app_overlay_sync_stamp) = None;
         if uncacheable {
             self.cached_overlay_tag.store(0, Ordering::Release);
             let mut cache = lock_unpoison(&self.overlay_cache);
@@ -1711,6 +1915,7 @@ impl CellShiftHost {
         // Re-baseline `app_overlay_fp` on the next `sync_app_overlay_state` so seeding after
         // a host-applied pivot/recompute commit never self-invalidates the fresh cache.
         *lock_unpoison(&self.app_overlay_fp) = None;
+        *lock_unpoison(&self.app_overlay_sync_stamp) = None;
         if self.app_overlay_uncacheable.load(Ordering::Acquire) {
             self.cached_overlay_tag.store(0, Ordering::Release);
             let mut cache = lock_unpoison(&self.overlay_cache);
@@ -1764,6 +1969,17 @@ impl CellShiftHost {
         manual_calc: bool,
         is_capture_point: bool,
     ) {
+        self.sync_app_overlay_state_with_stamp(wb, 0, 0, manual_calc, is_capture_point);
+    }
+
+    pub(super) fn sync_app_overlay_state_with_stamp(
+        &self,
+        wb: &sheetcore::Workbook,
+        doc_gen: u64,
+        wb_epoch: u64,
+        manual_calc: bool,
+        is_capture_point: bool,
+    ) {
         // O(1) lock-free short-circuit: if `app_tracks_overlay` is already armed and the overlay
         // cache is empty or already invalidated by a `Net` broadcast, skip workbook hashing.
         if !is_capture_point
@@ -1772,11 +1988,21 @@ impl CellShiftHost {
         {
             return;
         }
+        let stamp = workbook_fast_sync_stamp(wb, doc_gen, wb_epoch, manual_calc);
+        if !is_capture_point
+            && self.app_tracks_overlay.load(Ordering::Acquire)
+            && *lock_unpoison(&self.app_overlay_sync_stamp) == Some(stamp)
+        {
+            return;
+        }
+        #[cfg(test)]
+        self.overlay_hash_runs.fetch_add(1, Ordering::AcqRel);
         let Some(hash) = workbook_overlay_hash(wb, manual_calc) else {
             self.app_tracks_overlay.store(true, Ordering::Release);
             self.app_overlay_uncacheable.store(true, Ordering::Release);
             self.cached_overlay_tag.store(0, Ordering::Release);
             *lock_unpoison(&self.app_overlay_fp) = None;
+            *lock_unpoison(&self.app_overlay_sync_stamp) = Some(stamp);
             {
                 let mut cache = lock_unpoison(&self.overlay_cache);
                 cache.cached = None;
@@ -1812,6 +2038,7 @@ impl CellShiftHost {
             });
         }
         drop(prev_guard);
+        *lock_unpoison(&self.app_overlay_sync_stamp) = Some(stamp);
         self.app_tracks_overlay.store(true, Ordering::Release);
         if changed {
             // If we are right at a `CaptureCellShiftOverlay` point and the cached overlay is
@@ -2325,7 +2552,14 @@ impl CellShiftHost {
         if first_ts + canonical.cells.len() as u64 > sheetcore::sync::MAX_LOGICAL_TS {
             return Err("协作时钟超出范围".into());
         }
-        self.record_paste_cells(&mut wm, site, first_ts, &canonical.cells, phase);
+        self.record_paste_cells(
+            &mut wm,
+            site,
+            first_ts,
+            &canonical.cells,
+            &canonical.style_palette,
+            phase,
+        );
         let forward = phase != CellShiftPhase::Undo;
         let sheet = canonical.target_sheet();
         let mut comments = lock_unpoison(&self.threads);
@@ -2450,6 +2684,7 @@ impl CellShiftHost {
         site: u32,
         first_ts: u64,
         cells: &[sheetcore::cell_shift_patch::ShiftCell],
+        style_palette: &[sheetcore::cell_shift_patch::ShiftStylePaletteEntry],
         phase: CellShiftPhase,
     ) {
         let ops = paste_cell_ops(site, first_ts, cells, phase);
@@ -2463,27 +2698,113 @@ impl CellShiftHost {
         );
         self.clock.fetch_max(first_ts, Ordering::AcqRel);
         let forward = phase != CellShiftPhase::Undo;
-        let mut by_sheet = BTreeMap::new();
+        // Build a compact palette + `(row, col, pal_idx)` per sheet and call
+        // `update_host_palette_styles` so 50k-cell table/paste patches intern each unique
+        // `CellStyle` once instead of cloning 50k full styles.
+        let mut palette: Vec<sheetcore::style::CellStyle> = Vec::new();
+        let mut palette_idx_map: Vec<Option<u16>> = vec![None; style_palette.len()];
+        let mut inline_by_hash: HashMap<u64, Vec<u16>> = HashMap::new();
+        let mut default_clear_idx: Option<u16> = None;
+        let intern_inline = |st: &sheetcore::style::CellStyle,
+                                 pal: &mut Vec<sheetcore::style::CellStyle>,
+                                 buckets: &mut HashMap<u64, Vec<u16>>|
+         -> Option<u16> {
+            let h = sheetcore::sync::cell_style_hash(st);
+            if let Some(bucket) = buckets.get(&h) {
+                for &idx in bucket {
+                    if &pal[idx as usize] == st {
+                        return Some(idx);
+                    }
+                }
+            }
+            let idx = u16::try_from(pal.len()).ok()?;
+            pal.push(st.clone());
+            buckets.entry(h).or_default().push(idx);
+            Some(idx)
+        };
+        let mut by_sheet: BTreeMap<usize, Vec<(u32, u32, u16)>> = BTreeMap::new();
+        let mut overflow_inline: BTreeMap<usize, Vec<(u32, u32, sheetcore::style::CellStyle)>> =
+            BTreeMap::new();
         let mut cleared = Vec::new();
         for c in cells {
-            if c.before_style != c.after_style {
-                let st = if forward {
+            if !c.changes_style_with_palette(style_palette) {
+                continue;
+            }
+            let raw_idx = if forward {
+                c.after_style_idx
+            } else {
+                c.before_style_idx
+            };
+            let (target_st, target_pal_idx) = if let Some(pi) = raw_idx {
+                if let Some(slot) = palette_idx_map.get_mut(pi as usize) {
+                    if let Some(mapped) = *slot {
+                        (None, Some(mapped))
+                    } else if let Some((st, _)) = style_palette.get(pi as usize) {
+                        if let Some(mapped) = intern_inline(st, &mut palette, &mut inline_by_hash) {
+                            *slot = Some(mapped);
+                            (None, Some(mapped))
+                        } else {
+                            (Some(st.clone()), None)
+                        }
+                    } else {
+                        cleared.push((c.sheet, c.row, c.col));
+                        let idx = match default_clear_idx {
+                            Some(i) => Some(i),
+                            None => {
+                                let d = sheetcore::style::CellStyle::default_dark();
+                                let m = intern_inline(&d, &mut palette, &mut inline_by_hash);
+                                default_clear_idx = m;
+                                m
+                            }
+                        };
+                        (idx.is_none().then(sheetcore::style::CellStyle::default_dark), idx)
+                    }
+                } else {
+                    continue;
+                }
+            } else {
+                let st_opt = if forward {
                     &c.after_style
                 } else {
                     &c.before_style
                 };
-                if st.is_none() {
-                    cleared.push((c.sheet, c.row, c.col));
+                match st_opt {
+                    Some(st) => {
+                        if let Some(mapped) = intern_inline(st, &mut palette, &mut inline_by_hash) {
+                            (None, Some(mapped))
+                        } else {
+                            (Some(st.clone()), None)
+                        }
+                    }
+                    None => {
+                        cleared.push((c.sheet, c.row, c.col));
+                        let idx = match default_clear_idx {
+                            Some(i) => Some(i),
+                            None => {
+                                let d = sheetcore::style::CellStyle::default_dark();
+                                let m = intern_inline(&d, &mut palette, &mut inline_by_hash);
+                                default_clear_idx = m;
+                                m
+                            }
+                        };
+                        (idx.is_none().then(sheetcore::style::CellStyle::default_dark), idx)
+                    }
                 }
-                by_sheet.entry(c.sheet).or_insert_with(Vec::new).push((
-                    c.row,
-                    c.col,
-                    st.clone()
-                        .unwrap_or_else(sheetcore::style::CellStyle::default_dark),
-                ));
+            };
+            if let Some(mapped) = target_pal_idx {
+                by_sheet.entry(c.sheet).or_default().push((c.row, c.col, mapped));
+            } else if let Some(st) = target_st {
+                overflow_inline
+                    .entry(c.sheet)
+                    .or_default()
+                    .push((c.row, c.col, st));
             }
         }
         for (sheet, items) in by_sheet {
+            update_host_palette_styles(&self.styles, &self.delta_styles, sheet, &palette, &items);
+            wm.record_style_coords(sheet, items.iter().map(|&(r, c, _)| (r, c)));
+        }
+        for (sheet, items) in overflow_inline {
             update_host_styles(&self.styles, &self.delta_styles, sheet, &items);
             wm.record_styles(sheet, &items);
         }
@@ -2648,7 +2969,7 @@ impl CellShiftHost {
                 if first_ts + p.cells.len() as u64 > sheetcore::sync::MAX_LOGICAL_TS {
                     return Err("协作时钟超出范围".into());
                 }
-                self.record_paste_cells(&mut wm, site, first_ts, &p.cells, phase);
+                self.record_paste_cells(&mut wm, site, first_ts, &p.cells, &p.style_palette, phase);
                 for s in &p.sheets {
                     let mut comments = lock_unpoison(&self.threads);
                     for change in &s.threads {
@@ -2778,7 +3099,7 @@ impl CellShiftHost {
                     if first_ts.saturating_add(op_count as u64) > sheetcore::sync::MAX_LOGICAL_TS {
                         return Err("协作时钟超出范围".into());
                     }
-                    self.record_paste_cells(&mut wm, site, first_ts, tp.cells(), phase);
+                    self.record_paste_cells(&mut wm, site, first_ts, tp.cells(), &tp.style_palette, phase);
                 }
                 (wm.bump(), false)
             }
@@ -2820,7 +3141,7 @@ impl CellShiftHost {
                 } else {
                     Vec::new()
                 };
-                let axis_styles = ap.axis_style_changes(forward);
+                let axis_styles = ap.axis_style_span_changes(forward);
                 let merges = ap.merge_changes(forward);
                 let comments = ap.comment_changes(forward);
                 let seq = self.record_reversible_structural_state(
@@ -2851,7 +3172,7 @@ impl CellShiftHost {
                 } else {
                     Vec::new()
                 };
-                let axis_styles = sp.axis_style_changes(forward);
+                let axis_styles = sp.axis_style_span_changes(forward);
                 let merges = sp.merge_changes(forward);
                 let comments = sp.comment_changes(forward);
                 let seq = self.record_reversible_structural_state(
@@ -2967,7 +3288,7 @@ impl CellShiftHost {
         )],
         phase_cells: &[sheetcore::axis_structural_sync::PortableAxisCell],
         skip_none_styles: bool,
-        axis_styles: Option<AxisStylePatch>,
+        axis_styles: Option<sheetcore::sync::AxisStyleSpanPatch>,
         merge_changes: Vec<(usize, u32, u32, u32, u32, bool)>,
         comment_changes: (
             Vec<(usize, u32, u32, Option<sheetcore::notes::Note>)>,
@@ -3036,7 +3357,7 @@ impl CellShiftHost {
         }
 
         if let Some(ax) = axis_styles {
-            wm.record_axis(sheet, &ax);
+            wm.record_axis_spans(sheet, &ax);
         }
 
         if !merge_changes.is_empty() {
@@ -3713,58 +4034,73 @@ impl CellShiftHost {
             let _ = self.cmd.send(Cmd::Deliver(pivot_peers, change));
         }
         if !legacy_peers.is_empty() && !patch.changes_sheets() {
-            // Graceful degradation for legacy `!pivot_sync` guests: deliver rendered cells, styles, and widths.
-            let ops = pivot_sync_ops(site, first_ts, patch);
-            if !ops.is_empty() {
-                let _ = self.cmd.send(Cmd::Deliver(legacy_peers.clone(), RoomChange::Cells(ops)));
+            self.deliver_pivot_sync_legacy_peers(legacy_peers, site, first_ts, patch);
+        }
+    }
+
+    fn deliver_pivot_sync_legacy_peers(
+        &self,
+        legacy_peers: Vec<LiveSender>,
+        site: u32,
+        first_ts: u64,
+        patch: &Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+    ) {
+        if legacy_peers.is_empty() || patch.changes_sheets() {
+            return;
+        }
+        // Graceful degradation for legacy `!pivot_sync` guests: deliver rendered cells, styles, and widths.
+        let ops = pivot_sync_ops(site, first_ts, patch);
+        if !ops.is_empty() {
+            let _ = self.cmd.send(Cmd::Deliver(legacy_peers.clone(), RoomChange::Cells(ops)));
+        }
+        let mut by_sheet: BTreeMap<usize, Vec<(u32, u32, sheetcore::style::CellStyle)>> =
+            BTreeMap::new();
+        for c in &patch.cells {
+            let st = c
+                .style_idx
+                .and_then(|idx| patch.style_palette.get(idx as usize))
+                .map(|(s, _)| s.clone())
+                .unwrap_or_else(sheetcore::style::CellStyle::default_dark);
+            by_sheet.entry(c.sheet).or_default().push((c.row, c.col, st));
+        }
+        for (sheet, items) in by_sheet {
+            for chunk in items.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
+                let msg = Msg::StyleOp {
+                    site,
+                    sheet,
+                    ts: 0,
+                    items: chunk.to_vec(),
+                };
+                let _ = self
+                    .cmd
+                    .send(Cmd::Deliver(legacy_peers.clone(), RoomChange::Message(msg)));
             }
-            let mut by_sheet: BTreeMap<usize, Vec<(u32, u32, sheetcore::style::CellStyle)>> =
-                BTreeMap::new();
-            for c in &patch.cells {
-                let st = c
-                    .style_idx
-                    .and_then(|idx| patch.style_palette.get(idx as usize))
-                    .map(|(s, _)| s.clone())
-                    .unwrap_or_else(sheetcore::style::CellStyle::default_dark);
-                by_sheet.entry(c.sheet).or_default().push((c.row, c.col, st));
+        }
+        if !patch.col_widths.is_empty() {
+            let mut widths: BTreeMap<usize, Vec<(u32, f32)>> = BTreeMap::new();
+            for &(sh, col, w) in &patch.col_widths {
+                widths
+                    .entry(sh)
+                    .or_default()
+                    .push((col, w.unwrap_or(sheetcore::layout::DEFAULT_COL_W)));
             }
-            for (sheet, items) in by_sheet {
-                for chunk in items.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
-                    let msg = Msg::StyleOp {
-                        site,
-                        sheet,
-                        ts: 0,
-                        items: chunk.to_vec(),
-                    };
-                    let _ = self
-                        .cmd
-                        .send(Cmd::Deliver(legacy_peers.clone(), RoomChange::Message(msg)));
-                }
-            }
-            if !patch.col_widths.is_empty() {
-                let mut widths: BTreeMap<usize, Vec<(u32, f32)>> = BTreeMap::new();
-                for &(sh, col, w) in &patch.col_widths {
-                    widths
-                        .entry(sh)
-                        .or_default()
-                        .push((col, w.unwrap_or(sheetcore::layout::DEFAULT_COL_W)));
-                }
-                for (sheet, items) in widths {
-                    let msg = Msg::SheetMetaOp {
-                        site,
-                        sheet,
-                        ts: 0,
-                        kind: sheetcore::sync::SheetMetaKind::ColWidths(items),
-                    };
-                    let _ = self
-                        .cmd
-                        .send(Cmd::Deliver(legacy_peers.clone(), RoomChange::Message(msg)));
-                }
+            for (sheet, items) in widths {
+                let msg = Msg::SheetMetaOp {
+                    site,
+                    sheet,
+                    ts: 0,
+                    kind: sheetcore::sync::SheetMetaKind::ColWidths(items),
+                };
+                let _ = self
+                    .cmd
+                    .send(Cmd::Deliver(legacy_peers.clone(), RoomChange::Message(msg)));
             }
         }
     }
 
     /// Synchronous commit path for host-originated pivot operations (already applied to host `Workbook`).
+    /// Offloads `serialize_pivot_sync_bounded` onto the `HostDispatchQueue` worker thread when peers
+    /// are connected so the Host UI thread never blocks on multi-MB JSON serialization.
     pub(super) fn commit_host_pivot_sync(
         &self,
         site: u32,
@@ -3775,21 +4111,14 @@ impl CellShiftHost {
         if id == 0 || !patch.wire_valid() {
             return Err("无效的透视表同步操作".into());
         }
-        let patch_json = if self.has_pivot_sync_peers() {
-            let json = serialize_pivot_sync_bounded(&patch)?;
-            #[cfg(test)]
-            {
-                lock_unpoison(&self.transactions).pivot_sync_json_serializations += 1;
-            }
-            Some(json)
-        } else {
+        let has_peers = self.has_pivot_sync_peers();
+        if !has_peers {
             check_pivot_sync_wire_len(&patch)?;
             #[cfg(test)]
             {
                 lock_unpoison(&self.transactions).pivot_sync_length_checks += 1;
             }
-            None
-        };
+        }
         let _order = lock_unpoison(&self.order);
         let revision = lock_unpoison(&self.structs).len();
         let mut wm = lock_unpoison(&self.wm);
@@ -3820,7 +4149,30 @@ impl CellShiftHost {
             self.store_seeded_overlay(wm.overlay_rev, wm.save_gen, wm.current_overlay_tag(), ov);
         }
         drop(wm);
-        self.deliver_pivot_sync_to_peers(site, id, first_ts, seq, &patch, patch_json);
+        if has_peers {
+            let (pivot_peers, legacy_peers) = lock_unpoison(&self.roster).split_pivot_sync_senders(None);
+            if !pivot_peers.is_empty() {
+                #[cfg(test)]
+                {
+                    lock_unpoison(&self.transactions).preencoded_room_deliveries += 1;
+                }
+                let _ = self.cmd.send(Cmd::Deliver(
+                    pivot_peers,
+                    RoomChange::HostPivotSync {
+                        site,
+                        id,
+                        first_ts,
+                        seq,
+                        patch: patch.clone(),
+                        #[cfg(test)]
+                        ser_counter: Arc::clone(&self.bg_pivot_sync_json_serializations),
+                    },
+                ));
+            }
+            if !legacy_peers.is_empty() && !patch.changes_sheets() {
+                self.deliver_pivot_sync_legacy_peers(legacy_peers, site, first_ts, &patch);
+            }
+        }
         if let Some(ts) = accepted_ts {
             emit_room_watermark_ack(&self.cmd, &self.roster, seq, revision, site, ts);
         } else {
@@ -4409,10 +4761,27 @@ impl Net {
             host.sync_app_overlay_state(wb, manual_calc, false);
         }
     }
+    pub(crate) fn sync_app_overlay_state_stamped(
+        &self,
+        wb: &sheetcore::Workbook,
+        doc_gen: u64,
+        wb_epoch: u64,
+        manual_calc: bool,
+    ) {
+        if let Some(host) = &self.shift_host {
+            host.sync_app_overlay_state_with_stamp(wb, doc_gen, wb_epoch, manual_calc, false);
+        }
+    }
     pub(crate) fn note_app_overlay_captured(&self, wb: &sheetcore::Workbook, manual_calc: bool) {
         if let Some(host) = &self.shift_host {
             host.sync_app_overlay_state(wb, manual_calc, true);
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn overlay_hash_runs_for_test(&self) -> u64 {
+        self.shift_host
+            .as_ref()
+            .map_or(0, |h| h.overlay_hash_runs.load(Ordering::Acquire))
     }
     #[cfg(test)]
     pub(crate) fn overlay_cache_metrics_for_test(&self) -> (u64, u64, u64, u64) {
@@ -4508,24 +4877,20 @@ impl Net {
             return Ok(());
         }
         let revision = self.structure_seen();
-        let line = encode_cell_shift_request_line_bounded(
-            self.site,
-            id,
-            phase,
-            revision,
-            &patch,
-            MAX_PLAIN_LINE - 1024,
-        )?;
         if self.pending_structure.swap(true, Ordering::AcqRel) {
             return Err("正在等待宿主确认上一项结构操作".into());
         }
-        *lock_unpoison(&self.shift_pending) = Some((id, phase, patch));
+        *lock_unpoison(&self.shift_pending) = Some((id, phase, patch.clone()));
         if self
             .cmd
-            .send(Cmd::GuestStructureLine(
-                self.connection_generation.load(Ordering::Acquire),
-                line,
-            ))
+            .send(Cmd::GuestCellShiftRequest {
+                conn_gen: self.connection_generation.load(Ordering::Acquire),
+                site: self.site,
+                id,
+                phase,
+                revision,
+                patch,
+            })
             .is_err()
         {
             self.finish_structure();
@@ -4641,24 +5006,20 @@ impl Net {
             return Ok(());
         }
         let revision = self.structure_seen();
-        let line = encode_room_tx_request_line_bounded(
-            self.site,
-            id,
-            phase,
-            revision,
-            &patch,
-            MAX_PLAIN_LINE - 1024,
-        )?;
         if self.pending_structure.swap(true, Ordering::AcqRel) {
             return Err("正在等待宿主确认上一项结构操作".into());
         }
-        *lock_unpoison(&self.room_tx_pending) = Some((id, phase, patch));
+        *lock_unpoison(&self.room_tx_pending) = Some((id, phase, patch.clone()));
         if self
             .cmd
-            .send(Cmd::GuestStructureLine(
-                self.connection_generation.load(Ordering::Acquire),
-                line,
-            ))
+            .send(Cmd::GuestRoomTxRequest {
+                conn_gen: self.connection_generation.load(Ordering::Acquire),
+                site: self.site,
+                id,
+                phase,
+                revision,
+                patch,
+            })
             .is_err()
         {
             self.finish_structure();
@@ -4718,19 +5079,15 @@ impl Net {
             return Err("无效的透视表同步操作".into());
         }
         let revision = self.structure_seen();
-        let line = encode_pivot_sync_request_line_bounded(
-            self.site,
-            id,
-            revision,
-            &patch,
-            MAX_PLAIN_LINE - 1024,
-        )?;
         if self
             .cmd
-            .send(Cmd::GuestStructureLine(
-                self.connection_generation.load(Ordering::Acquire),
-                line,
-            ))
+            .send(Cmd::GuestPivotSyncRequest {
+                conn_gen: self.connection_generation.load(Ordering::Acquire),
+                site: self.site,
+                id,
+                revision,
+                patch,
+            })
             .is_err()
         {
             return Err("协作发送队列已关闭".into());
@@ -4864,13 +5221,22 @@ mod shift_journal_tests {
             "notes.len() > 4096 must bail out to uncacheable"
         );
 
+        let mut uniform_row_styles = sheetcore::Workbook::new_blank();
+        for r in 0..4097u32 {
+            uniform_row_styles.sheets[0].row_styles.insert(r, 1);
+        }
+        assert!(
+            workbook_overlay_hash(&uniform_row_styles, false).is_some(),
+            "contiguous uniform row_styles (span_count == 1) must stay cacheable"
+        );
+
         let mut big_row_styles = sheetcore::Workbook::new_blank();
         for r in 0..4097u32 {
-            big_row_styles.sheets[0].row_styles.insert(r, 1);
+            big_row_styles.sheets[0].row_styles.insert(r * 2, 1);
         }
         assert!(
             workbook_overlay_hash(&big_row_styles, false).is_none(),
-            "row_styles.len() > 4096 must bail out to uncacheable"
+            "row_styles.span_count() > 4096 must bail out to uncacheable"
         );
 
         let mut big_lit_chart = sheetcore::Workbook::new_blank();
@@ -5690,10 +6056,12 @@ mod shift_journal_tests {
         );
 
         let metrics = |net: &Net| -> (u64, u64, u64, u64, u64) {
-            let j = lock_unpoison(&net.shift_host.as_ref().unwrap().transactions);
+            let host = net.shift_host.as_ref().unwrap();
+            let j = lock_unpoison(&host.transactions);
             (
                 j.room_tx_json_serializations,
-                j.pivot_sync_json_serializations,
+                j.pivot_sync_json_serializations
+                    + host.bg_pivot_sync_json_serializations.load(Ordering::Acquire),
                 j.pivot_sync_length_checks,
                 j.cell_shift_json_serializations,
                 j.preencoded_room_deliveries,
@@ -6034,5 +6402,51 @@ mod shift_journal_tests {
             .expect("hydrated manifest must be present");
         assert_eq!(manifest.len(), 1);
         assert_eq!(manifest[0].sha256, digest.sha256);
+    }
+
+    #[test]
+    fn idle_host_overlay_stamp_skips_rehash_until_generation_changes() {
+        let _env = crate::test_env::TestEnv::new("idle-overlay-stamp");
+        let (host, _port) = host_for_test(1, "Host", "StampDoc", "pw-stamp");
+        let mut wb = sheetcore::Workbook::new_blank();
+        let peer = sheetcore::sync::Peer::new(1);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            sheetcore::sync::Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        let before = host.overlay_hash_runs_for_test();
+        // First stamped sync establishes the fingerprint & stamp.
+        host.sync_app_overlay_state_stamped(&wb, 10, 1, false);
+        let after_first = host.overlay_hash_runs_for_test();
+        assert_eq!(after_first, before + 1);
+        // 500 subsequent idle frames with unchanged (doc_gen, wb_epoch, manual_calc) do ZERO hashing.
+        for _ in 0..500 {
+            host.sync_app_overlay_state_stamped(&wb, 10, 1, false);
+        }
+        assert_eq!(
+            host.overlay_hash_runs_for_test(),
+            after_first,
+            "idle frames must perform zero workbook overlay hashing"
+        );
+        // Mutating doc_gen without changing overlay metadata re-checks once and keeps cache live.
+        host.sync_app_overlay_state_stamped(&wb, 11, 1, false);
+        assert_eq!(host.overlay_hash_runs_for_test(), after_first + 1);
+        // Mutating manual_calc triggers a re-check and invalidates the cached overlay.
+        host.sync_app_overlay_state_stamped(&wb, 11, 1, true);
+        assert_eq!(host.overlay_hash_runs_for_test(), after_first + 2);
+        // Once invalidated, subsequent frames short-circuit in O(1) until the next capture.
+        wb.sheets[0].name = "Renamed".into();
+        host.sync_app_overlay_state_stamped(&wb, 12, 1, true);
+        assert_eq!(host.overlay_hash_runs_for_test(), after_first + 2);
     }
 }

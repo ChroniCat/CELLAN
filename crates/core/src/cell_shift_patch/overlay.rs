@@ -2322,7 +2322,6 @@ impl CellShiftOverlay {
         };
         let (cell_images, cell_image_metas) = if is_deferred {
             let assets = crate::cell_images::used_assets(wb);
-            let mut ptr_digests: HashMap<(usize, usize), crate::pic::MediaDigest> = HashMap::new();
             let mut metas = Vec::with_capacity(assets.len());
             for (id, img) in assets {
                 if metas.len() >= MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES {
@@ -2333,10 +2332,7 @@ impl CellShiftOverlay {
                 {
                     continue;
                 }
-                let ptr_key = (std::sync::Arc::as_ptr(&img.data) as usize, img.data.len());
-                let digest = *ptr_digests
-                    .entry(ptr_key)
-                    .or_insert_with(|| crate::pic::MediaDigest::of_bytes(&img.data));
+                let digest = crate::pic::MediaDigest::of_arc(&img.data);
                 let meta = OverlayCellImageMeta {
                     id,
                     ext: img.ext,
@@ -2496,7 +2492,7 @@ impl CellShiftOverlay {
                                                 || deferred_manifest.len()
                                                     < MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES)
                                         {
-                                            let d = crate::pic::MediaDigest::of_bytes(data);
+                                            let d = crate::pic::MediaDigest::of_arc(data);
                                             deferred_manifest.insert(
                                                 pic.part.clone(),
                                                 OverlayMediaEntry {
@@ -3117,7 +3113,7 @@ impl CellShiftOverlay {
                         && img.width == m.width
                         && img.height == m.height
                         && img.data.len() as u64 == m.byte_len
-                        && crate::pic::MediaDigest::of_bytes(&img.data).sha256 == m.sha256
+                        && crate::pic::MediaDigest::of_arc(&img.data).sha256 == m.sha256
                 })
             });
             let desired_catalog: std::collections::BTreeSet<String> =
@@ -3348,6 +3344,7 @@ impl CellShiftOverlay {
                                     }
                                     if content_same {
                                         ch.ref_fixes.clone_from(&live.ref_fixes);
+                                        PortableChart::preserve_live_series_cache(&mut ch, live);
                                     } else {
                                         refresh_indices.push(next_charts.len());
                                     }
@@ -3398,9 +3395,9 @@ impl CellShiftOverlay {
                             })
                             .or_insert_with(|| p.data.clone());
                     }
-                    let bytes_match_entry = |bytes: &[u8], entry: &OverlayMediaEntry| -> bool {
+                    let bytes_match_entry = |bytes: &std::sync::Arc<Vec<u8>>, entry: &OverlayMediaEntry| -> bool {
                         bytes.len() as u64 == entry.byte_len
-                            && crate::pic::MediaDigest::of_bytes(bytes).sha256 == entry.sha256
+                            && crate::pic::MediaDigest::of_arc(bytes).sha256 == entry.sha256
                     };
                     let mut desired = Vec::with_capacity(want_metas.len());
                     for meta in want_metas {
