@@ -2344,7 +2344,7 @@ fn sync_inner(
     };
     let rels_path = part.replace("worksheets/", "worksheets/_rels/") + ".rels";
 
-    let rels_xml = crate::fixups::read_part(path, &rels_path)
+    let rels_xml = crate::patch::stage_read_part(path, &rels_path)
         .and_then(|b| String::from_utf8(b).ok())
         .unwrap_or_default();
     let mut old_parts: Vec<String> = Vec::new();
@@ -2378,7 +2378,7 @@ fn sync_inner(
         let mut seen_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut all_valid = true;
         for (old_part, t) in old_parts.iter().zip(tables.iter()) {
-            let Some(bytes) = crate::fixups::read_part(path, old_part) else {
+            let Some(bytes) = crate::patch::stage_read_part(path, old_part) else {
                 all_valid = false;
                 break;
             };

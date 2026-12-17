@@ -994,6 +994,51 @@ pub struct WatermarkOp {
     pub opacity: f32,
 }
 
+/// 共享只读图片字节（零拷贝 `Arc<Vec<u8>>` 包装，支持与 `Vec<u8>` / `[u8]` 零摩擦对比和切片解引用）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedImageBytes(pub std::sync::Arc<Vec<u8>>);
+
+impl SharedImageBytes {
+    #[inline]
+    pub fn from_arc(arc: std::sync::Arc<Vec<u8>>) -> Self {
+        Self(arc)
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl std::ops::Deref for SharedImageBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for SharedImageBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl PartialEq<Vec<u8>> for SharedImageBytes {
+    #[inline]
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.0.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<[u8]> for SharedImageBytes {
+    #[inline]
+    fn eq(&self, other: &[u8]) -> bool {
+        self.0.as_slice() == other
+    }
+}
+
 /// 页面绘制指令（预览、PDF 与原生 GDI 硬件打印 100% 共用）
 #[derive(Default)]
 pub struct Out {
@@ -1002,8 +1047,8 @@ pub struct Out {
     pub lines: Vec<(f32, f32, f32, f32, f32, [u8; 3])>,
     pub styled_lines: Vec<StyledLine>,
     pub texts: Vec<TextOp>,
-    /// 图片：(x, y, w, h, 名字, 原始字节, 扩展名)
-    pub images: Vec<(f32, f32, f32, f32, String, Vec<u8>, String)>,
+    /// 图片：(x, y, w, h, 名字, 原始字节共享引用, 扩展名)
+    pub images: Vec<(f32, f32, f32, f32, String, SharedImageBytes, String)>,
     /// 与 `images` 一一对应的裁剪比例 `[l, t, r, b]` 与顺时针旋转角度（度）
     pub image_transforms: Vec<([f32; 4], f32)>,
     /// 填充多边形（饼图扇区、面积图、填充雷达、条件格式图标形状）
@@ -1076,6 +1121,14 @@ impl TextOp {
 /// 跨帧/跨页复用的工作表打印渲染预计算缓存（拥有态 `'static`，可安全驻留在 UI 预览缓存中）：
 /// 整表共享同一份条件格式统计 `CfStats`、合并索引、迷你图锚点表、条件格式公式 AST、页眉上下文与可见批注键，
 /// 避免预览翻页、缩略图、对开页或缓存淘汰后逐页重复扫描全表条件格式统计。
+const MEDIA_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const MEDIA_PART_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+fn empty_image_bytes() -> SharedImageBytes {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<Vec<u8>>> = std::sync::OnceLock::new();
+    SharedImageBytes::from_arc(EMPTY.get_or_init(|| std::sync::Arc::new(Vec::new())).clone())
+}
+
 pub struct SheetRenderCache {
     stats: Option<crate::cf::CfStats>,
     spark_anchors: std::collections::HashMap<(u32, u32), usize>,
@@ -1084,6 +1137,18 @@ pub struct SheetRenderCache {
     hdr_ctx: HeaderContext,
     /// 按 `(row, col)` 排好序且过滤掉隐藏行列的批注/线程键缓存（多页打印只构建一次）。
     comment_keys: Option<Vec<crate::model::CellRef>>,
+    /// 复用打开的源包 ZIP 句柄与内存字节缓存，避免逐张图片重开 `File::open` + 解析整个中央目录。
+    media_source: Option<std::path::PathBuf>,
+    media_archive: Option<crate::pic::MediaZipSource>,
+    media_cache: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
+    media_cache_bytes: usize,
+    /// 按锚点首行排序的浮动对象桶 `(anchor_row, index)`，多页导出/预览按页行区间二分裁剪。
+    pics_by_row: Vec<(u32, usize)>,
+    charts_by_row: Vec<(u32, usize)>,
+    textboxes_by_row: Vec<(u32, usize)>,
+    obj_counts: (usize, usize, usize),
+    #[cfg(test)]
+    pub media_archive_opens: usize,
 }
 
 impl SheetRenderCache {
@@ -1096,7 +1161,7 @@ impl SheetRenderCache {
         });
         let mut merges = crate::merges::MergeIndex::default();
         merges.refresh(&sheet.merges);
-        Self {
+        let mut cache = Self {
             stats,
             spark_anchors: sheet
                 .sparklines
@@ -1108,7 +1173,82 @@ impl SheetRenderCache {
             formulas: Default::default(),
             hdr_ctx: HeaderContext::for_workbook(wb, sheet_idx),
             comment_keys: None,
+            media_source: None,
+            media_archive: None,
+            media_cache: std::collections::HashMap::new(),
+            media_cache_bytes: 0,
+            pics_by_row: Vec::new(),
+            charts_by_row: Vec::new(),
+            textboxes_by_row: Vec::new(),
+            obj_counts: (usize::MAX, usize::MAX, usize::MAX),
+            #[cfg(test)]
+            media_archive_opens: 0,
+        };
+        cache.ensure_object_buckets(sheet);
+        cache
+    }
+
+    fn ensure_object_buckets(&mut self, sheet: &Sheet) {
+        let counts = (sheet.pictures.len(), sheet.charts.len(), sheet.textboxes.len());
+        if self.obj_counts == counts {
+            return;
         }
+        self.obj_counts = counts;
+        self.pics_by_row.clear();
+        self.pics_by_row.extend(
+            sheet
+                .pictures
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.rect.0, i)),
+        );
+        self.pics_by_row.sort_unstable_by_key(|&(r, i)| (r, i));
+        self.charts_by_row.clear();
+        self.charts_by_row.extend(
+            sheet
+                .charts
+                .iter()
+                .enumerate()
+                .map(|(i, ch)| (ch.anchor.0, i)),
+        );
+        self.charts_by_row.sort_unstable_by_key(|&(r, i)| (r, i));
+        self.textboxes_by_row.clear();
+        self.textboxes_by_row.extend(
+            sheet
+                .textboxes
+                .iter()
+                .enumerate()
+                .map(|(i, tb)| (tb.from.2, i)),
+        );
+        self.textboxes_by_row.sort_unstable_by_key(|&(r, i)| (r, i));
+    }
+
+    fn load_media(&mut self, source: &Path, part: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+        if let Some(hit) = self.media_cache.get(part) {
+            return Some(std::sync::Arc::clone(hit));
+        }
+        if self.media_source.as_deref() != Some(source) {
+            self.media_source = Some(source.to_path_buf());
+            self.media_archive = crate::pic::MediaZipSource::open_file(source);
+            self.media_cache.clear();
+            self.media_cache_bytes = 0;
+            #[cfg(test)]
+            {
+                self.media_archive_opens += 1;
+            }
+        }
+        let raw = self.media_archive.as_mut()?.read_part(part, MEDIA_PART_MAX_BYTES)?;
+        let len = raw.len();
+        let arc = std::sync::Arc::new(raw);
+        if len <= MEDIA_CACHE_MAX_BYTES {
+            if self.media_cache_bytes.saturating_add(len) > MEDIA_CACHE_MAX_BYTES {
+                self.media_cache.clear();
+                self.media_cache_bytes = 0;
+            }
+            self.media_cache.insert(part.to_owned(), std::sync::Arc::clone(&arc));
+            self.media_cache_bytes = self.media_cache_bytes.saturating_add(len);
+        }
+        Some(arc)
     }
 
     pub fn page_ops(
@@ -1137,6 +1277,7 @@ impl SheetRenderCache {
         let mut state = PageState {
             cache: self,
             calc: &mut calc,
+            skip_image_bytes: None,
         };
         render_page(
             wb,
@@ -1171,6 +1312,8 @@ impl SheetRenderCache {
 struct PageState<'c, 'a> {
     cache: &'c mut SheetRenderCache,
     calc: &'c mut Option<crate::formula::Calc<'a>>,
+    /// PDF 导出时跳过已内嵌图片 XObject 的字节读取/克隆。
+    skip_image_bytes: Option<&'c dyn Fn(&str) -> bool>,
 }
 
 impl<'c, 'a> PageState<'c, 'a> {
@@ -1682,8 +1825,21 @@ fn draw_cell<'a>(
         let fit = (cw / asset.width.max(1) as f32).min(ch / asset.height.max(1) as f32);
         let (iw, ih) = (asset.width as f32 * fit, asset.height as f32 * fit);
         let id = spec.source.bytes().map(|b| format!("{b:02x}")).collect::<String>();
-        out.images.push((x + (cw - iw) / 2., box_bottom + (ch - ih) / 2., iw, ih,
-            format!("ImCell{id}"), asset.data.as_ref().clone(), asset.ext.clone()));
+        let name = format!("ImCell{id}");
+        let bytes = if state.skip_image_bytes.is_some_and(|f| f(&name)) {
+            empty_image_bytes()
+        } else {
+            SharedImageBytes::from_arc(std::sync::Arc::clone(&asset.data))
+        };
+        out.images.push((
+            x + (cw - iw) / 2.,
+            box_bottom + (ch - ih) / 2.,
+            iw,
+            ih,
+            name,
+            bytes,
+            asset.ext.clone(),
+        ));
         out.image_transforms.push(([0.; 4], 0.));
         view.text.clear();
     }
@@ -4105,11 +4261,12 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
     }
 }
 
-/// 图片/图表/文本框：按当前页偏移精准换算坐标，草稿模式跳过图片与图表以极速出稿
+/// 图片/图表/文本框：按行区间桶二分裁剪 + 复用 `MediaArchive` 缓存，草稿模式跳过图片与图表以极速出稿
 #[allow(clippy::too_many_arguments)]
 fn draw_objects(
     sheet: &Sheet,
     setup: &PageSetup,
+    state: &mut PageState<'_, '_>,
     span: &PageSpan,
     sx: f32,
     sy: f32,
@@ -4117,21 +4274,24 @@ fn draw_objects(
     source: Option<&Path>,
     out: &mut Out,
 ) {
-    let contains = |r: u32, c: u32| {
-        r >= span.rows.0 && r <= span.rows.1 && c >= span.cols.0 && c <= span.cols.1
-    };
+    state.cache.ensure_object_buckets(sheet);
+    let col_ok = |c: u32| c >= span.cols.0 && c <= span.cols.1;
     if !setup.draft {
-        for pic in &sheet.pictures {
+        // 收集落在当前页行区间内的图片索引（借用排序桶，随后可安全可变借用 `state.cache.load_media`）。
+        let pic_start = state
+            .cache
+            .pics_by_row
+            .partition_point(|&(r1, _)| r1 < span.rows.0);
+        let pic_end = state.cache.pics_by_row[pic_start..]
+            .partition_point(|&(r1, _)| r1 <= span.rows.1)
+            + pic_start;
+        let page_pics: Vec<usize> = state.cache.pics_by_row[pic_start..pic_end]
+            .iter()
+            .filter_map(|&(_, idx)| col_ok(sheet.pictures[idx].rect.1).then_some(idx))
+            .collect();
+        for idx in page_pics {
+            let pic = &sheet.pictures[idx];
             let (r1, c1, r2, c2) = pic.rect;
-            if !contains(r1, c1) {
-                continue;
-            }
-            let bytes = match &pic.data {
-                Some(d) => Some(d.as_ref().clone()),
-                None => source.and_then(|p| crate::pic::read_part(p, &pic.part)),
-            };
-            let Some(bytes) = bytes else { continue };
-            let (x, y, w, h) = grid_rect_in_page(sheet, span, r1, c1, r2, c2, pic.off, sx, sy, px);
             let stem = Path::new(&pic.part)
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
@@ -4152,19 +4312,48 @@ fn draw_objects(
             } else {
                 format!("Im{clean_stem}")
             };
+            let bytes = if state.skip_image_bytes.is_some_and(|f| f(&name)) {
+                Some(empty_image_bytes())
+            } else {
+                match &pic.data {
+                    Some(d) => Some(SharedImageBytes::from_arc(std::sync::Arc::clone(d))),
+                    None => source
+                        .and_then(|p| state.cache.load_media(p, &pic.part))
+                        .map(SharedImageBytes::from_arc),
+                }
+            };
+            let Some(bytes) = bytes else { continue };
+            let (x, y, w, h) = grid_rect_in_page(sheet, span, r1, c1, r2, c2, pic.off, sx, sy, px);
             out.images.push((x, y, w, h, name, bytes, pic.ext.clone()));
             out.image_transforms.push((pic.crop, pic.rot_deg));
         }
-        for ch in &sheet.charts {
-            if contains(ch.anchor.0, ch.anchor.1) {
+
+        let ch_start = state
+            .cache
+            .charts_by_row
+            .partition_point(|&(r1, _)| r1 < span.rows.0);
+        for &(r1, idx) in &state.cache.charts_by_row[ch_start..] {
+            if r1 > span.rows.1 {
+                break;
+            }
+            let ch = &sheet.charts[idx];
+            if col_ok(ch.anchor.1) {
                 draw_chart(sheet, span, ch, sx, sy, px, setup.black_and_white, out);
             }
         }
     }
-    for tb in &sheet.textboxes {
-        let (c1, dx1, r1, dy1) = tb.from;
+    let tb_start = state
+        .cache
+        .textboxes_by_row
+        .partition_point(|&(r1, _)| r1 < span.rows.0);
+    for &(r1, idx) in &state.cache.textboxes_by_row[tb_start..] {
+        if r1 > span.rows.1 {
+            break;
+        }
+        let tb = &sheet.textboxes[idx];
+        let (c1, dx1, _, dy1) = tb.from;
         let (c2, dx2, r2, dy2) = tb.to;
-        if !contains(r1, c1) {
+        if !col_ok(c1) {
             continue;
         }
         let (x, yy, raw_w, raw_h) = grid_rect_in_page(
@@ -4732,6 +4921,7 @@ impl<'a> SheetPageRenderer<'a> {
         let mut state = PageState {
             cache: &mut self.cache,
             calc: &mut self.calc,
+            skip_image_bytes: None,
         };
         render_page(
             self.wb,
@@ -4740,6 +4930,31 @@ impl<'a> SheetPageRenderer<'a> {
             page_index,
             source,
             metric,
+            vmetric,
+            &mut state,
+        )
+    }
+
+    fn page_ops_for_pdf(
+        &mut self,
+        layout: &Layout,
+        page_index: usize,
+        source: Option<&Path>,
+        vmetric: Option<std::sync::Arc<dyn Fn(f32) -> (f32, f32) + Send + Sync>>,
+        is_embedded: impl Fn(&str) -> bool,
+    ) -> Out {
+        let mut state = PageState {
+            cache: &mut self.cache,
+            calc: &mut self.calc,
+            skip_image_bytes: Some(&is_embedded),
+        };
+        render_page(
+            self.wb,
+            self.sheet_idx,
+            layout,
+            page_index,
+            source,
+            None,
             vmetric,
             &mut state,
         )
@@ -5190,7 +5405,7 @@ fn render_page<'a>(
     }
 
     // 7. 浮动对象（跨页精准锚点）与原位批注浮签
-    draw_objects(sheet, setup, span, body_x0, y, px, source, &mut out);
+    draw_objects(sheet, setup, state, span, body_x0, y, px, source, &mut out);
     draw_page_comment_callouts(sheet, setup, state, span, body_x0, y, px, pw, ph, &mut out);
 
     // 8. 矢量水印层
@@ -5372,8 +5587,11 @@ pub fn export_pdf_sheet_with_pack(
         exported += 1;
         let (pw, ph) = layout.page_size;
         doc.add_page(pw, ph);
-        let out = renderer.page_ops_metrics(&layout, pi, source, None, vmetric.clone());
+        let out = renderer.page_ops_for_pdf(&layout, pi, source, vmetric.clone(), |name| {
+            doc.image_baked_crop(name).is_some()
+        });
         emit_out_to_pdf_page(&mut doc, out);
+        doc.finish_page();
     }
     if page_indices.is_none() {
         for cpage in comment_summary_pages(wb, sheet_idx, &layout) {
@@ -5381,6 +5599,7 @@ pub fn export_pdf_sheet_with_pack(
             let (pw, ph) = layout.page_size;
             doc.add_page(pw, ph);
             emit_out_to_pdf_page(&mut doc, cpage);
+            doc.finish_page();
         }
     }
     doc.write(path)?;
@@ -5424,14 +5643,18 @@ pub fn export_workbook_pdf_with_pack(
             exported += 1;
             let (pw, ph) = layout.page_size;
             doc.add_page(pw, ph);
-            let out = renderer.page_ops_metrics(&layout, pi, source, None, vmetric.clone());
+            let out = renderer.page_ops_for_pdf(&layout, pi, source, vmetric.clone(), |name| {
+                doc.image_baked_crop(name).is_some()
+            });
             emit_out_to_pdf_page(&mut doc, out);
+            doc.finish_page();
         }
         for cpage in comment_summary_pages(wb, si, &layout) {
             exported += 1;
             let (pw, ph) = layout.page_size;
             doc.add_page(pw, ph);
             emit_out_to_pdf_page(&mut doc, cpage);
+            doc.finish_page();
         }
     }
     doc.write(path)?;
@@ -5874,5 +6097,97 @@ mod wave5_print_tests {
         let direct_first = page_ops_with(&wb, 0, &layout, 0, None);
         assert_eq!(cached_first.rects, direct_first.rects);
         assert_eq!(cached_first.texts.len(), direct_first.texts.len());
+    }
+
+    #[test]
+    fn render_cache_reuses_media_archive_and_arc_image_bytes_across_pages() {
+        // Minimal valid 1x1 RGB PNG (67 bytes).
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+            0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let xlsx_path = dir.path().join("multi_pic_print.xlsx");
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..120u32 {
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Text(format!("Row {r}").into()),
+                        formula: None,
+                    },
+                );
+            }
+        }
+        crate::xlsx::save(&xlsx_path, &wb).unwrap();
+        crate::fixups::write_parts(
+            &xlsx_path,
+            &[("xl/media/image1.png".to_owned(), PNG_1X1.to_vec())],
+        )
+        .unwrap();
+        wb.path = Some(xlsx_path.clone());
+        let mk_pic = |id: u32, r1: u32| crate::pic::Picture {
+            rect: (r1, 1, r1 + 4, 3),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: None,
+            ext: "png".into(),
+            name: format!("Pic{id}"),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        };
+        wb.sheet_mut(0).pictures.push(mk_pic(1, 1));
+        wb.sheet_mut(0).pictures.push(mk_pic(2, 80));
+
+        let layout = paginate(wb.sheet(0), &wb.sheet(0).page);
+        assert!(layout.pages.len() >= 2, "expected at least 2 pages");
+        let p0_idx = layout
+            .pages
+            .iter()
+            .position(|p| p.rows.0 <= 1 && p.rows.1 >= 1)
+            .expect("page covering row 1");
+        let p1_idx = layout
+            .pages
+            .iter()
+            .position(|p| p.rows.0 <= 80 && p.rows.1 >= 80)
+            .expect("page covering row 80");
+        assert_ne!(p0_idx, p1_idx);
+
+        let mut cache = SheetRenderCache::new(&wb, 0);
+        let out0 = cache.page_ops(&wb, 0, &layout, p0_idx, Some(&xlsx_path));
+        let out1 = cache.page_ops(&wb, 0, &layout, p1_idx, Some(&xlsx_path));
+        assert_eq!(out0.images.len(), 1);
+        assert_eq!(out1.images.len(), 1);
+        assert_eq!(
+            cache.media_archive_opens, 1,
+            "SheetRenderCache must open the media ZIP archive at most once across all pictures/pages"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&out0.images[0].5.0, &out1.images[0].5.0),
+            "repeated references to the same media part must share Arc<Vec<u8>> without cloning"
+        );
+
+        // Verify multi-page PDF export with image deduplication and per-page finish_page() succeeds cleanly.
+        let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/subset/NotoSansSC-Regular.subset.ttf");
+        let pdf_path = dir.path().join("multi_pic_print.pdf");
+        let exported = export_pdf_from(&wb, 0, &pdf_path, &font_path, Some(&xlsx_path)).unwrap();
+        assert_eq!(exported, layout.pages.len());
+        let pdf_bytes = std::fs::read(&pdf_path).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        assert!(
+            pdf_bytes.ends_with(b"%%EOF\n") || pdf_bytes.ends_with(b"%%EOF"),
+            "PDF must terminate with %%EOF"
+        );
     }
 }

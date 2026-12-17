@@ -625,7 +625,7 @@ fn load_biff_native_stream(
     path: &Path,
     pf: &crate::office_compat::BiffPreflight,
     ctrl: Option<std::sync::Arc<LoadControl>>,
-) -> Result<(Workbook, LoadDiag, bool)> {
+) -> Result<(Workbook, LoadDiag, bool, bool)> {
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
     }
@@ -673,14 +673,19 @@ fn load_biff_native_stream(
             diag.open_formula_cache.dirty_formulas = res.dirty_formulas;
             wb.load_incomplete = diag.has_fatal();
             mark_uncalculated_import(&mut wb, pf.has_uncalced);
-            return Ok((wb, diag, res.text_complete && res.values_complete));
+            return Ok((
+                wb,
+                diag,
+                res.text_complete && res.values_complete,
+                res.formulas_complete,
+            ));
         }
         Err(_) if cancel_fn() => anyhow::bail!(LOAD_CANCELLED_ERR),
         Err(e) => return Err(e),
         Ok(None) => {}
     }
     if pf.uses_default_password {
-        return load_rust(path, ctrl).map(|(wb, diag)| (wb, diag, true));
+        return load_rust(path, ctrl).map(|(wb, diag)| (wb, diag, true, false));
     }
     let mut diag = LoadDiag::default();
     diag.biff8_relocatable = pf.biff8_relocatable;
@@ -707,7 +712,7 @@ fn load_biff_native_stream(
             }
             binary::diagnose_biff(stream, &mut diag);
             wb.load_incomplete = diag.has_fatal();
-            return Ok((wb, diag, true));
+            return Ok((wb, diag, true, false));
         }
     };
     set_load_kind(LOAD_KIND_BIFF_CALAMINE);
@@ -755,7 +760,7 @@ fn load_biff_native_stream(
     }
     wb.load_incomplete = diag.has_fatal();
     mark_uncalculated_import(&mut wb, pf.has_uncalced);
-    Ok((wb, diag, true))
+    Ok((wb, diag, true, false))
 }
 
 fn load_document_contents_xlsb(
@@ -841,7 +846,8 @@ fn load_document_contents(
             } else {
                 None
             };
-            let (mut wb, mut diag, cells_complete) = load_biff_native_stream(path, &pf, ctrl.clone())?;
+            let (mut wb, mut diag, cells_complete, fast_formulas_complete) =
+                load_biff_native_stream(path, &pf, ctrl.clone())?;
 
             // Without a converter, a fully modeled validation workbook may still
             // have passive CFB properties. Retain its original container so that
@@ -964,6 +970,11 @@ fn load_document_contents(
                 let _ = handle.join();
             }
             wb.load_incomplete = diag.has_fatal();
+            if let Some(digest) = wb.biff8_source
+                && fast_formulas_complete
+            {
+                biff8::cache_baseline(digest, &wb, &diag, cells_complete);
+            }
             return Ok((wb, diag));
         }
     }
@@ -6125,11 +6136,13 @@ fn try_save_encrypted_delta_in_memory(
         || wb.load_incomplete
         || wb.has_vba
         || wb.office_source.is_some()
-        || !wb.pivot_cache_base.definitions.is_empty()
         || !wb.sources.is_empty()
         || !wb.links.is_empty()
         || wb.links_removed
-        || !wb.pivots.is_empty()
+        || wb
+            .pivots
+            .iter()
+            .any(|p| p.needs_rebuild(wb) || p.imported_part.is_some())
         || !wb.external_pivots.is_empty()
         || !wb.pivots_removed_parts.is_empty()
         || !wb.pivot_calc_fields.is_empty()
@@ -6212,7 +6225,7 @@ fn try_save_encrypted_delta_in_memory(
         || base_zip.index_for_name("xl/cellimages.xml").is_some()
         || base_zip
             .file_names()
-            .any(|n| n.starts_with("xl/richData/") || n.starts_with("xl/pivotTables/"))
+            .any(|n| n.starts_with("xl/richData/"))
     {
         return Ok(None);
     }
@@ -6507,20 +6520,41 @@ fn try_load_ooxml_from_memory(
         Err(error) => return Some(Err(error)),
     }
     let mut zip_has_vba = false;
+    let mut zip_has_drawing = false;
+    let mut zip_has_sheet_rels = false;
+    let mut zip_has_table = false;
+    let mut zip_has_comments = false;
+    let mut zip_has_charts = false;
+    let mut zip_has_external_links = false;
     for name in shared_zip.file_names() {
         if name == "xl/vbaProject.bin" {
             zip_has_vba = true;
         } else if name == "docProps/custom.xml"
             || name.eq_ignore_ascii_case("xl/cellimages.xml")
-            || name.contains("worksheets/_rels/")
-            || name.contains("externalLink")
-            || name.contains("drawing")
-            || name.contains("tables/table")
-            || name.contains("charts/chart")
-            || name.contains("comments")
-            || name.contains("threadedComment")
+            || name.starts_with("xl/media/")
         {
+            // Keep encrypted workbooks with embedded pictures on the decrypted-temp path
+            // so lazy `wb.media_path()` rendering can read `xl/media/*` without re-decrypting.
             return None;
+        } else {
+            if name.contains("drawing") {
+                zip_has_drawing = true;
+            }
+            if name.contains("worksheets/_rels/") {
+                zip_has_sheet_rels = true;
+            }
+            if name.contains("tables/table") {
+                zip_has_table = true;
+            }
+            if name.contains("comments") || name.contains("threadedComment") {
+                zip_has_comments = true;
+            }
+            if name.contains("charts/chart") {
+                zip_has_charts = true;
+            }
+            if name.contains("externalLink") {
+                zip_has_external_links = true;
+            }
         }
     }
     let meta = match sheets::workbook_metadata(&mut shared_zip) {
@@ -6532,9 +6566,15 @@ fn try_load_ooxml_from_memory(
     };
     let workbook_xml = meta.xml;
     let targets = meta.targets;
-    if workbook_xml.contains("_sc_src_") || workbook_xml.contains("externalReference") {
+    if workbook_xml.contains("_sc_src_") {
         return None;
     }
+    let has_external_refs = zip_has_external_links || workbook_xml.contains("externalReference");
+    let loaded_links = if has_external_refs {
+        crate::xlinks::read_from_zip(&mut shared_zip)
+    } else {
+        Vec::new()
+    };
 
     set_load_kind(LOAD_KIND_OOXML);
     let mut diag = LoadDiag::default();
@@ -6554,7 +6594,7 @@ fn try_load_ooxml_from_memory(
         names: defined_names,
         hidden_names,
         sources: Vec::new(),
-        links: Vec::new(),
+        links: loaded_links,
         links_removed: false,
         names_dirty: false,
         pivot_shifts: Vec::new(),
@@ -6618,20 +6658,21 @@ fn try_load_ooxml_from_memory(
     diag.open_formula_cache.declared_current = declaration == CacheDeclaration::Current;
     drop(workbook_xml);
 
+    let drawing_cache = DrawingXmlCache::new();
     let style_lookup = sheets::StyleLookup::new(
         std::mem::replace(&mut wb.styles, crate::style::StyleTable::new()),
         std::collections::HashMap::new(),
         &header.parsed_styles,
     );
     let loaded_res = sheets::worksheets(
-        None,
+        Some(&drawing_cache),
         &mut shared_zip,
         &header,
         &targets,
         &style_lookup,
         &header.parsed_styles.dxfs,
         header.parsed_styles.dxf_ext,
-        false,
+        zip_has_drawing || zip_has_sheet_rels,
         ctrl,
     );
     let (styles_back, mut style_ids, canonical_style_xfs) = style_lookup.into_inner();
@@ -6639,6 +6680,16 @@ fn try_load_ooxml_from_memory(
     let loaded = match loaded_res {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
+    };
+    let mut tables = if zip_has_table || zip_has_sheet_rels {
+        crate::table::load_with_filter_xml_from_zip(&mut shared_zip, &targets)
+    } else {
+        Default::default()
+    };
+    let side_notes = if zip_has_comments || zip_has_sheet_rels {
+        crate::notes::load_notes_from_zip(&mut shared_zip, &targets).unwrap_or_default()
+    } else {
+        Default::default()
     };
     let mut clean_fast_meta_outer: std::collections::HashMap<
         String,
@@ -6676,6 +6727,26 @@ fn try_load_ooxml_from_memory(
     }
     if wb.sheets.is_empty() {
         wb.sheets.push(Sheet::new("Sheet1"));
+    }
+    for sheet in wb.sheets.iter_mut() {
+        if let Some(list) = tables.remove(&sheet.name) {
+            let dxfs = &header.parsed_styles.dxfs[..];
+            let layout = layouts.entry(sheet.name.clone()).or_default();
+            let single = list.len() == 1;
+            for (mut table, xml) in list {
+                table.filter = crate::table::parse_filter(&table, xml.as_deref(), dxfs);
+                if single && layout.filter.is_none() {
+                    layout.filter = table.filter.take().map(|f| *f);
+                } else if layout
+                    .filter
+                    .as_ref()
+                    .is_some_and(|f| Some(f.range) == table.filter_range())
+                {
+                    table.filter = None;
+                }
+                sheet.tables.push(table);
+            }
+        }
     }
 
     {
@@ -6767,6 +6838,32 @@ fn try_load_ooxml_from_memory(
         }
     }
 
+    if !side_notes.is_empty() {
+        for sheet in wb.sheets.iter_mut() {
+            if let Some(list) = side_notes.get(&sheet.name) {
+                for n in list {
+                    sheet
+                        .notes
+                        .insert(crate::model::CellRef::new(n.r, n.c), n.clone());
+                }
+            }
+        }
+    }
+    if zip_has_comments || zip_has_sheet_rels {
+        if let Ok(all_threads) =
+            crate::notes::load_threaded_comments_from_zip(&mut shared_zip, &targets)
+        {
+            for sheet in wb.sheets.iter_mut() {
+                if let Some(list) = all_threads.get(&sheet.name) {
+                    for tc in list {
+                        sheet
+                            .threads
+                            .insert(crate::model::CellRef::new(tc.r, tc.c), tc.clone());
+                    }
+                }
+            }
+        }
+    }
     let delta_styles = delta::StyleMap::with_canonical(&style_ids, canonical_style_xfs, &wb.styles);
     for sheet in wb.sheets.iter_mut() {
         if let Some(&vis) = states.get(&sheet.name) {
@@ -6784,11 +6881,31 @@ fn try_load_ooxml_from_memory(
             }
         }
     }
+    if zip_has_charts || zip_has_drawing {
+        match crate::charts::load_charts_all_from_zip(
+            &mut shared_zip,
+            &targets,
+            Some(&drawing_cache),
+            &wb.sheets,
+            Some(&wb.styles),
+            wb.date_system,
+        ) {
+            Ok(all) => {
+                for (idx, sheet) in wb.sheets.iter_mut().enumerate() {
+                    if let Some(list) = all.get(&(idx as u32)) {
+                        sheet.charts = list.clone();
+                    }
+                }
+            }
+            Err(e) => diag.push(None, "xl/charts", "全部图表", format!("{e:#}"), true),
+        }
+    }
     wb.pivot_cache_base = std::sync::Arc::new(crate::model::PivotCacheBase {
         definitions: pivot_definitions_with_zip(Some(&mut shared_zip), path),
         sheets: wb.sheets.iter().map(|s| (s.identity, s.name.clone())).collect(),
     });
-    (wb.pivots, wb.external_pivots) = crate::pivot_parse::load_all_from_zip(&mut shared_zip, &wb);
+    (wb.pivots, wb.external_pivots) =
+        crate::pivot_parse::load_all_from_zip_with_cache(&mut shared_zip, &wb, Some(&drawing_cache));
     wb.audit = crate::audit::read_from_zip(&mut shared_zip);
     if let Some(log) = wb.audit.log.as_ref().cloned() {
         log.bind_workbook_sheets(&mut wb);
@@ -7947,10 +8064,7 @@ fn save_plain_at(
             );
         }
 
-        commit_stage_fast(path, None, wb, &mut trusted_parts, &mut updated_clean_shells)
-            .context("保存第一阶段补丁落盘失败")?;
-
-        // 透视表缓存里的源区域
+        // 透视表缓存里的源区域（均阶段感知，保持 Stage 1 持续合并，免掉多余全包落盘）
         if !wb.external_pivots.is_empty() {
             must_save!("external-pivot-location", crate::pivot_parse::external::write_locations(path, wb));
         }
@@ -7969,21 +8083,15 @@ fn save_plain_at(
             .context("名称回写失败")?;
         }
 
-        // 收集当前目标包实际已存在的部件集合：
+        // 收集当前目标包实际已存在的部件集合（复用当前活跃 stage 视图，零额外磁盘重开）：
         // - 新建基准包（fresh_base）尚无旧图表部件；
         // - 共享盘访客从 T0 基准包另存副本或接管保存时，宿主随后落盘并经 `OoxmlChartSaveReceipt`
         //   回填的 `ch.part` 并不在 T0 基准包里，必须按新图表插入而非对不存在的部件执行 `replace_chart`。
         if !fresh_base && has_any_charts {
-            base_zip_parts = std::fs::File::open(path)
-                .ok()
-                .and_then(|f| {
-                    zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, f)).ok()
-                })
-                .map(|z| z.file_names().map(str::to_owned).collect())
-                .unwrap_or_default();
+            base_zip_parts = crate::patch::stage_entries(path).into_iter().collect();
         }
 
-        // 图表删除、内容改写、锚点移动与引用改写（仅对当前目标包内真实存在的旧图表部件执行原地更新）
+        // 图表删除、内容改写、锚点移动与引用改写（均已阶段感知，与后续表格/CF/DV/外链合并为单次 ZIP 落盘）
         if !fresh_base {
             for sheet in wb.sheets.iter() {
                 if !sheet.charts_dirty && sheet.deleted_charts.is_empty() {
@@ -8029,9 +8137,6 @@ fn save_plain_at(
                 }
             }
         }
-
-        // 第二批内存暂存合并：表格对象挂载/条件格式/数据验证/冻结/筛选/分页与外链缓存
-        crate::patch::begin_stage_for(path);
 
         // 表格对象挂载：仅新建表或故障注入检查时挂载（既有基准表的 tableParts 已由原生重打包完整保留）
         if !can_bypass {
@@ -8372,6 +8477,7 @@ fn save_plain_at(
     if threaded_write_sheets > 1 {
         commit_stage_fast(path, None, wb, &mut trusted_parts, &mut updated_clean_shells)
             .context("保存多表线程批注前落盘失败")?;
+        crate::patch::begin_stage_for(path);
     }
     // 批注：原生写入 commentsN.xml + vmlDrawingN.vml，删空时清掉旧部件；
     // 已由 xlsx_delta 就地补丁的表不再整份覆写，避免毁掉线程批注与 VML 控件。
@@ -8399,12 +8505,8 @@ fn save_plain_at(
             );
         }
     }
-    // 表格对象：`table::sync_with_tables` 内部 `rewrite_zip_skip_where` 直接读写磁盘 ZIP（非 stage 感知），
-    // 因此仅在存在 `tables_dirty` 表时先落盘当前 stage（释放句柄并避免后续 `commit_stage_fast` 用旧暂存覆盖删表结果）。
-    if wb.sheets.iter().any(|s| s.tables_dirty) {
-        commit_stage_fast(path, None, wb, &mut trusted_parts, &mut updated_clean_shells)
-            .context("保存表格变更前落盘失败")?;
-    }
+    // 表格对象：`table::sync_with_tables` 及其底层 `rewrite_zip_skip_where` 已全面阶段感知，
+    // 直接并入当前 Stage 3 暂存窗口，避免每张脏表各自整包重写 ZIP。
     for sheet in &wb.sheets {
         if sheet.tables_dirty {
             must_save!(
@@ -8413,7 +8515,9 @@ fn save_plain_at(
             );
         }
     }
-    crate::patch::begin_stage_for(path);
+    if !crate::patch::stage_active_for(path) {
+        crate::patch::begin_stage_for(path);
+    }
     if !table_filters.is_empty() {
         must_save!("table-filters", write_table_filters(path, &table_filters));
     }
@@ -8495,51 +8599,11 @@ fn save_plain_at(
         rebuilt_non_canonical_xfs.extend(fresh_res.rebuilt_non_canonical_xfs);
     }
     // 透视表的 numFmtId 引用最终写入的样式表，须在流式工作表落盘后注册。
-    // 一等公民数据透视表对象：仅对新建或已修改的透视表写出真 pivotTable 部件（未改动的导入透视表原样保留）
-    for model in &wb.pivots {
-        if !model.needs_rebuild(wb) {
-            continue;
-        }
-        // 源工作表已被删除时，保留目标表静态数值而不阻断整个工作簿保存
-        let source_exists = wb.sheets.iter().any(|s| {
-            model.source_sheet_id == Some(s.identity)
-                || s.name.eq_ignore_ascii_case(&model.source_sheet)
-        });
-        if !source_exists {
-            continue;
-        }
-        crate::pivot_xml::attach_model_for_session_wb(
-            path,
-            wb,
-            model,
-            wb.pivot_session.token(),
-        )
-        .context("数据透视表部件写入失败")?;
-    }
-    crate::pivot_parse::controls::share(path,wb).context("共享透视缓存更新失败")?;
-    crate::pivot_parse::controls::prune(path,wb).context("透视表控件关系更新失败")?;
-    // C12.4 计算字段：紧跟在透视表部件之后写缓存定义
-    if !wb.pivot_calc_fields.is_empty() {
-        let mut by_sheet: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
-            std::collections::BTreeMap::new();
-        for (si, n, f) in &wb.pivot_calc_fields {
-            let name = wb
-                .sheets
-                .get(*si)
-                .map(|s| s.name.as_str())
-                .unwrap_or_default();
-            by_sheet
-                .entry(name)
-                .or_default()
-                .push((n.as_str(), f.as_str()));
-        }
-        for (sheet, refs) in by_sheet {
-            crate::pivot_xml::add_calculated_fields_on(path, sheet, &refs)
-                .context("计算字段写入失败")?;
-        }
-    }
-    let mut created_charts = std::collections::HashMap::new();
-    for sheet in wb.sheets.iter() {
+    // 将所有需要重建的透视表、计算字段与新建图表并入同一个 PATCH_STAGE 窗口，
+    // 避免每张透视表/新图表各自整包重写一次 ZIP。
+    let any_pivot_rebuild = wb.pivots.iter().any(|m| m.needs_rebuild(wb));
+    let mut pending_new_charts: Vec<(usize, Vec<(usize, &crate::charts::Chart)>)> = Vec::new();
+    for (si, sheet) in wb.sheets.iter().enumerate() {
         let new_charts: Vec<_> = sheet
             .charts
             .iter()
@@ -8551,62 +8615,140 @@ fn save_plain_at(
                         && !matches!(ch.kind, crate::charts::ChartKind::Unknown))
             })
             .collect();
-        if new_charts.is_empty() {
-            continue;
-        }
-        let existing_parts: std::collections::HashSet<String> = if fresh_base {
-            std::collections::HashSet::new()
-        } else {
-            crate::charts::load_charts(path, &sheet.name)
-                .map(|list| list.into_iter().map(|c| c.part).collect())
-                .unwrap_or_default()
-        };
-        for (_, chart) in &new_charts {
-            let mut committed = (*chart).clone();
-            if committed.series.iter().any(|series| !series.val_ref.is_empty()) {
-                let _ = crate::chart_write::refresh_series_from_refs(wb, &sheet.name, &mut committed);
-            }
-            crate::chart_write::insert_chart(path, &sheet.name, &committed)?;
-        }
-        let generated: Vec<_> = crate::charts::load_charts(path, &sheet.name)?
-            .into_iter()
-            .filter(|c| !existing_parts.contains(&c.part))
-            .collect();
-        anyhow::ensure!(
-            generated.len() >= new_charts.len(),
-            "图表写入后的关系数量不一致"
-        );
-        let tail_start = generated.len() - new_charts.len();
-        for ((i, _), chart) in new_charts
-            .into_iter()
-            .zip(generated.into_iter().skip(tail_start))
-        {
-            created_charts.insert((sheet.identity, i), (chart.part, chart.drawing));
+        if !new_charts.is_empty() {
+            pending_new_charts.push((si, new_charts));
         }
     }
-    for sheet in wb.sheets.iter().filter(|sh| {
-        !sh.charts.is_empty()
-            && (fresh_base
-                || sh.charts_dirty
-                || sh.pictures_dirty
-                || created_charts.keys().any(|(id, _)| *id == sh.identity))
-    }) {
-        let on_disk = crate::charts::load_charts(path, &sheet.name)?;
-        let drawings: std::collections::HashSet<_> = on_disk.iter().map(|c| c.drawing.as_str()).collect();
-        for drawing in drawings {
-            let original: Vec<_> = on_disk.iter().filter(|ch| ch.drawing == drawing).collect();
-            let wanted: Vec<_> = sheet.charts.iter().enumerate().filter_map(|(i, ch)| {
-                let (part, owner) = if let Some((part, owner)) = created_charts.get(&(sheet.identity, i)) {
-                    (part.as_str(), owner.as_str())
-                } else if !fresh_base && !ch.part.is_empty() && base_zip_parts.contains(&ch.part) {
-                    (ch.part.as_str(), ch.drawing.as_str())
-                } else {
-                    return None;
-                };
-                (owner == drawing).then_some((part, ch.anchor, ch.rotation, ch.picture_depth))
-            }).collect();
-            must_save!("chart-anchor", crate::chart_write::write_chart_layout(path,drawing,&original,&wanted));
+    let mut created_charts = std::collections::HashMap::new();
+    if any_pivot_rebuild || !pending_new_charts.is_empty() {
+        crate::patch::begin_stage_for(path);
+        let stage_res: Result<()> = (|| {
+            // 一等公民数据透视表对象：仅对新建或已修改的透视表写出真 pivotTable 部件（未改动的导入透视表原样保留）
+            for model in &wb.pivots {
+                if !model.needs_rebuild(wb) {
+                    continue;
+                }
+                // 源工作表已被删除时，保留目标表静态数值而不阻断整个工作簿保存
+                let source_exists = wb.sheets.iter().any(|s| {
+                    model.source_sheet_id == Some(s.identity)
+                        || s.name.eq_ignore_ascii_case(&model.source_sheet)
+                });
+                if !source_exists {
+                    continue;
+                }
+                crate::pivot_xml::attach_model_for_session_wb(
+                    path,
+                    wb,
+                    model,
+                    wb.pivot_session.token(),
+                )
+                .context("数据透视表部件写入失败")?;
+            }
+            for (si, new_charts) in &pending_new_charts {
+                let sheet = &wb.sheets[*si];
+                for &(i, chart) in new_charts {
+                    let mut committed = (*chart).clone();
+                    if committed.series.iter().any(|series| !series.val_ref.is_empty()) {
+                        let _ = crate::chart_write::refresh_series_from_refs(
+                            wb,
+                            &sheet.name,
+                            &mut committed,
+                        );
+                    }
+                    let (part, drawing) =
+                        crate::chart_write::insert_chart_returning(path, &sheet.name, &committed)?;
+                    created_charts.insert((sheet.identity, i), (part, drawing));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = stage_res {
+            crate::patch::clear_stage();
+            return Err(e);
         }
+        crate::patch::commit_stage(path).context("透视表与新图表补丁落盘失败")?;
+    }
+    crate::pivot_parse::controls::share(path,wb).context("共享透视缓存更新失败")?;
+    crate::pivot_parse::controls::prune(path,wb).context("透视表控件关系更新失败")?;
+    let layout_sheets: Vec<(&crate::model::Sheet, Vec<crate::charts::Chart>)> = wb
+        .sheets
+        .iter()
+        .filter(|sh| {
+            !sh.charts.is_empty()
+                && (fresh_base
+                    || sh.charts_dirty
+                    || sh.pictures_dirty
+                    || created_charts.keys().any(|(id, _)| *id == sh.identity))
+        })
+        .map(|sh| {
+            let on_disk = crate::charts::load_charts(path, &sh.name)?;
+            Ok((sh, on_disk))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if !wb.pivot_calc_fields.is_empty() || !layout_sheets.is_empty() {
+        crate::patch::begin_stage_for(path);
+        let post_share_res: Result<()> = (|| {
+            // C12.4 计算字段：必须在 `controls::share` / `controls::prune` 重定向共享缓存之后写入，
+            // 避免次透视表的计算字段被写到已孤立的旧缓存里。
+            if !wb.pivot_calc_fields.is_empty() {
+                let mut by_sheet: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
+                    std::collections::BTreeMap::new();
+                for (si, n, f) in &wb.pivot_calc_fields {
+                    let name = wb
+                        .sheets
+                        .get(*si)
+                        .map(|s| s.name.as_str())
+                        .unwrap_or_default();
+                    by_sheet
+                        .entry(name)
+                        .or_default()
+                        .push((n.as_str(), f.as_str()));
+                }
+                for (sheet, refs) in by_sheet {
+                    crate::pivot_xml::add_calculated_fields_on(path, sheet, &refs)
+                        .context("计算字段写入失败")?;
+                }
+            }
+            for (sheet, on_disk) in &layout_sheets {
+                let drawings: std::collections::HashSet<_> =
+                    on_disk.iter().map(|c| c.drawing.as_str()).collect();
+                for drawing in drawings {
+                    let original: Vec<_> =
+                        on_disk.iter().filter(|ch| ch.drawing == drawing).collect();
+                    let wanted: Vec<_> = sheet
+                        .charts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, ch)| {
+                            let (part, owner) =
+                                if let Some((part, owner)) = created_charts.get(&(sheet.identity, i))
+                                {
+                                    (part.as_str(), owner.as_str())
+                                } else if !fresh_base
+                                    && !ch.part.is_empty()
+                                    && base_zip_parts.contains(&ch.part)
+                                {
+                                    (ch.part.as_str(), ch.drawing.as_str())
+                                } else {
+                                    return None;
+                                };
+                            (owner == drawing)
+                                .then_some((part, ch.anchor, ch.rotation, ch.picture_depth))
+                        })
+                        .collect();
+                    must_save!(
+                        "chart-anchor",
+                        crate::chart_write::write_chart_layout(path, drawing, &original, &wanted)
+                    );
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = post_share_res {
+            crate::patch::clear_stage();
+            return Err(e);
+        }
+        crate::patch::commit_stage(path).context("计算字段与图表布局补丁落盘失败")?;
     }
     crate::excel_multiselect::sync(path, wb)?;
     if !handled_audit {
@@ -8974,7 +9116,7 @@ fn apply_cf_patch(
             Option<(u32, u32)>,
             bool,
             String,
-            std::collections::HashSet<u32>,
+            Option<(&crate::layout::HiddenIndices, &crate::layout::HiddenIndices)>,
             bool,
             crate::page::PageSetup,
             bool,
@@ -9091,14 +9233,9 @@ fn apply_cf_patch(
                         sheet.freeze,
                         freeze_needed,
                         af,
-                        {
-                            // 屏蔽行两种来源必须合并：筛选条件命中的 hidden_rows
-                            // 和用户手动隐藏的 hidden_rows_user。关闭筛选时只清 hidden_rows，
-                            // 不能把手动隐藏的行一起抹掉。
-                            let mut hidden: std::collections::HashSet<u32> = sheet.hidden_rows.iter().copied().collect();
-                            hidden.extend(sheet.hidden_rows_user.iter().copied());
-                            hidden
-                        },
+                        // 屏蔽行两种来源必须合并：筛选条件命中的 hidden_rows 和用户手动隐藏的
+                        // hidden_rows_user。直接借用压缩区间，不在 !filter_needed 时构造百万行 HashSet。
+                        filter_needed.then_some((&sheet.hidden_rows, &sheet.hidden_rows_user)),
                         filter_needed,
                         sheet.page.clone(),
                         sheet.page_dirty,
@@ -9134,7 +9271,9 @@ fn apply_cf_patch(
                     }
                     if do_filter && *f_dirty {
                         x = crate::patch::insert_auto_filter(&x, af);
-                        x = crate::patch::set_hidden_rows(&x, hidden);
+                        if let Some((h_filter, h_user)) = hidden {
+                            x = crate::patch::set_hidden_rows_indices(&x, h_filter, h_user);
+                        }
                     }
                     if do_page && *page_dirty {
                         x = crate::patch::set_page_xml(&x, page);
@@ -13942,6 +14081,9 @@ fn convert_style(st: &calamine::Style) -> crate::style::CellStyle {
 /// 只读 OOXML 包里的一个部件，不解压整本工作簿。
 /// 开始页用它取 `docProps/thumbnail.jpeg`；文件没有这个部件时返回 None。
 pub fn read_part(path: &Path, name: &str) -> Option<Vec<u8>> {
+    if crate::patch::stage_active_for(path) {
+        return crate::patch::stage_read_part(path, name);
+    }
     let file = std::fs::File::open(path).ok()?;
     let mut zip = zip::ZipArchive::new(file).ok()?;
     let mut entry = zip.by_name(name).ok()?;

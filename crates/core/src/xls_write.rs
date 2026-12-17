@@ -2302,15 +2302,67 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         {
             bail!("工作表 {} 的冻结窗格超出 .xls 范围，请另存为 .xlsx", sheet.name);
         }
+        let first_oob_axis_row = sheet
+            .rows
+            .spans()
+            .last()
+            .filter(|s| s.end > u16::MAX as u32)
+            .and_then(|_| {
+                sheet
+                    .rows
+                    .spans()
+                    .iter()
+                    .find(|s| s.end > u16::MAX as u32)
+                    .map(|s| (s.start.max(u16::MAX as u32 + 1), 0))
+            });
+        let first_oob_axis_col = sheet
+            .cols
+            .spans()
+            .last()
+            .filter(|s| s.end > u8::MAX as u32)
+            .and_then(|_| {
+                sheet
+                    .cols
+                    .spans()
+                    .iter()
+                    .find(|s| s.end > u8::MAX as u32)
+                    .map(|s| (0, s.start.max(u8::MAX as u32 + 1)))
+            });
+        let first_oob_row_style = sheet
+            .row_styles
+            .spans()
+            .last()
+            .filter(|s| s.end > u16::MAX as u32)
+            .and_then(|_| {
+                sheet
+                    .row_styles
+                    .spans()
+                    .iter()
+                    .find(|s| s.end > u16::MAX as u32)
+                    .map(|s| (s.start.max(u16::MAX as u32 + 1), 0))
+            });
+        let first_oob_col_style = sheet
+            .col_styles
+            .spans()
+            .last()
+            .filter(|s| s.end > u8::MAX as u32)
+            .and_then(|_| {
+                sheet
+                    .col_styles
+                    .spans()
+                    .iter()
+                    .find(|s| s.end > u8::MAX as u32)
+                    .map(|s| (0, s.start.max(u8::MAX as u32 + 1)))
+            });
         let meta_coords = sheet
             .notes
             .keys()
             .copied()
             .map(|pos| (pos.row, pos.col))
-            .chain(sheet.rows.custom_pairs().into_iter().map(|(row, _)| (row, 0)))
-            .chain(sheet.cols.custom_pairs().into_iter().map(|(col, _)| (0, col)))
-            .chain(sheet.row_styles.keys().map(|&row| (row, 0)))
-            .chain(sheet.col_styles.keys().map(|&col| (0, col)))
+            .chain(first_oob_axis_row)
+            .chain(first_oob_axis_col)
+            .chain(first_oob_row_style)
+            .chain(first_oob_col_style)
             .chain(
                 sheet
                     .merges
@@ -3497,4 +3549,29 @@ mod tests {
         assert!(re.styles.get(rsh.style_of(13, 8)).fill.is_some());
     }
 
+    #[test]
+    fn bounds_check_rejects_million_row_axis_and_row_styles_in_o1() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = Workbook::new_blank();
+        let sid = wb.styles.intern(CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        wb.sheets[0].row_styles.set_range(0, 999_999, sid);
+        let t0 = std::time::Instant::now();
+        let err = write(&dir.path().join("oob_row_styles.xls"), &wb).unwrap_err();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "OOB row_styles check must inspect last span in O(1), took {:?}",
+            t0.elapsed()
+        );
+        assert!(format!("{err:#}").contains("65536"), "{err:#}");
+
+        let mut wb2 = Workbook::new_blank();
+        wb2.sheets[0].rows.set(70_000, 24.0);
+        let t1 = std::time::Instant::now();
+        let err2 = write(&dir.path().join("oob_rows.xls"), &wb2).unwrap_err();
+        assert!(t1.elapsed() < std::time::Duration::from_millis(100));
+        assert!(format!("{err2:#}").contains("65536"), "{err2:#}");
+    }
 }

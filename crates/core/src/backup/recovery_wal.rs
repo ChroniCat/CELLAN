@@ -574,10 +574,6 @@ pub fn compute_wal_delta(prev: &Workbook, cur: &Workbook) -> DeltaOutcome {
             }
         }
         if p.styles.version() != c.styles.version() {
-            // Bound explicit style diff work; massive style maps fall back cleanly to compaction.
-            if p.styles.len().max(c.styles.len()) > 16_384 {
-                return DeltaOutcome::FullSnapshot;
-            }
             let style_op = |id: u16| -> Option<Option<(Box<CellStyle>, bool)>> {
                 if id == 0 {
                     return Some(None);
@@ -594,7 +590,10 @@ pub fn compute_wal_delta(prev: &Workbook, cur: &Workbook) -> DeltaOutcome {
                     cur.styles.quote_of(id),
                 )))
             };
-            for (k, &old_id) in p.styles.iter() {
+            // Page/slab-level Arc::ptr_eq diff: skips unchanged style pages in O(1)
+            // even on sheets with >16,384 styled cells, bounded only by `MAX_WAL_DELTA_OPS`.
+            for k in c.styles.changed_keys(&p.styles) {
+                let old_id = p.styles.get(&k).copied().unwrap_or(0);
                 let new_id = c.styles.get(&k).copied().unwrap_or(0);
                 if old_id != new_id {
                     let Some(style) = style_op(new_id) else {
@@ -611,19 +610,19 @@ pub fn compute_wal_delta(prev: &Workbook, cur: &Workbook) -> DeltaOutcome {
                     }
                 }
             }
-            for (k, &new_id) in c.styles.iter() {
-                if p.styles.get(&k).is_none() && new_id != 0 {
-                    let Some(style) = style_op(new_id) else {
-                        return DeltaOutcome::FullSnapshot;
-                    };
-                    ops.push(WalOp::SetCellStyle {
-                        sheet_idx: si_u32,
-                        row: k.row,
-                        col: k.col,
-                        style,
-                    });
-                    if ops.len() > MAX_WAL_DELTA_OPS {
-                        return DeltaOutcome::FullSnapshot;
+            for k in p.styles.changed_keys(&c.styles) {
+                if c.styles.get(&k).is_none() {
+                    let old_id = p.styles.get(&k).copied().unwrap_or(0);
+                    if old_id != 0 {
+                        ops.push(WalOp::SetCellStyle {
+                            sheet_idx: si_u32,
+                            row: k.row,
+                            col: k.col,
+                            style: None,
+                        });
+                        if ops.len() > MAX_WAL_DELTA_OPS {
+                            return DeltaOutcome::FullSnapshot;
+                        }
                     }
                 }
             }
@@ -951,5 +950,43 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_delta_stays_incremental_beyond_16384_styled_cells() {
+        let mut prev = Workbook::new_blank();
+        let sid_a = prev.styles.intern(CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let sid_b = prev.styles.intern(CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        for c in 0..4u32 {
+            for r in 0..5_000u32 {
+                prev.sheet_mut(0).set_style(r, c, sid_a);
+            }
+        }
+        assert_eq!(prev.sheet(0).styles.len(), 20_000);
+
+        let mut cur = prev.clone();
+        cur.sheet_mut(0).set_style(10, 0, sid_b);
+        cur.sheet_mut(0).set_style(11, 0, 0);
+
+        let t0 = std::time::Instant::now();
+        let outcome = compute_wal_delta(&prev, &cur);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(50),
+            "page-level style diff must skip unchanged slabs in O(mutated pages), took {:?}",
+            t0.elapsed()
+        );
+        match outcome {
+            DeltaOutcome::Delta(ops) => {
+                assert_eq!(ops.len(), 2, "only the 2 modified style cells should emit WAL ops");
+            }
+            DeltaOutcome::NoChange => panic!("expected incremental Delta beyond 16,384 styled cells, got NoChange"),
+            DeltaOutcome::FullSnapshot => panic!("expected incremental Delta beyond 16,384 styled cells, got FullSnapshot"),
+        }
     }
 }

@@ -1432,15 +1432,29 @@ fn coordinates(
     }
     // Axis defaults need package XF numbers, not CELLAN's interned IDs.
     // Keep the model sparse; only occupied inheriting cells also receive an s.
-    for (dirty, prior, current, axis) in [
-        (sheet.row_styles_dirty, &source.row_styles, &sheet.row_styles, &mut changed_styles.rows),
-        (sheet.col_styles_dirty, &source.col_styles, &sheet.col_styles, &mut changed_styles.cols),
+    // Diff via run-length spans in O(spans) instead of expanding 1M-row keys,
+    // and bail out of delta mode if >65k rows actually changed style.
+    const MAX_DELTA_AXIS_DIFF_ROWS: usize = 65_536;
+    for (is_rows, dirty, prior, current, axis) in [
+        (true, sheet.row_styles_dirty, &source.row_styles, &sheet.row_styles, &mut changed_styles.rows),
+        (false, sheet.col_styles_dirty, &source.col_styles, &sheet.col_styles, &mut changed_styles.cols),
     ] {
-        if !dirty { continue; }
-        for pos in prior.keys().chain(current.keys()) {
-            let old = prior.get(pos).copied();
-            let new = current.get(pos).copied();
-            if old == new || axis.contains_key(pos) { continue; }
+        if !dirty || prior.ptr_eq(current) { continue; }
+        let mut diff_spans: Vec<(u32, u32, Option<u16>, Option<u16>)> = Vec::new();
+        let mut total_diff: usize = 0;
+        let mut overflow = false;
+        prior.visit_diff_spans(current, |lo, hi, old, new| {
+            let count = (hi - lo) as usize + 1;
+            total_diff = total_diff.saturating_add(count);
+            if is_rows && total_diff > MAX_DELTA_AXIS_DIFF_ROWS {
+                overflow = true;
+                return std::ops::ControlFlow::Break(());
+            }
+            diff_spans.push((lo, hi, old, new));
+            std::ops::ControlFlow::Continue(())
+        });
+        if overflow { return None; }
+        for (lo, hi, old, new) in diff_spans {
             let xf = match new {
                 None => None,
                 Some(id) => {
@@ -1468,11 +1482,13 @@ fn coordinates(
                     }
                 }
             };
-            axis.insert(*pos,xf);
+            for pos in lo..=hi {
+                axis.insert(pos, xf);
+            }
         }
     }
     if !changed_styles.rows.is_empty() || !changed_styles.cols.is_empty() {
-        keys.extend(sheet.iter().filter_map(|(key,_)| {
+        keys.extend(sheet.iter_views().filter_map(|(key,_)| {
             (sheet.explicit_style_of(key.row,key.col).is_none() &&
                 (changed_styles.rows.contains_key(&key.row) || changed_styles.cols.contains_key(&key.col)))
                 .then_some(key)
@@ -2283,6 +2299,10 @@ fn merge_edit(xml: &str, sheet: &Sheet) -> Option<Edit> {
             }
         }
     }
+    // Every dynamic spill cell produced by formula evaluation is covered by its
+    // anchor's `spill_shapes` rectangle; only scan `sheet.spilled` if orphan
+    // spilled entries exist without a matching `spill_shapes` entry.
+    let orphan_spilled = sheet.spill_shapes.is_empty() && !sheet.spilled.is_empty();
     for rect in ranges {
         let overlaps =
             |(r, c, z, d): Rect| r <= rect.2 && rect.0 <= z && c <= rect.3 && rect.1 <= d;
@@ -2296,10 +2316,11 @@ fn merge_edit(xml: &str, sheet: &Sheet) -> Option<Edit> {
                     k.col.saturating_add(w.saturating_sub(1)),
                 ))
             })
-            || sheet
-                .spilled
-                .iter()
-                .any(|k| overlaps((k.row, k.col, k.row, k.col)))
+            || (orphan_spilled
+                && sheet
+                    .spilled
+                    .iter()
+                    .any(|k| overlaps((k.row, k.col, k.row, k.col))))
         {
             return None;
         }
@@ -7549,5 +7570,37 @@ mod tests {
                 "manual save with >= 4 cores must keep full parallel sparse band rewrite"
             );
         }
+    }
+
+    #[test]
+    fn delta_bails_out_cleanly_on_massive_row_style_diff_without_expanding_million_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("row-styles-delta.xlsx");
+        let out = dir.path().join("row-styles-delta-out.xlsx");
+        let mut seed = Workbook::new_blank();
+        let mut st = crate::style::CellStyle::default();
+        st.bold = true;
+        let bold_id = seed.styles.intern(st);
+        seed.sheets[0].set(0, 0, num(1.0));
+        seed.sheets[0].set_style(0, 0, bold_id);
+        save(&path, &seed).unwrap();
+
+        let (mut wb, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        let existing_bold = wb.sheets[0].style_of(0, 0);
+        assert_ne!(existing_bold, 0);
+
+        // Changing 70,000 rows' styles (> MAX_DELTA_AXIS_DIFF_ROWS = 65_536) must bail out
+        // cleanly in O(spans) instead of building a 1M-entry BTreeMap.
+        wb.sheets[0].row_styles.set_range(1, 900_000, existing_bold);
+        wb.sheets[0].row_styles_dirty = true;
+        let t0 = std::time::Instant::now();
+        let patched = write_if_supported(&path, &out, &wb).unwrap();
+        assert!(!patched, "massive >65k row_styles diff must cleanly bail out of delta path");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(200),
+            "bailout must be O(spans), took {:?}",
+            t0.elapsed()
+        );
     }
 }
