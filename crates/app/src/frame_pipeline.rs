@@ -3385,13 +3385,22 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                             .size(11.0)
                                             .color(fx_pal.text_weak),
                                     );
-                                }
-                                for (n, _, body) in names {
-                                    if ui_kit::popup_item(ui, &format!("{n}   ={body}"), true, 178.0)
-                                        .clicked()
-                                    {
-                                        pick = Some(n.clone());
-                                    }
+                                } else {
+                                    ui_kit::style_list_scrollbar(ui);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("name_box_dropdown_scroll")
+                                        .max_height(260.0)
+                                        .auto_shrink([false, true])
+                                        .show_rows(ui, 24.0, names.len(), |ui, row_range| {
+                                            for idx in row_range {
+                                                let (n, _, body) = &names[idx];
+                                                if ui_kit::popup_item(ui, &format!("{n}   ={body}"), true, 178.0)
+                                                    .clicked()
+                                                {
+                                                    pick = Some(n.clone());
+                                                }
+                                            }
+                                        });
                                 }
                             });
                         });

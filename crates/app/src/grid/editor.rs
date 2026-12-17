@@ -109,8 +109,80 @@ pub(super) fn paint_outside_dropdown_button(
     ));
 }
 
+fn grid_editor_size_cache_id() -> egui::Id {
+    egui::Id::new("grid_editor_measured_size_cache")
+}
+
+#[derive(Clone)]
+struct GridEditorSizeCache {
+    buf: String,
+    rich_fp: u64,
+    font_size_bits: u32,
+    font_family_fp: u64,
+    sw_bits: u32,
+    sh_bits: u32,
+    max_avail_w_bits: u32,
+    multiline: bool,
+    font_scale_bits: u32,
+    fonts_gen: u64,
+    style_fp: u64,
+    size: (f32, f32),
+}
+
+fn editor_rich_and_style_fp(
+    has_rich: bool,
+    ed: Option<&EditState>,
+    font: &FontId,
+    cell_st: Option<&sheetcore::style::CellStyle>,
+) -> (u64, u64, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut fh = std::collections::hash_map::DefaultHasher::new();
+    match &font.family {
+        egui::FontFamily::Proportional => 0u8.hash(&mut fh),
+        egui::FontFamily::Monospace => 1u8.hash(&mut fh),
+        egui::FontFamily::Name(n) => {
+            2u8.hash(&mut fh);
+            n.hash(&mut fh);
+        }
+    }
+    let font_family_fp = fh.finish();
+    if !has_rich {
+        return (0, font_family_fp, 0);
+    }
+    let mut rh = std::collections::hash_map::DefaultHasher::new();
+    if let Some(ed) = ed {
+        if let Some(runs) = ed.rich.borrow().as_deref() {
+            runs.len().hash(&mut rh);
+            for r in runs {
+                r.text.hash(&mut rh);
+                r.bold.hash(&mut rh);
+                r.italic.hash(&mut rh);
+                r.underline.hash(&mut rh);
+                r.strikethrough.hash(&mut rh);
+                r.size.map(f32::to_bits).hash(&mut rh);
+                r.font.hash(&mut rh);
+                r.color.hash(&mut rh);
+                r.vert_align.hash(&mut rh);
+            }
+        }
+    }
+    let rich_fp = rh.finish();
+    let mut sh = std::collections::hash_map::DefaultHasher::new();
+    if let Some(st) = cell_st {
+        st.bold.hash(&mut sh);
+        st.italic.hash(&mut sh);
+        st.size.to_bits().hash(&mut sh);
+        st.font.hash(&mut sh);
+        st.color.hash(&mut sh);
+    }
+    (rich_fp, font_family_fp, sh.finish())
+}
+
 pub(super) fn clear_grid_editor_rect(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(grid_editor_rect_cache_id(), None::<GridEditorRectCache>));
+    ctx.data_mut(|d| {
+        d.insert_temp(grid_editor_rect_cache_id(), None::<GridEditorRectCache>);
+        d.insert_temp(grid_editor_size_cache_id(), None::<GridEditorSizeCache>);
+    });
 }
 
 impl SheetApp {
@@ -644,6 +716,9 @@ impl SheetApp {
                     // 菜单剪切/粘贴可能晚于排版，不能把旧宽度缓存到新文本。仅动作帧重排一次。
                     if menu_was_open && out.galley.text() != ed.buf {
                         ed.cached_max_line_w.borrow_mut().take();
+                        ctx.data_mut(|d| {
+                            d.insert_temp(grid_editor_size_cache_id(), None::<GridEditorSizeCache>)
+                        });
                         ctx.request_discard("grid_edit_menu");
                     } else if !multiline && !ed.buf.contains('\n') {
                         // 普通单行键入复用最新 galley，宽度不足时当帧扩框。
@@ -1341,8 +1416,45 @@ impl SheetApp {
                 .is_some_and(|ed| ed.rich.borrow().is_some());
         let font_scale = self.interaction.paint_scale * self.doc.view.zoom;
         let max_avail_w = (max_right - sx - 2.0).max(sw);
-        if has_rich && let Some(ed) = self.editing.as_ref() {
-            let cell_st = self.editing_cell_style();
+        let fonts_gen = system_fonts::generation();
+        let cell_st_opt = has_rich.then(|| self.editing_cell_style());
+        let (rich_fp, font_family_fp, style_fp) = editor_rich_and_style_fp(
+            has_rich,
+            self.editing.as_ref(),
+            &font,
+            cell_st_opt.as_ref(),
+        );
+        let sw_bits = sw.to_bits();
+        let sh_bits = sh.to_bits();
+        let max_avail_w_bits = max_avail_w.to_bits();
+        let font_scale_bits = font_scale.to_bits();
+        let cached_size = ctx.data(|d| {
+            d.get_temp::<Option<GridEditorSizeCache>>(grid_editor_size_cache_id())
+                .flatten()
+                .filter(|c| {
+                    c.font_size_bits == f_bits
+                        && c.font_family_fp == font_family_fp
+                        && c.sw_bits == sw_bits
+                        && c.sh_bits == sh_bits
+                        && c.max_avail_w_bits == max_avail_w_bits
+                        && c.multiline == multiline
+                        && c.font_scale_bits == font_scale_bits
+                        && c.fonts_gen == fonts_gen
+                        && c.rich_fp == rich_fp
+                        && c.style_fp == style_fp
+                        && c.buf == buf
+                })
+                .map(|c| c.size)
+        });
+        if let Some((w, h)) = cached_size {
+            return (
+                Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(w, h)),
+                font,
+                multiline,
+            );
+        }
+        let (w, h) = if has_rich && let Some(ed) = self.editing.as_ref() {
+            let cell_st = cell_st_opt.unwrap_or_else(|| self.editing_cell_style());
             let pal = self.effective_grid_palette();
             let canvas_pal = pal.canvas_ui_palette();
             let mut job = rich_edit::text_job_with_style(
@@ -1366,53 +1478,70 @@ impl SheetApp {
             } else {
                 sh.max((raw_size.y + 4.0).ceil()).max((edit_fs + 3.0).ceil())
             };
-            return (
-                Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(w, h)),
-                font,
-                multiline,
-            );
-        }
-        let cached_w = self
-            .editing
-            .as_ref()
-            .and_then(|ed| {
-                ed.cached_max_line_w
-                    .borrow()
-                    .as_ref()
-                    .filter(|(t, fb, _)| *fb == f_bits && t == buf)
-                    .map(|&(_, _, w)| w)
-            });
-        let text_w = cached_w.unwrap_or_else(|| {
-            let measured = ctx.fonts(|f| {
-                buf.split('\n')
-                    .map(|line| {
-                        f.layout_no_wrap(line.to_string(), font.clone(), theme::palette().text)
-                            .size()
-                            .x
-                    })
-                    .fold(0.0f32, f32::max)
-            });
-            if let Some(ed) = self.editing.as_ref() {
-                *ed.cached_max_line_w.borrow_mut() = Some((buf.to_owned(), f_bits, measured));
-            }
-            measured
-        });
-        let w = (text_w + 16.0).max(sw).min(max_avail_w);
-        let lines = buf.split('\n').count().max(1) as f32;
-        let h = if multiline {
-            let line_h = (edit_fs * 1.28).max(16.0);
-            let min_multi_h = sh.max(line_h * lines + 6.0).max(34.0);
-            let wrap_w = (w - 9.5).max(16.0);
-            let wrapped_h = ctx.fonts(|f| {
-                f.layout(buf.to_string(), font.clone(), theme::palette().text, wrap_w)
-                    .size()
-                    .y
-                    + 6.0
-            });
-            min_multi_h.max(wrapped_h)
+            (w, h)
         } else {
-            sh.max((edit_fs + 3.0).ceil())
+            let cached_w = self
+                .editing
+                .as_ref()
+                .and_then(|ed| {
+                    ed.cached_max_line_w
+                        .borrow()
+                        .as_ref()
+                        .filter(|(t, fb, _)| *fb == f_bits && t == buf)
+                        .map(|&(_, _, w)| w)
+                });
+            let text_w = cached_w.unwrap_or_else(|| {
+                let measured = ctx.fonts(|f| {
+                    buf.split('\n')
+                        .map(|line| {
+                            f.layout_no_wrap(line.to_string(), font.clone(), theme::palette().text)
+                                .size()
+                                .x
+                        })
+                        .fold(0.0f32, f32::max)
+                });
+                if let Some(ed) = self.editing.as_ref() {
+                    *ed.cached_max_line_w.borrow_mut() = Some((buf.to_owned(), f_bits, measured));
+                }
+                measured
+            });
+            let w = (text_w + 16.0).max(sw).min(max_avail_w);
+            let lines = buf.split('\n').count().max(1) as f32;
+            let h = if multiline {
+                let line_h = (edit_fs * 1.28).max(16.0);
+                let min_multi_h = sh.max(line_h * lines + 6.0).max(34.0);
+                let wrap_w = (w - 9.5).max(16.0);
+                let wrapped_h = ctx.fonts(|f| {
+                    f.layout(buf.to_string(), font.clone(), theme::palette().text, wrap_w)
+                        .size()
+                        .y
+                        + 6.0
+                });
+                min_multi_h.max(wrapped_h)
+            } else {
+                sh.max((edit_fs + 3.0).ceil())
+            };
+            (w, h)
         };
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                grid_editor_size_cache_id(),
+                Some(GridEditorSizeCache {
+                    buf: buf.to_owned(),
+                    rich_fp,
+                    font_size_bits: f_bits,
+                    font_family_fp,
+                    sw_bits,
+                    sh_bits,
+                    max_avail_w_bits,
+                    multiline,
+                    font_scale_bits,
+                    fonts_gen,
+                    style_fp,
+                    size: (w, h),
+                }),
+            );
+        });
         (
             Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(w, h)),
             font,

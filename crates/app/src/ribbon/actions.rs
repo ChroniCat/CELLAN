@@ -381,7 +381,7 @@ impl SheetApp {
                 let pct = if p.fit_to_page {
                     let key = crate::PageScaleCacheKey {
                         sheet_identity: sh.identity,
-                        cell_rev: sh.cell_revision(),
+                        cell_rev: crate::grid::page_geometry_bounds_fingerprint(sh),
                         rows_rev: sh.rows.revision(),
                         cols_rev: sh.cols.revision(),
                         hidden_rows_rev: sh.hidden_rows.revision(),

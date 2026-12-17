@@ -995,6 +995,7 @@ impl SheetApp {
             (CtxInlineCount::Cols, col_input_id),
             (CtxInlineCount::ColsRight, col_right_input_id),
         ];
+        let rows_cache_id = egui::Id::new("ctx_menu_rows_session_cache");
         let clear_temp = |ctx: &egui::Context| {
             ui_kit::clear_popup_dismiss_pass(ctx, dismiss_pass_id);
             ctx.data_mut(|d| {
@@ -1003,6 +1004,7 @@ impl SheetApp {
                 d.insert_temp::<Option<SubmenuGrace>>(grace_id, None);
                 d.insert_temp::<Option<(u64, usize, Rect)>>(last_sub_id, None);
                 d.remove_temp::<InsertCountBuf>(count_buf_id);
+                d.remove_temp::<CtxMenuRowsCache>(rows_cache_id);
             });
             for (_, input_id) in all_count_ids {
                 if ctx.memory(|m| m.has_focus(input_id)) {
@@ -1045,6 +1047,7 @@ impl SheetApp {
                     count_buf_id,
                     InsertCountBuf::new(opened, default_rows, default_cols),
                 );
+                d.remove_temp::<CtxMenuRowsCache>(rows_cache_id);
             });
             for (_, input_id) in all_count_ids {
                 if ctx.memory(|m| m.has_focus(input_id)) {
@@ -1059,11 +1062,32 @@ impl SheetApp {
         if matches!(kind, CtxKind::Rows | CtxKind::Cols) {
             self.ensure_head_stats_cached(ctx);
         }
-        let rows = match kind {
-            CtxKind::Cell => self.cell_ctx_menu_rows(),
-            CtxKind::Rows => self.head_ctx_menu_rows_at(false, idx as u32),
-            CtxKind::Cols => self.head_ctx_menu_rows_at(true, idx as u32),
-            CtxKind::Tab => self.tab_ctx_menu_rows(idx),
+        // 按打开会话与文档/选区/统计/筛选/透视版本号缓存已构建的右键菜单条目，
+        // 菜单打开期间鼠标悬停或输入插入行数时每帧 O(1) 命中，彻底避免重复扫描全表筛选/超链接/DV/透视源列。
+        let rows_key = self.ctx_menu_rows_cache_key(opened, kind, idx);
+        let rows: std::sync::Arc<Vec<CtxRow>> = if let Some(hit) = ctx.data(|d| {
+            d.get_temp::<CtxMenuRowsCache>(rows_cache_id)
+                .filter(|c| c.key == rows_key)
+                .map(|c| c.rows)
+        }) {
+            hit
+        } else {
+            let built = std::sync::Arc::new(match kind {
+                CtxKind::Cell => self.cell_ctx_menu_rows(),
+                CtxKind::Rows => self.head_ctx_menu_rows_at(false, idx as u32),
+                CtxKind::Cols => self.head_ctx_menu_rows_at(true, idx as u32),
+                CtxKind::Tab => self.tab_ctx_menu_rows(idx),
+            });
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    rows_cache_id,
+                    CtxMenuRowsCache {
+                        key: rows_key,
+                        rows: built.clone(),
+                    },
+                );
+            });
+            built
         };
         child = child.filter(|&i| {
             rows.get(i)
@@ -1465,5 +1489,108 @@ impl SheetApp {
                 ctx.request_repaint();
             }
         }
+    }
+}
+
+#[derive(Clone, Default)]
+struct CtxMenuRowsCache {
+    key: u64,
+    rows: std::sync::Arc<Vec<CtxRow>>,
+}
+
+impl SheetApp {
+    /// 生成右键菜单行列表缓存键：覆盖打开会话号、菜单类型/目标、文档/工作表版本、选区、
+    /// 统计就绪态、筛选/透视/审核/剪贴板与语言状态；菜单打开期间纯悬停或输入行数时键恒定不变。
+    pub(crate) fn ctx_menu_rows_cache_key(&self, opened: u64, kind: CtxKind, idx: usize) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        opened.hash(&mut h);
+        let kind_tag: u8 = match kind {
+            CtxKind::Cell => 0,
+            CtxKind::Rows => 1,
+            CtxKind::Cols => 2,
+            CtxKind::Tab => 3,
+        };
+        kind_tag.hash(&mut h);
+        idx.hash(&mut h);
+        self.doc_uid.hash(&mut h);
+        self.workspace.wb_epoch.hash(&mut h);
+        self.doc_gen.hash(&mut h);
+        self.sheet_idx.hash(&mut h);
+        self.wb.sheets.len().hash(&mut h);
+        let sh = self.wb.sheet(self.sheet_idx);
+        sh.identity.hash(&mut h);
+        sh.cell_revision().hash(&mut h);
+        sh.hidden_rows.revision().hash(&mut h);
+        sh.hidden_rows_user.revision().hash(&mut h);
+        sh.hidden_cols.revision().hash(&mut h);
+        sh.filter.is_some().hash(&mut h);
+        sh.filter_dirty.hash(&mut h);
+        sh.tables.len().hash(&mut h);
+        sh.dv.len().hash(&mut h);
+        sh.hyperlinks.len().hash(&mut h);
+        sh.pictures.len().hash(&mut h);
+        sh.textboxes.len().hash(&mut h);
+        sh.freeze.hash(&mut h);
+        self.sel.hash(&mut h);
+        self.sel_end.hash(&mut h);
+        self.doc.view.extra_sel_rev.hash(&mut h);
+        self.doc.view.extra_sel.len().hash(&mut h);
+        self.wb.pivots.len().hash(&mut h);
+        self.is_external_pivot_sidebar_open().hash(&mut h);
+        self.doc.audit.audit_state.tracking_active(&self.wb).hash(&mut h);
+        self.clipboard.clip.is_some().hash(&mut h);
+        self.clipboard.clip_pic.is_some().hash(&mut h);
+        self.tasks.open_rx.is_some().hash(&mut h);
+        self.doc.collab.room_lost.hash(&mut h);
+        self.is_edit_blocked().hash(&mut h);
+        self.net.as_ref().map(|n| (n.site, n.supports_sheet_tab_tx())).hash(&mut h);
+        // 行/列右键菜单汇总项会随后台统计完成刷新，将 stat_cache/stats_job 状态纳入缓存键
+        if matches!(kind, CtxKind::Rows | CtxKind::Cols) {
+            self.caches.stats_job.is_some().hash(&mut h);
+            if let Some((_, acc, _)) = self.caches.stat_cache.as_ref() {
+                (acc.count, acc.nums, acc.sum.to_bits(), acc.skipped_manual).hash(&mut h);
+            }
+            self.app.prefs.stat_num_sep.hash(&mut h);
+        }
+        crate::i18n::is_en().hash(&mut h);
+        h.finish()
+    }
+}
+
+#[cfg(test)]
+mod ctx_menu_cache_tests {
+    use super::*;
+
+    #[test]
+    fn ctx_menu_rows_cache_key_stable_while_hovering_and_invalidates_on_mutations() {
+        let _env = crate::test_env::TestEnv::new("ctx-menu-rows-cache-key");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        let k1 = app.ctx_menu_rows_cache_key(10, CtxKind::Cell, 0);
+        let k2 = app.ctx_menu_rows_cache_key(10, CtxKind::Cell, 0);
+        assert_eq!(k1, k2, "unchanged session/state must produce identical cache key");
+        assert_ne!(k1, app.ctx_menu_rows_cache_key(11, CtxKind::Cell, 0), "new open session must invalidate");
+        app.sel = (3, 2);
+        let k_sel = app.ctx_menu_rows_cache_key(10, CtxKind::Cell, 0);
+        assert_ne!(k1, k_sel, "selection change must invalidate");
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        assert_ne!(k_sel, app.ctx_menu_rows_cache_key(10, CtxKind::Cell, 0), "doc_gen bump must invalidate");
+
+        // 验证 selection_has_dv / selection_has_hyperlink / has_in_place_advanced_filter_cached 缓存命中与失效
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        assert!(!app.selection_has_dv());
+        app.wb.sheet_mut(0).dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(0, 0, 2, 2)],
+            kind: sheetcore::dv::DvKind::List,
+            f1: "\"A,B\"".into(),
+            ..Default::default()
+        });
+        assert!(app.selection_has_dv(), "adding DV must invalidate extra_selection_preds");
+        app.sel = (5, 5);
+        app.sel_end = (5, 5);
+        assert!(!app.selection_has_dv(), "moving selection out of DV must invalidate");
     }
 }

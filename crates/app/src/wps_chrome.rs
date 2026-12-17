@@ -4808,8 +4808,13 @@ impl SheetApp {
                     theme: crate::theme::AppTheme,
                     font_atlas: crate::grid_render_cache::FontAtlasId,
                     sys_fonts_gen: u64,
-                    entries: std::collections::HashMap<(u64, bool, u32), (String, std::sync::Arc<egui::Galley>)>,
+                    tick: u64,
+                    entries: std::collections::HashMap<
+                        (u64, bool, u32),
+                        (String, std::sync::Arc<egui::Galley>, u64),
+                    >,
                 }
+                const TAB_GALLEY_LRU_CAP: usize = 512;
                 let tab_galley_cache_id = egui::Id::new("wps_sheet_tab_galley_cache");
                 let ppp_bits = ctx.pixels_per_point().to_bits();
                 let theme_now = pal.theme;
@@ -4828,14 +4833,20 @@ impl SheetApp {
                             cache.theme = theme_now;
                             cache.font_atlas = font_atlas_now.clone();
                             cache.sys_fonts_gen = sys_fonts_gen_now;
+                            cache.tick = 0;
                             cache.entries.clear();
                             return None;
                         }
+                        cache.tick = cache.tick.wrapping_add(1);
+                        let now_tick = cache.tick;
                         cache
                             .entries
-                            .get(&key)
-                            .filter(|(cached_name, _)| cached_name == name)
-                            .map(|(_, g)| std::sync::Arc::clone(g))
+                            .get_mut(&key)
+                            .filter(|(cached_name, _, _)| cached_name == name)
+                            .map(|(_, g, stamp)| {
+                                *stamp = now_tick;
+                                std::sync::Arc::clone(g)
+                            })
                     });
                     if let Some(galley) = hit {
                         return galley;
@@ -4843,10 +4854,21 @@ impl SheetApp {
                     let galley = ui_kit::sheet_tab_label(ui, name, active, max_w);
                     ui.ctx().data_mut(|d| {
                         let cache = d.get_temp_mut_or_default::<SheetTabGalleyCache>(tab_galley_cache_id);
-                        if cache.entries.len() > 256 {
-                            cache.entries.clear();
+                        cache.tick = cache.tick.wrapping_add(1);
+                        let now_tick = cache.tick;
+                        if cache.entries.len() >= TAB_GALLEY_LRU_CAP
+                            && !cache.entries.contains_key(&key)
+                        {
+                            // LRU 淘汰最久未使用的前 1/4 条目，避免 >256 工作表每帧全清重排
+                            let mut stamps: Vec<u64> =
+                                cache.entries.values().map(|(_, _, st)| *st).collect();
+                            let drop_n = (stamps.len() / 4).max(1);
+                            let (_, &mut cutoff, _) = stamps.select_nth_unstable(drop_n);
+                            cache.entries.retain(|_, (_, _, st)| *st > cutoff);
                         }
-                        cache.entries.insert(key, (name.to_owned(), std::sync::Arc::clone(&galley)));
+                        cache
+                            .entries
+                            .insert(key, (name.to_owned(), std::sync::Arc::clone(&galley), now_tick));
                     });
                     galley
                 };
@@ -4985,15 +5007,24 @@ impl SheetApp {
                         .position(|t| local_x >= t.start && local_x <= t.start + t.width())
                 });
                 let dragged_w = from_vis.map_or(0.0, |idx| sheet_tabs[idx].width());
-                for (vis_i, tab) in sheet_tabs.iter().enumerate() {
-                    let sid = self.wb.sheets[tab.index].identity;
-                    let target_dx = match (from_vis, hover_vis) {
-                        (Some(from), Some(target)) if target > from && vis_i > from && vis_i <= target => -dragged_w,
-                        (Some(from), Some(target)) if target < from && vis_i >= target && vis_i < from => dragged_w,
-                        _ => 0.0,
-                    };
-                    let sp = sheet_anim.offsets.entry(sid).or_default();
-                    ui_kit::anim_spring(ctx, &mut sp.x, &mut sp.v, target_dx, TAB_SPRING_OMEGA, TAB_SPRING_ZETA);
+                // 仅在拖拽让位或已有未收敛弹簧偏移时才写入/步进 `sheet_anim.offsets`，
+                // 静止后自动移除归零条目，彻底消除空闲帧每帧构造 `HashSet<u64>` 与遍历全部标签。
+                if from_vis.is_some() || !sheet_anim.offsets.is_empty() {
+                    for (vis_i, tab) in sheet_tabs.iter().enumerate() {
+                        let sid = self.wb.sheets[tab.index].identity;
+                        let target_dx = match (from_vis, hover_vis) {
+                            (Some(from), Some(target)) if target > from && vis_i > from && vis_i <= target => -dragged_w,
+                            (Some(from), Some(target)) if target < from && vis_i >= target && vis_i < from => dragged_w,
+                            _ => 0.0,
+                        };
+                        if target_dx.abs() > 0.01 || sheet_anim.offsets.contains_key(&sid) {
+                            let sp = sheet_anim.offsets.entry(sid).or_default();
+                            ui_kit::anim_spring(ctx, &mut sp.x, &mut sp.v, target_dx, TAB_SPRING_OMEGA, TAB_SPRING_ZETA);
+                            if target_dx == 0.0 && sp.x.abs() < 0.05 && sp.v.abs() < 0.5 {
+                                sheet_anim.offsets.remove(&sid);
+                            }
+                        }
+                    }
                 }
 
                 let mut newly_started_drag: Option<(usize, Rect)> = None;
@@ -5012,7 +5043,36 @@ impl SheetApp {
                         .horizontal_scroll_offset(self.doc.view.tab_scroll);
                     let out = area.show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            for (vis_i, tab) in sheet_tabs.iter().enumerate() {
+                            // 工作表标签水平虚拟化：只渲染可视滚动区间（±160px 缓冲）内的标签，左右用等宽空白占位保持总宽与滚动坐标精确不变。
+                            let overscan = 160.0_f32;
+                            let vis_min = (self.doc.view.tab_scroll - overscan).max(0.0);
+                            let vis_max = self.doc.view.tab_scroll + scroll_rect.width() + overscan;
+                            let (first_vis, last_vis) = if sheet_tabs.len() <= 24 {
+                                (0, sheet_tabs.len())
+                            } else {
+                                let first = sheet_tabs
+                                    .partition_point(|t| t.start + t.width() < vis_min)
+                                    .min(sheet_tabs.len());
+                                let last = sheet_tabs
+                                    .partition_point(|t| t.start <= vis_max)
+                                    .min(sheet_tabs.len());
+                                (first, last.max(first))
+                            };
+                            let left_skip = sheet_tabs
+                                .get(first_vis)
+                                .map_or(tab_end, |t| t.start);
+                            let vis_end_x = if last_vis > first_vis {
+                                let t = &sheet_tabs[last_vis - 1];
+                                t.start + t.width()
+                            } else {
+                                left_skip
+                            };
+                            let right_skip = (tab_end - vis_end_x).max(0.0);
+                            if left_skip > 0.0 {
+                                ui.allocate_space(Vec2::new(left_skip, tokens::size::SHEET_TAB_H));
+                            }
+                            for vis_i in first_vis..last_vis {
+                                let tab = &sheet_tabs[vis_i];
                                 let i = tab.index;
                                 let sid = self.wb.sheets[i].identity;
                                 let name = &self.wb.sheets[i].name;
@@ -5126,6 +5186,9 @@ impl SheetApp {
                                         ui.ctx().request_repaint();
                                     }
                                 }
+                            }
+                            if right_skip > 0.0 {
+                                ui.allocate_space(Vec2::new(right_skip, tokens::size::SHEET_TAB_H));
                             }
                         });
                     });

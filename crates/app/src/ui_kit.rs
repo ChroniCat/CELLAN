@@ -7228,24 +7228,31 @@ pub fn filter_list_box<T, S: std::hash::Hash>(
     });
     ui.add_space(4.0);
 
-    let matched: Vec<usize> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, it)| matches_query(it, search))
-        .map(|(i, _)| i)
-        .collect();
-    let matched_checked = matched
-        .iter()
-        .filter(|&&i| selected.contains(key_of(&items[i])))
-        .count();
+    // 匹配索引与勾选计数按 (查询词, 条目指纹, 勾选指纹) 缓存在 egui 临时数据中，
+    // 悬停/滚动等无变化的帧不再对全部条目逐项执行 `matches_query`（含小写化分配）与集合查找。
+    let cache_id = ui
+        .make_persistent_id(&cfg.scroll_salt)
+        .with("filter_list_cache");
+    let mut cache: FilterListCache = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<FilterListCache>(cache_id))
+        .unwrap_or_default();
+    cache.refresh(
+        search,
+        items,
+        &mut key_of,
+        &mut label_of,
+        &mut matches_query,
+        selected,
+    );
+    let matched = std::sync::Arc::clone(&cache.matched);
+    let matched_checked = cache.matched_checked;
+    let selected_in_items = cache.selected_in_items;
+    ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
     let all_matched_on = !matched.is_empty() && matched_checked == matched.len();
     let mixed_matched = matched_checked > 0 && matched_checked < matched.len();
 
     // 2. 顶部固定「(全选)」复选行（与下方列表框内复选框像素对齐）+ 已选计数
-    let selected_in_items = items
-        .iter()
-        .filter(|it| selected.contains(key_of(it)))
-        .count();
     egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(4, 0))
         .show(ui, |ui| {
@@ -7266,7 +7273,7 @@ pub fn filter_list_box<T, S: std::hash::Hash>(
                             .clicked()
                         {
                             selected.clear();
-                            for &idx in &matched {
+                            for &idx in matched.iter() {
                                 selected.insert(key_of(&items[idx]).to_owned());
                             }
                             changed = true;
@@ -7282,11 +7289,11 @@ pub fn filter_list_box<T, S: std::hash::Hash>(
                         {
                             changed = true;
                             if all_matched_on {
-                                for &idx in &matched {
+                                for &idx in matched.iter() {
                                     selected.remove(key_of(&items[idx]));
                                 }
                             } else {
-                                for &idx in &matched {
+                                for &idx in matched.iter() {
                                     selected.insert(key_of(&items[idx]).to_owned());
                                 }
                             }
@@ -7354,6 +7361,148 @@ pub fn filter_list_box<T, S: std::hash::Hash>(
         scroll_y,
         matched_count: matched.len(),
         changed,
+    }
+}
+
+/// 固定种子哈希器：指纹需跨帧稳定。
+fn filter_list_hasher() -> egui::ahash::RandomState {
+    egui::ahash::RandomState::with_seeds(0x5eed_f117, 0x11a7_b0c5, 0xcafe_d00d, 0x0dd_ba11)
+}
+
+/// `filter_list_box` 的跨帧缓存：匹配索引只依赖 (查询词, 条目内容)，
+/// 勾选计数另依赖勾选集合内容（长度 + 交换律哈希和，外部改动同样能失效）。
+#[derive(Clone, Default)]
+struct FilterListCache {
+    query: String,
+    items_fp: Option<u64>,
+    matched: std::sync::Arc<Vec<usize>>,
+    sel_fp: Option<(usize, u64)>,
+    matched_checked: usize,
+    selected_in_items: usize,
+    match_builds: u64,
+    count_builds: u64,
+}
+
+impl FilterListCache {
+    fn refresh<T>(
+        &mut self,
+        query: &str,
+        items: &[T],
+        key_of: &mut impl FnMut(&T) -> &str,
+        label_of: &mut impl FnMut(&T) -> &str,
+        matches_query: &mut impl FnMut(&T, &str) -> bool,
+        selected: &std::collections::HashSet<String>,
+    ) {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let hs = filter_list_hasher();
+        let mut h = hs.build_hasher();
+        items.len().hash(&mut h);
+        for it in items {
+            key_of(it).hash(&mut h);
+            label_of(it).hash(&mut h);
+        }
+        let items_fp = h.finish();
+        let mut matched_rebuilt = false;
+        if self.items_fp != Some(items_fp) || self.query != query {
+            self.matched = std::sync::Arc::new(
+                items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, it)| matches_query(it, query))
+                    .map(|(i, _)| i)
+                    .collect(),
+            );
+            self.items_fp = Some(items_fp);
+            self.query.clear();
+            self.query.push_str(query);
+            self.match_builds += 1;
+            matched_rebuilt = true;
+        }
+        let sel_sum = selected
+            .iter()
+            .fold(0u64, |acc, k| acc.wrapping_add(hs.hash_one(k.as_str())));
+        let sel_fp = (selected.len(), sel_sum);
+        if matched_rebuilt || self.sel_fp != Some(sel_fp) {
+            self.matched_checked = self
+                .matched
+                .iter()
+                .filter(|&&i| selected.contains(key_of(&items[i])))
+                .count();
+            self.selected_in_items = items
+                .iter()
+                .filter(|it| selected.contains(key_of(it)))
+                .count();
+            self.sel_fp = Some(sel_fp);
+            self.count_builds += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod filter_list_cache_tests {
+    use super::FilterListCache;
+    use std::collections::HashSet;
+
+    fn refresh(
+        c: &mut FilterListCache,
+        q: &str,
+        items: &[(String, String)],
+        sel: &HashSet<String>,
+        calls: &mut usize,
+    ) {
+        c.refresh(
+            q,
+            items,
+            &mut |(k, _): &(String, String)| k.as_str(),
+            &mut |(_, l): &(String, String)| l.as_str(),
+            &mut |(_, l): &(String, String), q: &str| {
+                *calls += 1;
+                q.is_empty() || l.contains(q)
+            },
+            sel,
+        );
+    }
+
+    #[test]
+    fn filter_list_cache_hits_and_invalidates_on_query_items_and_selection() {
+        let _env = crate::test_env::TestEnv::new("ui-kit-filter-list-cache");
+        let mut items: Vec<(String, String)> =
+            (0..50).map(|i| (format!("k{i}"), format!("label{i}"))).collect();
+        let mut sel: HashSet<String> = items.iter().take(10).map(|(k, _)| k.clone()).collect();
+        let mut c = FilterListCache::default();
+        let mut calls = 0;
+        refresh(&mut c, "", &items, &sel, &mut calls);
+        assert_eq!((c.match_builds, c.count_builds), (1, 1));
+        assert_eq!(c.matched.len(), 50);
+        assert_eq!((c.matched_checked, c.selected_in_items), (10, 10));
+        // 无变化：完全命中，不再调用 matches_query
+        let before = calls;
+        for _ in 0..5 {
+            refresh(&mut c, "", &items, &sel, &mut calls);
+        }
+        assert_eq!(calls, before);
+        assert_eq!((c.match_builds, c.count_builds), (1, 1));
+        // 查询词变化
+        refresh(&mut c, "label1", &items, &sel, &mut calls);
+        assert_eq!(c.match_builds, 2);
+        let expect: Vec<usize> =
+            (0..50).filter(|i| format!("label{i}").contains("label1")).collect();
+        assert_eq!(*c.matched, expect);
+        assert_eq!(c.matched_checked, 1); // 仅 k1 已勾选且匹配
+        // 勾选集合变化（外部改动，同长度替换）也必须失效
+        sel.remove("k1");
+        sel.insert("k11".into());
+        refresh(&mut c, "label1", &items, &sel, &mut calls);
+        assert_eq!((c.match_builds, c.count_builds), (2, 3));
+        assert_eq!((c.matched_checked, c.selected_in_items), (1, 10));
+        sel.clear();
+        refresh(&mut c, "label1", &items, &sel, &mut calls);
+        assert_eq!((c.matched_checked, c.selected_in_items), (0, 0));
+        // 条目内容原地变化（同长度）必须失效
+        items[3].1 = "label1-renamed".into();
+        refresh(&mut c, "label1", &items, &sel, &mut calls);
+        assert_eq!(c.match_builds, 3);
+        assert!(c.matched.contains(&3));
     }
 }
 

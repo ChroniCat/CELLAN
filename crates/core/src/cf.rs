@@ -992,20 +992,22 @@ pub struct CfStats {
     /// 平均/计数用于 avg、top 规则
     pub averages: HashMap<usize, f64>,
     pub counts: HashMap<usize, usize>,
-    /// 每个块的数值升序（百分位规则小表时保留）
-    pub sorted: HashMap<usize, Vec<f64>>,
+    /// 每个块的数值升序（百分位规则小表时保留；按块包 `Arc` 避免后台刷新向 UI 线程深拷贝）
+    pub sorted: HashMap<usize, std::sync::Arc<Vec<f64>>>,
     /// 大表百分位规则通过 `select_nth_unstable_by` `O(N)` 预计算的精确分位值 `(block_idx, pct_bits) -> val`
     pub percentiles: HashMap<(usize, u64), f64>,
     /// 前/后 N 项规则通过 `select_nth_unstable_by` 预计算的精确阈值 `(block_idx, rule_idx) -> threshold`
     pub top_thresholds: HashMap<(usize, usize), f64>,
-    /// 重复值/唯一值规则预聚合频次表（block 序号 → 非数值显示文本 → 频次），避免逐格整列扫描
-    pub dup_counts: HashMap<usize, HashMap<String, usize>>,
-    /// 重复值/唯一值规则预聚合规范化数值频次表（block 序号 → canonical `f64` bits → 频次），避免逐数堆格式化
-    pub(crate) dup_num_counts: HashMap<usize, crate::sort_filter::FxHashMap<u64, usize>>,
+    /// 重复值/唯一值规则预聚合频次表（block 序号 → 非数值显示文本 → 频次），按块包 `Arc` 实现 O(1) 跨线程快照与指针短路比对
+    pub dup_counts: HashMap<usize, std::sync::Arc<HashMap<String, usize>>>,
+    /// 重复值/唯一值规则预聚合规范化数值频次表（block 序号 → canonical `f64` bits → 频次），按块包 `Arc` 避免 50 万项 UI 线程拷贝/析构
+    pub(crate) dup_num_counts: HashMap<usize, std::sync::Arc<crate::sort_filter::FxHashMap<u64, usize>>>,
     /// 块级预求值的 `CfvoKind::Formula` 阈值 `(block_idx, rule_idx, slot) -> (formula, resolved)`，
     /// 仅在 `(sheet.identity, sheet.cell_version())` 匹配 `formula_cfvos_version` 时生效。
     formula_cfvos_version: Option<(u64, crate::store::CellVersion)>,
     pub(crate) formula_cfvos: HashMap<(usize, usize, u16), (Box<str>, Option<f64>)>,
+    /// 单调递增的可见统计版本号（由后台 Worker 确认视觉统计变更后递增，UI 线程可 O(1) 判等跳过 50 万项 `visual_eq` 扫描）
+    visual_rev: u64,
 }
 
 impl CfStats {
@@ -1076,16 +1078,74 @@ impl CfStats {
         self.formula_cfvos_version = None;
     }
 
-    /// 比较两个条件格式统计快照的可见统计输出是否完全一致（忽略内部增量切片缓存）。
+    /// 返回当前可见统计版本号（0 表示未标记/初始态）。
+    #[inline]
+    pub fn visual_rev(&self) -> u64 {
+        self.visual_rev
+    }
+
+    /// 递增全局单调的可见统计版本号（供后台统计线程确认输出变化后标记）。
+    #[inline]
+    pub fn bump_visual_rev(&mut self) {
+        static NEXT_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.visual_rev = NEXT_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 仅克隆渲染查询所需的统计输出（重型 `dup_counts`/`dup_num_counts`/`sorted` 以 O(1) `Arc::clone` 共享，
+    /// 不拷贝仅供后台增量计算使用的 `inputs`/`slice_cache`/`dup_slice_cache`）。
+    pub fn clone_for_render(&self) -> Self {
+        Self {
+            cached_sheet_id: self.cached_sheet_id,
+            cached_cell_version: self.cached_cell_version.clone(),
+            inputs: None,
+            slice_cache: HashMap::new(),
+            dup_slice_cache: HashMap::new(),
+            ranges: self.ranges.clone(),
+            averages: self.averages.clone(),
+            counts: self.counts.clone(),
+            sorted: self.sorted.clone(),
+            percentiles: self.percentiles.clone(),
+            top_thresholds: self.top_thresholds.clone(),
+            dup_counts: self.dup_counts.clone(),
+            dup_num_counts: self.dup_num_counts.clone(),
+            formula_cfvos_version: self.formula_cfvos_version.clone(),
+            formula_cfvos: self.formula_cfvos.clone(),
+            visual_rev: self.visual_rev,
+        }
+    }
+
+    /// 判断本统计快照是否持有大体积哈希表/切片缓存（替换或清理时应交给后台释放，避免阻塞 UI 线程）。
+    #[inline]
+    pub fn is_heavy(&self) -> bool {
+        let dup_entries: usize = self.dup_counts.values().map(|m| m.len()).sum::<usize>()
+            + self.dup_num_counts.values().map(|m| m.len()).sum::<usize>();
+        let sorted_entries: usize = self.sorted.values().map(|v| v.len()).sum();
+        dup_entries > 4_096
+            || sorted_entries > 4_096
+            || self.slice_cache.len() > 256
+            || self.dup_slice_cache.len() > 256
+    }
+
+    /// 比较两个条件格式统计快照的可见统计输出是否完全一致（忽略内部增量切片缓存；`Arc::ptr_eq` O(1) 短路）。
     pub fn visual_eq(&self, other: &Self) -> bool {
+        fn arc_map_eq<V: PartialEq>(
+            a: &HashMap<usize, std::sync::Arc<V>>,
+            b: &HashMap<usize, std::sync::Arc<V>>,
+        ) -> bool {
+            a.len() == b.len()
+                && a.iter().all(|(k, va)| {
+                    b.get(k)
+                        .is_some_and(|vb| std::sync::Arc::ptr_eq(va, vb) || va == vb)
+                })
+        }
         self.ranges == other.ranges
             && self.averages == other.averages
             && self.counts == other.counts
-            && self.sorted == other.sorted
+            && arc_map_eq(&self.sorted, &other.sorted)
             && self.percentiles == other.percentiles
             && self.top_thresholds == other.top_thresholds
-            && self.dup_counts == other.dup_counts
-            && self.dup_num_counts == other.dup_num_counts
+            && arc_map_eq(&self.dup_counts, &other.dup_counts)
+            && arc_map_eq(&self.dup_num_counts, &other.dup_num_counts)
             && self.formula_cfvos == other.formula_cfvos
     }
 }
@@ -1440,8 +1500,8 @@ fn compute_stats_with_slices(
                 into.counts.insert(i, 0);
             }
             if needs_dup {
-                into.dup_counts.insert(i, HashMap::new());
-                into.dup_num_counts.insert(i, Default::default());
+                into.dup_counts.insert(i, std::sync::Arc::new(HashMap::new()));
+                into.dup_num_counts.insert(i, std::sync::Arc::new(Default::default()));
             }
             continue;
         };
@@ -1461,8 +1521,8 @@ fn compute_stats_with_slices(
                 into.counts.insert(i, 0);
             }
             if needs_dup {
-                into.dup_counts.insert(i, HashMap::new());
-                into.dup_num_counts.insert(i, Default::default());
+                into.dup_counts.insert(i, std::sync::Arc::new(HashMap::new()));
+                into.dup_num_counts.insert(i, std::sync::Arc::new(Default::default()));
             }
             continue;
         }
@@ -1528,8 +1588,8 @@ fn compute_stats_with_slices(
                 if all_removed_cached
                     && removed_keys.len() + added.len() <= cur_slices_iter.len() / 2 + 2
                 {
-                    let dups = into.dup_counts.get_mut(&i).unwrap();
-                    let dup_nums = into.dup_num_counts.get_mut(&i).unwrap();
+                    let dups = std::sync::Arc::make_mut(into.dup_counts.get_mut(&i).unwrap());
+                    let dup_nums = std::sync::Arc::make_mut(into.dup_num_counts.get_mut(&i).unwrap());
                     for (old_k, mult) in removed_keys {
                         if let Some(entries) = into.dup_slice_cache.get(&old_k) {
                             for &(bits, cnt) in &entries.nums {
@@ -1599,8 +1659,8 @@ fn compute_stats_with_slices(
                     }
                     next_dup_slice_cache.insert(key, entries);
                 }
-                into.dup_counts.insert(i, dups);
-                into.dup_num_counts.insert(i, dup_nums);
+                into.dup_counts.insert(i, std::sync::Arc::new(dups));
+                into.dup_num_counts.insert(i, std::sync::Arc::new(dup_nums));
             }
         }
 
@@ -1690,8 +1750,8 @@ fn compute_stats_with_slices(
                 }
             }
             if want_dup {
-                into.dup_counts.insert(i, dups);
-                into.dup_num_counts.insert(i, dup_nums);
+                into.dup_counts.insert(i, std::sync::Arc::new(dups));
+                into.dup_num_counts.insert(i, std::sync::Arc::new(dup_nums));
             }
         }
 
@@ -1713,7 +1773,7 @@ fn compute_stats_with_slices(
                         let pv = percentile_inc(&vals, f64::from_bits(p_bits) / 100.0);
                         into.percentiles.insert((i, p_bits), pv);
                     }
-                    into.sorted.insert(i, vals);
+                    into.sorted.insert(i, std::sync::Arc::new(vals));
                 } else {
                     for &p_bits in &percentile_bits {
                         let pv = percentile_inc_quickselect(&mut vals, f64::from_bits(p_bits) / 100.0);
@@ -2403,7 +2463,23 @@ impl<'a> RowRules<'a> {
     where
         FV: FnMut(&str, u32, u32) -> Option<Value>,
     {
-        self.overlay_at_with_eval_on_day(stats, sheet, c, eval_val, None)
+        self.overlay_at_with_eval_on_day_opts(stats, sheet, c, eval_val, None, true)
+    }
+
+    /// 同 `overlay_at_with_eval`，但允许关闭缺失统计时的 `CfKind::Dup` 同步全表暴力扫描回退
+    /// （后台 `CfStatsWorker` 计算中或大统计区域时置 `allow_dup_fallback = false`，防止 UI 线程卡死）。
+    pub fn overlay_at_with_eval_gated<FV>(
+        &self,
+        stats: &CfStats,
+        sheet: &Sheet,
+        c: u32,
+        eval_val: FV,
+        allow_dup_fallback: bool,
+    ) -> Overlay
+    where
+        FV: FnMut(&str, u32, u32) -> Option<Value>,
+    {
+        self.overlay_at_with_eval_on_day_opts(stats, sheet, c, eval_val, None, allow_dup_fallback)
     }
 
     pub fn overlay_at_with_eval_on_day<FV>(
@@ -2411,8 +2487,23 @@ impl<'a> RowRules<'a> {
         stats: &CfStats,
         sheet: &Sheet,
         c: u32,
+        eval_val: FV,
+        today_override: Option<i64>,
+    ) -> Overlay
+    where
+        FV: FnMut(&str, u32, u32) -> Option<Value>,
+    {
+        self.overlay_at_with_eval_on_day_opts(stats, sheet, c, eval_val, today_override, true)
+    }
+
+    fn overlay_at_with_eval_on_day_opts<FV>(
+        &self,
+        stats: &CfStats,
+        sheet: &Sheet,
+        c: u32,
         mut eval_val: FV,
         today_override: Option<i64>,
+        allow_dup_fallback: bool,
     ) -> Overlay
     where
         FV: FnMut(&str, u32, u32) -> Option<Value>,
@@ -2582,7 +2673,7 @@ impl<'a> RowRules<'a> {
                                 if *unique { n == 1 } else { n > 1 }
                             }),
                         }
-                    } else {
+                    } else if allow_dup_fallback {
                         raw.with_display_str(|key| {
                             if key.is_empty() {
                                 return false;
@@ -2606,6 +2697,8 @@ impl<'a> RowRules<'a> {
                             }
                             if *unique { cnt == 1 } else { cnt > 1 }
                         })
+                    } else {
+                        false
                     };
                     if matched {
                         apply_dxf(cf, *dxf, &mut out);
@@ -2654,7 +2747,7 @@ impl<'a> RowRules<'a> {
                 }
                 CfKind::Scale { points } => {
                     if let (Value::Number(v), Some((min, max))) = (&raw, stats.ranges.get(&bi)) {
-                        let sorted = stats.sorted.get(&bi).map_or(&[][..], Vec::as_slice);
+                        let sorted = stats.sorted.get(&bi).map_or(&[][..], |v| v.as_slice());
                         if points.len() <= 8 {
                             let mut stack_abs = [(0.0f64, [0u8; 3]); 8];
                             for (slot, (dst, (t, col))) in
@@ -2711,7 +2804,7 @@ impl<'a> RowRules<'a> {
                     if let (Value::Number(v), Some((min, max))) = (&raw, stats.ranges.get(&bi)) {
                         let (min, max) = (*min, *max);
                         if let Some((style, levels)) = IconMark::from_set(set) {
-                            let sorted = stats.sorted.get(&bi).map_or(&[][..], Vec::as_slice);
+                            let sorted = stats.sorted.get(&bi).map_or(&[][..], |v| v.as_slice());
                             let mut idx = 0u8;
                             for (i, th) in thresholds.iter().enumerate().skip(1) {
                                 let t = resolve_cfvo_with_eval(
@@ -2745,7 +2838,7 @@ impl<'a> RowRules<'a> {
                 }
                 CfKind::Bar { color, neg_color, min: lo, max: hi, show_value } => {
                     if let (Value::Number(v), Some((min, max))) = (&raw, stats.ranges.get(&bi)) {
-                        let sorted = stats.sorted.get(&bi).map_or(&[][..], Vec::as_slice);
+                        let sorted = stats.sorted.get(&bi).map_or(&[][..], |v| v.as_slice());
                         let a = resolve_cfvo_with_eval(
                             lo,
                             bi,
@@ -3316,7 +3409,7 @@ mod tests {
             ],
         };
         assert!(refresh_stats(&sh, &mut st));
-        assert_eq!(st.sorted[&0], [5.0, 25.0, 80.0]);
+        assert_eq!(st.sorted[&0].as_slice(), &[5.0, 25.0, 80.0]);
     }
 
     #[test]
@@ -4675,5 +4768,50 @@ mod wave5_cf_incremental_tests {
         assert_eq!(IconMark::from_set("3Symbols2"), Some((IconStyle::Symbols, 3)));
         assert_eq!(IconMark::from_set("4TrafficLights"), Some((IconStyle::TrafficLights, 4)));
         assert_eq!(IconMark::from_set("5Boxes"), Some((IconStyle::Boxes, 5)));
+    }
+
+    #[test]
+    fn dup_fallback_gate_skips_unprimed_scan_and_arc_clone_for_render_shares_maps() {
+        let mut sh = Sheet::new("DupGate");
+        for r in 0..20u32 {
+            sh.set(
+                r,
+                0,
+                crate::model::Cell {
+                    value: Value::Text(if r % 2 == 0 {
+                        "DUP".into()
+                    } else {
+                        format!("U{r}").into()
+                    }),
+                    formula: None,
+                },
+            );
+        }
+        sh.cf.dxfs.push(Dxf { fill: Some([255, 200, 200]), ..Default::default() });
+        let dxf = 0usize;
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 19, 0)],
+            rules: vec![CfRule { priority: 1, stop: false, kind: CfKind::Dup { unique: false, dxf } }],
+            pivot: false,
+        });
+        let idx = RuleIndex::new(&sh.cf);
+        let rr = idx.row(&sh.cf, 0);
+        let empty_stats = CfStats::default();
+        // 缺失统计且关闭暴力回退时，不得扫描整表，直接返回空叠加
+        let gated = rr.overlay_at_with_eval_gated(&empty_stats, &sh, 0, |_, _, _| None, false);
+        assert!(gated.is_empty(), "allow_dup_fallback=false must skip brute-force Dup scan");
+        // 允许回退时仍按既有行为命中
+        let fallback = rr.overlay_at_with_eval_gated(&empty_stats, &sh, 0, |_, _, _| None, true);
+        assert_eq!(fallback.fill, Some([255, 200, 200]));
+        // 统计就绪后即便 allow_dup_fallback=false 也能 O(1) 命中，且 clone_for_render 以 Arc::ptr_eq 共享
+        let mut st = CfStats::default();
+        assert!(refresh_stats(&sh, &mut st));
+        st.bump_visual_rev();
+        let snap = st.clone_for_render();
+        assert_eq!(snap.visual_rev(), st.visual_rev());
+        assert!(std::sync::Arc::ptr_eq(&st.dup_counts[&0], &snap.dup_counts[&0]));
+        assert!(st.visual_eq(&snap));
+        let ready = rr.overlay_at_with_eval_gated(&snap, &sh, 0, |_, _, _| None, false);
+        assert_eq!(ready.fill, Some([255, 200, 200]));
     }
 }
