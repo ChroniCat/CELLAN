@@ -92,13 +92,13 @@
 
 当用户要求 **“发版”、“发布新版本”、“打包更新”、“打个新包”**，或在改完需求/Bug 后要求直接发布给同事时，**必须且只能通过 `scripts/publish.ps1` 完成**。
 
-正式打包前，`scripts/publish.ps1` 在独立发布目录中单遍依次执行：`arch-baseline.ps1 -Mode Metrics -FailOnRegression`、`arch-baseline.ps1 -Mode Gate`（开启严格棘轮，涵盖全部 30 个架构/M1–M6 套件及 `scripts/test-data-integrity.ps1` 全部必跑用例，并按 `HEAD^` 校验增量与清单防删）以及 `scripts/test-performance.ps1`（完整性能成绩单，含 19 项核心基准、5 组核心性能回归、5 项客户端基准与 60 秒双端共享表实测），通过后再切至专用 `dist-target` 以完整 `fat LTO` 编译签名正式 `CELLAN.exe`。工作簿与导出目标冲突、整笔协作移动、保存重开后的财务公式及附件对应关系均须通过。新增同类写入或记录移动入口时，把该入口的回归加入脚本。任一必跑用例失败、改名或缺失都会中止发布。可单独运行 `scripts/test-data-integrity.ps1` 或 `arch-baseline.ps1 -Mode Release` 预检当前提交。
+正式打包前，`scripts/publish.ps1` 在独立发布目录中单遍依次执行：`arch-baseline.ps1 -Mode Metrics -FailOnRegression`、`arch-baseline.ps1 -Mode Gate`（开启严格棘轮，涵盖全部 30 个架构/M1–M6 套件及 `scripts/test-data-integrity.ps1` 全部必跑用例，并按 `HEAD^` 校验增量与清单防删）以及 `scripts/test-performance.ps1`（完整性能成绩单，含 19 项核心基准、5 组核心性能回归、5 项客户端基准与 60 秒双端共享表实测），通过后再切至专用 `dist-target` 以完整 `fat LTO` 编译签名正式 `CELLAN.exe`。`verify-main.ps1` 通过后按提交号把 Gate 报告和性能成绩单记录在 `<主仓库>\.worktrees\.release-cache\admission\<完整提交号>\`。`publish.ps1` 发布同一提交时，如果记录文件未被改动、本机 CPU/内存/系统/Rust 工具链与记录一致、Gate 的比较起点是该提交的祖先，就直接复用 Gate 而不重跑；成绩单还须是与当前稳定版比较得出的，才一并复用，否则只重测性能。`Metrics` 每次都重跑（约 20 秒）。发版中途失败时，已通过的部分同样会记录，重试时跳过。需要强制全量重跑时追加 `-ForceGate`；显式设置了 `CELLAN_ARCH_DIFF_BASE` 时，只复用以同一提交为起点的记录。工作簿与导出目标冲突、整笔协作移动、保存重开后的财务公式及附件对应关系均须通过。新增同类写入或记录移动入口时，把该入口的回归加入脚本。任一必跑用例失败、改名或缺失都会中止发布。可单独运行 `scripts/test-data-integrity.ps1` 或 `arch-baseline.ps1 -Mode Release` 预检当前提交。
 
 ### 发布前选定 main 提交
 
-1. 先将本次要交付的代码、发版脚本和“关于”版本号和 Git 短提交号显示合入远端 `main`，通过相关测试。构建时从 Git 取得提交号并嵌入程序，正式发布时校验其与选定的提交一致，无法取得时停止发布。
+1. 先将本次要交付的代码、发版脚本和“关于”版本号和 Git 短提交号显示合入远端 `main`，通过相关测试。版本号变更随最后一个候选提交一起准入：在该任务或集成分支上运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 <版本> -PrepareOnly`，审阅并提交它改写的版本号、公钥和 `Cargo.lock`，再对这个提交执行一次 `verify-main.ps1 -Publish`，通过后快进合入 `main`。不要在合入后另起只改版本号的提交，否则它要再跑一轮完整准入（约 20–25 分钟）。构建时从 Git 取得提交号并嵌入程序，正式发布时校验其与选定的提交一致，无法取得时停止发布。
 2. 在主仓库目录运行 `git fetch origin main` 和 `git rev-parse origin/main`，记录完整提交号。用 `git worktree add --detach .worktrees/release-<短提交号> <完整提交号>` 在项目内部创建专用发布目录（不要建在仓库外的 `F:\` 根目录）。进入该目录，核对 `git rev-parse HEAD` 与记录一致，且 `git status --porcelain` 输出为空。
-3. 在 `.worktrees/release-<短提交号>` 根目录调用下文的脚本，将签名产物输出至该目录自己的 `dist/`（构建缓存默认收敛于仓库 `.worktrees/.release-cache/` 下分桶的 `verify-target` 与 `dist-target`，如需完全冷编可追加 `-CleanTarget`）。脚本会在编译前同步版本号及签名公钥；正式发布应先将目标版本、对应公钥和依赖锁文件的必要变更合入 `main`，再显式传入相同版本，确保实际编译的源码与记录的提交一致。私钥始终留在仓库外。
+3. 在 `.worktrees/release-<短提交号>` 根目录调用下文的脚本，将签名产物输出至该目录自己的 `dist/`（构建缓存默认收敛于仓库 `.worktrees/.release-cache/` 下分桶的 `verify-target` 与 `dist-target`，如需完全冷编可追加 `-CleanTarget`）。脚本会在编译前同步版本号及签名公钥；正式发布应先将目标版本、对应公钥和依赖锁文件的必要变更合入 `main`，再显式传入相同版本，确保实际编译的源码与记录的提交一致。在执行过 `verify-main.ps1` 的同一台机器上发布，脚本即可复用该提交已通过的 Gate 和成绩单。私钥始终留在仓库外。
 
 ### 严禁手工裸拷 `target/release/app.exe`
 **不要**只跑 `cargo build --release` 然后手动复制 `target/release/app.exe` 到 `dist/CELLAN/CELLAN.exe`！原因：

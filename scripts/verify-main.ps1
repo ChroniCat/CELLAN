@@ -68,28 +68,26 @@ try {
         if ($LASTEXITCODE) { throw 'Metrics failed' }
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -Mode Gate -DiffBase $base -OutJson $gate
         if ($LASTEXITCODE) { throw 'Gate failed' }
-        $report = Get-Content -LiteralPath $gate -Raw -Encoding UTF8 | ConvertFrom-Json
-        $snapshot = Get-Content -LiteralPath $metrics -Raw -Encoding UTF8 | ConvertFrom-Json
-        $g = $report.gate
-        if ($snapshot.commit -ne $sha -or $report.commit -ne $sha -or $report.diff_base -ne $base -or
-            !$g.strict_ratchet -or $g.total_suites_passed -lt 30 -or $g.total_ignored -gt 4) {
-            throw 'Invalid or incomplete admission report'
-        }
-        $required = @{ 'app::arch_guard_tests'=27; 'app::m6_'=21; 'scripts/test-data-integrity.ps1'=207 }
-        foreach ($key in $required.Keys) {
-            $s = @($g.suites | Where-Object suite -eq $key)
-            if ($s.Count -ne 1 -or $s[0].status -ne 'PASS' -or $s[0].passed -lt $required[$key] -or $s[0].failed -ne 0 -or $s[0].ignored -ne 0) {
-                throw "Missing or incomplete suite $key"
-            }
-        }
+        Assert-CellanMetricsReport $metrics $sha
+        $g = Assert-CellanGateReport $gate $sha $base
         $changes = @(git -c core.quotepath=false diff --no-renames --name-only $base $sha --)
         if ($LASTEXITCODE) { throw 'Cannot classify the candidate' }
         $perfVerdict = 'not applicable'
+        $perfReport = ''
         if (Test-CellanPerformanceImpact $changes) {
             Assert-Candidate
             $perfVerdict = Invoke-CellanPerformanceAdmission $sha (Join-Path $out 'performance')
+            $perfReport = Join-Path $out 'performance\report.json'
         }
         Assert-Candidate
+        # publish.ps1 reuses this Gate and scorecard when it releases exactly this commit on this machine.
+        try {
+            $recorded = Save-CellanAdmissionRecord -Store (Get-CellanAdmissionStore $PWD.Path) -Commit $sha -DiffBase $base `
+                -GatePath $gate -PerformanceReport $perfReport -Environment (Get-CellanAdmissionEnvironment) -Source 'verify-main'
+            Write-Host "[admission] Recorded $recorded"
+        } catch {
+            Write-Warning "[admission] Could not record the passed admission: $($_.Exception.Message)"
+        }
     } catch {
         Set-GateStatus failure "Windows admission failed against $base"
         throw

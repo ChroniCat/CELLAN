@@ -167,4 +167,82 @@ if (Test-Path -LiteralPath $cargoBin) {
     }
 }
 
+# Admission records let publish.ps1 reuse a Gate and scorecard that passed for exactly the same commit.
+$gitRepo = Join-Path $root 'admission-repo'
+[void][IO.Directory]::CreateDirectory($gitRepo)
+& git -C $gitRepo init -q
+if ($LASTEXITCODE) { throw 'git init failed' }
+foreach ($message in 'main','candidate') {
+    & git -C $gitRepo -c user.name=cellan -c user.email=cellan@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m $message
+    if ($LASTEXITCODE) { throw 'git commit failed' }
+}
+$candidate = & git -C $gitRepo rev-parse HEAD
+$mainTip = & git -C $gitRepo rev-parse HEAD~1
+$store = Join-Path $root 'admission-store'
+$admissionMachine = [pscustomobject][ordered]@{ cpu='Test CPU'; processors=8; ram_gib=16; os='Test OS'; rustc='rustc test' }
+function Write-TestGate([string]$Path, [string]$Commit, [string]$Base, [string]$FailedSuite = '') {
+    $suites = @(
+        [ordered]@{ suite='sheetcore (compile gate tests)'; status='BUILD_OK'; passed=0; failed=0; ignored=0 }
+        [ordered]@{ suite='app::arch_guard_tests'; status='PASS'; passed=27; failed=0; ignored=0 }
+        [ordered]@{ suite='app::m6_'; status='PASS'; passed=21; failed=0; ignored=0 }
+        [ordered]@{ suite='scripts/test-data-integrity.ps1'; status='PASS'; passed=207; failed=0; ignored=0 }
+    )
+    if ($FailedSuite) { $suites += [ordered]@{ suite=$FailedSuite; status='FAIL'; passed=1; failed=1; ignored=0 } }
+    $gate = [ordered]@{ schema_version=1; mode='Gate'; commit=$Commit; diff_base=$Base; gate=[ordered]@{
+        strict_ratchet=$true; total_suites_passed=30; total_passed=2035; total_ignored=4; suites=$suites } }
+    [IO.File]::WriteAllText($Path, ($gate | ConvertTo-Json -Depth 8))
+}
+$gatePath = Join-Path $root 'gate.json'
+Write-TestGate $gatePath $candidate $mainTip
+$scorecard = Join-Path $root 'candidate-report.json'
+$roundtrip.commit = $candidate
+$roundtrip.environment = [pscustomobject][ordered]@{
+    id=('f' * 64); cpu='Test CPU'; processors=8; ram_gib=16; os='Test OS'; rustc='rustc test'; build='test'
+}
+$roundtrip.comparisons.stable.commit = $base.commit
+[IO.File]::WriteAllText($scorecard, ($roundtrip | ConvertTo-Json -Depth 10))
+function Find-TestAdmission($Machine = $admissionMachine, [string]$Stable = $base.commit, [string]$RequiredBase = '') {
+    Get-CellanReusableAdmission -Store $store -Repo $gitRepo -Commit $candidate -Environment $Machine -StableCommit $Stable -RequiredDiffBase $RequiredBase
+}
+
+Assert-ReportTest ($null -eq (Find-TestAdmission)) 'no admission recorded'
+Assert-ReportFailure { Save-CellanAdmissionRecord -Store $store -Commit $candidate -DiffBase $candidate -GatePath $gatePath -Environment $admissionMachine -Source test } 'Invalid or incomplete admission report'
+Assert-ReportFailure { Save-CellanAdmissionRecord -Store $store -Commit $candidate -DiffBase $mainTip -GatePath $gatePath -PerformanceReport $summary -Environment $admissionMachine -Source test } 'Incomplete performance admission'
+$failedGate = Join-Path $root 'failed-gate.json'
+Write-TestGate $failedGate $candidate $mainTip 'app::m4_e2e_invariant_tests'
+Assert-ReportFailure { Save-CellanAdmissionRecord -Store $store -Commit $candidate -DiffBase $mainTip -GatePath $failedGate -Environment $admissionMachine -Source test } 'failed suites'
+
+$recordDir = Save-CellanAdmissionRecord -Store $store -Commit $candidate -DiffBase $mainTip -GatePath $gatePath -PerformanceReport $scorecard -Environment $admissionMachine -Source test
+Assert-ReportTest ($recordDir -ceq (Join-Path $store $candidate)) 'record stored per commit'
+$reused = Find-TestAdmission
+Assert-ReportTest ($reused -and $reused.DiffBase -ceq $mainTip -and $reused.Gate.total_suites_passed -eq 30) 'reuse the recorded Gate'
+Assert-ReportTest ($reused.PerformanceReport -and $reused.PerformanceVerdict -ceq 'GO') 'reuse the recorded scorecard'
+Assert-ReportTest ((Find-TestAdmission -RequiredBase $mainTip).PerformanceReport) 'requested diff base matches'
+Assert-ReportTest ($null -eq (Find-TestAdmission -RequiredBase ('c' * 40))) 'requested diff base differs'
+$newer = Find-TestAdmission -Stable ('d' * 40)
+Assert-ReportTest ($newer -and !$newer.PerformanceReport) 'remeasure after a newer stable release'
+$otherToolchain = [pscustomobject][ordered]@{ cpu='Test CPU'; processors=8; ram_gib=16; os='Test OS'; rustc='rustc other' }
+Assert-ReportTest ($null -eq (Find-TestAdmission -Machine $otherToolchain)) 'other Rust toolchain'
+$storedGate = Join-Path $recordDir 'gate.json'
+$intact = [IO.File]::ReadAllText($storedGate)
+[IO.File]::WriteAllText($storedGate, $intact.Replace('2035', '2036'))
+Assert-ReportTest ($null -eq (Find-TestAdmission)) 'modified Gate report'
+[IO.File]::WriteAllText($storedGate, $intact)
+Assert-ReportTest ((Find-TestAdmission).PerformanceReport) 'restored Gate report'
+
+$selfBased = Join-Path $root 'self-gate.json'
+Write-TestGate $selfBased $candidate $candidate
+[void](Save-CellanAdmissionRecord -Store $store -Commit $candidate -DiffBase $candidate -GatePath $selfBased -Environment $admissionMachine -Source test)
+Assert-ReportTest ($null -eq (Find-TestAdmission)) 'diff base must precede the commit'
+[void](Save-CellanAdmissionRecord -Store $store -Commit $candidate -DiffBase $mainTip -GatePath $gatePath -Environment $admissionMachine -Source test)
+$gateOnly = Find-TestAdmission
+Assert-ReportTest ($gateOnly -and !$gateOnly.PerformanceReport) 'Gate without scorecard'
+
+(Get-Item -LiteralPath $recordDir).LastWriteTimeUtc = [datetime]::UtcNow.AddDays(-2)
+$olderGate = Join-Path $root 'older-gate.json'
+Write-TestGate $olderGate $mainTip ('c' * 40)
+[void](Save-CellanAdmissionRecord -Store $store -Commit $mainTip -DiffBase ('c' * 40) -GatePath $olderGate -Environment $admissionMachine -Source test -Keep 1)
+Assert-ReportTest (!(Test-Path -LiteralPath $recordDir) -and (Test-Path -LiteralPath (Join-Path $store $mainTip))) 'keep only the newest records'
+Assert-ReportTest (@(Get-ChildItem -LiteralPath $store -Directory).Count -eq 1) 'no staging leftovers'
+
 Write-Host "Performance report checks passed ($($PSVersionTable.PSVersion))"

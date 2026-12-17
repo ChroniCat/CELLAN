@@ -11,13 +11,17 @@ function Invoke-CellanPerformanceAdmission {
     }
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test-performance.ps1') -ExpectedCommit $Commit -OutDirectory $Directory | Out-Host
     if ($LASTEXITCODE) { throw "Performance admission failed. See $Directory" }
-    $result = Read-CellanPerformanceReference (Join-Path $Directory 'report.json')
+    return (Assert-CellanPerformanceAdmissionReport $Commit (Join-Path $Directory 'report.json')).verdict
+}
+
+function Assert-CellanPerformanceAdmissionReport([string]$Commit, [string]$ReportPath) {
+    $result = Read-CellanPerformanceReference $ReportPath
     Assert-CellanReferenceCoverage $result
     if ($result.commit -cne $Commit -or $result.needs_confirmation -or !$result.runs.Count -or
         !$result.metrics.PSObject.Properties['shared.frame_p95_ms']) {
         throw 'Incomplete performance admission'
     }
-    return $result.verdict
+    return $result
 }
 
 function Test-CellanPerformanceImpact([string[]]$Paths) {
@@ -226,6 +230,192 @@ function Save-CellanReleasePerformance([string]$Repo, [string]$Commit, [string]$
     Assert-CellanReferenceCoverage $existing
     if ($existing.commit -cne $Commit) { throw 'Existing archive commit mismatch' }
     Write-Host "Release performance reference: $archived"
+}
+
+function Get-CellanOptionalValue($Object, [string]$Name) {
+    if ($null -eq $Object) { return $null }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($property) { return $property.Value }
+    return $null
+}
+
+function Assert-CellanMetricsReport([string]$MetricsPath, [string]$Commit) {
+    $snapshot = Get-Content -LiteralPath $MetricsPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    if ((Get-CellanOptionalValue $snapshot 'commit') -cne $Commit) { throw "Metrics report belongs to another commit: $MetricsPath" }
+}
+
+# The strict Gate shape accepted by verify-main and publish. Missing, renamed, shrunk or failed suites are rejected.
+function Assert-CellanGateReport([string]$GatePath, [string]$Commit, [string]$DiffBase) {
+    $report = Get-Content -LiteralPath $GatePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    $g = Get-CellanOptionalValue $report 'gate'
+    if ((Get-CellanOptionalValue $report 'commit') -cne $Commit -or (Get-CellanOptionalValue $report 'diff_base') -cne $DiffBase -or
+        $null -eq $g -or (Get-CellanOptionalValue $g 'strict_ratchet') -ne $true -or
+        [int](Get-CellanOptionalValue $g 'total_suites_passed') -lt 30 -or [int](Get-CellanOptionalValue $g 'total_ignored') -gt 4) {
+        throw "Invalid or incomplete admission report $GatePath"
+    }
+    $suites = @(Get-CellanOptionalValue $g 'suites')
+    if (@($suites | Where-Object { (Get-CellanOptionalValue $_ 'status') -cnotin 'PASS','BUILD_OK' -or [int](Get-CellanOptionalValue $_ 'failed') -ne 0 }).Count) {
+        throw "Admission report contains failed suites: $GatePath"
+    }
+    $required = @{ 'app::arch_guard_tests'=27; 'app::m6_'=21; 'scripts/test-data-integrity.ps1'=207 }
+    foreach ($key in $required.Keys) {
+        $s = @($suites | Where-Object { (Get-CellanOptionalValue $_ 'suite') -ceq $key })
+        if ($s.Count -ne 1 -or $s[0].status -cne 'PASS' -or [int]$s[0].passed -lt $required[$key] -or [int]$s[0].failed -ne 0 -or [int]$s[0].ignored -ne 0) {
+            throw "Missing or incomplete suite $key"
+        }
+    }
+    return $g
+}
+
+# Passed admissions are kept per commit beside the shared caches. Deleting the folder only costs a rerun.
+function Get-CellanAdmissionStore([string]$Repo) {
+    return [IO.Path]::GetFullPath((Join-Path (Get-CellanPerformanceRoot $Repo) '.worktrees\.release-cache\admission'))
+}
+
+function Get-CellanAdmissionEnvironment {
+    $machine = Get-CellanPerformanceEnvironment
+    return [pscustomobject][ordered]@{
+        cpu = $machine.cpu; processors = $machine.processors; ram_gib = $machine.ram_gib; os = $machine.os; rustc = $machine.rustc
+    }
+}
+
+function Test-CellanAdmissionEnvironment($Recorded, $Current) {
+    foreach ($name in 'cpu','processors','ram_gib','os','rustc') {
+        $left = Get-CellanOptionalValue $Recorded $name
+        if ($null -eq $left -or [string]$left -cne [string](Get-CellanOptionalValue $Current $name)) { return $false }
+    }
+    return $true
+}
+
+function Get-CellanFileSha256([string]$Path) {
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+# Call only after every step of the admission passed on the clean commit. The record lets publish.ps1
+# skip a Gate and performance scorecard that already passed for exactly this commit on this machine.
+function Save-CellanAdmissionRecord {
+    param(
+        [Parameter(Mandatory = $true)][string]$Store,
+        [Parameter(Mandatory = $true)][string]$Commit,
+        [Parameter(Mandatory = $true)][string]$DiffBase,
+        [Parameter(Mandatory = $true)][string]$GatePath,
+        [string]$PerformanceReport = '',
+        [Parameter(Mandatory = $true)]$Environment,
+        [Parameter(Mandatory = $true)][string]$Source,
+        [int]$Keep = 40
+    )
+    if ($Commit -cnotmatch '^[0-9a-f]{40}$') { throw "Invalid admission commit $Commit" }
+    $g = Assert-CellanGateReport $GatePath $Commit $DiffBase
+    $performance = $null
+    if ($PerformanceReport) {
+        $result = Assert-CellanPerformanceAdmissionReport $Commit $PerformanceReport
+        $comparisons = Get-CellanOptionalValue $result 'comparisons'
+        $performance = [ordered]@{
+            verdict = $result.verdict
+            fixed_commit = [string](Get-CellanOptionalValue (Get-CellanOptionalValue $comparisons 'fixed') 'commit')
+            stable_commit = [string](Get-CellanOptionalValue (Get-CellanOptionalValue $comparisons 'stable') 'commit')
+        }
+    }
+    [void][IO.Directory]::CreateDirectory($Store)
+    $final = Join-Path $Store $Commit
+    $staging = "$final.$([guid]::NewGuid().ToString('N')).tmp"
+    [void][IO.Directory]::CreateDirectory($staging)
+    try {
+        $files = [ordered]@{}
+        Copy-Item -LiteralPath $GatePath -Destination (Join-Path $staging 'gate.json')
+        $files['gate.json'] = Get-CellanFileSha256 (Join-Path $staging 'gate.json')
+        if ($performance) {
+            Copy-Item -LiteralPath $PerformanceReport -Destination (Join-Path $staging 'performance.json')
+            $files['performance.json'] = Get-CellanFileSha256 (Join-Path $staging 'performance.json')
+        }
+        $record = [ordered]@{
+            schema_version = 1; commit = $Commit; diff_base = $DiffBase; source = $Source
+            recorded_utc = [datetime]::UtcNow.ToString('o'); environment = $Environment
+            gate = [ordered]@{ suites = [int]$g.total_suites_passed; checks = [int]$g.total_passed }
+            performance = $performance; files = $files
+        }
+        [IO.File]::WriteAllText((Join-Path $staging 'admission.json'), ($record | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+        if (Test-Path -LiteralPath $final) {
+            $old = "$final.$([guid]::NewGuid().ToString('N')).old"
+            [IO.Directory]::Move($final, $old)
+            Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        [IO.Directory]::Move($staging, $final)
+    } finally {
+        if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    $records = @(Get-ChildItem -LiteralPath $Store -Directory | Where-Object { $_.Name -cmatch '^[0-9a-f]{40}$' } | Sort-Object LastWriteTimeUtc -Descending)
+    $leftovers = @(Get-ChildItem -LiteralPath $Store -Directory | Where-Object { $_.Name -match '\.(tmp|old)$' -and $_.LastWriteTimeUtc -lt [datetime]::UtcNow.AddDays(-1) })
+    foreach ($stale in @($records | Select-Object -Skip $Keep) + $leftovers) {
+        Remove-Item -LiteralPath $stale.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    return $final
+}
+
+# Returns the stored admission of exactly this commit when publish.ps1 may reuse it, otherwise $null and the reason.
+# The Gate is reusable when its files are intact and it ran on this machine and Rust toolchain against an ancestor.
+# The scorecard is reusable only if it was also compared with the current stable release.
+function Get-CellanReusableAdmission {
+    param(
+        [Parameter(Mandatory = $true)][string]$Store,
+        [Parameter(Mandatory = $true)][string]$Repo,
+        [Parameter(Mandatory = $true)][string]$Commit,
+        [Parameter(Mandatory = $true)]$Environment,
+        [string]$StableCommit = '',
+        [string]$RequiredDiffBase = ''
+    )
+    $directory = Join-Path $Store $Commit
+    $recordPath = Join-Path $directory 'admission.json'
+    if (!(Test-Path -LiteralPath $recordPath -PathType Leaf)) {
+        Write-Host "[admission] No passed admission recorded for $Commit."
+        return $null
+    }
+    try {
+        $record = Get-Content -LiteralPath $recordPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ((Get-CellanOptionalValue $record 'schema_version') -ne 1 -or (Get-CellanOptionalValue $record 'commit') -cne $Commit) {
+            throw 'record identity mismatch'
+        }
+        $base = [string](Get-CellanOptionalValue $record 'diff_base')
+        if ($base -cnotmatch '^[0-9a-f]{40}$' -or $base -ceq $Commit) { throw "invalid diff base '$base'" }
+        if ($RequiredDiffBase -and $base -cne $RequiredDiffBase) { throw "recorded diff base $base differs from requested $RequiredDiffBase" }
+        & git -C $Repo merge-base --is-ancestor $base $Commit
+        if ($LASTEXITCODE) { throw "diff base $base is not an ancestor of $Commit" }
+        if (!(Test-CellanAdmissionEnvironment (Get-CellanOptionalValue $record 'environment') $Environment)) {
+            throw 'recorded on another machine or Rust toolchain'
+        }
+        $files = Get-CellanOptionalValue $record 'files'
+        if ($null -eq $files -or $null -eq $files.PSObject.Properties['gate.json']) { throw 'gate report missing' }
+        foreach ($entry in $files.PSObject.Properties) {
+            $path = Join-Path $directory $entry.Name
+            if (!(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-CellanFileSha256 $path) -cne [string]$entry.Value) {
+                throw "$($entry.Name) is missing or modified"
+            }
+        }
+        $gatePath = Join-Path $directory 'gate.json'
+        $g = Assert-CellanGateReport $gatePath $Commit $base
+    } catch {
+        Write-Host "[admission] Not reusing the record for ${Commit}: $($_.Exception.Message)" -ForegroundColor Yellow
+        return $null
+    }
+    $performancePath = $null
+    $verdict = $null
+    if ($null -ne $files.PSObject.Properties['performance.json']) {
+        try {
+            $candidate = Join-Path $directory 'performance.json'
+            $result = Assert-CellanPerformanceAdmissionReport $Commit $candidate
+            if (!(Test-CellanAdmissionEnvironment $result.environment $Environment)) { throw 'measured on another machine or Rust toolchain' }
+            $stableUsed = [string](Get-CellanOptionalValue (Get-CellanOptionalValue (Get-CellanOptionalValue $result 'comparisons') 'stable') 'commit')
+            if ($stableUsed -cne $StableCommit) { throw "compared with stable '$stableUsed', current stable is '$StableCommit'" }
+            $performancePath = $candidate
+            $verdict = $result.verdict
+        } catch {
+            Write-Host "[admission] Not reusing the performance scorecard: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    return [pscustomobject]@{
+        Directory = $directory; Source = [string](Get-CellanOptionalValue $record 'source'); DiffBase = $base
+        GatePath = $gatePath; Gate = $g; PerformanceReport = $performancePath; PerformanceVerdict = $verdict
+    }
 }
 
 function Get-CellanMedianMetrics([object[]]$Runs) {

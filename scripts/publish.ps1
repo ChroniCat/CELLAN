@@ -10,7 +10,9 @@
     [switch]$NoPgo,
     [switch]$NoServe,
     [switch]$PrepareOnly,
-    [switch]$CleanTarget
+    [switch]$CleanTarget,
+    # Rerun the Gate and performance scorecard even when they already passed for this commit.
+    [switch]$ForceGate
 )
 
 $ErrorActionPreference = "Stop"
@@ -302,6 +304,7 @@ function Restore-CargoBuildEnv([System.Collections.IDictionary]$Saved) {
 
 $prevCargoTargetDir = $env:CARGO_TARGET_DIR
 $prevArchDiffBase = $env:CELLAN_ARCH_DIFF_BASE
+$explicitDiffBase = -not [string]::IsNullOrWhiteSpace($env:CELLAN_ARCH_DIFF_BASE)
 
 $releaseDiffBase = $env:CELLAN_ARCH_DIFF_BASE
 if ([string]::IsNullOrWhiteSpace($releaseDiffBase)) {
@@ -328,13 +331,51 @@ if ([string]::IsNullOrWhiteSpace($releaseDiffBase)) {
     }
 }
 
-# 3b. Run unified single-pass release admission (Metrics + strict-ratchet 30-suite Gate incl. test-data-integrity.ps1 + Performance Scorecard)
+# 3b. Release admission: Metrics, the strict-ratchet 30-suite Gate (incl. test-data-integrity.ps1) and the performance scorecard.
+#     verify-main.ps1 (or an earlier publish attempt) records a passed admission per commit. When that record matches this
+#     exact commit, machine and Rust toolchain, the Gate and scorecard are reused instead of rerun. Metrics always reruns.
 $gateReportDir = Join-Path $repoRoot ('target\release-gate\' + $releaseCommit + '\' + [guid]::NewGuid().ToString('N'))
 $metricsJson = Join-Path $gateReportDir 'metrics.json'
 $gateJson = Join-Path $gateReportDir 'gate.json'
 $archBaselineScript = Join-Path $PSScriptRoot 'arch-baseline.ps1'
 $baselineM0 = Join-Path $repoRoot 'docs\architecture-baseline-m0.json'
 $perfDirectory = Join-Path $repoRoot ('target\performance\' + $releaseCommit + '\' + [guid]::NewGuid().ToString('N'))
+$perfReportPath = Join-Path $perfDirectory 'report.json'
+
+$admissionStore = Get-CellanAdmissionStore $repoRoot
+$admissionEnvironment = Get-CellanAdmissionEnvironment
+$stableRelease = Get-CellanPreviousRelease $repoRoot
+$stableCommit = if ($stableRelease) { [string]$stableRelease.commit } else { '' }
+$cachedAdmission = $null
+if ($ForceGate) {
+    Write-Host "[admission] -ForceGate: running the Gate and performance scorecard again." -ForegroundColor Cyan
+} else {
+    $requiredDiffBase = if ($explicitDiffBase) { $releaseDiffBase } else { '' }
+    $cachedAdmission = Get-CellanReusableAdmission -Store $admissionStore -Repo $repoRoot -Commit $releaseCommit `
+        -Environment $admissionEnvironment -StableCommit $stableCommit -RequiredDiffBase $requiredDiffBase
+}
+$runGate = $null -eq $cachedAdmission
+$runPerf = $runGate -or -not $cachedAdmission.PerformanceReport
+# A retried publish of this commit (after a failed scorecard or build, say) then skips the checks that already passed.
+function Save-ReleaseAdmission([string]$PerformanceReport) {
+    try {
+        $recorded = Save-CellanAdmissionRecord -Store $admissionStore -Commit $releaseCommit -DiffBase $releaseDiffBase `
+            -GatePath $gateJson -PerformanceReport $PerformanceReport -Environment $admissionEnvironment -Source 'publish'
+        Write-Host "[admission] Recorded $recorded" -ForegroundColor DarkGray
+    } catch {
+        Write-Warning "[admission] Could not record the passed admission: $($_.Exception.Message)"
+    }
+}
+if (-not $runGate) {
+    $releaseDiffBase = $cachedAdmission.DiffBase
+    $gateJson = $cachedAdmission.GatePath
+    Write-Host ("[gate] Reusing the {0} Gate of {1}: {2} suites, {3} checks against {4} ({5})." -f $cachedAdmission.Source, $releaseCommit,
+        $cachedAdmission.Gate.total_suites_passed, $cachedAdmission.Gate.total_passed, $releaseDiffBase, $cachedAdmission.Directory) -ForegroundColor Green
+    if (-not $runPerf) {
+        $perfReportPath = $cachedAdmission.PerformanceReport
+        Write-Host "[performance] Reusing $($cachedAdmission.PerformanceVerdict) $perfReportPath" -ForegroundColor Green
+    }
+}
 
 $savedVerifyCargoEnv = Save-AndClearCargoBuildEnv
 try {
@@ -346,36 +387,26 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Release Metrics gate failed ($LASTEXITCODE)"
     }
+    Assert-CellanMetricsReport $metricsJson $releaseCommit
 
-    Write-Host "[gate] Running release strict-ratchet Gate (30 suites + data-integrity)..." -ForegroundColor Cyan
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $archBaselineScript `
-        -Mode Gate -DiffBase $releaseDiffBase -OutJson $gateJson
-    if ($LASTEXITCODE -ne 0) {
-        throw "Release Gate failed ($LASTEXITCODE)"
-    }
-
-    $gateReport = Get-Content -LiteralPath $gateJson -Raw -Encoding UTF8 | ConvertFrom-Json
-    $metricsSnapshot = Get-Content -LiteralPath $metricsJson -Raw -Encoding UTF8 | ConvertFrom-Json
-    $g = $gateReport.gate
-    if ($metricsSnapshot.commit -cne $releaseCommit -or $gateReport.commit -cne $releaseCommit -or
-        $gateReport.diff_base -cne $releaseDiffBase -or !$g.strict_ratchet -or
-        $g.total_suites_passed -lt 30 -or $g.total_ignored -gt 4) {
-        throw "Invalid or incomplete release admission report in $gateReportDir"
-    }
-    $requiredSuites = @{ 'app::arch_guard_tests' = 27; 'app::m6_' = 21; 'scripts/test-data-integrity.ps1' = 207 }
-    foreach ($suiteKey in $requiredSuites.Keys) {
-        $matched = @($g.suites | Where-Object suite -eq $suiteKey)
-        if ($matched.Count -ne 1 -or $matched[0].status -ne 'PASS' -or
-            $matched[0].passed -lt $requiredSuites[$suiteKey] -or
-            $matched[0].failed -ne 0 -or $matched[0].ignored -ne 0) {
-            throw "Missing or incomplete required release suite: $suiteKey"
+    if ($runGate) {
+        Write-Host "[gate] Running release strict-ratchet Gate (30 suites + data-integrity)..." -ForegroundColor Cyan
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $archBaselineScript `
+            -Mode Gate -DiffBase $releaseDiffBase -OutJson $gateJson
+        if ($LASTEXITCODE -ne 0) {
+            throw "Release Gate failed ($LASTEXITCODE)"
         }
+        $g = Assert-CellanGateReport $gateJson $releaseCommit $releaseDiffBase
+        Write-Host ("[gate] Release admission passed: {0} suites, {1} checks (strict ratchet active)." -f $g.total_suites_passed, $g.total_passed) -ForegroundColor Green
+        Save-ReleaseAdmission ''
     }
-    Write-Host ("[gate] Release admission passed: {0} suites, {1} checks (strict ratchet active)." -f $g.total_suites_passed, $g.total_passed) -ForegroundColor Green
 
-    # Measure the clean release candidate before building or distributing the signed package.
-    $perfVerdict = Invoke-CellanPerformanceAdmission $releaseCommit $perfDirectory
-    Write-Host "[performance] $perfVerdict $perfDirectory"
+    if ($runPerf) {
+        # Measure the clean release candidate before building or distributing the signed package.
+        $perfVerdict = Invoke-CellanPerformanceAdmission $releaseCommit $perfDirectory
+        Write-Host "[performance] $perfVerdict $perfDirectory"
+        Save-ReleaseAdmission $perfReportPath
+    }
 } finally {
     if ($null -eq $prevArchDiffBase) {
         Remove-Item -LiteralPath "Env:CELLAN_ARCH_DIFF_BASE" -ErrorAction SilentlyContinue
@@ -568,7 +599,7 @@ Write-Host "[sign] Signed CELLAN.exe ($('{0:N1}' -f ($size / 1MB)) MB, SHA256=$(
 # 6. Publish to local silent HTTP server & auto-start on login
 if (-not $NoServe) {
     # Future comparisons use only the SHA accepted and archived in dist/CELLAN.
-    Save-CellanReleasePerformance $repoRoot $releaseCommit (Join-Path $perfDirectory 'report.json')
+    Save-CellanReleasePerformance $repoRoot $releaseCommit $perfReportPath
     $appDataRoot = Join-Path $env:LOCALAPPDATA "CELLAN"
     $serveDir = Join-Path $appDataRoot "publish-server"
     $hostDir = Join-Path $appDataRoot "publish-host"

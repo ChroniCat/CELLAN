@@ -69,7 +69,7 @@
 | 开发自检 | [arch-baseline.ps1](../scripts/arch-baseline.ps1) 的 `Fast` 加关联测试 | 严格架构守卫、M6 和指定的 App 测试。引擎用例单独跑 |
 | 合入主线 | 在可信、干净的候选工作树执行 [verify-main.ps1](../scripts/verify-main.ps1) 的 `-Publish`，等同一提交的 `CELLAN / Windows Gate` 成功 | 结构 Metrics 和 Gate。Gate 中的完整性检查固定每份 8,192 行、至少六轮双向编辑。涉及 `crates/`、依赖、构建配置、资源、准入脚本或基准文件时，额外运行[性能成绩单](#性能成绩单)。纯文档修改保留 Metrics 和 Gate |
 | 共享专项 | 单独运行 [test-shared-performance.ps1](../scripts/test-shared-performance.ps1) | 默认每份 25 万行、五轮加入、持续编辑 60 秒。分别限制每组加入时单次协作轮询峰值与持续编辑每个采样段的帧 P95，均为 50 ms。加入总用时、最慢帧、内存趋势与收敛 P95 另看 |
-| 正式发版前 | 在干净发布 worktree 直接运行 [publish.ps1](../scripts/publish.ps1)，并完成[验收清单](ACCEPTANCE_CHECKLIST.md)；如需发版前干跑预检可单独运行 `arch-baseline.ps1 -Mode Release` | `publish.ps1` 在正式 `fat LTO` 构建前单遍依次执行 `Metrics -FailOnRegression`、严格棘轮 30 套件 `Gate`（含完整性检查）与完整性能成绩单，避免重复跑多遍门禁 |
+| 正式发版前 | 在干净发布 worktree 直接运行 [publish.ps1](../scripts/publish.ps1)，并完成[验收清单](ACCEPTANCE_CHECKLIST.md)；如需发版前干跑预检可单独运行 `arch-baseline.ps1 -Mode Release` | `publish.ps1` 在正式 `fat LTO` 构建前执行 `Metrics -FailOnRegression`。严格棘轮 30 套件 `Gate`（含完整性检查）和完整性能成绩单若已由 `verify-main.ps1` 在本机对同一提交通过，就复用记录；成绩单须与当前稳定版比较过，否则只重测性能。没有可用记录时单遍重跑，`-ForceGate` 强制重跑 |
 
 在任务工作树根目录使用 Windows PowerShell 和本地依赖缓存。以下三条命令分别用于检查协作用例、重现跨文件算法断言和独立测量三文件性能。按改动选择，前两条用于正确性和工作量验证。其他门禁命令见[开发指南](feature-development-guide.md#各阶段怎么验证)。
 
