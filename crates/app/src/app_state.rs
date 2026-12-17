@@ -712,6 +712,9 @@ pub(crate) struct EditorSessionState {
     pub(crate) dv_alert: Option<DvAlert>,
     /// 用户已经确认过本次数据验证警告，下一次提交跳过验证（一次性）
     pub(crate) dv_force_once: bool,
+    /// 单击选中单元格但尚未进入内联编辑态时的输入法组字标记（覆盖不发送 `Preedit`、
+    /// 仅发送 `Enabled` 的第三方 Windows IME，防止组字或上屏同帧的 `VK_PROCESSKEY` 触发跳格）。
+    pub(crate) idle_ime_composing: bool,
 }
 
 impl EditorSessionState {
@@ -734,6 +737,7 @@ impl EditorSessionState {
         self.merge_pending = None;
         self.dv_alert = None;
         self.dv_force_once = false;
+        self.idle_ime_composing = false;
         self.cse_pending = false;
         self.name_edit = false;
         self.name_dropdown = false;

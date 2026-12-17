@@ -609,7 +609,7 @@ impl EditState {
         cell_st: &CellStyle,
     ) {
         self.selection_format_rect = None;
-        if self.buf.starts_with('=') {
+        if self.buf.starts_with('=') || self.ime_composing {
             return;
         }
         let id = match self.spot {

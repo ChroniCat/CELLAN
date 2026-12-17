@@ -927,6 +927,70 @@ pub(crate) fn classify_grid_motion(snap: &KeyFrameSnapshot) -> GridMotionPlan {
     plan
 }
 
+/// 空闲网格同帧事件时序判定：返回 `(typed_before_motion, typed_cutoff)`。
+/// - 若本帧可键入字符（`Text` / `Ime::Commit` / 非空 `Ime::Preedit`）出现在任意网格移动/提交键
+///   （`Enter` / `Tab` / 方向键 / `Delete` / `Backspace` / `F2`）之前，返回 `(true, first_motion_idx)`，
+///   由调用方先在当前单元格开启编辑，再把后续按键留给编辑器提交当前格；
+/// - 否则返回 `(false, usize::MAX)`，先执行网格移动并消费已处理的按键，再对落点单元格处理后续键入。
+pub(crate) fn idle_typed_precedes_motion(events: &[egui::Event]) -> (bool, usize) {
+    let mut first_typed_idx = None;
+    let mut first_motion_idx = None;
+    for (idx, ev) in events.iter().enumerate() {
+        if first_typed_idx.is_none()
+            && matches!(
+                ev,
+                egui::Event::Text(t)
+                    if !t.is_empty() && !t.chars().next().unwrap().is_control()
+            )
+        {
+            first_typed_idx = Some(idx);
+        } else if first_typed_idx.is_none()
+            && matches!(
+                ev,
+                egui::Event::Ime(egui::ImeEvent::Commit(t))
+                    if !t.is_empty() && !t.chars().next().unwrap().is_control()
+            )
+        {
+            first_typed_idx = Some(idx);
+        } else if first_typed_idx.is_none()
+            && matches!(
+                ev,
+                egui::Event::Ime(egui::ImeEvent::Preedit(t)) if !t.is_empty()
+            )
+        {
+            first_typed_idx = Some(idx);
+        }
+        if first_motion_idx.is_none()
+            && matches!(
+                ev,
+                egui::Event::Key {
+                    key: Key::Enter
+                        | Key::Tab
+                        | Key::ArrowUp
+                        | Key::ArrowDown
+                        | Key::ArrowLeft
+                        | Key::ArrowRight
+                        | Key::Delete
+                        | Key::Backspace
+                        | Key::F2,
+                    pressed: true,
+                    ..
+                }
+            )
+        {
+            first_motion_idx = Some(idx);
+        }
+        if first_typed_idx.is_some() && first_motion_idx.is_some() {
+            break;
+        }
+    }
+    match (first_typed_idx, first_motion_idx) {
+        (Some(ti), Some(mi)) if ti < mi => (true, mi),
+        (Some(_), None) => (true, usize::MAX),
+        _ => (false, usize::MAX),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1302,6 +1366,50 @@ mod tests {
         assert_eq!(
             classify_pre_modal(&KeyDispatchContext::default(), &shift_f7).action,
             PreModalAction::Continue
+        );
+    }
+
+    #[test]
+    fn idle_typed_precedes_motion_orders_text_and_motion_keys() {
+        let press = |key: Key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(
+            idle_typed_precedes_motion(&[
+                press(Key::Num1),
+                egui::Event::Text("1".into()),
+                press(Key::Enter),
+            ]),
+            (true, 2)
+        );
+        assert_eq!(
+            idle_typed_precedes_motion(&[
+                press(Key::Enter),
+                press(Key::Num1),
+                egui::Event::Text("1".into()),
+            ]),
+            (false, usize::MAX)
+        );
+        assert_eq!(
+            idle_typed_precedes_motion(&[
+                egui::Event::Ime(egui::ImeEvent::Commit("财务".into())),
+            ]),
+            (true, usize::MAX)
+        );
+        assert_eq!(
+            idle_typed_precedes_motion(&[
+                egui::Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+                press(Key::ArrowDown),
+            ]),
+            (true, 1)
+        );
+        assert_eq!(
+            idle_typed_precedes_motion(&[press(Key::Enter)]),
+            (false, usize::MAX)
         );
     }
 }

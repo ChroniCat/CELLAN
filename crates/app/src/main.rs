@@ -669,50 +669,7 @@ impl EditState {
     }
 
     fn guard_ime_keys(&mut self, ctx: &egui::Context) -> bool {
-        ctx.input_mut(|input| {
-            let mut active = self.ime_composing;
-            let mut saw_preedit = false;
-            let mut saw_plain_text = false;
-            for event in &input.events {
-                match event {
-                    egui::Event::Ime(ime) => {
-                        match ime {
-                            egui::ImeEvent::Preedit(text) => {
-                                saw_preedit = !text.is_empty();
-                                self.ime_composing = saw_preedit;
-                            }
-                            egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => {
-                                self.ime_composing = false;
-                                active = true;
-                            }
-                            egui::ImeEvent::Enabled => {}
-                        }
-                        active |= self.ime_composing;
-                    }
-                    egui::Event::Text(text) if !text.is_empty() => {
-                        saw_plain_text = true;
-                    }
-                    _ => {}
-                }
-            }
-            // If OS IME dropped composition silently during a focus/layout switch,
-            // subsequent ordinary Event::Text must unlock `ime_composing`.
-            if saw_plain_text && !saw_preedit && self.ime_composing {
-                self.ime_composing = false;
-                active = false;
-            }
-            if active {
-                input.events.retain(|event| !matches!(event,
-                    egui::Event::Key {
-                        key: Key::Enter | Key::Escape | Key::Tab | Key::Backspace
-                            | Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight,
-                        ..
-                    }
-                    | egui::Event::Key { repeat: true, .. }
-                ));
-            }
-            active
-        })
+        ctx.input_mut(|input| ui_kit::guard_ime_events(&mut self.ime_composing, &mut input.events))
     }
 
     /// 规避 egui 0.31 `TextEdit::show`（`builder.rs:796-803`）在首帧获焦且同帧收到
@@ -2734,6 +2691,7 @@ impl SheetApp {
                 merge_pending: None,
                 dv_alert: None,
                 dv_force_once: false,
+                idle_ime_composing: false,
             },
             clipboard: ClipboardState {
                 clip: None,
@@ -8484,6 +8442,15 @@ impl SheetApp {
         false
     }
 
+    fn guard_idle_grid_ime_keys(&mut self, ctx: &egui::Context) -> bool {
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            self.editor.idle_ime_composing = false;
+        }
+        ctx.input_mut(|input| {
+            ui_kit::guard_ime_events(&mut self.editor.idle_ime_composing, &mut input.events)
+        })
+    }
+
     /// 键盘：方向键移动、回车/制表符提交并移动、直接键入进入编辑。
     /// 纯快捷键意图分类与 KeyTips 状态机已收敛至 `crate::key_dispatch`，此处仅做清晰动作派发。
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -8494,6 +8461,7 @@ impl SheetApp {
 
         // Text menus own shortcuts, including Escape to dismiss without cancelling the editor.
         if self.interaction.tb_inline_edit.is_some() || ui_kit::any_text_edit_context_menu_open(ctx) {
+            self.editor.idle_ime_composing = false;
             return;
         }
 
@@ -8524,6 +8492,27 @@ impl SheetApp {
             tabs_len: self.workspace.tabs.len(),
             wants_keyboard_input: ctx.wants_keyboard_input(),
         };
+        let grid_owns_idle_ime = self.editing.is_none()
+            && !dispatch_ctx.wants_keyboard_input
+            && !key_dispatch::is_modal_blocked(&dispatch_ctx)
+            && !dispatch_ctx.ctx_menu_open
+            && self.interaction.dv_open.is_none()
+            && !self.chrome.keytips
+            && !ctx.is_context_menu_open();
+        let idle_ime_active = if grid_owns_idle_ime {
+            self.guard_idle_grid_ime_keys(ctx)
+        } else {
+            if self.editing.is_some()
+                || dispatch_ctx.wants_keyboard_input
+                || ctx.input(|i| i.pointer.any_pressed())
+            {
+                self.editor.idle_ime_composing = false;
+            }
+            false
+        };
+        if idle_ime_active && self.flash_ghost_current() {
+            self.clear_flash_ghost();
+        }
         self.guard_flash_ghost_ime(ctx);
         let snap = KeyFrameSnapshot::from_egui(ctx);
 
@@ -8716,6 +8705,7 @@ impl SheetApp {
                                 if ctx.memory(|m| m.has_focus(id)) {
                                     ctx.memory_mut(|m| m.surrender_focus(id));
                                 }
+                                ui_kit::reset_text_edit_ime_state(ctx, id);
                             }
                             ctx.memory_mut(|m| m.stop_text_input());
                         }
@@ -8744,6 +8734,9 @@ impl SheetApp {
                         for id in [egui::Id::new("grid_edit"), egui::Id::new("fx_edit")] {
                             if ctx.memory(|m| m.has_focus(id)) {
                                 ctx.memory_mut(|m| m.surrender_focus(id));
+                            }
+                            if self.editing.is_none() {
+                                ui_kit::reset_text_edit_ime_state(ctx, id);
                             }
                         }
                         if self.editing.is_none() && self.editor.dv_alert.is_none() {
@@ -9234,87 +9227,149 @@ impl SheetApp {
         }
 
         // 阶段 5：网格方向键 / Enter / Tab / Delete / Backspace / F2 与直接键入
-        let motion = key_dispatch::classify_grid_motion(&snap);
-        if motion.del_clear || motion.bksp_edit {
-            if motion.del_clear && self.interaction.selected_chart().is_some() {
-                self.delete_selected_chart();
-            } else if let Some(i) = self.interaction.selected_picture() {
-                self.pic_delete(i);
-            } else {
-                let had_pivot = self.cell_in_any_pivot(self.sheet_idx, self.sel.0, self.sel.1);
-                self.clear_values();
-                if motion.bksp_edit {
-                    if !had_pivot {
-                        self.begin_edit(Some(String::new()));
-                    }
-                    return;
-                }
-            }
-        }
-        if motion.commit || motion.dr != 0 || motion.dc != 0 {
-            if motion.commit {
-                self.advance_active(motion.dr as i32, motion.dc as i32);
-            } else {
-                let extend = motion.extend;
-                let whole_rows = extend
-                    && self.sel.1 == 0
-                    && self.sel_end.1 == sheetcore::sync::MAX_COLS - 1;
-                let whole_cols = extend
-                    && self.sel.0 == 0
-                    && self.sel_end.0 == sheetcore::sync::MAX_ROWS - 1;
-                let whole_axis_noop = (whole_rows && motion.dr == 0 && motion.dc != 0)
-                    || (whole_cols && motion.dc == 0 && motion.dr != 0);
-                if !whole_axis_noop {
-                    let origin_cell = if extend { self.sel_end } else { self.sel };
-                    let cur_merge = (!whole_rows && !whole_cols)
-                        .then(|| self.merge_rect_at(origin_cell.0, origin_cell.1))
-                        .flatten();
-                    let mut nr = if motion.dr > 0 && !whole_cols {
-                        let base = cur_merge.map_or(origin_cell.0, |(_, _, mr2, _)| mr2);
-                        self.next_visible_row(base, true)
-                    } else if motion.dr < 0 && !whole_cols {
-                        let base = cur_merge.map_or(origin_cell.0, |(mr1, _, _, _)| mr1);
-                        self.next_visible_row(base, false)
-                    } else {
-                        origin_cell.0
-                    };
-                    let mut nc = if motion.dc > 0 && !whole_rows {
-                        let base = cur_merge.map_or(origin_cell.1, |(_, _, _, mc2)| mc2);
-                        self.next_visible_col(base, true)
-                    } else if motion.dc < 0 && !whole_rows {
-                        let base = cur_merge.map_or(origin_cell.1, |(_, mc1, _, _)| mc1);
-                        self.next_visible_col(base, false)
-                    } else {
-                        origin_cell.1
-                    };
-                    if whole_rows || whole_cols {
-                        self.extend_grid_axis_to((nr, nc), whole_rows);
-                    } else {
-                        if extend && !self.wb.sheet(self.sheet_idx).merges.is_empty() {
-                            let (cols, rows) = self.view_axes();
-                            let sh = self.wb.sheet(self.sheet_idx);
-                            let rect = self.sel_rect();
-                            if motion.dr != 0 {
-                                nr = structural_ops::shrink_selection_edge(
-                                    sh, rect, &rows, true, self.sel.0, origin_cell.0, nr,
-                                );
-                            }
-                            if motion.dc != 0 {
-                                nc = structural_ops::shrink_selection_edge(
-                                    sh, rect, &cols, false, self.sel.1, origin_cell.1, nc,
-                                );
-                            }
+        // 若本帧处于空闲网格 IME 组字/上屏保护，或可键入字符先于移动/提交键到达，
+        // 则先在当前选中格开启内联编辑，杜绝先跳格再写到下一格；反之先执行网格移动并消费已处理按键。
+        let (typed_before_motion, typed_cutoff) = if idle_ime_active {
+            (true, usize::MAX)
+        } else {
+            ctx.input(|i| key_dispatch::idle_typed_precedes_motion(&i.events))
+        };
+        if !typed_before_motion {
+            let motion = key_dispatch::classify_grid_motion(&snap);
+            if motion.del_clear || motion.bksp_edit {
+                if motion.del_clear && self.interaction.selected_chart().is_some() {
+                    self.delete_selected_chart();
+                } else if let Some(i) = self.interaction.selected_picture() {
+                    self.pic_delete(i);
+                } else {
+                    let had_pivot = self.cell_in_any_pivot(self.sheet_idx, self.sel.0, self.sel.1);
+                    self.clear_values();
+                    if motion.bksp_edit {
+                        ctx.input_mut(|i| {
+                            i.events.retain(|ev| {
+                                !matches!(
+                                    ev,
+                                    egui::Event::Key {
+                                        key: Key::Backspace,
+                                        pressed: true,
+                                        ..
+                                    }
+                                )
+                            });
+                        });
+                        if !had_pivot {
+                            self.begin_edit(Some(String::new()));
                         }
-                        self.navigate_grid_to((nr, nc), extend);
+                        return;
                     }
                 }
+                if motion.del_clear {
+                    ctx.input_mut(|i| {
+                        i.events.retain(|ev| {
+                            !matches!(
+                                ev,
+                                egui::Event::Key {
+                                    key: Key::Delete,
+                                    pressed: true,
+                                    ..
+                                }
+                            )
+                        });
+                    });
+                }
             }
-        }
-        if motion.start_edit {
-            ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::NONE, Key::F2);
-            });
-            self.begin_edit(None);
+            if motion.commit || motion.dr != 0 || motion.dc != 0 {
+                if motion.commit {
+                    self.advance_active(motion.dr as i32, motion.dc as i32);
+                    ctx.input_mut(|i| {
+                        i.events.retain(|ev| {
+                            !matches!(
+                                ev,
+                                egui::Event::Key {
+                                    key: Key::Enter | Key::Tab,
+                                    pressed: true,
+                                    ..
+                                }
+                            )
+                        });
+                    });
+                } else {
+                    let extend = motion.extend;
+                    let whole_rows = extend
+                        && self.sel.1 == 0
+                        && self.sel_end.1 == sheetcore::sync::MAX_COLS - 1;
+                    let whole_cols = extend
+                        && self.sel.0 == 0
+                        && self.sel_end.0 == sheetcore::sync::MAX_ROWS - 1;
+                    let whole_axis_noop = (whole_rows && motion.dr == 0 && motion.dc != 0)
+                        || (whole_cols && motion.dc == 0 && motion.dr != 0);
+                    if !whole_axis_noop {
+                        let origin_cell = if extend { self.sel_end } else { self.sel };
+                        let cur_merge = (!whole_rows && !whole_cols)
+                            .then(|| self.merge_rect_at(origin_cell.0, origin_cell.1))
+                            .flatten();
+                        let mut nr = if motion.dr > 0 && !whole_cols {
+                            let base = cur_merge.map_or(origin_cell.0, |(_, _, mr2, _)| mr2);
+                            self.next_visible_row(base, true)
+                        } else if motion.dr < 0 && !whole_cols {
+                            let base = cur_merge.map_or(origin_cell.0, |(mr1, _, _, _)| mr1);
+                            self.next_visible_row(base, false)
+                        } else {
+                            origin_cell.0
+                        };
+                        let mut nc = if motion.dc > 0 && !whole_rows {
+                            let base = cur_merge.map_or(origin_cell.1, |(_, _, _, mc2)| mc2);
+                            self.next_visible_col(base, true)
+                        } else if motion.dc < 0 && !whole_rows {
+                            let base = cur_merge.map_or(origin_cell.1, |(_, mc1, _, _)| mc1);
+                            self.next_visible_col(base, false)
+                        } else {
+                            origin_cell.1
+                        };
+                        if whole_rows || whole_cols {
+                            self.extend_grid_axis_to((nr, nc), whole_rows);
+                        } else {
+                            if extend && !self.wb.sheet(self.sheet_idx).merges.is_empty() {
+                                let (cols, rows) = self.view_axes();
+                                let sh = self.wb.sheet(self.sheet_idx);
+                                let rect = self.sel_rect();
+                                if motion.dr != 0 {
+                                    nr = structural_ops::shrink_selection_edge(
+                                        sh, rect, &rows, true, self.sel.0, origin_cell.0, nr,
+                                    );
+                                }
+                                if motion.dc != 0 {
+                                    nc = structural_ops::shrink_selection_edge(
+                                        sh, rect, &cols, false, self.sel.1, origin_cell.1, nc,
+                                    );
+                                }
+                            }
+                            self.navigate_grid_to((nr, nc), extend);
+                        }
+                    }
+                    ctx.input_mut(|i| {
+                        i.events.retain(|ev| {
+                            !matches!(
+                                ev,
+                                egui::Event::Key {
+                                    key: Key::ArrowUp
+                                        | Key::ArrowDown
+                                        | Key::ArrowLeft
+                                        | Key::ArrowRight,
+                                    pressed: true,
+                                    ..
+                                }
+                            )
+                        });
+                    });
+                }
+            }
+            if motion.start_edit {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, Key::F2);
+                });
+                self.begin_edit(None);
+            }
         }
         // 直接打字（含中文输入法拼音 Preedit / 候选词 Commit）零延迟开启内联编辑，
         // 并就地消费已吸收的字符事件，杜绝同一帧后续 TextEdit 重复插入或首字母丢失。
@@ -9322,24 +9377,32 @@ impl SheetApp {
             let (typed, has_ime_preedit) = ctx.input_mut(|i| {
                 let mut acc = String::new();
                 let mut preedit = false;
-                i.events.retain(|e| match e {
-                    egui::Event::Text(t)
-                        if !t.is_empty() && !t.chars().next().unwrap().is_control() =>
-                    {
-                        acc.push_str(t);
-                        false
+                let mut idx = 0usize;
+                i.events.retain(|e| {
+                    let cur = idx;
+                    idx += 1;
+                    if cur >= typed_cutoff {
+                        return true;
                     }
-                    egui::Event::Ime(egui::ImeEvent::Commit(t))
-                        if !t.is_empty() && !t.chars().next().unwrap().is_control() =>
-                    {
-                        acc.push_str(t);
-                        false
+                    match e {
+                        egui::Event::Text(t)
+                            if !t.is_empty() && !t.chars().next().unwrap().is_control() =>
+                        {
+                            acc.push_str(t);
+                            false
+                        }
+                        egui::Event::Ime(egui::ImeEvent::Commit(t))
+                            if !t.is_empty() && !t.chars().next().unwrap().is_control() =>
+                        {
+                            acc.push_str(t);
+                            false
+                        }
+                        egui::Event::Ime(egui::ImeEvent::Preedit(t)) if !t.is_empty() => {
+                            preedit = true;
+                            true
+                        }
+                        _ => true,
                     }
-                    egui::Event::Ime(egui::ImeEvent::Preedit(t)) if !t.is_empty() => {
-                        preedit = true;
-                        true
-                    }
-                    _ => true,
                 });
                 (acc, preedit)
             });

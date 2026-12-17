@@ -3457,3 +3457,229 @@ fn interaction_contract_fragmented_selection_render_stats_menu_and_fill_budget()
         "左键单击状态栏统计项后应弹出「复制成功」提示"
     );
 }
+
+#[test]
+fn interaction_contract_single_click_ime_and_enter_stays_on_clicked_cell() {
+    let mut fx = DirtyFinanceSheetFixture::new("contract-single-click-ime-enter", 1.0);
+    let phys_key = |key: Key, pressed: bool| egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let base_r = fx.ordinary_cell.0;
+
+    // 1) 无 Preedit 的第三方中文输入法：单击未双击选中单元格 -> 仅收到 Enabled ->
+    //    候选翻页 ↓ 不切格 -> 按 Enter 上屏（VK_PROCESSKEY Enter + Commit 同帧）留在单击格，
+    //    再次按普通 Enter 才提交到单击格并跳到下一格。
+    let c1 = (base_r, 1);
+    let _ = fx.click_pos(fx.cell_center(c1.0, c1.1), Modifiers::NONE);
+    assert_eq!(fx.app.sel, c1);
+    assert!(fx.app.editing.is_none());
+
+    let _ = fx.run_full_frame(
+        vec![
+            phys_key(Key::N, true),
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+        ],
+        Modifiers::NONE,
+    );
+    assert_eq!(fx.app.sel, c1);
+    assert!(fx.app.editing.is_none());
+    assert!(fx.app.editor.idle_ime_composing);
+
+    let _ = fx.run_full_frame(vec![phys_key(Key::ArrowDown, true)], Modifiers::NONE);
+    assert_eq!(
+        fx.app.sel, c1,
+        "无 Preedit 的 IME 组字期间按 ↓ 选候选词不得移动活动单元格"
+    );
+
+    let _ = fx.run_full_frame(
+        vec![
+            phys_key(Key::Enter, true),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+            egui::Event::Ime(egui::ImeEvent::Commit("nihao".into())),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+        ],
+        Modifiers::NONE,
+    );
+    assert_eq!(
+        fx.app.sel, c1,
+        "单击格无 Preedit 时按 Enter 上屏不得先跳到下一格"
+    );
+    assert_eq!(
+        fx.app.editing.as_ref().map(|e| e.buf.as_str()),
+        Some("nihao"),
+        "上屏内容应留在单击格编辑框内"
+    );
+    assert_eq!(fx.app.wb.sheet(0).value(c1.0 + 1, c1.1), Value::Empty);
+
+    let _ = fx.run_full_frame(
+        vec![phys_key(Key::Enter, true), phys_key(Key::Enter, false)],
+        Modifiers::NONE,
+    );
+    assert!(fx.app.editing.is_none());
+    assert_eq!(fx.app.wb.sheet(0).value(c1.0, c1.1), Value::Text("nihao".into()));
+    assert_eq!(fx.app.sel, (c1.0 + 1, c1.1));
+
+    // 2) TSF 跨帧拆分 VK_PROCESSKEY(Enter) 与 Commit，且后续普通 Enter 同帧附带迟到的 Disabled
+    let c2 = (base_r, 2);
+    let _ = fx.click_pos(fx.cell_center(c2.0, c2.1), Modifiers::NONE);
+    assert_eq!(fx.app.sel, c2);
+    assert!(fx.app.editing.is_none());
+
+    let _ = fx.run_full_frame(
+        vec![
+            phys_key(Key::Z, true),
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+        ],
+        Modifiers::NONE,
+    );
+    let _ = fx.run_full_frame(vec![phys_key(Key::Enter, true)], Modifiers::NONE);
+    assert_eq!(
+        fx.app.sel, c2,
+        "跨帧先到达的 VK_PROCESSKEY Enter 不得让单击格提前跳到下一格"
+    );
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("摘要".into())),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+        ],
+        Modifiers::NONE,
+    );
+    assert_eq!(fx.app.sel, c2);
+    assert_eq!(fx.app.editing.as_ref().map(|e| e.buf.as_str()), Some("摘要"));
+
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+            phys_key(Key::Enter, true),
+            phys_key(Key::Enter, false),
+        ],
+        Modifiers::NONE,
+    );
+    assert!(fx.app.editing.is_none(), "迟到的孤立 Disabled 不得吞掉正常 Enter");
+    assert_eq!(fx.app.wb.sheet(0).value(c2.0, c2.1), Value::Text("摘要".into()));
+    assert_eq!(fx.app.sel, (c2.0 + 1, c2.1));
+
+    // 3) 无 Preedit 组字中途按 Esc 取消：原单元格内容不被清空，且后续 Enter 恢复正常导航
+    let c3 = (base_r, 3);
+    fx.app.wb.sheet_mut(0).set(c3.0, c3.1, cell_text("原值"));
+    let _ = fx.click_pos(fx.cell_center(c3.0, c3.1), Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            phys_key(Key::A, true),
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+        ],
+        Modifiers::NONE,
+    );
+    let _ = fx.run_full_frame(
+        vec![
+            phys_key(Key::Escape, true),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+        ],
+        Modifiers::NONE,
+    );
+    assert!(fx.app.editing.is_none());
+    assert!(!fx.app.editor.idle_ime_composing);
+    assert_eq!(fx.app.wb.sheet(0).value(c3.0, c3.1), Value::Text("原值".into()));
+
+    // 4) Windows VK_PROCESSKEY(Enter) + WM_CHAR 直接合成 Text（无 Event::Ime）
+    let c4 = (base_r, 4);
+    let _ = fx.click_pos(fx.cell_center(c4.0, c4.1), Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            phys_key(Key::Enter, true),
+            egui::Event::Text("科目".into()),
+        ],
+        Modifiers::NONE,
+    );
+    assert_eq!(fx.app.sel, c4, "VK_PROCESSKEY Enter 配对 WM_CHAR 不得跳格");
+    assert_eq!(fx.app.editing.as_ref().map(|e| e.buf.as_str()), Some("科目"));
+    let _ = fx.run_full_frame(
+        vec![phys_key(Key::Enter, true), phys_key(Key::Enter, false)],
+        Modifiers::NONE,
+    );
+    assert!(fx.app.editing.is_none());
+    assert_eq!(fx.app.wb.sheet(0).value(c4.0, c4.1), Value::Text("科目".into()));
+    assert_eq!(fx.app.sel, (c4.0 + 1, c4.1));
+
+    // 5) 非 IME 极速输入：单击单元格同帧输入字符 + Enter，必须写入单击格并只跳一格
+    let c5 = (base_r, 5);
+    let _ = fx.click_pos(fx.cell_center(c5.0, c5.1), Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            phys_key(Key::Num1, true),
+            egui::Event::Text("1".into()),
+            phys_key(Key::Num1, false),
+            phys_key(Key::Enter, true),
+            phys_key(Key::Enter, false),
+        ],
+        Modifiers::NONE,
+    );
+    assert!(fx.app.editing.is_none());
+    assert_eq!(
+        fx.app.wb.sheet(0).value(c5.0, c5.1),
+        Value::Number(1.0),
+        "同帧先输入后 Enter 必须写入单击格本身"
+    );
+    assert_eq!(fx.app.wb.sheet(0).value(c5.0 + 1, c5.1), Value::Empty);
+    assert_eq!(fx.app.sel, (c5.0 + 1, c5.1));
+
+    // 6) 同帧先 Enter 跳格再键入下一格：Enter 消费后不得把新格误提交并连跳两格
+    let _ = fx.run_full_frame(
+        vec![
+            phys_key(Key::Enter, true),
+            phys_key(Key::Enter, false),
+            phys_key(Key::Num2, true),
+            egui::Event::Text("2".into()),
+        ],
+        Modifiers::NONE,
+    );
+    assert_eq!(fx.app.sel, (c5.0 + 2, c5.1));
+    assert_eq!(fx.app.editing.as_ref().map(|e| e.buf.as_str()), Some("2"));
+    let _ = fx.run_full_frame(
+        vec![phys_key(Key::Enter, true), phys_key(Key::Enter, false)],
+        Modifiers::NONE,
+    );
+    assert!(fx.app.editing.is_none());
+    assert_eq!(fx.app.wb.sheet(0).value(c5.0 + 2, c5.1), Value::Number(2.0));
+    assert_eq!(fx.app.sel, (c5.0 + 3, c5.1));
+
+    // 7) 上一格拼音组字中途鼠标点切到新格，再单击输入 1 个字符并按 Enter：
+    //    ui_kit 残留的 composing 必须已重置，Enter 正常提交并跳到下一格，不得卡死在原格。
+    let c6 = (base_r, 6);
+    let c7 = (base_r + 1, 6);
+    let _ = fx.click_pos(fx.cell_center(c6.0, c6.1), Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("shui".into())),
+        ],
+        Modifiers::NONE,
+    );
+    assert!(fx.app.editing.as_ref().is_some_and(|e| e.ime_composing));
+    assert!(ui_kit::text_edit_ime_busy(&fx.ctx, egui::Id::new("grid_edit")));
+
+    let _ = fx.click_pos(fx.cell_center(c7.0, c7.1), Modifiers::NONE);
+    assert!(fx.app.editing.is_none());
+    assert_eq!(fx.app.sel, c7);
+
+    let _ = fx.run_full_frame(
+        vec![phys_key(Key::Num5, true), egui::Event::Text("5".into())],
+        Modifiers::NONE,
+    );
+    assert_eq!(fx.app.editing.as_ref().map(|e| e.buf.as_str()), Some("5"));
+
+    let _ = fx.run_full_frame(
+        vec![phys_key(Key::Enter, true), phys_key(Key::Enter, false)],
+        Modifiers::NONE,
+    );
+    assert!(
+        fx.app.editing.is_none(),
+        "上一格组字中途点击失焦不得残留 ui_kit composing 吞掉下一格单字输入的 Enter"
+    );
+    assert_eq!(fx.app.wb.sheet(0).value(c7.0, c7.1), Value::Number(5.0));
+    assert_eq!(fx.app.sel, (c7.0 + 1, c7.1));
+}

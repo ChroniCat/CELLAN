@@ -369,6 +369,7 @@ impl SheetApp {
                     if ctx.memory(|m| m.has_focus(gid)) {
                         ctx.memory_mut(|m| m.surrender_focus(gid));
                     }
+                    ui_kit::reset_text_edit_ime_state(ctx, gid);
                     ctx.request_discard("grid_edit_arrow_commit");
                 } else {
                     ctx.request_discard("grid_edit_dv_error");
@@ -856,6 +857,7 @@ impl SheetApp {
                         if ctx.memory(|m| m.has_focus(gid)) {
                             ctx.memory_mut(|m| m.surrender_focus(gid));
                         }
+                        ui_kit::reset_text_edit_ime_state(ctx, gid);
                         ctx.request_discard("grid_edit_commit");
                     } else {
                         ctx.request_discard("grid_edit_dv_error");
@@ -869,6 +871,7 @@ impl SheetApp {
                         if ctx.memory(|m| m.has_focus(gid)) {
                             ctx.memory_mut(|m| m.surrender_focus(gid));
                         }
+                        ui_kit::reset_text_edit_ime_state(ctx, gid);
                         ctx.request_discard("grid_edit_commit_fill");
                     } else {
                         ctx.request_discard("grid_edit_dv_error");
@@ -881,6 +884,7 @@ impl SheetApp {
                     if ctx.memory(|m| m.has_focus(gid)) {
                         ctx.memory_mut(|m| m.surrender_focus(gid));
                     }
+                    ui_kit::reset_text_edit_ime_state(ctx, gid);
                     ctx.request_discard("grid_edit_cancel");
                 }
             }
@@ -981,6 +985,9 @@ impl SheetApp {
             clear_grid_editor_rect(ctx);
             if self.editing.is_none() {
                 clear_formula_help_rect(ctx);
+            }
+            if self.editing.as_ref().is_none_or(|ed| ed.spot != EditSpot::Grid) {
+                ui_kit::reset_text_edit_ime_state(ctx, egui::Id::new("grid_edit"));
             }
             if !readonly
                 && self.editing.is_none()

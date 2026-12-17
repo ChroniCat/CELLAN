@@ -1310,6 +1310,7 @@ try {
         "shape_ribbon_capabilities_gate_all_variants_and_mixed_selection",
         "shape_ribbon_palette_tracks_selection_and_hides_unsupported_no_outline",
         "interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu",
+        "interaction_contract_single_click_ime_and_enter_stays_on_clicked_cell",
         "interaction_contract_dirty_sheet_capability_to_render_no_dead_controls",
         "interaction_contract_fragmented_selection_render_stats_menu_and_fill_budget",
         "unified_canvas_focus_and_right_sidebar_slot_state_machine_contract",

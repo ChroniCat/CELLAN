@@ -3828,6 +3828,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 ed.text_selection = None;
                                 ed.caret_override = Some(target_caret);
                             }
+                            for id in [egui::Id::new("fx_edit"), egui::Id::new("grid_edit")] {
+                                ui_kit::reset_text_edit_ime_state(ctx, id);
+                            }
                             ctx.request_discard("switch_grid_to_fx");
                         }
                     } else if ed_spot == Some(EditSpot::FormulaBar) {
@@ -4557,6 +4560,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             if ctx.memory(|m| m.has_focus(id)) {
                                 ctx.memory_mut(|m| m.surrender_focus(id));
                             }
+                            ui_kit::reset_text_edit_ime_state(ctx, id);
                         }
                         ctx.request_discard("fx_edit_commit_fill");
                     } else {
@@ -4570,6 +4574,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             if ctx.memory(|m| m.has_focus(id)) {
                                 ctx.memory_mut(|m| m.surrender_focus(id));
                             }
+                            ui_kit::reset_text_edit_ime_state(ctx, id);
                         }
                         ctx.request_discard("fx_edit_commit");
                     } else {
@@ -4582,6 +4587,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         if ctx.memory(|m| m.has_focus(id)) {
                             ctx.memory_mut(|m| m.surrender_focus(id));
                         }
+                        ui_kit::reset_text_edit_ime_state(ctx, id);
                     }
                     ctx.request_discard("fx_edit_cancel");
                 } else if fx_click {

@@ -87,6 +87,7 @@ impl SheetApp {
 
     pub(crate) fn begin_edit_at(&mut self, initial: Option<String>, spot: EditSpot) {
         self.clear_flash_ghost();
+        self.editor.idle_ime_composing = false;
         if self.edit_blocked() {
             return;
         }
@@ -504,6 +505,7 @@ impl SheetApp {
 
     pub(crate) fn commit_edit(&mut self, advance: Option<(i32, i32)>) -> bool {
         let mut wrote = false;
+        self.editor.idle_ime_composing = false;
         // UI-11.6：跨工作簿/跨表取引用时视图停在别的标签页或工作表上，提交前必须先回到编辑所属文档、表与原格，
         // 再读取所属文档的协作模式、网络句柄与外部链接计数。
         self.return_to_edit_origin();
@@ -1282,6 +1284,7 @@ impl SheetApp {
     pub(crate) fn commit_edit_fill_selection(&mut self) -> bool {
         self.return_to_edit_origin();
         self.clear_formula_pick_state();
+        self.editor.idle_ime_composing = false;
         self.editor.cse_pending = false;
         let force = std::mem::replace(&mut self.editor.dv_force_once, false);
         let Some(ed) = self.editing.take() else {
@@ -1984,6 +1987,7 @@ impl SheetApp {
     pub(crate) fn cancel_edit(&mut self) {
         self.return_to_edit_origin();
         self.editing = None;
+        self.editor.idle_ime_composing = false;
         self.editor.cse_pending = false;
         self.editor.edit_picked_books.clear();
         self.clear_formula_pick_state();

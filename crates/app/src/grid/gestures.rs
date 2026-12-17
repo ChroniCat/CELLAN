@@ -112,7 +112,9 @@ impl SheetApp {
                 if ctx.memory(|m| m.has_focus(id)) {
                     ctx.memory_mut(|m| m.surrender_focus(id));
                 }
+                ui_kit::reset_text_edit_ime_state(ctx, id);
             }
+            self.editor.idle_ime_composing = false;
             ctx.memory_mut(|m| m.stop_text_input());
         }
 
@@ -1277,7 +1279,9 @@ impl SheetApp {
                                 if ctx.memory(|m| m.has_focus(id)) {
                                     ctx.memory_mut(|m| m.surrender_focus(id));
                                 }
+                                ui_kit::reset_text_edit_ime_state(ctx, id);
                             }
+                            self.editor.idle_ime_composing = false;
                             ctx.memory_mut(|m| m.stop_text_input());
                             if !was_on_origin {
                                 committed_across_origin = true;
@@ -1465,6 +1469,10 @@ impl SheetApp {
                         if let Some(id) = ctx.memory(|m| m.focused()) {
                             ctx.memory_mut(|m| m.surrender_focus(id));
                         }
+                        for id in [egui::Id::new("fx_edit"), egui::Id::new("grid_edit")] {
+                            ui_kit::reset_text_edit_ime_state(ctx, id);
+                        }
+                        self.editor.idle_ime_composing = false;
                         ctx.memory_mut(|m| m.stop_text_input());
                         let cc = view.x.index_at(pos.x);
                         let rr = view.y.index_at(pos.y);

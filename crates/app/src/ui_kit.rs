@@ -3488,9 +3488,147 @@ pub fn text_edit_ime_busy(ctx: &egui::Context, id: egui::Id) -> bool {
     })
 }
 
+/// 重置指定输入框缓存的中文 IME 组字态（退出单元格/编辑栏编辑或切格时调用，
+/// 防止组字中途点击失焦导致 `composing = true` 残留并误吞下一次单击输入的 `Enter`）。
+pub fn reset_text_edit_ime_state(ctx: &egui::Context, id: egui::Id) {
+    let key = id.with("ui_kit_text_edit_ime");
+    ctx.data_mut(|d| {
+        d.remove::<TextEditImeState>(key);
+    });
+}
+
+/// 统一的 Windows IME 组字状态机与冲突控制键护栏（供空闲网格、格内/编辑栏编辑器及 `ui_kit` 输入框共用）：
+/// 1. 识别 `winit 0.30` + `egui-winit 0.31` 在 Windows `WM_KEYDOWN(VK_PROCESSKEY)` 紧跟 `WM_CHAR`
+///    时从同一按键合成的「导航/控制键 + 可打印文本」相邻事件对，剥离伪控制键并保留文本；
+/// 2. 跟踪 `ImeEvent::Enabled` / `Preedit` / `Commit` / `Disabled` 状态转换；仅在之前处于组字态、
+///    或本帧确实存在 `Enabled` / 非空 `Preedit` / `Commit` 时拦截 `Enter`/`Tab`/`Escape`/`Backspace`/方向键与重复键，
+///    避免跨帧迟到的孤立 `ImeEvent::Disabled` 误吞后续正常的 `Enter`；
+/// 3. 若系统输入法静默退出导致 `composing` 卡住，后续普通 `Event::Text`（且无 IME 组字事件）自动解锁。
+pub(crate) fn guard_ime_events(composing: &mut bool, events: &mut Vec<egui::Event>) -> bool {
+    let was_composing = *composing;
+    let mut saw_enabled = false;
+    let mut saw_preedit = false;
+    let mut saw_commit = false;
+    let mut saw_plain_text = false;
+    let mut ime_event_this_frame = false;
+
+    for ev in events.iter() {
+        match ev {
+            egui::Event::Ime(ime_ev) => match ime_ev {
+                egui::ImeEvent::Enabled => {
+                    saw_enabled = true;
+                    *composing = true;
+                    ime_event_this_frame = true;
+                }
+                egui::ImeEvent::Preedit(s) => {
+                    if !s.is_empty() {
+                        saw_preedit = true;
+                        *composing = true;
+                        ime_event_this_frame = true;
+                    } else {
+                        if *composing || was_composing {
+                            ime_event_this_frame = true;
+                        }
+                        *composing = false;
+                    }
+                }
+                egui::ImeEvent::Commit(_) => {
+                    saw_commit = true;
+                    ime_event_this_frame = true;
+                    *composing = false;
+                }
+                egui::ImeEvent::Disabled => {
+                    if *composing || was_composing {
+                        ime_event_this_frame = true;
+                    }
+                    *composing = false;
+                }
+            },
+            egui::Event::Text(text)
+                if !text.is_empty() && !text.chars().next().unwrap().is_control() =>
+            {
+                saw_plain_text = true;
+            }
+            egui::Event::WindowFocused(false) | egui::Event::Paste(_) => {
+                *composing = false;
+            }
+            _ => {}
+        }
+    }
+
+    // 剥离 Windows `VK_PROCESSKEY` + `WM_CHAR` 合成的伪控制键：正常导航/控制键按下后绝不会在无其他
+    // 按键事件介入的情况下紧跟可打印 `Event::Text`；仅检查 `physical_key == Some(key)` 避免误伤合成测试事件。
+    let mut stripped_paired_key = false;
+    if saw_plain_text && events.len() >= 2 {
+        let mut drop_mask = vec![false; events.len()];
+        for idx in 0..events.len() - 1 {
+            let is_paired_nav = matches!(
+                events[idx],
+                egui::Event::Key {
+                    key: k @ (egui::Key::Enter
+                        | egui::Key::Escape
+                        | egui::Key::Tab
+                        | egui::Key::Backspace
+                        | egui::Key::ArrowUp
+                        | egui::Key::ArrowDown
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight),
+                    physical_key: Some(pk),
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if pk == k && !modifiers.command && !modifiers.ctrl && !modifiers.alt
+            );
+            let next_is_printable_text = matches!(
+                &events[idx + 1],
+                egui::Event::Text(t) if !t.is_empty() && !t.chars().next().unwrap().is_control()
+            );
+            if is_paired_nav && next_is_printable_text {
+                drop_mask[idx] = true;
+                stripped_paired_key = true;
+            }
+        }
+        if stripped_paired_key {
+            let mut cursor = 0usize;
+            events.retain(|_| {
+                let keep = !drop_mask[cursor];
+                cursor += 1;
+                keep
+            });
+        }
+    }
+
+    // 若系统输入法在焦点/布局切换期间静默退出组字，后续普通 `Event::Text` 自动解锁 `composing`。
+    if saw_plain_text && !saw_preedit && !saw_enabled && !saw_commit && *composing {
+        *composing = false;
+        return stripped_paired_key;
+    }
+
+    let active = was_composing || *composing || ime_event_this_frame;
+    if active {
+        events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Enter
+                        | egui::Key::Escape
+                        | egui::Key::Tab
+                        | egui::Key::Backspace
+                        | egui::Key::ArrowUp
+                        | egui::Key::ArrowDown
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight,
+                    ..
+                } | egui::Event::Key { repeat: true, .. }
+            )
+        });
+    }
+    active || stripped_paired_key
+}
+
 /// 在渲染 `TextEdit` 前执行统一的中文 IME 组字/上屏保护：
 /// - 规避 egui 0.31 首帧获焦且同帧收到 `Enabled + Preedit` 丢字；
-/// - 跟踪 `Preedit`/`Commit`/`Disabled` 并在普通 `Event::Text` 到达时自动解锁卡死的组字态；
+/// - 跟踪 `Enabled`/`Preedit`/`Commit`/`Disabled` 并在普通 `Event::Text` 到达或重新获焦时自动解锁卡死的组字态；
 /// - 组字期或上屏同帧剥离 `Enter` 及候选框导航控制键，防止单行框失焦误提交或多行框误插换行。
 fn guard_text_edit_ime(ui: &mut egui::Ui, id: egui::Id) -> bool {
     let ctx = ui.ctx();
@@ -3515,6 +3653,9 @@ fn guard_text_edit_ime(ui: &mut egui::Ui, id: egui::Id) -> bool {
         });
     }
     if !ctx.memory(|m| m.had_focus_last_frame(id)) {
+        // 新一轮获焦会话（例如上一格在组字中途点击失焦后切到新格并首次聚焦 `grid_edit`）
+        // 绝不继承已卸载会话残留的 `composing = true`。
+        state.composing = false;
         ui.input_mut(|input| {
             let has_preedit = input.events.iter().any(|e| {
                 matches!(e, egui::Event::Ime(egui::ImeEvent::Preedit(t)) if !t.is_empty())
@@ -3526,67 +3667,9 @@ fn guard_text_edit_ime(ui: &mut egui::Ui, id: egui::Id) -> bool {
             }
         });
     }
-    let was_composing = state.composing;
-    let mut ime_event_this_frame = false;
-    let mut saw_preedit = false;
-    let mut saw_plain_text = false;
-    ui.input(|i| {
-        for ev in &i.events {
-            match ev {
-                egui::Event::Ime(ime_ev) => match ime_ev {
-                    egui::ImeEvent::Preedit(s) => {
-                        if !s.is_empty() {
-                            saw_preedit = true;
-                            state.composing = true;
-                            ime_event_this_frame = true;
-                        } else {
-                            if was_composing {
-                                ime_event_this_frame = true;
-                            }
-                            state.composing = false;
-                        }
-                    }
-                    egui::ImeEvent::Commit(_) => {
-                        ime_event_this_frame = true;
-                        state.composing = false;
-                    }
-                    egui::ImeEvent::Disabled => {
-                        state.composing = false;
-                    }
-                    egui::ImeEvent::Enabled => {}
-                },
-                egui::Event::Text(text) if !text.is_empty() => {
-                    saw_plain_text = true;
-                }
-                _ => {}
-            }
-        }
-    });
-    let mut ime_busy = was_composing || state.composing || ime_event_this_frame;
-    if saw_plain_text && !saw_preedit && state.composing {
-        state.composing = false;
-        ime_busy = false;
-    }
+    let ime_busy = ui.input_mut(|i| guard_ime_events(&mut state.composing, &mut i.events));
     if ime_busy {
         state.busy_pass = Some(pass);
-        ui.input_mut(|i| {
-            i.events.retain(|event| {
-                !matches!(
-                    event,
-                    egui::Event::Key {
-                        key: egui::Key::Enter
-                            | egui::Key::Escape
-                            | egui::Key::Tab
-                            | egui::Key::Backspace
-                            | egui::Key::ArrowUp
-                            | egui::Key::ArrowDown
-                            | egui::Key::ArrowLeft
-                            | egui::Key::ArrowRight,
-                        ..
-                    } | egui::Event::Key { repeat: true, .. }
-                )
-            });
-        });
     }
     if state != prev_state {
         ctx.data_mut(|d| d.insert_temp(key, state));
@@ -10007,5 +10090,80 @@ mod state_tests {
         );
         assert_eq!(s_multi, "L1\nL2\nL3\n");
         assert_eq!(remaining, vec!["L1\r\nL2\rL3\n".to_owned()]);
+    }
+
+    #[test]
+    fn guard_ime_events_tracks_enabled_paired_vk_processkey_and_late_disabled() {
+        let phys_press = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut composing = false;
+
+        // 1) ImeEvent::Enabled without Preedit enters composing and strips nav/Enter keys.
+        let mut evs = vec![
+            phys_press(egui::Key::A),
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+        ];
+        assert!(guard_ime_events(&mut composing, &mut evs));
+        assert!(composing);
+
+        let mut split_enter = vec![phys_press(egui::Key::Enter)];
+        assert!(guard_ime_events(&mut composing, &mut split_enter));
+        assert!(split_enter.is_empty(), "IME 组字态下跨帧到达的 Enter 必须被拦截");
+        assert!(composing);
+
+        let mut commit = vec![
+            phys_press(egui::Key::Enter),
+            egui::Event::Ime(egui::ImeEvent::Commit("财务".into())),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+        ];
+        assert!(guard_ime_events(&mut composing, &mut commit));
+        assert!(!composing);
+        assert!(
+            !commit.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, .. })),
+            "IME Commit 同帧 Enter 必须被剥离"
+        );
+
+        // 2) Trailing isolated ImeEvent::Disabled after composition ended must NOT swallow real Enter.
+        let mut late_disabled_enter = vec![
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+            phys_press(egui::Key::Enter),
+        ];
+        assert!(!guard_ime_events(&mut composing, &mut late_disabled_enter));
+        assert!(
+            late_disabled_enter
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. })),
+            "跨帧迟到的孤立 Disabled 不得吞掉正常 Enter"
+        );
+
+        // 3) Windows VK_PROCESSKEY(Enter) + WM_CHAR paired Text strips only the fake Enter.
+        let mut paired = vec![
+            phys_press(egui::Key::Enter),
+            egui::Event::Text("科目".into()),
+        ];
+        assert!(guard_ime_events(&mut composing, &mut paired));
+        assert!(!composing);
+        assert_eq!(paired.len(), 1);
+        assert!(matches!(&paired[0], egui::Event::Text(t) if t == "科目"));
+
+        // 4) Real Enter followed by a separate physical letter key + Text keeps Enter intact.
+        let mut enter_then_a = vec![
+            phys_press(egui::Key::Enter),
+            phys_press(egui::Key::A),
+            egui::Event::Text("a".into()),
+        ];
+        assert!(!guard_ime_events(&mut composing, &mut enter_then_a));
+        assert_eq!(enter_then_a.len(), 3);
+
+        // 5) Stuck composing still unlocks on ordinary plain Text.
+        composing = true;
+        let mut plain = vec![egui::Event::Text("x".into())];
+        assert!(!guard_ime_events(&mut composing, &mut plain));
+        assert!(!composing);
     }
 }
