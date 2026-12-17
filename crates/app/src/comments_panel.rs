@@ -6,6 +6,16 @@ use sheetcore::model::{Cell, CellRef, Sheet, Value};
 use sheetcore::notes::{Note, ThreadEntry, ThreadedComment, new_ooxml_guid};
 use std::path::PathBuf;
 
+/// egui 同一层级内先画已注册的 Area，再画独立图层。用独立的 Background
+/// 让引线在网格之后、浮签和弹窗之前显示。编辑器比网格先提交绘制，
+/// 直接用默认的 LayerId::background() 会让网格底色盖住引线。
+pub(crate) fn comment_leader_painter(ctx: &egui::Context) -> egui::Painter {
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Background,
+        egui::Id::new("comment_leaders"),
+    ))
+}
+
 /// 批注视觉类型（区分传统黄色便签、讨论型线程批注与已解决线程）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommentCardKind {

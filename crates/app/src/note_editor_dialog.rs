@@ -1260,10 +1260,7 @@ pub(crate) fn show_note_dialog(
         } else {
             egui::pos2(wr.center().x, wr.top())
         };
-        let lp = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("note_editor_leader_line"),
-        ));
+        let lp = comments_panel::comment_leader_painter(ctx);
         lp.line_segment([anchor, tp], Stroke::new(1.2_f32, border_col));
         lp.circle_filled(anchor, 2.5, border_col);
     }

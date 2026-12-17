@@ -162,6 +162,12 @@ fn compact_right_click_opens_the_row_column_and_sheet_menus_at_native_scale() {
 }
 
 fn wps_frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>, modifiers: egui::Modifiers) {
+    let _ = wps_frame_output(app, ctx, events, modifiers);
+}
+
+fn wps_frame_output(
+    app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>, modifiers: egui::Modifiers,
+) -> egui::FullOutput {
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
@@ -172,7 +178,7 @@ fn wps_frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>, 
         ..Default::default()
     };
     let mut frame = eframe::Frame::_new_kittest();
-    let _ = ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame));
+    ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame))
 }
 
 #[test]
@@ -3318,6 +3324,86 @@ fn find_dialog_stays_above_a_visible_comment_and_receives_the_click() {
     assert!(ctx.memory(|m| m.has_focus(query)));
     assert!(app.find.open && app.dialogs.note.note_edit.is_none());
     assert_eq!(app.wb.sheet(0).notes.get(&key).unwrap().text, "Visible note");
+}
+
+// 独立画笔没有点击区域。必须看最终图元顺序，layer_id_at 不能证明引线被窗口盖住。
+fn assert_comment_leader_behind(app: &SheetApp, out: &egui::FullOutput, window: Rect, editor: bool) {
+    use egui::Shape;
+    fn is_frame(shape: &Shape, window: Rect) -> bool {
+        match shape {
+            Shape::Vec(children) => children.iter().any(|s| is_frame(s, window)),
+            Shape::Rect(r) => r.fill.a() == 255 && r.rect.min.distance(window.min) < 2.0
+                && r.rect.max.distance(window.max) < 2.0,
+            _ => false,
+        }
+    }
+    let anchor = app.interaction.last_sel_cell_rect.unwrap().right_top();
+    let pane = app.interaction.last_grid_hit.as_ref().unwrap().rect;
+    let border = comments_panel::comment_surface_palette(
+        theme::palette(), comments_panel::CommentCardKind::LegacyNote,
+    ).border;
+    let shapes = &out.shapes;
+    let grid = shapes.iter().rposition(|s| matches!(&s.shape, Shape::Rect(r)
+        if r.fill.a() == 255 && r.rect == pane && r.rect.contains(anchor)))
+        .expect("应画出锚点所在的网格背景");
+    let frame = shapes.iter().position(|s| is_frame(&s.shape, window))
+        .unwrap_or_else(|| panic!("未找到窗口底色 {window:?}"));
+    let line = shapes.iter().position(|s| matches!(&s.shape, Shape::LineSegment { points, stroke }
+        if points[0] == anchor && stroke.color == border && s.clip_rect.contains(anchor)
+            && window.contains(points[0].lerp(points[1], 0.5))))
+        .unwrap_or_else(|| panic!("应有穿过窗口 {window:?} 的批注引线，锚点 {anchor:?}"));
+    assert!(grid < line && line < frame, "绘制顺序应为网格、引线、窗口，实际为 {grid}、{line}、{frame}");
+    if editor {
+        let dot = shapes.iter().position(|s| matches!(&s.shape, Shape::Circle(c)
+            if c.center == anchor && c.fill == border && s.clip_rect.contains(anchor)))
+            .expect("编辑批注时应画出锚点圆点");
+        assert!(grid < dot && dot < frame, "锚点圆点也应位于网格和窗口之间");
+    }
+}
+
+#[test]
+fn comment_leader_and_anchor_stay_behind_find_replace() {
+    let _env = crate::test_env::TestEnv::new("comment-leader-find");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    app.sel = (5, 7);
+    app.sel_end = app.sel;
+    app.ribbon_action("ReplaceOpen", &ctx);
+    for _ in 0..12 {
+        wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
+    }
+    let anchor = app.interaction.last_sel_cell_rect.unwrap().right_top();
+    app.ribbon_action("InsertComment", &ctx);
+    for _ in 0..3 {
+        wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
+    }
+    let out = wps_frame_output(&mut app, &ctx, vec![], egui::Modifiers::NONE);
+    let query = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new(find_replace::FIND_INPUT_ID_KEY))).unwrap();
+    let field = ctx.read_response(query).unwrap();
+    let window = ctx.memory(|m| m.area_rect(field.layer_id.id)).unwrap();
+    assert!(window.contains(anchor), "查找与替换窗口 {window:?} 应覆盖原格右上角 {anchor:?}");
+    assert_comment_leader_behind(&app, &out, window, true);
+}
+
+#[test]
+fn comment_leader_stays_behind_neighboring_callout() {
+    use sheetcore::{model::CellRef, notes::Note};
+    let _env = crate::test_env::TestEnv::new("comment-leader-cards");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    for c in 0..2 {
+        app.wb.sheet_mut(0).notes.insert(CellRef::new(0, c), Note {
+            r: 0, c, text: "Review".into(), author: "A".into(),
+        });
+    }
+    app.sel = (0, 1);
+    app.sel_end = app.sel;
+    app.ribbon_action("ShowAllComments", &ctx);
+    for _ in 0..3 {
+        let out = wps_frame_output(&mut app, &ctx, vec![], egui::Modifiers::NONE);
+        let first = app.interaction.last_comment_callout_rects[0];
+        assert_comment_leader_behind(&app, &out, first, false);
+    }
 }
 
 #[test]
