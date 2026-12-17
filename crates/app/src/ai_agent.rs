@@ -697,6 +697,7 @@ pub struct AiState {
     runtime_turn_view: Option<turn::AiView>,
     runtime_turn_reads: Vec<turn::RuntimeReadObs>,
     runtime_read_fence: Option<(u64, u64)>,
+    runtime_write_recalc_rev: Option<(u64, u64)>,
     runtime_stop_after_receipt: bool,
     pub(super) runtime_active_turn_id: Option<crate::ai_runtime::protocol::TurnId>,
     pub(super) runtime_streaming_assistant_item_id: Option<crate::ai_runtime::protocol::ItemId>,
@@ -1009,6 +1010,7 @@ impl Default for AiState {
             runtime_turn_view: None,
             runtime_turn_reads: Vec::new(),
             runtime_read_fence: None,
+            runtime_write_recalc_rev: None,
             runtime_stop_after_receipt: false,
             runtime_active_turn_id: None,
             runtime_streaming_assistant_item_id: None,
@@ -1256,6 +1258,7 @@ impl AiState {
         self.runtime_turn_view = None;
         self.runtime_turn_reads.clear();
         self.runtime_read_fence = None;
+        self.runtime_write_recalc_rev = None;
         self.runtime_stop_after_receipt = false;
         self.runtime_active_turn_id = None;
         self.runtime_turn_calls.clear();
@@ -1437,8 +1440,8 @@ pub(super) fn checked_ai_style_range(range: &str) -> Option<(u32, u32, u32, u32)
     None
 }
 
-/// `sheet_idx` and `selection` are the view the model was given when the question was asked.
-fn build_workbook_context(app: &SheetApp, sheet_idx: usize, selection: (u32, u32, u32, u32)) -> String {
+/// Header portion of `build_workbook_context` (always emitted even while `calc_pending`).
+fn build_workbook_context_header(app: &SheetApp, sheet_idx: usize, selection: (u32, u32, u32, u32)) -> String {
     let mut out = String::new();
     let (r1, c1, r2, c2) = selection;
     let active_sh = app.wb.sheet(sheet_idx);
@@ -1470,6 +1473,14 @@ fn build_workbook_context(app: &SheetApp, sheet_idx: usize, selection: (u32, u32
         active_sh.cols.default_size(),
         active_sh.rows.default_size(),
     ));
+    out
+}
+
+/// `sheet_idx` and `selection` are the view the model was given when the question was asked.
+fn build_workbook_context(app: &SheetApp, sheet_idx: usize, selection: (u32, u32, u32, u32)) -> String {
+    let mut out = build_workbook_context_header(app, sheet_idx, selection);
+    let (r1, c1, r2, c2) = selection;
+    let active_sh = app.wb.sheet(sheet_idx);
 
     if app.wb.calc_pending || app.tasks.recalc_pending() {
         out.push_str("工作簿待重算，请通过 inspect_sheet 或 search_cells 获取已计算的值。\n");

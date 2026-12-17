@@ -1148,6 +1148,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     let mut active_applied = false;
     let mut active_partial_adopted = false;
     let mut active_cancel_stale_bg = false;
+    let mut active_recalc_prev_gen: Option<u64> = None;
     let mut clear_load_incomplete = false;
     let mut notices_to_set: Vec<NoticeBanner> = Vec::new();
     let mut backup_saved: Vec<(u64, Option<PathBuf>, PathBuf)> = Vec::new();
@@ -1203,6 +1204,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                 active_cancel_stale_bg = true;
                             }
                         }
+                        active_recalc_prev_gen = Some(*c.doc_gen);
                         *c.doc_gen = c.doc_gen.wrapping_add(1);
                     }
                     if new_path {
@@ -1501,6 +1503,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     }
     if active_applied || active_partial_adopted {
         host.invalidate_cf_stats();
+    }
+    if let Some(prev_gen) = active_recalc_prev_gen {
+        host.ai_recalculated(prev_gen);
     }
     if let Some(source) = leave_source.as_deref() {
         host.leave_session_at(Some(source));

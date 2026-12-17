@@ -18166,6 +18166,7 @@ impl doc_io::DocIoHost for SheetApp {
     }
     fn ai_is_busy(&self) -> bool { self.ai.busy }
     fn ai_sync_sandbox_mounts(&mut self, doc_uid: u64) { self.ai.sync_sandbox_mounts_for_doc(doc_uid); }
+    fn ai_recalculated(&mut self, previous_gen: u64) { SheetApp::ai_recalculated(self, previous_gen); }
     fn try_drop_on_ai_panel(
         &mut self,
         drop_pos: Option<egui::Pos2>,

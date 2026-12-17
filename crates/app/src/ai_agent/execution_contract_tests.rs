@@ -973,3 +973,445 @@ fn retry_cannot_consume_a_fresh_read_in_the_same_model_response() {
     done(&server, &mut app, &ctx);
     assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(120.));
 }
+
+#[test]
+fn overview_search_and_comments_ignore_unrelated_rev_bumps_but_catch_real_drift() {
+    let _env = TestEnv::new("read_obs_content_drift");
+    let ctx = egui::Context::default();
+
+    // 1) `inspect_workbook` taken while `calc_pending` only emits the header; once silent
+    //    background recalc completes (`doc_gen` +1), follow-up reads & writes must succeed.
+    {
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        app.wb.sheet_mut(0).set(0, 0, number(10.));
+        app.wb.sheet_mut(0).set(
+            0,
+            1,
+            sheetcore::Cell {
+                value: Value::Empty,
+                formula: Some("A1*2".into()),
+            },
+        );
+        app.wb.calc_pending = true;
+        app.tasks.needs_full = true;
+        let gen_before = app.doc_gen;
+
+        start(&server, &mut app, &ctx, "inspect_workbook", json!({}));
+        let (s, _) = server.accept(&mut app, &ctx);
+        Llm::send_tool_call(s, "read", "inspect_sheet", &json!({"range": "A1:B1"}));
+        let (s, _) = server.accept(&mut app, &ctx);
+        assert!(app.doc_gen > gen_before, "recalc must have advanced doc_gen");
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(20.));
+        assert!(
+            app.check_runtime_read_drift().is_none(),
+            "post-recalc overview header is unchanged: {:?}",
+            app.check_runtime_read_drift()
+        );
+        Llm::send_tool_call(
+            s,
+            "write",
+            "set_cells",
+            &json!({"edits":[{"cell":"C1","value":30}]}),
+        );
+        done(&server, &mut app, &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(30.));
+        assert!(app.ai.messages.last().unwrap().error.is_none());
+    }
+
+    // 2) Full overview + search + comments tolerate unrelated `doc_gen`/`wb_epoch` bumps and
+    //    unrelated cell edits, while catching real changes to each observed query.
+    {
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.add_sheet();
+        app.sheet_idx = 0;
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        app.wb.sheet_mut(0).set(0, 0, number(100.));
+        app.wb.sheet_mut(0).set(
+            19,
+            0,
+            sheetcore::Cell {
+                value: Value::Text("tail".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(0).notes.insert(
+            sheetcore::CellRef::new(0, 0),
+            sheetcore::notes::Note {
+                r: 0,
+                c: 0,
+                author: "Tester".into(),
+                text: "核对说明".into(),
+            },
+        );
+        app.wb.sheet_mut(1).set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: Value::Text("other".into()),
+                formula: None,
+            },
+        );
+
+        start(&server, &mut app, &ctx, "inspect_workbook", json!({}));
+        let (s, _) = server.accept(&mut app, &ctx);
+        Llm::send_tool_call(s, "find", "search_cells", &json!({"query": "100"}));
+        let (s, _) = server.accept(&mut app, &ctx);
+        Llm::send_tool_call(s, "notes", "inspect_comments", &json!({}));
+        let (s, _) = server.accept(&mut app, &ctx);
+
+        // Unrelated rev bumps (e.g. theme sync / save recalc adoption) + edits outside the
+        // 6x12 overview preview, outside search matches, and without comment edits.
+        app.wb.sheet_mut(0).set(
+            14,
+            0,
+            sheetcore::Cell {
+                value: Value::Text("noise".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(1).set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: Value::Text("other2".into()),
+                formula: None,
+            },
+        );
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        app.workspace.wb_epoch = app.workspace.wb_epoch.wrapping_add(1);
+        assert!(
+            app.check_runtime_read_drift().is_none(),
+            "unrelated edits/bumps must not trip drift: {:?}",
+            app.check_runtime_read_drift()
+        );
+
+        Llm::send_tool_call(
+            s,
+            "write",
+            "set_cells",
+            &json!({"edits":[{"cell":"B1","value":55}]}),
+        );
+        done(&server, &mut app, &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(55.));
+        assert!(app.ai.messages.last().unwrap().error.is_none());
+
+        // Real overview drift: modifying A1 (in previewed 6x12 sample).
+        start(&server, &mut app, &ctx, "inspect_workbook", json!({}));
+        let (s, _) = server.accept(&mut app, &ctx);
+        typed(&mut app, 0, "999");
+        let ov_err = app.check_runtime_read_drift().expect("overview change must drift");
+        assert!(ov_err.contains("概览"), "{ov_err}");
+        Llm::send_text(s, "ok");
+        poll_until_done(&mut app, &ctx);
+
+        // Real comment drift: adding a note after inspect_comments.
+        start(&server, &mut app, &ctx, "inspect_comments", json!({}));
+        let (s, _) = server.accept(&mut app, &ctx);
+        app.wb.sheet_mut(0).notes.insert(
+            sheetcore::CellRef::new(1, 0),
+            sheetcore::notes::Note {
+                r: 1,
+                c: 0,
+                author: "Tester".into(),
+                text: "新增批注".into(),
+            },
+        );
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        let cm_err = app.check_runtime_read_drift().expect("comment change must drift");
+        assert!(cm_err.contains("批注"), "{cm_err}");
+        Llm::send_text(s, "ok");
+        poll_until_done(&mut app, &ctx);
+    }
+
+    // 3) Truncated search (`has_more == true`, >30 hits across bands 0 and 1): deleting a hit
+    //    in band 0 exposes band 1 and MUST drift across repeated drift checks (`cached_hash`).
+    {
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        for r in 0..30 {
+            app.wb.sheet_mut(0).set(
+                r,
+                0,
+                sheetcore::Cell {
+                    value: Value::Text(format!("MATCH-{r}").into()),
+                    formula: None,
+                },
+            );
+        }
+        for r in 256..261 {
+            app.wb.sheet_mut(0).set(
+                r,
+                0,
+                sheetcore::Cell {
+                    value: Value::Text(format!("MATCH-{r}").into()),
+                    formula: None,
+                },
+            );
+        }
+        start(&server, &mut app, &ctx, "search_cells", json!({"query": "MATCH"}));
+        let (s, _) = server.accept(&mut app, &ctx);
+
+        // Pure rev bump hits O(sheets) fast path with zero drift.
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        assert!(app.check_runtime_read_drift().is_none());
+
+        // Removing the first hit shifts results to include band 1; drift must persist on 2nd check.
+        app.wb.sheet_mut(0).set(0, 0, sheetcore::Cell::default());
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        let err1 = app.check_runtime_read_drift().expect("first check must detect search drift");
+        let err2 = app.check_runtime_read_drift().expect("second check must preserve search drift");
+        assert!(err1.contains("MATCH") && err2.contains("MATCH"), "{err1} / {err2}");
+        Llm::send_text(s, "ok");
+        poll_until_done(&mut app, &ctx);
+    }
+}
+
+#[test]
+fn ai_write_background_recalc_advances_baselines_without_masking_user_edits() {
+    let _env = TestEnv::new("ai_write_bg_recalc_baselines");
+    let ctx = egui::Context::default();
+
+    let drive_bg_recalc = |app: &mut SheetApp, ctx: &egui::Context| {
+        let start = Instant::now();
+        app.start_silent_recalc(ctx);
+        loop {
+            app.poll_silent_recalc();
+            app.start_silent_recalc(ctx);
+            if !app.wb.calc_pending && !app.tasks.recalc_pending() {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "bg recalc timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // 1) AI's own formula write triggers background recalc; completing it advances baselines
+    //    so Step 2 succeeds cleanly.
+    {
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        typed(&mut app, 0, "10");
+
+        start(&server, &mut app, &ctx, "inspect_workbook", json!({}));
+        let (s, _) = server.accept(&mut app, &ctx);
+        Llm::send_tool_call(s, "find", "search_cells", &json!({"query": "10"}));
+        let (s, _) = server.accept(&mut app, &ctx);
+        Llm::send_tool_call(
+            s,
+            "step1",
+            "fill_formula_range",
+            &json!({"range": "B1:B1", "top_left_formula": "=A1*3"}),
+        );
+        let (s, _) = server.accept(&mut app, &ctx);
+
+        // Simulate deferred background recalc from AI's Step 1 write.
+        app.wb.sheet_mut(0).set(
+            0,
+            1,
+            sheetcore::Cell {
+                value: Value::Empty,
+                formula: Some("A1*3".into()),
+            },
+        );
+        app.wb.calc_pending = true;
+        app.tasks.needs_full = true;
+        app.refresh_runtime_read_baselines();
+        let gen_before = app.doc_gen;
+        drive_bg_recalc(&mut app, &ctx);
+        assert!(app.doc_gen > gen_before);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(30.));
+        assert!(
+            app.check_runtime_read_drift().is_none(),
+            "AI's own bg recalc must advance baselines: {:?}",
+            app.check_runtime_read_drift()
+        );
+
+        Llm::send_tool_call(
+            s,
+            "step2",
+            "set_cells",
+            &json!({"edits":[{"cell":"C1","value":99}]}),
+        );
+        done(&server, &mut app, &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(99.));
+        assert!(app.ai.messages.last().unwrap().error.is_none());
+    }
+
+    // 2) Negative guard: if the user edits A1 before AI's bg recalc finishes, `ai_recalculated`
+    //    must NOT advance baselines over the user's edit and Step 2 must be blocked.
+    {
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        typed(&mut app, 0, "10");
+
+        start(&server, &mut app, &ctx, "inspect_sheet", json!({"range": "A1"}));
+        let (s, _) = server.accept(&mut app, &ctx);
+        Llm::send_tool_call(s, "ov", "inspect_workbook", &json!({}));
+        let (s, _) = server.accept(&mut app, &ctx);
+        Llm::send_tool_call(
+            s,
+            "step1",
+            "fill_formula_range",
+            &json!({"range": "B1:B1", "top_left_formula": "=A1*3"}),
+        );
+        let (s, _) = server.accept(&mut app, &ctx);
+
+        app.wb.calc_pending = true;
+        app.tasks.needs_full = true;
+        app.refresh_runtime_read_baselines();
+        // User edits A1 before bg recalc finishes.
+        typed(&mut app, 0, "25");
+        drive_bg_recalc(&mut app, &ctx);
+        assert!(
+            app.check_runtime_read_drift().is_some(),
+            "user edit before bg recalc must not be masked"
+        );
+
+        let checkpoint = app.undo.checkpoint();
+        Llm::send_tool_call(
+            s,
+            "step2",
+            "set_cells",
+            &json!({"edits":[{"cell":"C1","value":99}]}),
+        );
+        poll_until_done(&mut app, &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Empty);
+        assert!(app.undo.ids_since(checkpoint).is_empty());
+        assert!(app.ai.messages.last().unwrap().error.is_some());
+    }
+}
+
+#[test]
+fn compound_patch_rollback_and_collab_room_receipt_preserve_read_baselines() {
+    use crate::data_reorder::sort_apps_with_baseline;
+    let env = TestEnv::new("rollback_and_room_receipt_baselines");
+    let ctx = egui::Context::default();
+
+    // 1) Compound patch fails mid-way and rolls back via undo (`doc_gen` bumped): subsequent
+    //    corrected write in the same turn must succeed without false drift.
+    {
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        typed(&mut app, 0, "100");
+
+        start(&server, &mut app, &ctx, "inspect_workbook", json!({}));
+        let (s, _) = server.accept(&mut app, &ctx);
+        Llm::send_tool_call(s, "find", "search_cells", &json!({"query": "100"}));
+        let (s, _) = server.accept(&mut app, &ctx);
+        Llm::send_tool_call(
+            s,
+            "bad_compound",
+            "apply_workbook_patch",
+            &json!({
+                "summary": "写值并重命名不存在的工作表",
+                "ops": [
+                    {"op": "set_cells", "edits": [{"cell": "B1", "value": 77}]},
+                    {"op": "manage_sheet", "action": "rename", "name": "NoSuchSheet", "new_name": "X"}
+                ]
+            }),
+        );
+        let (s, _) = server.accept(&mut app, &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+        assert!(
+            app.check_runtime_read_drift().is_none(),
+            "atomic rollback must preserve read baselines: {:?}",
+            app.check_runtime_read_drift()
+        );
+
+        Llm::send_tool_call(
+            s,
+            "fixed",
+            "set_cells",
+            &json!({"edits":[{"cell":"B1","value":88}]}),
+        );
+        done(&server, &mut app, &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(88.));
+        assert!(app.ai.messages.last().unwrap().error.is_none());
+    }
+
+    // 2) Collaboration room receipt (`PendingHostOp::RoomReceipt`): after host confirms
+    //    guest AI's `manage_sheet(create)`, baselines refresh so Step 2 write succeeds.
+    {
+        let server = Llm::bind();
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            wb.sheet_mut(0).set(0, 0, number(100.));
+        });
+        guest.ai.cfg.base_url = server.base_url.clone();
+        guest.ai.cfg.api_key = "test-key".into();
+        guest.ai.cfg.model = "test-model".into();
+        guest.ai.cfg.wire_api = WireApi::ChatCompletions;
+        guest.ai.cfg.native_tools = true;
+        guest.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        let initial_sheets = guest.wb.sheets.len();
+
+        let accept_with_room = |host: &mut SheetApp, guest: &mut SheetApp| -> std::net::TcpStream {
+            let (stream, _) = server.accept_while(|| {
+                host.poll_net();
+                guest.poll_net();
+                guest.poll_ai(&ctx);
+            });
+            stream
+        };
+
+        guest.start_ai_prompt("创建汇总表并写入结果".into());
+        let s = accept_with_room(&mut host, &mut guest);
+        Llm::send_tool_call(s, "ov", "inspect_workbook", &json!({}));
+        let s = accept_with_room(&mut host, &mut guest);
+        Llm::send_tool_call(s, "find", "search_cells", &json!({"query": "100"}));
+        let s = accept_with_room(&mut host, &mut guest);
+        Llm::send_tool_call(
+            s,
+            "create",
+            "manage_sheet",
+            &json!({"action": "create", "name": "汇总表"}),
+        );
+        let s = accept_with_room(&mut host, &mut guest);
+        assert_eq!(guest.wb.sheets.len(), initial_sheets + 1);
+        assert!(
+            guest.check_runtime_read_drift().is_none(),
+            "RoomReceipt confirmation must refresh baselines: {:?}",
+            guest.check_runtime_read_drift()
+        );
+
+        Llm::send_tool_call(
+            s,
+            "write_new",
+            "set_cells",
+            &json!({"sheet": "汇总表", "edits": [{"cell": "A1", "value": 42}]}),
+        );
+        let s = accept_with_room(&mut host, &mut guest);
+        Llm::send_text(s, "已完成");
+        let start = Instant::now();
+        loop {
+            host.poll_net();
+            guest.poll_net();
+            guest.poll_ai(&ctx);
+            if !guest.ai.busy
+                && host.wb.sheets.len() == initial_sheets + 1
+                && host.wb.sheet(initial_sheets).value(0, 0) == Value::Number(42.)
+                && guest.wb.sheet(initial_sheets).value(0, 0) == Value::Number(42.)
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(12),
+                "collab completion timed out: busy={} err={:?}",
+                guest.ai.busy,
+                guest.ai.messages.last().and_then(|m| m.error.as_ref())
+            );
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(
+            guest.ai.messages.last().unwrap().error.is_none(),
+            "guest AI turn must complete cleanly: {:?}",
+            guest.ai.messages.last().unwrap().error
+        );
+    }
+}

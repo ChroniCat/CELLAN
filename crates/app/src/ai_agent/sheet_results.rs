@@ -394,7 +394,7 @@ impl SheetApp {
         (self.doc_uid, self.doc_gen, self.workspace.wb_epoch)
     }
 
-    fn ai_values_calculated(&self) -> bool {
+    pub(super) fn ai_values_calculated(&self) -> bool {
         !self.wb.calc_pending && !self.tasks.recalc_pending()
     }
 
@@ -999,12 +999,38 @@ pub(super) struct WorkbookToolView<'a> {
     pub sheet_idx: usize,
 }
 
-#[allow(dead_code)]
 pub(crate) struct SheetBandSearchCache {
     pub identity: u64,
     pub snapshot: sheetcore::model::Sheet,
     pub scanned_bands: u32,
     pub bands: std::collections::BTreeMap<u32, Vec<(u32, u32, String, Option<String>)>>,
+}
+
+pub(super) struct SearchCacheState {
+    pub entries: Vec<SheetBandSearchCache>,
+    pub stopped_early: bool,
+    pub cached_hash: u64,
+}
+
+pub(super) enum SearchVerifyOutcome {
+    Computed { hash: u64 },
+    TimedOut,
+}
+
+/// Canonical hash for read results; sorts `hits` so sparse-store page layout
+/// shifts never cause false drift when search matches are unchanged.
+pub(super) fn read_json_hash(result: &JsonValue) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    if let Some(hits) = result["hits"].as_array() {
+        let mut sorted: Vec<_> = hits.iter().collect();
+        sorted.sort_unstable_by_key(|hit| (hit["sheet"].as_str(), hit["cell"].as_str()));
+        sorted.hash(&mut hash);
+        result["has_more"].hash(&mut hash);
+    } else {
+        result.hash(&mut hash);
+    }
+    hash.finish()
 }
 
 #[derive(Clone, Debug)]
@@ -1340,19 +1366,182 @@ fn scan_sheet_search_bands(
                 }
             }
         }
-        if !band_hits.is_empty() {
+        if !stopped_early && !band_hits.is_empty() {
             bands.insert(b, band_hits);
         }
-        b += 1;
         if stopped_early {
             break;
         }
+        b += 1;
     }
     Some((
         bands,
         if stopped_early { b } else { u32::MAX },
         stopped_early,
     ))
+}
+
+/// Incrementally verify or refresh a cached `search_cells` observation.
+///
+/// Fast-paths in O(sheets) when every scanned sheet keeps the same identity,
+/// name, and `cell_version()`, and otherwise reuses untouched 256-row CoW bands
+/// in O(1) via `same_cells_in` while bounding dirty-band rescans by `deadline`.
+pub(super) fn verify_or_update_search_cache(
+    wb: &Workbook,
+    sheet_indices: &[usize],
+    prepared: &PreparedSearchQuery,
+    state: &mut SearchCacheState,
+    deadline: std::time::Instant,
+) -> SearchVerifyOutcome {
+    let scope_matches = if state.stopped_early {
+        !state.entries.is_empty() && sheet_indices.len() >= state.entries.len()
+    } else {
+        sheet_indices.len() == state.entries.len()
+    };
+    if scope_matches
+        && sheet_indices
+            .iter()
+            .zip(state.entries.iter())
+            .all(|(&si, entry)| {
+                let sh = wb.sheet(si);
+                sh.identity == entry.identity
+                    && sh.name == entry.snapshot.name
+                    && sh.cell_version() == entry.snapshot.cell_version()
+            })
+    {
+        return SearchVerifyOutcome::Computed {
+            hash: state.cached_hash,
+        };
+    }
+
+    let mut old_entries = std::mem::take(&mut state.entries);
+    let mut next_entries = Vec::with_capacity(sheet_indices.len());
+    let mut hits = Vec::with_capacity(SEARCH_HIT_LIMIT);
+    let mut has_more = false;
+
+    'sheets: for &si in sheet_indices {
+        let sh = wb.sheet(si);
+        let mut entry = match old_entries.iter().position(|c| c.identity == sh.identity) {
+            Some(pos) => old_entries.swap_remove(pos),
+            None => SheetBandSearchCache {
+                identity: sh.identity,
+                snapshot: sh.search_snapshot(),
+                scanned_bands: 0,
+                bands: SearchBandMap::new(),
+            },
+        };
+        let sh_max = sh.used_bounds().map(|(_, _, r2, _)| r2 / SEARCH_BAND_ROWS);
+        let cached_max = entry.bands.keys().next_back().copied();
+        let max_band = match (sh_max, cached_max) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let Some(last_band) = max_band else {
+            entry.snapshot = sh.search_snapshot();
+            entry.scanned_bands = u32::MAX;
+            entry.bands.clear();
+            next_entries.push(entry);
+            continue;
+        };
+        let same_ver = sh.cell_version() == entry.snapshot.cell_version();
+        if same_ver && entry.scanned_bands > last_band {
+            for band_vec in entry.bands.values() {
+                for (r, c, val, form) in band_vec {
+                    if hits.len() == SEARCH_HIT_LIMIT {
+                        has_more = true;
+                        next_entries.push(entry);
+                        break 'sheets;
+                    }
+                    hits.push(json!({
+                        "sheet": sh.name,
+                        "cell": cell_name(*r, *c),
+                        "value": val,
+                        "formula": form,
+                    }));
+                }
+            }
+            if entry.snapshot.name != sh.name {
+                entry.snapshot.name = sh.name.clone();
+            }
+            next_entries.push(entry);
+            continue;
+        }
+        let mut stopped_early = false;
+        let mut b = 0u32;
+        while b <= last_band {
+            let band_start = b * SEARCH_BAND_ROWS;
+            let band_end = band_start.saturating_add(SEARCH_BAND_ROWS - 1);
+            let rect = [(band_start, 0, band_end, u32::MAX)];
+            let reuse_band = b < entry.scanned_bands
+                && (same_ver
+                    || (sh.same_cells_in(&entry.snapshot, &rect, false)
+                        && sh.same_cells_in(&entry.snapshot, &rect, true)));
+            if !reuse_band {
+                if std::time::Instant::now() > deadline {
+                    // Restore untouched entries without advancing `cached_hash`
+                    // so we never falsely claim the timed-out state matches.
+                    next_entries.push(entry);
+                    next_entries.extend(old_entries);
+                    state.entries = next_entries;
+                    return SearchVerifyOutcome::TimedOut;
+                }
+                let mut band_hits = Vec::new();
+                for (cr, cell) in
+                    sheetcore::sync::iter_sheet_rect(sh, (band_start, 0, band_end, u32::MAX))
+                {
+                    if prepared.matches_cell(cell.as_ref()) {
+                        band_hits.push((
+                            cr.row,
+                            cr.col,
+                            cell.value.display(),
+                            cell.formula.as_deref().map(|s| format!("={s}")),
+                        ));
+                        if band_hits.len() > SEARCH_HIT_LIMIT {
+                            break;
+                        }
+                    }
+                }
+                if band_hits.is_empty() {
+                    entry.bands.remove(&b);
+                } else {
+                    entry.bands.insert(b, band_hits);
+                }
+            }
+            if let Some(band_vec) = entry.bands.get(&b) {
+                for (r, c, val, form) in band_vec {
+                    if hits.len() == SEARCH_HIT_LIMIT {
+                        has_more = true;
+                        stopped_early = true;
+                        break;
+                    }
+                    hits.push(json!({
+                        "sheet": sh.name,
+                        "cell": cell_name(*r, *c),
+                        "value": val,
+                        "formula": form,
+                    }));
+                }
+            }
+            if stopped_early {
+                let _ = entry.bands.split_off(&b);
+                entry.scanned_bands = b;
+                entry.snapshot = sh.search_snapshot();
+                next_entries.push(entry);
+                break 'sheets;
+            }
+            b += 1;
+        }
+        let _ = entry.bands.split_off(&(last_band.saturating_add(1)));
+        entry.scanned_bands = u32::MAX;
+        entry.snapshot = sh.search_snapshot();
+        next_entries.push(entry);
+    }
+
+    let hash = read_json_hash(&json!({"ok": true, "has_more": has_more, "hits": hits}));
+    state.entries = next_entries;
+    state.stopped_early = has_more;
+    state.cached_hash = hash;
+    SearchVerifyOutcome::Computed { hash }
 }
 
 fn search_snapshots_cached(
