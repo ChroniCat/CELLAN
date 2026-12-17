@@ -20,10 +20,12 @@ type ProjectedStyles = Vec<HashMap<(u32, u32), CellStyle>>;
 /// sheet directory entries. Map the address of each pointer and its target
 /// independently: a globals edit moves every sheet while a drawing edit may
 /// move only the following sheets. DBCELL's internal offsets are relative.
+/// Use [`splice_checked`] when the structure of the result is needed next.
 pub(crate) fn relocate(data: &[u8], layout: &WorkbookLayout, edits: Vec<Edit>) -> Result<Vec<u8>> {
     Ok(splice_checked(data, layout, edits)?.0)
 }
 
+/// [`relocate`], returning the layout its self-check parsed from those bytes.
 pub(crate) fn splice_checked(
     data: &[u8],
     layout: &WorkbookLayout,

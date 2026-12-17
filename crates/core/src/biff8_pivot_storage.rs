@@ -167,8 +167,8 @@ impl Catalog {
     }
 
     pub(super) fn restore(&self, wb: &mut Workbook, data: &[u8]) -> Result<()> {
-        if !self.views.is_empty() {
-            self.view_edits(data, &WorkbookLayout::parse(data)?, wb)?;
+        if !self.views.is_empty() || !self.grids.is_empty() {
+            self.check_placement(data, &WorkbookLayout::parse(data)?, wb)?;
         }
         let mut ids = HashSet::new();
         for v in &self.views {
@@ -201,31 +201,22 @@ impl Catalog {
             crate::biff8_pivot_read::align_imported_header(&mut model, wb);
             models.push(model);
         }
-        if !self.grids.is_empty() {
-            let layout = WorkbookLayout::parse(data)?;
-            let mut last = None;
-            for (slot, p) in &self.grids {
-                ensure!(
-                    *slot <= models.len()
-                        && last.is_none_or(|i| i < *slot)
-                        && valid_model(p, wb)
-                        && ids.insert(p.id),
-                    "透视表扩展位置或标识无效"
-                );
-                let sh = &wb.sheets[p.target_sheet];
-                let sub = &layout.substreams
-                    [*layout.sheet_by_name.get(&sh.name).context("找不到工作表")?];
-                ensure!(
-                    worksheet_pivot_rects(data, sub.range.start)?
-                        .into_iter()
-                        .all(|r| !extra::intersects(r, p.rect))
-                        && models.iter().all(|m| m.target_sheet != p.target_sheet
-                            || !extra::intersects(m.rect, p.rect)),
-                    "透视表输出区域重叠"
-                );
-                models.insert(*slot, extra::verified(p, wb)?);
-                last = Some(*slot);
-            }
+        let mut last = None;
+        for (slot, p) in &self.grids {
+            ensure!(
+                *slot <= models.len()
+                    && last.is_none_or(|i| i < *slot)
+                    && valid_model(p, wb)
+                    && ids.insert(p.id),
+                "透视表扩展位置或标识无效"
+            );
+            ensure!(
+                models.iter().all(|m| m.target_sheet != p.target_sheet
+                    || !extra::intersects(m.rect, p.rect)),
+                "透视表输出区域重叠"
+            );
+            models.insert(*slot, extra::verified(p, wb)?);
+            last = Some(*slot);
         }
         wb.pivots = models;
         for (i, thread, keep) in &self.threads {
@@ -239,19 +230,49 @@ impl Catalog {
         Ok(())
     }
 
+    /// Compare the catalog with the report records of this very stream. Our own
+    /// views must be intact, and no grid may cover a native report.
+    fn check_placement(&self, data: &[u8], layout: &WorkbookLayout, wb: &Workbook) -> Result<()> {
+        if !self.views.is_empty() {
+            self.view_edits(data, layout, wb)?;
+        }
+        let mut native = HashMap::new();
+        for (_, p) in &self.grids {
+            let sh = wb
+                .sheets
+                .get(p.target_sheet)
+                .context("透视表扩展位置或标识无效")?;
+            let target = *layout
+                .sheet_by_name
+                .get(&sh.name)
+                .context("找不到工作表")?;
+            if let std::collections::hash_map::Entry::Vacant(slot) = native.entry(target) {
+                let start = layout.substreams[target].range.start;
+                slot.insert(worksheet_pivot_rects(data, start)?);
+            }
+            ensure!(
+                native[&target]
+                    .iter()
+                    .all(|&r| !extra::intersects(r, p.rect)),
+                "透视表输出区域重叠"
+            );
+        }
+        Ok(())
+    }
+
     // Only remove our own tail of the cache directory and its corresponding
     // report blocks. Foreign SX views remain protected by ensure_outside_pivot_rects.
     pub(super) fn remove_views(
         &self,
         data: Vec<u8>,
-        layout: &WorkbookLayout,
+        layout: WorkbookLayout,
         wb: &Workbook,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, WorkbookLayout)> {
         if self.views.is_empty() {
-            return Ok(data);
+            return Ok((data, layout));
         }
-        let edits = self.view_edits(&data, layout, wb)?;
-        crate::biff8_added_sheets::relocate(&data, layout, edits)
+        let edits = self.view_edits(&data, &layout, wb)?;
+        crate::biff8_added_sheets::splice_checked(&data, &layout, edits)
     }
 
     // Never let extension metadata enlarge the area cleared on refresh.
@@ -435,13 +456,17 @@ fn view_rect(body: &[u8]) -> Result<(u32, u32, u32, u32)> {
 fn add_views<F: Read + Seek>(
     cf: &cfb::CompoundFile<F>,
     data: Vec<u8>,
+    layout: WorkbookLayout,
     wb: &Workbook,
     old: Option<&Catalog>,
-) -> Result<(Vec<u8>, Vec<EncodedPivot>)> {
+) -> Result<(Vec<u8>, WorkbookLayout, Vec<EncodedPivot>)> {
     if wb.pivots.is_empty() {
-        return Ok((data, Vec::new()));
+        return Ok((data, layout, Vec::new()));
     }
-    let layout = WorkbookLayout::parse(&data)?;
+    ensure!(
+        data.len() == layout.original_len,
+        "工作簿流长度已变化"
+    );
     layout.ensure_relocatable()?;
     let mut ids = HashSet::new();
     let mut pos = 0;
@@ -537,10 +562,8 @@ fn add_views<F: Read + Seek>(
         edits.push((anchor..anchor, p.globals.clone()));
         edits.push((insert..insert, p.records.clone()));
     }
-    Ok((
-        crate::biff8_added_sheets::relocate(&data, &layout, edits)?,
-        encoded,
-    ))
+    let (data, layout) = crate::biff8_added_sheets::splice_checked(&data, &layout, edits)?;
+    Ok((data, layout, encoded))
 }
 
 // CFB doesn't zero sectors when they return to the free chain.
@@ -561,12 +584,14 @@ pub(super) fn retire_cache<F: Read + Write + Seek>(
     retire(cf, &cache_path(id))
 }
 
+/// `layout` must describe `data`. The returned layout describes the new stream.
 pub(super) fn store<F: Read + Write + Seek>(
     cf: &mut cfb::CompoundFile<F>,
     data: Vec<u8>,
+    layout: WorkbookLayout,
     wb: &Workbook,
     old: Option<&Catalog>,
-) -> Result<(Vec<u8>, Option<Catalog>)> {
+) -> Result<(Vec<u8>, WorkbookLayout, Option<Catalog>)> {
     let mut threads = Vec::new();
     for (i, sh) in wb.sheets.iter().enumerate() {
         for (pos, thread) in sh.threads.iter() {
@@ -617,7 +642,8 @@ pub(super) fn store<F: Read + Write + Seek>(
         copy.pivots.retain(|p| !extra::needs_grid(p));
         filtered = Some(copy);
     }
-    let (data, encoded) = add_views(cf, data, filtered.as_ref().unwrap_or(wb), old)?;
+    let (data, layout, encoded) =
+        add_views(cf, data, layout, filtered.as_ref().unwrap_or(wb), old)?;
     if let Some(old) = old {
         for v in &old.views {
             retire(cf, &cache_path(v.stream))?;
@@ -625,7 +651,7 @@ pub(super) fn store<F: Read + Write + Seek>(
         retire(cf, STREAM)?;
     }
     if encoded.is_empty() && threads.is_empty() && grids.is_empty() {
-        return Ok((data, None));
+        return Ok((data, layout, None));
     }
     let mut views = Vec::new();
     if !encoded.is_empty() {
@@ -664,11 +690,12 @@ pub(super) fn store<F: Read + Write + Seek>(
         "透视表和批注信息超出安全上限，请另存为 .xlsx"
     );
     if !catalog.grids.is_empty() {
-        // Check ownership against the final native reports too.
-        catalog.restore(&mut wb.clone(), &data)?;
+        // Each grid already matched its source cells above. What is new is the
+        // stream, so check ownership against the final native reports too.
+        catalog.check_placement(&data, &layout, wb)?;
     }
     let mut stream = cf.create_new_stream(STREAM)?;
     stream.write_all(&serialized)?;
     stream.flush()?;
-    Ok((data, Some(catalog)))
+    Ok((data, layout, Some(catalog)))
 }

@@ -58,6 +58,10 @@ impl SheetOrder {
             return Ok((data, layout, base));
         }
         for (i, sh) in base.sheets.iter().enumerate() {
+            // Reordering alone leaves every link target valid.
+            if names.is_empty() {
+                break;
+            }
             if dense[i].is_none() {
                 continue;
             }

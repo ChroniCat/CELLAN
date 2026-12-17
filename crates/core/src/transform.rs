@@ -69,6 +69,7 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
         saved_cells,
         source_cells,
         display_style_revision,
+        displayed_precision_rev,
         coordinate_revision,
         formula_revision,
         removed_spill_requires_recalc,
@@ -170,6 +171,7 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
     assert_field_policy(saved_cells, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(source_cells, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(display_style_revision, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(displayed_precision_rev, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(coordinate_revision, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(formula_revision, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(removed_spill_requires_recalc, FieldCoordPolicy::DerivedOrDirty);

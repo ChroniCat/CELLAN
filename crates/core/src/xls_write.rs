@@ -2298,6 +2298,17 @@ pub fn write(path: &Path, wb: &Workbook) -> Result<()> {
 }
 
 pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
+    crate::ole_write::write(path, &workbook_stream(wb)?)
+        .with_context(|| format!("写 {} 失败", path.display()))
+}
+
+/// The same container as [`write_atomic_payload`], for callers which still
+/// have to add records before anything may reach the disk.
+pub(crate) fn payload_bytes(wb:&Workbook)->Result<Vec<u8>> {
+    crate::ole_write::to_bytes(&workbook_stream(wb)?)
+}
+
+fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
     let cipher=crate::crypto::biff::WriteCipher::for_workbook(wb)?;
     if wb.protection.as_ref().is_some_and(|p| !p.hash.is_empty() || !p.algorithm.is_empty())
         || wb.file_sharing.as_ref().is_some_and(|p| !p.verifier.algorithm.is_empty() || !p.verifier.hash.is_empty())
@@ -2825,9 +2836,7 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
     }
 
     if let Some(cipher)=cipher {cipher.encrypt(&mut stream)?;}
-    crate::ole_write::write(path, &stream)
-        .with_context(|| format!("写 {} 失败", path.display()))?;
-    Ok(())
+    Ok(stream)
 }
 
 #[cfg(test)]

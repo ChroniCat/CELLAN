@@ -930,6 +930,8 @@ impl CalculatedSnapshot {
             live.mark_recalc_synced();
             return ApplyOutcome::FullySynced;
         }
+        // Below, formula results can be copied without the inputs rounded for them.
+        live.discard_displayed_precision_baseline();
         let sheets_structurally_match = live.sheets.iter().zip(&calc.sheets).all(|(sh, res)| {
             sh.tables == res.tables
                 && sh.hidden_rows == res.hidden_rows
@@ -3479,6 +3481,46 @@ mod partial_calc_tests {
         assert!(reseeds.is_empty(), "untainted clean Report sheet is swapped directly with its spills");
         assert_eq!(wb.sheets[1].value(0, 0), Value::Number(4.0));
         assert_eq!(wb.sheets[1].value(1, 0), Value::Number(8.0));
+    }
+
+    #[test]
+    fn displayed_precision_follow_up_is_full_after_partial_adoption() {
+        let mut wb = Workbook::new_blank();
+        let mut cents = wb.styles.get(0).clone();
+        cents.format = "0.00".into();
+        let cents = wb.styles.intern(cents);
+        for (r, n) in [(0, 1.0), (1, 2.0)] {
+            wb.sheets[0].set(r, 0, Cell { value: Value::Number(n), formula: None });
+            wb.sheets[0].set_style(r, 0, cents);
+        }
+        for (r, text) in ["=SUM(A1:A2)*100", "=A1*10", "=1+1"].into_iter().enumerate() {
+            wb.sheets[0].set(r as u32, 2, Cell { value: Value::Empty, formula: Some(text.into()) });
+        }
+        wb.precision_as_displayed = true;
+        sheetcore::formula::recalc_all(&mut wb);
+        let deps = sheetcore::formula::deps::Deps::build_after_recalc(&wb);
+
+        // The worker rounds A1 in its own copy and recomputes only its dependents.
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.2349), formula: None });
+        let revisions: Vec<u64> = wb.sheets.iter().map(|s| s.cell_revision()).collect();
+        let mut worker_wb = wb.clone();
+        assert_eq!(sheetcore::formula::recalc_dirty(&mut worker_wb, &deps, &[(0, 0, 0)]), 2);
+        assert_eq!(worker_wb.sheets[0].value(0, 0), Value::Number(1.23));
+
+        // A2 is edited meanwhile, so the rounded A1 stays behind in the worker's copy.
+        wb.sheets[0].set(1, 0, Cell { value: Value::Number(2.3449), formula: None });
+        let outcome = CalculatedSnapshot { revisions, workbook: Box::new(worker_wb) }
+            .apply_with_deps_and_edits(&mut wb, Some(&deps), &[(0, 1, 0)]);
+        assert_eq!(outcome, ApplyOutcome::PartialUntaintedAdopted);
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(1.2349));
+
+        assert_eq!(sheetcore::formula::recalc_dirty(&mut wb, &deps, &[(0, 1, 0)]), 3);
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(1.23));
+        assert_eq!(wb.sheets[0].value(0, 2), Value::Number(357.0));
+        assert_eq!(wb.sheets[0].value(1, 2), Value::Number(12.3));
+        // With every input rounded again, edits return to their own dependents.
+        wb.sheets[0].set(1, 0, Cell { value: Value::Number(3.0), formula: None });
+        assert_eq!(sheetcore::formula::recalc_dirty(&mut wb, &deps, &[(0, 1, 0)]), 1);
     }
 
     #[test]

@@ -1687,6 +1687,9 @@ pub struct Sheet {
     /// Copy-on-write value snapshot matching a verified worksheet ZIP entry.
     pub(crate) source_cells: Option<crate::xlsx::SourceCells>,
     pub(crate) display_style_revision: u64,
+    /// `display_style_revision` under which every input and result of this sheet was last
+    /// rounded by a full displayed-precision calculation.
+    pub(crate) displayed_precision_rev: Option<u64>,
     pub(crate) coordinate_revision: u64,
     /// Monotonic revision bumped whenever formula text on this sheet may have been added,
     /// modified, removed, or remapped; unaffected by plain-value edits or formula cache updates.
@@ -1935,6 +1938,7 @@ impl Sheet {
             saved_cells: None,
             source_cells: None,
             display_style_revision: 0,
+            displayed_precision_rev: None,
             coordinate_revision: 0,
             formula_revision: 0,
             cleared: CellJournal::default(),
@@ -3584,6 +3588,7 @@ impl Sheet {
         std::mem::swap(&mut self.spill_shapes, &mut result.spill_shapes);
         self.removed_spill_requires_recalc = result.removed_spill_requires_recalc;
         self.spill_tail_overwritten = result.spill_tail_overwritten;
+        self.displayed_precision_rev = result.displayed_precision_rev;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (CellRef, Cow<'_, Cell>)> {
@@ -6148,9 +6153,36 @@ impl Workbook {
 
     /// 标记所有公式缓存与当前单元格修订号一致（重算完成后调用），避免保存时多余写出 `fullCalcOnLoad="1"`。
     pub fn mark_recalc_synced(&mut self) {
+        if !self.precision_as_displayed {
+            // These results keep every digit. Enabling the mode later starts from scratch.
+            self.discard_displayed_precision_baseline();
+        }
         if !self.calc_manual && !self.calc_pending {
             self.recalc_cell_revs = self.sheets.iter().map(|s| (s.cell_revision(), s.display_style_revision())).collect();
         }
+    }
+
+    /// The next displayed-precision calculation must visit the whole workbook. Needed when
+    /// calculated results are adopted without the inputs which were rounded for them.
+    pub fn discard_displayed_precision_baseline(&mut self) {
+        for sheet in &mut self.sheets {
+            sheet.displayed_precision_rev = None;
+        }
+    }
+
+    /// Called after a full calculation, which rounds each input as well as each result.
+    pub(crate) fn mark_displayed_precision_synced(&mut self) {
+        let displayed = self.precision_as_displayed;
+        for sheet in &mut self.sheets {
+            sheet.displayed_precision_rev = displayed.then_some(sheet.display_style_revision);
+        }
+    }
+
+    /// Whether an edit in displayed-precision mode only has to recompute its dependents.
+    /// Values read from a file do not qualify until this application has rounded them.
+    pub(crate) fn displayed_precision_synced(&self) -> bool {
+        self.precision_as_displayed
+            && self.sheets.iter().all(|s| s.displayed_precision_rev == Some(s.display_style_revision))
     }
 
     /// 仅在公式缓存可能过期/缺失时要求 Excel 打开全量重算；若重算已完成且缓存有效则返回 `false`。

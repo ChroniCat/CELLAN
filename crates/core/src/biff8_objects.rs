@@ -68,7 +68,7 @@ fn check_object_protection(wb: &Workbook, index: usize) -> Result<()> {
 
 // The simple writer emits an unindexed sequence of cells. Make a newly
 // generated grid incrementally editable before installing report records.
-fn index_fresh_grid(data: Vec<u8>) -> Result<Vec<u8>> {
+fn index_fresh_grid(data: Vec<u8>) -> Result<(Vec<u8>, WorkbookLayout)> {
     let layout = WorkbookLayout::parse(&data)?;
     let mut edits = Vec::new();
     for sub in &layout.substreams {
@@ -82,9 +82,8 @@ fn index_fresh_grid(data: Vec<u8>) -> Result<Vec<u8>> {
         empty[..4].copy_from_slice(&[0x0b, 0x02, 0x10, 0x00]);
         edits.push((at..at, empty));
     }
-    let staged = crate::biff8_added_sheets::relocate(&data, &layout, edits)?;
+    let (staged, layout) = crate::biff8_added_sheets::splice_checked(&data, &layout, edits)?;
     drop(data);
-    let layout = WorkbookLayout::parse(&staged)?;
     let mut sst = SstAppender::from_stream(&staged, &layout)?;
     let mut rewrites = Vec::new();
     for sub in &layout.substreams {
@@ -95,7 +94,14 @@ fn index_fresh_grid(data: Vec<u8>) -> Result<Vec<u8>> {
         sst.adjust_total_refs(updated.sst_ref_delta);
         rewrites.push(SheetRewrite::Replaced(updated.bytes));
     }
-    layout.relocate(&staged, &sst, &rewrites, RelocOptions::default())
+    let indexed = layout.relocate_with_globals(
+        &staged,
+        &sst,
+        &GlobalsAppend::default(),
+        &rewrites,
+        RelocOptions::default(),
+    )?;
+    Ok((indexed.bytes, indexed.layout))
 }
 
 pub(in crate::xlsx) fn stage_fresh(staged: &Path, wb: &Workbook) -> Result<([u8; 32], u64)> {
@@ -114,19 +120,24 @@ pub(in crate::xlsx) fn stage_fresh(staged: &Path, wb: &Workbook) -> Result<([u8;
     let mut projected = wb.clone();
     pivot_storage::project_notes(&mut projected)?;
     projected.pivots.clear();
-    crate::xls_write::write_atomic_payload(staged, &projected)?;
-    if let Some(props) = wb
+    let bytes = match wb
         .office_source
         .as_ref()
         .and_then(|s| s.native_properties.as_ref())
     {
-        props.restore(staged)?;
-    }
-    let bytes = std::fs::read(staged)?;
+        Some(props) => {
+            crate::xls_write::write_atomic_payload(staged, &projected)?;
+            props.restore(staged)?;
+            std::fs::read(staged)?
+        }
+        // Nothing has to be merged from another file. Only the finished
+        // package goes to disk, where it is then verified and opened again.
+        None => crate::xls_write::payload_bytes(&projected)?,
+    };
     let (part, data, _) = workbook_stream_from_bytes(&bytes)?;
     let mut cf = cfb::CompoundFile::open(Cursor::new(bytes))?;
-    let data = index_fresh_grid(data)?;
-    let (data, expected) = pivot_storage::store(&mut cf, data, wb, None)?;
+    let (data, layout) = index_fresh_grid(data)?;
+    let (data, _, expected) = pivot_storage::store(&mut cf, data, layout, wb, None)?;
     replace_workbook_stream_in_cf(&mut cf, part, &data)?;
     cf.flush()?;
     let bytes = cf.into_inner().into_inner();
@@ -418,16 +429,14 @@ pub(super) fn stage(
                 edits.push((r.records, Vec::new()));
                 pivot_storage::retire_cache(&mut cf, r.stream)?;
             }
-            data = crate::biff8_added_sheets::relocate(&data, &layout, edits)?;
-            layout = WorkbookLayout::parse(&data)?;
+            (data, layout) = crate::biff8_added_sheets::splice_checked(&data, &layout, edits)?;
         }
     }
     if let Some(previous) = &catalog {
         for i in previous.affected_sheets() {
             check_object_protection(&base, i)?;
         }
-        data = previous.remove_views(data, &layout, &base)?;
-        layout = WorkbookLayout::parse(&data)?;
+        (data, layout) = previous.remove_views(data, layout, &base)?;
     }
     let order = SheetOrder::plan(wb, &base)?;
     let (mut data, mut layout, mut base) = order.prepare(data, layout, base, wb)?;
@@ -505,12 +514,12 @@ pub(super) fn stage(
     order.remap(&mut data)?;
     drop(original);
     drop(base);
-    let (data, expected) = if keep_external {
-        (data, None)
+    let layout = WorkbookLayout::parse(&data)?;
+    let (data, final_layout, expected) = if keep_external {
+        (data, layout, None)
     } else {
-        pivot_storage::store(&mut cf, data, wb, catalog.as_ref())?
+        pivot_storage::store(&mut cf, data, layout, wb, catalog.as_ref())?
     };
-    let final_layout = WorkbookLayout::parse(&data)?;
     final_layout.ensure_relocatable()?;
     ensure!(
         final_layout

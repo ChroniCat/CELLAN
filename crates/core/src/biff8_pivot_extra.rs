@@ -7,7 +7,6 @@ use crate::pivot_engine::{self, PivotTableModel};
 use crate::pivot_multi::ShowAs;
 use crate::pivot_sync::PortablePivotModel;
 use anyhow::{Context, Result, ensure};
-use std::collections::HashSet;
 
 pub(crate) fn needs_grid(m: &PivotTableModel) -> bool {
     let o = &m.options;
@@ -105,7 +104,6 @@ pub(crate) fn check_work(p: &PortablePivotModel, wb: &Workbook, limit: usize) ->
         .context("透视表源工作表不存在")?;
     let (start, _, end, _) = p.spec.source;
     crate::formula::with_date_system(wb.date_system, || {
-        let mut columns = HashSet::new();
         let width = p
             .spec
             .values
@@ -113,24 +111,22 @@ pub(crate) fn check_work(p: &PortablePivotModel, wb: &Workbook, limit: usize) ->
             .saturating_add(p.options.calc_fields.len())
             .max(1);
         ensure!(width <= 256, "透视表值字段过多");
-        if !p.spec.cols.is_empty() {
-            for row in start + 1..=end {
-                columns.insert(
-                    p.spec
-                        .cols
-                        .iter()
-                        .map(|f| {
-                            pivot_engine::source_member_key(src, &wb.styles, row, f.col, &f.group)
-                        })
-                        .collect::<Vec<_>>(),
-                );
+        if p.spec.cols.is_empty() {
+            return Ok(());
+        }
+        pivot_engine::count_source_members(
+            src,
+            &wb.styles,
+            start + 1..=end,
+            p.spec.cols.iter().map(|f| (f.col, &f.group)),
+            |columns| {
                 ensure!(
-                    columns.len() <= 256 && columns.len() * width * (end - start) as usize <= limit,
+                    columns <= 256 && columns * width * (end - start) as usize <= limit,
                     "透视表列项目过多"
                 );
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     })
 }
 
@@ -158,7 +154,7 @@ pub(crate) fn verified(p: &PortablePivotModel, wb: &Workbook) -> Result<PivotTab
     );
     crate::formula::with_date_system(wb.date_system, || {
         check_work(p, wb, 2_000_000)?;
-        let m = p.to_model(wb);
+        let mut m = p.to_model_without_meta(wb);
         ensure!(needs_grid(&m), "普通透视表缺少原生记录");
         let grid = pivot_engine::compute_table_with_styles(src, &wb.styles, &m);
         ensure!(
@@ -182,6 +178,196 @@ pub(crate) fn verified(p: &PortablePivotModel, wb: &Workbook) -> Result<PivotTab
                 );
             }
         }
+        p.adopt_meta(&mut m, wb, grid.meta);
         Ok(m)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Cell, Sheet, Value};
+    use std::collections::HashSet;
+    use crate::pivot::Agg;
+    use crate::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ValueField};
+
+    fn set(sheet: &mut Sheet, row: u32, col: u32, value: Value) {
+        sheet.set(
+            row,
+            col,
+            Cell {
+                value,
+                formula: None,
+            },
+        );
+    }
+
+    /// Every kind of member, including values which look alike but are distinct.
+    fn source() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        let mut day = wb.styles.get(0).clone();
+        day.format = "yyyy-mm-dd".into();
+        let day = wb.styles.intern(day);
+        let values = [
+            Value::Number(45_000.0),
+            Value::Number(45_000.5),
+            Value::Number(0.0),
+            Value::Number(-0.0),
+            Value::Number(-3.0),
+            Value::Number(1.0),
+            Value::text("1"),
+            Value::text("TRUE"),
+            Value::text("true"),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Error(crate::formula::ErrKind::Div0),
+            Value::text("#DIV/0!"),
+            Value::text("2023-03-15"),
+            Value::text("(空白)"),
+            Value::Empty,
+        ];
+        let sheet = &mut wb.sheets[0];
+        sheet.name = "Source".into();
+        for col in 0..3 {
+            set(sheet, 0, col, Value::text(format!("F{col}")));
+        }
+        for row in 1..=96u32 {
+            for col in 0..2 {
+                let value = values[((row * (col * 5 + 1) + row / 16) % 16) as usize].clone();
+                if !matches!(value, Value::Empty) {
+                    set(sheet, row, col, value);
+                }
+                if (row / 16 + col) % 2 == 0 {
+                    sheet.set_style(row, col, day);
+                }
+            }
+            set(sheet, row, 2, Value::Number(f64::from(row)));
+        }
+        wb
+    }
+
+    fn model(wb: &mut Workbook, group: GroupBy) -> PivotTableModel {
+        wb.sheets.push(Sheet::new("Report"));
+        let spec = PivotSpec2 {
+            source: (0, 0, 96, 2),
+            rows: vec![AxisField::plain(0)],
+            cols: vec![AxisField { col: 1, group }],
+            filters: vec![],
+            values: vec![ValueField {
+                col: 2,
+                agg: Agg::Median,
+                label: Some("Middle".into()),
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            layout: PivotLayout::default(),
+        };
+        let mut model = PivotTableModel::new(
+            "Report".into(),
+            "Source".into(),
+            Some(wb.sheets[0].identity),
+            1,
+            (1, 1),
+            spec,
+        );
+        model.ensure_ext_synced();
+        let computed =
+            pivot_engine::compute_table_with_styles(&wb.sheets[0], &wb.styles, &model);
+        model.rect = pivot_engine::write_table_styled(
+            &mut wb.sheets[1],
+            &mut wb.styles,
+            model.anchor,
+            &computed,
+            &model,
+        );
+        model.last_meta = computed.meta;
+        model
+    }
+
+    #[test]
+    fn member_numbering_matches_the_typed_keys() {
+        let wb = source();
+        let (sheet, styles) = (&wb.sheets[0], &wb.styles);
+        let manual = GroupBy::Manual(std::sync::Arc::new(
+            [("TRUE".to_owned(), "Yes".to_owned())].into(),
+        ));
+        let groups = [
+            GroupBy::None,
+            GroupBy::Year,
+            GroupBy::Quarter,
+            GroupBy::Bucket(10.0),
+            manual,
+        ];
+        for a in &groups {
+            let mut members = pivot_engine::SourceMembers::new(sheet, styles, 0, a);
+            let mut keys = Vec::new();
+            for row in 1..=96 {
+                let key = pivot_engine::source_member_key(sheet, styles, row, 0, a);
+                let expected = keys.iter().position(|k| *k == key).unwrap_or_else(|| {
+                    keys.push(key);
+                    keys.len() - 1
+                });
+                assert_eq!(members.id(row) as usize, expected, "{a:?} row {row}");
+            }
+            for b in &groups {
+                let mut expected = HashSet::new();
+                let mut counts = Vec::new();
+                for row in 1..=96 {
+                    if expected.insert([(0, a), (1, b)].map(|(col, g)| {
+                        pivot_engine::source_member_key(sheet, styles, row, col, g)
+                    })) {
+                        counts.push(expected.len());
+                    }
+                }
+                let mut seen = Vec::new();
+                pivot_engine::count_source_members(
+                    sheet,
+                    styles,
+                    1..=96,
+                    [(0, a), (1, b)].into_iter(),
+                    |n| {
+                        seen.push(n);
+                        Ok::<_, ()>(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(seen, counts, "{a:?} x {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn verification_returns_the_same_model_as_rehydration() {
+        for group in [GroupBy::None, GroupBy::Bucket(10.0)] {
+            let mut wb = source();
+            let model = model(&mut wb, group);
+            let portable = PortablePivotModel::from_model(&model, &wb);
+            let checked = verified(&portable, &wb).unwrap();
+            assert_eq!(
+                format!("{checked:?}"),
+                format!("{:?}", portable.to_model(&wb))
+            );
+            // Any other value inside the footprint still refuses the report.
+            let (row, col) = (model.rect.2, model.rect.3);
+            set(&mut wb.sheets[1], row, col, Value::Number(-1.0));
+            assert!(verified(&portable, &wb).is_err());
+        }
+    }
+
+    #[test]
+    fn column_member_limit_is_still_enforced() {
+        let mut wb = source();
+        let portable = {
+            let model = model(&mut wb, GroupBy::None);
+            PortablePivotModel::from_model(&model, &wb)
+        };
+        assert!(check_work(&portable, &wb, 2_000_000).is_ok());
+        assert!(check_work(&portable, &wb, 96 * 3).is_err());
+        let mut wide = portable.clone();
+        wide.spec.source.2 = 400;
+        for row in 1..=400 {
+            set(&mut wb.sheets[0], row, 1, Value::Number(f64::from(row)));
+        }
+        assert!(check_work(&wide, &wb, 2_000_000).is_err());
+    }
 }

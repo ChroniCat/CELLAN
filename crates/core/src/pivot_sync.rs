@@ -291,6 +291,14 @@ impl PortablePivotModel {
     /// Reconstruct a live [`PivotTableModel`] on `wb`, bumping the process-local
     /// pivot ID counter and rehydrating `last_meta` for interactive controls.
     pub fn to_model(&self, wb: &Workbook) -> PivotTableModel {
+        let mut model = self.to_model_without_meta(wb);
+        self.rehydrate_meta(&mut model, wb);
+        model
+    }
+
+    /// The definition alone. Callers which compute the report themselves pass
+    /// its metadata to [`Self::adopt_meta`] instead of computing it twice.
+    pub(crate) fn to_model_without_meta(&self, wb: &Workbook) -> PivotTableModel {
         bump_pivot_id_past(self.id);
         let src_sheet = wb
             .sheets
@@ -338,13 +346,22 @@ impl PortablePivotModel {
             last_meta,
         };
         model.ensure_ext_synced();
-        self.rehydrate_meta(&mut model, wb);
         model
     }
 
     /// Recompute interactive metadata (`filter_buttons`, `collapse_buttons`,
     /// `row_kinds`, `drill_filter_at`, `written_style_ids`) against the current workbook.
     pub fn rehydrate_meta(&self, model: &mut PivotTableModel, wb: &Workbook) {
+        self.install_meta(model, wb, None);
+    }
+
+    /// Same result as [`Self::rehydrate_meta`] for metadata which the caller has
+    /// just computed from `model` and the current source cells of `wb`.
+    pub(crate) fn adopt_meta(&self, model: &mut PivotTableModel, wb: &Workbook, meta: PivotGridMeta) {
+        self.install_meta(model, wb, Some(meta));
+    }
+
+    fn install_meta(&self, model: &mut PivotTableModel, wb: &Workbook, known: Option<PivotGridMeta>) {
         let meta_rect = self.last_meta_rect.unwrap_or(self.rect);
         let src_sheet = wb.sheets.iter().find(|s| {
             model
@@ -360,20 +377,23 @@ impl PortablePivotModel {
             model.source_sheet_id = Some(src.identity);
             model.last_source_rev = src.cell_revision();
             if has_spec {
-                let mut computed = crate::formula::with_date_system(wb.date_system, || {
-                    compute_table_with_styles(src, &wb.styles, model)
+                let mut meta = known.unwrap_or_else(|| {
+                    crate::formula::with_date_system(wb.date_system, || {
+                        compute_table_with_styles(src, &wb.styles, model)
+                    })
+                    .meta
                 });
                 // Always preserve the authoritative rendered footprint even when source data
                 // changed without an explicit pivot refresh (or on unmodified imported pivots).
-                computed.meta.anchor = model.anchor;
-                computed.meta.rect = meta_rect;
+                meta.anchor = model.anchor;
+                meta.rect = meta_rect;
                 if self.date_reference_day.is_some() {
-                    computed.meta.date_reference_day = self.date_reference_day;
+                    meta.date_reference_day = self.date_reference_day;
                 }
                 if !self.label_merges.is_empty() {
-                    computed.meta.label_merges = self.label_merges.clone();
+                    meta.label_merges = self.label_merges.clone();
                 }
-                model.last_meta = computed.meta;
+                model.last_meta = meta;
             } else {
                 model.last_meta.anchor = model.anchor;
                 model.last_meta.rect = meta_rect;
