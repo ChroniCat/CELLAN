@@ -926,12 +926,9 @@ impl SheetApp {
             {
                 return tag == b'n';
             }
-            key.is_empty()
-                || key == "(空白)"
-                || key.starts_with(PIVOT_KEY_PREFIX)
-                || matches!(key, "TRUE" | "FALSE")
-                || key.parse::<f64>().is_ok()
-                || sheetcore::formula::ErrKind::from_text(key).is_some()
+            // Any untagged legacy key (e.g. "East" / "华东") can match tagged actual keys
+            // (e.g. "\u{e000}pt:sEast") via `sheetcore::pivot::member_matches`.
+            true
         };
         for s in keep {
             if is_legacy_ambiguous(s) {
@@ -2261,5 +2258,41 @@ mod tests {
             app.pivot_ui.timeline_cache.is_empty(),
             "deleting pivot must clear timeline_cache"
         );
+    }
+
+    #[test]
+    fn cached_slicer_keep_matches_legacy_untagged_string_keys() {
+        let _env = crate::test_env::TestEnv::new("slicer-keep-legacy-untagged-keys");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.seed_pivot_demo_workbook();
+        let pid = app.wb.pivots[0].id;
+        app.wb.pivots[0].options.slicer_filters.insert(
+            0,
+            vec!["East".to_string(), "华东".to_string()],
+        );
+        let cached = app
+            .cached_slicer_keep(pid, 77, 0, 0)
+            .expect("cached keep for legacy untagged keys");
+        assert!(cached.has_ambiguous, "untagged legacy keys must enable member_matches fallback");
+        assert!(cached.matches("East"));
+        assert!(cached.matches("\u{e000}pt:sEast"));
+        assert!(cached.matches("华东"));
+        assert!(cached.matches("\u{e000}pt:s华东"));
+        assert!(!cached.matches("West"));
+        assert!(!cached.matches("\u{e000}pt:sWest"));
+
+        // Tagged non-legacy key keeps fast exact-set path without scanning fallback.
+        app.wb.pivots[0]
+            .options
+            .slicer_filters
+            .insert(0, vec!["\u{e000}pt:g42".to_string()]);
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        let cached_tagged = app
+            .cached_slicer_keep(pid, 77, 0, 0)
+            .expect("cached keep for tagged key");
+        assert!(!cached_tagged.has_ambiguous);
+        assert!(cached_tagged.matches("\u{e000}pt:g42"));
+        assert!(!cached_tagged.matches("\u{e000}pt:g43"));
     }
 }

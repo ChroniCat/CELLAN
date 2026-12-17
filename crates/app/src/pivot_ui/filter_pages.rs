@@ -14,6 +14,7 @@ pub(super) struct FilterPagesDialog {
 
 pub(super) struct BgFilterPagesDone {
     pub(super) doc_uid: u64,
+    pub(super) doc_gen: u64,
     pub(super) coord_epoch: u64,
     pub(super) pivot_id: u64,
     pub(super) source_id: u64,
@@ -385,6 +386,7 @@ impl SheetApp {
                 let focus = (self.sheet_idx, self.sel.0, self.sel.1);
                 if offload_bg {
                     let doc_uid = self.doc_uid;
+                    let doc_gen = self.doc_gen;
                     let coord_epoch = self.wb.coord_epoch();
                     let styles_len_before = self.wb.styles.len();
                     let ds = self.wb.date_system;
@@ -412,6 +414,7 @@ impl SheetApp {
                         .map(|pages| (pages, styles_snap));
                         let _ = tx.send(BgFilterPagesDone {
                             doc_uid,
+                            doc_gen,
                             coord_epoch,
                             pivot_id: id,
                             source_id,
@@ -499,7 +502,8 @@ impl SheetApp {
                 if done.doc_uid != self.doc_uid {
                     return;
                 }
-                let still_valid = self.wb.coord_epoch() == done.coord_epoch
+                let still_valid = self.doc_gen == done.doc_gen
+                    && self.wb.coord_epoch() == done.coord_epoch
                     && self.wb.styles.len() == done.styles_len_before
                     && self.wb.pivots.iter().find(|p| p.id == done.pivot_id).is_some_and(|p| {
                         p.target_sheet == done.first

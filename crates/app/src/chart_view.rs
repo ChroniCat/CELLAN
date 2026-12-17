@@ -7327,6 +7327,12 @@ fn cheap_chart_meta_fp(chart: &Chart) -> u64 {
     h.finish()
 }
 
+pub(crate) fn invalidate_overlay_content_hash(uid: u64) {
+    OVERLAY_CONTENT_HASH_CACHE.with(|c| {
+        c.borrow_mut().remove(&uid);
+    });
+}
+
 fn cached_overlay_content_hash(chart: &Chart, cache_key: Option<(u64, u64, u64, u64)>) -> u64 {
     let Some(gen_key) = cache_key else {
         return chart.content_hash();

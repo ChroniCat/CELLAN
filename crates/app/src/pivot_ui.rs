@@ -576,6 +576,7 @@ struct DeferredFieldLayout {
 
 pub(crate) struct BgDrillDownDone {
     pub doc_uid: u64,
+    pub doc_gen: u64,
     pub coord_epoch: u64,
     pub source_id: u64,
     pub source_rev: u64,
@@ -2766,7 +2767,8 @@ impl SheetApp {
                 if done.doc_uid != self.doc_uid {
                     return;
                 }
-                let still_valid = self.wb.coord_epoch() == done.coord_epoch
+                let still_valid = self.doc_gen == done.doc_gen
+                    && self.wb.coord_epoch() == done.coord_epoch
                     && self.wb.styles.len() == done.styles_len_before
                     && self.wb.sheets.iter().any(|s| {
                         s.identity == done.source_id && s.cell_revision() == done.source_rev
@@ -2882,6 +2884,7 @@ impl SheetApp {
                 let source_rows = model.spec.source.2.saturating_sub(model.spec.source.0) as usize;
                 if source_rows > 8_000 {
                     let doc_uid = self.doc_uid;
+                    let doc_gen = self.doc_gen;
                     let coord_epoch = self.wb.coord_epoch();
                     let source_id = self.wb.sheets[src_idx].identity;
                     let source_rev = self.wb.sheets[src_idx].cell_revision();
@@ -2904,6 +2907,7 @@ impl SheetApp {
                         );
                         let _ = tx.send(BgDrillDownDone {
                             doc_uid,
+                            doc_gen,
                             coord_epoch,
                             source_id,
                             source_rev,

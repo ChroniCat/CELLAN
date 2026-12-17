@@ -6785,8 +6785,8 @@ pub fn compute_filter_pages_with_styles(
                                         rem &= rem - 1;
                                         let r_off = w * 64 + tz;
                                         if cs
-                                            .get_cell(r_off)
-                                            .is_some_and(|c| !matches!(c.value, Value::Empty))
+                                            .value_ref(r_off)
+                                            .is_some_and(|v| !matches!(v.as_ref(), Value::Empty))
                                         {
                                             any_mask[w] |= 1u64 << tz;
                                         }
@@ -8630,8 +8630,8 @@ fn compute_table_with_preagg(
                                         rem &= rem - 1;
                                         let r_off = w * 64 + tz;
                                         if cs
-                                            .get_cell(r_off)
-                                            .is_some_and(|c| !matches!(c.value, Value::Empty))
+                                            .value_ref(r_off)
+                                            .is_some_and(|v| !matches!(v.as_ref(), Value::Empty))
                                         {
                                             any_mask[w] |= 1u64 << tz;
                                         }
@@ -13003,11 +13003,7 @@ fn apply_rich_show_as(
                     for &c in &all_cols {
                         key_buf.1 = c;
                         if let Some(&true_p) = true_parent_row_totals.get(&key_buf) {
-                            if let Some(slot) = parent_row_tot.get_mut(&(key_buf.0.clone(), c)) {
-                                *slot = true_p;
-                            } else {
-                                parent_row_tot.insert((key_buf.0.clone(), c), true_p);
-                            }
+                            parent_row_tot.insert((key_buf.0.clone(), c), true_p);
                         } else if let Some(v) = num_at(r, c) {
                             *parent_row_tot.entry((key_buf.0.clone(), c)).or_insert(0.0) += v;
                         }
@@ -14525,8 +14521,8 @@ pub fn drill_down_row_indices(
                         rem &= rem - 1;
                         let r_off = w * 64 + tz;
                         if cs
-                            .get_cell(r_off)
-                            .is_some_and(|c| !matches!(c.value, Value::Empty))
+                            .value_ref(r_off)
+                            .is_some_and(|v| !matches!(v.as_ref(), Value::Empty))
                         {
                             any_mask[w] |= 1u64 << tz;
                         }

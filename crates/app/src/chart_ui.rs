@@ -3039,6 +3039,7 @@ impl SheetApp {
                 f(ch);
                 ch.content_dirty = true;
                 ch.sync_axis_compat();
+                crate::chart_view::invalidate_overlay_content_hash(ch.uid.raw());
                 self.wb
                     .preview_sheet_charts(self.sheet_idx, SharedList::from(next));
             }
@@ -3049,6 +3050,7 @@ impl SheetApp {
             f(ch);
             ch.content_dirty = true;
             ch.sync_axis_compat();
+            crate::chart_view::invalidate_overlay_content_hash(ch.uid.raw());
             sh.charts_dirty = true;
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);

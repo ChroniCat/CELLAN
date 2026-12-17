@@ -1103,6 +1103,16 @@ impl SheetApp {
                     if !dumping && self.interaction.chart_drag.is_none() && (hovered_object == Some((true,ci)) || self.interaction.selected_chart() == Some(ci)) {
                         let sh = &self.wb.sheets[self.sheet_idx];
                         let ch = &sh.charts[ci];
+                        let overlay_cache_key = if self.chart_studio.pending_undo.is_some() {
+                            None
+                        } else {
+                            Some((
+                                self.doc_gen,
+                                self.workspace.wb_epoch,
+                                sh.identity,
+                                sh.cell_revision(),
+                            ))
+                        };
                         let out = chart_view::paint_chart_interactive_overlay_for_surface_cached(
                             &p2,
                             rect,
@@ -1113,7 +1123,7 @@ impl SheetApp {
                             self.interaction.selected_chart() == Some(ci),
                             date_sys,
                             dark_canvas,
-                            Some((self.doc_gen, self.workspace.wb_epoch, sh.identity, sh.cell_revision())),
+                            overlay_cache_key,
                         );
                         if out.hovered {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1887,6 +1897,9 @@ impl SheetApp {
                             }
                             resp.ctx
                                 .data_mut(|data| data.insert_temp(drag_preview_id, preview));
+                            // Preview was updated after painting earlier in this frame; trigger one
+                            // immediate repaint so shapes never lag 1 frame behind when the cursor stops.
+                            resp.ctx.request_repaint();
                         }
                     }
                     self.interaction.tb_drag = Some(d);
