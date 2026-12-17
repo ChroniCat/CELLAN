@@ -9588,6 +9588,7 @@ mod tests {
         assert!(!AUTOSAVE.get());
 
         // 1. Panic unwind inside `with_autosave_budget` must restore both TLS and OS thread priority.
+        #[cfg(windows)]
         let mut inside_prio = None;
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             with_autosave_budget(|| {
