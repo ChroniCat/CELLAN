@@ -908,6 +908,7 @@ fn pivot_collab_legacy_host_without_pivot_sync_degrades_gracefully_and_tab_hygie
                 peers: vec![(1, "LegacyHost".into(), 1)],
                 protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                 min_protocol_gen: 1,
+                style_wire_version: 0,
                 delta_sync: false,
                 clock: 1,
                 batch_ops: true,

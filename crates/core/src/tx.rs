@@ -224,6 +224,7 @@ pub struct InsertCopiedAxisIntent {
     pub target: u32,
     pub count: u32,
     pub cells: Vec<StyledCellWrite>,
+    pub style_runs: Vec<(u32, u32, u32, u32, crate::style::CellStyle)>,
     pub merges: Vec<(u32, u32, u32, u32)>,
     pub axis_sizes: Vec<(u32, f32)>,
     pub axis_styles: Vec<(u32, crate::style::CellStyle)>,
@@ -266,6 +267,8 @@ pub enum TxIntent {
     },
     /// Collaborative or offline Excel Table (`ListObject`) design/lifecycle transaction.
     Table(TableIntent),
+    /// Pre-prepared offline [`TablePatch`] (avoids duplicate `TablePatch::prepare` + `Workbook::clone`).
+    TablePrepared(Arc<TablePatch>),
     /// Offline batched discontiguous row deletion (closed `(lo, hi)` intervals, 1-step undoable).
     DeleteRowIntervals {
         sheet: usize,
@@ -298,6 +301,9 @@ pub enum TxIntent {
         patch: Arc<SubtotalPatch>,
         forward: bool,
     },
+    /// Commit a locally prepared multi-sheet [`SheetTabPatch`] atomically in a single
+    /// transaction and 1-step Undo/Redo entry (offline batch sheet insert / duplicate / rename).
+    SheetTabPatchLocal(Arc<SheetTabPatch>),
 }
 
 impl From<SubtotalIntent> for TxIntent {
@@ -393,6 +399,10 @@ impl TxIntent {
         Self::Table(TableIntent::ApplyRoomPatch { patch, forward })
     }
 
+    pub fn from_prepared_table_patch(patch: TablePatch) -> Self {
+        Self::TablePrepared(Arc::new(patch))
+    }
+
     pub fn from_delete_row_intervals(sheet: usize, intervals: Vec<(u32, u32)>) -> Self {
         Self::DeleteRowIntervals { sheet, intervals }
     }
@@ -419,6 +429,10 @@ impl TxIntent {
 
     pub fn from_subtotal_patch(patch: Arc<SubtotalPatch>, forward: bool) -> Self {
         Self::ApplySubtotalPatch { patch, forward }
+    }
+
+    pub fn from_local_sheet_tab_patch(patch: Arc<SheetTabPatch>) -> Self {
+        Self::SheetTabPatchLocal(patch)
     }
 
     /// Default Chinese user-facing undo/revision label for this transaction.
@@ -493,6 +507,7 @@ impl TxIntent {
             Self::DataTable { .. } => "模拟运算表".into(),
             Self::CanvasObjects { patch, .. } => patch.label().into(),
             Self::Table(table) => table.default_label(),
+            Self::TablePrepared(patch) => patch.label().into(),
             Self::DeleteRowIntervals { .. } => "批量删除行".into(),
             Self::DeleteColIntervals { .. } => "批量删除列".into(),
             Self::ApplyDeleteRowIntervalsPatch { patch } => patch.label().into(),
@@ -500,6 +515,7 @@ impl TxIntent {
             Self::CommittedRoomAxisStructural { patch, .. } => patch.label().into(),
             Self::Subtotal(intent) => intent.default_label().into(),
             Self::ApplySubtotalPatch { patch, .. } => patch.label().into(),
+            Self::SheetTabPatchLocal(patch) => patch.label().into(),
         }
     }
 }
@@ -998,6 +1014,7 @@ impl TxPatch {
             TxIntent::SheetTab(tab) => SheetTabPatch::prepare_intent(wb, tab).map(Self::SheetTab),
             TxIntent::CanvasObjects { patch, .. } => Some(Self::CanvasObjects((**patch).clone())),
             TxIntent::Table(table) => TablePatch::prepare(wb, table).ok().map(Self::Table),
+            TxIntent::TablePrepared(patch) => Some(Self::Table((**patch).clone())),
             TxIntent::DeleteRowIntervals { sheet, intervals } => {
                 DeleteRowIntervalsPatch::prepare(wb, *sheet, intervals.clone(), None)
                     .ok()
@@ -1014,6 +1031,7 @@ impl TxPatch {
                 .ok()
                 .map(Self::Subtotal),
             TxIntent::ApplySubtotalPatch { patch, .. } => Some(Self::Subtotal((**patch).clone())),
+            TxIntent::SheetTabPatchLocal(patch) => Some(Self::SheetTab((**patch).clone())),
             TxIntent::CellBatch(_)
             | TxIntent::CellBatchStripRich(_)
             | TxIntent::StructuralWithCells { .. }
@@ -2997,6 +3015,12 @@ impl WorkbookTx {
             TxIntent::Table(intent) => TablePatch::prepare(wb, intent)
                 .map(|_| ())
                 .map_err(TxError::from),
+            TxIntent::TablePrepared(patch) => {
+                if !patch.can_install(wb) {
+                    return Err(TxError::CollabRejected);
+                }
+                Ok(())
+            }
             TxIntent::DeleteRowIntervals { sheet, intervals } => {
                 let Some(sh) = wb.sheets.get(*sheet) else {
                     return Err(TxError::InvalidSheet);
@@ -3124,6 +3148,12 @@ impl WorkbookTx {
             TxIntent::Subtotal(intent) => Self::preflight_subtotal_intent(wb, intent),
             TxIntent::ApplySubtotalPatch { patch, .. } => {
                 if !patch.can_install(wb) {
+                    return Err(TxError::CollabRejected);
+                }
+                Ok(())
+            }
+            TxIntent::SheetTabPatchLocal(patch) => {
+                if !patch.matches(wb, true) {
                     return Err(TxError::CollabRejected);
                 }
                 Ok(())
@@ -3300,6 +3330,9 @@ impl WorkbookTx {
                 Self::execute_canvas_objects(wb, patch, forward, label, focus)
             }
             TxIntent::Table(table) => Self::execute_table(wb, table, label, focus),
+            TxIntent::TablePrepared(patch) => {
+                Self::execute_prepared_table_patch(wb, patch, label, focus)
+            }
             TxIntent::DeleteRowIntervals { sheet, intervals } => {
                 Self::execute_delete_row_intervals(wb, sheet, intervals, label, focus)
             }
@@ -3326,6 +3359,9 @@ impl WorkbookTx {
             }
             TxIntent::ApplySubtotalPatch { patch, forward } => {
                 Self::execute_subtotal_patch(wb, patch, forward, label, focus)
+            }
+            TxIntent::SheetTabPatchLocal(patch) => {
+                Self::execute_local_sheet_tab_patch(wb, patch, label, focus)
             }
         }
     }
@@ -3509,6 +3545,74 @@ impl WorkbookTx {
         })
     }
 
+    fn execute_local_sheet_tab_patch(
+        wb: &mut Workbook,
+        patch: Arc<SheetTabPatch>,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        let active_id = wb.sheets.get(focus.0).map(|s| s.identity);
+        if !patch.apply_committed(wb, true) {
+            return Err(TxError::CollabRejected);
+        }
+        wb.dirty = true;
+        let new_focus = if let Some(id) = active_id
+            && let Some(pos) = wb.sheets.iter().position(|s| s.identity == id)
+        {
+            if wb.sheets[pos].is_hidden() {
+                wb.sheets
+                    .iter()
+                    .enumerate()
+                    .position(|(_, s)| !s.is_hidden())
+                    .map(|next| (next, 0, 0))
+            } else if pos != focus.0 {
+                Some((pos, focus.1, focus.2))
+            } else {
+                None
+            }
+        } else {
+            let fallback = focus.0.min(wb.sheets.len().saturating_sub(1));
+            Some((fallback, 0, 0))
+        };
+        let topology = patch.changes_sheet_topology();
+        let touched_sheets: Vec<usize> = (0..wb.sheets.len()).collect();
+        let sheet_ids: Vec<(usize, u64)> = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.identity))
+            .collect();
+        Ok(TxCommit {
+            label,
+            focus,
+            delta: TxDelta::RoomPatch {
+                transaction: 0,
+                patch: Arc::new(TxPatch::SheetTab((*patch).clone())),
+                sheet_ids,
+                ownership_conflict: false,
+            },
+            changes: TxChangeSet::default(),
+            collab_sync: TxCollabSync::default(),
+            effects: TxEffects {
+                recalc: if topology {
+                    RecalcScope::Full
+                } else {
+                    RecalcScope::None
+                },
+                invalidate_deps: topology,
+                invalidate_render_caches: true,
+                coord_changed: topology,
+                structural: true,
+                detached_sources: false,
+                revision_deltas: Default::default(),
+                touched_sheets,
+                new_focus,
+            },
+            delivery: TxDeliveryState::LocalCommitted,
+            by_site: 0,
+        })
+    }
+
     fn execute_subtotal_patch(
         wb: &mut Workbook,
         patch: Arc<SubtotalPatch>,
@@ -3600,49 +3704,55 @@ impl WorkbookTx {
             }
             local_intent => {
                 let patch = TablePatch::prepare(wb, &local_intent).map_err(TxError::from)?;
-                let touched_sheets = patch.referenced_sheets();
-                let sheet_ids: Vec<(usize, u64)> = touched_sheets
-                    .iter()
-                    .filter_map(|&i| wb.sheets.get(i).map(|s| (i, s.identity)))
-                    .collect();
-                let deltas = patch
-                    .apply_committed_with_deltas(wb, true, true)
-                    .ok_or(TxError::CollabRejected)?;
-                let needs_recalc = patch.needs_recalc();
-                let (data, styles, ..) = classify_cell_deltas(&deltas, &[]);
-                Ok(TxCommit {
-                    label,
-                    focus,
-                    delta: TxDelta::Table {
-                        patch: Arc::new(patch),
-                        sheet_ids,
-                    },
-                    changes: TxChangeSet {
-                        data,
-                        styles,
-                        meta: TxMetaChanges::default(),
-                    },
-                    collab_sync: TxCollabSync::default(),
-                    effects: TxEffects {
-                        recalc: if needs_recalc {
-                            RecalcScope::Full
-                        } else {
-                            RecalcScope::None
-                        },
-                        invalidate_deps: needs_recalc,
-                        invalidate_render_caches: true,
-                        coord_changed: false,
-                        structural: false,
-                        detached_sources: false,
-                        revision_deltas: Arc::new(deltas),
-                        touched_sheets,
-                        new_focus: None,
-                    },
-                    delivery: TxDeliveryState::LocalCommitted,
-                    by_site: 0,
-                })
+                Self::execute_prepared_table_patch(wb, Arc::new(patch), label, focus)
             }
         }
+    }
+
+    fn execute_prepared_table_patch(
+        wb: &mut Workbook,
+        patch: Arc<TablePatch>,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        let touched_sheets = patch.referenced_sheets();
+        let sheet_ids: Vec<(usize, u64)> = touched_sheets
+            .iter()
+            .filter_map(|&i| wb.sheets.get(i).map(|s| (i, s.identity)))
+            .collect();
+        let deltas = patch
+            .apply_committed_with_deltas(wb, true, true)
+            .ok_or(TxError::CollabRejected)?;
+        let needs_recalc = patch.needs_recalc();
+        let (data, styles, ..) = classify_cell_deltas(&deltas, &[]);
+        Ok(TxCommit {
+            label,
+            focus,
+            delta: TxDelta::Table { patch, sheet_ids },
+            changes: TxChangeSet {
+                data,
+                styles,
+                meta: TxMetaChanges::default(),
+            },
+            collab_sync: TxCollabSync::default(),
+            effects: TxEffects {
+                recalc: if needs_recalc {
+                    RecalcScope::Full
+                } else {
+                    RecalcScope::None
+                },
+                invalidate_deps: needs_recalc,
+                invalidate_render_caches: true,
+                coord_changed: false,
+                structural: false,
+                detached_sources: false,
+                revision_deltas: Arc::new(deltas),
+                touched_sheets,
+                new_focus: None,
+            },
+            delivery: TxDeliveryState::LocalCommitted,
+            by_site: 0,
+        })
     }
 
     fn execute_delete_row_intervals(
@@ -3754,6 +3864,7 @@ impl WorkbookTx {
             target,
             count,
             cells,
+            style_runs,
             merges,
             axis_sizes,
             axis_styles,
@@ -3781,6 +3892,10 @@ impl WorkbookTx {
             .into_iter()
             .map(|(idx, st)| (idx, wb.styles.intern(st)))
             .collect();
+        let interned_style_runs: Vec<(u32, u32, u32, u32, u16)> = style_runs
+            .into_iter()
+            .map(|(r1, c1, r2, c2, st)| (r1, c1, r2, c2, wb.styles.intern(st)))
+            .collect();
         let interned_cells: Vec<(u32, u32, Option<Cell>, Option<u16>)> = cells
             .into_iter()
             .map(|w| {
@@ -3798,6 +3913,11 @@ impl WorkbookTx {
                         sh.row_styles.insert(idx, sid);
                     }
                     sh.styles_dirty = true;
+                }
+            }
+            for (r1, c1, r2, c2, sid) in interned_style_runs {
+                if sid != 0 {
+                    sh.set_style_rect(r1, c1, r2, c2, sid);
                 }
             }
             for (r, c, cell_opt, sid_opt) in interned_cells {
@@ -6623,6 +6743,7 @@ mod tests {
             merges: vec![(0, 1, 0, 2)],
             axis_sizes: vec![(0, 36.0)],
             axis_styles: Vec::new(),
+            style_runs: Vec::new(),
             clear_source: Some((0, vec![0])),
         });
         let commit = WorkbookTx::execute(&mut wb, copy_intent, (1, 0, 0)).expect("insert copied axis");

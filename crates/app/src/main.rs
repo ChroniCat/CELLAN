@@ -5987,8 +5987,14 @@ impl SheetApp {
         };
         let needs_styles = matches!(dlg.sort_mode, 4 | 5);
         let styles_arc = needs_styles.then(|| std::sync::Arc::new(self.wb.styles.clone()));
-        let cf_book = (matches!(dlg.sort_mode,4..=6) && !self.wb.sheet(self.sheet_idx).cf.blocks.is_empty())
-            .then(||std::sync::Arc::new(self.wb.clone()));
+        let cf_book = (matches!(dlg.sort_mode, 4..=6) && !self.wb.sheet(self.sheet_idx).cf.blocks.is_empty())
+            .then(|| {
+                let mut snap = self.wb.clone_for_calc();
+                if let Some(sh) = snap.sheets.get_mut(self.sheet_idx) {
+                    sh.cf = self.wb.sheet(self.sheet_idx).cf.clone();
+                }
+                std::sync::Arc::new(snap)
+            });
         if dlg.sort_by_row {
             let row = self.sel.0.clamp(r1, r2);
             let asc = dlg.keys.first().map(|(_, a, _)| *a).unwrap_or(true);
@@ -6695,44 +6701,29 @@ impl SheetApp {
         }
         let tr = crate::i18n::pick;
         let en = crate::i18n::is_en();
-        let sheets: Vec<data_dialogs_ui::CfManagerSheetSummary> = self
-            .wb
-            .sheets
-            .iter()
-            .enumerate()
-            .map(|(index, s)| data_dialogs_ui::CfManagerSheetSummary {
-                index,
-                name: s.name.clone(),
-                rule_count: data_dialogs_ui::cf_united_rule_groups(
-                    &s.cf.blocks,
-                    &s.cf.dxfs,
-                    &s.name,
-                )
-                .len(),
-                hidden: s.hidden,
-            })
-            .collect();
         let sel_rects = self.sel_rects();
-        let sh = self.wb.sheet(self.sheet_idx);
-        let sheet_name = sh.name.clone();
-        let blocks = sh.cf.blocks.clone();
-        let dxfs = sh.cf.dxfs.clone();
-        let unknown_ext = sh.cf.unknown_ext;
-        let dxf_unsupported = sh.cf.dxf_unsupported;
+        let sheet_idx = self.sheet_idx;
+        let doc_uid = self.doc_uid;
+        let wb_epoch = self.workspace.wb_epoch;
+        let doc_gen = self.doc_gen;
+        let sh = self.wb.sheet(sheet_idx);
         let sh_id = sh.identity;
         let actions = data_dialogs_ui::show_cf_manager(
             ctx,
             &mut data_dialogs_ui::CfManagerCtx {
                 open: &mut self.dialogs.cell_sheet.cf_mgr,
+                doc_uid,
+                wb_epoch,
+                doc_gen,
                 sheet_id: sh_id,
-                sheet_idx: self.sheet_idx,
-                sheet_name: &sheet_name,
-                sheets: &sheets,
+                sheet_idx,
+                sheet_name: &sh.name,
+                all_sheets: &self.wb.sheets,
                 sel_rects: &sel_rects,
-                blocks: &blocks,
-                dxfs: &dxfs,
-                unknown_ext,
-                dxf_unsupported,
+                blocks: &sh.cf.blocks,
+                dxfs: &sh.cf.dxfs,
+                unknown_ext: sh.cf.unknown_ext,
+                dxf_unsupported: sh.cf.dxf_unsupported,
             },
         );
         for action in actions {
@@ -6750,7 +6741,7 @@ impl SheetApp {
                 }
                 data_dialogs_ui::CfManagerAction::DuplicateRule { members } => {
                     let mut created = None;
-                    let sh_name = sheet_name.clone();
+                    let sh_name = self.wb.sheet(self.sheet_idx).name.clone();
                     if self.mutate_cf(
                         tr("复制条件格式规则", "Duplicate Conditional Formatting Rule"),
                         |cf| {
@@ -6804,7 +6795,7 @@ impl SheetApp {
                         .into();
                     } else {
                         let mut next_sel = None;
-                        let sh_name = sheet_name.clone();
+                        let sh_name = self.wb.sheet(self.sheet_idx).name.clone();
                         if self.mutate_cf(
                             tr("修改条件格式区域", "Update Conditional Formatting Range"),
                             |cf| {
@@ -14038,11 +14029,40 @@ impl SheetApp {
         structural_ops::toggle_detail(self, hide);
     }
 
+    /// 按工作表状态与版本缓存就地高级筛选判定，避免右键菜单/UI 悬停每帧重算全表 `filtered_rows()`。
+    pub(crate) fn has_in_place_advanced_filter_cached(&self) -> bool {
+        use std::hash::{Hash, Hasher};
+        let sh = self.wb.sheet(self.sheet_idx);
+        if sh.ordinary_filter().is_some() || sh.hidden_rows.is_empty() {
+            return false;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        sh.identity.hash(&mut h);
+        self.doc_uid.hash(&mut h);
+        self.workspace.wb_epoch.hash(&mut h);
+        self.doc_gen.hash(&mut h);
+        sh.hidden_rows.revision().hash(&mut h);
+        sh.cell_revision().hash(&mut h);
+        sh.display_style_revision().hash(&mut h);
+        sh.tables.len().hash(&mut h);
+        sh.filter.is_some().hash(&mut h);
+        sh.filter_dirty.hash(&mut h);
+        (self.wb.date_system as u8).hash(&mut h);
+        let key = h.finish();
+        if let Some((prev, val)) = self.caches.cf_inputs.extra_selection_preds.borrow().has_adv_filter
+            && prev == key
+        {
+            return val;
+        }
+        let val = self.wb.has_in_place_advanced_filter(self.sheet_idx);
+        self.caches.cf_inputs.extra_selection_preds.borrow_mut().has_adv_filter = Some((key, val));
+        val
+    }
+
     /// 动态计算单元格右键菜单各行灰态（委托至 `ctx_menu_ops::build_cell_ctx_menu_rows`）
     pub(crate) fn cell_ctx_menu_rows(&self) -> Vec<CtxRow> {
         let current = self.selected_filter();
-        let has_adv_filter =
-            current.is_none() && self.wb.has_in_place_advanced_filter(self.sheet_idx);
+        let has_adv_filter = current.is_none() && self.has_in_place_advanced_filter_cached();
         let blocked = self.is_edit_blocked();
         let is_native_pivot = self.pivot_at_sel().is_some();
         let input = ctx_menu_ops::CellCtxMenuInput {
@@ -16963,10 +16983,68 @@ pub(crate) const FONT_LATIN_BOLD: &[u8] =
 const FONT_MONO_BOLD: &[u8] =
     include_bytes!("../../../assets/fonts/subset/JetBrainsMono-Bold.subset.ttf");
 
-/// UI-19：序列下拉的大小写不敏感子串过滤（空白查询返回全部）。
+/// 零分配 ASCII 快路径大小写不敏感子串匹配（非 ASCII 文本按需回退 Unicode `to_lowercase`）。
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - n;
+    let mut i = 0usize;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + n].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// UI-19：序列下拉的大小写不敏感子串过滤（空白查询返回全部；ASCII 走零分配快路径并保持 Unicode 语义一致）。
 fn dv_matching_indices(items: &[String], query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return (0..items.len()).collect();
+    }
+    if query.is_ascii() {
+        let q_lower = query.to_ascii_lowercase();
+        let q_bytes = q_lower.as_bytes();
+        return items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                if contains_ascii_ci(item.as_bytes(), q_bytes) {
+                    return Some(i);
+                }
+                if item.is_ascii() {
+                    return None;
+                }
+                // 仅当含可能小写化为 ASCII 的非 CJK 非 ASCII 字符（如 İ/K）时才回退 Unicode `to_lowercase`
+                let needs_unicode = item
+                    .chars()
+                    .any(|c| !c.is_ascii() && !('\u{3400}'..='\u{9FFF}').contains(&c));
+                (needs_unicode && item.to_lowercase().contains(&q_lower)).then_some(i)
+            })
+            .collect();
+    }
     let q = query.to_lowercase();
-    items.iter().enumerate().filter_map(|(i, item)| item.to_lowercase().contains(&q).then_some(i)).collect()
+    let q_is_ascii = q.is_ascii();
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| {
+            if !q_is_ascii && item.is_ascii() {
+                return None;
+            }
+            item.to_lowercase().contains(&q).then_some(i)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -16976,6 +17054,32 @@ fn filter_dv_items(items: &[String], query: &str) -> Vec<String> {
         return items.to_vec();
     }
     dv_matching_indices(items, &q).into_iter().map(|index| items[index].clone()).collect()
+}
+
+#[cfg(test)]
+mod dv_matching_fast_tests {
+    use super::dv_matching_indices;
+
+    #[test]
+    fn dv_matching_indices_ascii_fast_path_matches_unicode_reference() {
+        let items: Vec<String> = vec![
+            "Alpha".into(),
+            "beta_ITEM".into(),
+            "财务部门ABC".into(),
+            "İstanbul".into(),
+            "Ωmega".into(),
+            "plain".into(),
+        ];
+        for q in ["", "a", "ABC", "item", "财务", "ω", "i"] {
+            let ql = q.to_lowercase();
+            let expected: Vec<usize> = items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.to_lowercase().contains(&ql).then_some(i))
+                .collect();
+            assert_eq!(dv_matching_indices(&items, q), expected, "query={q:?}");
+        }
+    }
 }
 
 /// 自定义 family 名（和 `sheetcore::style::FontClass::key()` 一一对应）

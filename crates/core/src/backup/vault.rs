@@ -3361,6 +3361,8 @@ impl Vault {
 
     /// Load a snapshot into a compact display-formatted grid preview.
     /// Uses `sheetcore::style::format_cell_display` (never bare `Value::display()`).
+    /// For OOXML (`.xlsx`/`.xlsm`), streams only the first `max_rows` rows of each sheet
+    /// instead of loading a 300 MB workbook into RAM.
     pub fn preview_snapshot(
         &self,
         doc_id: &str,
@@ -3371,6 +3373,14 @@ impl Vault {
     ) -> Result<SnapshotPreview, VaultError> {
         let materialized = self.materialize_to_temp(doc_id, snap_id)?;
         let path = materialized.path();
+
+        if let Some(sheets) = preview_ooxml_file(path, password, max_rows, max_cols)? {
+            return Ok(SnapshotPreview {
+                doc_id: doc_id.to_owned(),
+                snap_id: snap_id.to_owned(),
+                sheets,
+            });
+        }
 
         let book = if crate::crypto::needs_password(path) {
             let Some(pw) = password else {
@@ -3554,6 +3564,249 @@ impl Vault {
             missing_chunks,
             corrupted_chunks,
             detail: first_detail,
+        })
+    }
+
+    /// Deduplicated full-vault verification + mark-and-sweep GC + catalog rebuild in one pass:
+    /// verifies every unique referenced `.chk` chunk ONCE in parallel via `crate::formula::pool`
+    /// instead of re-decrypting shared chunks `O(Snapshots * Chunks)` times sequentially.
+    pub fn verify_all_dedup(&self) -> Result<VerifyAllDedupReport, VaultError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        let _gc = self.gc_lock_exclusive()?;
+
+        let mut removed_temp_files = 0usize;
+        let mut docs: BTreeMap<String, DocCatalogEntry> = BTreeMap::new();
+        let mut snap_chunks: Vec<Vec<String>> = Vec::new();
+        let mut live_chunks: HashSet<String> = HashSet::new();
+        let mut checked_snapshots = 0usize;
+        let mut corrupted_snapshots = 0usize;
+
+        let snaps_root = self.root.join("snapshots");
+        if let Ok(doc_dirs) = fs::read_dir(&snaps_root) {
+            for doc_entry in doc_dirs.flatten() {
+                if !doc_entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let Some(doc_id) = doc_entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if validate_doc_id(&doc_id).is_err() {
+                    continue;
+                }
+                let mut metas: Vec<SnapshotMeta> = Vec::new();
+                if let Ok(files) = fs::read_dir(doc_entry.path()) {
+                    for f in files.flatten() {
+                        let p = f.path();
+                        let fname = f.file_name().to_string_lossy().into_owned();
+                        if fname.starts_with(".snap.tmp-")
+                            || fname.starts_with(DOC_META_INDEX_TMP_PREFIX)
+                            || fname.ends_with(".tmp")
+                        {
+                            if fs::remove_file(&p).is_ok() {
+                                removed_temp_files += 1;
+                            }
+                            continue;
+                        }
+                        if !p.extension().is_some_and(|e| e == "snap") {
+                            continue;
+                        }
+                        checked_snapshots += 1;
+                        match read_manifest(&p) {
+                            Ok(manifest) => {
+                                let mut chunks = Vec::new();
+                                manifest.payload.for_each_chunk(|id| {
+                                    let owned = id.to_owned();
+                                    live_chunks.insert(owned.clone());
+                                    chunks.push(owned);
+                                });
+                                metas.push(manifest.meta);
+                                snap_chunks.push(chunks);
+                            }
+                            Err(_) => {
+                                corrupted_snapshots += 1;
+                            }
+                        }
+                    }
+                }
+                if let Some(summary) = summarize_doc(&metas) {
+                    docs.insert(doc_id, summary);
+                }
+            }
+        }
+
+        // Clean orphan catalog/key temps in root.
+        if let Ok(root_files) = fs::read_dir(&self.root) {
+            for f in root_files.flatten() {
+                let fname = f.file_name().to_string_lossy().into_owned();
+                if (fname.starts_with(".catalog.json.tmp-") || fname.starts_with(".vault.key.tmp-"))
+                    && fs::remove_file(f.path()).is_ok()
+                {
+                    removed_temp_files += 1;
+                }
+            }
+        }
+
+        // Verify each unique referenced chunk ONCE in parallel.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ChunkVerdict {
+            Ok,
+            Missing,
+            Corrupted,
+        }
+        let unique_list: Vec<String> = live_chunks.iter().cloned().collect();
+        let unique_chunks_verified = unique_list.len();
+        let verdicts_vec: Vec<ChunkVerdict> = if unique_list.len() >= 2 {
+            let slots: Vec<Mutex<ChunkVerdict>> = (0..unique_list.len())
+                .map(|_| Mutex::new(ChunkVerdict::Ok))
+                .collect();
+            let next = AtomicUsize::new(0);
+            let workers = crate::formula::pool::max_workers()
+                .min(8)
+                .min(unique_list.len())
+                .max(1);
+            crate::formula::pool::run_parallel(workers, |_| loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= unique_list.len() {
+                    break;
+                }
+                let id = &unique_list[idx];
+                let v = match self.object_path(id) {
+                    Ok(p) if !p.is_file() => ChunkVerdict::Missing,
+                    Ok(_) => match self.read_chunk(id) {
+                        Ok(_) => ChunkVerdict::Ok,
+                        Err(_) => ChunkVerdict::Corrupted,
+                    },
+                    Err(_) => ChunkVerdict::Corrupted,
+                };
+                *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = v;
+            });
+            slots
+                .into_iter()
+                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .collect()
+        } else {
+            unique_list
+                .iter()
+                .map(|id| match self.object_path(id) {
+                    Ok(p) if !p.is_file() => ChunkVerdict::Missing,
+                    Ok(_) => match self.read_chunk(id) {
+                        Ok(_) => ChunkVerdict::Ok,
+                        Err(_) => ChunkVerdict::Corrupted,
+                    },
+                    Err(_) => ChunkVerdict::Corrupted,
+                })
+                .collect()
+        };
+
+        let mut missing_chunks = 0usize;
+        let mut corrupted_chunks = 0usize;
+        let mut bad_chunks: HashSet<&str> = HashSet::new();
+        for (id, verdict) in unique_list.iter().zip(verdicts_vec.iter().copied()) {
+            match verdict {
+                ChunkVerdict::Ok => {}
+                ChunkVerdict::Missing => {
+                    missing_chunks += 1;
+                    bad_chunks.insert(id.as_str());
+                }
+                ChunkVerdict::Corrupted => {
+                    corrupted_chunks += 1;
+                    bad_chunks.insert(id.as_str());
+                }
+            }
+        }
+        if !bad_chunks.is_empty() {
+            for chunks in &snap_chunks {
+                if chunks.iter().any(|id| bad_chunks.contains(id.as_str())) {
+                    corrupted_snapshots += 1;
+                }
+            }
+        }
+
+        // Sweep unreferenced `.chk` files & orphan `.tmp` files in the same pass while tallying
+        // live object counts and disk bytes for the rebuilt catalog.
+        let mut removed_chunks = 0usize;
+        let mut freed_bytes = 0u64;
+        let mut live_bytes = 0u64;
+        let mut live_present = 0usize;
+        let objects = self.root.join("objects");
+        if let Ok(buckets) = fs::read_dir(&objects) {
+            for bucket in buckets.flatten() {
+                if !bucket.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let Ok(files) = fs::read_dir(bucket.path()) else {
+                    continue;
+                };
+                for f in files.flatten() {
+                    let p = f.path();
+                    let fname = f.file_name().to_string_lossy().into_owned();
+                    if fname.starts_with(".chk.tmp-") || fname.ends_with(".tmp") {
+                        if fs::remove_file(&p).is_ok() {
+                            removed_temp_files += 1;
+                        }
+                        continue;
+                    }
+                    if p.extension().is_some_and(|e| e == "chk")
+                        && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                    {
+                        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                        if live_chunks.contains(stem) {
+                            live_present += 1;
+                            live_bytes = live_bytes.saturating_add(len);
+                        } else if fs::remove_file(&p).is_ok() {
+                            removed_chunks += 1;
+                            freed_bytes = freed_bytes.saturating_add(len);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut snapshot_count = 0usize;
+        let mut pinned_count = 0usize;
+        let mut total_logical_bytes = 0u64;
+        for doc in docs.values() {
+            snapshot_count += doc.snapshot_count;
+            pinned_count += doc.pinned_count;
+            total_logical_bytes = total_logical_bytes.saturating_add(doc.total_logical_bytes);
+        }
+        let stats = VaultStats {
+            doc_count: docs.len(),
+            snapshot_count,
+            pinned_count,
+            total_logical_bytes,
+            total_stored_bytes: live_bytes,
+            dedup_saved_bytes: total_logical_bytes.saturating_sub(live_bytes),
+            object_count: live_present,
+            pinned_exceeds_quota: false,
+        };
+        let catalog = VaultCatalog {
+            version: CATALOG_VERSION,
+            updated_unix_ms: now_unix_ms(),
+            docs,
+            stats: stats.clone(),
+        };
+        {
+            let _cat = self.catalog_lock()?;
+            save_catalog(&self.root, &catalog)?;
+        }
+
+        Ok(VerifyAllDedupReport {
+            stats,
+            checked_snapshots,
+            corrupted_snapshots,
+            unique_chunks_verified,
+            missing_chunks,
+            corrupted_chunks,
+            gc: GcReport {
+                removed_chunks,
+                freed_bytes,
+                removed_temp_files,
+                live_chunks: live_present,
+                live_bytes,
+            },
         })
     }
 
@@ -4025,6 +4278,526 @@ impl Vault {
             live_bytes,
         })
     }
+}
+
+/// Summary returned by [`Vault::verify_all_dedup`].
+#[derive(Debug, Clone)]
+pub struct VerifyAllDedupReport {
+    pub stats: VaultStats,
+    pub checked_snapshots: usize,
+    pub corrupted_snapshots: usize,
+    pub unique_chunks_verified: usize,
+    pub missing_chunks: usize,
+    pub corrupted_chunks: usize,
+    pub gc: GcReport,
+}
+
+/// Fast streaming OOXML preview: reads ONLY the first `max_rows` occupied rows of each
+/// worksheet via `quick_xml` and resolves only the referenced shared strings, avoiding
+/// loading a 300 MB workbook into RAM for a 6x5 preview grid.
+/// Returns `Ok(None)` for non-OOXML formats (`.xls`, `.xlsb`, `.ods`, `.csv`, etc.)
+/// so callers fall back cleanly to `crate::xlsx::load`.
+pub fn preview_ooxml_file(
+    path: &Path,
+    password: Option<&str>,
+    max_rows: usize,
+    max_cols: usize,
+) -> Result<Option<Vec<SheetPreviewData>>, VaultError> {
+    if crate::crypto::needs_password(path) {
+        let Some(pw) = password.filter(|p| !p.is_empty()) else {
+            return Err(VaultError::NeedsPassword);
+        };
+        let plain = match crate::crypto::decrypt(path, pw) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("打开密码不正确") || msg.contains("密码不正确") {
+                    return Err(VaultError::WrongPassword);
+                }
+                return Err(VaultError::Other(msg));
+            }
+        };
+        if !plain.starts_with(b"PK") {
+            return Ok(None);
+        }
+        let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(plain)) else {
+            return Ok(None);
+        };
+        return preview_ooxml_zip(&mut zip, max_rows, max_cols);
+    }
+
+    let mut head = [0u8; 2];
+    {
+        let mut f = fs::File::open(path)?;
+        if f.read(&mut head)? < 2 || &head != b"PK" {
+            return Ok(None);
+        }
+    }
+    let file = fs::File::open(path)?;
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, file)) else {
+        return Ok(None);
+    };
+    preview_ooxml_zip(&mut zip, max_rows, max_cols)
+}
+
+fn preview_ooxml_zip<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    max_rows: usize,
+    max_cols: usize,
+) -> Result<Option<Vec<SheetPreviewData>>, VaultError> {
+    if zip.index_for_name("xl/workbook.bin").is_some()
+        || zip.index_for_name("xl/workbook.xml").is_none()
+    {
+        return Ok(None);
+    }
+    let Ok(wb_xml) = crate::xlsx::read_zip_text(zip, "xl/workbook.xml") else {
+        return Ok(None);
+    };
+    let rels_xml = crate::xlsx::read_zip_text(zip, "xl/_rels/workbook.xml.rels").ok();
+    let targets = crate::patch::sheet_targets_xml(Some(&wb_xml), rels_xml.as_deref());
+    let Ok(wb_doc) = roxmltree::Document::parse(&wb_xml) else {
+        return Ok(None);
+    };
+    let sheet_names: Vec<String> = wb_doc
+        .descendants()
+        .filter(|n| n.has_tag_name("sheet"))
+        .filter_map(|n| n.attribute("name").map(str::to_owned))
+        .collect();
+    if sheet_names.is_empty() {
+        return Ok(None);
+    }
+    let date_system = if crate::patch::date1904_xml(&wb_xml) {
+        crate::model::DateSystem::D1904
+    } else {
+        crate::model::DateSystem::D1900
+    };
+
+    // Parse xf -> numFmt code map from `xl/styles.xml` so dates/numbers format identically
+    // through `format_cell_display`.
+    let xf_formats: Vec<String> = if zip.index_for_name("xl/styles.xml").is_some() {
+        if let Ok(styles_xml) = crate::xlsx::read_zip_text(zip, "xl/styles.xml") {
+            parse_preview_xf_formats(&styles_xml)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let row_cap = max_rows.clamp(1, 200) as u32;
+    let col_cap = max_cols.clamp(1, 64) as u32;
+
+    enum RawVal {
+        Num(f64),
+        Sst(usize),
+        Text(String),
+        Bool(bool),
+        Err(String),
+    }
+
+    struct RawSheet {
+        name: String,
+        cells: Vec<(u32, u32, Option<u32>, RawVal)>,
+    }
+
+    let mut raw_sheets: Vec<RawSheet> = Vec::with_capacity(sheet_names.len());
+    let mut needed_sst: HashSet<usize> = HashSet::new();
+
+    for name in sheet_names {
+        let mut cells = Vec::new();
+        if let Some(part) = targets.get(&name)
+            && let Ok(entry) = zip.by_name(part)
+        {
+            let mut reader =
+                quick_xml::Reader::from_reader(std::io::BufReader::with_capacity(64 * 1024, entry));
+            let mut buf = Vec::with_capacity(4096);
+            let mut in_sheet_data = false;
+            let mut first_row: Option<u32> = None;
+            let mut cur_row: u32 = 0;
+            let mut cur_col: u32 = 0;
+            let mut in_cell = false;
+            let mut cell_r: u32 = 0;
+            let mut cell_c: u32 = 0;
+            let mut cell_xf: Option<u32> = None;
+            let mut cell_ty: u8 = 0; // 0=n, 1=s, 2=b, 3=e, 4=str, 5=inlineStr
+            let mut in_v = false;
+            let mut in_is = false;
+            let mut in_is_t = false;
+            let mut in_rph = false;
+            let mut text_buf = String::new();
+
+            loop {
+                buf.clear();
+                match reader.read_event_into(&mut buf) {
+                    Ok(quick_xml::events::Event::Start(ref e)) => {
+                        let ln = e.local_name();
+                        match ln.as_ref() {
+                            "sheetData" => in_sheet_data = true,
+                            "row" if in_sheet_data => {
+                                let mut parsed_r = None;
+                                for a in e.attributes().flatten() {
+                                    if a.key.as_ref() == "r"
+                                        && let Ok(v) = a.value.as_ref().parse::<u32>()
+                                        && v > 0
+                                    {
+                                        parsed_r = Some(v - 1);
+                                    }
+                                }
+                                cur_row = parsed_r.unwrap_or(cur_row);
+                                cur_col = 0;
+                                if let Some(fr) = first_row
+                                    && cur_row > fr.saturating_add(row_cap - 1)
+                                {
+                                    break;
+                                }
+                            }
+                            "c" if in_sheet_data => {
+                                cell_r = cur_row;
+                                cell_c = cur_col;
+                                cell_xf = None;
+                                cell_ty = 0;
+                                for a in e.attributes().flatten() {
+                                    match a.key.as_ref() {
+                                        "r" => {
+                                            if let Some((rr, cc)) = parse_preview_a1(a.value.as_ref()) {
+                                                cell_r = rr;
+                                                cell_c = cc;
+                                            }
+                                        }
+                                        "s" => {
+                                            cell_xf = a.value.as_ref().parse::<u32>().ok();
+                                        }
+                                        "t" => {
+                                            cell_ty = match a.value.as_ref() {
+                                                "s" => 1,
+                                                "b" => 2,
+                                                "e" => 3,
+                                                "str" => 4,
+                                                "inlineStr" => 5,
+                                                _ => 0,
+                                            };
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                cur_col = cell_c.saturating_add(1);
+                                in_cell = true;
+                                text_buf.clear();
+                            }
+                            "v" if in_cell => {
+                                in_v = true;
+                                text_buf.clear();
+                            }
+                            "is" if in_cell => {
+                                in_is = true;
+                                text_buf.clear();
+                            }
+                            "rPh" if in_is => in_rph = true,
+                            "t" if in_is && !in_rph => in_is_t = true,
+                            _ => {}
+                        }
+                    }
+                    Ok(quick_xml::events::Event::Empty(ref e)) => {
+                        let ln = e.local_name();
+                        if ln.as_ref() == "sheetData" {
+                            break;
+                        }
+                        if in_sheet_data && ln.as_ref() == "row" {
+                            cur_row = cur_row.saturating_add(1);
+                        }
+                    }
+                    Ok(quick_xml::events::Event::Text(ref e)) => {
+                        if in_v || in_is_t {
+                            text_buf.push_str(&crate::model::xml_unescape(e.as_ref()));
+                        }
+                    }
+                    Ok(quick_xml::events::Event::GeneralRef(ref e)) => {
+                        if in_v || in_is_t {
+                            let entity = format!("&{};", e.as_ref());
+                            text_buf.push_str(&crate::model::xml_unescape(&entity));
+                        }
+                    }
+                    Ok(quick_xml::events::Event::CData(ref e)) => {
+                        if in_v || in_is_t {
+                            text_buf.push_str(e.as_ref());
+                        }
+                    }
+                    Ok(quick_xml::events::Event::End(ref e)) => {
+                        let ln = e.local_name();
+                        match ln.as_ref() {
+                            "sheetData" => break,
+                            "row" if in_sheet_data => {
+                                cur_row = cur_row.saturating_add(1);
+                            }
+                            "v" if in_v => in_v = false,
+                            "t" if in_is_t => in_is_t = false,
+                            "rPh" if in_rph => in_rph = false,
+                            "is" if in_is => in_is = false,
+                            "c" if in_cell => {
+                                in_cell = false;
+                                if !text_buf.is_empty() {
+                                    let val = match cell_ty {
+                                        1 => text_buf.trim().parse::<usize>().ok().map(|idx| {
+                                            needed_sst.insert(idx);
+                                            RawVal::Sst(idx)
+                                        }),
+                                        2 => Some(RawVal::Bool(
+                                            text_buf.trim() == "1"
+                                                || text_buf.trim().eq_ignore_ascii_case("true"),
+                                        )),
+                                        3 => Some(RawVal::Err(text_buf.clone())),
+                                        4 | 5 => Some(RawVal::Text(text_buf.clone())),
+                                        _ => match text_buf.trim().parse::<f64>() {
+                                            Ok(n) if n.is_finite() => Some(RawVal::Num(n)),
+                                            _ => Some(RawVal::Text(text_buf.clone())),
+                                        },
+                                    };
+                                    if let Some(v) = val {
+                                        let fr = *first_row.get_or_insert(cell_r);
+                                        if cell_r <= fr.saturating_add(row_cap - 1) {
+                                            cells.push((cell_r, cell_c, cell_xf, v));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        }
+        raw_sheets.push(RawSheet { name, cells });
+    }
+
+    // Stream `xl/sharedStrings.xml` ONLY up to `max_needed_sst` and retain ONLY needed entries.
+    let mut sst_map: HashMap<usize, String> = HashMap::new();
+    if let Some(&max_sst) = needed_sst.iter().max()
+        && let Ok(entry) = zip.by_name("xl/sharedStrings.xml")
+    {
+        let mut reader =
+            quick_xml::Reader::from_reader(std::io::BufReader::with_capacity(64 * 1024, entry));
+        let mut buf = Vec::with_capacity(4096);
+        let mut si_idx: usize = 0;
+        let mut in_si = false;
+        let mut want_cur = false;
+        let mut in_t = false;
+        let mut in_rph = false;
+        let mut cur_text = String::new();
+        loop {
+            buf.clear();
+            match reader.read_event_into(&mut buf) {
+                Ok(quick_xml::events::Event::Start(ref e)) => match e.local_name().as_ref() {
+                    "si" => {
+                        if si_idx > max_sst {
+                            break;
+                        }
+                        in_si = true;
+                        want_cur = needed_sst.contains(&si_idx);
+                        cur_text.clear();
+                    }
+                    "rPh" if in_si => in_rph = true,
+                    "t" if in_si && want_cur && !in_rph => in_t = true,
+                    _ => {}
+                },
+                Ok(quick_xml::events::Event::Empty(ref e)) => {
+                    if e.local_name().as_ref() == "si" {
+                        if needed_sst.contains(&si_idx) {
+                            sst_map.insert(si_idx, String::new());
+                        }
+                        si_idx += 1;
+                        if si_idx > max_sst {
+                            break;
+                        }
+                    }
+                }
+                Ok(quick_xml::events::Event::Text(ref e)) if in_t => {
+                    cur_text.push_str(&crate::model::xml_unescape(e.as_ref()));
+                }
+                Ok(quick_xml::events::Event::GeneralRef(ref e)) if in_t => {
+                    let entity = format!("&{};", e.as_ref());
+                    cur_text.push_str(&crate::model::xml_unescape(&entity));
+                }
+                Ok(quick_xml::events::Event::CData(ref e)) if in_t => {
+                    cur_text.push_str(e.as_ref());
+                }
+                Ok(quick_xml::events::Event::End(ref e)) => match e.local_name().as_ref() {
+                    "t" if in_t => in_t = false,
+                    "rPh" if in_rph => in_rph = false,
+                    "si" if in_si => {
+                        if want_cur {
+                            sst_map.insert(si_idx, std::mem::take(&mut cur_text));
+                        }
+                        in_si = false;
+                        want_cur = false;
+                        si_idx += 1;
+                        if si_idx > max_sst {
+                            break;
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+    }
+
+    let mut mini_styles = crate::style::StyleTable::new();
+    let mut xf_to_sid: HashMap<u32, u16> = HashMap::new();
+    let mut out_sheets = Vec::with_capacity(raw_sheets.len());
+
+    for raw in raw_sheets {
+        if raw.cells.is_empty() {
+            out_sheets.push(SheetPreviewData {
+                name: raw.name,
+                start_row: 1,
+                headers: Vec::new(),
+                rows: Vec::new(),
+            });
+            continue;
+        }
+        let mut r1 = u32::MAX;
+        let mut c1 = u32::MAX;
+        let mut r2 = 0u32;
+        let mut c2 = 0u32;
+        for &(r, c, _, _) in &raw.cells {
+            r1 = r1.min(r);
+            c1 = c1.min(c);
+            r2 = r2.max(r);
+            c2 = c2.max(c);
+        }
+        let r_end = r2.min(r1.saturating_add(row_cap - 1));
+        let c_end = c2.min(c1.saturating_add(col_cap - 1));
+        let mut mini_sheet = crate::model::Sheet::new(&raw.name);
+        for (r, c, xf_opt, rv) in raw.cells {
+            if r < r1 || r > r_end || c < c1 || c > c_end {
+                continue;
+            }
+            let value = match rv {
+                RawVal::Num(n) => crate::model::Value::Number(n),
+                RawVal::Sst(idx) => {
+                    crate::model::Value::Text(sst_map.get(&idx).cloned().unwrap_or_default().into())
+                }
+                RawVal::Text(s) => crate::model::Value::Text(s.into()),
+                RawVal::Bool(b) => crate::model::Value::Bool(b),
+                RawVal::Err(e) => crate::model::Value::Error(parse_preview_err_kind(&e)),
+            };
+            mini_sheet.set(r, c, crate::model::Cell { value, formula: None });
+            if let Some(xf) = xf_opt
+                && let Some(fmt) = xf_formats.get(xf as usize)
+                && !fmt.is_empty()
+                && !fmt.eq_ignore_ascii_case("General")
+            {
+                let sid = *xf_to_sid.entry(xf).or_insert_with(|| {
+                    let mut st = crate::style::CellStyle::default();
+                    st.format = fmt.clone();
+                    mini_styles.intern(st)
+                });
+                if sid != 0 {
+                    mini_sheet.set_style(r, c, sid);
+                }
+            }
+        }
+        let headers = (c1..=c_end).map(crate::model::col_label).collect();
+        let mut rows = Vec::with_capacity((r_end - r1 + 1) as usize);
+        for r in r1..=r_end {
+            let row_cells = (c1..=c_end)
+                .map(|c| {
+                    crate::style::format_cell_display(&mini_sheet, &mini_styles, date_system, r, c)
+                        .chars()
+                        .take(120)
+                        .collect()
+                })
+                .collect();
+            rows.push(row_cells);
+        }
+        out_sheets.push(SheetPreviewData {
+            name: raw.name,
+            start_row: r1 + 1,
+            headers,
+            rows,
+        });
+    }
+
+    Ok(Some(out_sheets))
+}
+
+fn parse_preview_err_kind(s: &str) -> crate::formula::ErrKind {
+    use crate::formula::ErrKind;
+    match s.trim() {
+        "#NULL!" => ErrKind::Null,
+        "#DIV/0!" => ErrKind::Div0,
+        "#VALUE!" => ErrKind::Value,
+        "#REF!" => ErrKind::Ref,
+        "#NAME?" => ErrKind::Name,
+        "#NUM!" => ErrKind::Num,
+        "#N/A" => ErrKind::Na,
+        "#SPILL!" => ErrKind::Spill,
+        "#CALC!" => ErrKind::Calc,
+        "#FIELD!" => ErrKind::Field,
+        _ => ErrKind::Value,
+    }
+}
+
+fn parse_preview_a1(s: &str) -> Option<(u32, u32)> {
+    let mut col = 0u32;
+    let mut i = 0usize;
+    let b = s.as_bytes();
+    while i < b.len() && b[i].is_ascii_alphabetic() {
+        col = col
+            .checked_mul(26)?
+            .checked_add((b[i].to_ascii_uppercase() - b'A' + 1) as u32)?;
+        i += 1;
+    }
+    if i == 0 || i == b.len() {
+        return None;
+    }
+    let row: u32 = s[i..].parse().ok()?;
+    if row == 0 || col == 0 {
+        return None;
+    }
+    Some((row - 1, col - 1))
+}
+
+fn parse_preview_xf_formats(styles_xml: &str) -> Vec<String> {
+    let Ok(doc) = roxmltree::Document::parse(styles_xml) else {
+        return Vec::new();
+    };
+    let root = doc.root_element();
+    let mut custom: HashMap<u32, String> = HashMap::new();
+    if let Some(nf_node) = root.children().find(|n| n.has_tag_name("numFmts")) {
+        for nf in nf_node.children().filter(|n| n.has_tag_name("numFmt")) {
+            if let (Some(id), Some(code)) = (
+                nf.attribute("numFmtId").and_then(|s| s.parse::<u32>().ok()),
+                nf.attribute("formatCode"),
+            ) {
+                custom.insert(id, code.to_owned());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(xfs) = root.children().find(|n| n.has_tag_name("cellXfs")) {
+        for xf in xfs.children().filter(|n| n.has_tag_name("xf")) {
+            let id = xf
+                .attribute("numFmtId")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let code = custom
+                .get(&id)
+                .cloned()
+                .or_else(|| {
+                    u16::try_from(id)
+                        .ok()
+                        .and_then(crate::xls_style::builtin_format)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            out.push(code);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -4602,5 +5375,117 @@ mod perf_w3_tests {
             !vault.needs_retention(&snap.doc_id, &tiny_quota, false),
             "needs_retention must not spin forever when every snapshot is pinned over quota"
         );
+    }
+
+    #[test]
+    fn verify_all_dedup_verifies_shared_chunks_once_and_detects_corruption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Vault::open(tmp.path().join("vault")).unwrap();
+        let src = tmp.path().join("shared.bin");
+        let base_payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 31 + 11) % 251) as u8).collect();
+
+        // Capture 3 distinct snapshots sharing most chunks (only last byte differs).
+        let mut metas = Vec::new();
+        for v in 0..3u8 {
+            let mut bytes = base_payload.clone();
+            let last = bytes.len() - 1;
+            bytes[last] = v;
+            fs::write(&src, &bytes).unwrap();
+            let meta = vault
+                .capture_file(CaptureFileRequest {
+                    source_path: src.clone(),
+                    doc_key: DocKey::Path(normalize_doc_path(&src)),
+                    title: "shared.bin".into(),
+                    original_path: Some(src.clone()),
+                    ext: Some("bin".into()),
+                    trigger: BackupTrigger::Manual,
+                    note: format!("v{v}"),
+                    is_unsigned_draft: false,
+                    load_incomplete: false,
+                    sheet_names: Vec::new(),
+                })
+                .unwrap()
+                .meta()
+                .clone();
+            metas.push(meta);
+        }
+
+        let rep = vault.verify_all_dedup().unwrap();
+        assert_eq!(rep.checked_snapshots, 3);
+        assert_eq!(rep.corrupted_snapshots, 0);
+        assert_eq!(rep.missing_chunks, 0);
+        assert_eq!(rep.corrupted_chunks, 0);
+        assert!(rep.unique_chunks_verified >= 1);
+
+        // Corrupt one stored `.chk` file and verify dedup verifier reports it cleanly.
+        let mut corrupted_one = false;
+        let objects = tmp.path().join("vault").join("objects");
+        'outer: for b in fs::read_dir(&objects).unwrap().flatten() {
+            if !b.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            for f in fs::read_dir(b.path()).unwrap().flatten() {
+                if f.path().extension().is_some_and(|e| e == "chk") {
+                    let mut raw = fs::read(f.path()).unwrap();
+                    let mid = raw.len() / 2;
+                    raw[mid] ^= 0x5A;
+                    fs::write(f.path(), &raw).unwrap();
+                    corrupted_one = true;
+                    break 'outer;
+                }
+            }
+        }
+        assert!(corrupted_one);
+        let rep2 = vault.verify_all_dedup().unwrap();
+        assert_eq!(rep2.checked_snapshots, 3);
+        assert_eq!(rep2.corrupted_chunks, 1);
+        assert!(rep2.corrupted_snapshots >= 1);
+    }
+
+    #[test]
+    fn preview_ooxml_file_streams_bounded_rows_with_dates_and_sst() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("preview_sample.xlsx");
+        let mut wb = Workbook::new_blank();
+        let date_sid = wb.styles.intern(crate::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        let amt_sid = wb.styles.intern(crate::style::CellStyle {
+            format: "#,##0.00".into(),
+            ..Default::default()
+        });
+        {
+            let sh = &mut wb.sheets[0];
+            sh.name = "总账".into();
+            sh.set(0, 0, Cell { value: Value::Text("日期".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("摘要".into()), formula: None });
+            for r in 1..200u32 {
+                sh.set(r, 0, Cell { value: Value::Number(45292.0 + r as f64), formula: None });
+                sh.set_style(r, 0, date_sid);
+                sh.set(r, 1, Cell { value: Value::Number(1234.5 + r as f64), formula: None });
+                sh.set_style(r, 1, amt_sid);
+                sh.set(r, 2, Cell { value: Value::Text(format!("凭证-{r}").into()), formula: None });
+            }
+        }
+        let mut sh2 = crate::model::Sheet::new("汇总");
+        sh2.set(0, 0, Cell { value: Value::Bool(true), formula: None });
+        sh2.set(0, 1, Cell { value: Value::Error(crate::formula::ErrKind::Div0), formula: None });
+        wb.sheets.push(sh2);
+        crate::xlsx::save(&path, &wb).unwrap();
+
+        let fast = preview_ooxml_file(&path, None, 6, 5)
+            .unwrap()
+            .expect("unencrypted xlsx must use streaming OOXML preview");
+        assert_eq!(fast.len(), 2);
+        assert_eq!(fast[0].name, "总账");
+        assert_eq!(fast[0].rows.len(), 6);
+        assert_eq!(fast[0].rows[0], vec!["日期", "金额", "摘要"]);
+        assert_eq!(fast[0].rows[1][0], wb.display_cell(0, 1, 0));
+        assert_eq!(fast[0].rows[1][1], wb.display_cell(0, 1, 1));
+        assert_eq!(fast[0].rows[1][2], "凭证-1");
+        assert_eq!(fast[1].name, "汇总");
+        assert_eq!(fast[1].rows[0], vec!["TRUE", "#DIV/0!"]);
     }
 }

@@ -407,6 +407,52 @@ fn async_reorder_refuses_partial_compounds_and_does_not_attach_to_manual_job() {
 }
 
 #[test]
+fn stale_compound_preparation_keeps_intervening_edits_unread() {
+    let _env = TestEnv::new("ai-compound-prep-intervening-edit");
+    let ctx = egui::Context::default();
+    for (range, overlaps) in [("A1", false), ("A1:D1", true)] {
+        let mut app = local(&ctx);
+        app.wb.sheet_mut(0).set(0, 3, number(5.));
+        app.record_runtime_read_obs(
+            Some(PendingReadObsSpec::Range(
+                RuntimeReadKind::InspectSheet,
+                app.wb.sheet(0).identity,
+                (0, 3, 0, 3),
+            )),
+            &json!({"ok": true}),
+        );
+        assert!(app.check_runtime_read_drift().is_none());
+        let style = PatchOp::StyleRange {
+            sheet: None,
+            range: "B1:B2500".into(),
+            style: StylePatch { bold: Some(true), ..Default::default() },
+        };
+        let (_, rx) = submit(&mut app, &ctx, vec![data(DataOpKind::ClearContents, range), style]);
+        assert!(matches!(
+            app.ai.runtime_pending_host_ops.as_slice(),
+            [PendingHostOp::StyleRangePrep { .. }]
+        ));
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        let first = app.undo.next_undo_id().unwrap();
+        let manual = manual_edit(&mut app);
+        app.advance_pending_host_ops(&ctx);
+        assert!(rx.try_recv().unwrap().is_err());
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(77.));
+        assert_eq!(app.wb.sheet(0).style_of(0, 1), 0);
+        assert_eq!(app.undo.next_undo_id(), Some(manual));
+        let ids = &app.ai.messages.last().unwrap().undo_ids;
+        if overlaps {
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+            assert_eq!(ids, &[first]);
+        } else {
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(2.));
+            assert!(ids.is_empty());
+        }
+        assert!(app.check_runtime_read_drift().is_some());
+    }
+}
+
+#[test]
 fn formula_and_style_preparation_preserve_intervening_edits() {
     let _env = TestEnv::new("ai-prep-stale-manual");
     let ctx = egui::Context::default();

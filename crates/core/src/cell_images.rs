@@ -27,6 +27,14 @@ pub struct CellImage {
 }
 pub type Assets = BTreeMap<String, CellImage>;
 
+impl CellImage {
+    /// Cached SHA-256 digest of this in-cell image's immutable byte buffer.
+    #[inline]
+    pub fn media_digest(&self) -> crate::pic::MediaDigest {
+        crate::pic::MediaDigest::of_arc(&self.data)
+    }
+}
+
 mod image_bytes {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};

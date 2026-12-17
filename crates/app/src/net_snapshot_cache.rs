@@ -85,6 +85,8 @@ pub(crate) enum SnapshotKind {
     Cells,
     Styles,
     Merges,
+    AxisStyles,
+    AxisStylesLegacy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -586,7 +588,7 @@ pub(crate) fn build_snapshot_cells_chunks(
                     col,
                     value: (&cell.value).into(),
                     formula: cell.formula.clone(),
-                    ts: 1,
+                    ts: base.base_ts,
                     site: base.site,
                 };
                 let text_len = op.value.text_payload_len();
@@ -1145,6 +1147,43 @@ pub(crate) fn build_snapshot_merges_iter<I>(
             if let Ok(line) = serde_json::to_string(&msg) {
                 emit(sheetcore::wire::prepare_payload(&line, true));
             }
+        }
+    }
+}
+
+/// Cache `Msg::AxisStyleSpanSnapshot` for connections that negotiated style wire v1.
+/// Original Gen 9 and Gen 8 peers receive bounded `Msg::AxisStyleSnapshot` chunks.
+pub(crate) fn build_snapshot_axis_styles_chunks(
+    sheets: &[(usize, sheetcore::sync::AxisStyleSpanPatch)],
+    profile: SnapshotProfile,
+    use_span_wire: bool,
+    emit: &mut dyn FnMut(Arc<PreparedPayload>),
+) {
+    const LEGACY_AXIS_STYLE_CHUNK_ENTRIES: usize = 2_048;
+    let codec = profile.compression();
+    for (sheet, span_patch) in sheets {
+        if span_patch.is_empty() {
+            continue;
+        }
+        if use_span_wire {
+            let msg = Msg::AxisStyleSpanSnapshot {
+                sheet: *sheet,
+                patch: span_patch.clone(),
+            };
+            if let Ok(line) = serde_json::to_string(&msg) {
+                emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
+            }
+        } else {
+            span_patch.for_each_legacy_chunk(LEGACY_AXIS_STYLE_CHUNK_ENTRIES, |legacy_chunk| {
+                let msg = Msg::AxisStyleSnapshot {
+                    sheet: *sheet,
+                    patch: legacy_chunk,
+                };
+                if let Ok(line) = serde_json::to_string(&msg) {
+                    emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
+                }
+                true
+            });
         }
     }
 }

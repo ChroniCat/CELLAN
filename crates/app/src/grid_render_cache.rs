@@ -1083,11 +1083,16 @@ pub(crate) struct RetainedGridCache {
     pub(crate) row_dirty_rev: HashMap<u32, u64>,
     spark_anchors: Option<HashMap<(u32, u32), usize>>,
     pub viewport: RetainedViewport,
+    /// 拆分窗格 4 个象限各自的 Tier-2 整视口缓存槽位，避免同帧 4 象限互相覆盖导致 0% 命中率。
+    split_viewports: [Option<RetainedViewport>; 4],
+    /// 拆分窗格单帧绘制期间暂缓 `prune_distant_rows`，待全部可见象限绘制完成后按行带并集统一淘汰。
+    defer_prune: bool,
+    deferred_prune_bands: Vec<(u32, u32, u32)>,
 }
 
 impl RetainedGridCache {
     #[inline]
-    pub fn invalidate_viewport(&mut self) {
+    pub fn invalidate_active_viewport(&mut self) {
         self.viewport.key = None;
         self.viewport.body_batches.clear();
         self.viewport.frozen_batches.clear();
@@ -1095,6 +1100,76 @@ impl RetainedGridCache {
         self.viewport.extra_icons.clear();
         self.viewport.cell_images.clear();
         self.viewport.cell_image_candidates.clear();
+    }
+
+    #[inline]
+    pub fn invalidate_viewport(&mut self) {
+        self.invalidate_active_viewport();
+        for slot in &mut self.split_viewports {
+            *slot = None;
+        }
+    }
+
+    #[inline]
+    pub fn is_split_frame(&self) -> bool {
+        self.defer_prune
+    }
+
+    #[inline]
+    pub fn begin_split_frame(&mut self) {
+        self.defer_prune = true;
+        self.deferred_prune_bands.clear();
+    }
+
+    #[inline]
+    pub fn record_split_visible_band(&mut self, view_r1: u32, view_r2: u32, frozen_fy: u32) {
+        if self.defer_prune {
+            self.deferred_prune_bands.push((view_r1, view_r2, frozen_fy));
+        }
+    }
+
+    #[inline]
+    pub fn prune_distant_rows_or_defer(&mut self, view_r1: u32, view_r2: u32, frozen_fy: u32) {
+        if self.defer_prune {
+            if !self
+                .deferred_prune_bands
+                .contains(&(view_r1, view_r2, frozen_fy))
+            {
+                self.deferred_prune_bands.push((view_r1, view_r2, frozen_fy));
+            }
+        } else {
+            self.prune_distant_rows(view_r1, view_r2, frozen_fy);
+        }
+    }
+
+    pub fn finish_split_frame(&mut self) {
+        self.defer_prune = false;
+        let bands = std::mem::take(&mut self.deferred_prune_bands);
+        if !bands.is_empty() {
+            self.prune_distant_rows_union(&bands);
+        }
+    }
+
+    pub fn clear_split_viewports(&mut self) {
+        for slot in &mut self.split_viewports {
+            *slot = None;
+        }
+        self.defer_prune = false;
+        self.deferred_prune_bands.clear();
+    }
+
+    #[inline]
+    fn stash_viewport_to_slot(&mut self, slot: usize) {
+        if slot < 4 {
+            self.split_viewports[slot] = Some(std::mem::take(&mut self.viewport));
+        }
+    }
+
+    #[inline]
+    fn load_viewport_from_slot(&mut self, slot: usize) {
+        if slot < 4 {
+            self.viewport = self.split_viewports[slot].take().unwrap_or_default();
+        }
     }
 
     /// 局部淘汰单格/小批量脏格及其同行依赖溢出的邻格，保留其余未改动单元格的 `Galley`。
@@ -1315,6 +1390,34 @@ impl RetainedGridCache {
         }
     }
 
+    /// 拆分窗格多象限联合行带淘汰：保留所有可见象限（±128 行及冻结行）的并集，防止相差 >128 行的象限每帧互相驱逐。
+    pub fn prune_distant_rows_union(&mut self, bands: &[(u32, u32, u32)]) {
+        const MAX_RETAINED_CELLS: usize = 24_576;
+        if self.cells.len() <= MAX_RETAINED_CELLS || bands.is_empty() {
+            return;
+        }
+        let in_expanded = |r: u32| {
+            bands.iter().any(|&(vr1, vr2, fy)| {
+                r < fy || (r >= vr1.saturating_sub(128) && r <= vr2.saturating_add(128))
+            })
+        };
+        self.cells.retain(|&(r, _), _| in_expanded(r));
+        self.rich_fps.retain(|&(r, _), _| in_expanded(r));
+        self.row_occupied_cols.retain(|&r, _| in_expanded(r));
+        self.row_dirty_rev.retain(|&r, _| in_expanded(r));
+        if self.cells.len() > MAX_RETAINED_CELLS {
+            let in_exact = |r: u32| {
+                bands
+                    .iter()
+                    .any(|&(vr1, vr2, fy)| r < fy || (r >= vr1 && r <= vr2))
+            };
+            self.cells.retain(|&(r, _), _| in_exact(r));
+            self.rich_fps.retain(|&(r, _), _| in_exact(r));
+            self.row_occupied_cols.retain(|&r, _| in_exact(r));
+            self.row_dirty_rev.retain(|&r, _| in_exact(r));
+        }
+    }
+
     #[inline]
     pub fn row_has_cell(&mut self, sheet: &Sheet, r: u32, c: u32) -> bool {
         let cols = self.row_occupied_cols.entry(r).or_insert_with(|| {
@@ -1336,9 +1439,14 @@ impl RetainedGridCache {
 struct CfStatsJob {
     doc_uid: u64,
     sheet_id: u64,
+    sheet_idx: usize,
     cells: CellVersion,
     cf: cf::CfSheet,
     snapshot: Sheet,
+    /// 仅当工作表存在 `CfvoKind::Formula` 阈值时才填充轻量计算快照，避免对普通 CF 产生克隆开销。
+    calc_wb: Option<Workbook>,
+    /// 跨表/命名区域或强制刷新时强制重算 `formula_cfvos`（即使本表 `cell_version()` 未变化）。
+    force_formula_cfvos: bool,
     wake: egui::Context,
     reply: mpsc::Sender<CfStatsDone>,
 }
@@ -1420,12 +1528,30 @@ impl CfStatsWorker {
                 let Some(mut job) = cache.coalesce(batch) else { continue };
                 job.snapshot.cf = job.cf.clone();
                 let stats = cache.for_sheet(job.doc_uid, job.sheet_id);
-                cf::refresh_stats(&job.snapshot, stats);
+                let prev_render = stats.clone_for_render();
+                let changed = if let Some(ref calc_wb) = job.calc_wb {
+                    let mut formulas = sheetcore::formula::RuleFormulas::default();
+                    let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
+                    let si = job.sheet_idx;
+                    cf::refresh_stats_with_eval_opts(
+                        &job.snapshot,
+                        stats,
+                        |f, r0, c0| {
+                            eval_cfvo_formula_with(calc_wb, si, &mut formulas, &mut calc, f, r0, c0)
+                        },
+                        job.force_formula_cfvos,
+                    )
+                } else {
+                    cf::refresh_stats(&job.snapshot, stats)
+                };
+                if stats.visual_rev() == 0 || (changed && !prev_render.visual_eq(stats)) {
+                    stats.bump_visual_rev();
+                }
                 let done = CfStatsDone {
                     sheet_id: job.sheet_id,
                     cells: job.cells,
                     cf: job.cf,
-                    stats: stats.clone(),
+                    stats: stats.clone_for_render(),
                 };
                 if job.reply.send(done).is_ok() {
                     job.wake.request_repaint();
@@ -1435,14 +1561,26 @@ impl CfStatsWorker {
         Self { tx, reply: None, in_flight: None }
     }
 
-    fn submit(&mut self, doc_uid: u64, sh: &Sheet, ctx: &egui::Context) -> bool {
+    fn submit_with_wb(
+        &mut self,
+        doc_uid: u64,
+        wb: &Workbook,
+        sheet_idx: usize,
+        has_formula_cfvo: bool,
+        force_formula_cfvos: bool,
+        ctx: &egui::Context,
+    ) -> bool {
+        let sh = wb.sheet(sheet_idx);
         let (reply, rx) = mpsc::channel();
         let job = Box::new(CfStatsJob {
             doc_uid,
             sheet_id: sh.identity,
+            sheet_idx,
             cells: sh.cell_version().clone(),
             cf: sh.cf.clone(),
             snapshot: sh.search_snapshot(),
+            calc_wb: has_formula_cfvo.then(|| wb.clone_for_calc()),
+            force_formula_cfvos,
             wake: ctx.clone(),
             reply,
         });
@@ -1550,6 +1688,64 @@ fn cf_rule_formulas(rule: &cf::CfRule, mut f: impl FnMut(&str)) {
     }
 }
 
+fn cf_sheet_has_formula_cfvo(cf_sheet: &cf::CfSheet) -> bool {
+    for rule in cf_sheet.blocks.iter().flat_map(|b| &b.rules) {
+        match &rule.kind {
+            cf::CfKind::Scale { points } => {
+                if points.iter().any(|(v, _)| v.kind == cf::CfvoKind::Formula && !v.formula.is_empty()) {
+                    return true;
+                }
+            }
+            cf::CfKind::Bar { min, max, .. } => {
+                if [min, max].iter().any(|v| v.kind == cf::CfvoKind::Formula && !v.formula.is_empty()) {
+                    return true;
+                }
+            }
+            cf::CfKind::IconSet { thresholds, .. } => {
+                if thresholds.iter().skip(1).any(|v| v.kind == cf::CfvoKind::Formula && !v.formula.is_empty()) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn eval_cfvo_formula_with<'a>(
+    wb: &'a Workbook,
+    sheet_idx: usize,
+    formulas: &mut sheetcore::formula::RuleFormulas,
+    calc: &mut Option<sheetcore::formula::Calc<'a>>,
+    f: &str,
+    r0: u32,
+    c0: u32,
+) -> Option<sheetcore::Value> {
+    formulas.shifted(f, r0, c0).ok().map(|node| {
+        let calc = calc.get_or_insert_with(|| sheetcore::formula::Calc::new(wb));
+        match calc.eval_node_at(&node, sheet_idx, (r0, c0)) {
+            sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
+            sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
+            sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
+            sheetcore::formula::FValue::Error(e) => sheetcore::Value::Error(e),
+            sheetcore::formula::FValue::Empty => sheetcore::Value::Empty,
+            sheetcore::formula::FValue::Array(a) => a
+                .data
+                .first()
+                .cloned()
+                .map(|v| match v {
+                    sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
+                    sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
+                    sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
+                    sheetcore::formula::FValue::Error(e) => sheetcore::Value::Error(e),
+                    _ => sheetcore::Value::Empty,
+                })
+                .unwrap_or(sheetcore::Value::Empty),
+            _ => sheetcore::Value::Empty,
+        }
+    })
+}
+
 fn cf_sheet_expression_flags(cf_sheet: &cf::CfSheet) -> (bool, bool) {
     let mut expressions = false;
     let mut cross_expressions = false;
@@ -1649,6 +1845,7 @@ struct SheetRenderStash {
     cf_rule_formulas: sheetcore::formula::RuleFormulas,
     expressions: bool,
     cross_expressions: bool,
+    has_formula_cfvo: bool,
     stat_area: u64,
     cf_stats: cf::CfStats,
     cf_stats_valid: bool,
@@ -1705,6 +1902,16 @@ pub(crate) struct GridA11yCache {
     pub summary: String,
 }
 
+/// 补充选区谓词与就地高级筛选结果的轻量缓存（与 `selection_preds` 同步在切文档时清空），
+/// 避免右键菜单或功能区每帧重复扫描超链接、数据验证、图片/文本框或重算全表筛选。
+#[derive(Default)]
+pub(crate) struct ExtraSelectionPredsCache {
+    pub(crate) has_dv: Option<(u64, bool)>,
+    pub(crate) has_hyperlink: Option<(u64, bool)>,
+    pub(crate) has_objects: Option<(u64, bool)>,
+    pub(crate) has_adv_filter: Option<(u64, bool)>,
+}
+
 #[derive(Default)]
 pub(super) struct Rules {
     pub index: cf::RuleIndex,
@@ -1715,6 +1922,7 @@ pub(super) struct Rules {
     definitions: cf::CfSheet,
     expressions: bool,
     cross_expressions: bool,
+    has_formula_cfvo: bool,
     stat_area: u64,
     cf_worker: Option<CfStatsWorker>,
     pivots_fp_cache: Option<((u64, u64, usize, usize, u64), u64)>,
@@ -1763,10 +1971,22 @@ pub(super) struct Rules {
     pub(crate) selection_index: std::cell::RefCell<Option<Arc<crate::selection_index::SelectionIndex>>>,
     /// Cached per-selection boolean predicates (`is_edit_blocked`, `selection_has_merge`, `selection_has_comment`).
     pub(crate) selection_preds: std::cell::RefCell<crate::selection_index::SelectionPredicatesCache>,
+    /// Cached `selection_has_dv`, `selection_has_hyperlink`, `selection_has_pictures_or_textboxes`, and `has_in_place_advanced_filter`.
+    pub(crate) extra_selection_preds: std::cell::RefCell<ExtraSelectionPredsCache>,
     /// Cached `DvIndex` per sheet avoiding per-frame O(N) linear `dv::find` + `.cloned()`.
     pub(crate) dv_index: std::cell::RefCell<Option<crate::selection_index::DvIndexCache>>,
     /// Last time `StatsWorker` was submitted while actively dragging a selection (for smooth drag debounce).
     pub(crate) stats_drag_last_submit: Option<std::time::Instant>,
+    /// 拆分窗格 4 象限各自隔离的 `cf_cache` 槽位与局部变更追踪，避免象限间互相清空预算制 CF 进度。
+    split_cf_caches: [Option<CfViewportCache>; 4],
+    split_active_slot: Option<usize>,
+    split_cf_active_cached: bool,
+    split_vp_active_cached: bool,
+    cf_cell_only_seq: u64,
+    split_cf_cell_only_seq: [u64; 4],
+    split_cf_changed_coords: Vec<(u32, u32)>,
+    split_cf_changed_overflow: bool,
+    current_split_slot: Option<usize>,
 }
 
 /// Result of `Rules::refresh_responsive`: distinguishes a full cache wipe (definitions,
@@ -1865,6 +2085,7 @@ impl Rules {
             cf_rule_formulas: std::mem::take(&mut self.cf_rule_formulas),
             expressions: self.expressions,
             cross_expressions: self.cross_expressions,
+            has_formula_cfvo: self.has_formula_cfvo,
             stat_area: self.stat_area,
             cf_stats: std::mem::take(cf_stats),
             cf_stats_valid: cf_stats_gen == self.generation && !cf_in_flight,
@@ -1896,9 +2117,14 @@ impl Rules {
         self.cf_rule_formulas = Default::default();
         self.expressions = false;
         self.cross_expressions = false;
+        self.has_formula_cfvo = false;
         self.stat_area = 0;
-        *cf_stats = Default::default();
+        let old_stats = std::mem::take(cf_stats);
+        if old_stats.is_heavy() {
+            crate::recalc_sched::dispose_large_value(old_stats);
+        }
         *cf_cache = None;
+        self.clear_split_caches();
         self.merges = MergeCache::default();
         self.grid = RetainedGridCache::default();
         self.clear_charts_cache();
@@ -1920,6 +2146,7 @@ impl Rules {
         self.grid_a11y_cache = None;
         *self.selection_index.borrow_mut() = None;
         *self.selection_preds.borrow_mut() = Default::default();
+        *self.extra_selection_preds.borrow_mut() = Default::default();
         *self.dv_index.borrow_mut() = None;
         self.stats_drag_last_submit = None;
         if let Some(w) = self.cf_worker.as_mut() {
@@ -2023,9 +2250,14 @@ impl Rules {
             self.cf_rule_formulas = restored.cf_rule_formulas;
             self.expressions = restored.expressions;
             self.cross_expressions = restored.cross_expressions;
+            self.has_formula_cfvo = restored.has_formula_cfvo;
             self.stat_area = restored.stat_area;
-            *cf_stats = restored.cf_stats;
+            let old_stats = std::mem::replace(cf_stats, restored.cf_stats);
+            if old_stats.is_heavy() {
+                crate::recalc_sched::dispose_large_value(old_stats);
+            }
             *cf_cache = restored.cf_cache;
+            self.clear_split_caches();
             self.merges = restored.merges;
             self.grid = restored.grid;
             self.charts = restored.charts;
@@ -2240,6 +2472,146 @@ impl Rules {
     }
 
     #[inline]
+    pub(crate) fn clear_split_cf_caches(&mut self) {
+        for slot in &mut self.split_cf_caches {
+            *slot = None;
+        }
+        self.split_cf_active_cached = false;
+        self.split_cf_cell_only_seq = [self.cf_cell_only_seq; 4];
+        self.split_cf_changed_coords.clear();
+        self.split_cf_changed_overflow = false;
+    }
+
+    #[inline]
+    pub(crate) fn clear_split_caches(&mut self) {
+        self.clear_split_cf_caches();
+        self.grid.clear_split_viewports();
+        self.split_active_slot = None;
+        self.split_vp_active_cached = false;
+        self.current_split_slot = None;
+    }
+
+    /// 非拆分模式下若之前处于拆分态，释放残留的 4 槽副本避免内存常驻或过期复用。
+    #[inline]
+    pub(crate) fn ensure_single_pane_mode(&mut self) {
+        if !self.grid.is_split_frame() && self.split_active_slot.is_some() {
+            self.clear_split_caches();
+        }
+    }
+
+    /// 拆分窗格帧开始前：检测帧间外部失效（如 `tx_exec` 置空 `cf_cache` 或协作置空 `viewport.key`），
+    /// 并将上一帧活动象限归位到其专属槽位。
+    pub(crate) fn prepare_split_frame(&mut self, cf_cache: &mut Option<CfViewportCache>) {
+        if self.split_cf_active_cached && cf_cache.is_none() {
+            self.clear_split_cf_caches();
+        }
+        if self.split_vp_active_cached && self.grid.viewport.key.is_none() {
+            self.grid.clear_split_viewports();
+            self.split_vp_active_cached = false;
+        }
+        if let Some(prev) = self.split_active_slot.take() {
+            if prev < 4 {
+                self.split_cf_caches[prev] = cf_cache.take();
+                self.grid.stash_viewport_to_slot(prev);
+            }
+        } else {
+            // 首次进入拆分态：清空旧单窗格状态，避免首象限误把旧单窗格视口当作本槽位。
+            *cf_cache = None;
+            self.grid.invalidate_viewport();
+            self.clear_split_cf_caches();
+        }
+        self.split_cf_changed_coords.clear();
+        self.split_cf_changed_overflow = false;
+        self.grid.begin_split_frame();
+    }
+
+    /// 切换到拆分象限 `slot`（0..4）的独立 `cf_cache` 与 Tier-2 `viewport`。
+    pub(crate) fn enter_split_slot(&mut self, slot: usize, cf_cache: &mut Option<CfViewportCache>) {
+        self.current_split_slot = Some(slot);
+        if slot < 4 {
+            *cf_cache = self.split_cf_caches[slot].take();
+            self.grid.load_viewport_from_slot(slot);
+        }
+    }
+
+    /// 离开拆分象限 `slot`：非末位（非活动）象限归位到槽位；末位活动象限留在主字段供外部读/测。
+    pub(crate) fn leave_split_slot(
+        &mut self,
+        slot: usize,
+        is_last: bool,
+        cf_cache: &mut Option<CfViewportCache>,
+    ) {
+        self.current_split_slot = None;
+        if slot >= 4 {
+            return;
+        }
+        if is_last {
+            self.split_active_slot = Some(slot);
+            self.split_cf_active_cached = cf_cache.is_some();
+            self.split_vp_active_cached = self.grid.viewport.key.is_some();
+        } else {
+            self.split_cf_caches[slot] = cf_cache.take();
+            self.grid.stash_viewport_to_slot(slot);
+        }
+    }
+
+    pub(crate) fn finish_split_frame(&mut self) {
+        self.current_split_slot = None;
+        self.split_cf_changed_coords.clear();
+        self.split_cf_changed_overflow = false;
+        self.grid.finish_split_frame();
+    }
+
+    #[inline]
+    pub(crate) fn mark_cf_cell_only_dirty(&mut self) {
+        self.cf_cell_only_seq = self.cf_cell_only_seq.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn take_slot_cf_cell_only_dirty(&mut self) -> bool {
+        if let Some(slot) = self.current_split_slot
+            && slot < 4
+        {
+            if self.split_cf_cell_only_seq[slot] != self.cf_cell_only_seq {
+                self.split_cf_cell_only_seq[slot] = self.cf_cell_only_seq;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn record_split_cf_changed(&mut self, coords: &[(u32, u32)]) {
+        if !self.grid.is_split_frame() || self.split_cf_changed_overflow {
+            return;
+        }
+        for &rc in coords {
+            if !self.split_cf_changed_coords.contains(&rc) {
+                if self.split_cf_changed_coords.len() >= 64 {
+                    self.split_cf_changed_overflow = true;
+                    self.split_cf_changed_coords.clear();
+                    return;
+                }
+                self.split_cf_changed_coords.push(rc);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn split_cf_changed_state(&self) -> (bool, &[(u32, u32)]) {
+        (self.split_cf_changed_overflow, &self.split_cf_changed_coords)
+    }
+
+    /// 后台 `CfStatsWorker` 计算中或大范围统计（`> 8_192` 格）时禁止进入 `CfKind::Dup` 同步全表暴力扫描回退。
+    #[inline]
+    pub(crate) fn allow_dup_fallback(&self, dumping: bool) -> bool {
+        if dumping {
+            return true;
+        }
+        let in_flight = self.cf_worker.as_ref().is_some_and(|w| w.in_flight.is_some());
+        !in_flight && self.stat_area <= 8_192
+    }
+
+    #[inline]
     pub fn has_definitions(&self) -> bool {
         !self.definitions.blocks.is_empty()
     }
@@ -2264,12 +2636,15 @@ impl Rules {
             let (expressions, cross_expressions) = cf_sheet_expression_flags(&sh.cf);
             self.expressions = expressions;
             self.cross_expressions = cross_expressions;
+            self.has_formula_cfvo = cf_sheet_has_formula_cfvo(&sh.cf);
             self.stat_area = cf_stat_area(&sh.cf);
         }
         let dirty = local_changed || definitions_changed || self.expressions;
         if dirty {
             if local_changed || definitions_changed || forced {
-                cf::refresh_stats(sh, stats);
+                if cf::refresh_stats(sh, stats) {
+                    stats.bump_visual_rev();
+                }
             }
             self.generation = self.generation.wrapping_add(1);
         }
@@ -2282,9 +2657,11 @@ impl Rules {
     /// - 对纯本表引用表达式（无 `!` 且工作簿无自定义名称）在跨表编辑时不白白清空本表 `cf_cache`；
     /// - 当大表（`sh.len() > 16_384` 且统计区域 `> 16_384` 格）发生编辑时，将全表 `cf::refresh_stats`
     ///   移交后台线程计算并保留上一帧统计量过渡，彻底消除百万行色阶/数据条单格编辑卡死渲染帧。
+    #[allow(clippy::too_many_arguments)]
     pub fn refresh_responsive(
         &mut self,
-        sh: &Sheet,
+        wb: &Workbook,
+        sheet_idx: usize,
         dates: DateSystem,
         observed: (u64, u64),
         forced: bool,
@@ -2293,17 +2670,29 @@ impl Rules {
         ctx: &egui::Context,
         stats: &mut cf::CfStats,
     ) -> CfRefreshOutcome {
+        let sh = wb.sheet(sheet_idx);
         let mut async_applied = false;
         if let Some((doc_uid, done)) = self.cf_worker.as_mut().and_then(CfStatsWorker::take_ready)
             && doc_uid == self.active_doc_uid
             && done.sheet_id == sh.identity
             && done.cells == *sh.cell_version()
             && done.cf == sh.cf
-            && !stats.visual_eq(&done.stats)
         {
-            *stats = done.stats;
-            self.generation = self.generation.wrapping_add(1);
-            async_applied = true;
+            // Worker 线程已做过视觉变更判定并递增 `visual_rev`：UI 线程 O(1) 比对版本号，
+            // 避免每编辑一次都在 UI 线程遍历 50 万项 `visual_eq` 并同步析构旧哈希表。
+            let differs = if stats.visual_rev() != 0 && done.stats.visual_rev() != 0 {
+                stats.visual_rev() != done.stats.visual_rev()
+            } else {
+                !stats.visual_eq(&done.stats)
+            };
+            if differs {
+                let old = std::mem::replace(stats, done.stats);
+                if old.is_heavy() {
+                    crate::recalc_sched::dispose_large_value(old);
+                }
+                self.generation = self.generation.wrapping_add(1);
+                async_applied = true;
+            }
         }
         let local_changed = self.sheet.as_ref().is_none_or(|(id, cells, sys)| {
             *id != sh.identity || cells != sh.cell_version() || *sys != dates
@@ -2325,6 +2714,7 @@ impl Rules {
             let (expressions, cross_expressions) = cf_sheet_expression_flags(&sh.cf);
             self.expressions = expressions;
             self.cross_expressions = cross_expressions;
+            self.has_formula_cfvo = cf_sheet_has_formula_cfvo(&sh.cf);
             self.stat_area = cf_stat_area(&sh.cf);
         }
         let has_rules = !sh.cf.blocks.is_empty();
@@ -2335,8 +2725,35 @@ impl Rules {
         }
         let ext_expr = self.cross_expressions || (self.expressions && has_wb_names);
         let mut stats_changed = false;
-        if has_rules && (local_changed || definitions_changed || forced) && self.stat_area > 0 {
+        let need_stats_refresh = local_changed
+            || definitions_changed
+            || forced
+            || (self.has_formula_cfvo && ext_expr);
+        if has_rules && need_stats_refresh && self.stat_area > 0 {
             let offload = !dumping && self.stat_area > 8_192;
+            let force_formula_cfvos = self.has_formula_cfvo && (ext_expr || forced);
+            let sync_refresh = |stats: &mut cf::CfStats,
+                                formulas: &mut sheetcore::formula::RuleFormulas,
+                                has_formula_cfvo: bool| {
+                let changed = if has_formula_cfvo {
+                    let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
+                    cf::refresh_stats_with_eval_opts(
+                        sh,
+                        stats,
+                        |f, r0, c0| {
+                            eval_cfvo_formula_with(wb, sheet_idx, formulas, &mut calc, f, r0, c0)
+                        },
+                        force_formula_cfvos,
+                    )
+                } else {
+                    cf::refresh_stats(sh, stats)
+                };
+                if changed {
+                    // 同步路径改写 UI `stats` 后必须推进 `visual_rev`，避免切回异步 Worker 路径时与旧 Worker 版本号误判相等。
+                    stats.bump_visual_rev();
+                }
+                changed
+            };
             if offload {
                 let worker = self.cf_worker.get_or_insert_with(CfStatsWorker::new);
                 let already_in_flight = worker.in_flight.as_ref().is_some_and(|f| {
@@ -2345,12 +2762,21 @@ impl Rules {
                         && f.cells == *sh.cell_version()
                         && f.cf == sh.cf
                 });
-                if !already_in_flight && !worker.submit(self.active_doc_uid, sh, ctx) {
+                if (!already_in_flight || force_formula_cfvos)
+                    && !worker.submit_with_wb(
+                        self.active_doc_uid,
+                        wb,
+                        sheet_idx,
+                        self.has_formula_cfvo,
+                        force_formula_cfvos,
+                        ctx,
+                    )
+                {
                     self.cf_worker = None;
-                    stats_changed = cf::refresh_stats(sh, stats);
+                    stats_changed = sync_refresh(stats, &mut self.cf_rule_formulas, self.has_formula_cfvo);
                 }
             } else {
-                stats_changed = cf::refresh_stats(sh, stats);
+                stats_changed = sync_refresh(stats, &mut self.cf_rule_formulas, self.has_formula_cfvo);
             }
         }
         let full_dirty = definitions_changed
@@ -4260,7 +4686,8 @@ mod tests {
     fn cf_worker_forget_respects_queue_order_and_rejects_late_results() {
         let _env = crate::test_env::TestEnv::new("cf-stats-retire");
         let ctx = egui::Context::default();
-        let sh = Sheet::new("Stats");
+        let wb = Workbook::new_blank();
+        let sh = wb.sheet(0);
         let (tx, queue) = mpsc::channel();
         let mut worker = CfStatsWorker { tx, reply: None, in_flight: None };
         let mut cache = CfStatsCache::default();
@@ -4269,7 +4696,7 @@ mod tests {
         cache.for_sheet(20, sh.identity).counts.insert(0, 3);
 
         // Closing another tab must not consume the pending result or its cached slices.
-        assert!(worker.submit(20, &sh, &ctx));
+        assert!(worker.submit_with_wb(20, &wb, 0, false, false, &ctx));
         worker.forget_document(10);
         let job = cache.coalesce(queue.try_iter()).unwrap();
         assert_eq!(job.doc_uid, 20);
@@ -4291,18 +4718,19 @@ mod tests {
         assert!(cache.coalesce(queue.try_iter()).is_none());
         assert!(cache.sheets.is_empty());
 
-        assert!(worker.submit(30, &sh, &ctx));
+        assert!(worker.submit_with_wb(30, &wb, 0, false, false, &ctx));
         worker.forget_document(30);
         assert!(cache.coalesce(queue.try_iter()).is_none(), "queued job must be retired");
-        assert!(worker.submit(40, &sh, &ctx));
+        assert!(worker.submit_with_wb(40, &wb, 0, false, false, &ctx));
         worker.forget_document(40);
-        assert!(worker.submit(50, &sh, &ctx));
+        assert!(worker.submit_with_wb(50, &wb, 0, false, false, &ctx));
         assert_eq!(cache.coalesce(queue.try_iter()).unwrap().doc_uid, 50);
     }
 
     #[test]
     fn cf_stats_worker_reuses_slice_cache_across_refreshes() {
-        let mut sh = Sheet::new("CfWorkerReuse");
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
         for r in 0..20u32 {
             sh.set(r, 0, Cell { value: Value::Number((r + 1) as f64), formula: None });
         }
@@ -4321,15 +4749,15 @@ mod tests {
         });
         let mut worker = CfStatsWorker::new();
         let ctx = egui::Context::default();
-        assert!(worker.submit(1, &sh, &ctx));
+        assert!(worker.submit_with_wb(1, &wb, 0, false, false, &ctx));
         let done1 = worker.reply.as_ref().unwrap().1
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("first cf stats job must finish");
         assert_eq!(done1.stats.ranges.get(&0), Some(&(1.0, 20.0)));
 
         // Second refresh on same sheet_id updates range incrementally while worker keeps per-sheet CfStats.
-        sh.set(19, 0, Cell { value: Value::Number(40.0), formula: None });
-        assert!(worker.submit(1, &sh, &ctx));
+        wb.sheet_mut(0).set(19, 0, Cell { value: Value::Number(40.0), formula: None });
+        assert!(worker.submit_with_wb(1, &wb, 0, false, false, &ctx));
         let done2 = worker.reply.as_ref().unwrap().1
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("second cf stats job must finish");
@@ -5933,7 +6361,8 @@ mod tests {
         );
 
         let outcome = app.caches.cf_inputs.refresh_responsive(
-            app.wb.sheet(0),
+            &app.wb,
+            0,
             app.wb.date_system,
             (app.doc_gen, app.wb.coord_epoch()),
             true,
@@ -5969,7 +6398,8 @@ mod tests {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let _ = app.caches.cf_inputs.refresh_responsive(
-                app.wb.sheet(0),
+                &app.wb,
+                0,
                 app.wb.date_system,
                 (app.doc_gen, app.wb.coord_epoch()),
                 false,
@@ -5997,5 +6427,191 @@ mod tests {
         }
         assert_eq!(app.caches.cf_stats.dup_text_count(0, "ALPHA"), 2);
         assert_eq!(app.caches.cf_stats.dup_text_count(1, "BETA"), 2);
+    }
+
+    #[test]
+    fn split_pane_isolates_viewport_and_cf_cache_and_defers_union_prune() {
+        let _env = crate::test_env::TestEnv::new("split-pane-cache-isolation");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        {
+            let sh = app.wb.sheet_mut(0);
+            for r in 0..40u32 {
+                sh.set(r, 0, sheetcore::Cell { value: sheetcore::Value::Number(f64::from(r)), formula: None });
+            }
+            sh.cf.dxfs.push(cf::Dxf {
+                fill: Some([255, 220, 220]),
+                ..Default::default()
+            });
+            let dxf = 0usize;
+            sh.cf.blocks.push(cf::CfBlock {
+                ranges: vec![(0, 0, 39, 0)],
+                rules: vec![cf::CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: cf::CfKind::CellIs {
+                        op: cf::CfOp::Greater,
+                        a: "10".into(),
+                        b: String::new(),
+                        dxf,
+                    },
+                }],
+                pivot: false,
+            });
+        }
+        app.doc.view.split_panes = Some((10, 4));
+        let run_split_frame = |app: &mut crate::SheetApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 640.0))),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.draw_split_grid(ui, ctx, (10, 4)));
+            })
+        };
+        // 第 1 帧填充全部 4 个拆分象限各自的 viewport 与 cf_cache 槽位
+        let _ = run_split_frame(&mut app);
+        assert!(app.caches.cf_inputs.grid.viewport.key.is_some());
+        assert!(app.caches.cf_cache.is_some());
+        for s in 0..3 {
+            assert!(
+                app.caches.cf_inputs.grid.split_viewports[s]
+                    .as_ref()
+                    .and_then(|v| v.key.as_ref())
+                    .is_some(),
+                "split quadrant {s} must retain its own Tier-2 viewport key"
+            );
+            assert!(
+                app.caches.cf_inputs.split_cf_caches[s].is_some(),
+                "split quadrant {s} must retain its own cf_cache slot"
+            );
+        }
+        let vp_keys_frame1: Vec<_> = (0..3)
+            .map(|s| app.caches.cf_inputs.grid.split_viewports[s].as_ref().unwrap().key.clone())
+            .collect();
+        // 第 2 帧静止重绘：每个象限都应命中各自的 Tier-2 viewport 与 cf_cache，不得互相覆盖
+        let _ = run_split_frame(&mut app);
+        let vp_keys_frame2: Vec<_> = (0..3)
+            .map(|s| app.caches.cf_inputs.grid.split_viewports[s].as_ref().unwrap().key.clone())
+            .collect();
+        assert!(vp_keys_frame1 == vp_keys_frame2, "split pane Tier-2 viewport keys must stay stable across idle frames");
+
+        // 验证联合延迟淘汰：两个相距 >128 行的象限在超过 24,576 格时均被保留，不会互相驱逐
+        let mut grid = RetainedGridCache::default();
+        let dummy_cell = PreparedCell {
+            width_bits: 72.0f32.to_bits(),
+            height_bits: 18.0f32.to_bits(),
+            verified_rev: 1,
+            style_id: 0,
+            cf_overlay: None,
+            cell_snap: None,
+            has_link: false,
+            has_rich: false,
+            depends_on_row_neighbors: false,
+            bg_fill: None,
+            pattern: None,
+            cf_bar: None,
+            diagonal: None,
+            borders: [Border::default(); 4],
+            cf_icon: None,
+            accounting_line: None,
+            spark_idx: None,
+            has_cell_image: false,
+            text: PreparedText::Empty,
+        };
+        for r in 0..25_000u32 {
+            grid.cells.insert((r, 0), dummy_cell.clone());
+        }
+        grid.begin_split_frame();
+        grid.record_split_visible_band(5, 25, 0);
+        grid.prune_distant_rows_or_defer(5, 25, 0);
+        assert_eq!(grid.cells.len(), 25_000, "split frame must defer pruning until all quadrants finish");
+        grid.record_split_visible_band(10_000, 10_020, 0);
+        grid.prune_distant_rows_or_defer(10_000, 10_020, 0);
+        grid.finish_split_frame();
+        assert!(grid.cells.contains_key(&(10, 0)), "top split pane rows must be kept");
+        assert!(grid.cells.contains_key(&(10_010, 0)), "bottom split pane rows (>128 apart) must be kept");
+        assert!(!grid.cells.contains_key(&(5_000, 0)), "far unviewed rows must be pruned");
+    }
+
+    #[test]
+    fn allow_dup_fallback_disabled_for_large_stat_area() {
+        let mut rules = Rules::default();
+        assert!(rules.allow_dup_fallback(false));
+        rules.stat_area = 100_000;
+        assert!(!rules.allow_dup_fallback(false), "large stat_area must never trigger sync Dup fallback");
+        assert!(rules.allow_dup_fallback(true), "dumping mode may evaluate synchronously");
+    }
+
+    #[test]
+    fn cross_sheet_formula_cfvo_and_sync_to_async_visual_rev_stay_consistent() {
+        let _env = crate::test_env::TestEnv::new("cf-cross-sheet-cfvo-sync-async");
+        let ctx = egui::Context::default();
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Sheet2"));
+        wb.sheet_mut(1).set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(100.0), formula: None });
+        for r in 0..5u32 {
+            wb.sheet_mut(0).set(r, 0, sheetcore::Cell { value: sheetcore::Value::Number((r + 1) as f64 * 10.0), formula: None });
+        }
+        wb.sheet_mut(0).cf.blocks.push(cf::CfBlock {
+            ranges: vec![(0, 0, 4, 0)],
+            rules: vec![cf::CfRule {
+                priority: 1,
+                stop: false,
+                kind: cf::CfKind::Bar {
+                    color: [80, 140, 220],
+                    neg_color: None,
+                    min: cf::Cfvo { kind: cf::CfvoKind::Num, val: 0.0, formula: String::new() },
+                    max: cf::Cfvo { kind: cf::CfvoKind::Formula, val: 0.0, formula: "=Sheet2!$A$1".into() },
+                    show_value: true,
+                },
+            }],
+            pivot: false,
+        });
+
+        let bar_at_a5 = |wb: &Workbook, stats: &cf::CfStats| {
+            let sh = wb.sheet(0);
+            let mut formulas = sheetcore::formula::RuleFormulas::default();
+            let mut calc = None;
+            cf::overlay_at_with_eval(&sh.cf, stats, sh, 4, 0, |f, r, c| {
+                eval_cfvo_formula_with(wb, 0, &mut formulas, &mut calc, f, r, c)
+            }).bar.unwrap().0
+        };
+        let mut rules = Rules::default();
+        let mut stats = cf::CfStats::default();
+        let out1 = rules.refresh_responsive(&wb, 0, wb.date_system, (1, 0), false, false, false, &ctx, &mut stats);
+        assert_eq!(out1, CfRefreshOutcome::Full);
+        assert_eq!(bar_at_a5(&wb, &stats), 0.5);
+        let rev_after_sync = stats.visual_rev();
+        assert_ne!(rev_after_sync, 0, "sync refresh must bump visual_rev to prevent async desync");
+
+        // 编辑 Sheet2!$A$1（Sheet1 本身 cell_version 不变）：refresh_responsive 必须返回 Full 以刷新跨表 CFVO
+        wb.sheet_mut(1).set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(200.0), formula: None });
+        let out2 = rules.refresh_responsive(&wb, 0, wb.date_system, (2, 0), false, false, false, &ctx, &mut stats);
+        assert_eq!(out2, CfRefreshOutcome::Full);
+        assert_eq!(bar_at_a5(&wb, &stats), 0.25);
+
+        // 验证 sync -> async 转换：先大范围走后台算得 rev_w，再模拟同步路径改写 UI stats（新 rev_s != rev_w），
+        // 下一次后台返回相同旧数据的 worker 结果时不得因 visual_rev 撞等而被丢弃。
+        wb.sheet_mut(0).cf.blocks[0].ranges = vec![(0, 0, 9_999, 0)];
+        let _ = rules.refresh_responsive(&wb, 0, wb.date_system, (3, 0), true, false, false, &ctx, &mut stats);
+        // 等待 worker 完成
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut applied = false;
+        while std::time::Instant::now() < deadline {
+            if rules.refresh_responsive(&wb, 0, wb.date_system, (3, 0), false, false, false, &ctx, &mut stats)
+                == CfRefreshOutcome::Full
+            {
+                applied = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(applied, "async worker stats must apply after sync->async transition");
+        assert_ne!(stats.visual_rev(), rev_after_sync);
+        assert_eq!(bar_at_a5(&wb, &stats), 0.25);
     }
 }

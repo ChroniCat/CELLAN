@@ -1072,6 +1072,7 @@ fn assess_workbook_patch(
         return Err("补丁操作列表 ops 不能为空".to_owned());
     }
     let env = ctx.host.environment_snapshot()?;
+    let caller_pinned_rev = patch.expected_revision.is_some();
     if patch.expected_revision.is_some_and(|rev| rev != env.revision) {
         return Err("补丁指定的工作簿版本已过期，请重新读取后再提交".to_owned());
     }
@@ -1079,7 +1080,11 @@ fn assess_workbook_patch(
     patch.expected_revision = Some(env.revision);
     let mut preview: PatchPreview = ctx.host.preview_patch(patch, ctx.cancel)?;
     if preview.captured_revision != env.revision {
-        return Err("工作簿在准备预览时已更改，请重新读取后再提交".to_owned());
+        if preview.settled_pending_calc && !caller_pinned_rev {
+            patch.expected_revision = Some(preview.captured_revision);
+        } else {
+            return Err("工作簿在准备预览时已更改，请重新读取后再提交".to_owned());
+        }
     }
     let mut risk = patch.max_risk_hint().max(preview.risk);
     if preview.overwritten_non_blank_cells >= BULK_OVERWRITE_CONFIRM_THRESHOLD
@@ -2932,6 +2937,7 @@ mod tests {
                     cells: Vec::new(),
                 }],
                 captured_revision: self.preview_revision.unwrap_or(*self.revision.lock().unwrap()),
+                settled_pending_calc: false,
                 notes: Vec::new(),
             })
         }

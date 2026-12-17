@@ -253,7 +253,11 @@ pub fn append_batch(file: &Path, entries: &[Entry]) -> std::io::Result<()> {
 
 /// 读最后 `limit` 条（新的在后）
 pub fn load(file: &Path, limit: usize) -> Vec<Entry> {
-    let Ok(text) = std::fs::read_to_string(log_path(file)) else {
+    load_entries(&log_path(file), limit)
+}
+
+fn load_entries(path: &Path, limit: usize) -> Vec<Entry> {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
     let mut out: Vec<Entry> = text
@@ -290,10 +294,13 @@ pub fn append_audit(doc: &Path, entry: &Entry) -> std::io::Result<()> {
 
 /// 批量追加结构化审计记录（单次 open/write/close，保留 ROTATE_BYTES 轮转语义与严格 FIFO 顺序）。
 pub fn append_audit_batch(doc: &Path, entries: &[Entry]) -> std::io::Result<()> {
+    append_audit_entries(&audit_log_path(doc), entries)
+}
+
+fn append_audit_entries(p: &Path, entries: &[Entry]) -> std::io::Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
-    let p = audit_log_path(doc);
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -316,21 +323,7 @@ pub fn append_audit_batch(doc: &Path, entries: &[Entry]) -> std::io::Result<()> 
 
 /// 读取最近 N 条持久化审计记录
 pub fn load_audit(doc: &Path, limit: usize) -> Vec<Entry> {
-    let p = audit_log_path(doc);
-    let Ok(text) = std::fs::read_to_string(&p) else {
-        return Vec::new();
-    };
-    let mut out: Vec<Entry> = text
-        .lines()
-        .rev()
-        .take(limit.max(1) * 4)
-        .filter_map(|l| serde_json::from_str::<Entry>(l).ok())
-        .collect();
-    out.reverse();
-    if out.len() > limit {
-        out.drain(0..out.len() - limit);
-    }
-    out
+    load_entries(&audit_log_path(doc), limit)
 }
 
 /// 按操作者、工作表、关键词过滤审计记录
@@ -495,10 +488,12 @@ mod tests {
         let labels: Vec<&str> = got.iter().map(|e| e.label.as_str()).collect();
         assert_eq!(labels, ["op-0", "op-1", "op-2", "op-3", "op-4", "op-5"]);
 
-        let f_audit = tmp("batch-audit");
-        append_audit_batch(&f_audit, &entries[..4]).unwrap();
-        append_audit_batch(&f_audit, &entries[4..]).unwrap();
-        let got_audit = load_audit(&f_audit, 100);
+        // Use the fixture directory for both streams. A temporary document
+        // name alone would still send audit records to the user's profile.
+        let audit = f.with_extension("jsonl");
+        append_audit_entries(&audit, &entries[..4]).unwrap();
+        append_audit_entries(&audit, &entries[4..]).unwrap();
+        let got_audit = load_entries(&audit, 100);
         let a_labels: Vec<&str> = got_audit.iter().map(|e| e.label.as_str()).collect();
         assert_eq!(a_labels, ["op-0", "op-1", "op-2", "op-3", "op-4", "op-5"]);
     }

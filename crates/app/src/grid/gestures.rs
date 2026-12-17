@@ -438,7 +438,8 @@ impl SheetApp {
                     let c = view.x.index_at(cp.x);
                     let r = view.y.index_at(cp.y);
                     let press_mode = std::mem::replace(&mut self.interaction.grid_press_mode, GridPressMode::None);
-                    match &press_mode {
+                    let mut press_mode = press_mode;
+                    match &mut press_mode {
                         GridPressMode::CtrlDeselect {
                             anchor,
                             before_sel,
@@ -446,17 +447,21 @@ impl SheetApp {
                             before_nav_rect,
                             before_extra,
                             before_rects,
+                            last_cut,
                         } => {
                             let cut = self.expand_merge_closure_rect(normalize_cell_rect(*anchor, (r, c)));
-                            self.apply_deselect_from_snapshot(
-                                before_rects,
-                                cut,
-                                *before_sel,
-                                *before_sel_end,
-                                *before_nav_rect,
-                                before_extra,
-                            );
-                            ctx.request_repaint();
+                            // 鼠标静止（扣除矩形未变）时不重复扣除、不 bump extra_sel_rev、不请求重绘
+                            if ctrl_deselect_cut_changed(last_cut, cut) {
+                                self.apply_deselect_from_snapshot(
+                                    before_rects,
+                                    cut,
+                                    *before_sel,
+                                    *before_sel_end,
+                                    *before_nav_rect,
+                                    before_extra,
+                                );
+                                ctx.request_repaint();
+                            }
                         }
                         GridPressMode::ShiftExtend { anchor } => {
                             let prev = (self.sel, self.sel_end, self.interaction.nav_rect);
@@ -716,6 +721,7 @@ impl SheetApp {
                                             is_row: false,
                                             anchor,
                                             deselect: None,
+                                            last_cur: None,
                                         });
                                         ctx.request_repaint();
                                     }
@@ -741,6 +747,7 @@ impl SheetApp {
                                             is_row: false,
                                             anchor: c,
                                             deselect: deselect_snap,
+                                            last_cur: None,
                                         });
                                         if self.editor.wiz_pick.is_some() {
                                             self.editor.wiz_pick_armed = true;
@@ -803,6 +810,7 @@ impl SheetApp {
                                             is_row: true,
                                             anchor,
                                             deselect: None,
+                                            last_cur: None,
                                         });
                                         ctx.request_repaint();
                                     }
@@ -828,6 +836,7 @@ impl SheetApp {
                                             is_row: true,
                                             anchor: r,
                                             deselect: deselect_snap,
+                                            last_cur: None,
                                         });
                                         if self.editor.wiz_pick.is_some() {
                                             self.editor.wiz_pick_armed = true;
@@ -850,14 +859,26 @@ impl SheetApp {
                         let dt = ui.input(|i| i.stable_dt);
                         let delta = edge_autoscroll(p, content_rect, dt);
                         let anchor = drag.anchor;
+                        let cur = if drag.is_row {
+                            view.y.index_at(p.y.clamp(content_rect.top() + 1.0, content_rect.bottom() - 1.0))
+                        } else {
+                            view.x.index_at(p.x.clamp(content_rect.left() + 1.0, content_rect.right() - 1.0))
+                        };
+                        // 鼠标静止时终点行/列不变：四个分支均跳过选区重算与重绘（自动滚动另行请求重绘）
+                        let cur_changed = header_drag_cur_changed(drag.last_cur, cur);
+                        if cur_changed {
+                            if let Some(d) = self.interaction.header_sel_drag.as_mut() {
+                                d.last_cur = Some(cur);
+                            }
+                        }
                         if drag.is_row {
                             if delta.y.abs() > 0.01 {
                                 self.interaction.scroll_target = None;
                                 self.doc.view.scroll.y = (self.doc.view.scroll.y + delta.y).max(0.0);
                                 ctx.request_repaint();
                             }
-                            let cur = view.y.index_at(p.y.clamp(content_rect.top() + 1.0, content_rect.bottom() - 1.0));
-                            if let Some(snap) = &drag.deselect {
+                            if !cur_changed {
+                            } else if let Some(snap) = &drag.deselect {
                                 let (r1, r2) = (anchor.min(cur), anchor.max(cur));
                                 self.apply_deselect_from_snapshot(
                                     &snap.before_rects,
@@ -891,8 +912,8 @@ impl SheetApp {
                                 self.doc.view.scroll.x = (self.doc.view.scroll.x + delta.x).max(0.0);
                                 ctx.request_repaint();
                             }
-                            let cur = view.x.index_at(p.x.clamp(content_rect.left() + 1.0, content_rect.right() - 1.0));
-                            if let Some(snap) = &drag.deselect {
+                            if !cur_changed {
+                            } else if let Some(snap) = &drag.deselect {
                                 let (c1, c2) = (anchor.min(cur), anchor.max(cur));
                                 self.apply_deselect_from_snapshot(
                                     &snap.before_rects,
@@ -1664,6 +1685,7 @@ impl SheetApp {
                     before_nav_rect,
                     before_extra,
                     before_rects,
+                    last_cut: Some(hit_rect),
                 });
             }
             let previous = self.expand_single_merge_rect(self.sel_rect());
@@ -1706,5 +1728,43 @@ impl SheetApp {
         self.sel = hit;
         self.sel_end = hit;
         Some(GridPressMode::Replace { anchor: hit })
+    }
+}
+
+/// Ctrl 反选拖动的变更守卫：扣除矩形与上次一致时返回 `false`（鼠标静止不重算/不重绘）。
+pub(super) fn ctrl_deselect_cut_changed(last_cut: &mut Option<CellRect>, cut: CellRect) -> bool {
+    if *last_cut == Some(cut) {
+        return false;
+    }
+    *last_cut = Some(cut);
+    true
+}
+
+/// 行号/列标拖选的变更守卫：终点行/列与上次一致时返回 `false`。
+pub(super) fn header_drag_cur_changed(last_cur: Option<u32>, cur: u32) -> bool {
+    last_cur != Some(cur)
+}
+
+#[cfg(test)]
+mod stationary_drag_guard_tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_deselect_stationary_pointer_does_not_reapply() {
+        let mut last = Some((3, 3, 3, 3));
+        assert!(!ctrl_deselect_cut_changed(&mut last, (3, 3, 3, 3)), "按下时已应用的扣除区不应重复执行");
+        assert!(ctrl_deselect_cut_changed(&mut last, (3, 3, 5, 4)));
+        assert_eq!(last, Some((3, 3, 5, 4)));
+        for _ in 0..100 {
+            assert!(!ctrl_deselect_cut_changed(&mut last, (3, 3, 5, 4)), "静止 100 帧不应触发重算/重绘");
+        }
+        assert!(ctrl_deselect_cut_changed(&mut last, (3, 3, 3, 3)), "拖回原点必须重新应用");
+    }
+
+    #[test]
+    fn header_drag_stationary_pointer_does_not_reapply() {
+        assert!(header_drag_cur_changed(None, 7), "首帧必须应用");
+        assert!(!header_drag_cur_changed(Some(7), 7));
+        assert!(header_drag_cur_changed(Some(7), 8));
     }
 }

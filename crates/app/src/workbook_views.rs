@@ -644,7 +644,11 @@ impl SheetApp {
         }
         // The active pane renders last so keyboard navigation and the formula editor retain its geometry.
         tiles.sort_by_key(|(i, _)| *i == panes.active);
-        for (i, tile) in tiles {
+        let tile_count = tiles.len();
+        self.caches.cf_inputs.prepare_split_frame(&mut self.caches.cf_cache);
+        for (order_idx, (i, tile)) in tiles.into_iter().enumerate() {
+            let is_last = order_idx + 1 == tile_count;
+            self.caches.cf_inputs.enter_split_slot(i, &mut self.caches.cf_cache);
             self.doc.view.scroll = panes.offsets[i];
             self.interaction.scroll_target = None;
             let mut child = ui.new_child(
@@ -656,7 +660,9 @@ impl SheetApp {
             self.draw_grid_contents(&mut child, ctx, i != panes.active);
             // Keep wheel scrolling responsive when another quadrant has keyboard focus.
             panes.offsets[i] = self.interaction.scroll_target.take().unwrap_or(self.doc.view.scroll);
+            self.caches.cf_inputs.leave_split_slot(i, is_last, &mut self.caches.cf_cache);
         }
+        self.caches.cf_inputs.finish_split_frame();
         let split_bar_col = crate::theme::palette().card_border;
         for bar in bars {
             ui.painter().rect_filled(bar, 0., split_bar_col);

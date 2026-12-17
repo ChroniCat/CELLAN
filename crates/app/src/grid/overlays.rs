@@ -530,14 +530,24 @@ impl SheetApp {
                 let fill = Color32::from_rgba_unmultiplied(wf.r(), wf.g(), wf.b(), 42);
                 let border = wf;
                 let tag_fg = canvas_pal.on_warn();
-                for (idx, &(pr1, pc1, pr2, pc2)) in preview.rects.iter().enumerate() {
+                let preview_index = ai_preview_spatial_index(ctx, preview);
+                let vis_r1 = view.y.index_at(clip.top());
+                let vis_r2 = view.y.index_at(clip.bottom());
+                let vis_c1 = view.x.index_at(clip.left());
+                let vis_c2 = view.x.index_at(clip.right());
+                let frozen_y = view.y.frozen_index;
+                let frozen_x = view.x.frozen_index;
+                let mut draw_rect_entry = |(pr1, pc1, pr2, pc2, idx): (u32, u32, u32, u32, usize)| {
+                    if !(pc2 >= vis_c1 && pc1 <= vis_c2) && !(frozen_x > 0 && pc1 < frozen_x) {
+                        return;
+                    }
                     let x0 = view.x.position(pc1);
                     let y0 = view.y.position(pr1);
                     let x1 = view.x.end_position(pc2);
                     let y1 = view.y.end_position(pr2);
                     let rr = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
                     if !rr.intersects(clip) {
-                        continue;
+                        return;
                     }
                     pp.rect_filled(rr, 0.0, fill);
                     pp.rect_stroke(rr, 0.0, Stroke::new(2.0_f32, border), egui::StrokeKind::Inside);
@@ -555,18 +565,22 @@ impl SheetApp {
                             tag_fg,
                         );
                     }
+                };
+                if frozen_y > 0 {
+                    preview_index.visit_row_range(0, frozen_y - 1, &mut draw_rect_entry);
+                }
+                let body_r1 = if frozen_y > 0 { vis_r1.max(frozen_y) } else { vis_r1 };
+                if body_r1 <= vis_r2 {
+                    preview_index.visit_row_range(body_r1, vis_r2, &mut draw_rect_entry);
                 }
                 if let Some(hp) = resp.hover_pos() {
                     if clip.contains(hp) {
                         let hr = view.y.index_at(hp.y);
                         let hc = view.x.index_at(hp.x);
-                        let in_preview_rect = preview
-                            .rects
-                            .iter()
-                            .any(|&(r1, c1, r2, c2)| hr >= r1 && hr <= r2 && hc >= c1 && hc <= c2);
+                        let in_preview_rect = preview_index.contains_cell(hr, hc);
                         if in_preview_rect
-                            && let Some((_, _, old_v, new_v)) =
-                                preview.cells.iter().find(|(r, c, _, _)| *r == hr && *c == hc)
+                            && let Some(cell_idx) = preview_index.find_cell_index(hr, hc)
+                            && let Some((_, _, old_v, new_v)) = preview.cells.get(cell_idx)
                         {
                             let old_txt = if old_v.is_empty() { "（空）" } else { old_v.as_str() };
                             let tip_txt = format!(
@@ -792,5 +806,150 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// AI 待确认预览矩形与单元格差异的缓存空间索引（按 `Arc::as_ptr` + 长度在 `egui` 临时区缓存），
+/// 将每帧绘制与鼠标悬停判定从 O(N)（最高 10 万矩形）降至 O(log N + K_visible)。
+#[derive(Clone)]
+struct AiPreviewSpatialIndex {
+    key: (usize, usize, usize),
+    /// 按 `(r1, c1)` 排序后的 `(r1, c1, r2, c2, orig_idx)`
+    sorted_rects: Vec<(u32, u32, u32, u32, usize)>,
+    /// 单调非减前缀最大 `r2`：`prefix_max_r2[i] = max_{j<=i} sorted_rects[j].2`
+    prefix_max_r2: Vec<u32>,
+    /// 按 `(r, c)` 排序后的 `(r, c, orig_cell_idx)` 供 O(log C) 悬停差异查询
+    sorted_cells: Vec<(u32, u32, usize)>,
+}
+
+impl AiPreviewSpatialIndex {
+    fn build(
+        key: (usize, usize, usize),
+        rects: &[(u32, u32, u32, u32)],
+        cells: &[(u32, u32, String, String)],
+    ) -> Self {
+        let mut sorted_rects: Vec<(u32, u32, u32, u32, usize)> = rects
+            .iter()
+            .enumerate()
+            .map(|(idx, &(r1, c1, r2, c2))| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2), idx))
+            .collect();
+        sorted_rects.sort_unstable_by_key(|&(r1, c1, r2, c2, idx)| (r1, c1, r2, c2, idx));
+        let mut prefix_max_r2 = Vec::with_capacity(sorted_rects.len());
+        let mut cur_max = 0u32;
+        for &(_, _, r2, _, _) in &sorted_rects {
+            cur_max = cur_max.max(r2);
+            prefix_max_r2.push(cur_max);
+        }
+        let mut sorted_cells: Vec<(u32, u32, usize)> = cells
+            .iter()
+            .enumerate()
+            .map(|(idx, (r, c, _, _))| (*r, *c, idx))
+            .collect();
+        sorted_cells.sort_unstable_by_key(|&(r, c, idx)| (r, c, idx));
+        Self {
+            key,
+            sorted_rects,
+            prefix_max_r2,
+            sorted_cells,
+        }
+    }
+
+    fn visit_row_range(
+        &self,
+        vis_r1: u32,
+        vis_r2: u32,
+        mut f: impl FnMut((u32, u32, u32, u32, usize)),
+    ) {
+        if self.sorted_rects.is_empty() || vis_r1 > vis_r2 {
+            return;
+        }
+        let hi = self.sorted_rects.partition_point(|r| r.0 <= vis_r2);
+        if hi == 0 {
+            return;
+        }
+        let lo = self.prefix_max_r2[..hi].partition_point(|&mr2| mr2 < vis_r1);
+        for &entry in &self.sorted_rects[lo..hi] {
+            if entry.2 >= vis_r1 {
+                f(entry);
+            }
+        }
+    }
+
+    fn contains_cell(&self, row: u32, col: u32) -> bool {
+        if self.sorted_rects.is_empty() {
+            return false;
+        }
+        let hi = self.sorted_rects.partition_point(|r| r.0 <= row);
+        if hi == 0 {
+            return false;
+        }
+        let lo = self.prefix_max_r2[..hi].partition_point(|&mr2| mr2 < row);
+        self.sorted_rects[lo..hi]
+            .iter()
+            .any(|&(r1, c1, r2, c2, _)| row >= r1 && row <= r2 && col >= c1 && col <= c2)
+    }
+
+    fn find_cell_index(&self, row: u32, col: u32) -> Option<usize> {
+        let pos = self
+            .sorted_cells
+            .partition_point(|&(r, c, _)| (r, c) < (row, col));
+        self.sorted_cells
+            .get(pos)
+            .filter(|&&(r, c, _)| r == row && c == col)
+            .map(|&(_, _, idx)| idx)
+    }
+}
+
+fn ai_preview_spatial_index(
+    ctx: &egui::Context,
+    preview: &std::sync::Arc<crate::ai_agent::AiPendingPreview>,
+) -> std::sync::Arc<AiPreviewSpatialIndex> {
+    let key = (
+        std::sync::Arc::as_ptr(preview) as usize,
+        preview.rects.len(),
+        preview.cells.len(),
+    );
+    let cache_id = egui::Id::new("ai_preview_spatial_index_cache");
+    if let Some(cached) = ctx.data(|d| {
+        d.get_temp::<std::sync::Arc<AiPreviewSpatialIndex>>(cache_id)
+            .filter(|c| c.key == key)
+    }) {
+        return cached;
+    }
+    let built = std::sync::Arc::new(AiPreviewSpatialIndex::build(
+        key,
+        &preview.rects,
+        &preview.cells,
+    ));
+    ctx.data_mut(|d| d.insert_temp(cache_id, built.clone()));
+    built
+}
+
+#[cfg(test)]
+mod ai_preview_spatial_tests {
+    use super::*;
+
+    #[test]
+    fn ai_preview_spatial_index_culls_100k_rects_and_matches_tall_rects() {
+        let mut rects: Vec<(u32, u32, u32, u32)> = (0..100_000u32)
+            .map(|i| (i * 2, 0, i * 2, 3))
+            .collect();
+        // 加入一个跨 50000 行的超高矩形与逆序项验证 prefix_max_r2
+        rects.push((10, 5, 60_000, 7));
+        let cells = vec![
+            (50_000, 1, "old".into(), "new".into()),
+            (50_000, 6, "a".into(), "b".into()),
+        ];
+        let idx = AiPreviewSpatialIndex::build((1, rects.len(), cells.len()), &rects, &cells);
+        let mut hit = Vec::new();
+        idx.visit_row_range(50_000, 50_010, |e| hit.push(e));
+        // 仅命中 50000..=50010 的偶数行（6 个）+ 跨行矩形 (10,5,60000,7)
+        assert_eq!(hit.len(), 7);
+        assert!(hit.iter().any(|e| e.0 == 10 && e.2 == 60_000));
+        assert!(idx.contains_cell(50_000, 6));
+        assert!(idx.contains_cell(50_000, 2));
+        assert!(!idx.contains_cell(50_001, 2));
+        assert_eq!(idx.find_cell_index(50_000, 6), Some(1));
+        assert_eq!(idx.find_cell_index(50_000, 2), None);
     }
 }

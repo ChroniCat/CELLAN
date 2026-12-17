@@ -1555,6 +1555,173 @@ impl AxisStylePatch {
     }
 }
 
+/// Span+palette compressed representation of row/column default styles.
+/// Eliminates per-index expansion of `AxisStyles` across `Ctrl+A` / 150k+ styled rows.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AxisStyleSpanPatch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub palette: Vec<crate::style::CellStyle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<(u32, u32, Option<u16>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cols: Vec<(u32, u32, Option<u16>)>,
+}
+
+impl AxisStyleSpanPatch {
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.cols.is_empty()
+    }
+
+    pub fn is_within_limits(&self) -> bool {
+        self.palette.len() <= u16::MAX as usize + 1
+            && self.rows.len() <= MAX_BATCH_ITEMS
+            && self.cols.len() <= MAX_BATCH_ITEMS
+            && self.rows.iter().all(|&(lo, hi, idx)| {
+                lo <= hi && hi < MAX_ROWS && idx.is_none_or(|i| (i as usize) < self.palette.len())
+            })
+            && self.cols.iter().all(|&(lo, hi, idx)| {
+                lo <= hi && hi < MAX_COLS && idx.is_none_or(|i| (i as usize) < self.palette.len())
+            })
+    }
+
+    pub fn contains_row(&self, row: u32) -> bool {
+        self.rows.iter().any(|&(lo, hi, _)| row >= lo && row <= hi)
+    }
+
+    pub fn contains_col(&self, col: u32) -> bool {
+        self.cols.iter().any(|&(lo, hi, _)| col >= lo && col <= hi)
+    }
+
+    pub fn first_anchor(&self) -> (u32, u32) {
+        self.rows
+            .first()
+            .map(|&(lo, _, _)| (lo, 0))
+            .or_else(|| self.cols.first().map(|&(lo, _, _)| (0, lo)))
+            .unwrap_or_default()
+    }
+
+    pub fn total_indices(&self) -> usize {
+        let row_n: usize = self
+            .rows
+            .iter()
+            .map(|&(lo, hi, _)| (hi.saturating_sub(lo) as usize).saturating_add(1))
+            .fold(0usize, usize::saturating_add);
+        let col_n: usize = self
+            .cols
+            .iter()
+            .map(|&(lo, hi, _)| (hi.saturating_sub(lo) as usize).saturating_add(1))
+            .fold(0usize, usize::saturating_add);
+        row_n.saturating_add(col_n)
+    }
+
+    /// Compress an expanded legacy [`AxisStylePatch`] into a deduped palette + coalesced spans.
+    pub fn from_legacy(patch: &AxisStylePatch) -> Self {
+        let mut palette: Vec<crate::style::CellStyle> = Vec::new();
+        let mut by_hash: HashMap<u64, Vec<u16>> = HashMap::new();
+        let mut intern = |st: &crate::style::CellStyle| -> Option<u16> {
+            let h = cell_style_hash(st);
+            if let Some(bucket) = by_hash.get(&h) {
+                for &idx in bucket {
+                    if &palette[idx as usize] == st {
+                        return Some(idx);
+                    }
+                }
+            }
+            let idx = u16::try_from(palette.len()).ok()?;
+            palette.push(st.clone());
+            by_hash.entry(h).or_default().push(idx);
+            Some(idx)
+        };
+        let mut compress_axis = |items: &[(u32, Option<crate::style::CellStyle>)]| -> Vec<(u32, u32, Option<u16>)> {
+            if items.is_empty() {
+                return Vec::new();
+            }
+            let mut indexed: Vec<(u32, Option<u16>)> = Vec::with_capacity(items.len());
+            for (pos, st_opt) in items {
+                let idx = st_opt.as_ref().and_then(&mut intern);
+                indexed.push((*pos, idx));
+            }
+            if !indexed.windows(2).all(|w| w[0].0 < w[1].0) {
+                // Keep last write per duplicate index while preserving sorted order.
+                let mut dedup: BTreeMap<u32, Option<u16>> = BTreeMap::new();
+                for (pos, idx) in indexed {
+                    dedup.insert(pos, idx);
+                }
+                indexed = dedup.into_iter().collect();
+            }
+            let mut spans: Vec<(u32, u32, Option<u16>)> = Vec::new();
+            for (pos, idx) in indexed {
+                if let Some(last) = spans.last_mut()
+                    && last.2 == idx
+                    && last.1.checked_add(1) == Some(pos)
+                {
+                    last.1 = pos;
+                } else {
+                    spans.push((pos, pos, idx));
+                }
+            }
+            spans
+        };
+        let rows = compress_axis(&patch.rows);
+        let cols = compress_axis(&patch.cols);
+        Self { palette, rows, cols }
+    }
+
+    /// Stream bounded legacy [`AxisStylePatch`] chunks for Gen 8 / legacy peers without
+    /// expanding all spans into memory at once. Returns early if `f` returns `false`.
+    pub fn for_each_legacy_chunk(
+        &self,
+        max_entries_per_chunk: usize,
+        mut f: impl FnMut(AxisStylePatch) -> bool,
+    ) {
+        let cap = max_entries_per_chunk.max(1);
+        let mut cur_rows = Vec::with_capacity(cap.min(256));
+        for &(lo, hi, idx) in &self.rows {
+            let st = idx.and_then(|i| self.palette.get(i as usize).cloned());
+            for r in lo..=hi {
+                cur_rows.push((r, st.clone()));
+                if cur_rows.len() >= cap {
+                    if !f(AxisStylePatch {
+                        rows: std::mem::take(&mut cur_rows),
+                        cols: Vec::new(),
+                    }) {
+                        return;
+                    }
+                }
+            }
+        }
+        if !cur_rows.is_empty()
+            && !f(AxisStylePatch {
+                rows: cur_rows,
+                cols: Vec::new(),
+            })
+        {
+            return;
+        }
+        let mut cur_cols = Vec::with_capacity(cap.min(256));
+        for &(lo, hi, idx) in &self.cols {
+            let st = idx.and_then(|i| self.palette.get(i as usize).cloned());
+            for c in lo..=hi {
+                cur_cols.push((c, st.clone()));
+                if cur_cols.len() >= cap {
+                    if !f(AxisStylePatch {
+                        rows: Vec::new(),
+                        cols: std::mem::take(&mut cur_cols),
+                    }) {
+                        return;
+                    }
+                }
+            }
+        }
+        if !cur_cols.is_empty() {
+            let _ = f(AxisStylePatch {
+                rows: Vec::new(),
+                cols: cur_cols,
+            });
+        }
+    }
+}
+
 /// 零深拷贝序列化快照分片（直接借用 `&Op` 引用避免 `Arc::unwrap_or_clone` 复制百万节点）
 #[derive(Serialize)]
 pub struct SnapshotRef<'a> {
@@ -1609,6 +1776,9 @@ pub const fn remap_sheet_index_reorder(sheet: usize, from: usize, to: usize) -> 
 /// - Gen 7：整笔协作事务同步显式动态数组声明（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
 /// - Gen 8（`N - 1`）：v3 LZ4 线缆压缩、二进制覆盖分片/样式调色板/批量合并快照、紧凑 UTF-16 代理对编码；
 /// - Gen 9（`N`）：独立低优先级二进制分片媒体通道（内容寻址 SHA-256 按需拉取 + 后台回填，取代快照内联 Base64 图片）。
+///   整行、整列的样式编码由每次连接的 `Hello` 和 `Welcome` 单独协商。
+///   客户端声明最高 `style_wire_version`，宿主回复双方支持的最高版本。
+///   Gen 8 或缺少该字段的 Gen 9 使用逐项分片。双方都支持 v1 时才发送区间和调色板。
 pub const PROTOCOL_GEN_CURRENT: u16 = 9;
 
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
@@ -1634,6 +1804,25 @@ pub const PROTOCOL_GEN_COMPACT_PERF_V8: u16 = 8;
 
 /// 引入独立低优先级二进制分片媒体通道（`Msg::MediaGet`/`MediaChunk`/`MediaError`/`MediaCancel`、`0x0F..=0x12`）与轻量级图片/单元格图片摘要清单的协议代际。
 pub const PROTOCOL_GEN_MEDIA_CHANNEL: u16 = 9;
+
+/// 首次支持可选样式编码协商的协议代际。早期 Gen 9 只支持逐项编码。
+pub const PROTOCOL_GEN_STYLE_WIRE: u16 = 9;
+/// 本端支持的最高样式编码版本。版本 0 为原有逐项编码，版本 1 增加区间和调色板。
+pub const STYLE_WIRE_VERSION: u16 = 1;
+
+const fn negotiated_style_wire_version(protocol_gen: u16, peer_version: u16) -> u16 {
+    if protocol_gen < PROTOCOL_GEN_STYLE_WIRE {
+        0
+    } else if peer_version < STYLE_WIRE_VERSION {
+        peer_version
+    } else {
+        STYLE_WIRE_VERSION
+    }
+}
+
+fn is_legacy_style_wire(version: &u16) -> bool {
+    *version == 0
+}
 
 /// 未携带 `protocol_gen` 字段的 v1.99 过渡客户端（已宣告 `reorder_tx: true`）映射到的代际号。
 pub const PROTOCOL_GEN_LEGACY_TRANSITION: u16 = 2;
@@ -1968,6 +2157,7 @@ pub fn is_protocol_upgrade_message(msg: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProtocolCapabilities {
     pub protocol_gen: u16,
+    pub style_wire_version: u16,
     // --- Baseline capabilities (guaranteed true in Gen 3+) ---
     pub reorder_tx: bool,
     pub cell_shifts: bool,
@@ -1995,6 +2185,7 @@ impl ProtocolCapabilities {
     pub const fn current_with_transport(binary_v3: bool, compact_v3: bool) -> Self {
         Self {
             protocol_gen: PROTOCOL_GEN_CURRENT,
+            style_wire_version: STYLE_WIRE_VERSION,
             reorder_tx: true,
             cell_shifts: true,
             sort_permutation: true,
@@ -2018,6 +2209,7 @@ impl ProtocolCapabilities {
     #[allow(clippy::too_many_arguments)]
     pub const fn from_hello_fields(
         protocol_gen: u16,
+        style_wire_version: u16,
         reorder_tx: bool,
         cell_shifts: bool,
         sort_permutation: bool,
@@ -2038,11 +2230,13 @@ impl ProtocolCapabilities {
         if eff_gen >= PROTOCOL_GEN_CURRENT {
             Self {
                 protocol_gen: eff_gen,
+                style_wire_version: negotiated_style_wire_version(eff_gen, style_wire_version),
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
             Self {
                 protocol_gen: eff_gen,
+                style_wire_version: negotiated_style_wire_version(eff_gen, style_wire_version),
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2067,6 +2261,7 @@ impl ProtocolCapabilities {
     #[allow(clippy::too_many_arguments)]
     pub const fn from_welcome_fields(
         protocol_gen: u16,
+        style_wire_version: u16,
         reorder_tx: bool,
         cell_shifts: bool,
         sort_permutation: bool,
@@ -2089,11 +2284,13 @@ impl ProtocolCapabilities {
         if eff_gen >= PROTOCOL_GEN_CURRENT {
             Self {
                 protocol_gen: eff_gen,
+                style_wire_version: negotiated_style_wire_version(eff_gen, style_wire_version),
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
             Self {
                 protocol_gen: eff_gen,
+                style_wire_version: negotiated_style_wire_version(eff_gen, style_wire_version),
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2188,6 +2385,11 @@ impl ProtocolCapabilities {
     #[inline]
     pub const fn supports_media_channel(&self) -> bool {
         self.protocol_gen >= PROTOCOL_GEN_MEDIA_CHANNEL
+    }
+
+    #[inline]
+    pub const fn supports_axis_spans(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_STYLE_WIRE && self.style_wire_version >= 1
     }
 
     #[inline]
@@ -2374,6 +2576,9 @@ pub enum Msg {
         /// 客户端要求的最低协作协议代际（0 表示未携带代际字段的既有旧客户端）。
         #[serde(default)]
         min_protocol_gen: u16,
+        /// Maximum supported style encoding. Absent on unextended Gen 9 and Gen 8.
+        #[serde(default, skip_serializing_if = "is_legacy_style_wire")]
+        style_wire_version: u16,
         // === Baseline wire-compat flags（当前代际由协议保证，N-1 按实际宣告协商） ===
         // Older peers cannot replay defined-name changes in cell-shift history.
         #[serde(default, rename = "cell_shifts_v2")]
@@ -2426,6 +2631,9 @@ pub enum Msg {
         protocol_gen: u16,
         #[serde(default)]
         min_protocol_gen: u16,
+        /// Encoding selected from the client offer and the host capability.
+        #[serde(default, skip_serializing_if = "is_legacy_style_wire")]
+        style_wire_version: u16,
         #[serde(default)]
         delta_sync: bool,
         #[serde(default)]
@@ -2508,6 +2716,13 @@ pub enum Msg {
         ts: u64,
         patch: AxisStylePatch,
     },
+    /// Span+palette compressed row/column default style change (style wire v1).
+    AxisStyleSpanOp {
+        site: u32,
+        sheet: usize,
+        ts: u64,
+        patch: AxisStyleSpanPatch,
+    },
     /// 合并 / 取消合并
     MergeOp {
         site: u32,
@@ -2555,6 +2770,11 @@ pub enum Msg {
     AxisStyleSnapshot {
         sheet: usize,
         patch: AxisStylePatch,
+    },
+    /// Span+palette compressed row/column default style snapshot (style wire v1).
+    AxisStyleSpanSnapshot {
+        sheet: usize,
+        patch: AxisStyleSpanPatch,
     },
     /// 宿主单调进度水位（供客户端闪断重连增量恢复；可选携带刚确认的站点与最大逻辑时间戳）
     Watermark {
@@ -3126,6 +3346,7 @@ impl Msg {
         match *self {
             Msg::Hello {
                 protocol_gen,
+                style_wire_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3143,6 +3364,7 @@ impl Msg {
                 ..
             } => Some(ProtocolCapabilities::from_hello_fields(
                 protocol_gen,
+                style_wire_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3160,6 +3382,7 @@ impl Msg {
             )),
             Msg::Welcome {
                 protocol_gen,
+                style_wire_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3179,6 +3402,7 @@ impl Msg {
                 ..
             } => Some(ProtocolCapabilities::from_welcome_fields(
                 protocol_gen,
+                style_wire_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3237,7 +3461,8 @@ impl Msg {
             Msg::SortData { first_ts, items } => *first_ts <= limit
                 && items.iter().all(|(op, _)| op.ts < first_ts.saturating_add(MAX_SORT_CELLS)),
             Msg::StyleOp { ts, .. } | Msg::StylePaletteOp { ts, .. }
-            | Msg::AxisStyleOp { ts, .. } | Msg::MergeOp { ts, .. }
+            | Msg::AxisStyleOp { ts, .. } | Msg::AxisStyleSpanOp { ts, .. }
+            | Msg::MergeOp { ts, .. }
             | Msg::SheetMetaOp { ts, .. } => *ts <= limit,
             // 重连游标是房间水位。结构、粘贴和透视事务的编辑时间戳由主持人分配。
             _ => true,
@@ -3305,6 +3530,9 @@ impl Msg {
             Msg::AxisStyleOp { sheet, ts, patch, .. } => {
                 *sheet < MAX_SHEET_INDEX && ts_ok(*ts) && patch.is_within_limits()
             }
+            Msg::AxisStyleSpanOp { sheet, ts, patch, .. } => {
+                *sheet < MAX_SHEET_INDEX && ts_ok(*ts) && patch.is_within_limits()
+            }
             Msg::MergeOp { sheet, ts, r1, c1, r2, c2, .. } => {
                 cell_in_bounds(*sheet, *r1, *c1)
                     && cell_in_bounds(*sheet, *r2, *c2)
@@ -3342,6 +3570,9 @@ impl Msg {
                     })
             }
             Msg::AxisStyleSnapshot { sheet, patch } => {
+                *sheet < MAX_SHEET_INDEX && patch.is_within_limits()
+            }
+            Msg::AxisStyleSpanSnapshot { sheet, patch } => {
                 *sheet < MAX_SHEET_INDEX && patch.is_within_limits()
             }
             Msg::Watermark { seq, structure_revision, ack_ts, .. } => {
@@ -6209,6 +6440,154 @@ impl StructuralBatch {
         Some(rect)
     }
 
+    /// Shift/delete sorted non-overlapping inclusive axis spans `(lo, hi, val)` in `O(|spans| * |ops|)`
+    /// without ever expanding spans into individual indices.
+    pub fn map_axis_spans<T: Clone + PartialEq>(
+        &self,
+        is_row: bool,
+        mut spans: Vec<(u32, u32, T)>,
+    ) -> Vec<(u32, u32, T)> {
+        let limit = if is_row { MAX_ROWS } else { MAX_COLS };
+        for op in &self.ops {
+            if spans.is_empty() {
+                break;
+            }
+            match op {
+                BatchSheetOp::Structural(s) => {
+                    use crate::structural::Structural as S;
+                    let (at, n, delete) = match (is_row, s) {
+                        (true, &S::InsertRows { at, n }) => (at, n, false),
+                        (true, &S::DeleteRows { at, n }) => (at, n, true),
+                        (false, &S::InsertCols { at, n }) => (at, n, false),
+                        (false, &S::DeleteCols { at, n }) => (at, n, true),
+                        _ => continue,
+                    };
+                    if n == 0 {
+                        continue;
+                    }
+                    let mut next: Vec<(u32, u32, T)> = Vec::with_capacity(spans.len() + 1);
+                    for (lo, hi, val) in spans {
+                        if !delete {
+                            if hi < at {
+                                next.push((lo, hi, val));
+                            } else if lo >= at {
+                                if let Some(nlo) = lo.checked_add(n)
+                                    && nlo < limit
+                                {
+                                    let nhi = hi.saturating_add(n).min(limit - 1);
+                                    next.push((nlo, nhi, val));
+                                }
+                            } else {
+                                next.push((lo, at - 1, val.clone()));
+                                if let Some(nlo) = at.checked_add(n)
+                                    && nlo < limit
+                                {
+                                    let nhi = hi.saturating_add(n).min(limit - 1);
+                                    next.push((nlo, nhi, val));
+                                }
+                            }
+                        } else {
+                            let del_end = at.saturating_add(n);
+                            if hi < at {
+                                next.push((lo, hi, val));
+                            } else if lo >= del_end {
+                                next.push((lo - n, hi - n, val));
+                            } else {
+                                if lo < at {
+                                    next.push((lo, at - 1, val.clone()));
+                                }
+                                if hi >= del_end {
+                                    next.push((at, hi - n, val));
+                                }
+                            }
+                        }
+                    }
+                    spans = next;
+                }
+                BatchSheetOp::DeleteRowIntervals(del) if is_row => {
+                    let mut next: Vec<(u32, u32, T)> = Vec::with_capacity(spans.len());
+                    for (mut lo, hi, val) in spans {
+                        // Walk deleted intervals intersecting `[lo, hi]` in O(|spans| + |intervals|).
+                        let mut di = del.intervals.partition_point(|&(_, de)| de < lo);
+                        let mut prefix_removed = del.prefix_deleted[di];
+                        while lo <= hi && di < del.intervals.len() {
+                            let (ds, de) = del.intervals[di];
+                            if ds > hi {
+                                break;
+                            }
+                            if lo < ds {
+                                let seg_hi = ds - 1;
+                                next.push((lo - prefix_removed, seg_hi - prefix_removed, val.clone()));
+                            }
+                            prefix_removed = del.prefix_deleted[di + 1];
+                            let Some(after) = de.checked_add(1) else {
+                                lo = u32::MAX;
+                                break;
+                            };
+                            lo = after;
+                            di += 1;
+                        }
+                        if lo <= hi {
+                            next.push((lo - prefix_removed, hi - prefix_removed, val));
+                        }
+                    }
+                    spans = next;
+                }
+                BatchSheetOp::InsertRowRuns(ins) if is_row => {
+                    let mut next: Vec<(u32, u32, T)> = Vec::with_capacity(spans.len());
+                    for (mut lo, hi, val) in spans {
+                        let mut ri = ins.runs.partition_point(|&(at, _)| at <= lo);
+                        let mut shift = ins.prefix_inserted[ri];
+                        while lo <= hi && ri < ins.runs.len() {
+                            let (at, _) = ins.runs[ri];
+                            if at > hi {
+                                break;
+                            }
+                            if lo < at {
+                                if let Some(nlo) = lo.checked_add(shift)
+                                    && nlo < MAX_ROWS
+                                {
+                                    let nhi = (at - 1).saturating_add(shift).min(MAX_ROWS - 1);
+                                    if nlo <= nhi {
+                                        next.push((nlo, nhi, val.clone()));
+                                    }
+                                }
+                                lo = at;
+                            }
+                            shift = ins.prefix_inserted[ri + 1];
+                            ri += 1;
+                        }
+                        if lo <= hi
+                            && let Some(nlo) = lo.checked_add(shift)
+                            && nlo < MAX_ROWS
+                        {
+                            let nhi = hi.saturating_add(shift).min(MAX_ROWS - 1);
+                            if nlo <= nhi {
+                                next.push((nlo, nhi, val));
+                            }
+                        }
+                    }
+                    spans = next;
+                }
+                BatchSheetOp::DeleteRowIntervals(_) | BatchSheetOp::InsertRowRuns(_) => {}
+            }
+            // Coalesce adjacent equal spans after each op.
+            let mut merged: Vec<(u32, u32, T)> = Vec::with_capacity(spans.len());
+            for (lo, hi, val) in spans {
+                if let Some(last) = merged.last_mut()
+                    && last.2 == val
+                    && last.1.checked_add(1) == Some(lo)
+                {
+                    last.1 = hi;
+                } else {
+                    merged.push((lo, hi, val));
+                }
+            }
+            spans = merged;
+        }
+        spans
+    }
+
     pub fn rewrite_formula(
         &self,
         formula: &str,
@@ -6435,6 +6814,10 @@ fn rewrite_formula_through_pending(
 #[derive(Clone, Debug)]
 pub struct BaselineBook {
     pub site: u32,
+    /// Authoritative logical timestamp floor of cells stored in this baseline (`1` on initial
+    /// seed; `saved_clock.max(1)` after post-save compaction so delayed stale ops cannot overwrite
+    /// compacted cells).
+    pub base_ts: u64,
     pub sheets: Vec<Sheet>,
     pub styles: Arc<crate::style::StyleTable>,
     /// Source grid for rewriting formulas in the room snapshot, never sent as a capability.
@@ -6445,8 +6828,13 @@ pub struct BaselineBook {
 
 impl BaselineBook {
     pub fn from_workbook(site: u32, wb: &crate::model::Workbook) -> Self {
+        Self::from_workbook_at(site, wb, 1)
+    }
+
+    pub fn from_workbook_at(site: u32, wb: &crate::model::Workbook, base_ts: u64) -> Self {
         Self {
             site,
+            base_ts: base_ts.max(1),
             sheets: wb.sheets.iter().map(Sheet::search_snapshot).collect(),
             styles: Arc::new(wb.styles.clone()),
             biff8: wb.biff8_source.is_some(),
@@ -6693,7 +7081,7 @@ impl BaselineBook {
             col,
             value,
             formula,
-            ts: 1,
+            ts: self.base_ts,
             site: self.site,
         })
     }
@@ -7792,6 +8180,35 @@ impl CellOps {
         self.baseline.as_ref()
     }
 
+    #[inline]
+    pub fn overlay_len(&self) -> usize {
+        self.overlay.len()
+    }
+
+    /// Rebase saved overlay entries into a fresh CoW `BaselineBook` when the in-memory overlay
+    /// grows large across long-running sessions (M9), preserving any concurrent ops with
+    /// `op.ts > cutoff_clock` or content that diverges from the saved baseline.
+    pub fn compact_overlay_into_baseline(
+        &mut self,
+        baseline: BaselineBook,
+        cutoff_clock: u64,
+    ) -> usize {
+        let before = self.overlay.len();
+        self.overlay.retain(|&(si, r, c), op| {
+            if op.ts > cutoff_clock {
+                return true;
+            }
+            match baseline.cell_value_wire(si, r, c) {
+                Some((bv, bf)) => op.value != bv || op.formula != bf,
+                None => op.value != ValueWire::Empty || op.formula.is_some(),
+            }
+        });
+        self.removed_baseline.clear();
+        self.formula_keys.retain(|k| self.overlay.contains_key(k));
+        self.baseline = Some(baseline);
+        before.saturating_sub(self.overlay.len())
+    }
+
     pub fn clear(&mut self) {
         self.overlay.clear();
         self.formula_keys.clear();
@@ -8415,7 +8832,7 @@ impl Peer {
             }
             std::collections::btree_map::Entry::Vacant(vac) => {
                 if let Some(base) = self.cells.baseline.as_ref()
-                    && (op.ts, op.site) <= (1, base.site)
+                    && (op.ts, op.site) <= (base.base_ts, base.site)
                     && !self.cells.removed_baseline.contains(&key)
                     && base.has_cell(op.sheet, op.row, op.col)
                 {
@@ -8445,15 +8862,15 @@ impl Peer {
         if batch.len() < 32 {
             return None;
         }
-        let base_site = self.cells.baseline.as_ref().map(|b| b.site);
+        let base_stamp = self.cells.baseline.as_ref().map(|b| (b.base_ts, b.site));
         let mut prev_key: Option<(usize, u32, u32)> = None;
         let mut max_ts = self.clock;
         for op in batch {
             if !op.is_valid() {
                 return None;
             }
-            if let Some(bs) = base_site
-                && (op.ts, op.site) <= (1, bs)
+            if let Some((bt, bs)) = base_stamp
+                && (op.ts, op.site) <= (bt, bs)
             {
                 return None;
             }
@@ -8719,7 +9136,7 @@ impl Peer {
                             col,
                             value: ValueWire::from(&cell.value),
                             formula: cell.formula.clone(),
-                            ts: 1,
+                            ts: base.base_ts,
                             site: base.site,
                         },
                     );
@@ -9478,6 +9895,39 @@ mod tests {
         let corrupt = negotiate_with_current(PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_CURRENT + 2);
         assert!(corrupt.is_rejected());
         assert!(corrupt.denial_message(ProtocolRole::Guest).unwrap().contains("升级客户端"));
+    }
+
+    #[test]
+    fn style_wire_version_requires_explicit_gen9_negotiation() {
+        for kind in ["Hello", "Welcome"] {
+            for (generation, offered, expected) in [
+                (8, None, 0),
+                (8, Some(1), 0),
+                (9, None, 0),
+                (9, Some(0), 0),
+                (9, Some(1), 1),
+                (9, Some(2), 1),
+            ] {
+                let mut wire = serde_json::json!({
+                    "t": kind, "site": 2, "doc": "sheet", "name": "peer",
+                    "proof": "proof", "peers": [], "protocol_gen": generation,
+                    "min_protocol_gen": 8, "binary_v3": true, "compact_v3": true
+                });
+                if let Some(version) = offered {
+                    wire["style_wire_version"] = version.into();
+                }
+                let msg: Msg = serde_json::from_value(wire).unwrap();
+                let caps = msg.effective_capabilities().unwrap();
+                assert_eq!(caps.style_wire_version, expected);
+                assert_eq!(caps.supports_axis_spans(), expected == 1);
+                assert_eq!(caps.supports_media_channel(), generation == 9);
+                assert_eq!(caps.supports_compact_media_v9(), generation == 9);
+                assert_eq!(
+                    serde_json::to_value(&msg).unwrap().get("style_wire_version").is_some(),
+                    offered.is_some_and(|v| v > 0)
+                );
+            }
+        }
     }
 
     #[test]
@@ -11486,5 +11936,85 @@ mod tests {
             r#"{"t":"MediaError","req_id":1,"sha256":"short","code":"NotFound"}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn axis_style_span_patch_compact_roundtrip_and_cell_ops_compaction() {
+        let mut bold = crate::style::CellStyle::default();
+        bold.bold = true;
+        let patch = AxisStyleSpanPatch {
+            palette: vec![bold.clone()],
+            rows: vec![(0, MAX_ROWS - 1, Some(0))],
+            cols: vec![(0, MAX_COLS - 1, Some(0))],
+        };
+        assert!(patch.is_within_limits());
+        let msg = Msg::AxisStyleSpanSnapshot {
+            sheet: 0,
+            patch: patch.clone(),
+        };
+        assert!(msg.is_within_limits());
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.len() < 1024, "1M-row span JSON must stay tiny: {}B", json.len());
+        let raw = encode_msg_compact(&msg);
+        let decoded = decode_msg_compact(&raw).expect("decode compact AxisStyleSpanSnapshot");
+        match decoded {
+            Msg::AxisStyleSpanSnapshot { sheet: 0, patch: dp } => assert_eq!(dp, patch),
+            other => panic!("unexpected decoded msg: {other:?}"),
+        }
+
+        // Streaming legacy chunker stops early without expanding all 1M rows.
+        let mut streamed_chunks = 0usize;
+        patch.for_each_legacy_chunk(2_048, |ch| {
+            assert_eq!(ch.rows.len(), 2_048);
+            streamed_chunks += 1;
+            streamed_chunks < 2
+        });
+        assert_eq!(streamed_chunks, 2);
+
+        // CellOps::compact_overlay_into_baseline rebases old entries with preserved `base_ts`,
+        // keeps newer concurrent ops, and rejects delayed stale ops with `ts < cutoff`.
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        wb.sheets[0].set(1, 0, Cell { value: Value::Number(20.0), formula: None });
+        let mut peer = Peer::new(1);
+        peer.seed_workbook(&wb);
+        peer.clock = 499;
+        let _ = peer.local_set(0, 0, 0, &Cell { value: Value::Number(11.0), formula: None }); // ts=500
+        let _ = peer.local_set(0, 1, 0, &Cell { value: Value::Number(21.0), formula: None }); // ts=501
+        let cutoff = peer.clock;
+        let _ = peer.local_set(0, 2, 0, &Cell { value: Value::Number(31.0), formula: None }); // ts=502
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(11.0), formula: None });
+        wb.sheets[0].set(1, 0, Cell { value: Value::Number(21.0), formula: None });
+        let saved_base = BaselineBook::from_workbook_at(1, &wb, cutoff);
+        let evicted = peer.cells.compact_overlay_into_baseline(saved_base, cutoff);
+        assert_eq!(evicted, 2);
+        assert_eq!(peer.cells.overlay_len(), 1);
+        assert_eq!(peer.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(11.0));
+        assert_eq!(peer.cells.get(&(0, 0, 0)).unwrap().ts, cutoff);
+        assert_eq!(peer.cells.get(&(0, 2, 0)).unwrap().value, ValueWire::Number(31.0));
+        // Delayed op with ts=400 < cutoff must NOT overwrite compacted cell (0, 0).
+        let stale = Op {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            value: ValueWire::Number(999.0),
+            formula: None,
+            ts: 400,
+            site: 2,
+        };
+        assert!(!peer.apply(stale), "delayed op ts < cutoff must be rejected after compaction");
+        assert_eq!(peer.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(11.0));
+        // Newer op with ts > cutoff must still win.
+        let newer = Op {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            value: ValueWire::Number(777.0),
+            formula: None,
+            ts: cutoff + 5,
+            site: 2,
+        };
+        assert!(peer.apply(newer));
+        assert_eq!(peer.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(777.0));
     }
 }

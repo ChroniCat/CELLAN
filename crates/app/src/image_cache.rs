@@ -7,6 +7,97 @@ use std::path::PathBuf;
 
 const IMG_CACHE_MAX: usize = 256;
 const IMG_CACHE_VRAM_BUDGET: usize = 192 * 1024 * 1024;
+const WORKER_ZIP_IDLE_DROP: std::time::Duration = std::time::Duration::from_millis(2500);
+const WORKER_ZIP_MAX_PART_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct ImgJobQueue {
+    queue: std::collections::VecDeque<ImgDecodeJob>,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct ImgJobSender {
+    shared: std::sync::Arc<(std::sync::Mutex<ImgJobQueue>, std::sync::Condvar)>,
+}
+
+impl ImgJobSender {
+    fn send(&self, job: ImgDecodeJob) {
+        if let Ok(mut q) = self.shared.0.lock()
+            && !q.closed
+        {
+            q.queue.push_back(job);
+            self.shared.1.notify_one();
+        }
+    }
+}
+
+/// Worker-local short-lived `.xlsx` ZIP archive cache: avoids reopening and re-parsing the
+/// ZIP central directory for every decoded image, while automatically closing the file handle
+/// after `WORKER_ZIP_IDLE_DROP` idle time so Windows saves/renames are never blocked.
+pub(crate) struct WorkerZipCache {
+    path: PathBuf,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    archive: sheetcore::pic::MediaZipSource,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkerZipReader {
+    cached: Option<WorkerZipCache>,
+    #[cfg(test)]
+    pub(crate) open_count: usize,
+}
+
+impl WorkerZipReader {
+    pub(crate) fn read_part(&mut self, wb_path: &std::path::Path, part: &str) -> Option<Vec<u8>> {
+        let Ok(meta) = std::fs::metadata(wb_path) else {
+            self.cached = None;
+            return sheetcore::pic::read_part(wb_path, part);
+        };
+        let len = meta.len();
+        let mtime = meta.modified().ok();
+        let reuse = self.cached.as_ref().is_some_and(|c| {
+            c.path == wb_path && c.len == len && c.mtime == mtime
+        });
+        if !reuse {
+            self.cached = None;
+            let archive = sheetcore::pic::MediaZipSource::open_file(wb_path)?;
+            #[cfg(test)]
+            {
+                self.open_count += 1;
+            }
+            self.cached = Some(WorkerZipCache {
+                path: wb_path.to_path_buf(),
+                len,
+                mtime,
+                archive,
+            });
+        }
+        if let Some(c) = self.cached.as_mut() {
+            if let Some(bytes) = c.archive.read_part(part, WORKER_ZIP_MAX_PART_BYTES) {
+                return Some(bytes);
+            }
+            // Retry once with stripped leading slash if needed.
+            if let Some(stripped) = part.strip_prefix('/')
+                && let Some(bytes) = c.archive.read_part(stripped, WORKER_ZIP_MAX_PART_BYTES)
+            {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn has_open_handle(&self) -> bool {
+        self.cached.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn drop_handle(&mut self) {
+        self.cached = None;
+    }
+}
 
 enum ImgDecodeJob {
     ZipPart {
@@ -38,8 +129,19 @@ pub(super) struct ImgCache {
     bytes_used: usize,
     lru: std::collections::VecDeque<String>,
     in_flight: std::collections::HashSet<String>,
-    job_tx: Option<std::sync::mpsc::Sender<ImgDecodeJob>>,
+    job_tx: Option<ImgJobSender>,
     done_rx: Option<std::sync::mpsc::Receiver<(String, Option<egui::ColorImage>)>>,
+}
+
+impl Drop for ImgCache {
+    fn drop(&mut self) {
+        if let Some(tx) = self.job_tx.take()
+            && let Ok(mut q) = tx.shared.0.lock()
+        {
+            q.closed = true;
+            tx.shared.1.notify_all();
+        }
+    }
 }
 
 impl ImgCache {
@@ -70,54 +172,89 @@ impl ImgCache {
         Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
     }
 
-    fn ensure_worker(&mut self) -> &std::sync::mpsc::Sender<ImgDecodeJob> {
+    fn ensure_worker(&mut self) -> &ImgJobSender {
         if self.job_tx.is_none() {
-            let (jtx, jrx) = std::sync::mpsc::channel::<ImgDecodeJob>();
+            let shared = std::sync::Arc::new((
+                std::sync::Mutex::new(ImgJobQueue::default()),
+                std::sync::Condvar::new(),
+            ));
             let (dtx, drx) = std::sync::mpsc::channel::<(String, Option<egui::ColorImage>)>();
-            let shared_rx = std::sync::Arc::new(std::sync::Mutex::new(jrx));
             let workers = std::thread::available_parallelism()
                 .map(|n| n.get().clamp(2, 4))
                 .unwrap_or(4);
             for idx in 0..workers {
-                let rx_c = shared_rx.clone();
+                let shared_c = shared.clone();
                 let dtx_c = dtx.clone();
                 let _ = std::thread::Builder::new()
                     .name(format!("cellan-img-{idx}"))
-                    .spawn(move || loop {
-                        let job = match rx_c.lock() {
-                            Ok(g) => g.recv().ok(),
-                            Err(_) => None,
-                        };
-                        let Some(job) = job else { break };
-                        let (key, img, wake) = match job {
-                            ImgDecodeJob::ZipPart {
-                                key,
-                                wb_path,
-                                part,
-                                max_dim,
-                                wake,
-                            } => {
-                                let decoded = sheetcore::pic::read_part(&wb_path, &part)
-                                    .and_then(|bytes| Self::decode_color_image(&bytes, max_dim));
-                                (key, decoded, wake)
+                    .spawn(move || {
+                        let mut zip_reader = WorkerZipReader::default();
+                        loop {
+                            let job = {
+                                let (lock, cvar) = &*shared_c;
+                                let Ok(mut q) = lock.lock() else { break };
+                                loop {
+                                    if let Some(j) = q.queue.pop_front() {
+                                        break Some(j);
+                                    }
+                                    if q.closed {
+                                        break None;
+                                    }
+                                    if zip_reader.has_open_handle() {
+                                        match cvar.wait_timeout(q, WORKER_ZIP_IDLE_DROP) {
+                                            Ok((guard, timeout)) => {
+                                                q = guard;
+                                                if timeout.timed_out() && q.queue.is_empty() {
+                                                    // Release Windows file handle cleanly after idle timeout.
+                                                    zip_reader.drop_handle();
+                                                }
+                                            }
+                                            Err(_) => break None,
+                                        }
+                                    } else {
+                                        match cvar.wait(q) {
+                                            Ok(guard) => q = guard,
+                                            Err(_) => break None,
+                                        }
+                                    }
+                                }
+                            };
+                            let Some(job) = job else {
+                                zip_reader.drop_handle();
+                                break;
+                            };
+                            let (key, img, wake) = match job {
+                                ImgDecodeJob::ZipPart {
+                                    key,
+                                    wb_path,
+                                    part,
+                                    max_dim,
+                                    wake,
+                                } => {
+                                    let decoded = zip_reader
+                                        .read_part(&wb_path, &part)
+                                        .and_then(|bytes| Self::decode_color_image(&bytes, max_dim));
+                                    (key, decoded, wake)
+                                }
+                                ImgDecodeJob::MemBytes {
+                                    key,
+                                    bytes,
+                                    max_dim,
+                                    wake,
+                                } => {
+                                    let decoded = Self::decode_color_image(&bytes, max_dim);
+                                    (key, decoded, wake)
+                                }
+                            };
+                            if dtx_c.send((key, img)).is_err() {
+                                zip_reader.drop_handle();
+                                break;
                             }
-                            ImgDecodeJob::MemBytes {
-                                key,
-                                bytes,
-                                max_dim,
-                                wake,
-                            } => {
-                                let decoded = Self::decode_color_image(&bytes, max_dim);
-                                (key, decoded, wake)
-                            }
-                        };
-                        if dtx_c.send((key, img)).is_err() {
-                            break;
+                            wake.request_repaint();
                         }
-                        wake.request_repaint();
                     });
             }
-            self.job_tx = Some(jtx);
+            self.job_tx = Some(ImgJobSender { shared });
             self.done_rx = Some(drx);
         }
         self.job_tx.as_ref().unwrap()
@@ -343,7 +480,7 @@ impl SheetApp {
 
 #[cfg(test)]
 mod img_cache_tests {
-    use super::{IMG_CACHE_MAX, ImgCache};
+    use super::{IMG_CACHE_MAX, ImgCache, WorkerZipReader};
 
     #[test]
     fn img_cache_evicts_lru_over_bound() {
@@ -398,5 +535,66 @@ mod img_cache_tests {
         assert!(cache.entries.is_empty());
         assert!(cache.lru.is_empty());
         assert_eq!(cache.bytes_used, 0);
+    }
+
+    #[test]
+    fn worker_zip_reader_reuses_archive_invalidates_and_releases_handle() {
+        let env = crate::test_env::TestEnv::new("img-cache-zip-reuse");
+        let path = env.path("media.xlsx");
+        let make_zip = |p: &std::path::Path, extra: &[u8]| -> (String, String) {
+            let mut wb = sheetcore::Workbook::new_blank();
+            let p1 = sheetcore::pic_write::memory_part(b"PNG_ONE", "png");
+            let p2 = sheetcore::pic_write::memory_part(extra, "png");
+            wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+                rect: (0, 0, 1, 1),
+                name: "P1".into(),
+                part: p1.clone(),
+                data: Some(std::sync::Arc::new(b"PNG_ONE".to_vec())),
+                ..Default::default()
+            });
+            wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+                rect: (2, 0, 3, 1),
+                name: "P2".into(),
+                part: p2.clone(),
+                data: Some(std::sync::Arc::new(extra.to_vec())),
+                ..Default::default()
+            });
+            wb.sheets[0].pictures_dirty = true;
+            sheetcore::xlsx::save_atomic(p, &wb).unwrap();
+            let loaded = sheetcore::xlsx::load(p).unwrap();
+            (
+                loaded.sheets[0].pictures[0].part.clone(),
+                loaded.sheets[0].pictures[1].part.clone(),
+            )
+        };
+        let (part1, part2) = make_zip(&path, b"PNG_TWO");
+        let mut reader = WorkerZipReader::default();
+        let b1 = reader.read_part(&path, &part1).expect("part1");
+        let b2 = reader.read_part(&path, &part2).expect("part2");
+        assert_eq!(b1, b"PNG_ONE");
+        assert_eq!(b2, b"PNG_TWO");
+        assert_eq!(reader.open_count, 1, "two reads from same zip must reuse open archive");
+
+        // Drop handle so Windows file rename / rewrite is never blocked.
+        reader.drop_handle();
+        assert!(!reader.has_open_handle());
+        let renamed = env.path("media-renamed.xlsx");
+        std::fs::rename(&path, &renamed).expect("file handle must be closed for rename");
+
+        // Reopen on new path, then force length mismatch to verify cache invalidation without explicit drop.
+        let _ = reader.read_part(&renamed, &part1).expect("reopen");
+        assert_eq!(reader.open_count, 2);
+        if let Some(c) = reader.cached.as_mut() {
+            c.len = c.len.wrapping_add(1);
+        }
+        let _ = reader.read_part(&renamed, &part2).expect("reopen on len change");
+        assert_eq!(reader.open_count, 3);
+
+        // Rewrite file with longer payload after releasing handle and verify fresh bytes.
+        reader.drop_handle();
+        let (_, part2_new) = make_zip(&renamed, b"PNG_TWO_UPDATED_LONGER");
+        let b2_new = reader.read_part(&renamed, &part2_new).expect("updated part2");
+        assert_eq!(b2_new, b"PNG_TWO_UPDATED_LONGER");
+        assert_eq!(reader.open_count, 4);
     }
 }

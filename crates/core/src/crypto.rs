@@ -1658,7 +1658,7 @@ fn encrypt_to_path(
     let iv_gen = SegmentIvGen::new(&salt_pkg);
     let workers = segment_workers(plain.len(), n_segs);
 
-    let (h, hmac_value, enc_chunks) = {
+    let (h, hmac_value, mut enc_chunks) = {
         let kdf_claimed = AtomicBool::new(false);
         let h_slot: Mutex<Option<[u8; 64]>> = Mutex::new(None);
         let hmac_slot: Mutex<Option<[u8; 64]>> = Mutex::new(None);
@@ -1833,7 +1833,7 @@ encryptedVerifierHashValue=\"{evh}\" encryptedKeyValue=\"{ekv}\"/>\
 
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let write_cfb = |writer: &mut dyn WriteSeek| -> Result<()> {
+    let write_cfb = |writer: &mut dyn WriteSeek, enc_chunks: &mut Vec<Vec<u8>>| -> Result<()> {
         let mut cf = cfb::CompoundFile::create(writer)
             .map_err(|e| anyhow!("创建 CFB 失败：{e}"))?;
         // DataSpaces：Excel 打开强加密文件必需
@@ -1858,9 +1858,15 @@ encryptedVerifierHashValue=\"{evh}\" encryptedKeyValue=\"{ekv}\"/>\
             s.set_len(pkg_total_len as u64)?;
             s.seek(std::io::SeekFrom::Start(0))?;
             s.write_all(&len_header)?;
-            for chunk in &enc_chunks {
-                s.write_all(chunk)?;
+            // Drain and drop each 64 KiB encrypted chunk immediately after writing so
+            // `enc_chunks` shrinks as the CFB container grows (eliminating the 2x duplicate peak).
+            for slot in enc_chunks.iter_mut() {
+                let chunk = std::mem::take(slot);
+                s.write_all(&chunk)?;
+                drop(chunk);
             }
+            enc_chunks.clear();
+            enc_chunks.shrink_to_fit();
         }
         cf.flush()?;
         Ok(())
@@ -1874,9 +1880,10 @@ encryptedVerifierHashValue=\"{evh}\" encryptedKeyValue=\"{ekv}\"/>\
         && std::fs::metadata(path).map_or(true, |m| m.is_file() && m.len() == 0);
 
     let meta_info = if pkg_total_len <= 64 * 1024 * 1024 {
-        // 内存构建 CFB 再一次性顺序写出，消除 Windows 上数百次 512B/4KB 随机 seek/write 系统调用
+        // 内存构建 CFB 再一次性顺序写出，消除 Windows 上数百次 512B/4KB 随机 seek/write 系统调用；
+        // 同时在写出过程中逐块释放 `enc_chunks`，避免 `enc_chunks` + `cfb_bytes` 同时双份驻留内存。
         let mut mem = std::io::Cursor::new(Vec::with_capacity(pkg_total_len + 32 * 1024));
-        write_cfb(&mut mem)?;
+        write_cfb(&mut mem, &mut enc_chunks)?;
         drop(enc_chunks);
         let cfb_bytes = mem.into_inner();
         // O(1) header + size sanity check on the freshly flushed in-memory CFB container
@@ -1922,20 +1929,29 @@ encryptedVerifierHashValue=\"{evh}\" encryptedKeyValue=\"{ekv}\"/>\
             bytes: cfb_bytes,
         })
     } else {
+        // >64 MiB: stream CFB sectors through a 256 KiB write-buffered Read+Write+Seek
+        // adapter while dropping each encrypted chunk on write, avoiding both unbuffered
+        // 4 KiB Windows syscalls and multi-hundred-MiB duplicate RAM peaks.
         if write_directly {
-            let mut f = std::fs::OpenOptions::new()
+            let f = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .open(path)
                 .with_context(|| format!("写入 {} 失败", path.display()))?;
-            write_cfb(&mut f)?;
+            let mut bw = BufferedReadWriteFile::new(f);
+            write_cfb(&mut bw, &mut enc_chunks)?;
+            let mut f = bw.into_inner()?;
             f.flush()?;
             f.sync_all()?;
         } else {
             let mut staged = tempfile::Builder::new().prefix(".~cipher-").tempfile_in(dir)?;
-            write_cfb(staged.as_file_mut())?;
+            {
+                let mut bw = BufferedReadWriteFile::new(staged.as_file_mut());
+                write_cfb(&mut bw, &mut enc_chunks)?;
+                bw.flush()?;
+            }
             staged.as_file_mut().flush()?;
             staged.as_file().sync_all()?;
             staged
@@ -1945,6 +1961,72 @@ encryptedVerifierHashValue=\"{evh}\" encryptedKeyValue=\"{ekv}\"/>\
         None
     };
     Ok(meta_info)
+}
+
+/// Write-buffered adapter implementing `Read + Write + Seek` for `cfb::CompoundFile`
+/// over large files (>64 MiB), coalescing contiguous 4 KiB sector writes into 256 KiB
+/// syscalls while automatically flushing before any read or seek.
+struct BufferedReadWriteFile<F: Read + Write + Seek> {
+    inner: F,
+    buf: Vec<u8>,
+}
+
+impl<F: Read + Write + Seek> BufferedReadWriteFile<F> {
+    const CAP: usize = 256 * 1024;
+
+    fn new(inner: F) -> Self {
+        Self {
+            inner,
+            buf: Vec::with_capacity(Self::CAP),
+        }
+    }
+
+    fn flush_buf(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            self.inner.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    fn into_inner(mut self) -> std::io::Result<F> {
+        self.flush_buf()?;
+        Ok(self.inner)
+    }
+}
+
+impl<F: Read + Write + Seek> Write for BufferedReadWriteFile<F> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() >= Self::CAP {
+            self.flush_buf()?;
+            self.inner.write_all(data)?;
+            return Ok(data.len());
+        }
+        if self.buf.len() + data.len() > Self::CAP {
+            self.flush_buf()?;
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_buf()?;
+        self.inner.flush()
+    }
+}
+
+impl<F: Read + Write + Seek> Read for BufferedReadWriteFile<F> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.flush_buf()?;
+        self.inner.read(out)
+    }
+}
+
+impl<F: Read + Write + Seek> Seek for BufferedReadWriteFile<F> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.flush_buf()?;
+        self.inner.seek(pos)
+    }
 }
 
 trait WriteSeek: Read + Write + Seek {}
@@ -2119,5 +2201,46 @@ mod tests {
         let on_disk = std::fs::read(&path).unwrap();
         assert_eq!(meta.len, on_disk.len() as u64);
         assert_eq!(meta.bytes, on_disk);
+    }
+
+    #[test]
+    fn buffered_read_write_file_matches_cursor_and_drains_chunks_cleanly() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+        let mut bw = BufferedReadWriteFile::new(std::io::Cursor::new(Vec::<u8>::new()));
+
+        let chunk_a = vec![0xABu8; 4096];
+        let chunk_b = vec![0xCDu8; 300_000];
+        cursor.write_all(&chunk_a).unwrap();
+        bw.write_all(&chunk_a).unwrap();
+        cursor.write_all(&chunk_b).unwrap();
+        bw.write_all(&chunk_b).unwrap();
+
+        // Seek backwards into middle, overwrite, seek again, read back.
+        cursor.seek(SeekFrom::Start(2000)).unwrap();
+        bw.seek(SeekFrom::Start(2000)).unwrap();
+        cursor.write_all(b"PATCHED-BLOCK").unwrap();
+        bw.write_all(b"PATCHED-BLOCK").unwrap();
+
+        cursor.seek(SeekFrom::Start(1990)).unwrap();
+        bw.seek(SeekFrom::Start(1990)).unwrap();
+        let mut got_c = [0u8; 32];
+        let mut got_b = [0u8; 32];
+        cursor.read_exact(&mut got_c).unwrap();
+        bw.read_exact(&mut got_b).unwrap();
+        assert_eq!(got_b, got_c);
+
+        bw.flush().unwrap();
+        assert_eq!(bw.into_inner().unwrap().into_inner(), cursor.into_inner());
+
+        // Encrypt & decrypt a multi-chunk (>512 KiB) payload exercising chunk draining.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunk_drain.xlsx");
+        let settings = EncryptionSettings::new("drain-pw");
+        let payload: Vec<u8> = (0..(512 * 1024 + 137))
+            .map(|i| ((i * 29 + 7) % 251) as u8)
+            .collect();
+        encrypt_with_fingerprint(&path, &payload, &settings).unwrap();
+        assert_eq!(decrypt(&path, &settings.password).unwrap(), payload);
     }
 }

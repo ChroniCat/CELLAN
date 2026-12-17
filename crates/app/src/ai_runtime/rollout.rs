@@ -12,6 +12,7 @@
 //!   [`RolloutRecorder::flush`], bounded retention / size rotation, and clean
 //!   [`RolloutRecorder::close`] / [`RolloutRecorder::stop`] teardown.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -358,6 +359,7 @@ fn scrub_url_credentials(input: &str) -> String {
 
 fn scrub_inline_kv_secrets(input: &str) -> String {
     let mut result = input.to_owned();
+    let mut lower = result.to_ascii_lowercase();
     for key in [
         "api_key=",
         "apikey=",
@@ -369,12 +371,12 @@ fn scrub_inline_kv_secrets(input: &str) -> String {
         "refresh_token=",
         "token=",
     ] {
-        let lower = result.to_ascii_lowercase();
         if !lower.contains(key) {
             continue;
         }
         let mut rebuilt = String::with_capacity(result.len());
         let mut cursor = 0usize;
+        let mut replaced = false;
         while let Some(rel) = lower[cursor..].find(key) {
             let start = cursor + rel;
             // Avoid matching benign counters like `total_tokens=` or `input_tokens=`
@@ -397,14 +399,130 @@ fn scrub_inline_kv_secrets(input: &str) -> String {
             if val_len > 0 {
                 rebuilt.push_str("[REDACTED]");
                 cursor = val_start + val_len;
+                replaced = true;
             } else {
                 cursor = val_start;
             }
         }
-        rebuilt.push_str(&result[cursor..]);
-        result = rebuilt;
+        if replaced {
+            rebuilt.push_str(&result[cursor..]);
+            result = rebuilt;
+            lower = result.to_ascii_lowercase();
+        }
     }
     result
+}
+
+const TRIG_BEARER: u8 = 1 << 0;
+const TRIG_BASIC: u8 = 1 << 1;
+const TRIG_X_API_KEY: u8 = 1 << 2;
+const TRIG_URL_CRED: u8 = 1 << 3;
+const TRIG_SK: u8 = 1 << 4;
+const TRIG_GHP: u8 = 1 << 5;
+const TRIG_AKIA: u8 = 1 << 6;
+const TRIG_KV: u8 = 1 << 7;
+
+/// Single-pass byte prefilter detecting whether `raw` could match any secret pattern.
+#[inline]
+fn scan_secret_triggers(bytes: &[u8]) -> u8 {
+    let len = bytes.len();
+    let mut mask = 0u8;
+    let mut has_scheme = false;
+    let mut has_at = false;
+    let mut i = 0usize;
+    while i < len {
+        match bytes[i] {
+            b'b' | b'B' => {
+                if (mask & TRIG_BEARER) == 0
+                    && i + 7 <= len
+                    && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ")
+                {
+                    mask |= TRIG_BEARER;
+                } else if (mask & TRIG_BASIC) == 0
+                    && i + 6 <= len
+                    && bytes[i..i + 6].eq_ignore_ascii_case(b"basic ")
+                {
+                    mask |= TRIG_BASIC;
+                }
+            }
+            b'x' | b'X' => {
+                if (mask & TRIG_X_API_KEY) == 0
+                    && i + 10 <= len
+                    && bytes[i..i + 10].eq_ignore_ascii_case(b"x-api-key:")
+                {
+                    mask |= TRIG_X_API_KEY;
+                }
+            }
+            b':' => {
+                if !has_scheme && i + 3 <= len && bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
+                    has_scheme = true;
+                }
+            }
+            b'@' => {
+                has_at = true;
+            }
+            b's' => {
+                if (mask & TRIG_SK) == 0 && i + 3 <= len && bytes[i + 1] == b'k' && bytes[i + 2] == b'-' {
+                    mask |= TRIG_SK;
+                }
+            }
+            b'g' => {
+                if (mask & TRIG_GHP) == 0 && i + 4 <= len && &bytes[i..i + 4] == b"ghp_" {
+                    mask |= TRIG_GHP;
+                }
+            }
+            b'A' => {
+                if (mask & TRIG_AKIA) == 0 && i + 4 <= len && &bytes[i..i + 4] == b"AKIA" {
+                    mask |= TRIG_AKIA;
+                }
+            }
+            b'=' => {
+                if (mask & TRIG_KV) == 0 && i > 0 && bytes[i - 1].is_ascii_alphabetic() {
+                    mask |= TRIG_KV;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if has_scheme && has_at {
+        mask |= TRIG_URL_CRED;
+    }
+    mask
+}
+
+fn redact_secrets_cow(raw: &str) -> Cow<'_, str> {
+    let mask = scan_secret_triggers(raw.as_bytes());
+    if mask == 0 {
+        return Cow::Borrowed(raw);
+    }
+    let mut cur = Cow::Borrowed(raw);
+    if (mask & TRIG_BEARER) != 0 {
+        cur = Cow::Owned(scrub_bearer_tokens(&cur));
+    }
+    if (mask & TRIG_BASIC) != 0 {
+        cur = Cow::Owned(scrub_basic_auth_tokens(&cur));
+    }
+    if (mask & TRIG_X_API_KEY) != 0 {
+        cur = Cow::Owned(scrub_header_secret(&cur, "x-api-key:", "x-api-key: "));
+    }
+    if (mask & TRIG_URL_CRED) != 0 {
+        cur = Cow::Owned(scrub_url_credentials(&cur));
+    }
+    if (mask & TRIG_SK) != 0 {
+        let s1 = scrub_prefixed_token(&cur, "sk-proj-", 12, "sk-[REDACTED]");
+        cur = Cow::Owned(scrub_prefixed_token(&s1, "sk-", 16, "sk-[REDACTED]"));
+    }
+    if (mask & TRIG_GHP) != 0 {
+        cur = Cow::Owned(scrub_prefixed_token(&cur, "ghp_", 16, "[REDACTED]"));
+    }
+    if (mask & TRIG_AKIA) != 0 {
+        cur = Cow::Owned(scrub_prefixed_token(&cur, "AKIA", 14, "[REDACTED]"));
+    }
+    if (mask & TRIG_KV) != 0 {
+        cur = Cow::Owned(scrub_inline_kv_secrets(&cur));
+    }
+    cur
 }
 
 /// Redacts API keys, bearer/basic auth headers, inline secret query/header
@@ -412,26 +530,15 @@ fn scrub_inline_kv_secrets(input: &str) -> String {
 /// to rollout logs or surfacing upstream error previews.
 #[must_use]
 pub(crate) fn redact_secrets_in_text(raw: &str) -> String {
-    let s1 = scrub_bearer_tokens(raw);
-    let s2 = scrub_basic_auth_tokens(&s1);
-    let s3 = scrub_header_secret(&s2, "x-api-key:", "x-api-key: ");
-    let s4 = scrub_url_credentials(&s3);
-    let s5 = scrub_prefixed_token(&s4, "sk-proj-", 12, "sk-[REDACTED]");
-    let s6 = scrub_prefixed_token(&s5, "sk-", 16, "sk-[REDACTED]");
-    let s7 = scrub_prefixed_token(&s6, "ghp_", 16, "[REDACTED]");
-    let s8 = scrub_prefixed_token(&s7, "AKIA", 14, "[REDACTED]");
-    scrub_inline_kv_secrets(&s8)
-}
-
-fn sanitize_string(raw: &str) -> String {
-    redact_secrets_in_text(raw)
+    redact_secrets_cow(raw).into_owned()
 }
 
 fn sanitize_json_value(val: &mut JsonValue) {
     match val {
         JsonValue::String(s) => {
-            let cleaned = sanitize_string(s);
-            if cleaned != *s {
+            if let Cow::Owned(cleaned) = redact_secrets_cow(s)
+                && cleaned != *s
+            {
                 *s = cleaned;
             }
         }
@@ -453,15 +560,35 @@ fn sanitize_json_value(val: &mut JsonValue) {
     }
 }
 
-fn serialize_sanitized_record(record: &RolloutRecord) -> Result<(RolloutRecord, String), String> {
+fn serialize_sanitized_value_and_line(record: &RolloutRecord) -> Result<(JsonValue, String), String> {
     let mut val =
         serde_json::to_value(record).map_err(|e| format!("序列化会话日志失败: {e}"))?;
     sanitize_json_value(&mut val);
     let line =
         serde_json::to_string(&val).map_err(|e| format!("编码 JSONL 会话日志失败: {e}"))?;
-    let sanitized: RolloutRecord = serde_json::from_value(val)
-        .map_err(|e| format!("校验脱敏会话日志失败: {e}"))?;
-    Ok((sanitized, line))
+    Ok((val, line))
+}
+
+fn shrink_oversized_compaction_json(val: &mut JsonValue) -> Result<Option<String>, String> {
+    let Some(payload) = val.get_mut("payload").and_then(JsonValue::as_object_mut) else {
+        return Ok(None);
+    };
+    if payload.get("kind").and_then(JsonValue::as_str) != Some("item") {
+        return Ok(None);
+    }
+    let Some(item) = payload.get_mut("item").and_then(JsonValue::as_object_mut) else {
+        return Ok(None);
+    };
+    if item.get("type").and_then(JsonValue::as_str) != Some("compaction_summary") {
+        return Ok(None);
+    }
+    item.remove("response_window");
+    item.insert(
+        "summary_text".to_owned(),
+        JsonValue::String("压缩结果过大，历史不完整。继续前请重新读取工作表和相关文件。".to_owned()),
+    );
+    let line = serde_json::to_string(val).map_err(|e| format!("编码压缩记录失败: {e}"))?;
+    Ok(Some(line))
 }
 
 // ============================================================================
@@ -671,7 +798,6 @@ impl RolloutRecorder {
         path: PathBuf,
         policy: RolloutRetentionPolicy,
     ) -> Result<Self, String> {
-        let session_id = session_id.into();
         let next_seq = if path.is_file() {
             Self::load_session(&path)
                 .ok()
@@ -680,16 +806,30 @@ impl RolloutRecorder {
         } else {
             1
         };
+        Self::open_with_next_seq(session_id, path, policy, next_seq)
+    }
 
+    /// Opens or creates a JSONL rollout file when `next_seq` is already known (for example
+    /// after [`Self::resume_session`] or for a brand-new session file), avoiding a redundant
+    /// active-file parse and running directory retention cleanup off the caller/UI thread.
+    pub fn open_with_next_seq(
+        session_id: impl Into<SessionId>,
+        path: PathBuf,
+        policy: RolloutRetentionPolicy,
+        next_seq: u64,
+    ) -> Result<Self, String> {
+        let session_id = session_id.into();
+        let next_seq = next_seq.max(1);
         let mut writer_loop = RolloutWriterLoop::open(path.clone(), policy)?;
-        if let Some(parent) = path.parent() {
-            let _ = enforce_retention(parent, &policy, Some(&path));
-        }
+        let retention_path = path.clone();
 
         let (tx, rx) = mpsc::channel::<WriterCmd>();
         let worker = thread::Builder::new()
             .name(format!("cellan-rollout-{}", sanitize_path_segment(&session_id)))
             .spawn(move || {
+                if let Some(parent) = retention_path.parent() {
+                    let _ = enforce_retention(parent, &policy, Some(&retention_path));
+                }
                 let mut pending_error = None;
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
@@ -734,7 +874,7 @@ impl RolloutRecorder {
         let safe_session = sanitize_path_segment(&session_id);
         let file_name = format!("rollout-{}-{}.jsonl", now_unix_ms(), safe_session);
         let path = dir.join(file_name);
-        Self::open_with_policy(session_id, path, policy)
+        Self::open_with_next_seq(session_id, path, policy, 1)
     }
 
     #[must_use]
@@ -752,36 +892,35 @@ impl RolloutRecorder {
         self.policy
     }
 
-    /// Appends one [`RolloutPayload`] entry as a single sanitized JSONL line.
-    pub fn record(&mut self, payload: RolloutPayload) -> Result<RolloutRecord, String> {
+    fn record_inner(&mut self, payload: RolloutPayload) -> Result<JsonValue, String> {
         let Some(tx) = &self.tx else {
             return Err("会话日志记录器已关闭".to_owned());
         };
-        let flush_now = matches!(
-            payload,
-            RolloutPayload::SessionMeta { .. }
-                | RolloutPayload::Approval { .. }
-                | RolloutPayload::PatchCommitted { .. }
-                | RolloutPayload::Compaction { .. }
-                | RolloutPayload::Item(AgentItem::CompactionSummary { .. })
-                | RolloutPayload::TurnFinished { .. }
+        let is_compaction_summary = matches!(
+            &payload,
+            RolloutPayload::Item(AgentItem::CompactionSummary { .. })
         );
+        let flush_now = is_compaction_summary
+            || matches!(
+                payload,
+                RolloutPayload::SessionMeta { .. }
+                    | RolloutPayload::Approval { .. }
+                    | RolloutPayload::PatchCommitted { .. }
+                    | RolloutPayload::Compaction { .. }
+                    | RolloutPayload::TurnFinished { .. }
+            );
         let seq = self.next_seq;
         let raw_record =
             RolloutRecord::new(seq, now_unix_ms(), self.session_id.clone(), payload);
-        let (mut sanitized, mut line) = serialize_sanitized_record(&raw_record)?;
+        let (mut val, mut line) = serialize_sanitized_value_and_line(&raw_record)?;
         if line.len().saturating_add(1) > MAX_ROLLOUT_LINE_BYTES {
             // A skipped compaction would shift the prefix consumed by every
             // subsequent compaction. Keep its boundary even if its window
             // cannot fit after JSON escaping and credential redaction.
-            if let RolloutPayload::Item(AgentItem::CompactionSummary {
-                response_window, summary_text, ..
-            }) = &mut sanitized.payload
+            if is_compaction_summary
+                && let Some(shrunk) = shrink_oversized_compaction_json(&mut val)?
             {
-                *response_window = None;
-                *summary_text = "压缩结果过大，历史不完整。继续前请重新读取工作表和相关文件。".into();
-                line = serde_json::to_string(&sanitized)
-                    .map_err(|e| format!("编码压缩记录失败: {e}"))?;
+                line = shrunk;
             }
             if line.len().saturating_add(1) > MAX_ROLLOUT_LINE_BYTES {
                 return Err("会话记录超过单条上限，已保留此前的历史。恢复后请重新核对数据。".into());
@@ -790,10 +929,22 @@ impl RolloutRecorder {
         tx.send(WriterCmd::Append { line, flush_now })
             .map_err(|_| "会话日志写入线程已退出".to_owned())?;
         self.next_seq = self.next_seq.saturating_add(1);
-        if matches!(&sanitized.payload, RolloutPayload::Item(AgentItem::CompactionSummary { .. })) {
+        if is_compaction_summary {
             self.flush()?;
         }
-        Ok(sanitized)
+        Ok(val)
+    }
+
+    /// Appends one [`RolloutPayload`] entry without paying a wasted `serde_json::from_value`
+    /// round-trip when the caller does not inspect the sanitized [`RolloutRecord`].
+    pub fn record_entry(&mut self, payload: RolloutPayload) -> Result<(), String> {
+        self.record_inner(payload).map(|_| ())
+    }
+
+    /// Appends one [`RolloutPayload`] entry as a single sanitized JSONL line.
+    pub fn record(&mut self, payload: RolloutPayload) -> Result<RolloutRecord, String> {
+        let val = self.record_inner(payload)?;
+        serde_json::from_value(val).map_err(|e| format!("校验脱敏会话日志失败: {e}"))
     }
 
     /// Flushes all queued JSONL records synchronously to disk.
@@ -1490,5 +1641,53 @@ mod tests {
         let second = read_bounded_line(&mut reader, 64).unwrap();
         assert_eq!(second.unwrap().unwrap().trim(), "{\"ok\":true}");
         assert!(read_bounded_line(&mut reader, 64).unwrap().is_none());
+    }
+
+    #[test]
+    fn perf_rollout_fast_redaction_and_open_with_next_seq() {
+        let env = TestEnv::new("ai-rollout-perf-fast");
+        // Fast path returns Borrowed without allocating when no trigger bytes exist.
+        assert!(matches!(
+            redact_secrets_cow("普通财务报表汇总 2026 Q1 金额 12345.67"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            redact_secrets_cow("Bearer secret_tok_987654321"),
+            std::borrow::Cow::Owned(_)
+        ));
+
+        // open_with_next_seq appends at caller-provided seq without reparsing existing lines.
+        let path = env.path("rollouts/resumed.jsonl");
+        let mut r1 = RolloutRecorder::open("sess-seq", path.clone()).unwrap();
+        r1.record_entry(RolloutPayload::Item(AgentItem::UserMessage {
+            id: 1,
+            text: "first".into(),
+            attachments: Vec::new(),
+            steered: false,
+        }))
+        .unwrap();
+        r1.close().unwrap();
+
+        let resumed = RolloutRecorder::resume_session(&path).unwrap();
+        let mut r2 = RolloutRecorder::open_with_next_seq(
+            &resumed.session_id,
+            path.clone(),
+            RolloutRetentionPolicy::default(),
+            resumed.last_seq.saturating_add(1),
+        )
+        .unwrap();
+        r2.record_entry(RolloutPayload::Item(AgentItem::UserMessage {
+            id: 2,
+            text: "second".into(),
+            attachments: Vec::new(),
+            steered: false,
+        }))
+        .unwrap();
+        r2.close().unwrap();
+
+        let records = RolloutRecorder::load_session(&path).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].seq, 1);
+        assert_eq!(records[1].seq, 2);
     }
 }

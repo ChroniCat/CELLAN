@@ -310,11 +310,17 @@ pub(super) fn plan_auto_flash_fill_ctx(
     };
     let mut cols = Vec::new();
     if sc1 != sc2 {
-        for c in sc1..=sc2.min(last_col) {
+        let mut explicit_cols = Vec::new();
+        for (idx, c) in (sc1..=sc2.min(last_col)).enumerate() {
+            if idx % 256 == 0 {
+                options.poll(0, 1)?;
+            }
             if c != dst_col && populated(c) {
-                cols.push(c);
+                explicit_cols.push((c.abs_diff(dst_col), c > dst_col, c));
             }
         }
+        explicit_cols.sort_unstable();
+        cols.extend(explicit_cols.into_iter().take(64).map(|(_, _, c)| c));
     }
     if sc1 == sc2 {
         // 从实际示例行的稀疏存储取列。近邻优先，空列不阻断搜索；远端只遍历已有格。

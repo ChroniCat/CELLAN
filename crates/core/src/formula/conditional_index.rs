@@ -345,6 +345,207 @@ pub(super) fn broadcast_criteria_tuples(
     Ok(Some((out_rows, out_cols, tuples)))
 }
 
+/// Folded numeric interval combining one or more numeric criteria (`<`, `<=`, `>`, `>=`, `<>`, `=`)
+/// targeting the same column, e.g. `Date >= B2, Date <= C2`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NumericInterval {
+    pub lo: Option<(f64, bool)>,
+    pub hi: Option<(f64, bool)>,
+    pub neq: [f64; 4],
+    pub neq_len: u8,
+    pub empty: bool,
+}
+
+impl NumericInterval {
+    #[inline]
+    pub(crate) fn is_unbounded_neq_only(&self) -> bool {
+        self.lo.is_none() && self.hi.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn contains_num(&self, x: f64) -> bool {
+        if self.empty {
+            return false;
+        }
+        if let Some((b, inc)) = self.lo {
+            if inc {
+                if x < b {
+                    return false;
+                }
+            } else if x <= b {
+                return false;
+            }
+        }
+        if let Some((b, inc)) = self.hi {
+            if inc {
+                if x > b {
+                    return false;
+                }
+            } else if x >= b {
+                return false;
+            }
+        }
+        for &ex in &self.neq[..self.neq_len as usize] {
+            if x == ex {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Fold one or more numeric criteria (`<`, `<=`, `>`, `>=`, `<>`, `=`) on the same column into a
+/// single `NumericInterval`. Returns `None` if any criterion is non-numeric or >4 distinct `<>` values.
+pub(crate) fn fold_numeric_bounds(crits: &[CondCrit]) -> Option<NumericInterval> {
+    if crits.is_empty() {
+        return None;
+    }
+    let mut lo: Option<(f64, bool)> = None;
+    let mut hi: Option<(f64, bool)> = None;
+    let mut neq = [0.0f64; 4];
+    let mut neq_len = 0usize;
+    let mut empty = false;
+
+    let tighten_lo = |cur: &mut Option<(f64, bool)>, val: f64, inc: bool| {
+        match *cur {
+            None => *cur = Some((val, inc)),
+            Some((b, b_inc)) => {
+                if val > b || (val == b && b_inc && !inc) {
+                    *cur = Some((val, inc));
+                }
+            }
+        }
+    };
+    let tighten_hi = |cur: &mut Option<(f64, bool)>, val: f64, inc: bool| {
+        match *cur {
+            None => *cur = Some((val, inc)),
+            Some((b, b_inc)) => {
+                if val < b || (val == b && b_inc && !inc) {
+                    *cur = Some((val, inc));
+                }
+            }
+        }
+    };
+
+    for c in crits {
+        let CondCritKind::Number { op, val } = c.kind else {
+            return None;
+        };
+        if !val.is_finite() {
+            return None;
+        }
+        let v = if val == 0.0 { 0.0 } else { val };
+        match op {
+            ">" => tighten_lo(&mut lo, v, false),
+            ">=" => tighten_lo(&mut lo, v, true),
+            "<" => tighten_hi(&mut hi, v, false),
+            "<=" => tighten_hi(&mut hi, v, true),
+            "=" => {
+                tighten_lo(&mut lo, v, true);
+                tighten_hi(&mut hi, v, true);
+            }
+            "<>" => {
+                if !neq[..neq_len].contains(&v) {
+                    if neq_len >= neq.len() {
+                        return None;
+                    }
+                    neq[neq_len] = v;
+                    neq_len += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if let (Some((l, l_inc)), Some((h, h_inc))) = (lo, hi) {
+        if l > h || (l == h && (!l_inc || !h_inc)) {
+            empty = true;
+        }
+    }
+    // Filter `neq` to only exclusions that lie inside `(lo, hi)` (and check singleton collapse).
+    let mut kept = 0usize;
+    for i in 0..neq_len {
+        let ex = neq[i];
+        let above_lo = match lo {
+            None => true,
+            Some((l, true)) => ex >= l,
+            Some((l, false)) => ex > l,
+        };
+        let below_hi = match hi {
+            None => true,
+            Some((h, true)) => ex <= h,
+            Some((h, false)) => ex < h,
+        };
+        if above_lo && below_hi {
+            if let (Some((l, true)), Some((h, true))) = (lo, hi)
+                && l == h
+                && ex == l
+            {
+                empty = true;
+            }
+            neq[kept] = ex;
+            kept += 1;
+        }
+    }
+
+    Some(NumericInterval {
+        lo,
+        hi,
+        neq,
+        neq_len: kept as u8,
+        empty,
+    })
+}
+
+/// Extract unescaped literal prefix (before first unescaped `*` or `?`) and longest literal
+/// substring from a lowercased wildcard pattern for O(log U + K) sorted dictionary lookup.
+pub(crate) fn extract_wildcard_anchors(pat: &str) -> (String, String) {
+    let mut prefix = String::new();
+    let mut hit_wild = false;
+    let mut best_sub = String::new();
+    let mut cur_sub = String::new();
+    let mut chars = pat.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '~' => {
+                let lit = match chars.next() {
+                    Some(c @ ('*' | '?' | '~')) => c,
+                    Some(other) => {
+                        if !hit_wild {
+                            prefix.push('~');
+                        }
+                        cur_sub.push('~');
+                        other
+                    }
+                    None => '~',
+                };
+                if !hit_wild {
+                    prefix.push(lit);
+                }
+                cur_sub.push(lit);
+            }
+            '*' | '?' => {
+                hit_wild = true;
+                if cur_sub.len() > best_sub.len() {
+                    best_sub.clear();
+                    best_sub.push_str(&cur_sub);
+                }
+                cur_sub.clear();
+            }
+            other => {
+                if !hit_wild {
+                    prefix.push(other);
+                }
+                cur_sub.push(other);
+            }
+        }
+    }
+    if cur_sub.len() > best_sub.len() {
+        best_sub = cur_sub;
+    }
+    (prefix, best_sub)
+}
+
 const SORTED_BLOCK: usize = 256;
 const EXACT_INT_LIMIT: u64 = 1 << 53;
 
@@ -829,11 +1030,66 @@ impl Sorted {
             _ => FValue::number(sum as f64),
         }
     }
+
+    fn query_interval(&self, function: u8, interval: NumericInterval) -> FValue {
+        if interval.empty {
+            return match function {
+                2 | 3 => FValue::Error(ErrKind::Div0),
+                _ => FValue::number(0.0),
+            };
+        }
+        let m = self.keys.len();
+        let (mut sum, mut cnt) = if interval.is_unbounded_neq_only() {
+            (self.total, self.total_cnt)
+        } else {
+            let p_lo = match interval.lo {
+                None => 0,
+                Some((v, true)) => self.keys.partition_point(|x| *x < v),
+                Some((v, false)) => self.keys.partition_point(|x| *x <= v),
+            };
+            let p_hi = match interval.hi {
+                None => m,
+                Some((v, true)) => self.keys.partition_point(|x| *x <= v),
+                Some((v, false)) => self.keys.partition_point(|x| *x < v),
+            };
+            if p_lo >= p_hi {
+                return match function {
+                    2 | 3 => FValue::Error(ErrKind::Div0),
+                    _ => FValue::number(0.0),
+                };
+            }
+            (
+                self.sum_at(p_hi) - self.sum_at(p_lo),
+                self.cnt_at(p_hi) - self.cnt_at(p_lo),
+            )
+        };
+        for &ex in &interval.neq[..interval.neq_len as usize] {
+            let lo = self.keys.partition_point(|x| *x < ex);
+            let hi = self.keys.partition_point(|x| *x <= ex);
+            if hi > lo {
+                sum -= self.sum_at(hi) - self.sum_at(lo);
+                cnt -= self.cnt_at(hi) - self.cnt_at(lo);
+            }
+        }
+        match function {
+            2 | 3 => {
+                if cnt == 0 {
+                    FValue::Error(ErrKind::Div0)
+                } else {
+                    FValue::number(sum as f64 / cnt as f64)
+                }
+            }
+            _ => FValue::number(sum as f64),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 struct MinMaxOrdered {
     keys: Vec<f64>,
+    vals: Vec<f64>,
+    block_min: Vec<f64>,
+    block_max: Vec<f64>,
     prefix_min: Vec<f64>,
     suffix_min: Vec<f64>,
     prefix_max: Vec<f64>,
@@ -952,9 +1208,28 @@ impl MinMaxOrdered {
                 None => suffix_max[i + 1],
             };
         }
-        let sorted_keys = rows.into_iter().map(|(k, _)| k).collect();
+        let num_blocks = m.div_ceil(SORTED_BLOCK);
+        let mut block_min = vec![f64::INFINITY; num_blocks];
+        let mut block_max = vec![f64::NEG_INFINITY; num_blocks];
+        let mut sorted_keys = Vec::with_capacity(m);
+        let mut vals = Vec::with_capacity(m);
+        for (i, (k, val)) in rows.into_iter().enumerate() {
+            sorted_keys.push(k);
+            match val {
+                Some(v) => {
+                    vals.push(v);
+                    let b = i / SORTED_BLOCK;
+                    block_min[b] = block_min[b].min(v);
+                    block_max[b] = block_max[b].max(v);
+                }
+                None => vals.push(f64::NAN),
+            }
+        }
         Self {
             keys: sorted_keys,
+            vals,
+            block_min,
+            block_max,
             prefix_min,
             suffix_min,
             prefix_max,
@@ -962,6 +1237,90 @@ impl MinMaxOrdered {
             non_key_min,
             non_key_max,
         }
+    }
+
+    fn range_best(&self, is_max: bool, lo: usize, hi: usize) -> f64 {
+        let mut best = if is_max { f64::NEG_INFINITY } else { f64::INFINITY };
+        if lo >= hi {
+            return best;
+        }
+        let b_lo = lo / SORTED_BLOCK;
+        let b_hi = (hi - 1) / SORTED_BLOCK;
+        if b_lo == b_hi {
+            for &v in &self.vals[lo..hi] {
+                if !v.is_nan() {
+                    best = if is_max { best.max(v) } else { best.min(v) };
+                }
+            }
+            return best;
+        }
+        let left_end = (b_lo + 1) * SORTED_BLOCK;
+        for &v in &self.vals[lo..left_end] {
+            if !v.is_nan() {
+                best = if is_max { best.max(v) } else { best.min(v) };
+            }
+        }
+        let blocks = if is_max { &self.block_max } else { &self.block_min };
+        for &bv in &blocks[(b_lo + 1)..b_hi] {
+            best = if is_max { best.max(bv) } else { best.min(bv) };
+        }
+        let right_start = b_hi * SORTED_BLOCK;
+        for &v in &self.vals[right_start..hi] {
+            if !v.is_nan() {
+                best = if is_max { best.max(v) } else { best.min(v) };
+            }
+        }
+        best
+    }
+
+    fn query_interval(&self, is_max: bool, interval: NumericInterval) -> Option<FValue> {
+        if interval.empty {
+            return Some(FValue::number(0.0));
+        }
+        if interval.is_unbounded_neq_only() {
+            if interval.neq_len == 1 {
+                return Some(self.query(is_max, "<>", interval.neq[0]));
+            }
+            return None;
+        }
+        let m = self.keys.len();
+        let p_lo = match interval.lo {
+            None => 0,
+            Some((v, true)) => self.keys.partition_point(|x| *x < v),
+            Some((v, false)) => self.keys.partition_point(|x| *x <= v),
+        };
+        let p_hi = match interval.hi {
+            None => m,
+            Some((v, true)) => self.keys.partition_point(|x| *x <= v),
+            Some((v, false)) => self.keys.partition_point(|x| *x < v),
+        };
+        if p_lo >= p_hi {
+            return Some(FValue::number(0.0));
+        }
+        if interval.neq_len == 0 {
+            let best = self.range_best(is_max, p_lo, p_hi);
+            return Some(FValue::number(if best.is_infinite() { 0.0 } else { best }));
+        }
+        // Split `[p_lo, p_hi)` around sorted exclusions.
+        let mut exs: [f64; 4] = interval.neq;
+        let k = interval.neq_len as usize;
+        exs[..k].sort_unstable_by(f64::total_cmp);
+        let mut cur = p_lo;
+        let mut best = if is_max { f64::NEG_INFINITY } else { f64::INFINITY };
+        for &ex in &exs[..k] {
+            let ex_lo = self.keys[cur..p_hi].partition_point(|x| *x < ex) + cur;
+            let ex_hi = self.keys[ex_lo..p_hi].partition_point(|x| *x <= ex) + ex_lo;
+            if ex_lo > cur {
+                let seg = self.range_best(is_max, cur, ex_lo);
+                best = if is_max { best.max(seg) } else { best.min(seg) };
+            }
+            cur = ex_hi;
+        }
+        if cur < p_hi {
+            let seg = self.range_best(is_max, cur, p_hi);
+            best = if is_max { best.max(seg) } else { best.min(seg) };
+        }
+        Some(FValue::number(if best.is_infinite() { 0.0 } else { best }))
     }
 
     fn query(&self, is_max: bool, op: &str, n: f64) -> FValue {
@@ -1428,6 +1787,71 @@ impl SortedFloat {
             _ => FValue::number(res),
         })
     }
+
+    fn query_interval(&self, function: u8, interval: NumericInterval) -> Option<FValue> {
+        if interval.empty {
+            return Some(match function {
+                2 | 3 => FValue::Error(ErrKind::Div0),
+                _ => FValue::number(0.0),
+            });
+        }
+        let m = self.keys.len();
+        let (mut dd_sum, mut range_abs, mut cnt) = if interval.is_unbounded_neq_only() {
+            (self.total, self.total_abs, self.total_cnt)
+        } else {
+            let p_lo = match interval.lo {
+                None => 0,
+                Some((v, true)) => self.keys.partition_point(|x| *x < v),
+                Some((v, false)) => self.keys.partition_point(|x| *x <= v),
+            };
+            let p_hi = match interval.hi {
+                None => m,
+                Some((v, true)) => self.keys.partition_point(|x| *x <= v),
+                Some((v, false)) => self.keys.partition_point(|x| *x < v),
+            };
+            if p_lo >= p_hi {
+                return Some(match function {
+                    2 | 3 => FValue::Error(ErrKind::Div0),
+                    _ => FValue::number(0.0),
+                });
+            }
+            let (s_lo, a_lo) = self.sum_and_abs_at(p_lo);
+            let (s_hi, a_hi) = self.sum_and_abs_at(p_hi);
+            (
+                dd_sub(s_hi, s_lo),
+                (a_hi - a_lo).max(0.0),
+                self.cnt_at(p_hi) - self.cnt_at(p_lo),
+            )
+        };
+        for &ex in &interval.neq[..interval.neq_len as usize] {
+            let lo = self.keys.partition_point(|x| *x < ex);
+            let hi = self.keys.partition_point(|x| *x <= ex);
+            if hi > lo {
+                let (s_lo, a_lo) = self.sum_and_abs_at(lo);
+                let (s_hi, a_hi) = self.sum_and_abs_at(hi);
+                dd_sum = dd_sub(dd_sum, dd_sub(s_hi, s_lo));
+                range_abs = (range_abs - (a_hi - a_lo).max(0.0)).max(0.0);
+                cnt -= self.cnt_at(hi) - self.cnt_at(lo);
+            }
+        }
+        let res = dd_sum.0 + dd_sum.1;
+        if !res.is_finite() {
+            return None;
+        }
+        if range_abs > 0.0 && self.total_abs > res.abs() * 1e9 && res.abs() > 0.0 {
+            return None;
+        }
+        Some(match function {
+            2 | 3 => {
+                if cnt == 0 {
+                    FValue::Error(ErrKind::Div0)
+                } else {
+                    FValue::number(res / cnt as f64)
+                }
+            }
+            _ => FValue::number(res),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1752,6 +2176,108 @@ impl PagedOrdered {
             _ => FValue::number(total),
         }
     }
+
+    fn query_interval(&self, function: u8, interval: NumericInterval) -> FValue {
+        if interval.empty {
+            return match function {
+                2 | 3 => FValue::Error(ErrKind::Div0),
+                _ => FValue::number(0.0),
+            };
+        }
+        let n = self.key_nums.len();
+        let neq_only = interval.is_unbounded_neq_only();
+        let mut acc = (0.0f64, 0.0f64);
+        let mut hits = 0usize;
+        for (bi, b) in self.blocks.iter().enumerate() {
+            let block_disjoint = !neq_only
+                && (!b.any_num_key
+                    || interval.lo.is_some_and(|(v, inc)| {
+                        if inc { b.max_key < v } else { b.max_key <= v }
+                    })
+                    || interval.hi.is_some_and(|(v, inc)| {
+                        if inc { b.min_key > v } else { b.min_key >= v }
+                    }));
+            if block_disjoint {
+                continue;
+            }
+            let block_all_in = if neq_only {
+                !b.any_num_key
+                    || interval.neq[..interval.neq_len as usize]
+                        .iter()
+                        .all(|&ex| b.max_key < ex || b.min_key > ex)
+            } else {
+                !b.has_non_num_key
+                    && b.any_num_key
+                    && interval.lo.is_none_or(|(v, inc)| {
+                        if inc { b.min_key >= v } else { b.min_key > v }
+                    })
+                    && interval.hi.is_none_or(|(v, inc)| {
+                        if inc { b.max_key <= v } else { b.max_key < v }
+                    })
+                    && interval.neq[..interval.neq_len as usize]
+                        .iter()
+                        .all(|&ex| b.max_key < ex || b.min_key > ex)
+            };
+            if block_all_in && !b.has_extreme_cancellation() {
+                acc = dd_add(acc, (b.block_sum, b.block_comp));
+                hits += usize::from(b.block_cnt);
+                continue;
+            }
+            let start = bi * BLOCK_ROWS;
+            let end = (start + BLOCK_ROWS).min(n);
+            if b.has_extreme_cancellation() {
+                let mut total = acc.0 + acc.1;
+                if block_all_in {
+                    for &v in &self.val_nums[start..end] {
+                        if !v.is_nan() {
+                            total += v;
+                            hits += 1;
+                        }
+                    }
+                } else {
+                    for i in start..end {
+                        let k = self.key_nums[i];
+                        let matched = if k.is_nan() { neq_only } else { interval.contains_num(k) };
+                        if matched {
+                            let v = self.val_nums[i];
+                            if !v.is_nan() {
+                                total += v;
+                                hits += 1;
+                            }
+                        }
+                    }
+                }
+                acc = (total, 0.0);
+            } else {
+                for i in start..end {
+                    let k = self.key_nums[i];
+                    let matched = if k.is_nan() {
+                        neq_only
+                    } else {
+                        interval.contains_num(k)
+                    };
+                    if matched {
+                        let v = self.val_nums[i];
+                        if !v.is_nan() {
+                            acc = dd_add_f64(acc.0, acc.1, v);
+                            hits += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let total = acc.0 + acc.1;
+        match function {
+            2 | 3 => {
+                if hits == 0 {
+                    FValue::Error(ErrKind::Div0)
+                } else {
+                    FValue::number(total / hits as f64)
+                }
+            }
+            _ => FValue::number(total),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1946,6 +2472,406 @@ impl BuiltOrdered {
             _ => None,
         }
     }
+
+    pub(crate) fn query_interval(
+        &self,
+        function: u8,
+        interval: NumericInterval,
+    ) -> Option<FValue> {
+        match function {
+            1 => self.exact.as_ref().map(|s| s.query_interval(1, interval)),
+            4 => self.minmax.as_ref().and_then(|m| m.query_interval(false, interval)),
+            5 => self.minmax.as_ref().and_then(|m| m.query_interval(true, interval)),
+            0 | 2 | 3 => {
+                if let Some(ref s) = self.exact {
+                    Some(s.query_interval(function, interval))
+                } else if let Some(ref fs) = self.float_sorted {
+                    fs.query_interval(function, interval)
+                } else {
+                    self.paged.as_ref().map(|p| p.query_interval(function, interval))
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Flat CSR grouped-ordered index for `(1+ exact equality columns, 1 ordered numeric/date column)`
+/// e.g. `=SUMIFS(Amt, Region, $A2, Date, ">="&$B2, Date, "<="&$C2)`.
+/// Answers each cell in O(1) hash + O(log G) binary search instead of O(N) bitmask scans.
+#[derive(Clone, Debug)]
+struct GroupedOrderedSlice {
+    start: u32,
+    len: u32,
+    non_num_sum: f64,
+    non_num_cnt: u32,
+    non_num_min: f64,
+    non_num_max: f64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BuiltGroupedOrdered {
+    groups: FxHashMap<Box<[u8]>, GroupedOrderedSlice>,
+    keys: Vec<f64>,
+    vals: Vec<f64>,
+    prefix_hi: Vec<f64>,
+    prefix_lo: Vec<f64>,
+    prefix_cnt: Vec<u32>,
+    has_val_col: bool,
+}
+
+thread_local! {
+    static GO_QUERY_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(64));
+    static GO_TEXT_CACHE: std::cell::RefCell<FxHashMap<String, Box<[u8]>>> =
+        std::cell::RefCell::new(FxHashMap::default());
+}
+
+#[inline]
+fn go_push_num(buf: &mut Vec<u8>, n: f64) {
+    buf.push(0u8);
+    buf.extend_from_slice(&criteria_number(n).to_bits().to_le_bytes());
+}
+
+#[inline]
+fn go_push_text_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.push(1u8);
+    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+#[inline]
+fn go_push_text_tls(buf: &mut Vec<u8>, text: &str) {
+    GO_TEXT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(bytes) = cache.get(text) {
+            go_push_text_bytes(buf, bytes);
+            return;
+        }
+        let key: Box<[u8]> = crate::collate::formula_text_key(text, false).into_boxed_slice();
+        go_push_text_bytes(buf, &key);
+        if cache.len() >= 2048 {
+            cache.clear();
+        }
+        cache.insert(text.to_owned(), key);
+    });
+}
+
+impl BuiltGroupedOrdered {
+    pub(crate) fn build_from_cond_cols(
+        exact_cols: &[Arc<SharedCondColumn>],
+        exact_numeric: &[bool],
+        ord_col: &SharedCondColumn,
+        val_col: Option<&SharedCondColumn>,
+        limit: usize,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<Self> {
+        if exact_cols.is_empty() || exact_cols.len() != exact_numeric.len() {
+            return None;
+        }
+        if ord_col.has_non_finite
+            || ord_col.has_coerced_non_strict
+            || Sorted::cond_has_extra_coerced_text(ord_col)
+        {
+            return None;
+        }
+        if let Some(vc) = val_col
+            && (vc.has_error || vc.has_non_finite)
+        {
+            return None;
+        }
+        for (col, &is_num) in exact_cols.iter().zip(exact_numeric) {
+            if is_num && (col.has_non_finite || (col.has_non_num && col.has_non_coerced_text)) {
+                return None;
+            }
+        }
+        let rows = exact_cols
+            .iter()
+            .map(|c| c.len)
+            .min()?
+            .min(ord_col.len)
+            .min(val_col.map_or(usize::MAX, |v| v.len));
+        if rows == 0 {
+            return None;
+        }
+
+        let empty_arc: Arc<str> = "".into();
+        let mut group_ids: FxHashMap<Box<[u8]>, u32> = FxHashMap::default();
+        let mut group_meta: Vec<(Box<[u8]>, u32, f64, u32, f64, f64)> = Vec::new();
+        let mut text_keys: FxHashMap<Arc<str>, Box<[u8]>> = FxHashMap::default();
+        let mut key_buf = Vec::with_capacity(exact_cols.len() * 16);
+        let mut raw_entries: Vec<(u32, f64, f64)> = Vec::with_capacity(rows.min(65_536));
+
+        'row: for row in 0..rows {
+            if (row & 8191) == 0
+                && (cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    || deadline.is_some_and(|d| std::time::Instant::now() >= d))
+            {
+                return None;
+            }
+            key_buf.clear();
+            for (col, &is_num) in exact_cols.iter().zip(exact_numeric) {
+                if is_num {
+                    let Some(n) = col.coerced_number_at(row) else {
+                        continue 'row;
+                    };
+                    if !n.is_finite() {
+                        continue 'row;
+                    }
+                    go_push_num(&mut key_buf, n);
+                } else {
+                    let Some(t) = col.lower_text_opt_at(row, &empty_arc) else {
+                        continue 'row;
+                    };
+                    let bytes = text_keys.entry(t.clone()).or_insert_with(|| {
+                        crate::collate::formula_text_key(&t, false).into_boxed_slice()
+                    });
+                    go_push_text_bytes(&mut key_buf, bytes);
+                }
+            }
+            let gid = if let Some(&id) = group_ids.get(key_buf.as_slice()) {
+                id
+            } else {
+                if group_meta.len() >= limit {
+                    return None;
+                }
+                let id = group_meta.len() as u32;
+                let boxed: Box<[u8]> = key_buf.as_slice().into();
+                group_ids.insert(boxed.clone(), id);
+                group_meta.push((boxed, 0, 0.0, 0, f64::INFINITY, f64::NEG_INFINITY));
+                id
+            };
+            let v_f64 = match val_col {
+                None => 1.0,
+                Some(vc) => vc.strict_number_opt_at(row).unwrap_or(f64::NAN),
+            };
+            if let Some(k) = ord_col.strict_number_opt_at(row) {
+                group_meta[gid as usize].1 += 1;
+                raw_entries.push((gid, criteria_number(k), v_f64));
+            } else {
+                let meta = &mut group_meta[gid as usize];
+                if !v_f64.is_nan() {
+                    meta.2 += v_f64;
+                    meta.3 += 1;
+                    meta.4 = meta.4.min(v_f64);
+                    meta.5 = meta.5.max(v_f64);
+                }
+            }
+        }
+
+        let total = raw_entries.len();
+        let mut starts = Vec::with_capacity(group_meta.len());
+        let mut cur_off = 0u32;
+        for m in &group_meta {
+            starts.push(cur_off);
+            cur_off = cur_off.checked_add(m.1)?;
+        }
+        let mut write_pos = starts.clone();
+        let mut scattered: Vec<(f64, f64)> = vec![(0.0, 0.0); total];
+        for (gid, k, v) in raw_entries {
+            let pos = write_pos[gid as usize] as usize;
+            write_pos[gid as usize] += 1;
+            scattered[pos] = (k, v);
+        }
+
+        let mut keys = Vec::with_capacity(total);
+        let mut vals = if val_col.is_some() {
+            Vec::with_capacity(total)
+        } else {
+            Vec::new()
+        };
+        let mut prefix_hi = Vec::with_capacity(total);
+        let mut prefix_lo = Vec::with_capacity(total);
+        let mut prefix_cnt = Vec::with_capacity(total);
+        let mut groups: FxHashMap<Box<[u8]>, GroupedOrderedSlice> =
+            FxHashMap::with_capacity_and_hasher(group_meta.len(), super::fxhash::FxBuildHasher);
+
+        for (gid, (gkey, glen, nn_sum, nn_cnt, nn_min, nn_max)) in
+            group_meta.into_iter().enumerate()
+        {
+            let s = starts[gid] as usize;
+            let len = glen as usize;
+            let slice = &mut scattered[s..s + len];
+            slice.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut acc = (0.0f64, 0.0f64);
+            let mut cnt = 0u32;
+            for &(k, v) in slice.iter() {
+                keys.push(k);
+                if val_col.is_some() {
+                    vals.push(v);
+                }
+                if !v.is_nan() {
+                    acc = dd_add_f64(acc.0, acc.1, v);
+                    cnt += 1;
+                }
+                prefix_hi.push(acc.0);
+                prefix_lo.push(acc.1);
+                prefix_cnt.push(cnt);
+            }
+            groups.insert(
+                gkey,
+                GroupedOrderedSlice {
+                    start: starts[gid],
+                    len: glen,
+                    non_num_sum: nn_sum,
+                    non_num_cnt: nn_cnt,
+                    non_num_min: nn_min,
+                    non_num_max: nn_max,
+                },
+            );
+        }
+
+        Some(Self {
+            groups,
+            keys,
+            vals,
+            prefix_hi,
+            prefix_lo,
+            prefix_cnt,
+            has_val_col: val_col.is_some(),
+        })
+    }
+
+    #[inline]
+    fn prefix_sum_at(&self, start: usize, pos: usize) -> ((f64, f64), u32) {
+        if pos == 0 {
+            ((0.0, 0.0), 0)
+        } else {
+            let idx = start + pos - 1;
+            ((self.prefix_hi[idx], self.prefix_lo[idx]), self.prefix_cnt[idx])
+        }
+    }
+
+    pub(super) fn query(
+        &self,
+        function: u8,
+        exact_crits: &[CondCrit],
+        interval: NumericInterval,
+    ) -> Option<FValue> {
+        let empty_res = || match function {
+            2 | 3 => FValue::Error(ErrKind::Div0),
+            _ => FValue::number(0.0),
+        };
+        if interval.empty {
+            return Some(empty_res());
+        }
+        let slice_opt: Option<&GroupedOrderedSlice> = GO_QUERY_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.clear();
+            for crit in exact_crits {
+                match &crit.kind {
+                    CondCritKind::Number { op: "=", val } => {
+                        if !val.is_finite() {
+                            return None;
+                        }
+                        go_push_num(&mut buf, *val);
+                    }
+                    CondCritKind::Text {
+                        op: "=",
+                        lower,
+                        wild: false,
+                    } => {
+                        go_push_text_tls(&mut buf, lower);
+                    }
+                    _ => return None,
+                }
+            }
+            Some(self.groups.get(buf.as_slice()))
+        })?;
+        let Some(sl) = slice_opt else {
+            return Some(empty_res());
+        };
+        let start = sl.start as usize;
+        let len = sl.len as usize;
+        let ks = &self.keys[start..start + len];
+
+        if matches!(function, 4 | 5) {
+            if !self.has_val_col {
+                return None;
+            }
+            let is_max = function == 5;
+            let vs = &self.vals[start..start + len];
+            let mut best = if is_max { f64::NEG_INFINITY } else { f64::INFINITY };
+            if interval.is_unbounded_neq_only() {
+                best = if is_max {
+                    best.max(sl.non_num_max)
+                } else {
+                    best.min(sl.non_num_min)
+                };
+                for i in 0..len {
+                    let v = vs[i];
+                    if !v.is_nan() && interval.contains_num(ks[i]) {
+                        best = if is_max { best.max(v) } else { best.min(v) };
+                    }
+                }
+            } else {
+                let p_lo = match interval.lo {
+                    None => 0,
+                    Some((v, true)) => ks.partition_point(|x| *x < v),
+                    Some((v, false)) => ks.partition_point(|x| *x <= v),
+                };
+                let p_hi = match interval.hi {
+                    None => len,
+                    Some((v, true)) => ks.partition_point(|x| *x <= v),
+                    Some((v, false)) => ks.partition_point(|x| *x < v),
+                };
+                for i in p_lo..p_hi {
+                    let v = vs[i];
+                    if !v.is_nan() && interval.contains_num(ks[i]) {
+                        best = if is_max { best.max(v) } else { best.min(v) };
+                    }
+                }
+            }
+            return Some(FValue::number(if best.is_infinite() { 0.0 } else { best }));
+        }
+
+        let (mut dd_sum, mut cnt) = if interval.is_unbounded_neq_only() {
+            let (s_all, c_all) = self.prefix_sum_at(start, len);
+            (
+                dd_add_f64(s_all.0, s_all.1, sl.non_num_sum),
+                c_all + sl.non_num_cnt,
+            )
+        } else {
+            let p_lo = match interval.lo {
+                None => 0,
+                Some((v, true)) => ks.partition_point(|x| *x < v),
+                Some((v, false)) => ks.partition_point(|x| *x <= v),
+            };
+            let p_hi = match interval.hi {
+                None => len,
+                Some((v, true)) => ks.partition_point(|x| *x <= v),
+                Some((v, false)) => ks.partition_point(|x| *x < v),
+            };
+            if p_lo >= p_hi {
+                return Some(empty_res());
+            }
+            let (s_lo, c_lo) = self.prefix_sum_at(start, p_lo);
+            let (s_hi, c_hi) = self.prefix_sum_at(start, p_hi);
+            (dd_sub(s_hi, s_lo), c_hi - c_lo)
+        };
+        for &ex in &interval.neq[..interval.neq_len as usize] {
+            let lo = ks.partition_point(|x| *x < ex);
+            let hi = ks.partition_point(|x| *x <= ex);
+            if hi > lo {
+                let (s_lo, c_lo) = self.prefix_sum_at(start, lo);
+                let (s_hi, c_hi) = self.prefix_sum_at(start, hi);
+                dd_sum = dd_sub(dd_sum, dd_sub(s_hi, s_lo));
+                cnt -= c_hi - c_lo;
+            }
+        }
+        let res = dd_sum.0 + dd_sum.1;
+        Some(match function {
+            1 => FValue::number(cnt as f64),
+            2 | 3 => {
+                if cnt == 0 {
+                    FValue::Error(ErrKind::Div0)
+                } else {
+                    FValue::number(res / cnt as f64)
+                }
+            }
+            _ => FValue::number(res),
+        })
+    }
 }
 
 struct Entry {
@@ -2120,6 +3046,125 @@ impl OrderedCriteria {
         self.0.push_back(entry);
         answer
     }
+
+    /// Typed single-column bounded numeric interval lookup (e.g. `Date >= B2, Date <= C2`)
+    /// reusing the exact same `BuiltOrdered` cache in O(log N)!
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn query_interval_lazy(
+        &mut self,
+        function: u8,
+        val_range: Option<RangeKey>,
+        cond_range: RangeKey,
+        interval: NumericInterval,
+        build_immediately: bool,
+        shared_get: &mut dyn FnMut(Option<RangeKey>, RangeKey) -> Option<Arc<BuiltOrdered>>,
+        shared_put: &mut dyn FnMut(Option<RangeKey>, RangeKey, Arc<BuiltOrdered>),
+        shared_cond_warm: &mut dyn FnMut(RangeKey) -> bool,
+        shared_build_from_cond: &mut dyn FnMut(
+            Option<RangeKey>,
+            RangeKey,
+            bool,
+        ) -> Option<Arc<BuiltOrdered>>,
+        load_col: &mut dyn FnMut(RangeKey) -> Option<Arc<Vec<FValue>>>,
+    ) -> Option<FValue> {
+        const LIMIT: usize = 1_048_576;
+        let min_len = val_range
+            .map_or(usize::MAX, range_cell_len)
+            .min(range_cell_len(cond_range));
+        if !(256..=LIMIT).contains(&min_len) {
+            return None;
+        }
+        let need_minmax = matches!(function, 4 | 5);
+        if let Some(shared) = shared_get(val_range, cond_range)
+            && shared.supports(function)
+        {
+            return shared.query_interval(function, interval);
+        }
+        let pos = self.0.iter().position(|e| {
+            e.val_range == val_range
+                && e.cond_range == cond_range
+                && e.need_minmax == need_minmax
+        });
+        let mut entry = match pos {
+            Some(i) => self.0.remove(i)?,
+            None => {
+                let warm = build_immediately
+                    || (shared_cond_warm(cond_range)
+                        && val_range.is_none_or(|vr| shared_cond_warm(vr)));
+                if !warm {
+                    if self.0.len() == 8 {
+                        self.0.pop_front();
+                    }
+                    self.0.push_back(Entry {
+                        val_range,
+                        cond_range,
+                        need_minmax,
+                        attempted: false,
+                        ordered: None,
+                    });
+                    return None;
+                }
+                Entry {
+                    val_range,
+                    cond_range,
+                    need_minmax,
+                    attempted: false,
+                    ordered: None,
+                }
+            }
+        };
+        if !entry.attempted {
+            let built = if let Some(b) = shared_build_from_cond(val_range, cond_range, need_minmax)
+            {
+                Some(b)
+            } else {
+                let Some(keys_col) = load_col(cond_range) else {
+                    self.0.push_back(entry);
+                    return None;
+                };
+                let amounts_col = match val_range {
+                    Some(vr) => {
+                        let Some(c) = load_col(vr) else {
+                            self.0.push_back(entry);
+                            return None;
+                        };
+                        Some(c)
+                    }
+                    None => None,
+                };
+                BuiltOrdered::build(
+                    &keys_col,
+                    amounts_col.as_deref().map(Vec::as_slice),
+                    need_minmax,
+                )
+                .map(Arc::new)
+            };
+            entry.attempted = true;
+            while self
+                .0
+                .iter()
+                .filter_map(|e| e.ordered.as_ref())
+                .map(|s| s.len)
+                .sum::<usize>()
+                + min_len
+                > LIMIT * 2
+            {
+                if self.0.pop_front().is_none() {
+                    break;
+                }
+            }
+            if let Some(ref b) = built {
+                shared_put(val_range, cond_range, b.clone());
+            }
+            entry.ordered = built;
+        }
+        let answer = entry
+            .ordered
+            .as_ref()
+            .and_then(|o| o.query_interval(function, interval));
+        self.0.push_back(entry);
+        answer
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -2171,9 +3216,11 @@ const MAX_MASK_CACHE_BYTES: usize = 8 * 1024 * 1024;
 pub(super) struct MatchIndexes {
     columns: VecDeque<ColumnIndex>,
     masks: FxHashMap<(RangeKey, String), (u64, Arc<[u64]>)>,
+    mask_order: VecDeque<(u64, (RangeKey, String))>,
     masks_bytes: usize,
     #[allow(dead_code)]
     typed_masks: FxHashMap<(RangeKey, CondCritCacheKey), (u64, Arc<[u64]>)>,
+    typed_mask_order: VecDeque<(u64, (RangeKey, CondCritCacheKey))>,
     typed_masks_bytes: usize,
     mask_clock: u64,
 }
@@ -2848,6 +3895,10 @@ impl ColumnIndex {
         }
     }
 
+    pub(super) fn try_mark_typed_public(&mut self, crit: &CondCrit, bits: &mut [u64]) -> bool {
+        self.try_mark_typed(crit, bits)
+    }
+
     /// Try marking directly using typed `CondCrit` + `numbers` / `typed_text` (or `shared_col` scan)
     /// without materializing `Vec<FValue>`.
     #[allow(dead_code)]
@@ -3019,12 +4070,56 @@ impl ColumnIndex {
                 lower,
                 wild: true,
             } if matches!(*op, "=" | "<>") => {
-                self.ensure_typed_text_from_shared();
-                if let Some(dict) = &self.typed_text
-                    && dict.len() <= 16_384
+                // Fast O(log U + K) sorted prefix / substring-prefiltered unique-key scan over
+                // `SharedCondColumn::sorted_lower_texts()` — lifts the old 16,384 dict cutoff!
+                if let Some(sc) = &self.shared_col
+                    && let Some(sorted) = sc.sorted_lower_texts()
                 {
+                    let (prefix, best_sub) = extract_wildcard_anchors(lower);
+                    if !prefix.is_empty() {
+                        let lo = sorted.partition_point(|(s, _)| s.as_ref() < prefix.as_str());
+                        for (s, rows) in &sorted[lo..] {
+                            if !s.starts_with(prefix.as_str()) {
+                                break;
+                            }
+                            if (best_sub.len() <= prefix.len() || s.contains(best_sub.as_str()))
+                                && cond_wildcard_match_ci(lower, s)
+                            {
+                                for &row in rows.iter() {
+                                    set(row);
+                                }
+                            }
+                        }
+                    } else if !best_sub.is_empty() {
+                        for (s, rows) in sorted {
+                            if s.contains(best_sub.as_str()) && cond_wildcard_match_ci(lower, s) {
+                                for &row in rows.iter() {
+                                    set(row);
+                                }
+                            }
+                        }
+                    } else {
+                        for (s, rows) in sorted {
+                            if cond_wildcard_match_ci(lower, s) {
+                                for &row in rows.iter() {
+                                    set(row);
+                                }
+                            }
+                        }
+                    }
+                    if *op == "<>" {
+                        for word in bits {
+                            *word = !*word;
+                        }
+                    }
+                    return true;
+                }
+                self.ensure_typed_text_from_shared();
+                if let Some(dict) = &self.typed_text {
+                    let (_, best_sub) = extract_wildcard_anchors(lower);
                     for (key, rows) in dict.iter() {
                         if let CondKey::Text(s) = key
+                            && (best_sub.is_empty() || s.contains(best_sub.as_str()))
                             && cond_wildcard_match_ci(lower, s)
                         {
                             for &row in rows.iter() {
@@ -3046,10 +4141,27 @@ impl ColumnIndex {
                 false
             }
             CondCritKind::Text { op, lower, .. } if matches!(*op, ">" | "<" | ">=" | "<=") => {
-                self.ensure_typed_text_from_shared();
-                if let Some(dict) = &self.typed_text
-                    && dict.len() <= 16_384
+                // O(log U + K) binary search over collated unique text dictionary (no 16,384 cutoff!).
+                if let Some(sc) = &self.shared_col
+                    && let Some(sorted) = sc.sorted_collated_texts()
                 {
+                    let target = crate::collate::formula_text_key(lower, false);
+                    let slice = match *op {
+                        "<" => &sorted[..sorted.partition_point(|(k, _)| k.as_ref() < target.as_slice())],
+                        "<=" => &sorted[..sorted.partition_point(|(k, _)| k.as_ref() <= target.as_slice())],
+                        ">" => &sorted[sorted.partition_point(|(k, _)| k.as_ref() <= target.as_slice())..],
+                        ">=" => &sorted[sorted.partition_point(|(k, _)| k.as_ref() < target.as_slice())..],
+                        _ => &[],
+                    };
+                    for (_, rows) in slice {
+                        for &row in rows.iter() {
+                            set(row);
+                        }
+                    }
+                    return true;
+                }
+                self.ensure_typed_text_from_shared();
+                if let Some(dict) = &self.typed_text {
                     for (key, rows) in dict.iter() {
                         if let CondKey::Text(s) = key {
                             let ord = super::value::compare_text(s, lower);
@@ -3186,8 +4298,11 @@ impl MatchIndexes {
         let key = (range, pattern.to_owned());
         if let Some(entry) = self.masks.get_mut(&key) {
             self.mask_clock = self.mask_clock.wrapping_add(1);
-            entry.0 = self.mask_clock;
-            return Some(entry.1.clone());
+            let tick = self.mask_clock;
+            entry.0 = tick;
+            let hit = entry.1.clone();
+            self.mask_order.push_back((tick, key));
+            return Some(hit);
         }
         None
     }
@@ -3204,23 +4319,38 @@ impl MatchIndexes {
             && (self.masks.len() >= MAX_MASK_CACHE_ENTRIES
                 || self.masks_bytes + entry_bytes > MAX_MASK_CACHE_BYTES)
         {
-            if let Some(evict_key) = self
-                .masks
-                .iter()
-                .min_by_key(|(_, (tick, _))| *tick)
-                .map(|(k, _)| k.clone())
-                && let Some(evicted) = self.masks.remove(&evict_key)
-            {
-                self.masks_bytes = self
-                    .masks_bytes
-                    .saturating_sub(evicted.1.len() * std::mem::size_of::<u64>());
-            } else {
+            let mut evicted_any = false;
+            while let Some((queued_tick, queued_key)) = self.mask_order.pop_front() {
+                if self
+                    .masks
+                    .get(&queued_key)
+                    .is_some_and(|(cur_tick, _)| *cur_tick == queued_tick)
+                {
+                    if let Some(evicted) = self.masks.remove(&queued_key) {
+                        self.masks_bytes = self
+                            .masks_bytes
+                            .saturating_sub(evicted.1.len() * std::mem::size_of::<u64>());
+                        evicted_any = true;
+                    }
+                    break;
+                }
+            }
+            if !evicted_any {
+                self.masks.clear();
+                self.mask_order.clear();
+                self.masks_bytes = 0;
                 break;
             }
         }
         let tick = self.next_clock();
         self.masks_bytes += entry_bytes;
+        self.mask_order.push_back((tick, key.clone()));
         self.masks.insert(key, (tick, bits));
+        if self.mask_order.len() > MAX_MASK_CACHE_ENTRIES * 4 {
+            let masks = &self.masks;
+            self.mask_order
+                .retain(|(t, k)| masks.get(k).is_some_and(|(ct, _)| *ct == *t));
+        }
     }
 
     #[allow(dead_code)]
@@ -3228,8 +4358,11 @@ impl MatchIndexes {
         let key = (range, CondCritCacheKey::from_crit(crit));
         if let Some(entry) = self.typed_masks.get_mut(&key) {
             self.mask_clock = self.mask_clock.wrapping_add(1);
-            entry.0 = self.mask_clock;
-            return Some(entry.1.clone());
+            let tick = self.mask_clock;
+            entry.0 = tick;
+            let hit = entry.1.clone();
+            self.typed_mask_order.push_back((tick, key));
+            return Some(hit);
         }
         None
     }
@@ -3247,23 +4380,38 @@ impl MatchIndexes {
             && (self.typed_masks.len() >= MAX_MASK_CACHE_ENTRIES
                 || self.typed_masks_bytes + entry_bytes > MAX_MASK_CACHE_BYTES)
         {
-            if let Some(evict_key) = self
-                .typed_masks
-                .iter()
-                .min_by_key(|(_, (tick, _))| *tick)
-                .map(|(k, _)| k.clone())
-                && let Some(evicted) = self.typed_masks.remove(&evict_key)
-            {
-                self.typed_masks_bytes = self
-                    .typed_masks_bytes
-                    .saturating_sub(evicted.1.len() * std::mem::size_of::<u64>());
-            } else {
+            let mut evicted_any = false;
+            while let Some((queued_tick, queued_key)) = self.typed_mask_order.pop_front() {
+                if self
+                    .typed_masks
+                    .get(&queued_key)
+                    .is_some_and(|(cur_tick, _)| *cur_tick == queued_tick)
+                {
+                    if let Some(evicted) = self.typed_masks.remove(&queued_key) {
+                        self.typed_masks_bytes = self
+                            .typed_masks_bytes
+                            .saturating_sub(evicted.1.len() * std::mem::size_of::<u64>());
+                        evicted_any = true;
+                    }
+                    break;
+                }
+            }
+            if !evicted_any {
+                self.typed_masks.clear();
+                self.typed_mask_order.clear();
+                self.typed_masks_bytes = 0;
                 break;
             }
         }
         let tick = self.next_clock();
         self.typed_masks_bytes += entry_bytes;
+        self.typed_mask_order.push_back((tick, key.clone()));
         self.typed_masks.insert(key, (tick, bits));
+        if self.typed_mask_order.len() > MAX_MASK_CACHE_ENTRIES * 4 {
+            let typed = &self.typed_masks;
+            self.typed_mask_order
+                .retain(|(t, k)| typed.get(k).is_some_and(|(ct, _)| *ct == *t));
+        }
     }
 
     #[cfg(test)]
@@ -3416,6 +4564,19 @@ impl MatchIndexes {
             }
         }
         Self::finish_aggregate(function, hits, total, best)
+    }
+
+    pub(super) fn eval_masks_count(len: usize, masks: &[Arc<[u64]>]) -> FValue {
+        Self::eval_masks(1, len, masks, &[])
+    }
+
+    pub(super) fn eval_masks_from_cond_pub(
+        function: u8,
+        len: usize,
+        masks: &[Arc<[u64]>],
+        vals: &SharedCondColumn,
+    ) -> FValue {
+        Self::eval_masks_from_cond(function, len, masks, vals)
     }
 
     fn eval_masks_from_cond(
@@ -4584,5 +5745,157 @@ mod tests {
         check_num(sh.value(3, 8), ref_sum_range + delta, "SUMIFS 300..=1199 after edit");
         // Row 600 has cat = cats[600 % 5] = "Alpha-01"
         check_num(sh.value(3, 9), ref_sum_wild_alpha + delta, "SUMIFS Alpha* after edit");
+    }
+
+    #[test]
+    fn pf_track2_bounded_interval_grouped_ordered_and_high_cardinality_wildcard_parity() {
+        use crate::{Cell, Value, Workbook};
+
+        // Part A: Same-column bounded interval + Grouped-Ordered (Region, Dept, Date in [lo, hi])
+        let mut wb = Workbook::new_blank();
+        let rows = 2_000u32;
+        let regions = ["North", "South", "East", "West"];
+        let depts = ["Sales", "Ops", "Fin"];
+        let mut data: Vec<(&'static str, &'static str, f64, f64)> = Vec::with_capacity(rows as usize);
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..rows {
+                let reg = regions[(r as usize) % regions.len()];
+                let dep = depts[((r as usize) / 3) % depts.len()];
+                let date = 44_000.0 + ((r * 7) % 365) as f64;
+                let amt = ((r % 113) as f64) * 1.5 - 20.0;
+                data.push((reg, dep, date, amt));
+                sh.set(r, 0, Cell { value: Value::Text(reg.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Text(dep.into()), formula: None });
+                sh.set(r, 2, Cell { value: Value::Number(date), formula: None });
+                sh.set(r, 3, Cell { value: Value::Number(amt), formula: None });
+            }
+            // Same-column bounded windows (SUMIFS, COUNTIFS, AVERAGEIFS, MINIFS, MAXIFS)
+            sh.set(0, 6, Cell { value: Value::Empty, formula: Some("=SUMIFS(D1:D2000,C1:C2000,\">=44050\",C1:C2000,\"<=44200\")".into()) });
+            sh.set(1, 6, Cell { value: Value::Empty, formula: Some("=COUNTIFS(C1:C2000,\">44050\",C1:C2000,\"<44200\")".into()) });
+            sh.set(2, 6, Cell { value: Value::Empty, formula: Some("=AVERAGEIFS(D1:D2000,C1:C2000,\">=44050\",C1:C2000,\"<=44200\",C1:C2000,\"<>44100\")".into()) });
+            sh.set(3, 6, Cell { value: Value::Empty, formula: Some("=MINIFS(D1:D2000,C1:C2000,\">=44050\",C1:C2000,\"<=44200\")".into()) });
+            sh.set(4, 6, Cell { value: Value::Empty, formula: Some("=MAXIFS(D1:D2000,C1:C2000,\">=44050\",C1:C2000,\"<=44200\")".into()) });
+            sh.set(5, 6, Cell { value: Value::Empty, formula: Some("=SUMIFS(D1:D2000,C1:C2000,\">=44300\",C1:C2000,\"<=44100\")".into()) });
+            // Grouped-Ordered: (Region=North, Dept=Sales, Date in [44050, 44200]) across all 5 *IFS
+            sh.set(0, 7, Cell { value: Value::Empty, formula: Some("=SUMIFS(D1:D2000,A1:A2000,\"North\",B1:B2000,\"Sales\",C1:C2000,\">=44050\",C1:C2000,\"<=44200\")".into()) });
+            sh.set(1, 7, Cell { value: Value::Empty, formula: Some("=COUNTIFS(A1:A2000,\"North\",B1:B2000,\"Sales\",C1:C2000,\">=44050\",C1:C2000,\"<=44200\")".into()) });
+            sh.set(2, 7, Cell { value: Value::Empty, formula: Some("=AVERAGEIFS(D1:D2000,A1:A2000,\"North\",B1:B2000,\"Sales\",C1:C2000,\">=44050\",C1:C2000,\"<=44200\")".into()) });
+            sh.set(3, 7, Cell { value: Value::Empty, formula: Some("=MINIFS(D1:D2000,A1:A2000,\"North\",B1:B2000,\"Sales\",C1:C2000,\">=44050\",C1:C2000,\"<=44200\")".into()) });
+            sh.set(4, 7, Cell { value: Value::Empty, formula: Some("=MAXIFS(D1:D2000,A1:A2000,\"North\",B1:B2000,\"Sales\",C1:C2000,\">=44050\",C1:C2000,\"<=44200\")".into()) });
+            // Repeated queries to hit SharedCalcCaches::grouped_ordered
+            for q in 0..40u32 {
+                let reg = regions[(q as usize) % regions.len()];
+                let dep = depts[(q as usize) % depts.len()];
+                let lo = 44_010 + (q % 10) * 15;
+                let hi = lo + 120;
+                sh.set(10 + q, 7, Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=SUMIFS(D1:D2000,A1:A2000,\"{reg}\",B1:B2000,\"{dep}\",C1:C2000,\">={lo}\",C1:C2000,\"<={hi}\")").into()),
+                });
+            }
+        }
+        crate::formula::recalc_all_force(&mut wb);
+        let check = |got: Value, exp: f64, label: &str| match got {
+            Value::Number(n) => assert!(
+                (n - exp).abs() <= 1e-6 * exp.abs().max(1.0),
+                "{label}: got {n}, expected {exp}"
+            ),
+            other => panic!("{label}: expected {exp}, got {other:?}"),
+        };
+        let sh = wb.sheet(0);
+        let win_sum: f64 = data.iter().filter(|d| (44_050.0..=44_200.0).contains(&d.2)).map(|d| d.3).sum();
+        let win_cnt: f64 = data.iter().filter(|d| d.2 > 44_050.0 && d.2 < 44_200.0).count() as f64;
+        let win_neq: Vec<f64> = data.iter().filter(|d| (44_050.0..=44_200.0).contains(&d.2) && d.2 != 44_100.0).map(|d| d.3).collect();
+        let win_min: f64 = data.iter().filter(|d| (44_050.0..=44_200.0).contains(&d.2)).map(|d| d.3).fold(f64::INFINITY, f64::min);
+        let win_max: f64 = data.iter().filter(|d| (44_050.0..=44_200.0).contains(&d.2)).map(|d| d.3).fold(f64::NEG_INFINITY, f64::max);
+        check(sh.value(0, 6), win_sum, "bounded SUMIFS");
+        check(sh.value(1, 6), win_cnt, "strict bounded COUNTIFS");
+        check(sh.value(2, 6), win_neq.iter().sum::<f64>() / win_neq.len() as f64, "bounded+neq AVERAGEIFS");
+        check(sh.value(3, 6), win_min, "bounded MINIFS");
+        check(sh.value(4, 6), win_max, "bounded MAXIFS");
+        check(sh.value(5, 6), 0.0, "empty interval SUMIFS");
+
+        let go_vals: Vec<f64> = data
+            .iter()
+            .filter(|d| d.0 == "North" && d.1 == "Sales" && (44_050.0..=44_200.0).contains(&d.2))
+            .map(|d| d.3)
+            .collect();
+        check(sh.value(0, 7), go_vals.iter().sum(), "grouped-ordered SUMIFS");
+        check(sh.value(1, 7), go_vals.len() as f64, "grouped-ordered COUNTIFS");
+        check(sh.value(2, 7), go_vals.iter().sum::<f64>() / go_vals.len() as f64, "grouped-ordered AVERAGEIFS");
+        check(sh.value(3, 7), go_vals.iter().copied().fold(f64::INFINITY, f64::min), "grouped-ordered MINIFS");
+        check(sh.value(4, 7), go_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max), "grouped-ordered MAXIFS");
+        for q in 0..40u32 {
+            let reg = regions[(q as usize) % regions.len()];
+            let dep = depts[(q as usize) % depts.len()];
+            let lo = (44_010 + (q % 10) * 15) as f64;
+            let hi = lo + 120.0;
+            let exp: f64 = data
+                .iter()
+                .filter(|d| d.0 == reg && d.1 == dep && (lo..=hi).contains(&d.2))
+                .map(|d| d.3)
+                .sum();
+            check(sh.value(10 + q, 7), exp, "grouped-ordered query");
+        }
+
+        // Part B: High-cardinality (> 16,384 unique strings) wildcard & relational text parity
+        let mut wb_hi = Workbook::new_blank();
+        let hi_n = 18_000u32;
+        let mut exp_pfx12 = 0.0;
+        let mut exp_cnt_pfx12 = 0usize;
+        let mut exp_mid999 = 0.0;
+        let mut exp_neq_pfx12 = 0.0;
+        let mut exp_gt_17500 = 0.0;
+        {
+            let sh = wb_hi.sheet_mut(0);
+            for r in 0..hi_n {
+                let s = format!("Pfx-{r:05}");
+                let v = (r % 100) as f64 + 1.0;
+                if s.starts_with("Pfx-12") {
+                    exp_pfx12 += v;
+                    exp_cnt_pfx12 += 1;
+                } else {
+                    exp_neq_pfx12 += v;
+                }
+                if s.ends_with("999") {
+                    exp_mid999 += v;
+                }
+                if s.as_str() > "Pfx-17500" {
+                    exp_gt_17500 += v;
+                }
+                sh.set(r, 0, Cell { value: Value::Text(s.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(v), formula: None });
+            }
+            sh.set(0, 4, Cell { value: Value::Empty, formula: Some("=SUMIFS(B1:B18000,A1:A18000,\"Pfx-12*\")".into()) });
+            sh.set(1, 4, Cell { value: Value::Empty, formula: Some("=SUMIF(A1:A18000,\"Pfx-12*\",B1:B18000)".into()) });
+            sh.set(2, 4, Cell { value: Value::Empty, formula: Some("=COUNTIF(A1:A18000,\"Pfx-12*\")".into()) });
+            sh.set(3, 4, Cell { value: Value::Empty, formula: Some("=COUNTIF(A1:A18000,\"<>Pfx-12*\")".into()) });
+            sh.set(4, 4, Cell { value: Value::Empty, formula: Some("=SUMIFS(B1:B18000,A1:A18000,\"*999\")".into()) });
+            sh.set(5, 4, Cell { value: Value::Empty, formula: Some("=SUMIFS(B1:B18000,A1:A18000,\"<>Pfx-12*\")".into()) });
+            sh.set(6, 4, Cell { value: Value::Empty, formula: Some("=SUMIFS(B1:B18000,A1:A18000,\">Pfx-17500\")".into()) });
+        }
+        crate::formula::recalc_all_force(&mut wb_hi);
+        let sh_hi = wb_hi.sheet(0);
+        check(sh_hi.value(0, 4), exp_pfx12, "hi-card SUMIFS Pfx-12*");
+        check(sh_hi.value(1, 4), exp_pfx12, "hi-card SUMIF Pfx-12*");
+        check(sh_hi.value(2, 4), exp_cnt_pfx12 as f64, "hi-card COUNTIF Pfx-12*");
+        check(sh_hi.value(3, 4), (hi_n as usize - exp_cnt_pfx12) as f64, "hi-card COUNTIF <>Pfx-12*");
+        check(sh_hi.value(4, 4), exp_mid999, "hi-card SUMIFS *999");
+        check(sh_hi.value(5, 4), exp_neq_pfx12, "hi-card SUMIFS <>Pfx-12*");
+        check(sh_hi.value(6, 4), exp_gt_17500, "hi-card SUMIFS >Pfx-17500");
+
+        // Part C: `MatchIndexes::put_typed_mask` O(1) FIFO/LRU eviction over >512 distinct keys
+        let mut mix = MatchIndexes::default();
+        let rk = (0usize, 0i64, 0i64, 1023i64, 0i64);
+        for i in 0..600usize {
+            let crit = CondCrit::parse_str(&format!("pat-{i}"));
+            let bits: Arc<[u64]> = vec![i as u64; 16].into();
+            mix.put_typed_mask(rk, &crit, bits);
+        }
+        assert!(mix.typed_masks.len() <= 512);
+        let hit = mix.get_typed_mask(rk, &CondCrit::parse_str("pat-599"));
+        assert!(hit.is_some());
+        assert_eq!(hit.unwrap()[0], 599);
     }
 }

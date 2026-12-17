@@ -549,6 +549,43 @@ impl RangeData {
         }
         JsonValue::Object(map)
     }
+
+    /// Compact JSON representation for IPC transports (such as the OS-Python
+    /// JSON-lines bridge) that avoids serializing dense `rows × cols` `null`
+    /// formula grids. When `include_formulas` is true, sends sparse triples
+    /// under `"__cellan_sparse_formulas__"` so the Python shim expands
+    /// `"formulas"` lazily only if accessed.
+    #[must_use]
+    pub fn into_compact_wire_json(self) -> JsonValue {
+        let mut map = serde_json::Map::with_capacity(if self.include_formulas { 8 } else { 7 });
+        map.insert("sheet".into(), JsonValue::String(self.sheet));
+        map.insert("range".into(), JsonValue::String(self.range));
+        map.insert("start_row".into(), JsonValue::from(self.start_row));
+        map.insert("start_col".into(), JsonValue::from(self.start_col));
+        map.insert("rows".into(), JsonValue::from(self.rows));
+        map.insert("cols".into(), JsonValue::from(self.cols));
+        let values = self
+            .values
+            .into_iter()
+            .map(|row| JsonValue::Array(row.into_iter().map(RangeCellValue::into_json).collect()))
+            .collect();
+        map.insert("values".into(), JsonValue::Array(values));
+        if self.include_formulas {
+            let sparse = self
+                .sparse_formulas
+                .into_iter()
+                .map(|(r, c, formula)| {
+                    JsonValue::Array(vec![
+                        JsonValue::from(r),
+                        JsonValue::from(c),
+                        JsonValue::String(formula),
+                    ])
+                })
+                .collect();
+            map.insert("__cellan_sparse_formulas__".into(), JsonValue::Array(sparse));
+        }
+        JsonValue::Object(map)
+    }
 }
 
 /// Host reply returned by `SandboxHost::handle_call` and sent back to the worker.

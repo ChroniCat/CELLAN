@@ -263,38 +263,39 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
             }
             let mut sheet = src.clone();
             sheet.name = name.clone();
-            // 重映射全部单元格、行、列样式到目标工作簿样式表，避免跨簿样式号错乱
-            let cell_styles: Vec<(u32, u32, u16)> = sheet
-                .styles
-                .iter()
-                .map(|(k, &sid)| (k.row, k.col, map_sid(&mut c.wb.styles, sid)))
-                .collect();
-            sheet.styles = sheetcore::store::CellStyles::default();
-            for (r, col, new_sid) in cell_styles {
-                if new_sid != 0 {
-                    sheet.set_style(r, col, new_sid);
+            // 重映射全部单元格、行、列样式到目标工作簿样式表，避免跨簿样式号错乱。
+            // 沿压缩区间与均匀列页运行重映射，避免百万行/整列样式在 UI 线程逐格展开。
+            if !sheet.styles.is_empty() {
+                sheet.styles.remap_ids(|sid| map_sid(&mut c.wb.styles, sid));
+            }
+            if !sheet.row_styles.is_empty() {
+                let row_ranges: Vec<(u32, u32, u16)> = sheet
+                    .row_styles
+                    .spans()
+                    .iter()
+                    .filter_map(|sp| {
+                        let new_sid = map_sid(&mut c.wb.styles, sp.style_id);
+                        (new_sid != 0).then_some((sp.start, sp.end, new_sid))
+                    })
+                    .collect();
+                sheet.row_styles.clear();
+                if !row_ranges.is_empty() {
+                    sheet.set_row_styles_ranges(row_ranges);
                 }
             }
-            let row_styles: Vec<(u32, u16)> = sheet
-                .row_styles
-                .iter()
-                .map(|(&r, &sid)| (r, map_sid(&mut c.wb.styles, sid)))
-                .collect();
-            sheet.row_styles.clear();
-            for (r, new_sid) in row_styles {
-                if new_sid != 0 {
-                    sheet.set_row_style(r, new_sid);
-                }
-            }
-            let col_styles: Vec<(u32, u16)> = sheet
-                .col_styles
-                .iter()
-                .map(|(&col, &sid)| (col, map_sid(&mut c.wb.styles, sid)))
-                .collect();
-            sheet.col_styles.clear();
-            for (col, new_sid) in col_styles {
-                if new_sid != 0 {
-                    sheet.set_col_style(col, new_sid);
+            if !sheet.col_styles.is_empty() {
+                let col_ranges: Vec<(u32, u32, u16)> = sheet
+                    .col_styles
+                    .spans()
+                    .iter()
+                    .filter_map(|sp| {
+                        let new_sid = map_sid(&mut c.wb.styles, sp.style_id);
+                        (new_sid != 0).then_some((sp.start, sp.end, new_sid))
+                    })
+                    .collect();
+                sheet.col_styles.clear();
+                if !col_ranges.is_empty() {
+                    sheet.set_col_styles_ranges(col_ranges);
                 }
             }
             prepare_cloned_sheet_objects(c.wb, &mut sheet, &base);
@@ -377,6 +378,61 @@ pub(crate) fn poll_bg_import_and_macro(host: &mut impl DocIoHost, ctx: &egui::Co
     if let Some(other) = imported {
         finish_import_workbook(host, other);
         ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheetcore::style::CellStyle;
+
+    #[test]
+    fn finish_import_workbook_remaps_compressed_million_row_styles_fast() {
+        let _env = crate::test_env::TestEnv::new("export_import_styles");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let _occupy = app.wb.styles.intern(CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+
+        let mut other = sheetcore::Workbook::new_blank();
+        let src_cell = other.styles.intern(CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let src_row = other.styles.intern(CellStyle {
+            format: "#,##0.00".into(),
+            ..Default::default()
+        });
+        let src_col = other.styles.intern(CellStyle {
+            fill: Some([230, 240, 250]),
+            ..Default::default()
+        });
+        {
+            let sh = &mut other.sheets[0];
+            sh.name = "ImportedBig".into();
+            sh.set_style_rect(0, 0, 999_999, 0, src_cell);
+            sh.row_styles.set_range(10, 999_999, src_row);
+            sh.col_styles.set_range(2, 100, src_col);
+        }
+
+        let t0 = std::time::Instant::now();
+        finish_import_workbook(&mut app, other);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(200),
+            "compressed remap of 1M styled rows/cells must run in O(runs), took {:?}",
+            t0.elapsed()
+        );
+        let imported = app
+            .wb
+            .sheets
+            .iter()
+            .find(|s| s.name == "ImportedBig")
+            .expect("imported sheet present");
+        assert!(app.wb.styles.get(imported.style_of(500_000, 0)).bold);
+        assert_eq!(app.wb.styles.get(imported.style_of(500_000, 1)).format, "#,##0.00");
+        assert_eq!(app.wb.styles.get(imported.style_of(5, 50)).fill, Some([230, 240, 250]));
     }
 }
 

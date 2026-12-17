@@ -270,16 +270,43 @@ struct AttachmentPlan {
 
 impl AttachmentPlan {
     fn read(path: &Path, sheet_name: &str) -> Result<Self> {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-        let parts: HashSet<String> = (0..zip.len()).map(|i| zip.by_index_raw(i).map(|e| e.name().to_owned())).collect::<std::result::Result<_, _>>()?;
-        fn read_part(zip: &mut zip::ZipArchive<std::fs::File>, part: &str) -> Result<Vec<u8>> {
-            let mut bytes = Vec::new();
-            zip.by_name(part).with_context(|| format!("缺少部件 {part}"))?.read_to_end(&mut bytes)?;
-            Ok(bytes)
+        let staged = crate::patch::stage_active_for(path);
+        let mut disk_zip = if staged {
+            None
+        } else {
+            Some(zip::ZipArchive::new(std::fs::File::open(path)?)?)
+        };
+        let parts: HashSet<String> = if staged {
+            crate::patch::stage_entries(path).into_iter().collect()
+        } else {
+            let zip = disk_zip.as_mut().unwrap();
+            (0..zip.len())
+                .map(|i| zip.by_index_raw(i).map(|e| e.name().to_owned()))
+                .collect::<std::result::Result<_, _>>()?
+        };
+        fn read_part(
+            path: &Path,
+            staged: bool,
+            disk_zip: &mut Option<zip::ZipArchive<std::fs::File>>,
+            part: &str,
+        ) -> Result<Vec<u8>> {
+            if staged {
+                crate::patch::stage_read_part(path, part)
+                    .with_context(|| format!("缺少部件 {part}"))
+            } else {
+                let mut bytes = Vec::new();
+                disk_zip
+                    .as_mut()
+                    .unwrap()
+                    .by_name(part)
+                    .with_context(|| format!("缺少部件 {part}"))?
+                    .read_to_end(&mut bytes)?;
+                Ok(bytes)
+            }
         }
-        let workbook = read_part(&mut zip, "xl/workbook.xml")?;
-        let workbook_rels = read_part(&mut zip, "xl/_rels/workbook.xml.rels")?;
-        let types = read_part(&mut zip, "[Content_Types].xml")?;
+        let workbook = read_part(path, staged, &mut disk_zip, "xl/workbook.xml")?;
+        let workbook_rels = read_part(path, staged, &mut disk_zip, "xl/_rels/workbook.xml.rels")?;
+        let types = read_part(path, staged, &mut disk_zip, "[Content_Types].xml")?;
         root_is(&workbook, "workbook")?;
         root_is(&types, "Types")?;
         let workbook_ids = relationship_ids(&workbook_rels)?;
@@ -295,15 +322,30 @@ impl AttachmentPlan {
         ensure!(attr(&sheet_rel, "Type")?.is_some_and(|t| t.ends_with("/worksheet"))
             && attr(&sheet_rel, "TargetMode")?.as_deref() != Some("External"), "工作表关系无效");
         let sheet_part = resolve_target("xl/workbook.xml", &attr(&sheet_rel, "Target")?.context("工作表关系缺少目标")?)?;
-        {
-            let entry = zip
+        if staged {
+            if let Some(Some(body)) = crate::patch::staged_at(path, &sheet_part) {
+                root_is_reader(std::io::Cursor::new(body), "worksheet")?;
+            } else {
+                let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+                let entry = zip
+                    .by_name(&sheet_part)
+                    .with_context(|| format!("缺少部件 {sheet_part}"))?;
+                root_is_reader(std::io::BufReader::new(entry), "worksheet")?;
+            }
+        } else {
+            let entry = disk_zip
+                .as_mut()
+                .unwrap()
                 .by_name(&sheet_part)
                 .with_context(|| format!("缺少部件 {sheet_part}"))?;
             root_is_reader(std::io::BufReader::new(entry), "worksheet")?;
         }
         let sheet_rels_part = rels_path(&sheet_part);
-        let sheet_rels = if parts.contains(&sheet_rels_part) { read_part(&mut zip, &sheet_rels_part)? }
-            else { format!("<Relationships xmlns=\"{PACKAGE_REL_NS}\"/>").into_bytes() };
+        let sheet_rels = if parts.contains(&sheet_rels_part) {
+            read_part(path, staged, &mut disk_zip, &sheet_rels_part)?
+        } else {
+            format!("<Relationships xmlns=\"{PACKAGE_REL_NS}\"/>").into_bytes()
+        };
         let sheet_ids = relationship_ids(&sheet_rels)?;
         let mut reserved = parts.clone();
         let mut table_parts = HashSet::new();
@@ -323,7 +365,7 @@ impl AttachmentPlan {
                 else if let Some((dir, file)) = part.rsplit_once("/_rels/") { format!("{dir}/{}", file.trim_end_matches(".rels")) }
                 else if let Some(file) = part.strip_prefix("_rels/") { file.trim_end_matches(".rels").to_owned() }
                 else { continue };
-            for (_, e) in tags(&read_part(&mut zip, part)?)? {
+            for (_, e) in tags(&read_part(path, staged, &mut disk_zip, part)?)? {
                 if e.local_name().as_ref() != "Relationship" || attr(&e, "TargetMode")?.as_deref() == Some("External") { continue; }
                 if let Some(target) = attr(&e, "Target")? { reserved.insert(resolve_target(&owner, &target)?); }
             }
@@ -337,7 +379,7 @@ impl AttachmentPlan {
         let mut table_names = HashSet::new();
         for part in &parts {
             if !table_parts.contains(part) && !(part.starts_with("xl/pivotTables/") && part.ends_with(".xml")) { continue; }
-            for (_, e) in tags(&read_part(&mut zip, part)?)? {
+            for (_, e) in tags(&read_part(path, staged, &mut disk_zip, part)?)? {
                 if e.local_name().as_ref() != "pivotTableDefinition" { continue; }
                 if let Some(id) = attr(&e, "cacheId")? { cache_ids.insert(id.parse::<u32>()?); }
                 if let Some(name) = attr(&e, "name")? { table_names.insert(name.to_lowercase()); }
@@ -490,7 +532,17 @@ fn attach_model_impl(
         }
     }
     write_parts(path, &plan, cache_id, table_idx, def, records, def_table, formats.replacement)?;
-    crate::pivot_parse::controls::save(path, wb, model, cache_id)?;
+    if !model.options.slicers.is_empty() {
+        let was_staged = crate::patch::stage_active_for(path);
+        if was_staged {
+            crate::patch::commit_stage(path)?;
+        }
+        let res = crate::pivot_parse::controls::save(path, wb, model, cache_id);
+        if was_staged {
+            crate::patch::begin_stage_for(path);
+        }
+        res?;
+    }
     Ok(cache_id)
 }
 
@@ -503,6 +555,18 @@ fn read_selected_parts(
     select: impl Fn(&str) -> bool,
 ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
     use std::io::Read;
+    if crate::patch::stage_active_for(path) {
+        let mut parts = Vec::new();
+        for name in crate::patch::stage_entries(path) {
+            if !select(&name) {
+                continue;
+            }
+            if let Some(body) = crate::patch::stage_read_part(path, &name) {
+                parts.push((name, body));
+            }
+        }
+        return Ok(parts);
+    }
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
     let names: Vec<_> = zip.file_names().filter(|name| select(name)).map(str::to_owned).collect();
     let mut parts = Vec::new();

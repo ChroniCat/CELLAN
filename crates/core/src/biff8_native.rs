@@ -3391,18 +3391,96 @@ fn stage_structural_row_ops(
     }
 }
 
+struct Biff8BaselineEntry {
+    digest: [u8; 32],
+    wb: Workbook,
+    diag: LoadDiag,
+    complete: bool,
+    approx_bytes: usize,
+}
+
+const BIFF8_BASELINE_MAX_ENTRIES: usize = 4;
+const BIFF8_BASELINE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+static BIFF8_BASELINE_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<Biff8BaselineEntry>>> =
+    std::sync::OnceLock::new();
+
+fn estimate_biff8_baseline_bytes(wb: &Workbook) -> usize {
+    wb.sheets
+        .iter()
+        .map(|s| s.len().saturating_mul(32) + s.styles.len().saturating_mul(8))
+        .sum::<usize>()
+        .max(4096)
+}
+
+/// Cache a CoW baseline snapshot keyed by the `.xls` file's SHA-256 digest so
+/// `biff8::stage` can share immutable `Arc<ColSlab>`s with the live workbook
+/// and skip unchanged sheets/columns in O(1) via `Arc::ptr_eq`.
+pub(crate) fn cache_baseline(digest: [u8; 32], wb: &Workbook, diag: &LoadDiag, complete: bool) {
+    let approx_bytes = estimate_biff8_baseline_bytes(wb);
+    if approx_bytes > BIFF8_BASELINE_MAX_BYTES {
+        return;
+    }
+    let mut snap = wb.clone();
+    snap.biff8_source = Some(digest);
+    snap.biff8_row_ops.clear();
+    snap.pivot_shifts.clear();
+    snap.chart_edits.clear();
+    snap.pivot_calc_fields.clear();
+    snap.pivots_removed_parts.clear();
+    snap.protection_dirty = false;
+    snap.links_removed = false;
+    snap.names_dirty = false;
+    snap.dirty = false;
+    let cache = BIFF8_BASELINE_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|e| e.digest != digest);
+    guard.push(Biff8BaselineEntry {
+        digest,
+        wb: snap,
+        diag: diag.clone(),
+        complete,
+        approx_bytes,
+    });
+    while guard.len() > BIFF8_BASELINE_MAX_ENTRIES
+        || guard.iter().map(|e| e.approx_bytes).sum::<usize>() > BIFF8_BASELINE_MAX_BYTES
+    {
+        if guard.len() <= 1 {
+            break;
+        }
+        guard.remove(0);
+    }
+}
+
+fn lookup_baseline(digest: [u8; 32]) -> Option<(Workbook, LoadDiag, bool)> {
+    let cache = BIFF8_BASELINE_CACHE.get()?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = guard.iter().position(|e| e.digest == digest)?;
+    let entry = guard.remove(pos);
+    let out = (entry.wb.clone(), entry.diag.clone(), entry.complete);
+    guard.push(entry);
+    Some(out)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_baseline_cache_for_test() {
+    if let Some(cache) = BIFF8_BASELINE_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8; 32], u64)> {
     const IN_MEMORY_LIMIT: u64 = 64 * 1024 * 1024;
     let src_len = std::fs::metadata(source)?.len();
     let mut in_mem_cfb: Option<Vec<u8>> = None;
     let mut staged_on_disk = false;
-    let (part, data, has_vba) = if src_len <= IN_MEMORY_LIMIT {
+    let (src_digest, part, data, has_vba) = if src_len <= IN_MEMORY_LIMIT {
         let src_bytes = std::fs::read(source)?;
         let src_digest: [u8; 32] = Sha256::digest(&src_bytes).into();
         ensure!(wb.biff8_source == Some(src_digest), "来源已被其他进程修改");
-        let extracted = workbook_stream_from_bytes(&src_bytes)?;
+        let (part, data, has_vba) = workbook_stream_from_bytes(&src_bytes)?;
         in_mem_cfb = Some(src_bytes);
-        extracted
+        (src_digest, part, data, has_vba)
     } else {
         let mut src_f = std::fs::File::open(source)?;
         let mut dst_f = std::fs::File::create(staged)?;
@@ -3422,7 +3500,8 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
         staged_on_disk = true;
         let copied_digest: [u8; 32] = hasher.finalize().into();
         ensure!(wb.biff8_source == Some(copied_digest), "来源已被其他进程修改");
-        workbook_stream(staged)?
+        let (part, data, has_vba) = workbook_stream(staged)?;
+        (copied_digest, part, data, has_vba)
     };
 
     let layout = WorkbookLayout::parse(&data)?;
@@ -3531,7 +3610,15 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
         }
     };
 
-    let fast_loaded = load_biff_fast_for_stage(staged, &data, has_vba)?;
+    // Prefer the CoW baseline cached on open/previous save (shares immutable
+    // `Arc<ColSlab>`s with `wb`, activating the O(1) `Arc::ptr_eq` fast path
+    // and skipping unchanged sheets without re-parsing the entire `.xls`).
+    let cached_baseline = lookup_baseline(src_digest);
+    let cached_hit = cached_baseline.is_some();
+    let fast_loaded = match cached_baseline {
+        Some(hit) => Some(hit),
+        None => load_biff_fast_for_stage(staged, &data, has_vba)?,
+    };
 
     // If whole-row structural ops were recorded (InsertRows / DeleteRows), verify whether they
     // were undone back to baseline scalar edits; otherwise dispatch to structural (+ Phase 2) pipeline.
@@ -3545,7 +3632,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
                     fast_complete,
                     "原文件存在未完整解析的字符格式或单元格值，无法原包结构写回，请另存副本"
                 );
-                return stage_structural_row_ops(
+                match stage_structural_row_ops(
                     staged,
                     part,
                     &data,
@@ -3557,14 +3644,42 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
                     IN_MEMORY_LIMIT,
                     &mut in_mem_cfb,
                     &mut staged_on_disk,
-                );
+                ) {
+                    Ok(out) => return Ok(out),
+                    Err(err) if cached_hit => {
+                        if let Some((re_base, re_diag, re_complete)) =
+                            load_biff_fast_for_stage(staged, &data, has_vba)?
+                        {
+                            ensure!(
+                                re_complete,
+                                "原文件存在未完整解析的字符格式或单元格值，无法原包结构写回，请另存副本"
+                            );
+                            let out = stage_structural_row_ops(
+                                staged,
+                                part,
+                                &data,
+                                &layout,
+                                wb,
+                                &re_base,
+                                &re_diag,
+                                true,
+                                IN_MEMORY_LIMIT,
+                                &mut in_mem_cfb,
+                                &mut staged_on_disk,
+                            )?;
+                            return Ok(out);
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk)?;
             let (fb_base, fb_diag) = super::load_rust(staged, None)?;
             if !(check_wb_invariants(&fb_base, &fb_diag).is_ok()
                 && collect_strict_scalar_changes(&fb_base).is_ok())
             {
-                return stage_structural_row_ops(
+                let out = stage_structural_row_ops(
                     staged,
                     part,
                     &data,
@@ -3576,22 +3691,53 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
                     IN_MEMORY_LIMIT,
                     &mut in_mem_cfb,
                     &mut staged_on_disk,
-                );
+                )?;
+                return Ok(out);
             }
         }
     }
 
-    let (base, diffs, used_fast_loader) = match fast_loaded {
-        Some((fast_base, fast_diag, _)) if check_wb_invariants(&fast_base, &fast_diag).is_ok() => {
+    let (base, base_diag, base_complete, diffs, used_fast_loader) = match fast_loaded {
+        Some((fast_base, fast_diag, fast_complete))
+            if check_wb_invariants(&fast_base, &fast_diag).is_ok() =>
+        {
             match collect_incremental_diffs(&fast_base) {
-                Ok(d) => (fast_base, d, true),
+                Ok(d) => (fast_base, fast_diag, fast_complete, d, true),
                 Err(fast_err) => {
-                    if ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk).is_ok()
+                    // On a cached baseline miss/mismatch, retry with fresh fast parse first,
+                    // then fall back to `load_rust`.
+                    if cached_hit {
+                        if let Ok(Some((re_base, re_diag, re_complete))) =
+                            load_biff_fast_for_stage(staged, &data, has_vba)
+                            && check_wb_invariants(&re_base, &re_diag).is_ok()
+                            && let Ok(d) = collect_incremental_diffs(&re_base)
+                        {
+                            (re_base, re_diag, re_complete, d, true)
+                        } else if ensure_staged_on_disk(
+                            staged,
+                            in_mem_cfb.as_deref(),
+                            &mut staged_on_disk,
+                        )
+                        .is_ok()
+                            && let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
+                            && check_wb_invariants(&fb_base, &fb_diag).is_ok()
+                            && let Ok(d) = collect_incremental_diffs(&fb_base)
+                        {
+                            (fb_base, fb_diag, false, d, false)
+                        } else {
+                            return Err(fast_err);
+                        }
+                    } else if ensure_staged_on_disk(
+                        staged,
+                        in_mem_cfb.as_deref(),
+                        &mut staged_on_disk,
+                    )
+                    .is_ok()
                         && let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
                         && check_wb_invariants(&fb_base, &fb_diag).is_ok()
                         && let Ok(d) = collect_incremental_diffs(&fb_base)
                     {
-                        (fb_base, d, false)
+                        (fb_base, fb_diag, false, d, false)
                     } else {
                         return Err(fast_err);
                     }
@@ -3599,11 +3745,20 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
             }
         }
         _ => {
-            ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk)?;
-            let (fb_base, fb_diag) = super::load_rust(staged, None)?;
-            check_wb_invariants(&fb_base, &fb_diag)?;
-            let d = collect_incremental_diffs(&fb_base)?;
-            (fb_base, d, false)
+            if cached_hit
+                && let Ok(Some((re_base, re_diag, re_complete))) =
+                    load_biff_fast_for_stage(staged, &data, has_vba)
+                && check_wb_invariants(&re_base, &re_diag).is_ok()
+                && let Ok(d) = collect_incremental_diffs(&re_base)
+            {
+                (re_base, re_diag, re_complete, d, true)
+            } else {
+                ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk)?;
+                let (fb_base, fb_diag) = super::load_rust(staged, None)?;
+                check_wb_invariants(&fb_base, &fb_diag)?;
+                let d = collect_incremental_diffs(&fb_base)?;
+                (fb_base, fb_diag, false, d, false)
+            }
         }
     };
 
@@ -3611,7 +3766,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
     // freeze, zoom, note text), run the full Phase 2 incremental patcher directly.
     let all_pure_constant = diffs.iter().all(SheetIncrementalDiff::is_pure_constant);
     if !all_pure_constant {
-        return apply_phase2_incremental(
+        let out = apply_phase2_incremental(
             staged,
             part,
             &data,
@@ -3625,7 +3780,9 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
             false,
             &mut in_mem_cfb,
             &mut staged_on_disk,
-        );
+        )?;
+        cache_baseline(out.0, wb, &base_diag, base_complete);
+        return Ok(out);
     }
 
     // Pure constant-cell edits: preserve the fast M0/M1a fixed-length in-place path (works even
@@ -3953,7 +4110,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
     };
 
     let empty_proj = vec![HashMap::new(); wb.sheets.len()];
-    verify_incremental_roundtrip(
+    let out = verify_incremental_roundtrip(
         staged,
         &expected,
         wb,
@@ -3964,7 +4121,9 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
         false,
         committed.as_ref().map(|(b, d)| (b.as_slice(), *d)),
         can_filter_unchanged,
-    )
+    )?;
+    cache_baseline(out.0, wb, &base_diag, base_complete);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -4282,5 +4441,65 @@ mod structural_metadata_parity_tests {
             let computed = crate::biff8_cfb::compute_wps_style_checksum(&wb).unwrap();
             assert_eq!(computed, stored, "JamCRC mismatch on {rel}");
         }
+    }
+
+    #[test]
+    fn cow_baseline_cache_matches_cold_reparse_on_consecutive_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+        let warm_path = dir.path().join("warm.xls");
+        let cold_path = dir.path().join("cold.xls");
+        std::fs::copy(&fixture, &warm_path).unwrap();
+        std::fs::copy(&fixture, &cold_path).unwrap();
+
+        // Warm path: load_diag caches the CoW baseline sharing Arc<ColSlab>s.
+        clear_baseline_cache_for_test();
+        let (mut wb_warm, diag_w) = crate::xlsx::load_diag(&warm_path).unwrap();
+        assert!(
+            known_diagnostics(&diag_w),
+            "unexpected fatal diagnostics: {:?}",
+            diag_w.problems
+        );
+        let src_digest = wb_warm.biff8_source.expect("biff8_source digest set on open");
+        assert!(
+            lookup_baseline(src_digest).is_some(),
+            "load_diag must populate BIFF8_BASELINE_CACHE"
+        );
+        let (edit_r, edit_c) = wb_warm.sheets[0]
+            .iter()
+            .find(|(_, c)| c.formula.is_none() && matches!(c.value, Value::Number(_)))
+            .map(|(k, _)| (k.row, k.col))
+            .expect("numeric cell in fixture");
+
+        wb_warm.sheets[0].set(edit_r, edit_c, crate::model::Cell { value: Value::Number(99.5), formula: None });
+        let r1 = crate::xlsx::save_atomic_with_receipt(&warm_path, &wb_warm).unwrap();
+        r1.adopt_document(&mut wb_warm, &warm_path, true);
+        let new_digest = wb_warm.biff8_source.expect("updated biff8_source after save");
+        assert!(
+            lookup_baseline(new_digest).is_some(),
+            "biff8::stage must refresh BIFF8_BASELINE_CACHE for consecutive saves"
+        );
+        // Second consecutive edit & save hits the refreshed cache.
+        wb_warm.sheets[0].set(edit_r, edit_c, crate::model::Cell { value: Value::Number(123.25), formula: None });
+        let r2 = crate::xlsx::save_atomic_with_receipt(&warm_path, &wb_warm).unwrap();
+        r2.adopt_document(&mut wb_warm, &warm_path, true);
+
+        // Cold path: clear cache before each save so full re-parse runs.
+        let (mut wb_cold, _) = crate::xlsx::load_diag(&cold_path).unwrap();
+        wb_cold.sheets[0].set(edit_r, edit_c, crate::model::Cell { value: Value::Number(99.5), formula: None });
+        clear_baseline_cache_for_test();
+        let rc1 = crate::xlsx::save_atomic_with_receipt(&cold_path, &wb_cold).unwrap();
+        rc1.adopt_document(&mut wb_cold, &cold_path, true);
+        wb_cold.sheets[0].set(edit_r, edit_c, crate::model::Cell { value: Value::Number(123.25), formula: None });
+        clear_baseline_cache_for_test();
+        let rc2 = crate::xlsx::save_atomic_with_receipt(&cold_path, &wb_cold).unwrap();
+        rc2.adopt_document(&mut wb_cold, &cold_path, true);
+
+        let (re_warm, _) = crate::xlsx::load_diag(&warm_path).unwrap();
+        let (re_cold, _) = crate::xlsx::load_diag(&cold_path).unwrap();
+        assert_eq!(re_warm.sheets[0].value(edit_r, edit_c), Value::Number(123.25));
+        assert_eq!(re_warm.sheets[0].value(edit_r, edit_c), re_cold.sheets[0].value(edit_r, edit_c));
+        assert_eq!(re_warm.sheets.len(), re_cold.sheets.len());
     }
 }

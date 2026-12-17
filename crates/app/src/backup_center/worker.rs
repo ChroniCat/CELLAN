@@ -441,6 +441,8 @@ impl BackupWorker {
     }
 }
 
+const DELETE_GC_DEBOUNCE: Duration = Duration::from_secs(3);
+
 fn worker_loop(
     root: PathBuf,
     queue: Arc<SharedQueue>,
@@ -449,6 +451,7 @@ fn worker_loop(
 ) {
     let mut cached_vault: Option<Vault> = None;
     let mut retention = AutoRetentionTracker::new_at(Instant::now());
+    let mut pending_delete_gc: Option<Instant> = None;
     loop {
         let cmd = {
             let mut q = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -486,9 +489,34 @@ fn worker_loop(
                     continue;
                 }
                 if q.closed {
+                    drop(q);
+                    if pending_delete_gc.take().is_some()
+                        && let Ok(vault) = open_or_reuse_vault(&root, &mut cached_vault)
+                    {
+                        let _ = vault.gc();
+                    }
                     return;
                 }
-                q = queue.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                if let Some(since) = pending_delete_gc {
+                    let elapsed = since.elapsed();
+                    if elapsed >= DELETE_GC_DEBOUNCE {
+                        pending_delete_gc = None;
+                        drop(q);
+                        if let Ok(vault) = open_or_reuse_vault(&root, &mut cached_vault) {
+                            let _ = vault.gc();
+                        }
+                        q = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    let wait_for = DELETE_GC_DEBOUNCE - elapsed;
+                    let (next_q, _) = queue
+                        .wake
+                        .wait_timeout(q, wait_for)
+                        .unwrap_or_else(|e| e.into_inner());
+                    q = next_q;
+                } else {
+                    q = queue.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
             }
         };
         let capture_doc_uid = match &cmd {
@@ -525,7 +553,13 @@ fn worker_loop(
             } else {
                 None
             };
-            handle_cmd(&root, cmd, &mut cached_vault, &mut retention)
+            handle_cmd(
+                &root,
+                cmd,
+                &mut cached_vault,
+                &mut retention,
+                &mut pending_delete_gc,
+            )
         }));
         let msg = match res {
             Ok(out) => out,
@@ -585,6 +619,7 @@ fn handle_cmd(
     cmd: BackupWorkerCmd,
     cached_vault: &mut Option<Vault>,
     retention: &mut AutoRetentionTracker,
+    pending_delete_gc: &mut Option<Instant>,
 ) -> BackupWorkerResult {
     match cmd {
         BackupWorkerCmd::CaptureWorkbook {
@@ -1038,7 +1073,8 @@ fn handle_cmd(
                 vault
                     .delete_snapshot(&doc_id, &snap_id)
                     .map_err(|e| e.to_string())?;
-                let _ = vault.gc();
+                // Defer/debounce full-vault GC so deleting N snapshots runs GC once after idle/shutdown.
+                *pending_delete_gc = Some(Instant::now());
                 Ok(())
             })();
             BackupWorkerResult::Deleted {
@@ -1054,6 +1090,7 @@ fn handle_cmd(
                     .enforce_retention(&policy)
                     .map_err(|e| e.to_string())?;
                 retention.record_ran(Instant::now());
+                *pending_delete_gc = None;
                 Ok(report)
             })();
             BackupWorkerResult::CleanupDone { result }
@@ -1062,23 +1099,9 @@ fn handle_cmd(
             *cached_vault = None;
             let result = (|| -> Result<(VaultStats, usize, usize), String> {
                 let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
-                let stats = vault.rebuild_catalog().map_err(|e| e.to_string())?;
-                let docs = vault.list_docs().map_err(|e| e.to_string())?;
-                let mut checked = 0usize;
-                let mut corrupted = 0usize;
-                for doc in docs {
-                    if let Ok(snaps) = vault.list_snapshots(&doc.doc_id) {
-                        for snap in snaps {
-                            checked += 1;
-                            match vault.verify_snapshot(&doc.doc_id, &snap.snap_id) {
-                                Ok(rep) if rep.ok => {}
-                                _ => corrupted += 1,
-                            }
-                        }
-                    }
-                }
-                let _ = vault.gc();
-                Ok((stats, checked, corrupted))
+                let rep = vault.verify_all_dedup().map_err(|e| e.to_string())?;
+                *pending_delete_gc = None;
+                Ok((rep.stats, rep.checked_snapshots, rep.corrupted_snapshots))
             })();
             BackupWorkerResult::VerifyRebuildDone { result }
         }
@@ -1196,6 +1219,56 @@ fn preview_legacy_version(
     password: Option<&str>,
 ) -> PreviewGridData {
     let res = version.preview(original, |path| {
+        match sheetcore::backup::vault::preview_ooxml_file(path, password, 6, 5) {
+            Ok(Some(sheets)) => {
+                let sheet_names: Vec<String> = sheets.iter().map(|s| s.name.clone()).collect();
+                let active_sheet = sheet_names.first().cloned().unwrap_or_default();
+                let (start_row, headers, rows) = if let Some(first) = sheets.into_iter().next() {
+                    let rows = first
+                        .rows
+                        .into_iter()
+                        .map(|r| {
+                            r.into_iter()
+                                .map(|cell| cell.chars().take(100).collect())
+                                .collect()
+                        })
+                        .collect();
+                    (first.start_row, first.headers, rows)
+                } else {
+                    (1, Vec::new(), Vec::new())
+                };
+                return Ok(PreviewGridData {
+                    doc_id: doc_id.to_owned(),
+                    snap_id: snap_id.to_owned(),
+                    sheet_names,
+                    active_sheet,
+                    start_row,
+                    headers,
+                    rows,
+                    loading: false,
+                    needs_password: false,
+                    error: None,
+                });
+            }
+            Err(VaultError::NeedsPassword) => {
+                return Ok(PreviewGridData {
+                    doc_id: doc_id.to_owned(),
+                    snap_id: snap_id.to_owned(),
+                    needs_password: true,
+                    ..Default::default()
+                });
+            }
+            Err(VaultError::WrongPassword) => {
+                return Ok(PreviewGridData {
+                    doc_id: doc_id.to_owned(),
+                    snap_id: snap_id.to_owned(),
+                    needs_password: true,
+                    error: Some("打开密码不正确，请重新输入".into()),
+                    ..Default::default()
+                });
+            }
+            Ok(None) | Err(_) => {}
+        }
         let book = if sheetcore::crypto::needs_password(path) {
             let Some(pw) = password.filter(|p| !p.is_empty()) else {
                 return Ok(PreviewGridData {

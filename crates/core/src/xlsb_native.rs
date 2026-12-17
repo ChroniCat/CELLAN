@@ -132,6 +132,7 @@ struct Shared {
     can_replace: bool,
     total: usize,
     uses: Vec<u32>,
+    uses_counted: bool,
     edits: HashMap<u32, String>,
     added: Vec<String>,
     indices: HashMap<String, u32>,
@@ -146,16 +147,21 @@ impl Shared {
             text.encode_utf16().count() <= 32767,
             "文本超出 Excel 单元格上限"
         );
-        let uses = self
-            .uses
-            .get_mut(old as usize)
-            .context("共享字符串引用无法核验")?;
-        ensure!(*uses > 0, "共享字符串引用数不一致");
-        *uses -= 1;
+        let old_becomes_unused = if self.uses_counted {
+            let uses = self
+                .uses
+                .get_mut(old as usize)
+                .context("共享字符串引用无法核验")?;
+            ensure!(*uses > 0, "共享字符串引用数不一致");
+            *uses -= 1;
+            *uses == 0
+        } else {
+            false
+        };
         if let Some(&i) = self.indices.get(text) {
             return Ok(i);
         }
-        if *uses == 0 && self.can_replace && !self.reserved.contains(&old) {
+        if old_becomes_unused && self.can_replace && !self.reserved.contains(&old) {
             self.edits.insert(old, text.to_owned());
             self.indices.insert(text.to_owned(), old);
             return Ok(old);
@@ -497,7 +503,6 @@ pub(crate) fn stage_with_meta(
         } else {
             Vec::new()
         };
-        shared.can_replace = crate::office_compat::inspect(source).is_ok();
         let mut originals = HashMap::<String, u32>::new();
         let mut pos = 0;
         while let Some((id, r)) = next(&sst, &mut pos)? {
@@ -516,44 +521,59 @@ pub(crate) fn stage_with_meta(
         }
         // Reserve all original strings requested by edits up front, independent of
         // iteration order (including swaps). Never rewrite a reserved item's text.
+        let mut missing_strings: HashSet<&str> = HashSet::new();
         for (_, _, changes) in &per_sheet_changes {
             for cell in changes.values() {
-                if let Value::Text(text) = &cell.value
-                    && let Some(&id) = originals.get(text.as_ref())
-                {
-                    shared.reserved.insert(id);
-                    shared.indices.insert(text.to_string(), id);
-                }
-            }
-        }
-        shared.uses = vec![0; shared.plain.len()];
-        if !sst.is_empty() {
-            let modified_parts: HashSet<&str> = per_sheet_changes
-                .iter()
-                .map(|(_, part, _)| part.as_str())
-                .collect();
-            for part in sheets.values() {
-                let source = read(&mut zip, part)?;
-                let mut at = 0;
-                while let Some((id, r)) = next(&source, &mut at)? {
-                    if id == 7
-                        && r.len() == 12
-                        && let Some(count) = shared.uses.get_mut(word(&source, r.start + 8) as usize)
-                    {
-                        *count += 1;
+                if let Value::Text(text) = &cell.value {
+                    if let Some(&id) = originals.get(text.as_ref()) {
+                        shared.reserved.insert(id);
+                        shared.indices.insert(text.to_string(), id);
+                    } else {
+                        missing_strings.insert(text.as_ref());
                     }
                 }
-                if modified_parts.contains(part.as_str()) {
-                    decompressed_modified.insert(part.clone(), source);
-                }
             }
         }
-        refs_counted = shared
-            .uses
-            .iter()
-            .map(|&count| u64::from(count))
-            .sum::<u64>()
-            == shared.total as u64;
+        // Fast path 1: every edited text value already exists in `originals`.
+        // Neither `office_compat::inspect` nor full-workbook sheet decompression is needed!
+        // Fast path 2: appending new strings strictly within `shared.total` never mutates
+        // any existing SST index `0..plain.len()`, so only run `office_compat::inspect` and
+        // the all-sheets refcount scan when in-place SST slot replacement is actually needed.
+        let needs_in_place_replace = !missing_strings.is_empty()
+            && shared.plain.len().saturating_add(missing_strings.len()) > shared.total;
+        if needs_in_place_replace {
+            shared.can_replace = crate::office_compat::inspect(source).is_ok();
+            if shared.can_replace && !sst.is_empty() {
+                shared.uses = vec![0; shared.plain.len()];
+                shared.uses_counted = true;
+                let modified_parts: HashSet<&str> = per_sheet_changes
+                    .iter()
+                    .map(|(_, part, _)| part.as_str())
+                    .collect();
+                for part in sheets.values() {
+                    let source = read(&mut zip, part)?;
+                    let mut at = 0;
+                    while let Some((id, r)) = next(&source, &mut at)? {
+                        if id == 7
+                            && r.len() == 12
+                            && let Some(count) =
+                                shared.uses.get_mut(word(&source, r.start + 8) as usize)
+                        {
+                            *count += 1;
+                        }
+                    }
+                    if modified_parts.contains(part.as_str()) {
+                        decompressed_modified.insert(part.clone(), source);
+                    }
+                }
+                refs_counted = shared
+                    .uses
+                    .iter()
+                    .map(|&count| u64::from(count))
+                    .sum::<u64>()
+                    == shared.total as u64;
+            }
+        }
     }
 
     let mut changed_input = false;

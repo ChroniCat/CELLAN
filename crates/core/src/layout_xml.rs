@@ -92,43 +92,37 @@ pub(crate) struct Changes {
 
 impl Changes {
     pub(crate) fn from_sheet(s: &Sheet, base: Option<&Baseline>) -> Self {
-        let mut out = Self::default();
         if let Some(old) = base {
-            for &r in &old.row_levels {
-                out.rows.entry(r).or_default().level = Some(0);
+            return Self::diff_from_sheet(s, old);
+        }
+        let mut out = Self::default();
+        const MAX_ROW: u32 = crate::sync::MAX_ROWS - 1;
+        for sp in s.rows.spans() {
+            if sp.start == 0 && sp.end >= MAX_ROW {
+                // Whole-axis uniform default: never materialize 1M <row> entries.
+                continue;
             }
-            for &c in &old.col_levels {
-                out.cols.entry(c).or_default().level = Some(0);
-            }
-            for (&r, _) in old.rows.entries() {
-                out.rows.entry(r).or_default().size = Some(None);
-            }
-            for (&c, _) in old.cols.entries() {
-                // A wide source span supplies the model's default width without
-                // changing sheetFormatPr. Removing a split-off column's width
-                // outright would give it Excel's unrelated implicit default.
-                let default = s.cols.default_size();
-                out.cols.entry(c).or_default().size =
-                    Some((default != crate::layout::DEFAULT_COL_W).then_some(default));
-            }
-            for &r in old.manual.iter().chain(old.hidden.iter()) {
-                out.rows.entry(r).or_default().hidden = Some(false);
-            }
-            for &c in old.hidden_cols.iter() {
-                out.cols.entry(c).or_default().hidden = Some(false);
+            for r in sp.start..=sp.end {
+                out.rows.entry(r).or_default().size = Some(Some(sp.size));
             }
         }
-        for (&r, &h) in s.rows.entries() {
-            out.rows.entry(r).or_default().size = Some(Some(h));
+        for sp in s.cols.spans() {
+            for c in sp.start..=sp.end {
+                out.cols.entry(c).or_default().size = Some(Some(sp.size));
+            }
         }
-        for (&c, &w) in s.cols.entries() {
-            out.cols.entry(c).or_default().size = Some(Some(w));
+        for (lo, hi) in hidden_union(&s.hidden_rows_user, &s.hidden_rows) {
+            if lo == 0 && hi >= MAX_ROW {
+                continue;
+            }
+            for r in lo..=hi {
+                out.rows.entry(r).or_default().hidden = Some(true);
+            }
         }
-        for &r in s.hidden_rows_user.iter().chain(s.hidden_rows.iter()) {
-            out.rows.entry(r).or_default().hidden = Some(true);
-        }
-        for &c in s.hidden_cols.iter() {
-            out.cols.entry(c).or_default().hidden = Some(true);
+        for &(lo, hi) in s.hidden_cols.intervals() {
+            for c in lo..=hi {
+                out.cols.entry(c).or_default().hidden = Some(true);
+            }
         }
         for (&r, &lv) in &s.row_levels {
             out.rows.entry(r).or_default().level = Some(lv);
@@ -142,18 +136,132 @@ impl Changes {
     /// Compute minimal layout diffs against `old` so streaming delta saves only touch
     /// rows/columns whose dimensions, visibility, or outline levels actually changed.
     pub(crate) fn diff_from_sheet(s: &Sheet, old: &Baseline) -> Self {
-        let cols_changed = s.cols.default_size() != old.cols.default_size()
-            || !s.cols.entries().eq(old.cols.entries())
-            || s.hidden_cols != old.hidden_cols
-            || !s.col_levels.is_empty()
-            || !old.col_levels.is_empty();
+        const MAX_ROW: u32 = crate::sync::MAX_ROWS - 1;
+        let mut out = Self::default();
+
+        // Columns: O(spans) diff + interval symmetric difference for hidden columns.
+        if !axis_custom_eq(&old.cols, &s.cols) {
+            let default = s.cols.default_size();
+            let cleared_col = (default != crate::layout::DEFAULT_COL_W).then_some(default);
+            let old_spans: Vec<(u32, u32, f32)> =
+                old.cols.spans().iter().map(|sp| (sp.start, sp.end, sp.size)).collect();
+            let new_spans: Vec<(u32, u32, f32)> =
+                s.cols.spans().iter().map(|sp| (sp.start, sp.end, sp.size)).collect();
+            sweep_runs(&old_spans, &new_spans, |lo, hi, ow, nw| {
+                let size = match (ow, nw) {
+                    (Some(ow), Some(nw)) if (nw - ow).abs() > 1e-4 => Some(Some(nw)),
+                    (Some(_), Some(_)) => None,
+                    // A wide source span supplies the model's default width without
+                    // changing sheetFormatPr. Removing a split-off column's width
+                    // outright would give it Excel's unrelated implicit default.
+                    (Some(_), None) => Some(cleared_col),
+                    (None, Some(nw)) => Some(Some(nw)),
+                    (None, None) => None,
+                };
+                if let Some(size) = size {
+                    for c in lo..=hi {
+                        out.cols.entry(c).or_default().size = Some(size);
+                    }
+                }
+            });
+        }
+        if old.hidden_cols.revision() != s.hidden_cols.revision() {
+            for (lo, hi) in old.hidden_cols.symmetric_difference_intervals(&s.hidden_cols) {
+                for c in lo..=hi {
+                    out.cols.entry(c).or_default().hidden = Some(s.hidden_cols.contains(&c));
+                }
+            }
+        }
+        for &c in &old.col_levels {
+            if !s.col_levels.contains_key(&c) {
+                out.cols.entry(c).or_default().level = Some(0);
+            }
+        }
+        for (&c, &lv) in &s.col_levels {
+            out.cols.entry(c).or_default().level = Some(lv);
+        }
+
+        // Unchanged row axes share a revision with the captured baseline: skip
+        // the span sweep entirely. Otherwise diff the run-length spans directly
+        // so a million-row uniform height span costs O(spans), and only rows
+        // whose effective custom size actually changed are materialized.
+        if !axis_custom_eq(&old.rows, &s.rows) {
+            let old_spans: Vec<(u32, u32, f32)> =
+                old.rows.spans().iter().map(|sp| (sp.start, sp.end, sp.size)).collect();
+            let new_spans: Vec<(u32, u32, f32)> =
+                s.rows.spans().iter().map(|sp| (sp.start, sp.end, sp.size)).collect();
+            sweep_runs(&old_spans, &new_spans, |lo, hi, oh, nh| {
+                if lo == 0 && hi >= MAX_ROW {
+                    // Whole-axis uniform default: never materialize 1M <row> entries.
+                    return;
+                }
+                let size = match (oh, nh) {
+                    (Some(oh), Some(nh)) if (nh - oh).abs() > 1e-4 => Some(Some(nh)),
+                    (Some(_), Some(_)) => None,
+                    (Some(_), None) => Some(None),
+                    (None, Some(nh)) => Some(Some(nh)),
+                    (None, None) => None,
+                };
+                if let Some(size) = size {
+                    for r in lo..=hi {
+                        out.rows.entry(r).or_default().size = Some(size);
+                    }
+                }
+            });
+        }
+        // Hidden rows: diff the interval sets via O(intervals) sweep instead of probing every hidden
+        // row (filters or manual hide can cover ~1M rows). Never use `symmetric_difference_intervals`
+        // here because it coalesces adjacent opposite-polarity intervals (e.g. [10,20] vs [21,30]).
+        let hidden_same = old.manual.revision() == s.hidden_rows_user.revision()
+            && old.hidden.revision() == s.hidden_rows.revision();
+        if !hidden_same {
+            let (old_iv, new_iv): (Vec<(u32, u32, ())>, Vec<(u32, u32, ())>) =
+                if old.manual.is_empty() && s.hidden_rows_user.is_empty() {
+                    (
+                        old.hidden.intervals().iter().map(|&(a, b)| (a, b, ())).collect(),
+                        s.hidden_rows.intervals().iter().map(|&(a, b)| (a, b, ())).collect(),
+                    )
+                } else if old.hidden.is_empty() && s.hidden_rows.is_empty() {
+                    (
+                        old.manual.intervals().iter().map(|&(a, b)| (a, b, ())).collect(),
+                        s.hidden_rows_user.intervals().iter().map(|&(a, b)| (a, b, ())).collect(),
+                    )
+                } else {
+                    (
+                        hidden_union(&old.manual, &old.hidden)
+                            .into_iter()
+                            .map(|(a, b)| (a, b, ()))
+                            .collect(),
+                        hidden_union(&s.hidden_rows_user, &s.hidden_rows)
+                            .into_iter()
+                            .map(|(a, b)| (a, b, ()))
+                            .collect(),
+                    )
+                };
+            sweep_runs(&old_iv, &new_iv, |lo, hi, was, now| {
+                if was.is_some() != now.is_some() && !(lo == 0 && hi >= MAX_ROW) {
+                    for r in lo..=hi {
+                        out.rows.entry(r).or_default().hidden = Some(now.is_some());
+                    }
+                }
+            });
+        }
+        for &r in &old.row_levels {
+            if !s.row_levels.contains_key(&r) {
+                out.rows.entry(r).or_default().level = Some(0);
+            }
+        }
+        for (&r, &lv) in &s.row_levels {
+            out.rows.entry(r).or_default().level = Some(lv);
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diff_from_sheet_reference(s: &Sheet, old: &Baseline) -> Self {
         let mut out = Self {
             rows: BTreeMap::new(),
-            cols: if cols_changed {
-                Self::from_sheet(s, Some(old)).cols
-            } else {
-                BTreeMap::new()
-            },
+            cols: Self::diff_from_sheet(s, old).cols,
         };
         let mut old_it = old.rows.entries().peekable();
         let mut new_it = s.rows.entries().peekable();
@@ -239,6 +347,85 @@ impl Changes {
             out.cols.entry(c).or_default().level = Some(lv);
         }
         out
+    }
+}
+
+/// Compare only the custom (non-default) size runs of two axes in O(spans).
+fn axis_custom_eq(a: &Axis, b: &Axis) -> bool {
+    a.revision() == b.revision()
+        || (a.len() == b.len()
+            && a.spans().len() == b.spans().len()
+            && a
+                .spans()
+                .iter()
+                .zip(b.spans())
+                .all(|(x, y)| x.start == y.start && x.end == y.end && x.size == y.size))
+}
+
+/// Sorted, coalesced union of two hidden-index interval sets in O(intervals).
+fn hidden_union(a: &HiddenIndices, b: &HiddenIndices) -> Vec<(u32, u32)> {
+    let (a, b) = (a.intervals(), b.intervals());
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() || j < b.len() {
+        let next = if j >= b.len() || (i < a.len() && a[i].0 <= b[j].0) {
+            i += 1;
+            a[i - 1]
+        } else {
+            j += 1;
+            b[j - 1]
+        };
+        match out.last_mut() {
+            Some(last) if u64::from(next.0) <= u64::from(last.1) + 1 => last.1 = last.1.max(next.1),
+            _ => out.push(next),
+        }
+    }
+    out
+}
+
+/// Sweep two sorted, non-overlapping run lists `(start, end, value)` and call
+/// `emit(lo, hi, old, new)` once per maximal segment where at least one side
+/// is present and neither side changes value. Cost is O(runs), independent of
+/// how many indices each run spans.
+fn sweep_runs<T: Copy>(
+    old: &[(u32, u32, T)],
+    new: &[(u32, u32, T)],
+    mut emit: impl FnMut(u32, u32, Option<T>, Option<T>),
+) {
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut pos: u64 = 0;
+    loop {
+        while i < old.len() && u64::from(old[i].1) < pos {
+            i += 1;
+        }
+        while j < new.len() && u64::from(new[j].1) < pos {
+            j += 1;
+        }
+        if i >= old.len() && j >= new.len() {
+            break;
+        }
+        let in_old = i < old.len() && u64::from(old[i].0) <= pos;
+        let in_new = j < new.len() && u64::from(new[j].0) <= pos;
+        let next_old = match old.get(i) {
+            Some(r) if in_old => u64::from(r.1) + 1,
+            Some(r) => u64::from(r.0),
+            None => u64::MAX,
+        };
+        let next_new = match new.get(j) {
+            Some(r) if in_new => u64::from(r.1) + 1,
+            Some(r) => u64::from(r.0),
+            None => u64::MAX,
+        };
+        let end = next_old.min(next_new);
+        if in_old || in_new {
+            emit(
+                pos as u32,
+                (end - 1) as u32,
+                in_old.then(|| old[i].2),
+                in_new.then(|| new[j].2),
+            );
+        }
+        pos = end;
     }
 }
 
@@ -1195,6 +1382,85 @@ mod tests {
                 back.sheets[0].cols.size(5),
                 if pass == 1 { 165.0 } else { default }
             );
+        }
+    }
+
+    #[test]
+    fn diff_from_sheet_matches_reference_and_short_circuits_million_row_hidden() {
+        let mut sh = crate::Sheet::new("LayoutDiff");
+        sh.rows.set(1, 30.0);
+        sh.rows.set(5, 40.0);
+        sh.cols.set(2, 120.0);
+        sh.hidden_rows = vec![(10, 50)].into();
+        sh.hidden_rows_user = vec![(40, 80)].into();
+        sh.row_levels.insert(2, 1);
+
+        let base = Baseline::capture(&sh);
+        let default_row = sh.rows.default_size();
+        sh.rows.set(1, 35.0);
+        sh.rows.set(5, default_row);
+        sh.rows.set(9, 25.0);
+        sh.hidden_rows = vec![(20, 60)].into();
+        sh.hidden_rows_user = vec![(70, 90)].into();
+        sh.row_levels.remove(&2);
+        sh.row_levels.insert(3, 2);
+
+        let fast = Changes::diff_from_sheet(&sh, &base);
+        let reference = Changes::diff_from_sheet_reference(&sh, &base);
+        assert_eq!(fast.rows.len(), reference.rows.len());
+        for (r, ch) in &reference.rows {
+            let got = fast.rows.get(r).expect("missing diff row");
+            assert_eq!(got.size, ch.size, "row {r} size mismatch");
+            assert_eq!(got.hidden, ch.hidden, "row {r} hidden mismatch");
+            assert_eq!(got.level, ch.level, "row {r} level mismatch");
+        }
+
+        // Million-row hidden interval: unchanged hidden rows must short-circuit in O(1),
+        // and toggling a single row inside the 1M range must emit only that single row.
+        let mut big = crate::Sheet::new("MillionLayout");
+        big.hidden_rows = vec![(10, 999_999)].into();
+        let big_base = Baseline::capture(&big);
+        big.rows.set(2, 42.0);
+        let t0 = std::time::Instant::now();
+        let ch1 = Changes::diff_from_sheet(&big, &big_base);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+        assert_eq!(ch1.rows.len(), 1);
+        assert_eq!(ch1.rows.get(&2).and_then(|c| c.size), Some(Some(42.0)));
+
+        big.hidden_rows = vec![(10, 499_999), (500_001, 999_999)].into();
+        let t1 = std::time::Instant::now();
+        let ch2 = Changes::diff_from_sheet(&big, &big_base);
+        assert!(t1.elapsed() < std::time::Duration::from_millis(50));
+        assert_eq!(ch2.rows.len(), 2);
+        assert_eq!(ch2.rows.get(&500_000).and_then(|c| c.hidden), Some(false));
+
+        // Adjacent opposite-polarity hidden intervals: old = [10,20], new = [21,30]
+        // must unhide 10..=20 and hide 21..=30 (both filter-hidden and user-hidden single-source paths).
+        for use_manual in [false, true] {
+            let mut adj = crate::Sheet::new("AdjacentHidden");
+            if use_manual {
+                adj.hidden_rows_user = vec![(10, 20)].into();
+            } else {
+                adj.hidden_rows = vec![(10, 20)].into();
+            }
+            let adj_base = Baseline::capture(&adj);
+            if use_manual {
+                adj.hidden_rows_user = vec![(21, 30)].into();
+            } else {
+                adj.hidden_rows = vec![(21, 30)].into();
+            }
+            let fast_adj = Changes::diff_from_sheet(&adj, &adj_base);
+            let ref_adj = Changes::diff_from_sheet_reference(&adj, &adj_base);
+            assert_eq!(fast_adj.rows.len(), ref_adj.rows.len());
+            assert_eq!(fast_adj.rows.len(), 21);
+            for r in 10..=20u32 {
+                assert_eq!(fast_adj.rows.get(&r).and_then(|c| c.hidden), Some(false));
+                assert_eq!(ref_adj.rows.get(&r).and_then(|c| c.hidden), Some(false));
+            }
+            for r in 21..=30u32 {
+                assert_eq!(fast_adj.rows.get(&r).and_then(|c| c.hidden), Some(true));
+                assert_eq!(ref_adj.rows.get(&r).and_then(|c| c.hidden), Some(true));
+            }
         }
     }
 }

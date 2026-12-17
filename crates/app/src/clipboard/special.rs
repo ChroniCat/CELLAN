@@ -250,17 +250,60 @@ impl SheetApp {
             return;
         };
         let policy = CellTransferPolicy::for_op(op);
-        if internal.is_some_and(|clip| office_clipboard::delayed::is_full_columns(clip.rect)) {
-            if self.dialogs.cell_sheet.ps_op == 0
+        if let Some(clip) = internal {
+            let clip_h = clip
+                .source_rows
+                .as_ref()
+                .map_or_else(|| u64::from(clip.rect.2 - clip.rect.0 + 1), |v| v.len() as u64);
+            let clip_w = clip
+                .source_cols
+                .as_ref()
+                .map_or_else(|| u64::from(clip.rect.3 - clip.rect.1 + 1), |v| v.len() as u64);
+            let clip_area = clip_h.saturating_mul(clip_w);
+            let plain_streaming_ok = self.dialogs.cell_sheet.ps_op == 0
                 && !self.dialogs.cell_sheet.ps_transpose
-                && !self.dialogs.cell_sheet.ps_skip_blanks
-                && matches!(policy.op, TransferOpKind::PasteAll | TransferOpKind::PasteValues)
-            {
-                self.clip_paste(policy.op == TransferOpKind::PasteValues, ext_text);
-            } else {
-                self.status = "整列支持普通粘贴和粘贴数值，其他选项请先选中数据区域".into();
+                && !self.dialogs.cell_sheet.ps_skip_blanks;
+            if office_clipboard::delayed::is_full_columns(clip.rect) {
+                if plain_streaming_ok
+                    && matches!(policy.op, TransferOpKind::PasteAll | TransferOpKind::PasteValues)
+                {
+                    self.clip_paste(policy.op == TransferOpKind::PasteValues, ext_text);
+                } else if plain_streaming_ok
+                    && clip.deferred.is_some()
+                    && clip.source_cols.is_none()
+                    && !clip.cut
+                    && matches!(
+                        policy.op,
+                        TransferOpKind::PasteFormulas | TransferOpKind::PasteFormats
+                    )
+                {
+                    self.paste_deferred_sparse_for_op(policy.op);
+                } else {
+                    self.status = "整列支持普通粘贴和粘贴数值，其他选项请先选中数据区域".into();
+                }
+                return;
             }
-            return;
+            // Check clip dimensions BEFORE materializing `clip.cells()` so a filtered Ctrl+A
+            // or wide-row copy (>500k cells) never OOMs allocating a dense matrix.
+            if clip_area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
+                if plain_streaming_ok
+                    && clip.deferred.is_some()
+                    && clip.source_cols.is_none()
+                    && !clip.cut
+                    && matches!(
+                        policy.op,
+                        TransferOpKind::PasteAll
+                            | TransferOpKind::PasteValues
+                            | TransferOpKind::PasteFormulas
+                            | TransferOpKind::PasteFormats
+                    )
+                {
+                    self.paste_deferred_sparse_for_op(policy.op);
+                } else {
+                    self.status = "选择性粘贴范围过大（单次最多支持 50 万个单元格）".into();
+                }
+                return;
+            }
         }
         let src_sheet_idx = internal.and_then(|clip| clip.live_sheet_index(&self.wb));
         let src_rows_axis = internal.map(|clip| {

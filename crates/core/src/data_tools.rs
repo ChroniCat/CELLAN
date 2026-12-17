@@ -2428,16 +2428,29 @@ fn multi_sort_order_with_context(
     let uses_cf = !sheet.cf.blocks.is_empty() && keys.iter().any(|k| matches!(k.mode,
         SortMode::Icon{..} | SortMode::FillColor(_) | SortMode::FontColor(_)));
     let local_book = (uses_cf && workbook.is_none()).then(|| {
-        let mut book=crate::Workbook::new_blank();
-        book.sheets=vec![sheet.clone()];
+        let mut book = crate::Workbook::new_blank();
+        book.sheets = vec![sheet.clone()];
         book
     });
-    let mut conditional_format = uses_cf.then(||{
-        let mut stats=crate::cf::CfStats::default();
-        crate::cf::compute_stats(&sheet.cf,sheet,&mut stats);
-        SortFormatting{stats, formulas:Default::default(),
-            calc:crate::formula::Calc::new(workbook.or(local_book.as_ref()).unwrap()),
-            sheet_index:if workbook.is_some(){index}else{0}}
+    let mut conditional_format = uses_cf.then(|| {
+        let mut stats = crate::cf::CfStats::default();
+        crate::cf::compute_stats(&sheet.cf, sheet, &mut stats);
+        let rule_index = crate::cf::RuleIndex::new(&sheet.cf);
+        let sheet_index = if workbook.is_some() { index } else { 0 };
+        let mut formulas = crate::formula::RuleFormulas::default();
+        let mut calc = crate::formula::Calc::new(workbook.or(local_book.as_ref()).unwrap());
+        stats.precompute_formula_cfvos(&sheet.cf, sheet, |f, dr, dc| {
+            formulas.shifted(f, dr, dc).ok().map(|node| {
+                crate::formula::from_fvalue(&calc.eval_node(&node, sheet_index))
+            })
+        });
+        SortFormatting {
+            stats,
+            rule_index,
+            formulas,
+            calc,
+            sheet_index,
+        }
     });
     let (mut r1, mut c1, mut r2, mut c2) = region;
     if (r2.saturating_sub(r1) as u64 + 1) * (c2.saturating_sub(c1) as u64 + 1) > 200_000 {
@@ -2484,31 +2497,17 @@ fn multi_sort_order_with_context(
             return Ok(None);
         }
         let mut order: Vec<u32> = (c1..=c2).collect();
-        let mut key_cache = crate::collate::SortKeyCache::new();
-        // 为每列构建多级键
-        let col_keys: Vec<Vec<(u8, u32, u64, String)>> = order
-            .iter()
-            .map(|&col| {
-                active
-                    .iter()
-                    .map(|k| eval_cell_sort_tuple(sheet, styles, conditional_format.as_mut(), k.col, col, k, &mut key_cache))
-                    .collect()
-            })
-            .collect();
-        let mut idxs: Vec<usize> = (0..order.len()).collect();
-        idxs.sort_by(|&a, &b| {
-            for (ki, k) in active.iter().enumerate() {
-                let ord = cmp_sort_tuple(&col_keys[a][ki], &col_keys[b][ki], k.asc);
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            Ordering::Equal
-        });
-        order = idxs.into_iter().map(|i| order[i]).collect();
+        msd_sort_lines_compact(
+            sheet,
+            styles,
+            conditional_format.as_mut(),
+            &mut order,
+            &active,
+            true,
+        );
         return Ok(Some(((r1, c1, r2, c2), true, order)));
     }
-    // 垂直排序（含颜色排序键）
+    // 垂直排序（含颜色/图标排序键）
     if header {
         let skip = crate::sort_filter::sort_header_rows(sheet, (r1, c1, r2, c2)).max(1);
         r1 = r1.saturating_add(skip);
@@ -2522,141 +2521,520 @@ fn multi_sort_order_with_context(
         return Ok(None);
     }
     let mut order: Vec<u32> = (r1..=r2).collect();
-    let mut key_cache = crate::collate::SortKeyCache::new();
-    let row_keys: Vec<Vec<(u8, u32, u64, String)>> = order
-        .iter()
-        .map(|&row| {
-            active
-                .iter()
-                .map(|k| eval_cell_sort_tuple(sheet, styles, conditional_format.as_mut(), row, k.col, k, &mut key_cache))
-                .collect()
-        })
-        .collect();
-    let mut idxs: Vec<usize> = (0..order.len()).collect();
-    idxs.sort_by(|&a, &b| {
-        for (ki, k) in active.iter().enumerate() {
-            let ord = cmp_sort_tuple(&row_keys[a][ki], &row_keys[b][ki], k.asc);
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        }
-        Ordering::Equal
-    });
-    order = idxs.into_iter().map(|i| order[i]).collect();
+    msd_sort_lines_compact(
+        sheet,
+        styles,
+        conditional_format.as_mut(),
+        &mut order,
+        &active,
+        false,
+    );
     Ok(Some(((r1, c1, r2, c2), false, order)))
 }
 
 struct SortFormatting<'a> {
     stats: crate::cf::CfStats,
+    rule_index: crate::cf::RuleIndex,
     formulas: crate::formula::RuleFormulas,
     calc: crate::formula::Calc<'a>,
     sheet_index: usize,
 }
 impl SortFormatting<'_> {
+    #[inline]
     fn overlay(&mut self, sheet: &Sheet, r: u32, c: u32) -> crate::cf::Overlay {
-        crate::cf::overlay_at_with_eval(&sheet.cf, &self.stats, sheet, r, c, |f, dr, dc| {
+        let row_rules = self.rule_index.row(&sheet.cf, r);
+        self.overlay_with_row_rules(&row_rules, sheet, c)
+    }
+
+    #[inline]
+    fn overlay_with_row_rules(
+        &mut self,
+        row_rules: &crate::cf::RowRules<'_>,
+        sheet: &Sheet,
+        c: u32,
+    ) -> crate::cf::Overlay {
+        row_rules.overlay_at_with_eval(&self.stats, sheet, c, |f, dr, dc| {
             self.formulas.shifted(f, dr, dc).ok().map(|node| {
                 crate::formula::from_fvalue(&self.calc.eval_node(&node, self.sheet_index))
             })
         })
     }
 }
-/// 返回 `(kind: 0=color_match/num, 1=bool, 2=text, 3=empty/color_miss, custom_rank, num_bits, collate_hex)`
-fn eval_cell_sort_tuple(
-    sheet: &Sheet,
-    styles: Option<&crate::style::StyleTable>,
-    conditional_format: Option<&mut SortFormatting>,
-    r: u32,
-    c: u32,
-    spec: &SortKey,
-    key_cache: &mut crate::collate::SortKeyCache,
-) -> (u8, u32, u64, String) {
-    match &spec.mode {
-        SortMode::Icon { set, level } => {
-            let hit = conditional_format.and_then(|cf| cf.overlay(sheet,r,c).icon)
-                .is_some_and(|mark| mark.idx == *level && matches!(
-                    &sheet.cf.blocks[mark.rule.0].rules[mark.rule.1].kind,
-                    crate::cf::CfKind::IconSet { set: source, .. } if source == set
-                ));
-            return (0, u32::from(!hit), 0, String::new());
-        }
-        SortMode::FillColor(target) => {
-            let fill=conditional_format.and_then(|cf|cf.overlay(sheet,r,c).fill)
-                .or_else(||styles.and_then(|s|s.get(sheet.style_of(r,c)).fill));
-            let hit=fill==*target;
-            // 置顶(asc=true): 命中=0, 未命中=1；置底(asc=false): 反转时未命中在前
-            return (0, if hit { 0 } else { 1 }, 0, String::new());
-        }
-        SortMode::FontColor(target) => {
-            let color=conditional_format.and_then(|cf|cf.overlay(sheet,r,c).color)
-                .or_else(|| styles.map(|s|s.get(sheet.style_of(r,c)).color));
-            let hit=color==Some(*target);
-            return (0, if hit { 0 } else { 1 }, 0, String::new());
-        }
-        _ => {}
-    }
-    let v = sheet.value_ref(r, c);
-    match v.as_ref() {
-        Value::Empty => (3, u32::MAX, 0, String::new()),
-        Value::Number(n) => (0, u32::MAX, n.to_bits(), String::new()),
-        Value::Bool(b) => (1, u32::MAX, u64::from(*b), String::new()),
-        Value::Text(t) => {
-            let norm = if spec.ignore_case { t.to_lowercase() } else { t.to_string() };
-            let custom = if let SortMode::Custom(list) = &spec.mode {
-                list.iter()
-                    .position(|x| x.trim().eq_ignore_ascii_case(norm.trim()))
-                    .map_or(u32::MAX, |i| i as u32)
-            } else {
-                u32::MAX
-            };
-            let s = match &spec.mode {
-                SortMode::Default => norm,
-                SortMode::Stroke => {
-                    use std::fmt::Write;
-                    let mut out = String::with_capacity(norm.len() * 5);
-                    for ch in norm.chars() {
-                        if let Some(rk) = crate::collate::stroke_rank(ch) {
-                            let _ = write!(out, "{rk:05x}");
-                        } else {
-                            out.push_str("fffff");
-                        }
-                    }
-                    out
-                }
-                _ => {
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                    let bytes = key_cache.get_or_compute(&norm);
-                    let mut out = String::with_capacity(bytes.len() * 2);
-                    for &b in bytes {
-                        out.push(HEX[(b >> 4) as usize] as char);
-                        out.push(HEX[(b & 0x0f) as usize] as char);
-                    }
-                    out
-                }
-            };
-            (2, custom, 0, s)
-        }
-        Value::Error(e) => (2, u32::MAX, 0, e.text().to_string()),
+
+#[inline]
+fn color_hit_key(hit: bool) -> CompactKey {
+    CompactKey {
+        kind: CompactKey::KIND_NUM,
+        custom: u32::MAX,
+        payload: (if hit { 0.0f64 } else { 1.0f64 }).to_bits(),
     }
 }
 
-fn cmp_sort_tuple(
-    a: &(u8, u32, u64, String),
-    b: &(u8, u32, u64, String),
-    asc: bool,
-) -> Ordering {
-    if a.0 == 3 || b.0 == 3 {
-        return (a.0 == 3).cmp(&(b.0 == 3));
+/// Build `CompactKey`s for a color/icon sort key over vertical `rows` (`horizontal == false`)
+/// or horizontal `cols` (`horizontal == true`), using O(1) style-id LUTs when no CF applies
+/// and pre-indexed `cf::RuleIndex` when CF is active.
+fn build_format_compact_keys(
+    sheet: &Sheet,
+    styles: Option<&crate::style::StyleTable>,
+    mut conditional_format: Option<&mut SortFormatting>,
+    lines: &[u32],
+    spec: &SortKey,
+    horizontal: bool,
+) -> Vec<CompactKey> {
+    let mut keys = Vec::with_capacity(lines.len());
+    match &spec.mode {
+        SortMode::Icon { set, level } => {
+            if let Some(cf) = conditional_format.as_deref_mut() {
+                if horizontal {
+                    let row = spec.col;
+                    let row_rules = cf.rule_index.row(&sheet.cf, row);
+                    for &col in lines {
+                        let hit = cf
+                            .overlay_with_row_rules(&row_rules, sheet, col)
+                            .icon
+                            .is_some_and(|mark| {
+                                mark.idx == *level
+                                    && matches!(
+                                        &sheet.cf.blocks[mark.rule.0].rules[mark.rule.1].kind,
+                                        crate::cf::CfKind::IconSet { set: source, .. } if source == set
+                                    )
+                            });
+                        keys.push(color_hit_key(hit));
+                    }
+                } else {
+                    let col = spec.col;
+                    for &row in lines {
+                        let hit = cf.overlay(sheet, row, col).icon.is_some_and(|mark| {
+                            mark.idx == *level
+                                && matches!(
+                                    &sheet.cf.blocks[mark.rule.0].rules[mark.rule.1].kind,
+                                    crate::cf::CfKind::IconSet { set: source, .. } if source == set
+                                )
+                        });
+                        keys.push(color_hit_key(hit));
+                    }
+                }
+            } else {
+                keys.resize(lines.len(), color_hit_key(false));
+            }
+        }
+        SortMode::FillColor(target) => {
+            let static_lut: Option<Vec<bool>> = styles.map(|st| {
+                (0..st.len() as u16)
+                    .map(|sid| st.get(sid).fill == *target)
+                    .collect()
+            });
+            let static_hit = |r: u32, c: u32| -> bool {
+                static_lut
+                    .as_ref()
+                    .map_or(target.is_none(), |lut| {
+                        let sid = sheet.style_of(r, c) as usize;
+                        lut.get(sid).copied().unwrap_or(target.is_none())
+                    })
+            };
+            if let Some(cf) = conditional_format.as_deref_mut() {
+                if horizontal {
+                    let row = spec.col;
+                    let row_rules = cf.rule_index.row(&sheet.cf, row);
+                    for &col in lines {
+                        let hit = match cf.overlay_with_row_rules(&row_rules, sheet, col).fill {
+                            Some(rgb) => Some(rgb) == *target,
+                            None => static_hit(row, col),
+                        };
+                        keys.push(color_hit_key(hit));
+                    }
+                } else {
+                    let col = spec.col;
+                    for &row in lines {
+                        let hit = match cf.overlay(sheet, row, col).fill {
+                            Some(rgb) => Some(rgb) == *target,
+                            None => static_hit(row, col),
+                        };
+                        keys.push(color_hit_key(hit));
+                    }
+                }
+            } else if horizontal {
+                let row = spec.col;
+                for &col in lines {
+                    keys.push(color_hit_key(static_hit(row, col)));
+                }
+            } else {
+                let col = spec.col;
+                for &row in lines {
+                    keys.push(color_hit_key(static_hit(row, col)));
+                }
+            }
+        }
+        SortMode::FontColor(target) => {
+            let static_lut: Option<Vec<bool>> = styles.map(|st| {
+                (0..st.len() as u16)
+                    .map(|sid| st.get(sid).color == *target)
+                    .collect()
+            });
+            let static_hit = |r: u32, c: u32| -> bool {
+                static_lut
+                    .as_ref()
+                    .is_some_and(|lut| lut.get(sheet.style_of(r, c) as usize).copied().unwrap_or(false))
+            };
+            if let Some(cf) = conditional_format.as_deref_mut() {
+                if horizontal {
+                    let row = spec.col;
+                    let row_rules = cf.rule_index.row(&sheet.cf, row);
+                    for &col in lines {
+                        let hit = match cf.overlay_with_row_rules(&row_rules, sheet, col).color {
+                            Some(rgb) => rgb == *target,
+                            None => static_hit(row, col),
+                        };
+                        keys.push(color_hit_key(hit));
+                    }
+                } else {
+                    let col = spec.col;
+                    for &row in lines {
+                        let hit = match cf.overlay(sheet, row, col).color {
+                            Some(rgb) => rgb == *target,
+                            None => static_hit(row, col),
+                        };
+                        keys.push(color_hit_key(hit));
+                    }
+                }
+            } else if horizontal {
+                let row = spec.col;
+                for &col in lines {
+                    keys.push(color_hit_key(static_hit(row, col)));
+                }
+            } else {
+                let col = spec.col;
+                for &row in lines {
+                    keys.push(color_hit_key(static_hit(row, col)));
+                }
+            }
+        }
+        _ => unreachable!(),
     }
-    let ord = a.0.cmp(&b.0).then_with(|| match a.0 {
-        0 if a.1 != u32::MAX || b.1 != u32::MAX => a.1.cmp(&b.1),
-        0 => f64::from_bits(a.2)
-            .partial_cmp(&f64::from_bits(b.2))
-            .unwrap_or(Ordering::Equal),
-        1 => a.2.cmp(&b.2),
-        _ => a.1.cmp(&b.1).then_with(|| a.3.cmp(&b.3)),
-    });
-    if asc { ord } else { ord.reverse() }
+    keys
+}
+
+/// Build `CompactKey`s along a single row `row` over columns `cols` for horizontal sort.
+fn build_compact_keys_for_cols(
+    sheet: &Sheet,
+    row: u32,
+    cols: &[u32],
+    spec: &SortKey,
+    custom_ranks: &HashMap<String, usize>,
+) -> Vec<CompactKey> {
+    let mut keys = Vec::with_capacity(cols.len());
+    let mut norm_arena: Vec<u8> = Vec::new();
+    let mut norm_spans: Vec<(u32, u32)> = Vec::new();
+    let mut custom_per_uid: Vec<u32> = Vec::new();
+    let mut hash_dedup: FxHashMap<u64, u32> = FxHashMap::default();
+    let mut hash_overflow: Vec<(u64, u32)> = Vec::new();
+    let mut scratch = String::new();
+    let is_custom = matches!(spec.mode, SortMode::Custom(_));
+
+    let mut intern_text = |raw: &str| -> (u32, u32) {
+        let norm: &str = if !spec.ignore_case
+            || (raw.is_ascii() && !raw.bytes().any(|b| b.is_ascii_uppercase()))
+        {
+            raw
+        } else {
+            scratch.clear();
+            if raw.is_ascii() {
+                scratch.extend(raw.bytes().map(|b| b.to_ascii_lowercase() as char));
+            } else {
+                scratch.push_str(&raw.to_lowercase());
+            }
+            &scratch
+        };
+        let nb = norm.as_bytes();
+        let h = hash_bytes_fx(nb);
+        if let Some(&uid) = hash_dedup.get(&h) {
+            let (off, blen) = norm_spans[uid as usize];
+            if &norm_arena[off as usize..(off + blen) as usize] == nb {
+                let custom = if is_custom { custom_per_uid[uid as usize] } else { u32::MAX };
+                return (uid, custom);
+            }
+            for &(oh, ouid) in &hash_overflow {
+                if oh == h {
+                    let (ooff, olen) = norm_spans[ouid as usize];
+                    if &norm_arena[ooff as usize..(ooff + olen) as usize] == nb {
+                        let custom = if is_custom { custom_per_uid[ouid as usize] } else { u32::MAX };
+                        return (ouid, custom);
+                    }
+                }
+            }
+            let off = norm_arena.len() as u32;
+            norm_arena.extend_from_slice(nb);
+            let uid = norm_spans.len() as u32;
+            norm_spans.push((off, nb.len() as u32));
+            let custom = if is_custom {
+                let c = custom_ranks
+                    .get(&norm.trim().to_ascii_lowercase())
+                    .map_or(u32::MAX, |&r| r as u32);
+                custom_per_uid.push(c);
+                c
+            } else {
+                u32::MAX
+            };
+            hash_overflow.push((h, uid));
+            return (uid, custom);
+        }
+        let off = norm_arena.len() as u32;
+        norm_arena.extend_from_slice(nb);
+        let uid = norm_spans.len() as u32;
+        norm_spans.push((off, nb.len() as u32));
+        let custom = if is_custom {
+            let c = custom_ranks
+                .get(&norm.trim().to_ascii_lowercase())
+                .map_or(u32::MAX, |&r| r as u32);
+            custom_per_uid.push(c);
+            c
+        } else {
+            u32::MAX
+        };
+        hash_dedup.insert(h, uid);
+        (uid, custom)
+    };
+
+    for &c in cols {
+        let v_cow = sheet.value_ref(row, c);
+        match v_cow.as_ref() {
+            Value::Number(n) => keys.push(CompactKey {
+                kind: CompactKey::KIND_NUM,
+                custom: u32::MAX,
+                payload: n.to_bits(),
+            }),
+            Value::Empty => keys.push(CompactKey {
+                kind: CompactKey::KIND_EMPTY,
+                custom: u32::MAX,
+                payload: 0,
+            }),
+            Value::Text(t) => {
+                let (uid, custom) = intern_text(t.as_ref());
+                keys.push(CompactKey {
+                    kind: CompactKey::KIND_TEXT,
+                    custom,
+                    payload: uid as u64,
+                });
+            }
+            Value::Bool(b) => {
+                let disp = if *b { "TRUE" } else { "FALSE" };
+                let (uid, custom) = intern_text(disp);
+                keys.push(CompactKey {
+                    kind: CompactKey::KIND_BOOL,
+                    custom,
+                    payload: (u64::from(*b) << 32) | (uid as u64),
+                });
+            }
+            Value::Error(e) => {
+                let (uid, custom) = intern_text(e.text());
+                keys.push(CompactKey {
+                    kind: CompactKey::KIND_TEXT,
+                    custom,
+                    payload: uid as u64,
+                });
+            }
+        }
+    }
+
+    let n_uniques = norm_spans.len();
+    if n_uniques > 1 {
+        let mut dense_rank = vec![0u32; n_uniques];
+        match spec.mode {
+            SortMode::Default => {
+                let mut uids: Vec<(u64, u32)> = norm_spans
+                    .iter()
+                    .enumerate()
+                    .map(|(id, &(off, blen))| {
+                        (prefix_u64(&norm_arena[off as usize..(off + blen) as usize]), id as u32)
+                    })
+                    .collect();
+                let na = norm_arena.as_slice();
+                let ns = norm_spans.as_slice();
+                parallel_stable_sort(&mut uids, &|a, b| {
+                    a.0.cmp(&b.0).then_with(|| {
+                        let (oa, la) = ns[a.1 as usize];
+                        let (ob, lb) = ns[b.1 as usize];
+                        na[oa as usize..(oa + la) as usize]
+                            .cmp(&na[ob as usize..(ob + lb) as usize])
+                    })
+                });
+                let mut rank = 0u32;
+                for i in 0..uids.len() {
+                    if i > 0 {
+                        let (op, lp) = ns[uids[i - 1].1 as usize];
+                        let (oc, lc) = ns[uids[i].1 as usize];
+                        if na[op as usize..(op + lp) as usize]
+                            != na[oc as usize..(oc + lc) as usize]
+                        {
+                            rank += 1;
+                        }
+                    }
+                    dense_rank[uids[i].1 as usize] = rank;
+                }
+            }
+            SortMode::Stroke => {
+                let (key_arena, key_spans) =
+                    crate::collate::build_sort_key_arena_from_spans(&norm_arena, &norm_spans);
+                let strokes: Vec<Box<[Option<u16>]>> = norm_spans
+                    .iter()
+                    .map(|&(off, blen)| {
+                        let s = std::str::from_utf8(
+                            &norm_arena[off as usize..(off + blen) as usize],
+                        )
+                        .unwrap_or("");
+                        s.chars().map(crate::collate::stroke_rank).collect()
+                    })
+                    .collect();
+                let ka = key_arena.as_slice();
+                let ks = key_spans.as_slice();
+                let sref = strokes.as_slice();
+                let cmp_stroke_uid = |a: usize, b: usize| -> Ordering {
+                    for (x, y) in sref[a].iter().zip(sref[b].iter()) {
+                        match (x, y) {
+                            (Some(rx), Some(ry)) if rx != ry => return rx.cmp(ry),
+                            (Some(_), Some(_)) => {}
+                            _ => {
+                                let (oa, la) = ks[a];
+                                let (ob, lb) = ks[b];
+                                return ka[oa as usize..(oa + la) as usize]
+                                    .cmp(&ka[ob as usize..(ob + lb) as usize]);
+                            }
+                        }
+                    }
+                    sref[a].len().cmp(&sref[b].len()).then_with(|| {
+                        let (oa, la) = ks[a];
+                        let (ob, lb) = ks[b];
+                        ka[oa as usize..(oa + la) as usize]
+                            .cmp(&ka[ob as usize..(ob + lb) as usize])
+                    })
+                };
+                let mut uids: Vec<u32> = (0..n_uniques as u32).collect();
+                parallel_stable_sort(&mut uids, &|&a, &b| cmp_stroke_uid(a as usize, b as usize));
+                let mut rank = 0u32;
+                for i in 0..uids.len() {
+                    if i > 0
+                        && cmp_stroke_uid(uids[i - 1] as usize, uids[i] as usize)
+                            != Ordering::Equal
+                    {
+                        rank += 1;
+                    }
+                    dense_rank[uids[i] as usize] = rank;
+                }
+            }
+            _ => {
+                let (key_arena, key_spans) =
+                    crate::collate::build_sort_key_arena_from_spans(&norm_arena, &norm_spans);
+                let mut uids: Vec<(u64, u32)> = key_spans
+                    .iter()
+                    .enumerate()
+                    .map(|(id, &(off, blen))| {
+                        (prefix_u64(&key_arena[off as usize..(off + blen) as usize]), id as u32)
+                    })
+                    .collect();
+                let ka = key_arena.as_slice();
+                let ks = key_spans.as_slice();
+                parallel_stable_sort(&mut uids, &|a, b| {
+                    a.0.cmp(&b.0).then_with(|| {
+                        let (oa, la) = ks[a.1 as usize];
+                        let (ob, lb) = ks[b.1 as usize];
+                        ka[oa as usize..(oa + la) as usize]
+                            .cmp(&ka[ob as usize..(ob + lb) as usize])
+                    })
+                });
+                let mut rank = 0u32;
+                for i in 0..uids.len() {
+                    if i > 0 {
+                        let (op, lp) = ks[uids[i - 1].1 as usize];
+                        let (oc, lc) = ks[uids[i].1 as usize];
+                        if ka[op as usize..(op + lp) as usize]
+                            != ka[oc as usize..(oc + lc) as usize]
+                        {
+                            rank += 1;
+                        }
+                    }
+                    dense_rank[uids[i].1 as usize] = rank;
+                }
+            }
+        }
+        for k in &mut keys {
+            if k.kind == CompactKey::KIND_TEXT {
+                k.payload = dense_rank[k.payload as usize] as u64;
+            } else if k.kind == CompactKey::KIND_BOOL {
+                let hi = k.payload & 0xFFFF_FFFF_0000_0000;
+                k.payload = hi | (dense_rank[(k.payload as u32) as usize] as u64);
+            }
+        }
+    }
+    keys
+}
+
+/// Top-down MSD tie-refinement using `CompactKey` + `parallel_stable_sort`, shared by
+/// color/icon vertical sorts and all horizontal multi-level sorts.
+fn msd_sort_lines_compact(
+    sheet: &Sheet,
+    styles: Option<&crate::style::StyleTable>,
+    mut conditional_format: Option<&mut SortFormatting>,
+    order: &mut [u32],
+    active: &[&SortKey],
+    horizontal: bool,
+) {
+    let mut ties: Vec<std::ops::Range<usize>> = vec![0..order.len()];
+    for &key in active {
+        if ties.is_empty() {
+            break;
+        }
+        let is_format_key = matches!(
+            key.mode,
+            SortMode::FillColor(_) | SortMode::FontColor(_) | SortMode::Icon { .. }
+        );
+        let mut ranks = HashMap::new();
+        if let SortMode::Custom(values) = &key.mode {
+            for (idx, value) in values.iter().enumerate() {
+                ranks.entry(value.trim().to_ascii_lowercase()).or_insert(idx);
+            }
+        }
+        let mut key_cache = crate::collate::SortKeyCache::new();
+        let mut next_ties: Vec<std::ops::Range<usize>> = Vec::new();
+        let asc = key.asc;
+
+        for span in ties {
+            let slice = &order[span.clone()];
+            let prepared = if is_format_key {
+                build_format_compact_keys(
+                    sheet,
+                    styles,
+                    conditional_format.as_deref_mut(),
+                    slice,
+                    key,
+                    horizontal,
+                )
+            } else if horizontal {
+                build_compact_keys_for_cols(sheet, key.col, slice, key, &ranks)
+            } else {
+                build_compact_keys_for_rows(sheet, slice, key, &ranks, &mut key_cache)
+            };
+            let mut local: Vec<(CompactKey, u32)> = prepared
+                .into_iter()
+                .zip(slice.iter().copied())
+                .collect();
+            parallel_stable_sort(&mut local, &|a, b| a.0.compare(b.0, asc));
+            let mut i = 0usize;
+            while i < local.len() {
+                let mut j = i + 1;
+                while j < local.len() && local[i].0.compare(local[j].0, asc) == Ordering::Equal {
+                    j += 1;
+                }
+                if j - i > 1 {
+                    next_ties.push((span.start + i)..(span.start + j));
+                }
+                i = j;
+            }
+            for (dst, (_, line_id)) in order[span].iter_mut().zip(local) {
+                *dst = line_id;
+            }
+        }
+        ties = next_ties;
+    }
 }
 
 fn multi_sort_order(sheet: &Sheet, region: (u32,u32,u32,u32), keys: &[SortKey], header: bool)
@@ -4809,5 +5187,81 @@ mod wave5_data_tools_tests {
         assert_eq!(actual.notes, expected.notes);
         assert_eq!(actual.hyperlinks, expected.hyperlinks);
         assert_eq!(actual.rich, expected.rich);
+    }
+
+    #[test]
+    fn color_cf_and_horizontal_compact_msd_sort_exact() {
+        let mut wb = crate::Workbook::new_blank();
+        let red = [255u8, 0, 0];
+        let red_sid = wb.styles.intern(crate::style::CellStyle {
+            fill: Some(red),
+            ..Default::default()
+        });
+        let sh = &mut wb.sheets[0];
+        // Vertical color + secondary numeric tie-breaker (row 0 header)
+        sh.set(0, 0, Cell { value: Value::Text("Name".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("Score".into()), formula: None });
+        for (i, (name, score, is_red)) in [
+            ("A", 30.0, false),
+            ("B", 20.0, true),
+            ("C", 10.0, false),
+            ("D", 5.0, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = i as u32 + 1;
+            sh.set(r, 0, Cell { value: Value::Text(name.into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number(score), formula: None });
+            if is_red {
+                sh.set_style(r, 0, red_sid);
+            }
+        }
+        let keys = vec![
+            SortKey { col: 0, asc: true, ignore_case: true, mode: SortMode::FillColor(Some(red)) },
+            SortKey { col: 1, asc: true, ignore_case: true, mode: SortMode::Default },
+        ];
+        let plan = plan_sort_multi_with_context(
+            &wb.sheets[0],
+            Some(&wb.styles),
+            Some(&wb),
+            0,
+            (0, 0, 4, 1),
+            &keys,
+            true,
+            false,
+        )
+        .unwrap();
+        plan.apply(&mut wb.sheets[0]);
+        let names: Vec<String> = (1..=4).map(|r| wb.sheets[0].value(r, 0).display()).collect();
+        assert_eq!(names, vec!["D", "B", "C", "A"]);
+
+        // Horizontal multi-level sort
+        let mut sh2 = Sheet::new("Horiz");
+        sh2.set(0, 0, Cell { value: Value::Text("K1".into()), formula: None });
+        sh2.set(1, 0, Cell { value: Value::Text("K2".into()), formula: None });
+        for (idx, (k1, k2)) in [(2.0, "b"), (1.0, "z"), (2.0, "a"), (1.0, "a")].into_iter().enumerate() {
+            let c = idx as u32 + 1;
+            sh2.set(0, c, Cell { value: Value::Number(k1), formula: None });
+            sh2.set(1, c, Cell { value: Value::Text(k2.into()), formula: None });
+        }
+        let hkeys = vec![
+            SortKey { col: 0, asc: true, ignore_case: true, mode: SortMode::Default },
+            SortKey { col: 1, asc: true, ignore_case: true, mode: SortMode::Default },
+        ];
+        let hplan = plan_sort_multi_with_styles(&sh2, None, 0, (0, 0, 1, 4), &hkeys, true, true).unwrap();
+        hplan.apply(&mut sh2);
+        let hvals: Vec<(String, String)> = (1..=4)
+            .map(|c| (sh2.value(0, c).display(), sh2.value(1, c).display()))
+            .collect();
+        assert_eq!(
+            hvals,
+            vec![
+                ("1".into(), "a".into()),
+                ("1".into(), "z".into()),
+                ("2".into(), "a".into()),
+                ("2".into(), "b".into()),
+            ]
+        );
     }
 }

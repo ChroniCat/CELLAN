@@ -273,21 +273,73 @@ pub(crate) fn insert_would_overflow(sheet: &Sheet, rect: (u32, u32, u32, u32), s
         Shift::Horizontal => (r1, (crate::sync::MAX_COLS - n).max(c1), r2, crate::sync::MAX_COLS - 1),
     };
     let inside = |r, c| (tail.0..=tail.2).contains(&r) && (tail.1..=tail.3).contains(&c);
-    let style_overflow = sheet.styles.iter_rect(tail).any(|(k, sid)| {
-        let pre = match shift {
-            Shift::Vertical => k.row.checked_sub(n).filter(|&pr| pr >= r1).map(|pr| (pr, k.col)),
-            Shift::Horizontal => k.col.checked_sub(n).filter(|&pc| pc >= c1).map(|pc| (k.row, pc)),
+    let mut style_overflow = false;
+    sheet.styles.visit_rect_style_runs(tail, |col, run_r1, run_r2, sid| {
+        let check_row_vs_source_col = |dst_r1: u32, dst_r2: u32, src_r1: u32, src_col: u32| -> bool {
+            let mut off = 0u32;
+            let total = dst_r2 - dst_r1 + 1;
+            while off < total {
+                let sr = src_r1 + off;
+                let dr = dst_r1 + off;
+                let sp = sr / crate::store::PAGE_ROWS;
+                let s_off = sr % crate::store::PAGE_ROWS;
+                let chunk = (crate::store::PAGE_ROWS - s_off).min(total - off);
+                match sheet.styles.page_col(sp, src_col).map(|s| s.as_ref()) {
+                    Some(crate::store::StyleColumn::Uniform(psid)) => {
+                        if *psid != sid {
+                            return true;
+                        }
+                    }
+                    None => {
+                        if !sheet.is_axis_default_uniform(dr, dr + chunk - 1, col, sid) {
+                            return true;
+                        }
+                    }
+                    Some(sparse) => {
+                        for i in 0..chunk {
+                            let after_sid = sparse.get(s_off + i).copied().unwrap_or_else(|| {
+                                sheet
+                                    .row_styles
+                                    .get(&(dr + i))
+                                    .or_else(|| sheet.col_styles.get(&col))
+                                    .copied()
+                                    .unwrap_or(0)
+                            });
+                            if after_sid != sid {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                off += chunk;
+            }
+            false
         };
-        let after_explicit = pre.and_then(|(pr, pc)| sheet.explicit_style_of(pr, pc));
-        let after_sid = after_explicit.unwrap_or_else(|| {
-            sheet
-                .row_styles
-                .get(&k.row)
-                .or_else(|| sheet.col_styles.get(&k.col))
-                .copied()
-                .unwrap_or(0)
-        });
-        sid != after_sid
+        let overflowed = match shift {
+            Shift::Horizontal => match col.checked_sub(n).filter(|&pc| pc >= c1) {
+                Some(pc) => check_row_vs_source_col(run_r1, run_r2, run_r1, pc),
+                None => !sheet.is_axis_default_uniform(run_r1, run_r2, col, sid),
+            },
+            Shift::Vertical => {
+                let shift_start = r1.saturating_add(n);
+                let mut hit = false;
+                if run_r1 < shift_start {
+                    let b_hi = run_r2.min(shift_start - 1);
+                    hit |= !sheet.is_axis_default_uniform(run_r1, b_hi, col, sid);
+                }
+                if !hit && run_r2 >= shift_start {
+                    let s_lo = run_r1.max(shift_start);
+                    hit |= check_row_vs_source_col(s_lo, run_r2, s_lo - n, col);
+                }
+                hit
+            }
+        };
+        if overflowed {
+            style_overflow = true;
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
     });
     sheet.iter_rect_views(tail).next().is_some()
         || style_overflow

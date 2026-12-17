@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::context::{
     CompactionOptions, ContextManager, LoopCheckVerdict, PromptCacheGuard, SessionTranscript,
@@ -1238,6 +1238,7 @@ impl SessionWorker {
 
             let mut reasoning_item_id: Option<ItemId> = None;
             let mut assistant_item_id: Option<ItemId> = None;
+            let mut last_tool_status_emit: Option<Instant> = None;
             let mut completed_payload: Option<CompletedRound> = None;
             let mut response_messages = Vec::new();
             let mut overflow_err: Option<String> = None;
@@ -1316,12 +1317,19 @@ impl SessionWorker {
                         name,
                         arguments_delta,
                     } => {
+                        let now = Instant::now();
+                        if last_tool_status_emit
+                            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(150))
+                        {
+                            return;
+                        }
                         let id = assistant_item_id.unwrap_or(0);
                         let label = match name {
                             Some(n) if !n.is_empty() => format!("{call_id}:{n}:{arguments_delta}"),
                             _ => arguments_delta,
                         };
                         if !label.is_empty() {
+                            last_tool_status_emit = Some(now);
                             emitter_ref.emit(
                                 Some(turn_id),
                                 EventMsg::ItemDelta {
@@ -1888,7 +1896,7 @@ fn record_rollout_entry(
     turn_id: Option<TurnId>,
 ) {
     let mut guard = rollout.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(err) = guard.record(payload) {
+    if let Err(err) = guard.record_entry(payload) {
         emitter.emit(
             turn_id,
             EventMsg::Warning {
@@ -2014,6 +2022,7 @@ mod tests {
                 requires_private_parts_consent: false,
                 sheet_previews: Vec::new(),
                 captured_revision: *self.revision.lock().unwrap(),
+                settled_pending_calc: false,
                 notes: Vec::new(),
             })
         }

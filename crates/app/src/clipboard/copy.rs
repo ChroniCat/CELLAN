@@ -229,9 +229,11 @@ impl SheetApp {
                 let cc = c2.min(sc2);
                 if cr >= r1 && cc >= c1 {
                     if visible_rows.is_none() && (cr - r1) >= 256 && (cc - c1) <= 64 {
-                        for (k, _) in sh.styles.iter_rect((r1, c1, cr, cc)) {
-                            include(k.row, k.col);
-                        }
+                        sh.styles
+                            .visit_rect_style_runs((r1, c1, cr, cc), |col, _r_lo, r_hi, _sid| {
+                                include(r_hi, col);
+                                std::ops::ControlFlow::Continue(())
+                            });
                     } else {
                         include(cr, cc);
                     }

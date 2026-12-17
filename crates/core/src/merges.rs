@@ -1696,23 +1696,53 @@ impl Merges {
         true
     }
 
+    /// 拆掉与给定区域相交的所有合并
     pub fn unmerge_range(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
         if self.0.rects.is_empty() {
             return false;
         }
         let (r1, r2) = (r1.min(r2), r1.max(r2));
         let (c1, c2) = (c1.min(c2), c1.max(c2));
-        if !self
-            .0
-            .rects
-            .iter()
-            .any(|&(a, b, cc, d)| a <= r2 && cc >= r1 && b <= c2 && d >= c1)
-        {
+        if !self.any_overlapping_rect(r1, c1, r2, c2) {
             return false;
         }
         let before = self.0.rects.len();
         let rects: &mut Vec<MergeRect> = &mut *self;
         rects.retain(|&(a, b, cc, d)| a > r2 || cc < r1 || b > c2 || d < c1);
+        rects.len() != before
+    }
+
+    /// 批量拆掉与任一给定区域相交的所有合并（单遍 O(M) 过滤，避免对每个合并循环调用 O(M²)）
+    pub fn unmerge_rects(&mut self, incoming: &[(u32, u32, u32, u32)]) -> bool {
+        if self.0.rects.is_empty() || incoming.is_empty() {
+            return false;
+        }
+        let mut norm: Vec<MergeRect> = incoming
+            .iter()
+            .map(|&(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+            .collect();
+        norm.sort_unstable();
+        if !norm
+            .iter()
+            .any(|&(r1, c1, r2, c2)| self.any_overlapping_rect(r1, c1, r2, c2))
+        {
+            return false;
+        }
+        let mut prefix_max_r2 = Vec::with_capacity(norm.len());
+        let mut cur_max = 0u32;
+        for &(_, _, r2, _) in &norm {
+            cur_max = cur_max.max(r2);
+            prefix_max_r2.push(cur_max);
+        }
+        let before = self.0.rects.len();
+        let rects: &mut Vec<MergeRect> = &mut *self;
+        rects.retain(|&(a, b, cc, d)| {
+            let start = prefix_max_r2.partition_point(|&end| end < a);
+            let end = norm.partition_point(|r| r.0 <= cc);
+            !norm[start..end]
+                .iter()
+                .any(|&(r1, c1, r2, c2)| a <= r2 && cc >= r1 && b <= c2 && d >= c1)
+        });
         rects.len() != before
     }
 }

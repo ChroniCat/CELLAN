@@ -2320,6 +2320,57 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
     }
 }
 
+/// 监视窗口缓存快照（避免非模态窗口打开时每帧扫描 40 万稠密网格坐标）。
+#[derive(Clone)]
+struct WatchWindowCache {
+    key: (u64, u64, u64, u64, u64, u64, sheetcore::model::DateSystem, usize),
+    rows: std::sync::Arc<Vec<(u32, u32, String, String)>>,
+    truncated: bool,
+}
+
+const WATCH_WINDOW_MAX_ROWS: usize = 500;
+
+fn collect_watch_window_rows(
+    sh: &sheetcore::Sheet,
+    styles: &sheetcore::style::StyleTable,
+    date_system: sheetcore::model::DateSystem,
+) -> (Vec<(u32, u32, String, String)>, bool) {
+    let mut coords: Vec<(u32, u32)> = Vec::new();
+    let mut truncated = false;
+    // 稀疏遍历公式单元格（`formula_cells()` 直接跳过纯数值/文本页），并按行优先顺序取前 500 条。
+    for (cref, _) in sh.formula_cells() {
+        coords.push((cref.row, cref.col));
+        if coords.len() > WATCH_WINDOW_MAX_ROWS * 4 {
+            truncated = true;
+            break;
+        }
+    }
+    coords.sort_unstable();
+    if coords.len() > WATCH_WINDOW_MAX_ROWS {
+        coords.truncate(WATCH_WINDOW_MAX_ROWS);
+        truncated = true;
+    }
+    let mut out = Vec::with_capacity(coords.len());
+    for (r, c) in coords {
+        if let Some(cell) = sh.get_view(r, c)
+            && let Some(f) = cell.formula()
+        {
+            out.push((
+                r,
+                c,
+                f.to_owned(),
+                sheetcore::style::format_cell_value_display(
+                    cell.value().as_ref(),
+                    sh.style_of(r, c),
+                    styles,
+                    date_system,
+                ),
+            ));
+        }
+    }
+    (out, truncated)
+}
+
 /// 监视窗口：列出当前表的公式单元格。
 pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
     let tr = crate::i18n::pick;
@@ -2330,34 +2381,40 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
         }
         let mut open = true;
         let mut jump: Option<(u32, u32)> = None;
-        let rows: Vec<(u32, u32, String, String)> = {
+        let (rows, _truncated): (std::sync::Arc<Vec<(u32, u32, String, String)>>, bool) = {
             let sh = ctx.wb.sheet(*ctx.sheet_idx);
-            let mut out = Vec::new();
-            if let Some((r1, c1, r2, c2)) = sh.used_bounds() {
-                'scan: for r in r1..=r2.min(r1 + 2000) {
-                    for c in c1..=c2.min(c1 + 200) {
-                        if let Some(cell) = sh.get(r, c) {
-                            if let Some(f) = &cell.formula {
-                                out.push((
-                                    r,
-                                    c,
-                                    f.to_string(),
-                                    sheetcore::style::format_cell_value_display(
-                                        &cell.value,
-                                        sh.style_of(r, c),
-                                        &ctx.wb.styles,
-                                        ctx.wb.date_system,
-                                    ),
-                                ));
-                                if out.len() >= 200 {
-                                    break 'scan;
-                                }
-                            }
-                        }
-                    }
-                }
+            let cache_id = egui::Id::new("watch_window_rows_cache");
+            let cache_key = (
+                ctx.doc_uid,
+                ctx.wb_epoch,
+                sh.identity,
+                sh.formula_revision(),
+                sh.cell_revision(),
+                sh.display_style_revision(),
+                ctx.wb.date_system,
+                ctx.wb.styles.len(),
+            );
+            if let Some(hit) = egui_ctx.data(|d| {
+                d.get_temp::<WatchWindowCache>(cache_id)
+                    .filter(|c| c.key == cache_key)
+            }) {
+                (hit.rows, hit.truncated)
+            } else {
+                let (built, truncated) =
+                    collect_watch_window_rows(sh, &ctx.wb.styles, ctx.wb.date_system);
+                let arc = std::sync::Arc::new(built);
+                egui_ctx.data_mut(|d| {
+                    d.insert_temp(
+                        cache_id,
+                        WatchWindowCache {
+                            key: cache_key,
+                            rows: arc.clone(),
+                            truncated,
+                        },
+                    );
+                });
+                (arc, truncated)
             }
-            out
         };
         ui_kit::window(egui_ctx, tr("监视窗口", "Watch Window"), 560.0)
             .block_background(false)
@@ -2384,46 +2441,68 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
                         ui.set_width(ui.available_width());
                         let base_widgets = ui.visuals().widgets.clone();
                         ui_kit::style_list_scrollbar(ui);
+                        let avail_w = ui.available_width();
+                        let col_cell_w = 72.0_f32;
+                        let col_val_w = (avail_w * 0.28).clamp(90.0, 160.0);
+                        let col_form_w = (avail_w - col_cell_w - col_val_w - 36.0).max(140.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let hdr = |ui: &mut egui::Ui, w: f32, label: &str| {
+                                ui.add_sized(
+                                    [w, 18.0],
+                                    egui::Label::new(
+                                        egui::RichText::new(label)
+                                            .font(ui_kit::medium_in(egui_ctx, 12.0))
+                                            .color(pal.text_weak),
+                                    )
+                                    .truncate(),
+                                );
+                            };
+                            hdr(ui, col_cell_w, tr("单元格", "Cell"));
+                            hdr(ui, col_form_w, tr("公式", "Formula"));
+                            hdr(ui, col_val_w, tr("值", "Value"));
+                        });
+                        ui.separator();
                         egui::ScrollArea::vertical()
                             .id_salt("watch_grid_scroll")
                             .max_height(watch_max_h)
                             .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.visuals_mut().widgets = base_widgets;
-                                egui::Grid::new("watch_grid")
-                                    .striped(true)
-                                    .num_columns(3)
-                                    .spacing([12.0, 5.0])
-                                    .show(ui, |ui| {
-                                        let hdr = |ui: &mut egui::Ui, label: &str| {
-                                            ui.label(
-                                                egui::RichText::new(label)
-                                                    .font(ui_kit::medium_in(egui_ctx, 12.0))
-                                                    .color(pal.text_weak),
-                                            );
-                                        };
-                                        hdr(ui, tr("单元格", "Cell"));
-                                        hdr(ui, tr("公式", "Formula"));
-                                        hdr(ui, tr("值", "Value"));
-                                        ui.end_row();
-                                        for (r, c, f, v) in &rows {
-                                            if ui.link(cell_name(*r, *c)).clicked() {
-                                                jump = Some((*r, *c));
-                                            }
-                                            ui.label(
+                            .show_rows(ui, 22.0, rows.len(), |ui, row_range| {
+                                ui.visuals_mut().widgets = base_widgets.clone();
+                                for idx in row_range {
+                                    let (r, c, f, v) = &rows[idx];
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(col_cell_w, 20.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                if ui.link(cell_name(*r, *c)).clicked() {
+                                                    jump = Some((*r, *c));
+                                                }
+                                            },
+                                        );
+                                        ui.add_sized(
+                                            [col_form_w, 20.0],
+                                            egui::Label::new(
                                                 egui::RichText::new(f)
                                                     .monospace()
                                                     .size(11.0)
                                                     .color(pal.text),
-                                            );
-                                            ui.label(
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add_sized(
+                                            [col_val_w, 20.0],
+                                            egui::Label::new(
                                                 egui::RichText::new(v)
                                                     .size(11.0)
                                                     .color(pal.text),
-                                            );
-                                            ui.end_row();
-                                        }
+                                            )
+                                            .truncate(),
+                                        );
                                     });
+                                }
                             });
                     });
                 }
@@ -2442,6 +2521,36 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
         host.ensure_visible();
     }
     host.ctx_mut().formula_dlg.watch_open = open;
+}
+
+#[cfg(test)]
+mod watch_window_perf_tests {
+    use super::*;
+
+    #[test]
+    fn watch_window_collects_sparse_formulas_past_2000_and_caps_at_500() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(sheetcore::Sheet::new("Sheet1"));
+        {
+            let sh = wb.sheet_mut(0);
+            for i in 0..600u32 {
+                sh.set(
+                    i * 10,
+                    0,
+                    sheetcore::Cell {
+                        value: Value::Number(f64::from(i)),
+                        formula: Some(format!("={i}+1").into()),
+                    },
+                );
+            }
+        }
+        let (rows, truncated) =
+            collect_watch_window_rows(wb.sheet(0), &wb.styles, wb.date_system);
+        assert!(truncated);
+        assert_eq!(rows.len(), WATCH_WINDOW_MAX_ROWS);
+        assert_eq!(rows[0].0, 0);
+        assert_eq!(rows[499].0, 4990);
+    }
 }
 
 // ============================================================================

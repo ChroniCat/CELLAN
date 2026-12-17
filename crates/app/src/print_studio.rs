@@ -38,6 +38,113 @@ pub(crate) struct HfDraft {
 }
 
 /// 打印工作室持久 UI 状态
+/// 打印预览嵌入图片有界 LRU 纹理与已解码位图缓存：
+/// - 容量 >= 128，逐条淘汰最久未使用项，彻底消除 49+ 张图文档 60 FPS 全清重解码抖动；
+/// - 退出打印预览 / 切换工作簿标签时整表清空并释放 `TextureHandle` 显存。
+pub(crate) const PREVIEW_TEXTURE_LRU_CAP: usize = 160;
+
+pub(crate) struct PreviewTextureCache {
+    cap: usize,
+    tick: u64,
+    textures: HashMap<String, (u64, egui::TextureHandle)>,
+    decoded: HashMap<String, (u64, std::sync::Arc<egui::ColorImage>)>,
+    owner_doc_uid: Option<u64>,
+}
+
+impl Default for PreviewTextureCache {
+    fn default() -> Self {
+        Self::with_capacity(PREVIEW_TEXTURE_LRU_CAP)
+    }
+}
+
+impl PreviewTextureCache {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            cap: cap.max(128),
+            tick: 0,
+            textures: HashMap::new(),
+            decoded: HashMap::new(),
+            owner_doc_uid: None,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.textures.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.textures.is_empty() && self.decoded.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.textures.clear();
+        self.textures.shrink_to_fit();
+        self.decoded.clear();
+        self.decoded.shrink_to_fit();
+        self.owner_doc_uid = None;
+    }
+
+    pub(crate) fn sync_doc(&mut self, doc_uid: u64) {
+        if self.owner_doc_uid != Some(doc_uid) {
+            self.clear();
+            self.owner_doc_uid = Some(doc_uid);
+        }
+    }
+
+    pub(crate) fn get_or_load(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        bytes: &[u8],
+    ) -> Option<egui::TextureHandle> {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        if let Some((last_used, handle)) = self.textures.get_mut(key) {
+            *last_used = now;
+            return Some(handle.clone());
+        }
+        let color_img = if let Some((last_used, cached)) = self.decoded.get_mut(key) {
+            *last_used = now;
+            std::sync::Arc::clone(cached)
+        } else {
+            let img = image::load_from_memory(bytes).ok()?;
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let ci = std::sync::Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+                size,
+                rgba.as_raw(),
+            ));
+            if self.decoded.len() >= self.cap
+                && let Some(victim) = self
+                    .decoded
+                    .iter()
+                    .min_by_key(|(_, (t, _))| *t)
+                    .map(|(k, _)| k.clone())
+            {
+                self.decoded.remove(&victim);
+            }
+            self.decoded.insert(key.to_owned(), (now, std::sync::Arc::clone(&ci)));
+            ci
+        };
+        if self.textures.len() >= self.cap
+            && let Some(victim) = self
+                .textures
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+        {
+            self.textures.remove(&victim);
+        }
+        let handle = ctx.load_texture(
+            key.to_owned(),
+            (*color_img).clone(),
+            egui::TextureOptions::LINEAR,
+        );
+        self.textures.insert(key.to_owned(), (now, handle.clone()));
+        Some(handle)
+    }
+}
+
 pub(crate) struct PrintStudioState {
     pub printers_requested: bool,
     /// 打印范围作用域：0 = 当前工作表，1 = 整个工作簿（所有可见表），2 = 仅当前选区
@@ -60,8 +167,8 @@ pub(crate) struct PrintStudioState {
     pub watermark_open: bool,
     /// 系统原厂打印机属性对话框返回的 DEVMODEW 缓冲
     pub devmode_override: Option<native_print::DriverSettings>,
-    /// 预览中嵌入图片的 GPU 纹理缓存
-    pub preview_textures: HashMap<String, egui::TextureHandle>,
+    /// 预览中嵌入图片的有界 LRU GPU 纹理缓存
+    pub preview_textures: PreviewTextureCache,
     /// 可视化三区页眉页脚设计器草稿
     pub hf_draft: Option<HfDraft>,
     /// 纸面拖拽页边距期间的本地草稿 `(sheet_id, [left, right, top, bottom])`（仅松手时提交一次 `set_page`）
@@ -92,7 +199,7 @@ impl Default for PrintStudioState {
             png_dpi: 300,
             watermark_open: false,
             devmode_override: None,
-            preview_textures: HashMap::new(),
+            preview_textures: PreviewTextureCache::default(),
             hf_draft: None,
             drag_margins: None,
             watermark_draft: None,
@@ -229,7 +336,7 @@ pub(crate) fn paint_out_on_egui(
     page_rect: Rect,
     ph_pt: f32,
     ops: &Out,
-    textures: &mut HashMap<String, egui::TextureHandle>,
+    textures: &mut PreviewTextureCache,
     is_thumbnail: bool,
     watermark_override: Option<&[sheetcore::print::WatermarkOp]>,
 ) {
@@ -291,7 +398,7 @@ pub(crate) fn paint_out_on_egui(
         p.add(egui::Shape::mesh(mesh));
     }
 
-    // 4. 真实图片（按内容指纹缓存 TextureHandle，完整还原裁剪比例与顺时针旋转角度）
+    // 4. 真实图片（按内容指纹有界 LRU 缓存 TextureHandle + 解码图像，完整还原裁剪比例与顺时针旋转角度）
     for (idx, (x, y, w, h, name, bytes, _ext)) in ops.images.iter().enumerate() {
         let (crop, rot_deg) = ops
             .image_transforms
@@ -299,20 +406,8 @@ pub(crate) fn paint_out_on_egui(
             .copied()
             .unwrap_or(([0.0; 4], 0.0));
         let key = format!("print_img:{name}:{}", bytes.len());
-        if !textures.contains_key(&key) {
-            if textures.len() > 48 {
-                textures.clear();
-            }
-            if let Ok(img) = image::load_from_memory(bytes) {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                let handle = ctx.load_texture(key.clone(), color_img, egui::TextureOptions::LINEAR);
-                textures.insert(key.clone(), handle);
-            }
-        }
         let dest = Rect::from_min_max(to_xy(*x, *y + *h), to_xy(*x + *w, *y));
-        if let Some(tex) = textures.get(&key) {
+        if let Some(tex) = textures.get_or_load(ctx, &key, bytes) {
             let u0 = crop[0].clamp(0.0, 0.9);
             let v0 = crop[1].clamp(0.0, 0.9);
             let u1 = (1.0 - crop[2]).clamp((u0 + 0.02).min(1.0), 1.0);
@@ -507,7 +602,7 @@ fn paint_preview_paper_sheet(
     pr: Rect,
     ph: f32,
     ops: &Out,
-    textures: &mut HashMap<String, egui::TextureHandle>,
+    textures: &mut PreviewTextureCache,
     pal: crate::theme::ThemePalette,
     watermark_override: Option<&[sheetcore::print::WatermarkOp]>,
 ) {
@@ -1360,8 +1455,12 @@ impl SheetApp {
         if !self.dialogs.page_setup.print_preview {
             self.print_studio.drag_margins = None;
             self.print_studio.watermark_draft = None;
+            if !self.print_studio.preview_textures.is_empty() {
+                self.print_studio.preview_textures.clear();
+            }
             return;
         }
+        self.print_studio.preview_textures.sync_doc(self.doc_uid);
         let sheet_id = self.wb.sheet(self.sheet_idx).identity;
         if self
             .print_studio
@@ -3151,6 +3250,7 @@ impl SheetApp {
         }
         if !open {
             self.print_studio.drag_margins = None;
+            self.print_studio.preview_textures.clear();
         }
         self.dialogs.page_setup.print_preview = open;
     }
@@ -4443,5 +4543,52 @@ mod tests {
             stream.renderer.is_none(),
             "renderer must be dropped once stream completes"
         );
+    }
+
+    #[test]
+    fn preview_texture_cache_lru_holds_over_48_without_clear_thrash_and_clears_on_tab_switch() {
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+            0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let ctx = egui::Context::default();
+        let mut cache = PreviewTextureCache::default();
+        assert!(PREVIEW_TEXTURE_LRU_CAP >= 128);
+        cache.sync_doc(1);
+
+        // Load 100 distinct keys (> old 48-entry wipe threshold): none may be evicted.
+        for i in 0..100usize {
+            let h = cache.get_or_load(&ctx, &format!("pic_{i}"), PNG_1X1);
+            assert!(h.is_some());
+        }
+        assert_eq!(cache.len(), 100);
+
+        // Fill to capacity, touch pic_0 so it stays hot, then push 10 more to trigger single-item LRU eviction.
+        for i in 100..PREVIEW_TEXTURE_LRU_CAP {
+            assert!(cache.get_or_load(&ctx, &format!("pic_{i}"), PNG_1X1).is_some());
+        }
+        assert_eq!(cache.len(), PREVIEW_TEXTURE_LRU_CAP);
+        assert!(cache.get_or_load(&ctx, "pic_0", PNG_1X1).is_some());
+        for i in PREVIEW_TEXTURE_LRU_CAP..(PREVIEW_TEXTURE_LRU_CAP + 10) {
+            assert!(cache.get_or_load(&ctx, &format!("pic_{i}"), PNG_1X1).is_some());
+        }
+        assert_eq!(cache.len(), PREVIEW_TEXTURE_LRU_CAP);
+        assert!(cache.textures.contains_key("pic_0"), "recently touched key must survive LRU eviction");
+        assert!(!cache.textures.contains_key("pic_1"), "oldest untouched key must be evicted first");
+
+        // Switching workbook tabs or exiting print preview must release all GPU textures immediately.
+        cache.sync_doc(2);
+        assert!(cache.is_empty());
+        assert!(cache.get_or_load(&ctx, "pic_after", PNG_1X1).is_some());
+        assert_eq!(cache.len(), 1);
+        cache.clear();
+        assert!(cache.is_empty());
     }
 }

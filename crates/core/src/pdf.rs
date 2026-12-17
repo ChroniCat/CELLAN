@@ -425,6 +425,9 @@ pub struct Page {
     pub width: f32,
     pub height: f32,
     pub ops: String,
+    /// Pre-compressed `/Contents` stream populated by `Page::finish` / `Doc::finish_page`
+    /// so `ops` can be freed immediately after each page on multi-thousand-page PDF exports.
+    compressed_ops: Option<Vec<u8>>,
     used: HashSet<u16>,
     used_bold: HashSet<u16>,
     used_fb: HashSet<u16>,
@@ -600,12 +603,30 @@ impl Page {
             width,
             height,
             ops: String::with_capacity(4096),
+            compressed_ops: None,
             used: HashSet::new(),
             used_bold: HashSet::new(),
             used_fb: HashSet::new(),
             used_fb_bold: HashSet::new(),
             alphas: BTreeMap::new(),
         }
+    }
+
+    /// Immediately compress `self.ops` (zlib level 2) when >= 2048 bytes and drop the
+    /// uncompressed `String` allocation, keeping memory bounded on multi-thousand-page exports.
+    pub fn finish(&mut self) {
+        if self.compressed_ops.is_some() || self.ops.len() < 2048 {
+            return;
+        }
+        let (packed, ok) = compress_stream_level(self.ops.as_bytes(), 2);
+        if ok && packed.len() < self.ops.len() {
+            self.compressed_ops = Some(packed);
+            self.ops = String::new();
+        }
+    }
+
+    pub fn is_compressed(&self) -> bool {
+        self.compressed_ops.is_some()
     }
 
     fn note_face(&mut self, face: &str, hex: &str) {
@@ -1068,6 +1089,13 @@ pub struct Doc {
     pub bookmarks: Vec<Bookmark>,
     /// Reusable scratch buffer for `draw_text_auto` glyph runs (avoids per-cell Vec allocations).
     run_gids: Vec<u16>,
+    /// Document-wide glyph/alpha accumulators populated as pages are finalized via `finish_page`,
+    /// allowing per-page HashSet/BTreeMap allocations to be released immediately.
+    finished_used: HashSet<u16>,
+    finished_used_bold: HashSet<u16>,
+    finished_used_fb: HashSet<u16>,
+    finished_used_fb_bold: HashSet<u16>,
+    finished_alphas: BTreeMap<u8, f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -1096,6 +1124,11 @@ impl Doc {
             },
             bookmarks: Vec::new(),
             run_gids: Vec::with_capacity(64),
+            finished_used: HashSet::new(),
+            finished_used_bold: HashSet::new(),
+            finished_used_fb: HashSet::new(),
+            finished_used_fb_bold: HashSet::new(),
+            finished_alphas: BTreeMap::new(),
         }
     }
 
@@ -1313,15 +1346,36 @@ impl Doc {
         self.pages.last_mut().expect("先 add_page")
     }
 
+    /// Compress the current page's `/Contents` stream immediately, drop its uncompressed
+    /// `ops` buffer, and fold its per-page glyph/alpha sets into the document accumulators.
+    pub fn finish_page(&mut self) {
+        if let Some(p) = self.pages.last_mut() {
+            p.finish();
+            self.finished_used.extend(p.used.drain());
+            p.used.shrink_to_fit();
+            self.finished_used_bold.extend(p.used_bold.drain());
+            p.used_bold.shrink_to_fit();
+            self.finished_used_fb.extend(p.used_fb.drain());
+            p.used_fb.shrink_to_fit();
+            self.finished_used_fb_bold.extend(p.used_fb_bold.drain());
+            p.used_fb_bold.shrink_to_fit();
+            if !p.alphas.is_empty() {
+                for (k, v) in std::mem::take(&mut p.alphas) {
+                    self.finished_alphas.insert(k, v);
+                }
+            }
+        }
+    }
+
     pub fn write(&self, path: &Path) -> Result<()> {
         const PAGE_COMPRESS_BATCH: usize = 32;
         const TOUNICODE_COMPRESS_THRESHOLD: usize = 2048;
 
-        let mut used: HashSet<u16> = HashSet::new();
-        let mut used_bold: HashSet<u16> = HashSet::new();
-        let mut used_fb: HashSet<u16> = HashSet::new();
-        let mut used_fb_bold: HashSet<u16> = HashSet::new();
-        let mut all_alphas: BTreeMap<u8, f32> = BTreeMap::new();
+        let mut used: HashSet<u16> = self.finished_used.clone();
+        let mut used_bold: HashSet<u16> = self.finished_used_bold.clone();
+        let mut used_fb: HashSet<u16> = self.finished_used_fb.clone();
+        let mut used_fb_bold: HashSet<u16> = self.finished_used_fb_bold.clone();
+        let mut all_alphas: BTreeMap<u8, f32> = self.finished_alphas.clone();
         for p in &self.pages {
             used.extend(p.used.iter().copied());
             used_bold.extend(p.used_bold.iter().copied());
@@ -1552,7 +1606,10 @@ impl Doc {
         // and stream directly to `BufWriter<File>`, keeping peak RAM bounded even on 1000-page reports.
         let mut page_cursor = 0usize;
         for batch in self.pages.chunks(PAGE_COMPRESS_BATCH) {
-            let compress_count = batch.iter().filter(|p| p.ops.len() >= 2048).count();
+            let compress_count = batch
+                .iter()
+                .filter(|p| p.compressed_ops.is_none() && p.ops.len() >= 2048)
+                .count();
             let compressed_batch: Vec<Option<Vec<u8>>> = if compress_count >= 2 {
                 use std::sync::atomic::{AtomicUsize, Ordering};
                 use std::sync::Mutex;
@@ -1567,6 +1624,9 @@ impl Doc {
                     let idx = next.fetch_add(1, Ordering::Relaxed);
                     if idx >= batch.len() {
                         break;
+                    }
+                    if batch[idx].compressed_ops.is_some() {
+                        continue;
                     }
                     let stream = batch[idx].ops.as_bytes();
                     if stream.len() >= 2048 {
@@ -1584,6 +1644,9 @@ impl Doc {
                 batch
                     .iter()
                     .map(|p| {
+                        if p.compressed_ops.is_some() {
+                            return None;
+                        }
                         let stream = p.ops.as_bytes();
                         if stream.len() >= 2048 {
                             let (packed, ok) = compress_stream_level(stream, 2);
@@ -1604,9 +1667,9 @@ impl Doc {
                     p.width, p.height
                 );
                 write_obj(&mut w, &mut offsets, body.as_bytes())?;
-                if let Some(packed) = packed_opt {
+                if let Some(packed) = p.compressed_ops.as_deref().or(packed_opt.as_deref()) {
                     let hdr = format!("<< /Length {} /Filter /FlateDecode >>", packed.len());
-                    write_obj_stream(&mut w, &mut offsets, &hdr, &packed, true)?;
+                    write_obj_stream(&mut w, &mut offsets, &hdr, packed, true)?;
                 } else {
                     let stream = p.ops.as_bytes();
                     let hdr = format!("<< /Length {} >>", stream.len());
@@ -1950,5 +2013,58 @@ mod tests {
             .read_to_string(&mut inflated)
             .expect("compressed /ToUnicode must inflate cleanly");
         assert!(inflated.contains("begincmap") && inflated.contains("beginbfchar") && inflated.contains("endcmap"));
+    }
+
+    #[test]
+    fn finish_page_compresses_and_releases_ops_for_multipage_pdf() {
+        let fonts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/subset");
+        let reg = Font::load(&fonts_dir.join("NotoSansSC-Regular.subset.ttf")).unwrap();
+        let bold = Font::load(&fonts_dir.join("NotoSansSC-Bold.subset.ttf")).unwrap();
+        let mut doc = Doc::new(reg);
+        doc.set_bold_font(bold);
+        let line = "财务明细报表数据记录-2026-Q4-ABCDEFGHIJKLMNOPQRSTUVWXYZ-1234567890";
+        for p_idx in 0..20usize {
+            doc.add_page(595.0, 842.0);
+            doc.page_mut()
+                .rect_fill_alpha(36.0, 780.0, 520.0, 20.0, [220, 235, 250], 0.5);
+            doc.draw_text_auto(
+                40.0,
+                786.0,
+                10.0,
+                &format!("第 {} 页 汇总标题", p_idx + 1),
+                [0, 0, 0],
+                true,
+                false,
+                0.0,
+                1.0,
+            );
+            for r in 0..35usize {
+                doc.draw_text_auto(
+                    40.0,
+                    750.0 - (r as f32) * 16.0,
+                    9.0,
+                    line,
+                    [25, 25, 25],
+                    false,
+                    false,
+                    0.0,
+                    1.0,
+                );
+            }
+            doc.finish_page();
+        }
+        assert_eq!(doc.pages.len(), 20);
+        for (i, p) in doc.pages.iter().enumerate() {
+            assert!(
+                p.ops.is_empty() && p.is_compressed(),
+                "page {i} must compress and release its uncompressed ops buffer on finish_page()"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("finished_pages.pdf");
+        doc.write(&out).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        verify_pdf_xref_and_structure(&bytes, 20);
     }
 }

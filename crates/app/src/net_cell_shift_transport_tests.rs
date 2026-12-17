@@ -559,6 +559,7 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             peers: vec![(1, "FutureHost".into(), 1)],
             protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
             min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            style_wire_version: 0,
             delta_sync: false,
             clock: 1,
             batch_ops: true,

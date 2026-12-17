@@ -100,6 +100,9 @@ pub enum AiTimelineKind {
         item_id: u64,
         round: usize,
         text: String,
+        /// Cached Unicode scalar count maintained incrementally on delta appends so
+        /// frame rendering never rescans `text.chars().count()`.
+        char_count: usize,
         /// `true` while this reasoning item is actively streaming.
         live: bool,
     },
@@ -629,7 +632,7 @@ pub struct AiState {
     confirmation_label: Option<String>,
     pub(crate) pending_python: Option<PendingPythonConfirm>,
     pending_command_revision: Option<(u64, u64, u64)>,
-    pending_object: Option<workbook_commands::PreparedObject>,
+    pending_objects: std::collections::HashMap<usize, workbook_commands::PreparedObject>,
     structure_receipt: Option<workbook_commands::StructureReceipt>,
     pub(super) pending_canvas_room_tx: Option<u64>,
     pub(crate) pending_preview: Option<Arc<AiPendingPreview>>,
@@ -665,14 +668,6 @@ pub struct AiState {
     draft_galley_cache: Option<CachedAiDraftGalley>,
     #[cfg(test)]
     pub(crate) undo_check_evals: usize,
-    pub(super) pending_search_cache: Arc<
-        std::sync::Mutex<
-            Option<(
-                sheet_results::PreparedSearchQuery,
-                Vec<sheet_results::SheetBandSearchCache>,
-            )>,
-        >,
-    >,
     // === Codex-style decoupled ai_runtime session handles ===
     pub(super) runtime_session: Option<crate::ai_runtime::session::AgentSessionHandle>,
     pub(super) runtime_stopping: Arc<std::sync::atomic::AtomicBool>,
@@ -713,8 +708,10 @@ pub struct AiState {
     pub(crate) active_wire_api: crate::ai_runtime::protocol::WireApi,
     pub(crate) active_backend_label: String,
     pub(crate) detected_os_python: Option<Option<crate::ai_runtime::os_python::DetectedPythonRuntime>>,
+    os_python_probe: turn::OsPythonProbeState,
     pub(crate) available_rollouts: Vec<std::path::PathBuf>,
     pub(crate) rollouts_scanned_doc: Option<(u64, Option<std::path::PathBuf>)>,
+    pending_rollout_resume: Option<turn::PendingRolloutResume>,
     pub(crate) last_compaction_notice: Option<String>,
 }
 
@@ -773,6 +770,7 @@ fn demo_ai_messages() -> Vec<AiMessage> {
                             item_id: 1,
                             round: 1,
                             text: "Inspected workbook structure and Sheet1!A1:E12; confirmed Revenue in column C and COGS in column D.\nApplied =IF(C2=0,0,(C2-D2)/C2) for safe margin calculation, =SUM(C2:C4) for totals, and red alert fill for margins < 25%.".into(),
+                            char_count: "Inspected workbook structure and Sheet1!A1:E12; confirmed Revenue in column C and COGS in column D.\nApplied =IF(C2=0,0,(C2-D2)/C2) for safe margin calculation, =SUM(C2:C4) for totals, and red alert fill for margins < 25%.".chars().count(),
                             live: false,
                         },
                         false,
@@ -879,6 +877,7 @@ fn demo_ai_messages() -> Vec<AiMessage> {
                         item_id: 1,
                         round: 1,
                         text: "先读取工作簿结构与 Sheet1!A1:E12，确认营收在 C 列、成本在 D 列。\n毛利率采用 =IF(C2=0,0,(C2-D2)/C2) 避免除零错误，再用 =SUM(C2:C4) 汇总并标红毛利率低于 25% 的西北区。".into(),
+                        char_count: "先读取工作簿结构与 Sheet1!A1:E12，确认营收在 C 列、成本在 D 列。\n毛利率采用 =IF(C2=0,0,(C2-D2)/C2) 避免除零错误，再用 =SUM(C2:C4) 汇总并标红毛利率低于 25% 的西北区。".chars().count(),
                         live: false,
                     },
                     false,
@@ -965,7 +964,7 @@ impl Default for AiState {
             confirmation_label: None,
             pending_python: None,
             pending_command_revision: None,
-            pending_object: None,
+            pending_objects: std::collections::HashMap::new(),
             structure_receipt: None,
             pending_canvas_room_tx: None,
             pending_preview: None,
@@ -993,7 +992,6 @@ impl Default for AiState {
             draft_galley_cache: None,
             #[cfg(test)]
             undo_check_evals: 0,
-            pending_search_cache: Arc::new(std::sync::Mutex::new(None)),
             runtime_session: None,
             runtime_stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             runtime_wake_ctx: Arc::new(std::sync::Mutex::new(None)),
@@ -1026,8 +1024,10 @@ impl Default for AiState {
             active_wire_api: crate::ai_runtime::protocol::WireApi::Auto,
             active_backend_label: "Monty".to_owned(),
             detected_os_python: None,
+            os_python_probe: turn::OsPythonProbeState::default(),
             available_rollouts: Vec::new(),
             rollouts_scanned_doc: None,
+            pending_rollout_resume: None,
             last_compaction_notice: None,
         }
     }
@@ -1120,15 +1120,31 @@ impl AiState {
         })
     }
 
-    pub(crate) fn add_sandbox_mount(&mut self, doc_uid: u64, path: std::path::PathBuf) {
+    pub(super) fn add_sandbox_mount_no_scan(
+        &mut self,
+        doc_uid: u64,
+        path: std::path::PathBuf,
+    ) -> usize {
         self.sync_sandbox_mounts_for_doc(doc_uid);
         let meta = probe_mount_meta(&path);
         self.sandbox_mount_meta.insert(path.clone(), meta);
-        if self.find_sandbox_mount_idx(&path).is_none() {
+        let idx = if let Some(existing) = self.find_sandbox_mount_idx(&path) {
+            existing
+        } else {
             self.sandbox_mounts.push(path);
-        }
+            self.sandbox_mounts.len() - 1
+        };
         self.sandbox_mounts_doc_uid = Some(doc_uid);
+        idx
+    }
+
+    pub(super) fn refresh_mount_hint_stats(&mut self) {
         self.mount_hint_stats = scan_mount_hint_stats(&self.sandbox_mounts);
+    }
+
+    pub(crate) fn add_sandbox_mount(&mut self, doc_uid: u64, path: std::path::PathBuf) {
+        self.add_sandbox_mount_no_scan(doc_uid, path);
+        self.refresh_mount_hint_stats();
     }
 
     pub(crate) fn mount_dropped_sandbox_dirs(
@@ -1137,14 +1153,17 @@ impl AiState {
         paths: impl IntoIterator<Item = std::path::PathBuf>,
     ) -> Vec<String> {
         let mut virtual_paths = Vec::new();
+        let mut mounted_any = false;
         for path in paths {
-            self.add_sandbox_mount(doc_uid, path.clone());
-            if let Some(idx) = self.find_sandbox_mount_idx(&path) {
-                let vp = self.sandbox_virtual_path_for(idx);
-                if !virtual_paths.contains(&vp) {
-                    virtual_paths.push(vp);
-                }
+            let idx = self.add_sandbox_mount_no_scan(doc_uid, path);
+            mounted_any = true;
+            let vp = self.sandbox_virtual_path_for(idx);
+            if !virtual_paths.contains(&vp) {
+                virtual_paths.push(vp);
             }
+        }
+        if mounted_any {
+            self.refresh_mount_hint_stats();
         }
         virtual_paths
     }
@@ -1279,6 +1298,7 @@ impl AiState {
         self.token_usage = crate::ai_runtime::protocol::TokenUsage::default();
         self.last_compaction_notice = None;
         self.rollouts_scanned_doc = None;
+        self.pending_rollout_resume = None;
         self.messages.clear();
         self.pending_python_exports.clear();
         self.runtime_python_snapshot = None;
@@ -1288,7 +1308,7 @@ impl AiState {
         self.pending_preview = None;
         self.pending_preview_index = 0;
         self.pending_command_revision = None;
-        self.pending_object = None;
+        self.pending_objects.clear();
         self.structure_receipt = None;
         self.pending_canvas_room_tx = None;
         self.status_hint.clear();
@@ -1714,24 +1734,9 @@ impl SheetApp {
             }
             "inspect_sheet" | "search_cells" | "eval_preview" => {
                 let tc = tc.clone();
-                let search_cache = (tc.name == "search_cells").then(|| {
-                    let slot = self.ai.pending_search_cache.clone();
-                    if let Ok(mut g) = slot.lock() {
-                        *g = None;
-                    }
-                    slot
-                });
                 self.with_calculated_ai_view(ctx, Box::new(move |view| match tc.name.as_str() {
                     "inspect_sheet" => view.tool_inspect_sheet(&tc.arguments),
-                    "search_cells" => {
-                        let (out, built) = view.tool_search_cells_cached(&tc.arguments);
-                        if let Some(ref slot) = search_cache
-                            && let Ok(mut g) = slot.lock()
-                        {
-                            *g = built;
-                        }
-                        out
-                    }
+                    "search_cells" => view.tool_search_cells(&tc.arguments),
                     _ => view.tool_eval_preview(&tc.arguments),
                 }))
             }
@@ -3123,11 +3128,13 @@ impl SheetApp {
         }
         let pal = crate::theme::palette();
 
-        // 仅在流式生成进行中（且非静态截图模式）驱动动画重绘，空闲零 CPU 占用
-        if self.ai.busy && !crate::debug_flags::shot() {
+        // 仅在流式生成进行中（且未停留在审批确认卡片、非静态截图模式）驱动动画重绘，空闲/等待审批零 CPU 占用
+        let animate_busy =
+            self.ai.busy && self.ai.pending_approval.is_none() && !crate::debug_flags::shot();
+        if animate_busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
-        let anim_t = if self.ai.busy && !crate::debug_flags::shot() {
+        let anim_t = if animate_busy {
             ctx.input(|i| i.time)
         } else {
             0.0_f64
@@ -3222,7 +3229,12 @@ impl SheetApp {
                                 self.ai.settings_error = None;
                                 self.ai.advanced_settings_open = false;
                                 self.ai.confirm_new_chat = false;
-                                self.ai.detected_os_python = None;
+                                if self.ai.draft_cfg.code_backend
+                                    == crate::ai_runtime::traits::SandboxBackendKind::OsPython
+                                {
+                                    let p = self.ai.draft_cfg.python_exe_path.clone();
+                                    self.schedule_os_python_probe(&p, 0);
+                                }
                             } else {
                                 self.ai.draft_mode_explicitly_set = false;
                                 if self.ai.pending_turbo_confirm
@@ -3959,7 +3971,12 @@ impl SheetApp {
                                                         if kind
                                                             == crate::ai_runtime::traits::SandboxBackendKind::OsPython
                                                         {
-                                                            self.ai.detected_os_python = None;
+                                                            let p = self
+                                                                .ai
+                                                                .draft_cfg
+                                                                .python_exe_path
+                                                                .clone();
+                                                            self.schedule_os_python_probe(&p, 0);
                                                         }
                                                     }
                                                 }
@@ -3967,16 +3984,29 @@ impl SheetApp {
                                             if self.ai.draft_cfg.code_backend
                                                 == crate::ai_runtime::traits::SandboxBackendKind::OsPython
                                             {
-                                                let detected = self.probe_os_python_cached();
-                                                let (det_txt, det_col) = match &detected {
-                                                    Some(rt) => (
+                                                let draft_py_path =
+                                                    self.ai.draft_cfg.python_exe_path.clone();
+                                                let status = self.poll_os_python_probe(
+                                                    &draft_py_path,
+                                                    ui.ctx(),
+                                                );
+                                                let (det_txt, det_col) = match status {
+                                                    turn::OsPythonProbeStatus::Detecting => (
+                                                        crate::i18n::pick(
+                                                            "正在检测本机 Python 运行时…",
+                                                            "Detecting local Python runtime...",
+                                                        )
+                                                        .to_owned(),
+                                                        pal.text_weak,
+                                                    ),
+                                                    turn::OsPythonProbeStatus::Ready(Some(rt)) => (
                                                         format!(
                                                             "已检测到 Python {}（{}）",
                                                             rt.version, rt.source
                                                         ),
                                                         pal.brand_ink(),
                                                     ),
-                                                    None => (
+                                                    turn::OsPythonProbeStatus::Ready(None) => (
                                                         "未检测到本机 Python 3.8+ 运行时".to_owned(),
                                                         pal.warn_fg,
                                                     ),
@@ -4000,7 +4030,9 @@ impl SheetApp {
                                                 )
                                                 .changed()
                                                 {
-                                                    self.ai.detected_os_python = None;
+                                                    let p =
+                                                        self.ai.draft_cfg.python_exe_path.clone();
+                                                    self.schedule_os_python_probe(&p, 350);
                                                 }
                                                 ui.checkbox(
                                                     &mut self.ai.draft_cfg.fallback_to_monty,
@@ -4168,7 +4200,16 @@ impl SheetApp {
                                                     if runtime_changed {
                                                         self.reset_ai_runtime_session();
                                                     }
-                                                    self.ai.detected_os_python = None;
+                                                    if self
+                                                        .ai
+                                                        .os_python_probe
+                                                        .cached_path
+                                                        .as_deref()
+                                                        != Some(next.python_exe_path.trim())
+                                                    {
+                                                        self.ai.detected_os_python = None;
+                                                        self.ai.os_python_probe.cached_path = None;
+                                                    }
                                                     self.ai.update_retry_tool_protocol(&next);
                                                     let mode_to_persist = if next.execution_mode
                                                         == AiExecutionMode::Turbo
@@ -7123,7 +7164,7 @@ impl SheetApp {
             self.compact_ai_session();
         }
         if let Some(path) = resume_rollout_path
-            && let Err(err) = self.resume_ai_rollout(&path)
+            && let Err(err) = self.start_resume_ai_rollout(path, ctx)
         {
             self.ai.status_hint = err;
         }
@@ -8278,6 +8319,7 @@ fn draw_ai_timeline_list(
                 item_id,
                 round,
                 text,
+                char_count,
                 live,
             } => {
                 let border_col = if *live {
@@ -8324,7 +8366,7 @@ fn draw_ai_timeline_list(
                                 pal.text_weak,
                             );
                         }
-                        let char_count = text.chars().count();
+                        let char_count = *char_count;
                         let lbl = if crate::i18n::is_en() {
                             if *live {
                                 if char_count > 0 {
@@ -11653,6 +11695,7 @@ mod grouped_undo_tests {
                     item_id: 101,
                     round: 1,
                     text: "先检查营收表结构与成本列".into(),
+                    char_count: "先检查营收表结构与成本列".chars().count(),
                     live: true,
                 },
                 true,
@@ -11719,6 +11762,7 @@ mod grouped_undo_tests {
                         item_id: 201,
                         round: 1,
                         text: "第一轮分析数据区域".into(),
+                        char_count: "第一轮分析数据区域".chars().count(),
                         live: false,
                     },
                     false,
@@ -11916,6 +11960,7 @@ mod grouped_undo_tests {
                         item_id: 1,
                         round: 1,
                         text: "自动折叠思考".into(),
+                        char_count: "自动折叠思考".chars().count(),
                         live: true,
                     },
                     true,
@@ -11925,6 +11970,7 @@ mod grouped_undo_tests {
                         item_id: 2,
                         round: 2,
                         text: "用户手动展开保留".into(),
+                        char_count: "用户手动展开保留".chars().count(),
                         live: true,
                     },
                     expanded: true,

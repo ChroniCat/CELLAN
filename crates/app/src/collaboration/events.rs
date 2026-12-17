@@ -317,7 +317,8 @@ impl net::Net {
             let cost = match &event {
                 net::NetEvent::Ops(ops) => ops.len(),
                 net::NetEvent::Styles { items, .. } | net::NetEvent::ConfirmedStyles(items) => items.len(),
-                net::NetEvent::StylePalette { items, .. } => items.len(),
+                net::NetEvent::StylePalette { items, .. }
+                | net::NetEvent::ConfirmedStylePalette { items, .. } => items.len(),
                 _ => 1,
             };
             let cursor = matches!(&event, net::NetEvent::Cursor(_));
@@ -932,24 +933,43 @@ impl SheetApp {
 
     /// Refresh lightweight O(sheets) overlay fingerprints on the active and parked hosting
     /// tabs so local host metadata/style/chart/CF/merge/pivot/spill changes immediately
-    /// invalidate cached `PreparedOverlayIntro` while plain cell edits do not.
+    /// invalidate cached `PreparedOverlayIntro` while idle frames do zero workbook hashing.
     pub(crate) fn sync_host_overlay_fingerprints(&mut self) {
         if let Some(net) = self.net.as_ref()
             && net.hosting
         {
-            net.sync_app_overlay_state(&self.wb, self.doc.calc.manual_calc);
+            net.sync_app_overlay_state_stamped(
+                &self.wb,
+                self.doc_gen,
+                self.workspace.wb_epoch,
+                self.doc.calc.manual_calc,
+            );
+            if !self.wb.dirty && self.tasks.saving.is_none() {
+                let clock = self.doc.collab.peer.as_ref().map_or(u64::MAX, |p| p.clock);
+                net.compact_host_shadow_grids_after_save(&self.wb, clock);
+            }
         }
         for tab in &self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab
                 && let Some(net) = doc.core.net.as_ref()
                 && net.hosting
             {
-                net.sync_app_overlay_state(&doc.core.wb, doc.state.calc.manual_calc);
+                net.sync_app_overlay_state_stamped(
+                    &doc.core.wb,
+                    doc.core.doc_gen,
+                    0,
+                    doc.state.calc.manual_calc,
+                );
+                if !doc.core.wb.dirty && doc.core.tasks.saving.is_none() {
+                    let clock = doc.state.collab.peer.as_ref().map_or(u64::MAX, |p| p.clock);
+                    net.compact_host_shadow_grids_after_save(&doc.core.wb, clock);
+                }
             }
         }
     }
 
     fn poll_net_frame_until(&mut self, ctx: &egui::Context, deadline: std::time::Instant) {
+        self.poll_pending_join_probe();
         let mut parked = 0;
         for tab in &mut self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab
@@ -1126,6 +1146,7 @@ impl SheetApp {
 
     pub(crate) fn poll_net(&mut self) {
         use net::NetEvent;
+        self.poll_pending_join_probe();
         let dispatch = self.doc.collab.pending_dispatch.take();
         let budget = dispatch.as_ref();
         // Standalone headless `poll_net()` callers do not go through `eframe::App::update`;
@@ -1134,7 +1155,16 @@ impl SheetApp {
             && let Some(net) = self.net.as_ref()
             && net.hosting
         {
-            net.sync_app_overlay_state(&self.wb, self.doc.calc.manual_calc);
+            net.sync_app_overlay_state_stamped(
+                &self.wb,
+                self.doc_gen,
+                self.workspace.wb_epoch,
+                self.doc.calc.manual_calc,
+            );
+            if !self.wb.dirty && self.tasks.saving.is_none() {
+                let clock = self.doc.collab.peer.as_ref().map_or(u64::MAX, |p| p.clock);
+                net.compact_host_shadow_grids_after_save(&self.wb, clock);
+            }
         }
         let mut raw_events = std::mem::take(&mut self.doc.collab.pending_bg_net_events);
         // UI and parked-tab callers pass a complete, pre-fetched batch. Direct
@@ -1465,9 +1495,16 @@ impl SheetApp {
                             &*patch,
                             sheetcore::tx::RoomTxPatch::SheetTab(st) if st.changes_sheet_topology()
                         );
+                        let may_add_media = matches!(
+                            &*patch,
+                            sheetcore::tx::RoomTxPatch::CanvasObjects(_)
+                                | sheetcore::tx::RoomTxPatch::ConditionalPaste(_)
+                                | sheetcore::tx::RoomTxPatch::SheetTab(_)
+                                | sheetcore::tx::RoomTxPatch::Table(_)
+                        );
                         if self.commit_room_tx(site, id, phase, patch, seq, old_seq, pre_clock, first_ts) {
                             if let Some(net) = &self.net {
-                                if net.hosting {
+                                if net.hosting && may_add_media {
                                     net.register_host_in_memory_media(&self.wb);
                                 }
                                 if needs_ack {
@@ -1508,8 +1545,16 @@ impl SheetApp {
                 net::NetEvent::ConfirmedStyles(items) => {
                     self.confirm_own_styles(items.iter().map(|(sh,r,c,s)| (*sh,*r,*c,s)));
                 }
+                net::NetEvent::ConfirmedStylePalette { sheet, palette, items } => {
+                    self.confirm_own_styles(items.iter().filter_map(|&(r, c, idx)| {
+                        palette.get(idx as usize).map(|st| (sheet, r, c, st))
+                    }));
+                }
                 net::NetEvent::CommittedSortStyles(batch) => {
-                    self.confirm_own_styles(batch.styles.iter().map(|(r,c,s)| (batch.plan.sheet,*r,*c,s)));
+                    let palette = batch.styles.palette();
+                    self.confirm_own_styles(batch.styles.entries().iter().filter_map(|&(r, c, idx)| {
+                        palette.get(idx as usize).map(|st| (batch.plan.sheet, r, c, st.as_ref()))
+                    }));
                 }
                 crate::net::NetEvent::LockOk { site, name, sheet, row, col } => {
                     let my_site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
@@ -1884,12 +1929,28 @@ impl SheetApp {
                         );
                     }
                 }
-                crate::net::NetEvent::AxisStyles {
-                    site,
-                    sheet,
-                    patch,
-                    snapshot,
-                } => {
+                axis_ev @ (crate::net::NetEvent::AxisStyles { .. }
+                | crate::net::NetEvent::AxisStyleSpans { .. }) => {
+                    let (site, sheet, snapshot, legacy_opt, span_opt) = match axis_ev {
+                        crate::net::NetEvent::AxisStyles {
+                            site,
+                            sheet,
+                            patch,
+                            snapshot,
+                        } => (site, sheet, snapshot, Some(patch), None),
+                        crate::net::NetEvent::AxisStyleSpans {
+                            site,
+                            sheet,
+                            patch,
+                            snapshot,
+                        } => {
+                            if !patch.is_within_limits() {
+                                continue;
+                            }
+                            (site, sheet, snapshot, None, Some(patch))
+                        }
+                        _ => unreachable!(),
+                    };
                     if sheet < self.wb.sheets.len() {
                         let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
                         let shared_cells_only = !hosting
@@ -1916,6 +1977,139 @@ impl SheetApp {
                         let allow_cols = prot
                             .as_ref()
                             .is_none_or(|p| p.can(sheetcore::protection::ProtOp::FormatColumns));
+                        let mut applied = 0usize;
+                        let patch = if let Some(span_patch) = span_opt {
+                            if prot.is_none() {
+                                let pal_ids: Vec<u16> = span_patch
+                                    .palette
+                                    .iter()
+                                    .map(|st| self.wb.styles.intern(st.clone()))
+                                    .collect();
+                                let build_ranges =
+                                    |spans: &[(u32, u32, Option<u16>)]| -> (Vec<(u32, u32, u16)>, usize) {
+                                        let mut out = Vec::with_capacity(spans.len());
+                                        let mut count = 0usize;
+                                        for &(lo, hi, idx) in spans {
+                                            if lo > hi {
+                                                continue;
+                                            }
+                                            let sid = match idx {
+                                                None => 0,
+                                                Some(i) => match pal_ids.get(i as usize) {
+                                                    Some(&id) => id,
+                                                    None => continue,
+                                                },
+                                            };
+                                            out.push((lo, hi, sid));
+                                            count = count.saturating_add((hi - lo) as usize + 1);
+                                        }
+                                        (out, count)
+                                    };
+                                let (row_ranges, row_count) = build_ranges(&span_patch.rows);
+                                let (col_ranges, col_count) = build_ranges(&span_patch.cols);
+                                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                                    let prev_loading = sh.loading;
+                                    if snapshot {
+                                        sh.loading = true;
+                                    }
+                                    if !row_ranges.is_empty() {
+                                        if row_ranges.windows(2).all(|w| w[0].1 < w[1].0) {
+                                            sh.set_row_styles_ranges(row_ranges);
+                                        } else {
+                                            for r in row_ranges {
+                                                sh.set_row_styles_ranges(std::iter::once(r));
+                                            }
+                                        }
+                                        applied = applied.saturating_add(row_count);
+                                    }
+                                    if !col_ranges.is_empty() {
+                                        if col_ranges.windows(2).all(|w| w[0].1 < w[1].0) {
+                                            sh.set_col_styles_ranges(col_ranges);
+                                        } else {
+                                            for c in col_ranges {
+                                                sh.set_col_styles_ranges(std::iter::once(c));
+                                            }
+                                        }
+                                        applied = applied.saturating_add(col_count);
+                                    }
+                                    if snapshot {
+                                        sh.loading = prev_loading;
+                                    }
+                                }
+                                sheetcore::sync::AxisStylePatch::default()
+                            } else if span_patch.total_indices() > 2_048 {
+                                let mut rev_pal: Vec<sheetcore::style::CellStyle> = Vec::new();
+                                let mut rev_map: std::collections::HashMap<u16, u16> =
+                                    std::collections::HashMap::new();
+                                let mut intern_auth = |sid: u16| -> Option<u16> {
+                                    if sid == 0 {
+                                        return None;
+                                    }
+                                    if let Some(&idx) = rev_map.get(&sid) {
+                                        return Some(idx);
+                                    }
+                                    let idx = u16::try_from(rev_pal.len()).ok()?;
+                                    rev_pal.push(self.wb.styles.get(sid).clone());
+                                    rev_map.insert(sid, idx);
+                                    Some(idx)
+                                };
+                                let sh = self.wb.sheet(sheet);
+                                let mut collect_rev = |req: &[(u32, u32, Option<u16>)],
+                                                       existing: &[sheetcore::layout::StyleSpan]|
+                                 -> Vec<(u32, u32, Option<u16>)> {
+                                    let mut out = Vec::new();
+                                    for &(lo, hi, _) in req {
+                                        let mut cur = lo;
+                                        for span in existing {
+                                            let (slo, shi, sid) =
+                                                (span.start, span.end, span.style_id);
+                                            if shi < lo {
+                                                continue;
+                                            }
+                                            if slo > hi {
+                                                break;
+                                            }
+                                            if slo > cur {
+                                                out.push((cur, slo - 1, None));
+                                            }
+                                            let seg_lo = cur.max(slo);
+                                            let seg_hi = hi.min(shi);
+                                            out.push((seg_lo, seg_hi, intern_auth(sid)));
+                                            if seg_hi == u32::MAX {
+                                                cur = u32::MAX;
+                                                break;
+                                            }
+                                            cur = seg_hi + 1;
+                                        }
+                                        if cur <= hi {
+                                            out.push((cur, hi, None));
+                                        }
+                                    }
+                                    out
+                                };
+                                let rev_rows = collect_rev(&span_patch.rows, sh.row_styles.spans());
+                                let rev_cols = collect_rev(&span_patch.cols, sh.col_styles.spans());
+                                let rev_span = sheetcore::sync::AxisStyleSpanPatch {
+                                    palette: rev_pal,
+                                    rows: rev_rows,
+                                    cols: rev_cols,
+                                };
+                                if let Some(net) = &self.net {
+                                    net.reject_protected_axis_spans(sheet, rev_span, site);
+                                }
+                                self.status = protected_axis::LIMIT_MESSAGE.into();
+                                continue;
+                            } else {
+                                let mut first = sheetcore::sync::AxisStylePatch::default();
+                                span_patch.for_each_legacy_chunk(2_048, |ch| {
+                                    first = ch;
+                                    false
+                                });
+                                first
+                            }
+                        } else {
+                            legacy_opt.unwrap_or_default()
+                        };
                         let mut revert_patch = sheetcore::sync::AxisStylePatch::default();
                         let mut intersections = protected_axis::ProtectedRowIntersections::default();
                         if prot.is_some() && allow_rows && !patch.rows.is_empty() {
@@ -1941,7 +2135,6 @@ impl SheetApp {
                                 continue;
                             }
                         }
-                        let mut applied = 0usize;
                         for (r, st_opt) in patch.rows {
                             if !allow_rows {
                                 let cur = self.wb.sheets[sheet].row_styles.get(&r).copied().unwrap_or(0);
@@ -3777,6 +3970,25 @@ impl SheetApp {
                             n.remember_saved_inputs(&self.wb);
                         }
                     }
+                    // M9: Rebase/compact guest `Peer::cells` overlay into an immutable `BaselineBook`
+                    // once the workbook is clean and outbox is drained so long-running sessions bound RAM.
+                    const PEER_OVERLAY_COMPACT_THRESHOLD: usize = 16_384;
+                    if !self.wb.dirty
+                        && self.doc.collab.outbox.is_empty()
+                        && let Some(peer) = self.doc.collab.peer.as_mut()
+                        && peer.cells.overlay_len() >= PEER_OVERLAY_COMPACT_THRESHOLD
+                    {
+                        let cutoff = clock.max(acked_op_ts).max(1);
+                        let base = sheetcore::sync::BaselineBook::from_workbook_at(
+                            peer.site,
+                            &self.wb,
+                            cutoff,
+                        );
+                        let evicted = peer.cells.compact_overlay_into_baseline(base, cutoff);
+                        if evicted > 0 {
+                            crate::recalc_sched::collect_current_thread_heap();
+                        }
+                    }
                 }
                 net::NetEvent::PeerAuditIdentity { site, author } => {
                     self.doc.audit.audit_state.peer_identities.insert(site, author);
@@ -3941,7 +4153,7 @@ impl SheetApp {
                     && !hydrated_pic_digests.contains_key(&pic.part)
                 {
                     hydrated_pic_digests
-                        .insert(pic.part.clone(), sheetcore::pic::MediaDigest::of_bytes(data));
+                        .insert(pic.part.clone(), sheetcore::pic::MediaDigest::of_arc(data));
                 }
             }
         }
@@ -3974,7 +4186,7 @@ impl SheetApp {
         if let Some(metas) = overlay.cell_image_metas() {
             for meta in metas {
                 let already_present = self.wb.cell_images.get(&meta.id).is_some_and(|img| {
-                    let d = sheetcore::pic::MediaDigest::of_bytes(&img.data);
+                    let d = img.media_digest();
                     d.sha256 == meta.sha256 && d.byte_len == meta.byte_len
                 });
                 ci_refs.push(crate::collab_media::PendingCellImageMeta {

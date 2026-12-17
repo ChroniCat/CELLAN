@@ -832,61 +832,96 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                     );
                 });
             } else {
+                #[derive(Clone, Copy)]
                 enum ProofRow {
                     Header(sheetcore::proof::ProofKind, usize),
                     Item(usize),
                 }
+                #[derive(Clone)]
+                struct ProofViewCache {
+                    key: (usize, bool, u64),
+                    rows: std::sync::Arc<Vec<ProofRow>>,
+                }
                 let group_mode = ctx.prefs.proof_group;
-                let mut order_idx: Vec<usize> = (0..ctx.review.proof_list.len()).collect();
-                if group_mode {
-                    let order = |k: sheetcore::proof::ProofKind| -> u8 {
-                        use sheetcore::proof::ProofKind::*;
-                        match k {
-                            EdgeSpace => 0,
-                            DoubleSpace => 1,
-                            FullWidth => 2,
-                            RepeatPunct => 3,
-                            HalfPunct => 4,
-                        }
-                    };
-                    order_idx.sort_by_key(|&idx| {
-                        let i = &ctx.review.proof_list[idx];
-                        (order(i.kind), i.row, i.col)
-                    });
-                }
-                let mut rows_view: Vec<ProofRow> =
-                    Vec::with_capacity(order_idx.len() + if group_mode { 5 } else { 0 });
-                if group_mode {
-                    let mut counts = [0usize; 5];
-                    for it in &ctx.review.proof_list {
-                        let k = match it.kind {
-                            sheetcore::proof::ProofKind::EdgeSpace => 0,
-                            sheetcore::proof::ProofKind::DoubleSpace => 1,
-                            sheetcore::proof::ProofKind::FullWidth => 2,
-                            sheetcore::proof::ProofKind::RepeatPunct => 3,
-                            sheetcore::proof::ProofKind::HalfPunct => 4,
-                        };
-                        counts[k] += 1;
+                let list_fp = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    ctx.review.proof_list.len().hash(&mut h);
+                    (ctx.review.proof_list.as_ptr() as usize).hash(&mut h);
+                    if let Some(first) = ctx.review.proof_list.first() {
+                        (first.row, first.col, first.kind as u8).hash(&mut h);
                     }
-                    let mut last_kind: Option<sheetcore::proof::ProofKind> = None;
-                    for idx in order_idx {
-                        let k = ctx.review.proof_list[idx].kind;
-                        if last_kind != Some(k) {
-                            let ki = match k {
-                                sheetcore::proof::ProofKind::EdgeSpace => 0,
-                                sheetcore::proof::ProofKind::DoubleSpace => 1,
-                                sheetcore::proof::ProofKind::FullWidth => 2,
-                                sheetcore::proof::ProofKind::RepeatPunct => 3,
-                                sheetcore::proof::ProofKind::HalfPunct => 4,
-                            };
-                            rows_view.push(ProofRow::Header(k, counts[ki]));
-                            last_kind = Some(k);
-                        }
-                        rows_view.push(ProofRow::Item(idx));
+                    if let Some(last) = ctx.review.proof_list.last() {
+                        (last.row, last.col, last.kind as u8).hash(&mut h);
                     }
+                    h.finish()
+                };
+                let cache_id = egui::Id::new("proof_window_rows_view_cache");
+                let cache_key = (ctx.review.proof_list.len(), group_mode, list_fp);
+                let rows_view: std::sync::Arc<Vec<ProofRow>> = if let Some(hit) = egui_ctx.data(|d| {
+                    d.get_temp::<ProofViewCache>(cache_id)
+                        .filter(|c| c.key == cache_key)
+                        .map(|c| c.rows)
+                }) {
+                    hit
                 } else {
-                    rows_view.extend(order_idx.into_iter().map(ProofRow::Item));
-                }
+                    let mut built: Vec<ProofRow> = Vec::with_capacity(
+                        ctx.review.proof_list.len() + if group_mode { 5 } else { 0 },
+                    );
+                    if group_mode {
+                        // O(N) 桶计数分组（proof_list 已按 (row, col) 排好序，直接分 5 桶即保持同组内 (row, col) 升序，无需 O(N log N) 排序）
+                        let kind_idx = |k: sheetcore::proof::ProofKind| -> usize {
+                            use sheetcore::proof::ProofKind::*;
+                            match k {
+                                EdgeSpace => 0,
+                                DoubleSpace => 1,
+                                FullWidth => 2,
+                                RepeatPunct => 3,
+                                HalfPunct => 4,
+                            }
+                        };
+                        let kinds = [
+                            sheetcore::proof::ProofKind::EdgeSpace,
+                            sheetcore::proof::ProofKind::DoubleSpace,
+                            sheetcore::proof::ProofKind::FullWidth,
+                            sheetcore::proof::ProofKind::RepeatPunct,
+                            sheetcore::proof::ProofKind::HalfPunct,
+                        ];
+                        let mut buckets: [Vec<usize>; 5] = Default::default();
+                        for (idx, it) in ctx.review.proof_list.iter().enumerate() {
+                            buckets[kind_idx(it.kind)].push(idx);
+                        }
+                        for (ki, mut bucket) in buckets.into_iter().enumerate() {
+                            if bucket.is_empty() {
+                                continue;
+                            }
+                            if !bucket.is_sorted_by_key(|&idx| {
+                                let i = &ctx.review.proof_list[idx];
+                                (i.row, i.col)
+                            }) {
+                                bucket.sort_by_key(|&idx| {
+                                    let i = &ctx.review.proof_list[idx];
+                                    (i.row, i.col)
+                                });
+                            }
+                            built.push(ProofRow::Header(kinds[ki], bucket.len()));
+                            built.extend(bucket.into_iter().map(ProofRow::Item));
+                        }
+                    } else {
+                        built.extend((0..ctx.review.proof_list.len()).map(ProofRow::Item));
+                    }
+                    let arc = std::sync::Arc::new(built);
+                    egui_ctx.data_mut(|d| {
+                        d.insert_temp(
+                            cache_id,
+                            ProofViewCache {
+                                key: cache_key,
+                                rows: arc.clone(),
+                            },
+                        );
+                    });
+                    arc
+                };
                 let sc_proof_rect = debug_flags::is_set("SC_PROOF_RECT");
                 let base_widgets = ui.visuals().widgets.clone();
                 ui_kit::dialog_list_frame(pal).show(ui, |ui| {
@@ -2419,127 +2454,156 @@ pub(crate) fn a11y_scan<H: ReviewSecurityHost>(host: &mut H) {
 pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    let list = {
+    let mut open = true;
+    let mut jump: Option<(usize, (u32, u32))> = None;
+    let mut rescan = false;
+    {
         let ctx = host.ctx_mut();
         if !ctx.review.a11y_open {
             return;
         }
-        ctx.review.a11y_list.clone()
-    };
-    let mut open = true;
-    let mut jump: Option<(usize, (u32, u32))> = None;
-    let mut rescan = false;
-    ui_kit::window(
-        egui_ctx,
-        tr("辅助功能检查器", "Accessibility Checker"),
-        if en { 640.0_f32 } else { 560.0_f32 },
-    )
-    .open(&mut open)
-    .resizable(true)
-    .default_size(if en { [640.0_f32, 400.0_f32] } else { [560.0_f32, 380.0_f32] })
-    .show(egui_ctx, |ui| {
-        let n = list.len();
-        let a11y_pal = theme::palette();
-        ui.spacing_mut().item_spacing.y = 8.0;
-        let (text, color) = if n == 0 {
-            (
-                tr(
-                    "一切就绪：没有发现辅助功能问题",
-                    "No accessibility issues found",
+        let list = &ctx.review.a11y_list;
+        ui_kit::window(
+            egui_ctx,
+            tr("辅助功能检查器", "Accessibility Checker"),
+            if en { 640.0_f32 } else { 560.0_f32 },
+        )
+        .open(&mut open)
+        .resizable(true)
+        .default_size(if en { [640.0_f32, 400.0_f32] } else { [560.0_f32, 380.0_f32] })
+        .show(egui_ctx, |ui| {
+            let n = list.len();
+            let a11y_pal = theme::palette();
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let (text, color) = if n == 0 {
+                (
+                    tr(
+                        "一切就绪：没有发现辅助功能问题",
+                        "No accessibility issues found",
+                    )
+                    .to_string(),
+                    a11y_pal.accent,
                 )
-                .to_string(),
-                a11y_pal.accent,
-            )
-        } else {
-            (
-                if en {
-                    format!("Found {n} issue(s) to review")
-                } else {
-                    format!("发现 {n} 项需要处理")
-                },
-                a11y_pal.err_fg,
-            )
-        };
-        ui_kit::dialog_card_frame(a11y_pal)
-            .inner_margin(egui::Margin::symmetric(10, 7))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new(text)
-                        .font(ui_kit::medium_in(egui_ctx, 12.0))
-                        .color(color),
-                );
-            });
-        let list_max_h = (ui.available_height() - 62.0).max(160.0);
-        let base_widgets = ui.visuals().widgets.clone();
-        ui_kit::dialog_list_frame(a11y_pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui_kit::style_list_scrollbar(ui);
-            egui::ScrollArea::vertical()
-                .id_salt("a11y_list_scroll")
-                .max_height(list_max_h)
-                .auto_shrink([false, false])
+            } else {
+                (
+                    if en {
+                        format!("Found {n} issue(s) to review")
+                    } else {
+                        format!("发现 {n} 项需要处理")
+                    },
+                    a11y_pal.err_fg,
+                )
+            };
+            ui_kit::dialog_card_frame(a11y_pal)
+                .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
-                    ui.visuals_mut().widgets = base_widgets;
-                    egui::Grid::new("a11y_grid")
-                        .num_columns(4)
-                        .spacing([10.0, 4.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            let hdr = |ui: &mut egui::Ui, label: &str| {
-                                ui.label(
-                                    egui::RichText::new(label)
-                                        .font(ui_kit::medium_in(egui_ctx, 11.0))
-                                        .color(a11y_pal.text_weak),
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(text)
+                            .font(ui_kit::medium_in(egui_ctx, 12.0))
+                            .color(color),
+                    );
+                });
+            let list_max_h = (ui.available_height() - 62.0).max(160.0);
+            let base_widgets = ui.visuals().widgets.clone();
+            ui_kit::dialog_list_frame(a11y_pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui_kit::style_list_scrollbar(ui);
+                let avail_w = ui.available_width();
+                let col_sheet_w = (avail_w * 0.16).clamp(64.0, 110.0);
+                let col_cell_w = 56.0_f32;
+                let col_issue_w = (avail_w * 0.36).clamp(130.0, 260.0);
+                let col_adv_w = (avail_w - col_sheet_w - col_cell_w - col_issue_w - 40.0).max(120.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let hdr = |ui: &mut egui::Ui, w: f32, label: &str| {
+                        ui.add_sized(
+                            [w, 18.0],
+                            egui::Label::new(
+                                egui::RichText::new(label)
+                                    .font(ui_kit::medium_in(egui_ctx, 11.0))
+                                    .color(a11y_pal.text_weak),
+                            )
+                            .truncate(),
+                        );
+                    };
+                    hdr(ui, col_sheet_w, tr("工作表", "Sheet"));
+                    hdr(ui, col_cell_w, tr("位置", "Cell"));
+                    hdr(ui, col_issue_w, tr("问题", "Issue"));
+                    hdr(ui, col_adv_w, tr("建议", "Recommendation"));
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("a11y_list_scroll")
+                    .max_height(list_max_h)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 22.0, n, |ui, row_range| {
+                        ui.visuals_mut().widgets = base_widgets.clone();
+                        for idx in row_range {
+                            let it = &list[idx];
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.add_sized(
+                                    [col_sheet_w, 20.0],
+                                    egui::Label::new(
+                                        egui::RichText::new(&it.sheet_name).size(11.0),
+                                    )
+                                    .truncate(),
                                 );
-                            };
-                            hdr(ui, tr("工作表", "Sheet"));
-                            hdr(ui, tr("位置", "Cell"));
-                            hdr(ui, tr("问题", "Issue"));
-                            hdr(ui, tr("建议", "Recommendation"));
-                            ui.end_row();
-                            for it in &list {
-                                ui.label(egui::RichText::new(&it.sheet_name).size(11.0));
-                                match it.at {
-                                    Some((r, c)) => {
-                                        if ui.link(cell_name(r, c)).clicked() {
-                                            jump = Some((it.sheet, (r, c)));
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(col_cell_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| match it.at {
+                                        Some((r, c)) => {
+                                            if ui.link(cell_name(r, c)).clicked() {
+                                                jump = Some((it.sheet, (r, c)));
+                                            }
                                         }
-                                    }
-                                    None => {
-                                        ui.label("—");
-                                    }
-                                }
+                                        None => {
+                                            ui.label("—");
+                                        }
+                                    },
+                                );
                                 let issue_txt = if en {
                                     format!("{}: {}", a11y_kind_label(it.kind), a11y_issue_detail_en(it))
                                 } else {
                                     format!("{}：{}", it.kind.label(), it.detail)
                                 };
-                                ui.label(egui::RichText::new(issue_txt).size(11.0));
-                                ui.label(
-                                    egui::RichText::new(a11y_kind_advice(it.kind))
-                                        .size(11.0)
-                                        .color(a11y_pal.text_weak),
+                                ui.add_sized(
+                                    [col_issue_w, 20.0],
+                                    egui::Label::new(
+                                        egui::RichText::new(issue_txt).size(11.0),
+                                    )
+                                    .truncate(),
                                 );
-                                ui.end_row();
-                            }
-                        });
-                });
+                                ui.add_sized(
+                                    [col_adv_w, 20.0],
+                                    egui::Label::new(
+                                        egui::RichText::new(a11y_kind_advice(it.kind))
+                                            .size(11.0)
+                                            .color(a11y_pal.text_weak),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        }
+                    });
+            });
+            ui_kit::footer_split(
+                ui,
+                |ui| {
+                    if ui_kit::secondary_button(ui, tr("重新检查", "Recheck")).clicked() {
+                        rescan = true;
+                    }
+                },
+                |ui| {
+                    if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
+                        open = false;
+                    }
+                },
+            );
         });
-        ui_kit::footer_split(
-            ui,
-            |ui| {
-                if ui_kit::secondary_button(ui, tr("重新检查", "Recheck")).clicked() {
-                    rescan = true;
-                }
-            },
-            |ui| {
-                if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
-                    open = false;
-                }
-            },
-        );
-    });
+    }
     if rescan {
         a11y_scan(host);
     }

@@ -1406,10 +1406,9 @@ impl OverlayStyles {
         }
         let mut edits = crate::CellJournal::default();
         if let Some(prior) = saved {
+            edits = sheet.style_edits.clone();
+            edits.subtract(&prior.style_edits);
             sheet.styles.diff_into_journal(&prior.styles, &mut edits);
-            for key in sheet.style_edits.iter().filter(|k| !prior.style_edits.contains(k)) {
-                edits.insert(key);
-            }
         } else {
             // Without the original style map a missing entry may be a deletion.
             let count: u64 = self.runs.iter().map(|&(_, lo, hi, _)| u64::from(hi - lo) + 1).sum();
@@ -1419,6 +1418,116 @@ impl OverlayStyles {
             for (key, _) in sheet.styles.iter() {
                 edits.insert(key);
             }
+        }
+        if !edits.rects().is_empty() {
+            let mut local_cols = HashMap::<u32, Vec<(u32, u32, u16)>>::new();
+            sheet.styles.visit_rect_style_runs(
+                (0, 0, crate::sync::MAX_ROWS - 1, crate::sync::MAX_COLS - 1),
+                |c, r1, r2, sid| {
+                    local_cols.entry(c).or_default().push((r1, r2, sid));
+                    std::ops::ControlFlow::Continue(())
+                },
+            );
+            let mut remote_cols = HashMap::<u32, Vec<(u32, u32, u16)>>::new();
+            for &(c, lo, hi, idx) in &self.runs {
+                remote_cols.entry(c).or_default().push((lo, hi, idx));
+            }
+            let intersects_edits = |col: u32, lo: u32, hi: u32| -> bool {
+                if edits
+                    .rects()
+                    .iter()
+                    .any(|&(r1, c1, r2, c2)| col >= c1 && col <= c2 && r1 <= hi && r2 >= lo)
+                {
+                    return true;
+                }
+                if !edits.page_masks().is_empty() {
+                    let p_lo = lo / crate::store::PAGE_ROWS;
+                    let p_hi = hi / crate::store::PAGE_ROWS;
+                    for p in p_lo..=p_hi {
+                        if let Some(bits) = edits.page_masks().get(&(p, col)) {
+                            let base = p * crate::store::PAGE_ROWS;
+                            let rel_lo = lo.max(base) - base;
+                            let rel_hi = hi.min(base + crate::store::PAGE_ROWS - 1) - base;
+                            for (w, &word) in bits.iter().enumerate() {
+                                if word == 0 {
+                                    continue;
+                                }
+                                let w_lo = (w * 64) as u32;
+                                let w_hi = w_lo + 63;
+                                if rel_lo <= w_hi && rel_hi >= w_lo {
+                                    let a = rel_lo.max(w_lo) - w_lo;
+                                    let b = rel_hi.min(w_hi) - w_lo;
+                                    let mask = (!0u64 >> (63 - (b - a))) << a;
+                                    if (word & mask) != 0 {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            };
+            let check_col = |col: u32, l: &[(u32, u32, u16)], r: &[(u32, u32, u16)]| -> bool {
+                let mut li = 0usize;
+                let mut ri = 0usize;
+                let mut cur = 0u32;
+                while li < l.len() || ri < r.len() {
+                    while li < l.len() && l[li].1 < cur {
+                        li += 1;
+                    }
+                    while ri < r.len() && r[ri].1 < cur {
+                        ri += 1;
+                    }
+                    let l_cur = l.get(li).copied();
+                    let r_cur = r.get(ri).copied();
+                    let next_start = match (l_cur, r_cur) {
+                        (Some(a), Some(b)) => a.0.min(b.0),
+                        (Some(a), None) => a.0,
+                        (None, Some(b)) => b.0,
+                        (None, None) => break,
+                    };
+                    let seg_lo = cur.max(next_start);
+                    let l_active = l_cur.filter(|a| a.0 <= seg_lo);
+                    let r_active = r_cur.filter(|b| b.0 <= seg_lo);
+                    let mut seg_hi = u32::MAX;
+                    if let Some(a) = l_active {
+                        seg_hi = seg_hi.min(a.1);
+                    } else if let Some(a) = l_cur {
+                        seg_hi = seg_hi.min(a.0 - 1);
+                    }
+                    if let Some(b) = r_active {
+                        seg_hi = seg_hi.min(b.1);
+                    } else if let Some(b) = r_cur {
+                        seg_hi = seg_hi.min(b.0 - 1);
+                    }
+                    let matches = match (l_active, r_active) {
+                        (Some(a), Some(b)) => same_style(a.2, b.2),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !matches && intersects_edits(col, seg_lo, seg_hi) {
+                        return false;
+                    }
+                    match seg_hi.checked_add(1) {
+                        Some(nxt) => cur = nxt,
+                        None => break,
+                    }
+                }
+                true
+            };
+            for (&col, l_runs) in &local_cols {
+                let r_runs = remote_cols.get(&col).map(Vec::as_slice).unwrap_or(&[]);
+                if !check_col(col, l_runs, r_runs) {
+                    return false;
+                }
+            }
+            for (&col, r_runs) in &remote_cols {
+                if !local_cols.contains_key(&col) && !check_col(col, &[], r_runs) {
+                    return false;
+                }
+            }
+            return true;
         }
         // The overlay replaces the preliminary style frames. Index only changed
         // columns, keeping uniform full-column formats as runs.
@@ -1783,7 +1892,23 @@ impl CellShiftOverlay {
                     .copied().all(same_input)
                     // A cell created and then deleted can be blank in both the
                     // saved baseline and the live book while a lagging peer still has it.
-                    && sheet.cleared.iter().filter(|k| !before.cleared.contains(k)).all(same_input)
+                    && if sheet.cleared.rects().is_empty() {
+                        sheet.cleared.iter().filter(|k| !before.cleared.contains(k)).all(same_input)
+                    } else {
+                        let in_new_cleared = |k: &CellRef| {
+                            sheet.cleared.contains(k) && !before.cleared.contains(k)
+                        };
+                        sheet.dynamic_formula_declarations().iter().copied()
+                            .filter(|k| in_new_cleared(k)).all(same_input)
+                            && declared.iter().map(|&(r, c)| CellRef::new(r, c))
+                                .filter(|k| in_new_cleared(k)).all(same_input)
+                            && sheet.iter_views().map(|(k, _)| k)
+                                .filter(|k| in_new_cleared(k)).all(same_input)
+                            && cells.is_none_or(|s| {
+                                s.iter_views().map(|(k, _)| k)
+                                    .filter(|k| in_new_cleared(k)).all(same_input)
+                            })
+                    }
                     && sheet.spilled.symmetric_difference(&before.spilled).copied().all(unchanged_or_covered)
                     && sheet.cells.all_input_changes(&before.cells, unchanged_or_covered)
             } else {
@@ -2322,7 +2447,6 @@ impl CellShiftOverlay {
         };
         let (cell_images, cell_image_metas) = if is_deferred {
             let assets = crate::cell_images::used_assets(wb);
-            let mut ptr_digests: HashMap<(usize, usize), crate::pic::MediaDigest> = HashMap::new();
             let mut metas = Vec::with_capacity(assets.len());
             for (id, img) in assets {
                 if metas.len() >= MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES {
@@ -2333,10 +2457,7 @@ impl CellShiftOverlay {
                 {
                     continue;
                 }
-                let ptr_key = (std::sync::Arc::as_ptr(&img.data) as usize, img.data.len());
-                let digest = *ptr_digests
-                    .entry(ptr_key)
-                    .or_insert_with(|| crate::pic::MediaDigest::of_bytes(&img.data));
+                let digest = crate::pic::MediaDigest::of_arc(&img.data);
                 let meta = OverlayCellImageMeta {
                     id,
                     ext: img.ext,
@@ -2496,7 +2617,7 @@ impl CellShiftOverlay {
                                                 || deferred_manifest.len()
                                                     < MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES)
                                         {
-                                            let d = crate::pic::MediaDigest::of_bytes(data);
+                                            let d = crate::pic::MediaDigest::of_arc(data);
                                             deferred_manifest.insert(
                                                 pic.part.clone(),
                                                 OverlayMediaEntry {
@@ -3117,7 +3238,7 @@ impl CellShiftOverlay {
                         && img.width == m.width
                         && img.height == m.height
                         && img.data.len() as u64 == m.byte_len
-                        && crate::pic::MediaDigest::of_bytes(&img.data).sha256 == m.sha256
+                        && crate::pic::MediaDigest::of_arc(&img.data).sha256 == m.sha256
                 })
             });
             let desired_catalog: std::collections::BTreeSet<String> =
@@ -3348,6 +3469,7 @@ impl CellShiftOverlay {
                                     }
                                     if content_same {
                                         ch.ref_fixes.clone_from(&live.ref_fixes);
+                                        PortableChart::preserve_live_series_cache(&mut ch, live);
                                     } else {
                                         refresh_indices.push(next_charts.len());
                                     }
@@ -3398,9 +3520,9 @@ impl CellShiftOverlay {
                             })
                             .or_insert_with(|| p.data.clone());
                     }
-                    let bytes_match_entry = |bytes: &[u8], entry: &OverlayMediaEntry| -> bool {
+                    let bytes_match_entry = |bytes: &std::sync::Arc<Vec<u8>>, entry: &OverlayMediaEntry| -> bool {
                         bytes.len() as u64 == entry.byte_len
-                            && crate::pic::MediaDigest::of_bytes(bytes).sha256 == entry.sha256
+                            && crate::pic::MediaDigest::of_arc(bytes).sha256 == entry.sha256
                     };
                     let mut desired = Vec::with_capacity(want_metas.len());
                     for meta in want_metas {

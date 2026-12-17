@@ -841,7 +841,7 @@ impl Calc<'_> {
     }
 
     fn ext_criteria_range_arg(
-        &self,
+        &mut self,
         li: usize,
         slot: usize,
         r1: i64,
@@ -852,22 +852,764 @@ impl Calc<'_> {
         let rows = (r2 - r1 + 1) as usize;
         let cols = (c2 - c1 + 1) as usize;
         let len = checked_array_len(rows, cols, MAX_ARRAY_CELLS)?;
-        let mut vals = vec![FValue::Empty; len];
-        let link = &self.wb.links[li];
         let (ur1, uc1, ur2, uc2) = (r1 as u32, c1 as u32, r2 as u32, c2 as u32);
-        for (&(_, r, c), v) in link.cache.range((slot, ur1, uc1)..=(slot, ur2, uc2)) {
-            if c >= uc1 && c <= uc2 {
-                let idx = (r - ur1) as usize * cols + (c - uc1) as usize;
+        let key = (li, slot, ur1, uc1, ur2, uc2);
+        if let Some(cached) = self.ext_range_cache.get(&key) {
+            return Ok(Arg::Range {
+                values: cached.clone(),
+                rows,
+                cols,
+            });
+        }
+        if let Some(shared) = self.shared
+            && let Some(cached) = shared.get_ext_range(&key)
+        {
+            if self.ext_range_cache.len() >= 256 {
+                self.ext_range_cache.clear();
+            }
+            self.ext_range_cache.insert(key, cached.clone());
+            return Ok(Arg::Range {
+                values: cached,
+                rows,
+                cols,
+            });
+        }
+        let mut vals = vec![FValue::Empty; len];
+        let col_idx = self.wb.links[li].cache.col_index();
+        for col in uc1..=uc2 {
+            let dc = (col - uc1) as usize;
+            for (r, v) in col_idx.col_slice(slot, col, ur1, ur2) {
+                let idx = (*r - ur1) as usize * cols + dc;
                 if idx < vals.len() {
                     vals[idx] = super::to_fvalue(v);
                 }
             }
         }
+        let arc = std::sync::Arc::new(vals);
+        if let Some(shared) = self.shared {
+            shared.put_ext_range(key, &arc);
+        }
+        if self.ext_range_cache.len() >= 256 {
+            self.ext_range_cache.clear();
+        }
+        self.ext_range_cache.insert(key, arc.clone());
         Ok(Arg::Range {
-            values: std::sync::Arc::new(vals),
+            values: arc,
             rows,
             cols,
         })
+    }
+
+    /// Resolve or build a cached `SharedCondColumn` for an external-link single-column range
+    /// keyed by `(Arc::as_ptr(&link.cache.0), slot, r1, col, r2, col)`.
+    fn shared_ext_cond_col(
+        &mut self,
+        li: usize,
+        slot: usize,
+        r1: u32,
+        col: u32,
+        r2: u32,
+    ) -> (super::ExtCondRangeKey, std::sync::Arc<super::lookup_cache::SharedCondColumn>) {
+        let cache_ptr = std::sync::Arc::as_ptr(&self.wb.links[li].cache.0) as usize;
+        let key: super::ExtCondRangeKey = (cache_ptr, slot, r1, col, r2, col);
+        if let Some(sc) = self.ext_cond_col_cache.get(&key) {
+            return (key, sc.clone());
+        }
+        if let Some(shared) = self.shared
+            && let Some(sc) = shared.get_ext_cond_col(&key)
+        {
+            if self.ext_cond_col_cache.len() >= 128 {
+                self.ext_cond_col_cache.clear();
+            }
+            self.ext_cond_col_cache.insert(key, sc.clone());
+            return (key, sc);
+        }
+        let _sf = self.shared.map(|s| {
+            s.cond_build_mu[super::SharedCalcCaches::shard_idx(&key)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        if let Some(shared) = self.shared
+            && let Some(sc) = shared.get_ext_cond_col(&key)
+        {
+            if self.ext_cond_col_cache.len() >= 128 {
+                self.ext_cond_col_cache.clear();
+            }
+            self.ext_cond_col_cache.insert(key, sc.clone());
+            return (key, sc);
+        }
+        let col_idx = self.wb.links[li].cache.col_index();
+        let slice = col_idx.col_slice(slot, col, r1, r2);
+        let built = std::sync::Arc::new(
+            super::lookup_cache::SharedCondColumn::build_from_ext_col(r1, r2, col, slice),
+        );
+        if let Some(shared) = self.shared {
+            shared.put_ext_cond_col(key, built.clone());
+        }
+        if self.ext_cond_col_cache.len() >= 128 {
+            self.ext_cond_col_cache.clear();
+        }
+        self.ext_cond_col_cache.insert(key, built.clone());
+        (key, built)
+    }
+
+    /// Indexed fast path for external-link `SUMIF` / `COUNTIF` on single-column ranges.
+    pub(super) fn try_eval_ext_if(
+        &mut self,
+        id: FuncId,
+        name: &str,
+        nodes: &[Node],
+        si: usize,
+    ) -> Option<FValue> {
+        let function = match id {
+            FuncId::SumIf => 0u8,
+            FuncId::CountIf => 1u8,
+            _ => return None,
+        };
+        if (id == FuncId::CountIf && nodes.len() != 2)
+            || (id == FuncId::SumIf && !(2..=3).contains(&nodes.len()))
+        {
+            return None;
+        }
+        let crit_val = self.eval_node(&nodes[1], si);
+        if self.requested.is_some() {
+            return Some(FValue::Error(ErrKind::Ref));
+        }
+        if self.aborted {
+            return Some(FValue::Error(ErrKind::Value));
+        }
+        if matches!(crit_val, FValue::Array(ref a) if a.rows > 1 || a.cols > 1) {
+            return None;
+        }
+        let rr = self.resolve_range_node(&nodes[0], si)?;
+        if !rr.is_ext() || rr.is_3d() {
+            return None;
+        }
+        let cond_ref = self.resolve_ext_single_col_ref(&rr)?;
+        let cond_ref = match cond_ref {
+            Ok(v) => v,
+            Err(e) => return Some(FValue::Error(e)),
+        };
+        let amt_ref = if id == FuncId::SumIf {
+            if nodes.len() >= 3 {
+                let sr = self.resolve_sumif_amount(nodes, si)?;
+                if !sr.is_ext() || sr.is_3d() {
+                    return None;
+                }
+                match self.resolve_ext_single_col_anchor(&sr, cond_ref.2, cond_ref.4) {
+                    Some(Ok(v)) => Some(v),
+                    Some(Err(e)) => return Some(FValue::Error(e)),
+                    None => return None,
+                }
+            } else {
+                Some(cond_ref)
+            }
+        } else {
+            None
+        };
+        let mut ext_refs = Vec::with_capacity(2);
+        if let Some(a) = amt_ref {
+            ext_refs.push(a);
+        }
+        ext_refs.push(cond_ref);
+        let _ = name;
+        self.eval_ext_single_col_ifs(function, id, ext_refs, vec![crit_val])
+    }
+
+    /// Indexed fast path for external-link `SUMIFS`/`COUNTIFS`/`AVERAGEIF`/`AVERAGEIFS`/`MINIFS`/`MAXIFS`.
+    pub(super) fn try_eval_ext_criteria_lazy(
+        &mut self,
+        id: FuncId,
+        _name: &str,
+        nodes: &[Node],
+        si: usize,
+    ) -> Option<FValue> {
+        let function = match id {
+            FuncId::SumIfs => 0u8,
+            FuncId::CountIfs => 1u8,
+            FuncId::AverageIf => 2u8,
+            FuncId::AverageIfs => 3u8,
+            FuncId::MinIfs => 4u8,
+            FuncId::MaxIfs => 5u8,
+            _ => return None,
+        };
+        let valid_arity = match function {
+            1 => nodes.len() >= 2 && nodes.len().is_multiple_of(2),
+            2 => (2..=3).contains(&nodes.len()),
+            _ => nodes.len() >= 3 && nodes.len() % 2 == 1,
+        };
+        if !valid_arity {
+            return None;
+        }
+        let mut ext_refs: Vec<(usize, usize, i64, i64, i64, i64)> =
+            Vec::with_capacity(nodes.len() / 2 + 1);
+        let mut raw_criteria: Vec<FValue> = Vec::with_capacity(nodes.len() / 2);
+        for (i, node) in nodes.iter().enumerate() {
+            let is_crit = match function {
+                1 => i % 2 == 1,
+                2 => i == 1,
+                _ => i > 0 && i.is_multiple_of(2),
+            };
+            if is_crit {
+                let cv = self.eval_node(node, si);
+                if self.requested.is_some() {
+                    return Some(FValue::Error(ErrKind::Ref));
+                }
+                if self.aborted {
+                    return Some(FValue::Error(ErrKind::Value));
+                }
+                if matches!(cv, FValue::Array(ref a) if a.rows > 1 || a.cols > 1) {
+                    return None;
+                }
+                raw_criteria.push(cv);
+            } else {
+                if super::is_3d_ref_node(node) {
+                    return Some(FValue::Error(ErrKind::Value));
+                }
+                let rr = self.resolve_range_node(node, si)?;
+                if !rr.is_ext() || rr.is_3d() {
+                    return None;
+                }
+                let resolved = match self.resolve_ext_single_col_ref(&rr)? {
+                    Ok(v) => v,
+                    Err(e) => return Some(FValue::Error(e)),
+                };
+                ext_refs.push(resolved);
+            }
+        }
+        if id == FuncId::AverageIf && ext_refs.len() == 2 {
+            // AVERAGEIF(criteria_range, criteria, average_range): resize average_range from top-left anchor.
+            let cond = ext_refs[0];
+            let span = cond.4 - cond.2;
+            let amt = &mut ext_refs[1];
+            let new_r2 = amt.2.saturating_add(span);
+            if new_r2 > 1_048_575 {
+                return Some(FValue::Error(ErrKind::Value));
+            }
+            amt.4 = new_r2;
+            amt.5 = amt.3;
+        }
+        self.eval_ext_single_col_ifs(function, id, ext_refs, raw_criteria)
+    }
+
+    fn resolve_ext_single_col_ref(
+        &self,
+        rr: &super::ResolvedRange<'_>,
+    ) -> Option<Result<(usize, usize, i64, i64, i64, i64), ErrKind>> {
+        let book = rr.book.as_deref().unwrap_or("");
+        let Some(li) = crate::xlinks::resolve_book(self.wb, book) else {
+            return Some(Err(ErrKind::Ref));
+        };
+        if self.wb.links[li].cache.is_empty() && !self.wb.links[li].refreshed {
+            return Some(Err(ErrKind::Ref));
+        }
+        let Some(slot) = crate::xlinks::sheet_slot(&self.wb.links[li], rr.sheet.as_deref()) else {
+            return Some(Err(ErrKind::Ref));
+        };
+        let (r1, c1, r2, c2) = (rr.r1(), rr.c1(), rr.r2(), rr.c2());
+        if r1 < 0 || c1 < 0 || r2 < r1 || c2 < c1 || r2 > 1_048_575 || c2 > 16_383 {
+            return Some(Err(ErrKind::Ref));
+        }
+        if c1 != c2 {
+            return None;
+        }
+        Some(Ok((li, slot, r1, c1, r2, c2)))
+    }
+
+    fn resolve_ext_single_col_anchor(
+        &self,
+        sr: &super::ResolvedRange<'_>,
+        cond_r1: i64,
+        cond_r2: i64,
+    ) -> Option<Result<(usize, usize, i64, i64, i64, i64), ErrKind>> {
+        let book = sr.book.as_deref().unwrap_or("");
+        let Some(li) = crate::xlinks::resolve_book(self.wb, book) else {
+            return Some(Err(ErrKind::Ref));
+        };
+        if self.wb.links[li].cache.is_empty() && !self.wb.links[li].refreshed {
+            return Some(Err(ErrKind::Ref));
+        }
+        let Some(slot) = crate::xlinks::sheet_slot(&self.wb.links[li], sr.sheet.as_deref()) else {
+            return Some(Err(ErrKind::Ref));
+        };
+        let (r1, c1) = (sr.r1(), sr.c1());
+        let r2 = r1.saturating_add(cond_r2 - cond_r1);
+        if r1 < 0 || c1 < 0 || r2 < r1 || r2 > 1_048_575 || c1 > 16_383 {
+            return Some(Err(ErrKind::Ref));
+        }
+        Some(Ok((li, slot, r1, c1, r2, c1)))
+    }
+
+    fn eval_ext_single_col_ifs(
+        &mut self,
+        function: u8,
+        id: FuncId,
+        mut ext_refs: Vec<(usize, usize, i64, i64, i64, i64)>,
+        raw_criteria: Vec<FValue>,
+    ) -> Option<FValue> {
+        let first_rows = ext_refs.first().map(|r| r.4 - r.2 + 1)?;
+        if ext_refs.iter().any(|r| r.4 - r.2 + 1 != first_rows) {
+            return Some(FValue::Error(ErrKind::Value));
+        }
+        let scalar_criteria: Vec<FValue> = raw_criteria.into_iter().map(|v| v.scalar()).collect();
+        if scalar_criteria
+            .iter()
+            .any(|v| functions::check_legacy_key(v).is_err())
+        {
+            return Some(FValue::Error(ErrKind::Value));
+        }
+        let crits: Vec<CondCrit> = scalar_criteria.iter().map(CondCrit::from_fvalue).collect();
+
+        // Trim whole-column / oversized external ranges using O(1) ExtColIndex bounds.
+        let mut skipped: u64 = 0;
+        if first_rows > 200_000 {
+            let mut used_rows = 1i64;
+            for &(li, slot, r1, _, _, _) in &ext_refs {
+                let (bottom, _) = self.ext_sheet_bounds(li, slot);
+                used_rows = used_rows.max((i64::from(bottom) - r1 + 1).min(first_rows));
+            }
+            if used_rows < first_rows {
+                skipped = (first_rows - used_rows) as u64;
+                for r in &mut ext_refs {
+                    r.4 = r.2 + used_rows - 1;
+                }
+            }
+        }
+        // Further tighten to the shortest non-empty-matching condition column's max occupied row.
+        let cur_span = ext_refs[0].4 - ext_refs[0].2;
+        if cur_span >= 511 {
+            let cond_slice: &[(usize, usize, i64, i64, i64, i64)] = match function {
+                1 => &ext_refs,
+                2 => ext_refs.get(..1).unwrap_or(&[]),
+                _ => ext_refs.get(1..).unwrap_or(&[]),
+            };
+            if cond_slice.len() == crits.len() {
+                let mut min_cap_off: Option<i64> = None;
+                for (&(li, slot, r1, c1, r2, _), crit) in cond_slice.iter().zip(crits.iter()) {
+                    if !crit.matches_empty() {
+                        let cm = self.wb.links[li]
+                            .cache
+                            .col_index()
+                            .col_max_row(slot, c1 as u32)
+                            .unwrap_or(0);
+                        let cap_end = super::aligned_col_end_row(r1, cm, r2);
+                        let cap_off = cap_end - r1;
+                        min_cap_off = Some(match min_cap_off {
+                            Some(prev) => prev.min(cap_off),
+                            None => cap_off,
+                        });
+                    }
+                }
+                if let Some(cap_off) = min_cap_off
+                    && cap_off >= 255
+                    && cap_off < cur_span
+                {
+                    for r in &mut ext_refs {
+                        r.4 = r.2 + cap_off;
+                    }
+                }
+            }
+        }
+
+        let count_blanks = skipped > 0
+            && matches!(id, FuncId::CountIf | FuncId::CountIfs)
+            && crits.iter().all(CondCrit::matches_empty);
+        let with_blank_tail = |value: FValue| match value {
+            FValue::Number(n) if count_blanks => FValue::number(n + skipped as f64),
+            value => value,
+        };
+
+        // Build cache keys and resolve `SharedCondColumn`s ONCE per unique external column.
+        let mut ext_keys: Vec<super::ExtCondRangeKey> = Vec::with_capacity(ext_refs.len());
+        let mut cond_cols_all: Vec<std::sync::Arc<super::lookup_cache::SharedCondColumn>> =
+            Vec::with_capacity(ext_refs.len());
+        for &(li, slot, r1, c1, r2, _) in &ext_refs {
+            let (ek, sc) = self.shared_ext_cond_col(li, slot, r1 as u32, c1 as u32, r2 as u32);
+            ext_keys.push(ek);
+            cond_cols_all.push(sc);
+        }
+
+        let crit_strs: Vec<String> = scalar_criteria.iter().map(super::crit_cache_key).collect();
+        let cache_key = (function, ext_keys.clone(), crit_strs);
+        if let Some(v) = self.ext_criteria_cache.get(&cache_key) {
+            self.agg_hits += 1;
+            return Some(with_blank_tail(v.clone()));
+        }
+        if let Some(shared) = self.shared
+            && let Some(v) = shared.get_ext_criteria(&cache_key)
+        {
+            if self.ext_criteria_cache.len() >= 16_384 {
+                self.ext_criteria_cache.clear();
+            }
+            self.ext_criteria_cache.insert(cache_key, v.clone());
+            self.agg_hits += 1;
+            return Some(with_blank_tail(v));
+        }
+
+        let (amt_idx, cond_indices): (Option<usize>, &[usize]) = match function {
+            1 => (None, &[]),
+            2 => (Some(if ext_refs.len() > 1 { 1 } else { 0 }), &[]),
+            _ => (Some(0), &[]),
+        };
+        let _ = cond_indices;
+        let cond_start = match function {
+            1 => 0usize,
+            2 => 0usize,
+            _ => 1usize,
+        };
+        let cond_end = match function {
+            2 => 1usize,
+            _ => ext_refs.len(),
+        };
+        let cond_keys = &ext_keys[cond_start..cond_end];
+        let cond_scs = &cond_cols_all[cond_start..cond_end];
+        let amt_key = amt_idx.map(|i| ext_keys[i]);
+        let amt_sc = amt_idx.map(|i| &cond_cols_all[i]);
+        let n_rows = cond_scs.first().map_or(0, |c| c.len);
+
+        let mut ans: Option<FValue> = None;
+
+        // 1. OrderedCriteria: single numeric inequality OR multiple numeric inequalities on the SAME column!
+        if !cond_keys.is_empty()
+            && cond_keys.iter().all(|k| *k == cond_keys[0])
+            && crits.iter().all(|c| c.numeric_bounds().is_some())
+            && amt_sc.is_none_or(|v| !v.has_error && !v.has_non_finite)
+        {
+            let need_mm = matches!(function, 4 | 5);
+            let ordered = if let Some(s) = self.shared {
+                if let Some(hit) = s.get_ext_ordered(amt_key, cond_keys[0], need_mm) {
+                    Some(hit)
+                } else {
+                    let _sf = s.ordered_cond_mu
+                        [super::SharedCalcCaches::shard_idx(&(amt_key, cond_keys[0], need_mm))]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                    if let Some(hit) = s.get_ext_ordered(amt_key, cond_keys[0], need_mm) {
+                        Some(hit)
+                    } else {
+                        let built = conditional_index::BuiltOrdered::build_from_cond(
+                            &cond_scs[0],
+                            amt_sc.map(std::sync::Arc::as_ref),
+                            need_mm,
+                        )
+                        .map(std::sync::Arc::new);
+                        if let Some(ref b) = built {
+                            s.put_ext_ordered(amt_key, cond_keys[0], need_mm, b.clone());
+                        }
+                        built
+                    }
+                }
+            } else {
+                conditional_index::BuiltOrdered::build_from_cond(
+                    &cond_scs[0],
+                    amt_sc.map(std::sync::Arc::as_ref),
+                    need_mm,
+                )
+                .map(std::sync::Arc::new)
+            };
+            if let Some(ord) = ordered
+                && ord.supports(function)
+            {
+                if crits.len() == 1
+                    && let Some((op, num)) = crits[0].numeric_bounds()
+                {
+                    ans = ord.query(function, op, num);
+                } else if let Some(bounds) = conditional_index::fold_numeric_bounds(&crits) {
+                    ans = ord.query_interval(function, bounds);
+                }
+            }
+        }
+
+        // 1b. Grouped-Ordered index for external `(1+ exact equality cols, 1 ordered numeric/date col)`!
+        if ans.is_none()
+            && cond_keys.len() >= 2
+            && amt_sc.is_none_or(|v| !v.has_error && !v.has_non_finite)
+        {
+            let mut exact_eks: Vec<super::ExtCondRangeKey> = Vec::new();
+            let mut exact_scs: Vec<std::sync::Arc<super::lookup_cache::SharedCondColumn>> =
+                Vec::new();
+            let mut exact_num: Vec<bool> = Vec::new();
+            let mut exact_crits: Vec<CondCrit> = Vec::new();
+            let mut ord_pair: Option<(super::ExtCondRangeKey, usize)> = None;
+            let mut ord_crits: Vec<CondCrit> = Vec::new();
+            let mut go_ok = true;
+            for (ci, (&ek, cc)) in cond_keys.iter().zip(crits.iter()).enumerate() {
+                if cc.numeric_bounds().is_some() {
+                    if let Some((prev_ek, _)) = ord_pair {
+                        if prev_ek != ek {
+                            go_ok = false;
+                            break;
+                        }
+                    } else {
+                        ord_pair = Some((ek, ci));
+                    }
+                    ord_crits.push(cc.clone());
+                } else {
+                    match &cc.kind {
+                        CondCritKind::Number { op: "=", val } if val.is_finite() => {
+                            exact_eks.push(ek);
+                            exact_scs.push(cond_scs[ci].clone());
+                            exact_num.push(true);
+                            exact_crits.push(cc.clone());
+                        }
+                        CondCritKind::Text {
+                            op: "=",
+                            lower,
+                            wild: false,
+                        } if !lower.is_empty() => {
+                            exact_eks.push(ek);
+                            exact_scs.push(cond_scs[ci].clone());
+                            exact_num.push(false);
+                            exact_crits.push(cc.clone());
+                        }
+                        _ => {
+                            go_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if go_ok
+                && !exact_eks.is_empty()
+                && let Some((oek, oci)) = ord_pair
+                && !exact_eks.contains(&oek)
+                && let Some(interval) = conditional_index::fold_numeric_bounds(&ord_crits)
+            {
+                let go_key = (amt_key, exact_eks.clone(), exact_num.clone(), oek);
+                let built = if let Some(s) = self.shared {
+                    if let Some(hit) = s.get_ext_grouped_ordered(&go_key) {
+                        Some(hit)
+                    } else {
+                        let _sf = s.grouped_build_mu[super::SharedCalcCaches::shard_idx(&go_key)]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(hit) = s.get_ext_grouped_ordered(&go_key) {
+                            Some(hit)
+                        } else {
+                            let b = conditional_index::BuiltGroupedOrdered::build_from_cond_cols(
+                                &exact_scs,
+                                &exact_num,
+                                &cond_scs[oci],
+                                amt_sc.map(std::sync::Arc::as_ref),
+                                262_144,
+                                self.cancel,
+                                self.deadline,
+                            )
+                            .map(std::sync::Arc::new);
+                            if let Some(ref arc) = b {
+                                s.put_ext_grouped_ordered(go_key, arc.clone());
+                            }
+                            b
+                        }
+                    }
+                } else {
+                    conditional_index::BuiltGroupedOrdered::build_from_cond_cols(
+                        &exact_scs,
+                        &exact_num,
+                        &cond_scs[oci],
+                        amt_sc.map(std::sync::Arc::as_ref),
+                        262_144,
+                        self.cancel,
+                        self.deadline,
+                    )
+                    .map(std::sync::Arc::new)
+                };
+                if let Some(go) = built {
+                    ans = go.query(function, &exact_crits, interval);
+                }
+            }
+        }
+
+        // 2. BuiltGroups: exact equality across 1+ external columns in O(N + M)!
+        if ans.is_none()
+            && n_rows >= 32
+            && amt_sc.is_none_or(|v| !v.has_error && !v.has_non_finite)
+        {
+            let mut numeric = Vec::with_capacity(crits.len());
+            let mut ok = true;
+            for (ci, cc) in crits.iter().enumerate() {
+                match &cc.kind {
+                    CondCritKind::Number { op: "=", val } if val.is_finite() => {
+                        if cond_scs[ci].has_non_num && cond_scs[ci].has_non_coerced_text {
+                            ok = false;
+                            break;
+                        }
+                        numeric.push(true);
+                    }
+                    CondCritKind::Text {
+                        op: "=",
+                        lower,
+                        wild: false,
+                    } if !lower.is_empty() => {
+                        numeric.push(false);
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let built = if let Some(s) = self.shared {
+                    if let Some(hit) = s.get_ext_grouped(amt_key, cond_keys, &numeric) {
+                        Some(hit)
+                    } else {
+                        let _sf = s.grouped_build_mu
+                            [super::SharedCalcCaches::shard_idx(&(amt_key, cond_keys))]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                        if let Some(hit) = s.get_ext_grouped(amt_key, cond_keys, &numeric) {
+                            Some(hit)
+                        } else {
+                            let g = functions::BuiltGroups::build_from_cond_cols(
+                                cond_scs,
+                                amt_sc.map(std::sync::Arc::as_ref),
+                                &numeric,
+                                262_144,
+                                self.cancel,
+                                self.deadline,
+                            )
+                            .map(std::sync::Arc::new);
+                            if let Some(ref b) = g {
+                                s.put_ext_grouped(
+                                    amt_key,
+                                    cond_keys.to_vec(),
+                                    numeric.clone(),
+                                    b.clone(),
+                                );
+                            }
+                            g
+                        }
+                    }
+                } else {
+                    functions::BuiltGroups::build_from_cond_cols(
+                        cond_scs,
+                        amt_sc.map(std::sync::Arc::as_ref),
+                        &numeric,
+                        262_144,
+                        self.cancel,
+                        self.deadline,
+                    )
+                    .map(std::sync::Arc::new)
+                };
+                if let Some(g) = built {
+                    ans = g.answer_typed(function, &crits);
+                }
+            }
+        }
+
+        // 3. Direct SharedCondColumn bitmask evaluation (handles wildcards, mixed predicates, errors, etc.
+        //    without ever rescanning the row-major BTreeMap or materializing full Vec<FValue>!).
+        let out = match ans {
+            Some(v) => v,
+            None => {
+                if amt_sc.is_some_and(|v| v.has_error) {
+                    // Preserve exact first-matching-row error propagation order.
+                    let words = n_rows.div_ceil(64);
+                    let mut masks: Vec<std::sync::Arc<[u64]>> = Vec::with_capacity(cond_scs.len());
+                    for (sc, crit) in cond_scs.iter().zip(&crits) {
+                        let mut bits = vec![0u64; words];
+                        let mut ci = conditional_index::ColumnIndex::from_shared(
+                            (usize::MAX, sc.r1 as i64, sc.col as i64, sc.r2 as i64, sc.col as i64),
+                            sc.clone(),
+                        );
+                        if !ci.try_mark_typed_public(crit, &mut bits) {
+                            for row in 0..sc.len {
+                                let fv = sc.cond_fvalue_at(row);
+                                if crit.matches(&fv) {
+                                    bits[row >> 6] |= 1u64 << (row & 63);
+                                }
+                            }
+                        }
+                        masks.push(bits.into());
+                    }
+                    let vsc = amt_sc.unwrap();
+                    let mut hits = 0usize;
+                    let mut total = 0.0f64;
+                    let mut best: Option<f64> = None;
+                    let mut err_hit: Option<ErrKind> = None;
+                    'w: for wi in 0..words {
+                        let mut m = masks[0][wi];
+                        for other in &masks[1..] {
+                            m &= other[wi];
+                        }
+                        let base = wi * 64;
+                        if base + 64 > n_rows {
+                            let rem = n_rows - base;
+                            m &= (1u64 << rem) - 1;
+                        }
+                        while m != 0 {
+                            let tz = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let row = base + tz;
+                            match vsc.cond_fvalue_at(row) {
+                                FValue::Error(e) => {
+                                    err_hit = Some(e);
+                                    break 'w;
+                                }
+                                FValue::Number(n) => {
+                                    hits += 1;
+                                    match function {
+                                        4 => best = Some(best.map_or(n, |b| b.min(n))),
+                                        5 => best = Some(best.map_or(n, |b| b.max(n))),
+                                        _ => total += n,
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(e) = err_hit {
+                        FValue::Error(e)
+                    } else {
+                        conditional_index::MatchIndexes::finish_aggregate(
+                            function, hits, total, best,
+                        )
+                    }
+                } else {
+                    let words = n_rows.div_ceil(64);
+                    let mut masks: Vec<std::sync::Arc<[u64]>> = Vec::with_capacity(cond_scs.len());
+                    for (sc, crit) in cond_scs.iter().zip(&crits) {
+                        let mut bits = vec![0u64; words];
+                        let mut ci = conditional_index::ColumnIndex::from_shared(
+                            (usize::MAX, sc.r1 as i64, sc.col as i64, sc.r2 as i64, sc.col as i64),
+                            sc.clone(),
+                        );
+                        if !ci.try_mark_typed_public(crit, &mut bits) {
+                            for row in 0..sc.len {
+                                let fv = sc.cond_fvalue_at(row);
+                                if crit.matches(&fv) {
+                                    bits[row >> 6] |= 1u64 << (row & 63);
+                                }
+                            }
+                        }
+                        masks.push(bits.into());
+                    }
+                    if function == 1 {
+                        conditional_index::MatchIndexes::eval_masks_count(n_rows, &masks)
+                    } else {
+                        conditional_index::MatchIndexes::eval_masks_from_cond_pub(
+                            function,
+                            n_rows,
+                            &masks,
+                            amt_sc.unwrap(),
+                        )
+                    }
+                }
+            }
+        };
+
+        if self.requested.is_none() && !self.aborted {
+            if let Some(s) = self.shared {
+                s.put_ext_criteria(cache_key.clone(), out.clone());
+            }
+            if self.ext_criteria_cache.len() >= 16_384 {
+                self.ext_criteria_cache.clear();
+            }
+            self.ext_criteria_cache.insert(cache_key, out.clone());
+            self.agg_miss += 1;
+        }
+        Some(with_blank_tail(out))
     }
 
     /// Computed arrays already know their dimensions. Compare them to declared

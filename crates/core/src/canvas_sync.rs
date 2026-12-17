@@ -839,6 +839,30 @@ impl PortableChart {
         }
     }
 
+    /// Preserve live cached series point arrays (`name`/`cats`/`vals`/`xv`/`sizes`) when a
+    /// ref-backed [`PortableChart`] omits them on the wire and chart content did not change.
+    pub fn preserve_live_series_cache(ch: &mut Chart, live: &Chart) {
+        for (dst, src) in ch.series.iter_mut().zip(live.series.iter()) {
+            if !dst.name_ref.is_empty() && dst.name.is_empty() && dst.name_ref == src.name_ref {
+                dst.name.clone_from(&src.name);
+            }
+            if !dst.cat_ref.is_empty()
+                && dst.cats.is_empty()
+                && dst.xv.is_empty()
+                && dst.cat_ref == src.cat_ref
+            {
+                dst.cats.clone_from(&src.cats);
+                dst.xv.clone_from(&src.xv);
+            }
+            if !dst.val_ref.is_empty() && dst.vals.is_empty() && dst.val_ref == src.val_ref {
+                dst.vals.clone_from(&src.vals);
+            }
+            if !dst.size_ref.is_empty() && dst.sizes.is_empty() && dst.size_ref == src.size_ref {
+                dst.sizes.clone_from(&src.sizes);
+            }
+        }
+    }
+
     pub fn to_chart(&self, uid: Option<ChartUid>, content_dirty: bool) -> Chart {
         Chart {
             uid: uid.unwrap_or_else(ChartUid::next),
@@ -1106,6 +1130,7 @@ impl CanvasChartDiff {
                         }
                         if content_same {
                             ch.ref_fixes = live.ref_fixes.clone();
+                            PortableChart::preserve_live_series_cache(&mut ch, live);
                         }
                         if !content_same {
                             needs_refresh.push(new_charts.len());
@@ -1186,6 +1211,7 @@ impl CanvasChartDiff {
                         }
                         if content_same {
                             ch.ref_fixes = live.ref_fixes.clone();
+                            PortableChart::preserve_live_series_cache(&mut ch, live);
                         }
                         if !content_same {
                             needs_refresh.push(new_charts.len());
@@ -3602,5 +3628,43 @@ mod tests {
         assert!(ex_del.apply(&mut ex_wb, true));
         assert!(ex_del.apply(&mut ex_wb, false));
         assert!(!ex_wb.sheets[0].charts[0].content_dirty);
+    }
+
+    #[test]
+    fn portable_chart_series_omits_cached_arrays_when_refs_present_and_move_preserves_cache() {
+        let mut wb = make_wb();
+        let mut ch = Chart {
+            kind: ChartKind::Column,
+            title: "Big".into(),
+            anchor: (0, 2, 10, 8),
+            ..Chart::default()
+        };
+        ch.series.push(Series {
+            name_ref: "Sheet1!$B$1".into(),
+            cat_ref: "Sheet1!$A$2:$A$3".into(),
+            val_ref: "Sheet1!$B$2:$B$3".into(),
+            cats: (0..2_000).map(|i| format!("c{i}")).collect(),
+            vals: (0..2_000).map(|i| i as f64).collect(),
+            ..Series::default()
+        });
+        ch.series.push(Series {
+            name: "Inline".into(),
+            cats: vec!["A".into(), "B".into()],
+            vals: vec![1.0, 2.0],
+            ..Series::default()
+        });
+        wb.sheets[0].charts.push(ch);
+        let mut moved = wb.sheets[0].charts.to_vec();
+        moved[0].anchor = (2, 4, 12, 10);
+        let patch = CanvasObjectsPatch::prepare_charts(&wb, 0, &moved, &[], "移动图表").unwrap();
+        let cd = patch.canvas_sheets[0].charts.as_ref().unwrap();
+        // Referenced series omits bulky cached arrays on wire; inline series keeps literals.
+        assert!(cd.after[0].series[0].cats.is_empty() && cd.after[0].series[0].vals.is_empty());
+        assert_eq!(cd.after[0].series[1].vals, vec![Some(1.0), Some(2.0)]);
+        let mut replica = wb.clone();
+        assert!(patch.apply(&mut replica, true));
+        // Position-only move preserves existing cached vals without forcing full recalc.
+        assert_eq!(replica.sheets[0].charts[0].series[0].vals.len(), 2_000);
+        assert_eq!(replica.sheets[0].charts[0].anchor, (2, 4, 12, 10));
     }
 }

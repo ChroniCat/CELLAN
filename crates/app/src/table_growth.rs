@@ -13,6 +13,30 @@ struct TableDvGrowth {
     before_dv: Vec<sheetcore::dv::DataValidation>,
 }
 
+struct CalculatedColumnFill {
+    col: u32,
+    first: u32,
+    end: u32,
+    anchor_row: u32,
+    formula: std::sync::Arc<str>,
+    row_invariant: bool,
+}
+
+impl CalculatedColumnFill {
+    #[inline]
+    fn fill_count(&self) -> usize {
+        if self.first > self.end {
+            return 0;
+        }
+        let total = (self.end - self.first + 1) as usize;
+        if (self.first..=self.end).contains(&self.anchor_row) {
+            total - 1
+        } else {
+            total
+        }
+    }
+}
+
 pub(super) struct TableGrowth {
     index: usize,
     before: Table,
@@ -20,6 +44,7 @@ pub(super) struct TableGrowth {
     filter: bool,
     header_fill: Option<(u32, u32, String)>,
     fills: Vec<(u32, u32, String, Option<u16>)>,
+    calc_col: Option<CalculatedColumnFill>,
     dv: Option<TableDvGrowth>,
 }
 
@@ -188,6 +213,7 @@ impl TableGrowth {
             filter,
             header_fill,
             fills,
+            calc_col: None,
             dv,
         })
     }
@@ -203,32 +229,36 @@ impl TableGrowth {
         let (r1, c1, r2, _) = table.range;
         let first = r1 + u32::from(table.header_row);
         let end = r2.saturating_sub(u32::from(table.totals_row));
-        if (first..=end).any(|r| r != row && sheet.get(r, col).is_some_and(|cell| !cell.is_blank()))
+        // O(occupied slabs) emptiness check via `iter_rect_views` instead of N× `sheet.get`.
+        if sheet
+            .iter_rect_views((first, col, end, col))
+            .any(|(k, v)| k.row != row && !v.is_blank())
         {
             return None;
         }
         let name = table.columns.get((col - c1) as usize)?;
-        let translated = |dest: u32| {
-            sheetcore::refs::rewrite(
-                formula,
-                &sheetcore::refs::Shift {
-                    own_sheet: sheet.name.clone(),
-                    target_sheet: sheet.name.clone(),
-                    translate: Some((i64::from(dest) - i64::from(row), 0)),
-                    ..Default::default()
-                },
-            )
+        let probe_pos = sheetcore::refs::translate(formula, 1, 0, &sheet.name);
+        let row_invariant = probe_pos == formula
+            && (row == first || sheetcore::refs::translate(formula, -1, 0, &sheet.name) == formula);
+        let first_formula = if row_invariant || first == row {
+            formula.to_owned()
+        } else {
+            sheetcore::refs::translate(formula, i64::from(first) - i64::from(row), 0, &sheet.name)
         };
         let mut after = table.clone();
         after.calculated_columns.insert(
             name.clone(),
-            translated(first).trim_start_matches('=').to_owned(),
+            first_formula.trim_start_matches('=').to_owned(),
         );
-        let fills = (first..=end)
-            .filter(|&r| r != row)
-            .map(|r| (r, col, translated(r), None))
-            .collect::<Vec<_>>();
-        if fills.is_empty() && &after == table {
+        let calc_col = CalculatedColumnFill {
+            col,
+            first,
+            end,
+            anchor_row: row,
+            formula: formula.into(),
+            row_invariant,
+        };
+        if calc_col.fill_count() == 0 && &after == table {
             return None;
         }
         Some(Self {
@@ -237,16 +267,29 @@ impl TableGrowth {
             after,
             filter: false,
             header_fill: None,
-            fills,
+            fills: Vec::new(),
+            calc_col: (calc_col.fill_count() > 0).then_some(calc_col),
             dv: None,
         })
     }
 
+    pub fn large_calc_col_rect(&self) -> Option<(u32, u32, u32, u32)> {
+        let cc = self.calc_col.as_ref()?;
+        (cc.fill_count() > sheetcore::undo::COW_BATCH_THRESHOLD)
+            .then_some((cc.first, cc.col, cc.end, cc.col))
+    }
+
     pub fn additional_cells(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let calc_iter = self.calc_col.iter().flat_map(|cc| {
+            (cc.first..=cc.end)
+                .filter(move |&r| r != cc.anchor_row)
+                .map(move |r| (r, cc.col))
+        });
         self.fills
             .iter()
             .map(|(r, c, _, _)| (*r, *c))
             .chain(self.header_fill.iter().map(|(r, c, _)| (*r, *c)))
+            .chain(calc_iter)
     }
     pub fn apply(&self, sh: &mut Sheet) {
         if let Some((r, c, text)) = &self.header_fill {
@@ -280,6 +323,17 @@ impl TableGrowth {
             if let Some(style) = style {
                 sh.set_style(*row, *col, *style);
             }
+        }
+        if let Some(cc) = &self.calc_col {
+            sh.fill_formula_column(
+                cc.col,
+                cc.first,
+                cc.end,
+                cc.anchor_row,
+                cc.anchor_row,
+                &cc.formula,
+                cc.row_invariant,
+            );
         }
         if let Some(dv) = &self.dv
             && sh.protection.is_none()
