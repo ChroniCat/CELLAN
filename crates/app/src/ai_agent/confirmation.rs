@@ -366,7 +366,7 @@ impl SheetApp {
         }
         let idx = self.resolve_sheet_index(args["sheet"].as_str())?;
         let sheet = self.wb.sheet(idx);
-        let rect = data_bounds(sheet, checked_ai_range(args["range"].as_str()?)?, op);
+        let rect = data_bounds(sheet, checked_ai_data_range(args)?, op);
         if u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1) <= 20_000 {
             return None;
         }
@@ -580,14 +580,12 @@ impl SheetApp {
                 let (r1, c1, r2, c2) = match args.get("range") {
                     Some(value) => {
                         let range = value.as_str().ok_or("区域格式无效")?;
-                        if name == "style_range"
-                            || (name == "data_operation"
-                                && args["op"].as_str() == Some("highlight_duplicates"))
-                        {
-                            checked_ai_style_range(range).ok_or("区域地址无效")?
-                        } else {
-                            checked_ai_range(range).ok_or("区域地址无效")?
+                        match name {
+                            "style_range" => checked_ai_style_range(range),
+                            "data_operation" => checked_ai_data_range(args),
+                            _ => checked_ai_range(range),
                         }
+                        .ok_or("区域地址无效")?
                     }
                     None if name == "data_operation" => self.sel_rect(),
                     None if name == "style_range" => return Err("设置样式需要指定区域".into()),
@@ -760,13 +758,7 @@ impl SheetApp {
             }
             "data_operation" => {
                 let op = args["op"].as_str()?;
-                let raw_range = args["range"].as_str()?;
-                let parsed = if op == "highlight_duplicates" {
-                    checked_ai_style_range(raw_range)?
-                } else {
-                    checked_ai_range(raw_range)?
-                };
-                let rect = data_bounds(sheet, parsed, op);
+                let rect = data_bounds(sheet, checked_ai_data_range(args)?, op);
                 let (r1, c1, r2, c2) = rect;
                 match op {
                     "highlight_duplicates" => {

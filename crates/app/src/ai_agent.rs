@@ -1440,6 +1440,16 @@ pub(super) fn checked_ai_style_range(range: &str) -> Option<(u32, u32, u32, u32)
     None
 }
 
+/// Only conditional formatting accepts whole-axis syntax among data operations.
+/// Preview and commit both parse the same tool arguments.
+fn checked_ai_data_range(args: &JsonValue) -> Option<(u32, u32, u32, u32)> {
+    let range = args["range"].as_str()?;
+    match args["op"].as_str()? {
+        "highlight_duplicates" => checked_ai_style_range(range),
+        _ => checked_ai_range(range),
+    }
+}
+
 /// Header portion of `build_workbook_context` (always emitted even while `calc_pending`).
 fn build_workbook_context_header(app: &SheetApp, sheet_idx: usize, selection: (u32, u32, u32, u32)) -> String {
     let mut out = String::new();
@@ -1603,6 +1613,7 @@ fn json_to_cell_value(v: &JsonValue) -> Value {
 struct AiSelectionScope<'a> {
     app: &'a mut SheetApp,
     saved: (usize, (u32, u32), (u32, u32), Vec<(u32, u32, u32, u32)>),
+    saved_nav_rect: Option<(u32, u32, u32, u32)>,
 }
 
 impl<'a> AiSelectionScope<'a> {
@@ -1616,7 +1627,8 @@ impl<'a> AiSelectionScope<'a> {
         app.sheet_idx = si;
         app.sel = (r1, c1);
         app.sel_end = (r2, c2);
-        Self { app, saved }
+        let saved_nav_rect = app.interaction.nav_rect.take();
+        Self { app, saved, saved_nav_rect }
     }
 }
 
@@ -1626,6 +1638,7 @@ impl Drop for AiSelectionScope<'_> {
         self.app.sel = self.saved.1;
         self.app.sel_end = self.saved.2;
         self.app.doc.view.extra_sel = std::mem::take(&mut self.saved.3);
+        self.app.interaction.nav_rect = self.saved_nav_rect;
     }
 }
 
@@ -2971,6 +2984,11 @@ impl SheetApp {
     }
 
     fn tool_data_operation(&mut self, args: &JsonValue) -> AiToolOutput {
+        // UI commands can finish a draft and return to its original sheet.
+        // Never commit a user's input as part of an AI selection command.
+        if self.editing.is_some() || self.editor.dv_alert.is_some() {
+            return ("数据操作未执行".into(), json!({"ok": false, "error": "请先完成当前单元格编辑"})).into();
+        }
         let Some(si) = self.resolve_sheet_index(args.get("sheet").and_then(|v| v.as_str())) else {
             return ("数据操作失败".into(), json!({"ok": false, "error": "未找到工作表"})).into();
         };
@@ -2981,13 +2999,7 @@ impl SheetApp {
         }
         let queued_before = self.last_forward_paste_tx();
         let requested = match args.get("range") {
-            Some(range) => match range.as_str().and_then(|s| {
-                if op == "highlight_duplicates" {
-                    checked_ai_style_range(s)
-                } else {
-                    checked_ai_range(s)
-                }
-            }) {
+            Some(_) => match checked_ai_data_range(args) {
                 Some(rect) => rect,
                 None => return ("数据操作失败".into(), json!({"ok": false, "error": "range 格式无效"})).into(),
             },
@@ -3047,7 +3059,7 @@ impl SheetApp {
                 range_lbl: span,
             };
         }
-        if reorder && let Some(id) = self.last_forward_paste_tx()
+        if let Some(id) = self.last_forward_paste_tx()
             && queued_before != Some(id)
         {
             return (format!("{label} {span}"), json!({"pending_room_tx": id})).into();

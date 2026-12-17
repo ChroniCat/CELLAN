@@ -1232,6 +1232,7 @@ impl WorkbookHostPort for UiThreadWorkbookHostPort {
 
 pub(super) enum StashedRoomEdit {
     Room {
+        submitted_at: WorkbookRevision,
         edit: RoomEdit,
         summary: String,
         details: JsonValue,
@@ -1239,11 +1240,27 @@ pub(super) enum StashedRoomEdit {
         from_sandbox: bool,
     },
     Structure {
+        submitted_at: WorkbookRevision,
         receipt: workbook_commands::StructureReceipt,
         summary: String,
         details: JsonValue,
         stats: PatchCommitStats,
     },
+}
+
+impl StashedRoomEdit {
+    // A confirmed forward edit goes through finish_post_mutation_effects once.
+    // Its undo ID still identifies the edit if other changes arrived before
+    // polling, but those changes must not become part of the AI's read baseline.
+    fn is_only_change(&self, current: WorkbookRevision) -> bool {
+        let submitted = match self {
+            Self::Room { submitted_at, .. } | Self::Structure { submitted_at, .. } => submitted_at,
+        };
+        current == WorkbookRevision {
+            revision_gen: submitted.revision_gen.wrapping_add(1),
+            ..*submitted
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2967,7 +2984,7 @@ impl SheetApp {
                     rejection,
                     ..
                 } => (doc, room, rejection),
-                RoomEdit::Image { .. } | RoomEdit::Reorder { .. } => return,
+                RoomEdit::Image { .. } | RoomEdit::DataOperation { .. } => return,
             };
             if *doc == cur_doc && cur_room.as_deref() == Some(room.as_str()) {
                 *rejection = Some(reason.to_owned());
@@ -3551,7 +3568,7 @@ impl SheetApp {
                         StashedRoomEdit::Room { edit: room_edit, .. } => {
                             let res = match room_edit {
                                 RoomEdit::Image { .. } => self.poll_sandbox_image_receipt(room_tx_id),
-                                RoomEdit::Reorder { doc, room } => {
+                                RoomEdit::DataOperation { doc, room } => {
                                     if self.doc_uid != *doc || !self.net.as_ref().is_some_and(|n| n.outbox_session_id() == *room) {
                                         Some(Err("协作会话已变更，无法核实数据操作，请先核对工作簿".into()))
                                     } else {
@@ -3578,6 +3595,8 @@ impl SheetApp {
                             });
                         }
                         Some(Ok(undo_id_opt)) => {
+                            let confirmed_at = WorkbookRevision::from_triple(self.ai_calc_revision());
+                            let only_ai_change = edit.is_only_change(confirmed_at);
                             let mut undo_ids = Vec::new();
                             if let Some(uid) = undo_id_opt {
                                 undo_ids.push(uid);
@@ -3592,7 +3611,7 @@ impl SheetApp {
                                     ..
                                 } => {
                                     let switch = match &room_edit {
-                                        RoomEdit::Reorder { .. } => None,
+                                        RoomEdit::DataOperation { .. } => None,
                                         RoomEdit::Image { switch_to }
                                         | RoomEdit::CanvasObjects { switch_to, .. } => {
                                             switch_to.map(|id| self.ai_sheet_by_identity(id))
@@ -3646,7 +3665,9 @@ impl SheetApp {
                             };
                             self.ai.calc_base = None;
                             self.ai.runtime_python_snapshot = None;
-                            self.refresh_runtime_read_baselines();
+                            if only_ai_change && self.ai_calc_revision() == confirmed_at.as_triple() {
+                                self.refresh_runtime_read_baselines();
+                            }
                             let active_sheet = self.wb.sheet(self.sheet_idx).name.clone();
                             details["active_sheet"] = json!(active_sheet);
                             let receipt = PatchCommitReceipt {
@@ -4534,19 +4555,21 @@ impl SheetApp {
                 }
                 RuntimeReadObs::Comments {
                     target_sheet_id,
-                    args,
+                    mut args,
                     ..
                 } => {
-                    if target_sheet_id.is_none_or(|id| self.ai_sheet_by_identity(id).is_some()) {
-                        let (_, cur_val) = self.tool_inspect_comments(&args);
-                        if cur_val["ok"] == true {
-                            updated.push(RuntimeReadObs::Comments {
-                                target_sheet_id,
-                                args,
-                                result_hash: super::sheet_results::read_json_hash(&cur_val),
-                                read_rev: cur_rev,
-                            });
-                        }
+                    if let Some(id) = target_sheet_id {
+                        let Some(si) = self.ai_sheet_by_identity(id) else { continue };
+                        args["sheet"] = json!(self.wb.sheet(si).name);
+                    }
+                    let (_, cur_val) = self.tool_inspect_comments(&args);
+                    if cur_val["ok"] == true {
+                        updated.push(RuntimeReadObs::Comments {
+                            target_sheet_id,
+                            args,
+                            result_hash: super::sheet_results::read_json_hash(&cur_val),
+                            read_rev: cur_rev,
+                        });
                     }
                 }
                 RuntimeReadObs::Range {
@@ -5063,7 +5086,7 @@ impl SheetApp {
                     let Some(mut spec) = patch_op_to_legacy_tool_spec(op, Some(&sh_name)) else {
                         continue;
                     };
-                    let Some(rect) = checked_ai_range(range) else {
+                    let Some(rect) = checked_ai_data_range(&spec.arguments) else {
                         let _ = reply.send(Err(format!("区域地址无效：{range}")));
                         return;
                     };
@@ -5784,6 +5807,7 @@ impl SheetApp {
                         self.ai.runtime_pending_room_edits.insert(
                             tx_id,
                             StashedRoomEdit::Room {
+                                submitted_at: WorkbookRevision::from_triple(self.ai_calc_revision()),
                                 edit: RoomEdit::SheetTab {
                                     doc: self.doc_uid,
                                     room: net.outbox_session_id(),
@@ -5818,14 +5842,19 @@ impl SheetApp {
                     }
                     last_details = res;
                 }
-                PatchOp::DataOperation { .. } => {
+                PatchOp::DataOperation { action, .. } => {
                     let Some(spec) = patch_op_to_legacy_tool_spec(op, Some(&cur_default)) else {
                         continue;
                     };
                     match self.tool_data_operation(&spec.arguments) {
                         AiToolOutput::Ready(label, res) => {
                             if let Some(id) = res.get("pending_room_tx").and_then(JsonValue::as_u64) {
-                                let _ = reply.send(self.stash_ai_reorder(id, patch.summary));
+                                let kind = if matches!(action, DataOpKind::HighlightDuplicates) {
+                                    PendingRoomTxKind::ConditionalFormat
+                                } else {
+                                    PendingRoomTxKind::Reorder
+                                };
+                                let _ = reply.send(self.stash_ai_data_operation(id, patch.summary, kind));
                                 return;
                             }
                             if res["ok"] != true {
@@ -5939,6 +5968,7 @@ impl SheetApp {
                         self.ai.runtime_pending_room_edits.insert(
                             tx_id,
                             StashedRoomEdit::Room {
+                                submitted_at: WorkbookRevision::from_triple(self.ai_calc_revision()),
                                 edit: RoomEdit::CanvasObjects {
                                     doc: self.doc_uid,
                                     room: net.outbox_session_id(),
@@ -5975,6 +6005,7 @@ impl SheetApp {
                         self.ai.runtime_pending_room_edits.insert(
                             synth_id,
                             StashedRoomEdit::Structure {
+                                submitted_at: WorkbookRevision::from_triple(self.ai_calc_revision()),
                                 receipt,
                                 summary: patch.summary.clone(),
                                 details: details.clone(),
@@ -6048,6 +6079,7 @@ impl SheetApp {
                                 self.ai.runtime_pending_room_edits.insert(
                                     tx_id,
                                     StashedRoomEdit::Room {
+                                        submitted_at: WorkbookRevision::from_triple(self.ai_calc_revision()),
                                         edit,
                                         summary: patch.summary.clone(),
                                         details: details.clone(),
@@ -6134,7 +6166,7 @@ impl SheetApp {
             self.ai.runtime_pending_host_ops.remove(idx) else { unreachable!() };
         let result = match outcome {
             ReorderResult::Rejected => Err(self.status.clone()),
-            ReorderResult::Queued(id) => self.stash_ai_reorder(id, summary),
+            ReorderResult::Queued(id) => self.stash_ai_data_operation(id, summary, PendingRoomTxKind::Reorder),
             ReorderResult::Applied | ReorderResult::Unchanged => {
                 let changed = matches!(outcome, ReorderResult::Applied);
                 if changed {
@@ -6158,13 +6190,19 @@ impl SheetApp {
         let _ = reply.send(result);
     }
 
-    fn stash_ai_reorder(&mut self, room_tx_id: u64, summary: String) -> Result<PatchCommitReceipt, String> {
+    fn stash_ai_data_operation(
+        &mut self,
+        room_tx_id: u64,
+        summary: String,
+        kind: PendingRoomTxKind,
+    ) -> Result<PatchCommitReceipt, String> {
         let Some(net) = self.net.as_ref() else {
             return Err("协作会话已结束，无法确认数据操作。".into());
         };
         let details = json!({"pending_room_tx": room_tx_id});
         self.ai.runtime_pending_room_edits.insert(room_tx_id, StashedRoomEdit::Room {
-            edit: RoomEdit::Reorder { doc: self.doc_uid, room: net.outbox_session_id() },
+            submitted_at: WorkbookRevision::from_triple(self.ai_calc_revision()),
+            edit: RoomEdit::DataOperation { doc: self.doc_uid, room: net.outbox_session_id() },
             summary: summary.clone(),
             details: details.clone(),
             stats: PatchCommitStats::default(),
@@ -6176,7 +6214,7 @@ impl SheetApp {
             undo_ids: Vec::new(),
             collab: CollabDeliveryStatus::PendingRoomEcho {
                 room_tx_id,
-                kind: PendingRoomTxKind::Reorder,
+                kind,
             },
             revision_after: WorkbookRevision::from_triple(self.ai_calc_revision()),
             active_sheet: self.wb.sheet(self.sheet_idx).name.clone(),
@@ -6204,6 +6242,7 @@ impl SheetApp {
                         action: SheetOpKind::Create | SheetOpKind::Rename,
                         ..
                     } | PatchOp::Structure { .. }
+                        | PatchOp::DataOperation { action: DataOpKind::HighlightDuplicates, .. }
                         | PatchOp::Chart { .. }
                         | PatchOp::Pivot { .. }
                         | PatchOp::InsertImages { .. }
@@ -6211,7 +6250,7 @@ impl SheetApp {
             });
             if has_room_async {
                 return Err(
-                    "协作房间中新建/重命名工作表、插删行列、图表/透视表或插图需单独提交等待主持人确认，不能与其它操作合并在同一补丁中"
+                    "协作房间中新建/重命名工作表、插删行列、重复值高亮、图表/透视表或插图需单独提交等待主持人确认，不能与其它操作合并在同一补丁中"
                         .to_owned(),
                 );
             }
@@ -6458,6 +6497,7 @@ impl SheetApp {
                     self.ai.runtime_pending_room_edits.insert(
                         tx_id,
                         StashedRoomEdit::Room {
+                            submitted_at: WorkbookRevision::from_triple(self.ai_calc_revision()),
                             edit: room_edit,
                             summary: summary.clone(),
                             details: details.clone(),

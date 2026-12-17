@@ -545,6 +545,7 @@ pub enum PendingRoomTxKind {
     Image,
     Structure,
     Reorder,
+    ConditionalFormat,
 }
 
 /// Collaboration delivery state returned after committing a patch.

@@ -83,6 +83,182 @@ mod fixtures {
 use fixtures::*;
 
 #[test]
+fn comment_reads_follow_the_sheet_after_an_ai_rename() {
+    let _env = TestEnv::new("ai-rename-comment-source");
+    let ctx = egui::Context::default();
+    let mut app = local(&ctx);
+    let name = app.wb.sheet(0).name.clone();
+    let args = json!({"sheet": name});
+    let (_, comments) = app.tool_inspect_comments(&args);
+    app.record_runtime_read_obs(
+        Some(PendingReadObsSpec::Comments {
+            target_sheet_id: Some(app.wb.sheet(0).identity),
+            args,
+        }),
+        &comments,
+    );
+    let (_, rx) = submit(&mut app, &ctx, vec![PatchOp::ManageSheet {
+        action: SheetOpKind::Rename,
+        name,
+        new_name: Some("备注来源".into()),
+    }]);
+    assert!(rx.try_recv().unwrap().unwrap().mutated_workbook);
+    assert_eq!(app.wb.sheet(0).name, "备注来源");
+    assert!(app.check_runtime_read_drift().is_none());
+    app.wb.sheet_mut(0).notes.insert(
+        sheetcore::CellRef::new(0, 0),
+        sheetcore::notes::Note { r: 0, c: 0, author: "Tester".into(), text: "新增批注".into() },
+    );
+    app.doc_gen = app.doc_gen.wrapping_add(1);
+    assert!(app.check_runtime_read_drift().unwrap().contains("批注"));
+}
+
+#[test]
+fn room_receipt_does_not_accept_a_concurrent_edit_as_an_ai_read() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    let env = TestEnv::new("ai-room-concurrent-read");
+    let ctx = egui::Context::default();
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+    attach(&mut guest);
+    guest.record_runtime_read_obs(
+        Some(PendingReadObsSpec::Range(
+            RuntimeReadKind::InspectSheet,
+            guest.wb.sheet(0).identity,
+            (0, 0, 0, 0),
+        )),
+        &json!({"ok": true}),
+    );
+    assert!(guest.check_runtime_read_drift().is_none());
+    let (cancel, submitted) = submit(&mut guest, &ctx, vec![PatchOp::ManageSheet {
+        action: SheetOpKind::Create,
+        name: "汇总".into(),
+        new_name: None,
+    }]);
+    let CollabDeliveryStatus::PendingRoomEcho { room_tx_id, kind } =
+        submitted.try_recv().unwrap().unwrap().collab else { panic!("missing sheet receipt") };
+    // Pump the network without the AI. Another participant edits the observed
+    // cell after the sheet echo, before the worker even asks for its receipt.
+    until(&mut host, &mut guest, |_, g| g.undo.room_tx_undo_id(room_tx_id).is_some());
+    assert!(guest.check_runtime_read_drift().is_none());
+    assert!(host.switch_sheet_view(0));
+    host.sel = (0, 0);
+    host.sel_end = host.sel;
+    host.begin_edit(Some("200".into()));
+    assert!(host.commit_edit(None));
+    until(&mut host, &mut guest, |_, g| g.wb.sheet(0).value(0, 0) == Value::Number(200.));
+    assert!(guest.check_runtime_read_drift().is_some());
+    let (tx, rx) = mpsc::sync_channel(1);
+    guest.handle_host_await_room_receipt(room_tx_id, kind, cancel, tx, &ctx);
+    guest.advance_pending_host_ops(&ctx);
+    let confirmed = rx.try_recv().unwrap().unwrap();
+    assert_eq!(confirmed.undo_ids, vec![guest.undo.room_tx_undo_id(room_tx_id).unwrap()]);
+    assert!(guest.check_runtime_read_drift().is_some());
+    let revision = guest.ai_calc_revision();
+    let (_, next) = submit(&mut guest, &ctx, vec![data(DataOpKind::ClearContents, "A1")]);
+    assert!(next.try_recv().unwrap().is_err());
+    assert_eq!(revision, guest.ai_calc_revision());
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(200.));
+}
+
+#[test]
+fn room_duplicate_highlight_requires_its_own_confirmed_transaction() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    let env = TestEnv::new("ai-room-highlight");
+    let ctx = egui::Context::default();
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+    attach(&mut guest);
+    let highlight = || data(DataOpKind::HighlightDuplicates, "A:A");
+    let (_, compound) = submit(&mut guest, &ctx, vec![highlight(), data(DataOpKind::ClearContents, "A1")]);
+    assert!(compound.try_recv().unwrap().is_err());
+    assert!(guest.last_forward_paste_tx().is_none());
+    let (cancel, rx) = submit(&mut guest, &ctx, vec![highlight()]);
+    let submitted = rx.try_recv().unwrap().unwrap();
+    assert!(!submitted.mutated_workbook);
+    assert!(submitted.undo_ids.is_empty());
+    let CollabDeliveryStatus::PendingRoomEcho { room_tx_id, kind } = submitted.collab else {
+        panic!("duplicate highlighting must wait for the host")
+    };
+    assert_eq!(kind, PendingRoomTxKind::ConditionalFormat);
+    assert_eq!(guest.last_forward_paste_tx(), Some(room_tx_id));
+    let (tx, rx) = mpsc::sync_channel(1);
+    guest.handle_host_await_room_receipt(room_tx_id, kind, cancel, tx, &ctx);
+    guest.advance_pending_host_ops(&ctx);
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    until(&mut host, &mut guest, |_, g| g.undo.room_tx_undo_id(room_tx_id).is_some());
+    guest.advance_pending_host_ops(&ctx);
+    let confirmed = rx.try_recv().unwrap().unwrap();
+    assert_eq!(confirmed.undo_ids, vec![guest.undo.room_tx_undo_id(room_tx_id).unwrap()]);
+    for app in [&host, &guest] {
+        assert_eq!(app.wb.sheet(0).cf.blocks.len(), 1);
+        assert_eq!(app.wb.sheet(0).cf.blocks[0].ranges, vec![(0, 0, sheetcore::sync::MAX_ROWS - 1, 0)]);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(2.));
+    }
+}
+
+#[test]
+fn whole_axis_data_operation_preview_and_commit_are_limited_to_highlight_duplicates() {
+    let _env = TestEnv::new("ai-whole-axis-data-operation");
+    let ctx = egui::Context::default();
+    let preview = |app: &mut SheetApp, patch: &WorkbookPatch| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        app.handle_host_preview_patch(patch.clone(), CancelToken::new(), tx, &ctx);
+        rx.try_recv().expect("axis preview must finish immediately")
+    };
+
+    for (range, rect) in [
+        ("G:G", (0, 6, sheetcore::sync::MAX_ROWS - 1, 6)),
+        ("3:3", (2, 0, 2, sheetcore::sync::MAX_COLS - 1)),
+    ] {
+        let mut app = local(&ctx);
+        let previous_nav = Some((0, 0, 4, 9));
+        app.interaction.nav_rect = previous_nav;
+        let before = app.ai_calc_revision();
+        for action in [
+            DataOpKind::SortAsc,
+            DataOpKind::SortDesc,
+            DataOpKind::Deduplicate,
+            DataOpKind::MergeSame,
+            DataOpKind::ClearContents,
+        ] {
+            let patch = WorkbookPatch::new("无效的整轴操作", vec![data(action, range)]);
+            let err = preview(&mut app, &patch).unwrap_err();
+            assert!(err.contains("区域地址无效"), "{action:?} {range}: {err}");
+            let (_, rx) = submit(&mut app, &ctx, patch.ops);
+            assert!(rx.try_recv().unwrap().is_err(), "{action:?} {range}");
+        }
+        let mut patch = WorkbookPatch::new(
+            "整轴高亮重复值",
+            vec![data(DataOpKind::HighlightDuplicates, range)],
+        );
+        let diff = preview(&mut app, &patch).unwrap();
+        assert_eq!(diff.sheet_previews.len(), 1);
+        assert_eq!(diff.sheet_previews[0].rects, vec![rect]);
+        assert_eq!(diff.sheet_previews[0].cells.len(), 1);
+        assert_eq!(app.ai_calc_revision(), before);
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(app.wb.sheet(0).cf.blocks.is_empty());
+
+        patch.expected_revision = Some(diff.captured_revision);
+        let (tx, rx) = mpsc::sync_channel(1);
+        app.handle_host_commit_patch(patch, CancelToken::new(), tx, &ctx);
+        let receipt = rx.try_recv().unwrap().unwrap();
+        assert!(receipt.mutated_workbook);
+        assert_eq!(receipt.undo_ids.len(), 1);
+        assert_eq!(app.wb.sheet(0).cf.blocks.len(), 1);
+        assert_eq!(app.wb.sheet(0).cf.blocks[0].ranges, vec![rect]);
+        assert_eq!(app.interaction.nav_rect, previous_nav);
+        assert!(app.apply_undo(false));
+        assert!(app.wb.sheet(0).cf.blocks.is_empty());
+        app.begin_edit(Some("未提交".into()));
+        let (_, rx) = submit(&mut app, &ctx, vec![data(DataOpKind::HighlightDuplicates, range)]);
+        assert!(rx.try_recv().unwrap().is_err());
+        assert_eq!(app.editing.as_ref().unwrap().buf, "未提交");
+        assert!(app.wb.sheet(0).cf.blocks.is_empty());
+        assert_eq!(app.undo.depth(), (0, 1));
+    }
+}
+
+#[test]
 fn stale_or_revoked_reorder_never_claims_or_reverts_manual_edits() {
     let _env = TestEnv::new("ai-reorder-revocation");
     let ctx = egui::Context::default();
