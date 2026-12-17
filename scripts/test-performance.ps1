@@ -36,7 +36,7 @@ function Invoke-PerformanceSample([int]$Index) {
     if ($LASTEXITCODE) { throw "Performance benchmarks or assertions failed ($LASTEXITCODE)" }
     $wave = Get-Content -LiteralPath $wavePath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($wave.commit -cne $sha -or $wave.mode -ne 'Perf') { throw 'Wrong performance sample commit or mode' }
-    $coreBlindspot = @($wave.perf.core_perf_regressions | Where-Object { $_.name -ceq 'sheetcore::release::perf_blindspot_regressions' })
+    $coreBlindspot = @($wave.perf.core_perf_regressions | Where-Object { $_.suite -ceq 'sheetcore::release::perf_blindspot_regressions' })
     if ($coreBlindspot.Count -ne 1 -or $coreBlindspot[0].status -cne 'PASS' -or
         [int]$coreBlindspot[0].failed -ne 0 -or [int]$coreBlindspot[0].ignored -ne 0 -or [int]$coreBlindspot[0].passed -lt 5) {
         throw 'Missing or failed core anti-blind-spot performance regressions (perf_blindspot_regressions)'
