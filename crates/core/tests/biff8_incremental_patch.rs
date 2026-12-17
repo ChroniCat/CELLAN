@@ -10,7 +10,7 @@
 //!   existing cell note text edits (with zero `MSODRAWING`/`OBJ` anchor mutations);
 //! - Combined whole-row `InsertRows` + formula + style + layout edit in a single save;
 //! - Strict fail-closed guards (grid bounds, protected sheets, pivot `SXVIEW` regions, note
-//!   add/delete, modern-only dynamic-array formulas, unsupported objects) leaving original SHA-256
+//!   bounds and protected metadata, modern-only dynamic-array formulas, unsupported objects) leaving original SHA-256
 //!   100% untouched.
 
 use sha2::{Digest, Sha256};
@@ -58,7 +58,7 @@ fn read_cfb_streams(path: &Path) -> BTreeMap<String, Vec<u8>> {
     for p in paths {
         let mut buf = Vec::new();
         cf.open_stream(&p).unwrap().read_to_end(&mut buf).unwrap();
-        out.insert(p.to_string_lossy().into_owned(), buf);
+        out.insert(p.to_string_lossy().replace('\\', "/"), buf);
     }
     out
 }
@@ -685,12 +685,397 @@ fn combined_insert_rows_with_formula_style_and_layout_in_one_save() {
     assert!((re.sheets[0].rows.size(8) - 34.0).abs() <= 1.5);
 }
 
+fn insert_reports_and_thread(
+    wb: &mut sheetcore::model::Workbook,
+) -> (CellRef, sheetcore::notes::ThreadedComment) {
+    use sheetcore::notes::{ThreadEntry, ThreadedComment, new_ooxml_guid};
+    use sheetcore::pivot::Agg;
+    use sheetcore::pivot_engine::{PivotTableModel, compute_table_with_styles, write_table_styled};
+    use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+    let mut source = Sheet::new("销售数据");
+    for (r, header) in ["地区", "东", "西", "东"].iter().enumerate() {
+        source.set(
+            r as u32,
+            0,
+            Cell {
+                value: Value::Text((*header).into()),
+                formula: None,
+            },
+        );
+        source.set(
+            r as u32,
+            1,
+            Cell {
+                value: if r == 0 {
+                    Value::Text("金额".into())
+                } else {
+                    Value::Number(r as f64)
+                },
+                formula: None,
+            },
+        );
+    }
+    assert!(sheetcore::sheet_ops::insert_sheet(wb, 0, source));
+    assert!(sheetcore::sheet_ops::insert_sheet(
+        wb,
+        1,
+        Sheet::new("透视报表")
+    ));
+    for top in [2, 22] {
+        let spec = PivotSpec2 {
+            source: (0, 0, 3, 1),
+            rows: vec![AxisField::plain(0)],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: PivotLayout::default(),
+        };
+        let mut model = PivotTableModel::new(
+            format!("报表{top}"),
+            "销售数据".into(),
+            Some(wb.sheets[0].identity),
+            1,
+            (top, 0),
+            spec,
+        );
+        model.ensure_ext_synced();
+        let computed = compute_table_with_styles(&wb.sheets[0], &wb.styles, &model);
+        model.rect = write_table_styled(
+            &mut wb.sheets[1],
+            &mut wb.styles,
+            model.anchor,
+            &computed,
+            &model,
+        );
+        model.last_meta = computed.meta;
+        wb.pivots.push(model);
+    }
+    let key = CellRef::new(1, 6);
+    let topic = ThreadedComment {
+        r: 1,
+        c: 6,
+        resolved: true,
+        entries: ["先核对", "已确认"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| ThreadEntry {
+                id: new_ooxml_guid(),
+                author: format!("同事{i}"),
+                timestamp: "2026-12-17T00:00:00Z".into(),
+                text: t.into(),
+            })
+            .collect(),
+    };
+    wb.sheets[1].threads.insert(key, topic.clone());
+    wb.sheets[1].threads_dirty = true;
+    (key, topic)
+}
+
+#[test]
+fn biff8_wps_foreign_cache_survives_report_insert_refresh_and_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("foreign.xls");
+    std::fs::copy(FIXTURE_INVOICE, &path).unwrap();
+    let orig = read_cfb_streams(&path);
+    let foreign = &orig["/_SX_DB_CUR/0001"];
+    let mut wb = xlsx::load(&path).unwrap();
+    let previous: Vec<_> = wb.sheets.iter().map(|s| (s.name.clone(), s.visibility())).collect();
+    let (key, _) = insert_reports_and_thread(&mut wb);
+    for i in 0..3 {
+        if i == 1 {
+            wb.sheets[1].threads.get_mut(&key).unwrap().resolved = false;
+            wb.sheets[1].threads_dirty = true;
+        }
+        if i == 2 {
+            wb.pivots.clear();
+            wb.sheets[1].threads.clear();
+            wb.sheets[1].threads_dirty = true;
+        }
+        xlsx::save_atomic(&path, &wb).unwrap();
+        wb = xlsx::load(&path).unwrap();
+        assert_eq!(wb.pivots.len(), if i < 2 { 2 } else { 0 });
+        assert_eq!(wb.sheets.len(), previous.len() + 2);
+        for (sh, (name, visible)) in wb.sheets[2..].iter().zip(&previous) {
+            assert_eq!((&sh.name, sh.visibility()), (name, *visible));
+        }
+        let streams = read_cfb_streams(&path);
+        assert_eq!(&streams["/_SX_DB_CUR/0001"], foreign);
+        assert_eq!(streams.keys().filter(|k| k.contains("_SX_DB_CUR/")).count(), wb.pivots.len() + 1);
+        assert!(streams.contains_key("/ETExtData"));
+    }
+}
+
+#[test]
+fn biff8_native_fresh_reports_and_comments_survive_second_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reports.xls");
+
+    let mut wb = sheetcore::model::Workbook::new_blank();
+    wb.sheets.clear();
+    let (key, topic) = insert_reports_and_thread(&mut wb);
+
+    let mut unsupported = wb.clone();
+    unsupported.sheets[0].foreign_anchors.push(sheetcore::textbox::ForeignAnchor {
+        edit_as: sheetcore::textbox::AnchorEditAs::TwoCell,
+        is_one_cell: false,
+        from: (1, 0, 2, 0),
+        to: Some((3, 0, 4, 0)),
+    });
+    assert!(xlsx::save_atomic(&path, &unsupported).is_err());
+    assert!(!path.exists());
+
+    let receipt = xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+    wb.path = Some(path.clone());
+    receipt.apply_to(&mut wb);
+    assert!(wb.biff8_source.is_some());
+    wb.sheets[1].threads.get_mut(&key).unwrap().resolved = false;
+    wb.sheets[1].threads_dirty = true;
+    wb.sheets[0].set(
+        5,
+        1,
+        Cell {
+            formula: None,
+            value: Value::Number(123.),
+        },
+    );
+    xlsx::save_atomic(&path, &wb).unwrap();
+    let reopened = xlsx::load(&path).unwrap();
+    assert_eq!(reopened.pivots.len(), 2);
+    assert_eq!(reopened.sheets[0].value(5, 1), Value::Number(123.));
+    assert!(!reopened.sheets[1].threads[&key].resolved);
+    assert_eq!(reopened.sheets[1].threads[&key].entries, topic.entries);
+    let mut tampered = cfb::open_rw(&path).unwrap();
+    let mut stream = tampered.open_stream("/CELLAN.BIFF8").unwrap();
+    std::io::Write::write_all(&mut stream, b"broken").unwrap();
+    drop(stream);
+    drop(tampered);
+    let sha = sha256_file(&path);
+    let (recovered, diag) = xlsx::load_diag(&path).unwrap();
+    assert!(diag.has_fatal() && recovered.load_incomplete && recovered.biff8_source.is_none());
+    assert!(recovered.pivots.is_empty() && recovered.sheets[1].threads.is_empty());
+    assert!(recovered.sheets[1].notes.contains_key(&key));
+    assert_eq!(recovered.sheets[0].value(5, 1), Value::Number(123.));
+    assert!(xlsx::save_atomic(&path, &recovered).is_err());
+    assert_eq!(sha256_file(&path), sha);
+}
+
+#[test]
+fn biff8_clean_xls_can_add_discussion_without_conversion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("simple.xls");
+    let wb = sheetcore::model::Workbook::new_blank();
+    xlsx::save_atomic(&path, &wb).unwrap();
+    let mut edit = xlsx::load(&path).unwrap();
+    let key = CellRef::new(0, 0);
+    let thread = sheetcore::notes::ThreadedComment {
+        r: 0,
+        c: 0,
+        resolved: false,
+        entries: vec![sheetcore::notes::ThreadEntry {
+            id: sheetcore::notes::new_ooxml_guid(),
+            author: "作者".into(),
+            timestamp: "2026-12-17T01:00:00Z".into(),
+            text: "待确认".into(),
+        }],
+    };
+    edit.sheets[0].threads.insert(key, thread.clone());
+    edit.sheets[0].threads_dirty = true;
+    xlsx::save_atomic(&path, &edit).unwrap();
+    let reopened = xlsx::load(&path).unwrap();
+    assert_eq!(reopened.sheets[0].threads[&key], thread);
+}
+
+#[test]
+fn biff8_native_insert_report_multiple_pivots_and_threaded_notes_repeat_save() {
+    use sheetcore::pivot_engine::{compute_table_with_styles, write_table_styled};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reports.xls");
+    std::fs::copy(FIXTURE_METADATA, &path).unwrap();
+    let orig = read_cfb_streams(&path);
+    let (mut wb, _) = xlsx::load_diag(&path).unwrap();
+    assert!(wb.biff8_source.is_some());
+    let count = wb.sheets.len();
+    let original_names: Vec<_> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+    let (key, topic) = insert_reports_and_thread(&mut wb);
+    let note = Note {
+        r: 10,
+        c: 5,
+        author: "Tester".into(),
+        text: "新增批注".into(),
+    };
+    let note_key = CellRef::new(10, 5);
+    wb.sheets[2].notes.insert(note_key, note.clone());
+    wb.sheets[2].notes_dirty = true;
+    let mut receipt_snapshot = wb.clone();
+    let first = xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+    let mut concurrent = wb.clone();
+    concurrent.pivots[0].name.push('x');
+    concurrent.dirty = false;
+    first.apply_to(&mut concurrent);
+    assert!(concurrent.dirty);
+    receipt_snapshot.sheets[1]
+        .threads
+        .get_mut(&key)
+        .unwrap()
+        .resolved = false;
+    receipt_snapshot.dirty = false;
+    first.apply_to(&mut receipt_snapshot);
+    assert!(receipt_snapshot.dirty && receipt_snapshot.sheets[1].threads_dirty);
+    let mut live = xlsx::load(&path).unwrap();
+    assert_eq!(live.sheets.len(), count + 2);
+    assert_eq!(live.sheets[2].notes[&note_key], note);
+    assert_eq!(live.sheets[1].threads[&key], topic);
+    assert_eq!(
+        live.sheets[2..]
+            .iter()
+            .map(|s| s.name.clone())
+            .collect::<Vec<_>>(),
+        original_names
+    );
+    assert_eq!(live.pivots.len(), 2);
+    assert_eq!(
+        live.pivots[0].source_sheet_id,
+        Some(live.sheets[0].identity)
+    );
+    assert_eq!(live.pivots[1].target_sheet, 1);
+    for (name, bytes) in &orig {
+        if name != "/Workbook" {
+            assert_eq!(&read_cfb_streams(&path)[name], bytes, "lost {name}");
+        }
+    }
+    let streams = read_cfb_streams(&path);
+    assert_eq!(
+        streams.keys().filter(|k| k.contains("_SX_DB_CUR/")).count(),
+        2
+    );
+    let raw = read_workbook_stream(&path);
+    // Excel file validation refuses an SXVIEW inside a BIFF8 worksheet whose
+    // BOF verLowestBiff is zero, even if the cell data itself parses correctly.
+    let mut off = 0;
+    let mut tabs = Vec::new();
+    loop {
+        let tag = u16::from_le_bytes(raw[off..off + 2].try_into().unwrap());
+        let size = u16::from_le_bytes(raw[off + 2..off + 4].try_into().unwrap()) as usize;
+        if tag == 0x000a {
+            break;
+        }
+        if tag == 0x85 {
+            tabs.push(u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap()) as usize);
+        }
+        off += 4 + size;
+    }
+    assert_eq!(raw[tabs[1] + 16], 6);
+    let projected = sheetcore::notes::parse_xls_notes_stream(&raw);
+    assert!(projected["透视报表"].contains(&topic.summary_note()));
+    live.sheets[0].set(
+        1,
+        1,
+        Cell {
+            value: Value::Number(101.),
+            formula: None,
+        },
+    );
+    for p in &mut live.pivots {
+        let computed = compute_table_with_styles(&live.sheets[0], &live.styles, p);
+        p.rect = write_table_styled(
+            &mut live.sheets[1],
+            &mut live.styles,
+            p.anchor,
+            &computed,
+            p,
+        );
+        p.last_meta = computed.meta;
+    }
+    live.sheets[2].notes.remove(&note_key);
+    live.sheets[2].notes_dirty = true;
+    live.sheets[1].threads.get_mut(&key).unwrap().resolved = false;
+    live.sheets[1].threads_dirty = true;
+    xlsx::save_atomic_with_receipt(&path, &live)
+        .unwrap()
+        .apply_to(&mut live);
+    assert!(!live.sheets[1].threads_dirty && !live.sheets[2].notes_dirty);
+    let reopened = xlsx::load(&path).unwrap();
+    assert_eq!(reopened.pivots.len(), 2);
+    assert!(!reopened.sheets[2].notes.contains_key(&note_key));
+    assert!(!reopened.sheets[1].threads[&key].resolved);
+    for p in &reopened.pivots {
+        assert_eq!(
+            reopened.sheets[1].value(p.rect.2, p.rect.3),
+            Value::Number(106.)
+        );
+    }
+    let updated = read_cfb_streams(&path);
+    assert_eq!(
+        updated.keys().filter(|k| k.contains("_SX_DB_CUR/")).count(),
+        2
+    );
+    assert_ne!(updated["/_SX_DB_CUR/0001"], streams["/_SX_DB_CUR/0001"]);
+    let before = sha256_file(&path);
+    let mut invalid = reopened.clone();
+    invalid.pivots[0].spec.source.2 = 65536;
+    assert!(xlsx::save_atomic(&path, &invalid).is_err());
+    assert_eq!(sha256_file(&path), before);
+    let mut invalid = reopened.clone();
+    invalid.pivots[0]
+        .spec
+        .filters
+        .push(sheetcore::pivot_multi::FilterField {
+            col: 0,
+            keep: Vec::new(),
+        });
+    assert!(xlsx::save_atomic(&path, &invalid).is_err());
+    assert_eq!(sha256_file(&path), before);
+    let mut invalid = reopened.clone();
+    invalid.protection_dirty = true;
+    assert!(xlsx::save_atomic(&path, &invalid).is_err());
+    assert_eq!(sha256_file(&path), before);
+    let mut invalid = reopened.clone();
+    invalid.pivots[0].last_meta.label_merges.push((7, 3, 7, 4));
+    assert!(xlsx::save_atomic(&path, &invalid).is_err());
+    assert_eq!(sha256_file(&path), before);
+    let mut invalid = reopened.clone();
+    invalid.pivots[1].id = invalid.pivots[0].id;
+    assert!(xlsx::save_atomic(&path, &invalid).is_err());
+    assert_eq!(sha256_file(&path), before);
+    let copy = dir.path().join("副本.xls");
+    xlsx::save_atomic(&copy, &reopened).unwrap();
+    assert_eq!(sha256_file(&path), before);
+    let mut from_copy = xlsx::load(&copy).unwrap();
+    assert_eq!(from_copy.pivots.len(), 2);
+    from_copy.pivots.clear();
+    from_copy.sheets[1].threads.clear();
+    xlsx::save_atomic(&copy, &from_copy).unwrap();
+    let removed = xlsx::load(&copy).unwrap();
+    assert!(removed.pivots.is_empty() && removed.sheets[1].threads.is_empty());
+    assert!(!removed.sheets[1].notes.contains_key(&key));
+    assert!(
+        !read_cfb_streams(&copy)
+            .keys()
+            .any(|k| k.contains("_SX_DB_CUR/") || k.ends_with("CELLAN.BIFF8"))
+    );
+    let mut damaged = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut damaged, b"other").unwrap();
+    drop(damaged);
+    let changed = sha256_file(&path);
+    assert!(xlsx::save_atomic(&path, &reopened).is_err());
+    assert_eq!(sha256_file(&path), changed);
+}
+
 #[test]
 fn fail_closed_guards_leave_original_sha256_unchanged() {
     assert!(!sheetcore::office_compat::enabled());
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Metadata fixture: grid overflow, adding/deleting note, adding sheet, sparkline, modern formula
+    // 1. Metadata fixture: grid overflow, invalid notes, unsupported new sheet, modern formula
     let meta = dir.path().join("meta_guard.xls");
     std::fs::copy(FIXTURE_METADATA, &meta).unwrap();
     let orig_meta_hash = sha256_file(&meta);
@@ -737,12 +1122,12 @@ fn fail_closed_guards_leave_original_sha256_unchanged() {
             }),
         ),
         (
-            "add new note",
+            "add note beyond the grid",
             Box::new(|w: &mut sheetcore::model::Workbook| {
                 w.sheets[0].notes.insert(
-                    CellRef::new(10, 5),
+                    CellRef::new(65536, 5),
                     Note {
-                        r: 10,
+                        r: 65536,
                         c: 5,
                         author: "Tester".into(),
                         text: "新增批注".into(),
@@ -751,15 +1136,16 @@ fn fail_closed_guards_leave_original_sha256_unchanged() {
             }),
         ),
         (
-            "delete existing note",
+            "delete note with unsupported protection edit",
             Box::new(|w: &mut sheetcore::model::Workbook| {
                 w.sheets[0].notes.clear();
+                w.protection_dirty = true;
             }),
         ),
         (
-            "add new sheet",
+            "add new sheet with invalid name",
             Box::new(|w: &mut sheetcore::model::Workbook| {
-                w.sheets.push(Sheet::new("ExtraSheet"));
+                w.sheets.push(Sheet::new("Extra/Sheet"));
             }),
         ),
         (

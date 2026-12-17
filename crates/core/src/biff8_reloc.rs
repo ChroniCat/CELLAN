@@ -2822,12 +2822,13 @@ impl StyleAppender {
         &self.xf_locked
     }
 
-    /// Exact `CellStyle` that `xls_style::BiffStyleBuilder` decodes for `ixfe`.
+    /// A decoded implicit XF is interned as style ID 0 by finish_interned.
+    /// StyleTable::new initializes that slot with the 11-point workbook default.
     pub(crate) fn projected_style(&self, ixfe: u16) -> crate::style::CellStyle {
         self.decoded_xfs
             .get(usize::from(ixfe))
             .and_then(|o| o.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(crate::style::CellStyle::default_dark)
     }
 
     fn nearest_palette_index(&self, rgb: [u8; 3]) -> (u16, [u8; 3]) {

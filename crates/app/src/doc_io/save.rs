@@ -400,6 +400,15 @@ pub(crate) fn receive_host_save_with_watermark(
     }
 }
 
+fn save_failure_actions(format_paused: bool) -> Vec<(String, NoticeAction)> {
+    let mut actions = Vec::new();
+    if !format_paused {
+        actions.push(("重试".into(), NoticeAction::RetrySave));
+    }
+    actions.push(("另存为".into(), NoticeAction::SaveAs));
+    actions
+}
+
 pub(crate) fn format_save_error_detail(wb: &Workbook, error: String) -> String {
     let humanized = crate::document_tasks::humanize_save_error_text(&error);
     if (error.contains("原包写回只接受")
@@ -1299,17 +1308,14 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         level: NoticeLevel::Error,
                         title: "保存失败".into(),
                         detail,
-                        actions: vec![
-                            ("重试".into(), NoticeAction::RetrySave),
-                            ("另存为".into(), NoticeAction::SaveAs),
-                        ],
+                        actions: save_failure_actions(c.tasks.autosave_paused_for_format.is_some()),
                         tag: Some("save_err"),
                         target_doc_uid: Some(*c.doc_uid),
                     });
                 }
             };
         }
-        let mut parked_save_err: Option<(u64, String, String)> = None;
+        let mut parked_save_err: Option<(u64, String, String, bool)> = None;
         for tab in &mut c.workspace.tabs {
             let TabSlot::Parked(doc) = tab else { continue };
             poll_csv_export(
@@ -1465,15 +1471,17 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             level: NoticeLevel::Error,
                             title: format!("{} 保存失败", doc.title),
                             detail: detail.clone(),
-                            actions: vec![
-                                ("重试".into(), NoticeAction::RetrySave),
-                                ("另存为".into(), NoticeAction::SaveAs),
-                            ],
+                            actions: save_failure_actions(doc.core.tasks.autosave_paused_for_format.is_some()),
                             tag: Some("save_err"),
                             target_doc_uid: Some(doc.core.doc_uid),
                         };
                         doc.state.load.notice = Some(banner);
-                        parked_save_err = Some((doc.core.doc_uid, doc.title.clone(), detail));
+                        parked_save_err = Some((
+                            doc.core.doc_uid,
+                            doc.title.clone(),
+                            detail,
+                            doc.core.tasks.autosave_paused_for_format.is_some(),
+                        ));
                     }
                 }
             }
@@ -1484,15 +1492,12 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             c.workspace.prompt_next_dirty_on_exit = false;
             c.workspace.resume_exit_after_close_choice = false;
         }
-        if let Some((uid, title, error)) = parked_save_err {
+        if let Some((uid, title, error, format_paused)) = parked_save_err {
             notices_to_set.push(NoticeBanner {
                 level: NoticeLevel::Error,
                 title: format!("{title} 保存失败"),
                 detail: error,
-                actions: vec![
-                    ("重试".into(), NoticeAction::RetrySave),
-                    ("另存为".into(), NoticeAction::SaveAs),
-                ],
+                actions: save_failure_actions(format_paused),
                 tag: Some("save_err"),
                 target_doc_uid: Some(uid),
             });

@@ -1277,6 +1277,14 @@ pub(crate) fn rewrite_worksheet(
     rewrite_worksheet_inner(sheet_bytes, edits, xf_locked, intern_sst, false)
 }
 
+/// Build ROW and DBCELL records for a fresh grid with an empty INDEX.
+pub(crate) fn index_generated_sheet(
+    sheet_bytes: &[u8],
+    intern_sst: &mut dyn FnMut(&str) -> Result<u32>,
+) -> Result<RewrittenSheet> {
+    rewrite_worksheet_inner(sheet_bytes, &HashMap::new(), None, intern_sst, true)
+}
+
 fn rewrite_worksheet_inner(
     sheet_bytes: &[u8],
     edits: &HashMap<(u32, u32), Value>,

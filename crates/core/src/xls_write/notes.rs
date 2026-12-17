@@ -38,29 +38,7 @@ impl NoteDrawings {
                 sheet.name
             );
             for (key, note) in sheet.notes.iter() {
-                ensure!(
-                    key.row == note.r && key.col == note.c,
-                    "工作表「{}」批注坐标不一致",
-                    sheet.name
-                );
-                ensure!(
-                    key.row <= u32::from(u16::MAX) && key.col <= u32::from(u8::MAX),
-                    "工作表「{}」批注超出 XLS 范围",
-                    sheet.name
-                );
-                // MS-XLS NoteSh requires 1..54 UTF-16 code units in stAuthor.
-                ensure!(
-                    (1..=54).contains(&note.author.encode_utf16().count()),
-                    "{}!{} 的 XLS 批注作者须为 1 至 54 个 UTF-16 码元",
-                    sheet.name,
-                    crate::model::cell_name(key.row, key.col)
-                );
-                ensure!(
-                    note.text.encode_utf16().count() <= 32_767,
-                    "{}!{} 的 XLS 批注正文超过 32767 个 UTF-16 码元",
-                    sheet.name,
-                    crate::model::cell_name(key.row, key.col)
-                );
+                validate_note(sheet, key, note)?;
             }
             // The caller limits a BIFF8 workbook to 255 sheets.
             id += 1;
@@ -84,8 +62,8 @@ impl NoteDrawings {
             .map(|d| d.shapes.div_ceil(CLUSTER_SIZE))
             .sum::<u32>();
         let mut art = Vec::new();
-        let group = start_art(&mut art, 0x000f, 0xf000); // OfficeArtDggContainer
-        let fdgg = start_art(&mut art, 0, 0xf006);
+        start_art(&mut art, 0x000f, 0xf000); // OfficeArtDggContainer
+        start_art(&mut art, 0, 0xf006);
         push_u32(&mut art, last.first_shape + last.shapes);
         push_u32(&mut art, clusters + 1);
         push_u32(&mut art, drawings().map(|d| d.shapes).sum());
@@ -96,22 +74,7 @@ impl NoteDrawings {
                 push_u32(&mut art, CLUSTER_SIZE.min(d.shapes - first));
             }
         }
-        finish_art(&mut art, fdgg);
-        // Workbook defaults for text fit, fill and line colors.
-        properties(
-            &mut art,
-            &[
-                (0x00bf, 0x0008_0008),
-                (0x0181, 0x0800_0041),
-                (0x01c0, 0x0800_0040),
-            ],
-        );
-        let colors = start_art(&mut art, 0x0040, 0xf11e);
-        for rgb in [0x0800_000d, 0x0800_000c, 0x0800_0017, 0x1000_00f7] {
-            push_u32(&mut art, rgb);
-        }
-        finish_art(&mut art, colors);
-        finish_art(&mut art, group);
+        finish_group(&mut art);
         for (i, chunk) in art.chunks(MAX_BIFF_BODY).enumerate() {
             rec(out, if i == 0 { DRAWING_GROUP } else { CONTINUE }, chunk);
         }
@@ -123,19 +86,8 @@ impl NoteDrawings {
         };
         let mut notes: Vec<_> = sheet.notes.iter().collect();
         notes.sort_unstable_by_key(|(k, _)| (k.row, k.col));
-        let mut art = Vec::new();
-        let container = start_art(&mut art, 0x000f, 0xf002);
-        let dg = start_art(&mut art, drawing.id << 4, 0xf008);
-        push_u32(&mut art, drawing.shapes);
-        push_u32(&mut art, drawing.first_shape + drawing.shapes - 1);
-        finish_art(&mut art, dg);
-        let group = start_art(&mut art, 0x000f, 0xf003);
-        let patriarch = start_art(&mut art, 0x000f, 0xf004);
-        let coords = start_art(&mut art, 0x0001, 0xf009);
-        art.extend_from_slice(&[0; 16]); // OfficeArtFSPGR bounding box
-        finish_art(&mut art, coords);
-        shape(&mut art, 0, drawing.first_shape, 0x0005); // group | patriarch
-        finish_art(&mut art, patriarch);
+        let (mut art, container, group) =
+            drawing_header(drawing.id, drawing.first_shape, drawing.shapes);
         let mut ends = Vec::with_capacity(notes.len());
         for (i, &(key, _)) in notes.iter().enumerate() {
             note_shape(&mut art, key, drawing.first_shape + i as u32 + 1);
@@ -154,14 +106,81 @@ impl NoteDrawings {
             start = end;
         }
         for (i, &(key, note)) in notes.iter().enumerate() {
-            let hidden_row =
-                sheet.hidden_rows.contains(&key.row) || sheet.hidden_rows_user.contains(&key.row);
-            let flags =
-                u16::from(hidden_row) << 7 | u16::from(sheet.hidden_cols.contains(&key.col)) << 8;
+            let flags = note_flags(sheet, key);
             write_note(out, note, i as u16 + 1, flags);
         }
         Ok(())
     }
+}
+
+pub(crate) fn note_flags(sheet: &Sheet, key: &CellRef) -> u16 {
+    let hidden_row =
+        sheet.hidden_rows.contains(&key.row) || sheet.hidden_rows_user.contains(&key.row);
+    u16::from(hidden_row) << 7 | u16::from(sheet.hidden_cols.contains(&key.col)) << 8
+}
+
+pub(crate) fn validate_note(sheet: &Sheet, key: &CellRef, note: &Note) -> Result<()> {
+    ensure!(
+        key.row == note.r && key.col == note.c,
+        "工作表「{}」批注坐标不一致",
+        sheet.name
+    );
+    ensure!(
+        key.row <= u32::from(u16::MAX) && key.col <= u32::from(u8::MAX),
+        "工作表「{}」批注超出 XLS 范围",
+        sheet.name
+    );
+    // MS-XLS NoteSh requires 1..54 UTF-16 code units in stAuthor.
+    ensure!(
+        (1..=54).contains(&note.author.encode_utf16().count()),
+        "{}!{} 的 XLS 批注作者须为 1 至 54 个 UTF-16 码元",
+        sheet.name,
+        crate::model::cell_name(key.row, key.col)
+    );
+    ensure!(
+        note.text.encode_utf16().count() <= 32_767,
+        "{}!{} 的 XLS 批注正文超过 32767 个 UTF-16 码元",
+        sheet.name,
+        crate::model::cell_name(key.row, key.col)
+    );
+    Ok(())
+}
+
+// FDGG ends here. The two fixed record headers start at 0 and 8.
+pub(crate) fn finish_group(art: &mut Vec<u8>) {
+    finish_art(art, 16);
+    // Workbook defaults for text fit, fill and line colors.
+    properties(
+        art,
+        &[
+            (0x00bf, 0x0008_0008),
+            (0x0181, 0x0800_0041),
+            (0x01c0, 0x0800_0040),
+        ],
+    );
+    let colors = start_art(art, 0x0040, 0xf11e);
+    for rgb in [0x0800_000d, 0x0800_000c, 0x0800_0017, 0x1000_00f7] {
+        push_u32(art, rgb);
+    }
+    finish_art(art, colors);
+    finish_art(art, 8);
+}
+
+pub(crate) fn drawing_header(id: u16, first_shape: u32, shapes: u32) -> (Vec<u8>, usize, usize) {
+    let mut art = Vec::new();
+    let container = start_art(&mut art, 0x000f, 0xf002);
+    let dg = start_art(&mut art, id << 4, 0xf008);
+    push_u32(&mut art, shapes);
+    push_u32(&mut art, first_shape + shapes - 1);
+    finish_art(&mut art, dg);
+    let group = start_art(&mut art, 0x000f, 0xf003);
+    let patriarch = start_art(&mut art, 0x000f, 0xf004);
+    let coords = start_art(&mut art, 0x0001, 0xf009);
+    art.extend_from_slice(&[0; 16]); // OfficeArtFSPGR bounding box
+    finish_art(&mut art, coords);
+    shape(&mut art, 0, first_shape, 0x0005); // group | patriarch
+    finish_art(&mut art, patriarch);
+    (art, container, group)
 }
 
 fn start_art(out: &mut Vec<u8>, options: u16, kind: u16) -> usize {
@@ -171,7 +190,7 @@ fn start_art(out: &mut Vec<u8>, options: u16, kind: u16) -> usize {
     out.len()
 }
 
-fn finish_art(out: &mut [u8], body: usize) {
+pub(crate) fn finish_art(out: &mut [u8], body: usize) {
     let len = (out.len() - body) as u32;
     out[body - 4..body].copy_from_slice(&len.to_le_bytes());
 }
@@ -192,7 +211,7 @@ fn properties(out: &mut Vec<u8>, items: &[(u16, u32)]) {
     finish_art(out, body);
 }
 
-fn note_shape(out: &mut Vec<u8>, key: &CellRef, id: u32) {
+pub(crate) fn note_shape(out: &mut Vec<u8>, key: &CellRef, id: u32) {
     let container = start_art(out, 0x000f, 0xf004);
     shape(out, 202, id, 0x0a00); // msosptTextBox, hasAnchor | hasShapeType
     properties(
@@ -221,7 +240,7 @@ fn note_shape(out: &mut Vec<u8>, key: &CellRef, id: u32) {
     finish_art(out, container);
 }
 
-fn write_obj(out: &mut Vec<u8>, object_id: u16) -> Result<()> {
+pub(crate) fn write_obj(out: &mut Vec<u8>, object_id: u16) -> Result<()> {
     let start = begin_rec(out, 0x005d);
     for word in [0x0015, 18, 0x0019, object_id, 0x4011] {
         // FtCmo
@@ -241,7 +260,7 @@ fn write_obj(out: &mut Vec<u8>, object_id: u16) -> Result<()> {
     Ok(())
 }
 
-fn write_txo(out: &mut Vec<u8>, text: &str) {
+pub(crate) fn write_txo(out: &mut Vec<u8>, text: &str) {
     let units = text.encode_utf16().count() as u16;
     let mut txo = [0u8; 18];
     txo[..2].copy_from_slice(&0x0212u16.to_le_bytes()); // left/top, text locked
@@ -272,7 +291,7 @@ fn write_txo(out: &mut Vec<u8>, text: &str) {
     }
 }
 
-fn write_note(out: &mut Vec<u8>, note: &Note, object_id: u16, flags: u16) {
+pub(crate) fn write_note(out: &mut Vec<u8>, note: &Note, object_id: u16, flags: u16) {
     let start = begin_rec(out, 0x001c);
     for word in [note.r as u16, note.c as u16, flags, object_id] {
         push_u16(out, word);

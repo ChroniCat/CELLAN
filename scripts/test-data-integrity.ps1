@@ -97,6 +97,16 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Failed to pre-compile sheetcore data integrity targets ($LASTEXITCODE)" }
 
     Invoke-RequiredTests @("-p", "sheetcore", "--lib") @(
+        "biff8_pivot::tests::empty_wizard_preserves_placeholder_and_cache_identity",
+        "biff8_pivot::tests::large_axis_switches_index_width_and_fills_continue_records",
+        "biff8_pivot::tests::grouped_dates_keep_source_indices_and_calendar_rules",
+        "biff8_note_add::tests::stale_cluster_counter_cannot_reuse_a_live_note_shape",
+        "biff8_note_add::tests::removing_first_note_keeps_chart_and_first_shape_in_the_drawing_record",
+        "biff8_note_add::tests::new_note_drawings_cross_clusters_and_survive_delete_then_add",
+        "biff8_added_sheets::tests::append_indexed_report_preserves_original_biff8_sheets_and_reopens",
+        "biff8_added_sheets::tests::append_repairs_only_recognized_single_id_template_and_preserves_empty_index",
+        "biff8_added_sheets::tests::append_refuses_overflow_unsupported_objects_and_reordered_originals",
+        "xls_write::tests::fresh_xls_has_matching_tab_ids_and_one_window_per_sheet",
         "xlsx::tests::autosave_serializes_sheet_work_and_restores_budget",
         "xlsx::tests::autosave_multisheet_roundtrip_preserves_target_guard",
         "parallel_budget::tests::late_jobs_do_not_wait_for_or_revoke_existing_reservations",
@@ -511,12 +521,16 @@ try {
         "cf12_fail_closed_guards_reject_malformed_overflow_and_continue_frt",
         "features_xls_cf12_colorscale_insert_and_delete_rows_end_to_end")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "biff8_incremental_patch") @(
+        "biff8_wps_foreign_cache_survives_report_insert_refresh_and_removal",
+        "biff8_native_fresh_reports_and_comments_survive_second_save",
+        "biff8_clean_xls_can_add_discussion_without_conversion",
         "biff8_manual_range_overflow_is_refused_but_structural_pinning_survives_resaves",
         "biff8_pattern_fills_roundtrip_fresh_and_incremental_without_xf_growth",
         "formula_edits_shrfmla_master_slave_split_cross_sheet_and_xlfn_roundtrip",
         "style_edits_append_xfs_sync_xfcrc_and_etextdata_preserve_streams_and_save_twice",
         "layout_merges_freeze_zoom_and_existing_note_text_roundtrip",
         "combined_insert_rows_with_formula_style_and_layout_in_one_save",
+        "biff8_native_insert_report_multiple_pivots_and_threaded_notes_repeat_save",
         "fail_closed_guards_leave_original_sha256_unchanged")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "m41_integrity") @(
         "m41_ordinary_spill_clear_all_restores_tail_style",
@@ -561,6 +575,7 @@ try {
         "mid_replace_and_byte_text_ascii_unicode_and_surrogate_parity",
         "regex_jit_multithreaded_concurrent_matching_redos_and_edge_cases")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
+        "xls_perf_ux_tests::biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again",
         "cell_edit::ctrl_enter_tests::cse_full_rect_preflight_and_undo_cover_sparse_tail_across_dense_limit",
         "cell_edit::ctrl_enter_tests::cse_room_broadcast_is_unique_and_preserves_active_anchor_and_row_order",
         "chart_view::tests::dense_scatter_batches_markers_and_shares_exact_hover_hit",

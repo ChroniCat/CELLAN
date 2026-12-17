@@ -849,6 +849,19 @@ fn load_document_contents(
             let (mut wb, mut diag, cells_complete, fast_formulas_complete) =
                 load_biff_native_stream(path, &pf, ctrl.clone())?;
 
+            if is_biff8_xls && pf.has_extra_streams
+                && let Err(e) = biff8::objects::restore(
+                    path, raw_arc.as_deref().map(Vec::as_slice), &pf.wb_stream, &mut wb,
+                )
+            {
+                // An external writer may leave behind an obsolete private stream.
+                // Keep the native grid readable without installing unverified pivot
+                // rectangles or granting an overwrite receipt.
+                diag.biff8_relocatable = false;
+                diag.push(None, "CELLAN.BIFF8", "透视表或批注扩展校验失败",
+                    format!("{e:#}。已保留工作表和传统批注，禁止覆盖原文件。"), true);
+            }
+
             // Without a converter, a fully modeled validation workbook may still
             // have passive CFB properties. Retain its original container so that
             // native writes replace only Workbook, including on later Save As.
@@ -934,7 +947,7 @@ fn load_document_contents(
                             None,
                             "Workbook",
                             "BIFF8 原包写回",
-                            "已保留原文件。普通工作表中可原位修改数值、布尔值、错误值、任意长度文本、清空单元格，并支持未保护工作表的整行增删；其他复杂编辑请另存副本。".into(),
+                            "已保留原文件。普通工作表中可修改单元格、添加工作表、创建常用布局的数据透视表和编辑批注。未保护工作表支持单独增删整行。".into(),
                             false,
                         );
                         if is_preserved_biff_reference_warning(&wb, &diag)
@@ -2538,6 +2551,7 @@ pub struct SaveReceipt {
     biff8_source: Option<[u8;32]>,
     biff8_committed_row_ops: Vec<crate::model::BiffRowOp>,
     biff8_committed_pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
+    biff8_committed_pivots: Vec<crate::pivot_sync::PortablePivotModel>,
     biff8_committed_names: Option<(
         Vec<(String, Option<usize>, String)>,
         std::collections::BTreeSet<(String, Option<usize>)>,
@@ -2679,7 +2693,10 @@ impl SaveReceipt {
                 && wb.pivot_shifts.is_empty()
             {
                 let mut any_post_snapshot_dirty = wb.protection_dirty
-                    || wb.sheets.len() != self.biff8_committed_sheet_dirty.len();
+                    || wb.sheets.len() != self.biff8_committed_sheet_dirty.len()
+                    || !wb.pivots.iter()
+                        .map(|p| crate::pivot_sync::PortablePivotModel::from_model(p, wb))
+                        .eq(self.biff8_committed_pivots.iter().cloned());
                 reconcile_biff8_dirty_flag(
                     &mut wb.names_dirty,
                     self.biff8_committed_names
@@ -3641,6 +3658,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         biff8_source:None,
         biff8_committed_row_ops: Vec::new(),
         biff8_committed_pivot_shifts: Vec::new(),
+        biff8_committed_pivots: Vec::new(),
         biff8_committed_names: None,
         biff8_committed_sheet_dirty: Vec::new(),
         document_signature_source:None,
@@ -5220,16 +5238,24 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         .then(|| collect_trusted_signatures(wb));
     let mut pending_decrypted_cache: Option<(String, Vec<u8>, Option<crate::crypto::EncryptedStageMeta>)> = None;
     let provider = office::uses_provider(wb,path);
-    let patch_biff = biff8::is_original(wb, path);
+    let patch_source = biff8::objects::patch_source(wb, path);
+    let fresh_objects = is_xls && !provider && patch_source.is_none() && biff8::objects::has_reports(wb);
+    let patch_biff = patch_source.is_some() || fresh_objects;
     let mut patch_biff_staged_len: Option<u64> = None;
     let mut patch_xlsb_staged_len: Option<u64> = None;
     let mut receipt = if patch_biff {
-        let (digest, staged_len) = biff8::stage(path, &staged, wb)?;
+        let (digest, staged_len) = match patch_source {
+            Some(source) => biff8::stage(source, &staged, wb)?,
+            None => biff8::objects::stage_fresh(&staged, wb)
+                .map_err(|e| anyhow::anyhow!("无法无损写回 .xls，{e:#}"))?,
+        };
         patch_biff_staged_len = Some(staged_len);
         SaveReceipt {
             biff8_source: Some(digest),
             biff8_committed_row_ops: wb.biff8_row_ops.clone(),
             biff8_committed_pivot_shifts: wb.pivot_shifts.clone(),
+            biff8_committed_pivots: wb.pivots.iter()
+                .map(|p| crate::pivot_sync::PortablePivotModel::from_model(p, wb)).collect(),
             biff8_committed_names: wb
                 .names_dirty
                 .then(|| (wb.names.clone(), wb.hidden_names.clone())),
@@ -7276,7 +7302,11 @@ fn refuse_overwrite_of_source(wb: &Workbook, target: &Path) -> Result<()> {
     if target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xls"))
         && wb.path.as_ref().is_some_and(|p| same_file(p, target))
     {
-        let warnings = crate::xls_write::lossy_features(wb);
+        let warnings = if biff8::objects::has_reports(wb) {
+            crate::xls_write::unsupported_grid_features(wb)
+        } else {
+            crate::xls_write::lossy_features(wb)
+        };
         if !warnings.is_empty() {
             anyhow::bail!("原文件无法无损写回 .xls，请另存为 .xlsx：{}", warnings.join("；"));
         }
