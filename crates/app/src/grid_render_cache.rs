@@ -1396,11 +1396,18 @@ impl CfStatsCache {
     }
 }
 
+struct CfStatsInFlight {
+    doc_uid: u64,
+    sheet_id: u64,
+    cells: CellVersion,
+    cf: cf::CfSheet,
+}
+
 struct CfStatsWorker {
     tx: mpsc::Sender<CfStatsRequest>,
     // Dropping this job's receiver also rejects results arriving after its document closed.
     reply: Option<(u64, mpsc::Receiver<CfStatsDone>)>,
-    in_flight: Option<(u64, CellVersion)>,
+    in_flight: Option<CfStatsInFlight>,
 }
 
 impl CfStatsWorker {
@@ -1443,7 +1450,12 @@ impl CfStatsWorker {
             return false;
         }
         self.reply = Some((doc_uid, rx));
-        self.in_flight = Some((sh.identity, sh.cell_version().clone()));
+        self.in_flight = Some(CfStatsInFlight {
+            doc_uid,
+            sheet_id: sh.identity,
+            cells: sh.cell_version().clone(),
+            cf: sh.cf.clone(),
+        });
         true
     }
 
@@ -1828,7 +1840,11 @@ impl Rules {
         let cf_in_flight = self
             .cf_worker
             .as_ref()
-            .is_some_and(|w| w.in_flight.as_ref().is_some_and(|(id, _)| *id == old_id));
+            .is_some_and(|w| {
+                w.in_flight
+                    .as_ref()
+                    .is_some_and(|f| f.doc_uid == self.active_doc_uid && f.sheet_id == old_id)
+            });
         let mut stashed_charts = std::mem::take(&mut self.charts);
         for entry in stashed_charts.values_mut() {
             entry.screen = None;
@@ -2322,11 +2338,14 @@ impl Rules {
         if has_rules && (local_changed || definitions_changed || forced) && self.stat_area > 0 {
             let offload = !dumping && self.stat_area > 8_192;
             if offload {
-                let target = (sh.identity, sh.cell_version().clone());
                 let worker = self.cf_worker.get_or_insert_with(CfStatsWorker::new);
-                if worker.in_flight.as_ref() != Some(&target)
-                    && !worker.submit(self.active_doc_uid, sh, ctx)
-                {
+                let already_in_flight = worker.in_flight.as_ref().is_some_and(|f| {
+                    f.doc_uid == self.active_doc_uid
+                        && f.sheet_id == sh.identity
+                        && f.cells == *sh.cell_version()
+                        && f.cf == sh.cf
+                });
+                if !already_in_flight && !worker.submit(self.active_doc_uid, sh, ctx) {
                     self.cf_worker = None;
                     stats_changed = cf::refresh_stats(sh, stats);
                 }
@@ -5150,7 +5169,7 @@ mod tests {
                 .cf_inputs
                 .cf_worker
                 .as_ref()
-                .is_some_and(|w| w.in_flight.as_ref().is_some_and(|(id, _)| *id == sh0_id)),
+                .is_some_and(|w| w.in_flight.as_ref().is_some_and(|f| f.sheet_id == sh0_id)),
             "large CF sheet (>8192 stat_area) must offload to cf_worker"
         );
         assert!(
@@ -5262,7 +5281,7 @@ mod tests {
                 .cf_inputs
                 .cf_worker
                 .as_ref()
-                .is_some_and(|w| w.in_flight.as_ref().is_some_and(|(id, _)| *id == sh0_id)),
+                .is_some_and(|w| w.in_flight.as_ref().is_some_and(|f| f.sheet_id == sh0_id)),
             "mutating large CF sheet must submit a new cf_worker job"
         );
 
@@ -5846,5 +5865,137 @@ mod tests {
             !app.caches.cf_inputs.has_charts_cache(),
             "empty chart list must clear charts cache and release SharedList pin"
         );
+    }
+
+    #[test]
+    fn cf_worker_resubmits_when_cf_definitions_change_with_same_cell_version() {
+        let _env = crate::test_env::TestEnv::new("cf-worker-resubmit-cf-change");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Alpha".into()), formula: None });
+            sh.set(500, 0, Cell { value: Value::Text("alpha".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Beta".into()), formula: None });
+            sh.set(600, 1, Cell { value: Value::Text("BETA".into()), formula: None });
+            sh.cf.dxfs.push(cf::Dxf {
+                fill: Some([255, 199, 206]),
+                color: Some([156, 0, 6]),
+                ..Default::default()
+            });
+            sh.cf.blocks.push(cf::CfBlock {
+                ranges: vec![(0, 0, 1_048_575, 0)],
+                rules: vec![cf::CfRule {
+                    kind: cf::CfKind::Dup { unique: false, dxf: 0 },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            });
+        }
+
+        let sh_id = app.wb.sheet(0).identity;
+        let cell_ver = app.wb.sheet(0).cell_version().clone();
+        let cf_v1 = app.wb.sheet(0).cf.clone();
+
+        // Install a real CfStatsWorker whose `in_flight` holds `(doc_uid, sh_id, cell_ver, cf_v1)`
+        // (simulating an in-flight job for cf_v1 when cf_v2 arrives without changing cell_version).
+        let (stale_tx, stale_rx) = mpsc::channel::<CfStatsDone>();
+        let mut worker = CfStatsWorker::new();
+        worker.reply = Some((app.doc_uid, stale_rx));
+        worker.in_flight = Some(CfStatsInFlight {
+            doc_uid: app.doc_uid,
+            sheet_id: sh_id,
+            cells: cell_ver.clone(),
+            cf: cf_v1,
+        });
+        app.caches.cf_inputs.cf_worker = Some(worker);
+        app.caches.cf_inputs.active_doc_uid = app.doc_uid;
+
+        // Add a second whole-column Dup rule on column B without modifying any cell values.
+        app.wb.sheet_mut(0).cf.blocks.push(cf::CfBlock {
+            ranges: vec![(0, 1, 1_048_575, 1)],
+            rules: vec![cf::CfRule {
+                kind: cf::CfKind::Dup { unique: false, dxf: 0 },
+                stop: false,
+                priority: 2,
+            }],
+            pivot: false,
+        });
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        app.caches.cf_stats_gen = u64::MAX;
+        assert_eq!(
+            *app.wb.sheet(0).cell_version(),
+            cell_ver,
+            "adding CF rule must not change cell_version"
+        );
+
+        let outcome = app.caches.cf_inputs.refresh_responsive(
+            app.wb.sheet(0),
+            app.wb.date_system,
+            (app.doc_gen, app.wb.coord_epoch()),
+            true,
+            false,
+            false,
+            &ctx,
+            &mut app.caches.cf_stats,
+        );
+        assert_eq!(outcome, CfRefreshOutcome::Full);
+        assert!(
+            stale_tx
+                .send(CfStatsDone {
+                    sheet_id: sh_id,
+                    cells: cell_ver.clone(),
+                    cf: cf::CfSheet::default(),
+                    stats: cf::CfStats::default(),
+                })
+                .is_err(),
+            "old cf_v1 reply receiver must have been replaced by a fresh cf_v2 submission"
+        );
+        assert_eq!(
+            app.caches
+                .cf_inputs
+                .cf_worker
+                .as_ref()
+                .and_then(|w| w.in_flight.as_ref())
+                .map(|f| f.cf.blocks.len()),
+            Some(2),
+            "in_flight must track the updated cf_v2 definitions"
+        );
+
+        // Wait for worker to settle cf_v2 and verify BOTH column A and column B case-insensitive counts.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let _ = app.caches.cf_inputs.refresh_responsive(
+                app.wb.sheet(0),
+                app.wb.date_system,
+                (app.doc_gen, app.wb.coord_epoch()),
+                false,
+                false,
+                false,
+                &ctx,
+                &mut app.caches.cf_stats,
+            );
+            if app
+                .caches
+                .cf_inputs
+                .cf_worker
+                .as_ref()
+                .is_none_or(|w| w.in_flight.is_none())
+                && app.caches.cf_stats.dup_text_count(1, "beta") == 2
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "cf_v2 stats did not settle: {:?}",
+                app.caches.cf_stats.dup_counts
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.caches.cf_stats.dup_text_count(0, "ALPHA"), 2);
+        assert_eq!(app.caches.cf_stats.dup_text_count(1, "BETA"), 2);
     }
 }

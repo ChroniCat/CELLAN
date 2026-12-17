@@ -10,7 +10,9 @@ pub(super) fn data_bounds(
     op: &str,
 ) -> CellRect {
     let (r1, c1, r2, c2) = requested;
-    if u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) <= 200_000 || op == "clear_contents" {
+    if u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) <= 200_000
+        || matches!(op, "clear_contents" | "highlight_duplicates")
+    {
         return requested;
     }
     let (_, _, last_row, last_col) = sheet.used_bounds().unwrap_or((r1, c1, r1, c1));
@@ -578,7 +580,10 @@ impl SheetApp {
                 let (r1, c1, r2, c2) = match args.get("range") {
                     Some(value) => {
                         let range = value.as_str().ok_or("区域格式无效")?;
-                        if name == "style_range" {
+                        if name == "style_range"
+                            || (name == "data_operation"
+                                && args["op"].as_str() == Some("highlight_duplicates"))
+                        {
                             checked_ai_style_range(range).ok_or("区域地址无效")?
                         } else {
                             checked_ai_range(range).ok_or("区域地址无效")?
@@ -755,7 +760,13 @@ impl SheetApp {
             }
             "data_operation" => {
                 let op = args["op"].as_str()?;
-                let rect = data_bounds(sheet, checked_ai_range(args["range"].as_str()?)?, op);
+                let raw_range = args["range"].as_str()?;
+                let parsed = if op == "highlight_duplicates" {
+                    checked_ai_style_range(raw_range)?
+                } else {
+                    checked_ai_range(raw_range)?
+                };
+                let rect = data_bounds(sheet, parsed, op);
                 let (r1, c1, r2, c2) = rect;
                 match op {
                     "highlight_duplicates" => {

@@ -442,7 +442,8 @@ try {
         "cell_shift_patch::overlay::pivot_overlay_tests::gen9_deferred_overlay_shared_drive_zero_dirty_and_hydrate_manifest_flow",
         "cell_shift_patch::overlay::pivot_overlay_tests::gen9_manifest_finalization_is_idempotent_and_never_resurrects_oversized_in_memory_part",
         "richtext::tests::resolved_run_and_base_run_preserve_partial_unbold_and_mixed_fonts_across_xlsx_roundtrip",
-        "tx::tests::tx_delete_col_intervals_and_structural_with_cells_atomic_undo_redo_and_guards")
+        "tx::tests::tx_delete_col_intervals_and_structural_with_cells_atomic_undo_redo_and_guards",
+        "cf::wave5_cf_incremental_tests::dup_case_insensitive_and_whole_column_dynamic_growth")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",
@@ -1618,7 +1619,9 @@ try {
         "ctx_menu_ops::tests::head_ctx_wps_metrics_menu_structure_and_dispatch",
         "edit_regression_tests::ctx_head_wps_directional_insert_and_multi_selection_ops",
         "edit_regression_tests::ctx_head_wps_stats_strip_copy_formulas_protection_and_xlsx_roundtrip",
-        "edit_regression_tests::ctx_head_wps_copied_axis_freeze_sort_filter_and_collab_sync")
+        "edit_regression_tests::ctx_head_wps_copied_axis_freeze_sort_filter_and_collab_sync",
+        "grid_render_cache::tests::cf_worker_resubmits_when_cf_definitions_change_with_same_cell_version",
+        "wps_regression_tests::highlight_duplicates_whole_column_empty_multi_sel_case_insensitive_and_roundtrip")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

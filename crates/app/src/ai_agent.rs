@@ -2970,7 +2970,13 @@ impl SheetApp {
         }
         let queued_before = self.last_forward_paste_tx();
         let requested = match args.get("range") {
-            Some(range) => match range.as_str().and_then(checked_ai_range) {
+            Some(range) => match range.as_str().and_then(|s| {
+                if op == "highlight_duplicates" {
+                    checked_ai_style_range(s)
+                } else {
+                    checked_ai_range(s)
+                }
+            }) {
                 Some(rect) => rect,
                 None => return ("数据操作失败".into(), json!({"ok": false, "error": "range 格式无效"})).into(),
             },
