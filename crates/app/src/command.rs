@@ -250,6 +250,9 @@ impl SheetApp {
     /// 当前键盘层级，优先级见模块文档。
     pub fn key_layer(&self, ctx: &egui::Context) -> Layer {
         if self.workspace.show_start {
+            if crate::doc_io::tabs::recent_rename::is_open(ctx) {
+                return Layer::Dialog;
+            }
             return Layer::Start;
         }
         let shown = crate::ui_kit::take_dialog_shown(ctx);

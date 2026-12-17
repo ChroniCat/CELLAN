@@ -5,7 +5,45 @@
 
 use std::path::{Path, PathBuf};
 
+mod shell;
+pub(crate) use shell::ShellAction;
+
 pub const MAX: usize = 24;
+
+/// 每类用户触发的文件操作只允许一个阻塞调用在途，断线共享盘不占用工作簿保存线程。
+pub(crate) fn spawn_file_action(
+    busy: &'static std::sync::atomic::AtomicBool,
+    job: impl FnOnce() + Send + 'static,
+) -> Result<(), &'static str> {
+    use crate::i18n::pick;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct InFlight(&'static AtomicBool);
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    if busy.swap(true, Ordering::AcqRel) {
+        return Err(pick("上一项操作尚未结束，请稍后重试", "The previous operation is still active"));
+    }
+    let guard = InFlight(busy);
+    std::thread::Builder::new().name("home-file-action".into()).spawn(move || {
+        let _guard = guard;
+        job();
+    }).map(|_| ()).map_err(|_| pick("无法启动文件操作", "Could not start file operation"))
+}
+
+/// 用于界面和资源管理器的路径表示。不要 canonicalize 离线共享盘。
+pub(crate) fn display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', r"\");
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw
+    }
+}
 
 /// 单帧最多上传的首页缩略图 GPU 纹理数，避免一次性上传尖峰。
 pub(crate) const THUMB_UPLOAD_BUDGET_PER_FRAME: usize = 4;
@@ -285,7 +323,7 @@ impl Drop for ThumbnailWorker {
 /// point can only occupy this worker, never a paint call or an unbounded thread.
 pub struct MetadataWorker {
     wake: eframe::egui::Context,
-    channels: Option<(std::sync::mpsc::SyncSender<PathBuf>, std::sync::mpsc::Receiver<(PathBuf, String, String)>)>,
+    channels: Option<(std::sync::mpsc::SyncSender<PathBuf>, std::sync::mpsc::Receiver<(PathBuf, String, Option<u64>)>)>,
     pending: std::collections::HashSet<PathBuf>,
     thumbs: ThumbnailWorker,
 }
@@ -329,25 +367,23 @@ impl MetadataWorker {
             self.pending.remove(&path);
             if let Some(row) = rows.as_deref_mut().and_then(|list| list.iter_mut().find(|row| row.path == path)) {
                 row.size_txt = size;
-                row.mtime_txt = time;
+                row.modified_ms = time;
             }
         }
     }
 }
 
-fn describe_path(path: &Path) -> (String, String) {
-    if is_network_path(path) { return ("共享盘".into(), String::new()) }
-    let Ok(md) = std::fs::metadata(path) else { return ("—".into(), String::new()) };
+fn describe_path(path: &Path) -> (String, Option<u64>) {
+    if is_network_path(path) { return ("共享盘".into(), None) }
+    let Ok(md) = std::fs::metadata(path) else { return ("—".into(), None) };
     let size = if md.len() >= 1_048_576 {
         format!("{:.1} MB", md.len() as f64 / 1_048_576.0)
     } else {
         format!("{:.1} KB", (md.len() as f64 / 1024.0).max(0.1))
     };
-    let time = md.modified().ok().and_then(|t| t.elapsed().ok()).map(|d| match d.as_secs() {
-        s @ 0..3600 => format!("{} 分钟前", (s / 60).max(1)),
-        s @ 3600..86400 => format!("{} 小时前", s / 3600),
-        s => format!("{} 天前", s / 86400),
-    }).unwrap_or_default();
+    let time = md.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
     (size, time)
 }
 
@@ -460,16 +496,15 @@ pub fn prune_missing_manual() -> usize {
     prune_missing_manual_with(|p| is_network_path(p) || p.is_file())
 }
 
-/// 在后台线程异步执行手动清理失效本地条目，绝不在 UI 线程触盘或触发 SMB 探测；
-/// 完成后返回 `(removed_count, latest_paths)` 并唤醒 UI 重绘。
+/// 在后台探测并清理失效本地条目，仅通知删除数。
+/// 收到通知时再从本地历史读取列表，防止覆盖期间发生的重命名或重新定位。
 pub fn prune_missing_manual_async(
     wake: Option<eframe::egui::Context>,
-) -> std::sync::mpsc::Receiver<(usize, Vec<PathBuf>)> {
+) -> std::sync::mpsc::Receiver<usize> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let removed = prune_missing_manual();
-        let latest = load();
-        let _ = tx.send((removed, latest));
+        let _ = tx.send(removed);
         if let Some(ctx) = wake {
             ctx.request_repaint();
         }
@@ -549,6 +584,37 @@ pub fn forget(path: &Path) {
     if list.len() != before {
         save_entries(&list);
     }
+}
+
+/// 文件已由用户移走时，仅原位更新最近记录。对话框返回后重新核对列表，不探测工作簿。
+pub(crate) fn relink(old: &Path, new: &Path) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+
+    let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = store();
+    let mut list = parse_entries(&std::fs::read_to_string(&path)?);
+    let pos = list
+        .iter()
+        .position(|e| same(&e.path, old))
+        .ok_or(ErrorKind::NotFound)?;
+    if same(&list[pos].path, new) {
+        return Ok(false);
+    }
+    if list.iter().any(|e| same(&e.path, new)) {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    // recent.txt 一行一项，不能让新路径在重读时变成其他记录。
+    let text = new.to_str().ok_or(ErrorKind::InvalidInput)?;
+    if text.is_empty()
+        || text.trim() != text
+        || text.starts_with('*')
+        || text.contains(['\r', '\n'])
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    list[pos].path = new.to_owned();
+    replace_entries(&path, &serialize_entries(&list))?;
+    Ok(true)
 }
 
 /// 文件同目录重命名后同步更新最近打开列表（保留原固定状态与排序位置，若不在列表中则登记新路径）。
@@ -782,7 +848,7 @@ pub(crate) fn same(a: &Path, b: &Path) -> bool {
     a == b || normalize_path_for_compare(a) == normalize_path_for_compare(b)
 }
 
-fn save_entries(list: &[RecentEntry]) {
+fn serialize_entries(list: &[RecentEntry]) -> String {
     let mut body = String::new();
     for e in list {
         if e.pinned {
@@ -791,14 +857,26 @@ fn save_entries(list: &[RecentEntry]) {
         body.push_str(&e.path.display().to_string());
         body.push('\n');
     }
+    body
+}
+
+fn save_entries(list: &[RecentEntry]) {
     let path = store();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let body = serialize_entries(list);
+    if replace_entries(&path, &body).is_err() {
+        // 保留旧入口的尽力写入策略。重新定位要求原子替换成功才确认变更。
+        let _ = std::fs::write(&path, &body);
+    }
+}
+
+fn replace_entries(path: &Path, body: &str) -> std::io::Result<()> {
     let seq = RECENT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
-    if std::fs::write(&tmp, &body).is_ok() {
-        if std::fs::rename(&tmp, &path).is_err() {
+    let result = std::fs::write(&tmp, body).and_then(|()| {
+        if let Err(err) = std::fs::rename(&tmp, path) {
             let replaced = {
                 #[cfg(windows)]
                 {
@@ -824,13 +902,15 @@ fn save_entries(list: &[RecentEntry]) {
                 }
             };
             if !replaced {
-                let _ = std::fs::write(&path, &body);
-                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
             }
         }
-    } else {
-        let _ = std::fs::write(&path, &body);
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
+    result
 }
 
 #[cfg(test)]
@@ -852,7 +932,7 @@ mod tests {
         assert_eq!(rows[0].path, path);
         assert_eq!(rows[0].size_txt, "—");
         assert_eq!(pending.try_recv().unwrap(), path);
-        answer.send((path, "共享盘".into(), String::new())).unwrap();
+        answer.send((path, "共享盘".into(), None)).unwrap();
         app.app.recent_metadata.poll(app.app.recent_cache.as_mut());
         assert_eq!(app.ensure_recent_cache()[0].size_txt, "共享盘");
     }
@@ -892,6 +972,77 @@ mod tests {
         );
         let text = std::fs::read_to_string(&store).unwrap();
         assert!(text.contains("a.xlsx"));
+    }
+
+    #[test]
+    fn relink_preserves_order_pins_and_files_and_rejects_conflicts() {
+        use std::io::ErrorKind;
+
+        let env = TestEnv::new("recent-relink");
+        let first = env.path("首页.xlsx");
+        let old = env.path("原表.xlsx");
+        let new = env.path("迁移后的报表.xlsx");
+        let other = env.path("other.xlsx");
+        std::fs::write(&old, b"original").unwrap();
+        std::fs::write(&new, b"replacement").unwrap();
+        touch(&other);
+        assert!(toggle_pin(&old));
+        assert!(toggle_pin(&first));
+        let mut expected = load_entries();
+        assert_eq!(expected[1].path, old);
+        assert!(expected[1].pinned);
+        let before = std::fs::read(store()).unwrap();
+        assert!(!relink(&old, &env.path("docs/../原表.xlsx")).unwrap());
+        assert_eq!(
+            relink(&old, &other).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            relink(&old, &env.path("a\nb.xlsx")).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(std::fs::read(store()).unwrap(), before);
+
+        assert!(relink(&old, &new).unwrap());
+        expected[1].path = new.clone();
+        assert_eq!(load_entries(), expected);
+        assert_eq!(
+            relink(&old, &first).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        let offline = PathBuf::from(r"\\offline-nas\finance\report.xlsx");
+        assert!(relink(&other, &offline).unwrap());
+        expected[2].path = offline;
+        assert_eq!(load_entries(), expected);
+        assert_eq!(std::fs::read(old).unwrap(), b"original");
+        assert_eq!(std::fs::read(new).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn relink_reports_store_errors_without_losing_history() {
+        let env = TestEnv::new("recent-relink-failure");
+        let old = env.path("old.xls");
+        let new = env.path("new.xls");
+        touch(&old);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            // 允许读取，拒绝替换，模拟另一个进程占用 recent.txt。
+            let _lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(store())
+                .unwrap();
+            assert!(relink(&old, &new).is_err());
+            assert_eq!(load(), vec![old.clone()]);
+        }
+        std::fs::write(store(), [0xff]).unwrap();
+        assert_eq!(
+            relink(&old, &new).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(store()).unwrap(), [0xff]);
     }
 
     #[test]

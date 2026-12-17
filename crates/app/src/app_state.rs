@@ -551,7 +551,7 @@ pub(crate) struct AppRuntimeState {
     /// 启动期后台清理失效最近文件列表的回传通道
     pub(crate) recent_prune_rx: Option<Receiver<Vec<PathBuf>>>,
     /// 用户主动触发后台清理失效本地最近文件的回传通道 `(removed, latest_paths)`
-    pub(crate) recent_manual_prune_rx: Option<Receiver<(usize, Vec<PathBuf>)>>,
+    pub(crate) recent_manual_prune_rx: Option<Receiver<usize>>,
     /// 独立影子自动恢复后台线程
     pub(crate) recovery_worker: Option<recovery::RecoveryWorker>,
     pub(crate) recovery_last_tick: Instant,
@@ -799,7 +799,7 @@ impl ClipboardState {
         self.border_brush_start = None;
     }
 
-    /// 纯文本复制（例如状态栏统计值一键复制）取代系统剪贴板时，退场旧的内部选区/图片剪贴板状态，
+    /// 纯文本或文件引用取代系统剪贴板时，退场旧的内部选区/对象剪贴板状态，
     /// 避免用户随后按 Ctrl+V 时误贴出先前复制的单元格区域或图片。
     pub(crate) fn replace_with_plain_text(&mut self) {
         if let Some(owner) = self.clipboard_owner.take() {
@@ -809,6 +809,7 @@ impl ClipboardState {
         self.clip = None;
         self.clip_pic = None;
         self.pic_clip_obj = None;
+        self.tb_clip_objs.clear();
         self.clip_stamp = None;
         self.clip_seq = None;
         self.clip_seq_pending_sync = false;

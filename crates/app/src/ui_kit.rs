@@ -1358,6 +1358,15 @@ fn menu_row_focus(ui: &egui::Ui, response: &Response, rect: Rect) {
 
 /// 浮层菜单标准行（27px 舒适行高、左对齐、5px 圆角悬停高亮）
 pub fn popup_item(ui: &mut egui::Ui, label: &str, enabled: bool, min_w: f32) -> Response {
+    popup_item_inner(ui, label, enabled, min_w, None)
+}
+
+/// 带前导图标的菜单项，共用普通浮层行的命中区、焦点和主题。
+pub(crate) fn popup_icon_item(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool) -> Response {
+    popup_item_inner(ui, label, enabled, 0.0, Some(icon))
+}
+
+fn popup_item_inner(ui: &mut egui::Ui, label: &str, enabled: bool, min_w: f32, icon: Option<Icon>) -> Response {
     let pal = crate::theme::palette();
     let col = if !enabled {
         disabled_color(pal)
@@ -1367,7 +1376,8 @@ pub fn popup_item(ui: &mut egui::Ui, label: &str, enabled: bool, min_w: f32) -> 
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), FontId::proportional(12.0), col);
-    let w = (galley.size().x + 24.0).max(min_w).max(ui.available_width());
+    let indent = if icon.is_some() { 24.0 } else { 0.0 };
+    let w = (galley.size().x + 24.0 + indent).max(min_w).max(ui.available_width());
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 27.0), sense);
     let bg = anim_state_bg(
@@ -1382,11 +1392,17 @@ pub fn popup_item(ui: &mut egui::Ui, label: &str, enabled: bool, min_w: f32) -> 
     if bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, 5.0, bg);
     }
+    if let Some(icon) = icon {
+        let bounds = Rect::from_center_size(rect.left_center() + Vec2::new(17.0, 0.0), Vec2::splat(15.0));
+        ui_icons::draw_mono(ui.painter(), bounds, icon, col);
+        a11y_role(&resp, label, egui::accesskit::Role::MenuItem, None);
+    } else {
+        a11y_name(&resp, label, enabled, None);
+    }
     let pos = Align2::LEFT_CENTER
-        .anchor_size(egui::pos2(rect.left() + 10.0, rect.center().y), galley.size())
+        .anchor_size(egui::pos2(rect.left() + 10.0 + indent, rect.center().y), galley.size())
         .min;
     ui.painter().galley(pos, galley, col);
-    a11y_name(&resp, label, enabled, None);
     menu_row_focus(ui, &resp, rect);
     resp
 }

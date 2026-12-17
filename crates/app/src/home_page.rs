@@ -16,6 +16,10 @@ use crate::recent;
 use crate::ui_icons::{self, Icon};
 use crate::{HomeRecentEntry, paint_fitted_label, templates, theme, ui_kit, update};
 
+mod recent_menu;
+use recent_menu::RecentMenu;
+
+#[derive(Debug)]
 pub(crate) enum HomePageAction {
     OpenAbout,
     OpenOptions,
@@ -29,6 +33,12 @@ pub(crate) enum HomePageAction {
     ReturnToWorkbook,
     ResumeSession(u64),
     OpenRecent(PathBuf),
+    RenameRecent(PathBuf),
+    RecentShell(PathBuf, recent::ShellAction),
+    CopyRecentFile(PathBuf),
+    CopyRecentText(String),
+    SearchBackups(PathBuf),
+    RelinkRecent(PathBuf),
     CreateFromTemplate(usize),
     OpenDialog,
 }
@@ -118,7 +128,8 @@ fn draw_home_page(
         }
     }
     let search_id = egui::Id::new("home_search");
-    if !ctx.modal_blocking_escape && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    let mut menu = RecentMenu::take(ui.ctx());
+    if menu.is_none() && !ctx.modal_blocking_escape && ui.input(|i| i.key_pressed(egui::Key::Escape))
         && !ui_kit::text_edit_ime_busy(ui.ctx(), search_id)
         && !ui_kit::text_edit_context_menu_open(ui.ctx(), search_id)
     {
@@ -498,7 +509,7 @@ fn draw_home_page(
             egui::pos2(left, top),
             egui::pos2(left + content_w, main.bottom() - margin),
         );
-        action = action.or(draw_home_files(ui, content, pal, ctx));
+        action = action.or(draw_home_files(ui, content, pal, ctx, &mut menu));
     }
 
     ui.ctx().data_mut(|d| d.insert_temp(view_id, view_mode));
@@ -578,6 +589,7 @@ fn draw_home_files(
     rect: Rect,
     pal: theme::ThemePalette,
     ctx: &mut HomePageCtx<'_>,
+    menu: &mut Option<RecentMenu>,
 ) -> Option<HomePageAction> {
     let roomy = rect.height() >= 430.0;
     let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 36.0));
@@ -701,7 +713,13 @@ fn draw_home_files(
     } else {
         // 按原顺序展示两个分组，即使后台元信息尚未返回也不会改变同组文件次序。
         rows.sort_by_key(|row| !row.pinned);
-        let next = recent_list(ui, list, pal, &rows, ctx.home_thumbs, ctx.thumb_worker);
+        let next = recent_list(ui, list, pal, &rows, ctx.home_thumbs, ctx.thumb_worker, menu);
+        if let Some(menu) = menu.take()
+            && !ctx.modal_blocking_escape
+            && let Some(ent) = rows.iter().find(|e| e.path == menu.path)
+        {
+            return menu.show(ui, ent, ctx.home_query.is_empty());
+        }
         action = action.or(next);
     }
     action
@@ -949,6 +967,7 @@ fn recent_list(
     entries: &[&HomeRecentEntry],
     thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
     thumb_worker: &mut recent::ThumbnailWorker,
+    menu: &mut Option<RecentMenu>,
 ) -> Option<HomePageAction> {
     let p = ui.painter_at(rect);
     let mut action = None;
@@ -1043,6 +1062,7 @@ fn recent_list(
                 location_x,
                 show_size,
                 show_time,
+                menu,
             ));
         }
     });
@@ -1059,6 +1079,7 @@ fn recent_row(
     location_x: Option<f32>,
     show_size: bool,
     show_time: bool,
+    menu: &mut Option<RecentMenu>,
 ) -> Option<HomePageAction> {
     let path = &ent.path;
     let pin_btn = Rect::from_center_size(row.right_center() - Vec2::new(54.0, 0.0), Vec2::splat(28.0));
@@ -1069,7 +1090,9 @@ fn recent_row(
         .interact(open, egui::Id::new(("home_row", path)), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let bp = ui.painter_at(row);
-    let row_hov = ui_kit::anim_hover(ui.ctx(), r.id.with("hov"), ui.rect_contains_pointer(row));
+    let over_row = ui.rect_contains_pointer(row);
+    let active = menu.as_ref().map_or(over_row, |m| m.path == *path);
+    let row_hov = ui_kit::anim_hover(ui.ctx(), r.id.with("hov"), active);
     if row_hov > 0.0 {
         bp.rect_filled(
             row.shrink2(Vec2::new(3.0, 1.0)),
@@ -1125,15 +1148,18 @@ fn recent_row(
         );
     };
     if show_size {
-        let size = if ent.size_txt == "共享盘" { pick("共享盘", "Network") } else { &ent.size_txt };
-        metadata(190.0, 73.0, size);
+        metadata(190.0, 73.0, ent.size_label());
     }
-    if show_time {
-        metadata(84.0, 94.0, &ent.mtime_txt);
+    if show_time && let Some(ts) = ent.modified_ms {
+        metadata(84.0, 94.0, &crate::rel_time(ts));
     }
     ui_kit::a11y_name(&r, &ent.name, true, None);
     ui_kit::focus_ring(ui, &r, open, 6.0);
-    let mut action = r.on_hover_text(path_text).clicked().then(|| HomePageAction::OpenRecent(path.clone()));
+    let mut focused = r.has_focus();
+    let mut action = r.clicked().then(|| HomePageAction::OpenRecent(path.clone()));
+    if menu.is_none() {
+        r.on_hover_text(path_text);
+    }
     let pin_label = if ent.pinned { pick("取消固定", "Unpin") } else { pick("固定到顶部", "Pin to top") };
     for (btn, id, icon, label, pin) in [
         (pin_btn, "home_row_pin", Icon::Pin, pin_label, true),
@@ -1156,13 +1182,26 @@ fn recent_row(
         }
         ui_kit::a11y_name(&b, label, true, pin.then_some(ent.pinned));
         ui_kit::focus_ring(ui, &b, btn, 5.0);
-        if b.on_hover_text(format!("{label} · {}", ent.name)).clicked() {
+        focused |= b.has_focus();
+        if b.clicked() {
             action = Some(if pin {
                 HomePageAction::TogglePin(path.clone())
             } else {
                 HomePageAction::RemoveRecent(path.clone())
             });
         }
+        if menu.is_none() {
+            b.on_hover_text(format!("{label} · {}", ent.name));
+        }
+    }
+    // 右键覆盖整行（含两个按钮之间的空隙），仍受滚动区和前景层裁剪。
+    if menu.is_none() && focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2)) {
+        return Some(HomePageAction::RenameRecent(path.clone()));
+    }
+    let keyboard = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    if ui.is_enabled() && (keyboard || (over_row && ui.input(|i| i.pointer.secondary_clicked()))) {
+        *menu = Some(RecentMenu::new(ui.ctx(), path, open, keyboard));
+        return None;
     }
     action
 }
@@ -1697,6 +1736,8 @@ pub(crate) fn paint_template_card_animated(
 mod tests {
     use super::*;
 
+    mod recent_menu_tests;
+
     struct HomeProbe {
         ctx: egui::Context,
         size: Vec2,
@@ -1793,6 +1834,10 @@ mod tests {
         }
 
         fn click_at(&mut self, point: egui::Pos2) -> Vec<HomePageAction> {
+            self.press_at(point, egui::PointerButton::Primary)
+        }
+
+        fn press_at(&mut self, point: egui::Pos2, button: egui::PointerButton) -> Vec<HomePageAction> {
             let mut actions = Vec::new();
             for pressed in [true, false] {
                 let pos = if pressed { point } else { point + Vec2::new(2.0 / self.scale, 0.0) };
@@ -1802,7 +1847,7 @@ mod tests {
                         egui::Event::PointerButton {
                             pos,
                             pressed,
-                            button: egui::PointerButton::Primary,
+                            button,
                             modifiers: egui::Modifiers::NONE,
                         },
                     ])
@@ -1844,6 +1889,50 @@ mod tests {
     }
 
     #[test]
+    fn home_recent_modified_follows_live_language_without_reloading_files() {
+        use crate::i18n::{self, AppLang};
+        let env = crate::test_env::TestEnv::new("home-modified-language");
+        let original = i18n::current_lang();
+        let mut probe = HomeProbe::new(1120.0, 810.0, 1.25);
+        let now = sheetcore::revision::now_ms();
+        let cases = [
+            (0, "刚刚", "Just now"),
+            (60, "1 分钟前", "1 minute ago"),
+            (3540, "59 分钟前", "59 minutes ago"),
+            (3600, "1 小时前", "1 hour ago"),
+            (7200, "2 小时前", "2 hours ago"),
+            (86400, "1 天前", "1 day ago"),
+            (259 * 86400, "259 天前", "259 days ago"),
+        ];
+        for (age, _, _) in cases {
+            let name = format!("{age}.xls");
+            probe.entries.push(HomeRecentEntry {
+                path: env.path(&name), lower_haystack: name.clone(), name,
+                short_dir: String::new(), size_txt: "—".into(),
+                modified_ms: Some(now - age * 1000), pinned: false,
+            });
+        }
+        probe.entries.push(HomeRecentEntry {
+            path: env.path("share.xls"), lower_haystack: "share.xls".into(), name: "share.xls".into(),
+            short_dir: String::new(), size_txt: "共享盘".into(), modified_ms: None, pinned: false,
+        });
+        for lang in [AppLang::ZhCn, AppLang::EnUs, AppLang::ZhCn] {
+            i18n::set_current_lang(lang);
+            let out = probe.frame(vec![]).0;
+            let has = |label: &str| out.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == label)
+            });
+            assert!(has(pick("修改时间", "Modified")));
+            assert!(has(pick("共享盘", "Network")));
+            for (_, zh, en) in cases {
+                assert!(has(pick(zh, en)), "missing {} in {lang:?}", pick(zh, en));
+                assert!(!has(pick(en, zh)));
+            }
+        }
+        i18n::set_current_lang(original);
+    }
+
+    #[test]
     fn home_recent_pins_search_and_row_buttons_are_independent() {
         let env = crate::test_env::TestEnv::new("home-recent-actions");
         let mut probe = HomeProbe::new(810.0, 460.0, 1.25);
@@ -1856,7 +1945,7 @@ mod tests {
                 short_dir: "docs".into(),
                 pinned,
                 size_txt: "—".into(),
-                mtime_txt: String::new(),
+                modified_ms: None,
             });
         }
         let top = probe.button("Budget.xlsx");
@@ -2493,7 +2582,7 @@ mod tests {
                 short_dir: "docs".into(),
                 pinned: false,
                 size_txt: size_txt.into(),
-                mtime_txt: "1 分钟前".into(),
+                modified_ms: Some(sheetcore::revision::now_ms() - 60_000),
             });
         }
 
