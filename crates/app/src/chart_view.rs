@@ -3369,8 +3369,13 @@ fn paint_cartesian(
                             let base_tcol = tl.color.map(rgb).unwrap_or(base_col);
                             let tcol =
                                 focus.map_or(base_tcol, |f| f.apply_series_color(si, base_tcol));
-                            let tpts: Vec<Pos2> = comp
-                                .points
+                            let dec_pts = sheetcore::chart_engine::decimate_xy_for_pixels(
+                                &comp.points,
+                                0.0,
+                                n.saturating_sub(1) as f64,
+                                plot.width(),
+                            );
+                            let tpts: Vec<Pos2> = dec_pts
                                 .iter()
                                 .map(|&(tx, ty)| {
                                     let sx = (plot.min.x
@@ -4144,6 +4149,7 @@ fn paint_funnel(
     if stages.is_empty() {
         return;
     }
+    let stages = sheetcore::chart_engine::cap_funnel_stages_for_height(&stages, plot.height());
     let n = stages.len();
     let row_h = (plot.height() / n as f32).min(46.0);
     let y0 = plot.min.y + (plot.height() - row_h * n as f32) * 0.5;
@@ -4152,7 +4158,7 @@ fn paint_funnel(
     let y_fmt = chart.effective_y_axis().num_fmt;
     let val_fmt = chart_value_label_fmt(chart, s, &y_fmt);
     let caps = chart_label_capabilities(chart);
-    let has_data_labels = chart_has_visible_data_labels(chart);
+    let has_data_labels = chart_has_visible_data_labels(chart) && row_h >= 10.0;
     let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
     let ser_name = series_label_name(s, 0);
 
@@ -4496,8 +4502,12 @@ fn paint_box_whisker(
         // 均值叉号
         cv.line_segment([Pos2::new(cx - 3.5, y_mean - 3.5), Pos2::new(cx + 3.5, y_mean + 3.5)], st);
         cv.line_segment([Pos2::new(cx + 3.5, y_mean - 3.5), Pos2::new(cx - 3.5, y_mean + 3.5)], st);
+        let mut seen_outlier_y: std::collections::HashSet<i32> = std::collections::HashSet::new();
         for &ov in &b.outliers {
-            cv.circle_filled(Pos2::new(cx, y_of(ov)), 3.0, col);
+            let oy = y_of(ov);
+            if seen_outlier_y.insert(oy.round() as i32) {
+                cv.circle_filled(Pos2::new(cx, oy), 3.0, col);
+            }
         }
         if has_data_labels {
             let val_s = format_chart_number(b.median, val_fmt, sys);
@@ -5084,8 +5094,13 @@ fn paint_xy_series(
         if let Some(comp) = compute_trendline(&raw_xy, tl) {
             let base_tcol = tl.color.map(rgb).unwrap_or(base_col);
             let tcol = focus.map_or(base_tcol, |f| f.apply_series_color(si, base_tcol));
-            let tpts: Vec<Pos2> = comp
-                .points
+            let dec_pts = sheetcore::chart_engine::decimate_xy_for_pixels(
+                &comp.points,
+                xsc.min,
+                xsc.max,
+                plot.width(),
+            );
+            let tpts: Vec<Pos2> = dec_pts
                 .iter()
                 .map(|&(tx, ty)| {
                     Pos2::new(
@@ -5859,6 +5874,33 @@ pub fn paint_chart_interactive_overlay_for_surface(
     sys: DateSystem,
     dark_canvas: bool,
 ) -> ChartInteractionOut {
+    paint_chart_interactive_overlay_for_surface_cached(
+        painter,
+        rect,
+        chart,
+        pointer_pos,
+        clicked_pos,
+        double_clicked_pos,
+        selected,
+        sys,
+        dark_canvas,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_chart_interactive_overlay_for_surface_cached(
+    painter: &egui::Painter,
+    rect: Rect,
+    chart: &Chart,
+    pointer_pos: Option<Pos2>,
+    clicked_pos: Option<Pos2>,
+    double_clicked_pos: Option<Pos2>,
+    selected: bool,
+    sys: DateSystem,
+    dark_canvas: bool,
+    cache_key: Option<(u64, u64, u64, u64)>,
+) -> ChartInteractionOut {
     let mut bar_hovered = false;
     let mut bar_action = None;
     if selected && rect.width() >= 60.0 && rect.height() >= 45.0 && !matches!(chart.kind, ChartKind::Unknown) {
@@ -5877,6 +5919,7 @@ pub fn paint_chart_interactive_overlay_for_surface(
             suppress_tooltip,
             sys,
             dark_canvas,
+            cache_key,
         )
     } else {
         let (local, rotation) = chart_local_rect(rect, chart);
@@ -5896,6 +5939,7 @@ pub fn paint_chart_interactive_overlay_for_surface(
             suppress_tooltip,
             sys,
             dark_canvas,
+            cache_key,
         );
         let overlay = painter
             .ctx()
@@ -7249,6 +7293,75 @@ fn paint_focused_plot_overlay(
     }
 }
 
+thread_local! {
+    static OVERLAY_CONTENT_HASH_CACHE: std::cell::RefCell<
+        std::collections::HashMap<u64, ((u64, u64, u64, u64), u64, u64)>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    #[cfg(test)]
+    static OVERLAY_HASH_STATS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[inline]
+fn cheap_chart_meta_fp(chart: &Chart) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    chart.kind.hash(&mut h);
+    chart.rotation.hash(&mut h);
+    chart.title.len().hash(&mut h);
+    chart.title.as_ptr().hash(&mut h);
+    chart.legend.hash(&mut h);
+    chart.legend_pos.hash(&mut h);
+    chart.show_labels.hash(&mut h);
+    chart.style.theme.hash(&mut h);
+    chart.series.len().hash(&mut h);
+    for s in &chart.series {
+        s.hidden.hash(&mut h);
+        s.vals.len().hash(&mut h);
+        s.vals.as_ptr().hash(&mut h);
+        s.xv.len().hash(&mut h);
+        s.cats.len().hash(&mut h);
+        s.sizes.len().hash(&mut h);
+        s.trendlines.len().hash(&mut h);
+        s.color.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn cached_overlay_content_hash(chart: &Chart, cache_key: Option<(u64, u64, u64, u64)>) -> u64 {
+    let Some(gen_key) = cache_key else {
+        return chart.content_hash();
+    };
+    let meta_fp = cheap_chart_meta_fp(chart);
+    let uid = chart.uid.raw();
+    let hit = OVERLAY_CONTENT_HASH_CACHE.with(|c| {
+        c.borrow()
+            .get(&uid)
+            .and_then(|&(k, mfp, hash)| (k == gen_key && mfp == meta_fp).then_some(hash))
+    });
+    if let Some(hash) = hit {
+        #[cfg(test)]
+        OVERLAY_HASH_STATS.with(|s| {
+            let (h, m) = s.get();
+            s.set((h + 1, m));
+        });
+        return hash;
+    }
+    let hash = chart.content_hash();
+    #[cfg(test)]
+    OVERLAY_HASH_STATS.with(|s| {
+        let (h, m) = s.get();
+        s.set((h, m + 1));
+    });
+    OVERLAY_CONTENT_HASH_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(uid, (gen_key, meta_fp, hash));
+    });
+    hash
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_chart_overlay_local(
     painter: &egui::Painter,
@@ -7260,6 +7373,7 @@ fn paint_chart_overlay_local(
     suppress_tooltip: bool,
     sys: DateSystem,
     dark_canvas: bool,
+    cache_key: Option<(u64, u64, u64, u64)>,
 ) -> ChartInteractionOut {
     let mut out = ChartInteractionOut::default();
     if rect.width() < 60.0 || rect.height() < 45.0 || matches!(chart.kind, ChartKind::Unknown) {
@@ -7290,7 +7404,7 @@ fn paint_chart_overlay_local(
         precomputed_fade_t = Some(fade_t);
     }
 
-    let content_hash = chart.content_hash();
+    let content_hash = cached_overlay_content_hash(chart, cache_key);
     let layout = compute_chart_layout_in_hashed(Some(painter), rect, chart, sys, content_hash, dark_canvas);
     let th = effective_chart_theme_on(chart, dark_canvas);
     let supports_focus = chart_supports_series_focus(chart);
@@ -7506,7 +7620,10 @@ fn paint_hover_tooltip(
         }
         ChartKind::Treemap => {
             let tiles = cached_treemap_tiles_local(chart, vis[0].1, plot.size(), content_hash);
-            for (i, t) in tiles.iter().enumerate() {
+            for (i, t) in tiles.iter().enumerate().take(2048) {
+                if t.w <= 1.0 || t.h <= 1.0 {
+                    continue;
+                }
                 let r = Rect::from_min_size(
                     Pos2::new(plot.min.x + t.x, plot.min.y + t.y),
                     Vec2::new(t.w, t.h),
@@ -7530,7 +7647,8 @@ fn paint_hover_tooltip(
             }
         }
         ChartKind::Funnel => {
-            let stages = cached_funnel(chart, vis[0].1, content_hash);
+            let raw_stages = cached_funnel(chart, vis[0].1, content_hash);
+            let stages = sheetcore::chart_engine::cap_funnel_stages_for_height(&raw_stages, plot.height());
             if !stages.is_empty() {
                 let row_h = (plot.height() / stages.len() as f32).min(46.0);
                 let y0 = plot.min.y + (plot.height() - row_h * stages.len() as f32) * 0.5;
@@ -9845,5 +9963,44 @@ mod tests {
         });
 
         crate::theme::set_current_theme(prev_theme);
+    }
+
+    #[test]
+    fn overlay_hover_reuses_cached_content_hash_across_mouse_moves() {
+        OVERLAY_CONTENT_HASH_CACHE.with(|c| c.borrow_mut().clear());
+        OVERLAY_HASH_STATS.with(|s| s.set((0, 0)));
+        let ch = Chart {
+            kind: ChartKind::Line,
+            series: vec![Series {
+                name: "S".into(),
+                vals: (0..20_000).map(|i| i as f64).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(420.0, 260.0));
+        let gen_key = (1u64, 2u64, 3u64, 4u64);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            for step in 0..10 {
+                let ptr = Pos2::new(80.0 + step as f32 * 18.0, 120.0);
+                let _ = paint_chart_interactive_overlay_for_surface_cached(
+                    &p,
+                    rect,
+                    &ch,
+                    Some(ptr),
+                    None,
+                    None,
+                    false,
+                    DateSystem::default(),
+                    false,
+                    Some(gen_key),
+                );
+            }
+        });
+        let (hits, misses) = OVERLAY_HASH_STATS.with(|s| s.get());
+        assert_eq!(misses, 1, "content_hash must run only once when chart is unchanged");
+        assert_eq!(hits, 9, "subsequent hover frames must hit cached content hash");
     }
 }

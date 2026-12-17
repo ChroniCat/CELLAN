@@ -17,6 +17,8 @@ use sheetcore::pivot::{Agg, member_caption, member_date, member_is_selected, mem
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+const AXIS_DATE_PROBE_MAX_CELLS: usize = 64;
+
 #[derive(Clone, Debug)]
 pub(crate) enum PivotRenameTarget {
     ValueCaption { pid: u64, val_idx: usize },
@@ -533,19 +535,82 @@ impl SheetApp {
         if start > r2 {
             return false;
         }
+        // 右键菜单每帧都会走到这里：使用 column_typed_slices 按页扫描，并同时限制
+        // 「已检查非空格」与「已检查数值格」上限，确保 50 万行文本列 O(1) 返回。
         let mut checked = 0usize;
+        let mut seen = 0usize;
         let mut date_hits = 0usize;
         let mut num_hits = 0usize;
-        for (pos, cell) in sh.iter_rect_views((start, col, r2, col)) {
-            if let Value::Number(_) = cell.value().as_ref() {
-                num_hits += 1;
-                let fmt = &self.wb.styles.get(sh.style_of(pos.row, pos.col)).format;
-                if sheetcore::style::is_date_format(fmt) {
-                    date_hits += 1;
+        'slices: for (base_row, slice) in sh.column_typed_slices(start, r2, col) {
+            match slice {
+                sheetcore::store::ColSlice::Numbers {
+                    present,
+                    start: slice_start,
+                    values,
+                } => {
+                    for (off, _) in values.iter().enumerate() {
+                        let r_off = slice_start + off;
+                        if (present[r_off / 64] & (1u64 << (r_off % 64))) == 0 {
+                            continue;
+                        }
+                        seen += 1;
+                        num_hits += 1;
+                        let row = base_row + off as u32;
+                        let fmt = &self.wb.styles.get(sh.style_of(row, col)).format;
+                        if sheetcore::style::is_date_format(fmt) {
+                            date_hits += 1;
+                        }
+                        checked += 1;
+                        if checked >= 24 || seen >= AXIS_DATE_PROBE_MAX_CELLS {
+                            break 'slices;
+                        }
+                    }
                 }
-                checked += 1;
-                if checked >= 24 {
-                    break;
+                sheetcore::store::ColSlice::Values(vals) => {
+                    for (off, v) in vals.iter().enumerate() {
+                        if matches!(v, Value::Empty) {
+                            continue;
+                        }
+                        seen += 1;
+                        if matches!(v, Value::Number(_)) {
+                            num_hits += 1;
+                            let row = base_row + off as u32;
+                            let fmt = &self.wb.styles.get(sh.style_of(row, col)).format;
+                            if sheetcore::style::is_date_format(fmt) {
+                                date_hits += 1;
+                            }
+                            checked += 1;
+                            if checked >= 24 {
+                                break 'slices;
+                            }
+                        }
+                        if seen >= AXIS_DATE_PROBE_MAX_CELLS {
+                            break 'slices;
+                        }
+                    }
+                }
+                sheetcore::store::ColSlice::Mixed(cells) => {
+                    for (off, cell) in cells.iter().enumerate() {
+                        if matches!(cell.value, Value::Empty) {
+                            continue;
+                        }
+                        seen += 1;
+                        if matches!(cell.value, Value::Number(_)) {
+                            num_hits += 1;
+                            let row = base_row + off as u32;
+                            let fmt = &self.wb.styles.get(sh.style_of(row, col)).format;
+                            if sheetcore::style::is_date_format(fmt) {
+                                date_hits += 1;
+                            }
+                            checked += 1;
+                            if checked >= 24 {
+                                break 'slices;
+                            }
+                        }
+                        if seen >= AXIS_DATE_PROBE_MAX_CELLS {
+                            break 'slices;
+                        }
+                    }
                 }
             }
         }
@@ -2437,6 +2502,7 @@ impl SheetApp {
                             .unwrap_or(FieldKind::Text)
                     })
                     .unwrap_or(FieldKind::Text);
+                let selected = super::grid_filter::selected_member_keys(&items, &ext.hidden_items, false);
                 self.pivot_ui.field_settings = Some(FieldSettingsPopup::Axis {
                     pivot_id: pid,
                     is_row,
@@ -2447,6 +2513,7 @@ impl SheetApp {
                     bucket_step: step,
                     top_n_count: tn,
                     search: String::new(),
+                    selected,
                     distinct_items: items,
                 });
             }
@@ -3200,20 +3267,85 @@ impl SheetApp {
 
         match kind {
             FieldKind::Date => {
-                // 扫描源列日期最小/最大值
+                // 使用 column_typed_slices 按页扫描源列日期最小/最大值，避免逐格 value_ref 查找
                 let mut min_d: Option<f64> = None;
                 let mut max_d: Option<f64> = None;
                 let (r1, _, r2, _) = model.spec.source;
-                for r in (r1 + 1)..=r2 {
-                    let v = src_sh.value_ref(r, field.col);
-                    let serial = match v.as_ref() {
-                        Value::Number(n) if n.is_finite() && *n >= 1.0 && *n < 2_958_466.0 => Some(*n),
-                        other => sheetcore::pivot::parse_date_ymd(other)
-                            .and_then(|(y, m, d)| sheetcore::formula::date_to_serial_in(self.wb.date_system, y, m, d)),
-                    };
-                    if let Some(s) = serial {
-                        min_d = Some(min_d.map_or(s, |a| a.min(s)));
-                        max_d = Some(max_d.map_or(s, |a| a.max(s)));
+                let start = r1.saturating_add(1);
+                let ds = self.wb.date_system;
+                let mut record_serial = |s: f64| {
+                    min_d = Some(min_d.map_or(s, |a| a.min(s)));
+                    max_d = Some(max_d.map_or(s, |a| a.max(s)));
+                };
+                if start <= r2 {
+                    for (_base_row, slice) in src_sh.column_typed_slices(start, r2, field.col) {
+                        match slice {
+                            sheetcore::store::ColSlice::Numbers {
+                                present,
+                                start: slice_start,
+                                values,
+                            } => {
+                                if sheetcore::store::ColSlice::numbers_all_present(
+                                    &present,
+                                    slice_start,
+                                    values.len(),
+                                ) {
+                                    for &n in values {
+                                        if n.is_finite() && (1.0..2_958_466.0).contains(&n) {
+                                            record_serial(n);
+                                        }
+                                    }
+                                } else {
+                                    for (off, &n) in values.iter().enumerate() {
+                                        let r_off = slice_start + off;
+                                        if (present[r_off / 64] & (1u64 << (r_off % 64))) != 0
+                                            && n.is_finite()
+                                            && (1.0..2_958_466.0).contains(&n)
+                                        {
+                                            record_serial(n);
+                                        }
+                                    }
+                                }
+                            }
+                            sheetcore::store::ColSlice::Values(vals) => {
+                                for v in vals {
+                                    let serial = match v {
+                                        Value::Empty => None,
+                                        Value::Number(n)
+                                            if n.is_finite() && (1.0..2_958_466.0).contains(n) =>
+                                        {
+                                            Some(*n)
+                                        }
+                                        other => sheetcore::pivot::parse_date_ymd(other)
+                                            .and_then(|(y, m, d)| {
+                                                sheetcore::formula::date_to_serial_in(ds, y, m, d)
+                                            }),
+                                    };
+                                    if let Some(s) = serial {
+                                        record_serial(s);
+                                    }
+                                }
+                            }
+                            sheetcore::store::ColSlice::Mixed(cells) => {
+                                for c in cells {
+                                    let serial = match &c.value {
+                                        Value::Empty => None,
+                                        Value::Number(n)
+                                            if n.is_finite() && (1.0..2_958_466.0).contains(n) =>
+                                        {
+                                            Some(*n)
+                                        }
+                                        other => sheetcore::pivot::parse_date_ymd(other)
+                                            .and_then(|(y, m, d)| {
+                                                sheetcore::formula::date_to_serial_in(ds, y, m, d)
+                                            }),
+                                    };
+                                    if let Some(s) = serial {
+                                        record_serial(s);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 let mut seconds = false;
@@ -4426,5 +4558,44 @@ mod perf_budget_tests {
         dlg.manual_search.clear();
         assert!(!dlg.ensure_filtered_indices());
         assert!(dlg.filtered_indices.is_empty());
+    }
+
+    #[test]
+    fn axis_date_probe_caps_large_text_column_and_detects_date_column() {
+        let _env = crate::test_env::TestEnv::new("pivot-axis-date-probe");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let sh = &mut app.wb.sheets[0];
+        sh.set(0, 0, sheetcore::model::Cell { value: Value::text("Dept"), formula: None });
+        sh.set(0, 1, sheetcore::model::Cell { value: Value::text("Date"), formula: None });
+        let date_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..sheetcore::style::CellStyle::default_dark()
+        });
+        let sh = &mut app.wb.sheets[0];
+        sh.loading = true;
+        for r in 1..=20_000u32 {
+            sh.set(r, 0, sheetcore::model::Cell { value: Value::text("Engineering"), formula: None });
+            sh.set(r, 1, sheetcore::model::Cell { value: Value::Number(45000.0 + (r % 365) as f64), formula: None });
+        }
+        sh.set_style_rect(1, 1, 20_000, 1, date_sid);
+        sh.loading = false;
+
+        let model = PivotTableModel::new(
+            "P".into(),
+            sh.name.clone(),
+            Some(sh.identity),
+            0,
+            (0, 4),
+            sheetcore::pivot_multi::PivotSpec2 {
+                source: (0, 0, 20_000, 1),
+                rows: vec![AxisField::plain(0), AxisField::plain(1)],
+                cols: vec![],
+                filters: vec![],
+                values: vec![],
+                layout: Default::default(),
+            },
+        );
+        assert!(!app.axis_field_looks_like_date(&model, 0, &GroupBy::None));
+        assert!(app.axis_field_looks_like_date(&model, 1, &GroupBy::None));
     }
 }

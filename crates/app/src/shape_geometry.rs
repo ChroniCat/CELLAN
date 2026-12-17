@@ -1112,7 +1112,264 @@ fn build_primitives(
     }
 }
 
+const SHAPE_GEOM_CACHE_MAX: usize = 384;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ShapeGeomCacheKey {
+    kind: ShapeKind,
+    w_half_px: i32,
+    h_half_px: i32,
+    rot_centideg: i32,
+    flip_h: bool,
+    flip_v: bool,
+    adj1_bits: Option<u32>,
+    adj2_bits: Option<u32>,
+}
+
+enum CachedLocalPrim {
+    Polygon { pts: Vec<Pos2>, indices: Vec<u32> },
+    Ring { outer: Vec<Pos2>, inner: Vec<Pos2> },
+    Polyline { pts: Vec<Pos2>, arrows: bool },
+}
+
+struct CachedLocalShape {
+    prims: Vec<CachedLocalPrim>,
+    local_bounds: Rect,
+}
+
+#[derive(Default)]
+struct ShapeGeomLru {
+    clock: u64,
+    map: std::collections::HashMap<ShapeGeomCacheKey, (u64, std::sync::Arc<CachedLocalShape>)>,
+    hits: u64,
+    misses: u64,
+}
+
+thread_local! {
+    static SHAPE_GEOM_CACHE: std::cell::RefCell<ShapeGeomLru> =
+        std::cell::RefCell::new(ShapeGeomLru::default());
+}
+
+#[cfg(test)]
+pub(crate) fn shape_geom_cache_stats_for_test() -> (u64, u64, usize) {
+    SHAPE_GEOM_CACHE.with(|c| {
+        let g = c.borrow();
+        (g.hits, g.misses, g.map.len())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn clear_shape_geom_cache_for_test() {
+    SHAPE_GEOM_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        g.map.clear();
+        g.clock = 0;
+        g.hits = 0;
+        g.misses = 0;
+    });
+}
+
+#[inline]
+fn quantize_adj_opt(v: Option<f32>) -> Option<u32> {
+    v.map(|x| {
+        let q = (x * 1000.0).round() / 1000.0;
+        if q == 0.0 { 0.0f32.to_bits() } else { q.to_bits() }
+    })
+}
+
+fn cached_local_shape(
+    kind: ShapeKind,
+    rect: Rect,
+    rot_deg: f32,
+    flip_h: bool,
+    flip_v: bool,
+    adj1: Option<f32>,
+    adj2: Option<f32>,
+) -> std::sync::Arc<CachedLocalShape> {
+    let w_half_px = (rect.width().max(0.0) * 2.0).round() as i32;
+    let h_half_px = (rect.height().max(0.0) * 2.0).round() as i32;
+    let norm_rot = rot_deg.rem_euclid(360.0);
+    let rot_centideg = ((norm_rot * 100.0).round() as i32).rem_euclid(36_000);
+    let key = ShapeGeomCacheKey {
+        kind,
+        w_half_px,
+        h_half_px,
+        rot_centideg,
+        flip_h,
+        flip_v,
+        adj1_bits: quantize_adj_opt(adj1),
+        adj2_bits: quantize_adj_opt(adj2),
+    };
+    let hit = SHAPE_GEOM_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        g.clock = g.clock.wrapping_add(1);
+        let tick = g.clock;
+        if let Some((last_used, arc)) = g.map.get_mut(&key) {
+            *last_used = tick;
+            let out = std::sync::Arc::clone(arc);
+            g.hits += 1;
+            Some(out)
+        } else {
+            None
+        }
+    });
+    if let Some(arc) = hit {
+        return arc;
+    }
+
+    let local_rect = Rect::from_center_size(
+        Pos2::ZERO,
+        Vec2::new(w_half_px as f32 * 0.5, h_half_px as f32 * 0.5),
+    );
+    let raw_prims = build_primitives(
+        kind,
+        local_rect,
+        rot_centideg as f32 * 0.01,
+        flip_h,
+        flip_v,
+        adj1,
+        adj2,
+    );
+    let mut bounds = Rect::NOTHING;
+    let mut prims = Vec::with_capacity(raw_prims.len());
+    for prim in raw_prims {
+        match prim {
+            ShapePrimitive::Polygon(pts) => {
+                for &p in &pts {
+                    bounds.extend_with(p);
+                }
+                let tris = if pts.len() >= 3 && !kind.is_open_stroke() {
+                    let raw_tris = triangulate_simple_polygon(&pts);
+                    let mut idx = Vec::with_capacity(raw_tris.len() * 3);
+                    for [a, b, c] in raw_tris {
+                        idx.push(a);
+                        idx.push(b);
+                        idx.push(c);
+                    }
+                    idx
+                } else {
+                    Vec::new()
+                };
+                prims.push(CachedLocalPrim::Polygon { pts, indices: tris });
+            }
+            ShapePrimitive::Ring { outer, inner } => {
+                for &p in outer.iter().chain(inner.iter()) {
+                    bounds.extend_with(p);
+                }
+                prims.push(CachedLocalPrim::Ring { outer, inner });
+            }
+            ShapePrimitive::Polyline { pts, arrows } => {
+                for &p in &pts {
+                    bounds.extend_with(p);
+                }
+                prims.push(CachedLocalPrim::Polyline { pts, arrows });
+            }
+        }
+    }
+    if !bounds.is_finite() {
+        bounds = local_rect;
+    }
+    let built = std::sync::Arc::new(CachedLocalShape {
+        prims,
+        local_bounds: bounds,
+    });
+    SHAPE_GEOM_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        g.misses += 1;
+        if g.map.len() >= SHAPE_GEOM_CACHE_MAX {
+            let mut entries: Vec<(ShapeGeomCacheKey, u64)> =
+                g.map.iter().map(|(&k, &(t, _))| (k, t)).collect();
+            entries.sort_unstable_by_key(|&(_, t)| t);
+            let evict_n = entries.len() / 2;
+            for (k, _) in entries.into_iter().take(evict_n) {
+                g.map.remove(&k);
+            }
+        }
+        g.clock = g.clock.wrapping_add(1);
+        let tick = g.clock;
+        g.map.insert(key, (tick, std::sync::Arc::clone(&built)));
+    });
+    built
+}
+
+fn paint_cached_polygon_mesh(
+    painter: &egui::Painter,
+    local_pts: &[Pos2],
+    indices: &[u32],
+    offset: Vec2,
+    color: Color32,
+) {
+    if local_pts.len() < 3 || indices.is_empty() || color.a() == 0 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(local_pts.len());
+    for &p in local_pts {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: p + offset,
+            uv: egui::epaint::WHITE_UV,
+            color,
+        });
+    }
+    mesh.indices.extend_from_slice(indices);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn paint_cached_ring_mesh(
+    painter: &egui::Painter,
+    outer: &[Pos2],
+    inner: &[Pos2],
+    offset: Vec2,
+    color: Color32,
+) {
+    let n = outer.len().min(inner.len());
+    if n < 3 || color.a() == 0 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(n * 2);
+    for i in 0..n {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: outer[i] + offset,
+            uv: egui::epaint::WHITE_UV,
+            color,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: inner[i] + offset,
+            uv: egui::epaint::WHITE_UV,
+            color,
+        });
+    }
+    mesh.indices.reserve(n * 6);
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let o0 = (i * 2) as u32;
+        let i0 = o0 + 1;
+        let o1 = (j * 2) as u32;
+        let i1 = o1 + 1;
+        mesh.indices.extend_from_slice(&[o0, o1, i1, o0, i1, i0]);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn paint_cached_stroked_path(
+    painter: &egui::Painter,
+    local_pts: &[Pos2],
+    offset: Vec2,
+    closed: bool,
+    stroke: Stroke,
+    dash: ShapeLineDash,
+) {
+    if local_pts.len() < 2 || stroke.width <= 0.0 || stroke.color.a() == 0 {
+        return;
+    }
+    let shifted: Vec<Pos2> = local_pts.iter().map(|&p| p + offset).collect();
+    paint_stroked_path(painter, &shifted, closed, stroke, dash);
+}
+
 /// 渲染一个完整的 `TextBox` 矢量形状主体（含阴影、透明度、线宽、虚线、箭头、旋转、翻转与变形参数）。
+/// 局部坐标系几何与耳切分三角网格按 `(kind, size, rot, flip, adj)` 缓存在有界 LRU 中，
+/// 滚动/悬停/同尺寸重绘直接平移提交，带阴影也不再重复跑 `O(V^2)` 三角化。
 pub(crate) fn paint_textbox_shape(
     painter: &egui::Painter,
     rect: Rect,
@@ -1135,7 +1392,7 @@ pub(crate) fn paint_textbox_shape(
                 .then(|| Stroke::new(stroke_w.max(1.5), fallback_line))
         });
 
-    let prims = build_primitives(
+    let cached = cached_local_shape(
         tb.kind,
         rect,
         tb.rot_deg,
@@ -1144,37 +1401,36 @@ pub(crate) fn paint_textbox_shape(
         tb.adj1,
         tb.adj2,
     );
+    let center_off = rect.center().to_vec2();
 
-    // 1) 外阴影
+    // 1) 外阴影（直接复用已三角化的局部网格并叠加阴影偏移）
     if tb.shadow {
-        let off = Vec2::new(3.5 * zoom, 4.5 * zoom);
+        let shadow_off = center_off + Vec2::new(3.5 * zoom, 4.5 * zoom);
         let shadow_col = Color32::from_black_alpha(58);
-        for prim in &prims {
+        for prim in &cached.prims {
             match prim {
-                ShapePrimitive::Polygon(pts) => {
-                    let shifted: Vec<Pos2> = pts.iter().map(|&p| p + off).collect();
+                CachedLocalPrim::Polygon { pts, indices } => {
                     if fill_color.is_some() {
-                        paint_filled_polygon(painter, &shifted, shadow_col);
+                        paint_cached_polygon_mesh(painter, pts, indices, shadow_off, shadow_col);
                     } else {
-                        paint_stroked_path(
+                        paint_cached_stroked_path(
                             painter,
-                            &shifted,
+                            pts,
+                            shadow_off,
                             true,
                             Stroke::new(stroke_w + 1.0, shadow_col),
                             tb.line_dash,
                         );
                     }
                 }
-                ShapePrimitive::Ring { outer, inner } => {
-                    let o: Vec<Pos2> = outer.iter().map(|&p| p + off).collect();
-                    let i: Vec<Pos2> = inner.iter().map(|&p| p + off).collect();
-                    paint_filled_ring(painter, &o, &i, shadow_col);
+                CachedLocalPrim::Ring { outer, inner } => {
+                    paint_cached_ring_mesh(painter, outer, inner, shadow_off, shadow_col);
                 }
-                ShapePrimitive::Polyline { pts, .. } => {
-                    let shifted: Vec<Pos2> = pts.iter().map(|&p| p + off).collect();
-                    paint_stroked_path(
+                CachedLocalPrim::Polyline { pts, .. } => {
+                    paint_cached_stroked_path(
                         painter,
-                        &shifted,
+                        pts,
+                        shadow_off,
                         false,
                         Stroke::new(stroke_w + 1.0, shadow_col),
                         tb.line_dash,
@@ -1185,35 +1441,42 @@ pub(crate) fn paint_textbox_shape(
     }
 
     // 2) 主体填充与描边
-    for prim in &prims {
+    for prim in &cached.prims {
         match prim {
-            ShapePrimitive::Polygon(pts) => {
+            CachedLocalPrim::Polygon { pts, indices } => {
                 if let Some(fc) = fill_color {
-                    paint_filled_polygon(painter, pts, fc);
+                    paint_cached_polygon_mesh(painter, pts, indices, center_off, fc);
                 }
                 if let Some(st) = line_stroke {
-                    paint_stroked_path(painter, pts, true, st, tb.line_dash);
+                    paint_cached_stroked_path(painter, pts, center_off, true, st, tb.line_dash);
                 }
             }
-            ShapePrimitive::Ring { outer, inner } => {
+            CachedLocalPrim::Ring { outer, inner } => {
                 if let Some(fc) = fill_color {
-                    paint_filled_ring(painter, outer, inner, fc);
+                    paint_cached_ring_mesh(painter, outer, inner, center_off, fc);
                 }
                 if let Some(st) = line_stroke {
-                    paint_stroked_path(painter, outer, true, st, tb.line_dash);
-                    paint_stroked_path(painter, inner, true, st, tb.line_dash);
+                    paint_cached_stroked_path(painter, outer, center_off, true, st, tb.line_dash);
+                    paint_cached_stroked_path(painter, inner, center_off, true, st, tb.line_dash);
                 }
             }
-            ShapePrimitive::Polyline { pts, arrows } => {
+            CachedLocalPrim::Polyline { pts, arrows } => {
                 if let Some(st) = line_stroke {
-                    paint_stroked_path(painter, pts, false, st, tb.line_dash);
+                    paint_cached_stroked_path(painter, pts, center_off, false, st, tb.line_dash);
                     if *arrows && pts.len() >= 2 {
-                        paint_arrow_end(painter, pts[0], pts[1], tb.head_arrow, st.color, st.width);
+                        paint_arrow_end(
+                            painter,
+                            pts[0] + center_off,
+                            pts[1] + center_off,
+                            tb.head_arrow,
+                            st.color,
+                            st.width,
+                        );
                         let n = pts.len();
                         paint_arrow_end(
                             painter,
-                            pts[n - 1],
-                            pts[n - 2],
+                            pts[n - 1] + center_off,
+                            pts[n - 2] + center_off,
                             tb.tail_arrow,
                             st.color,
                             st.width,
@@ -1225,7 +1488,7 @@ pub(crate) fn paint_textbox_shape(
     }
 }
 
-/// 为只读 `DisplayShape` 渲染通用几何（保持全 52 种形状一致渲染）。
+/// 为只读 `DisplayShape` 渲染通用几何（保持全 52 种形状一致渲染，共享局部三角网格缓存）。
 pub(crate) fn paint_display_shape_geometry(
     painter: &egui::Painter,
     rect: Rect,
@@ -1237,42 +1500,78 @@ pub(crate) fn paint_display_shape_geometry(
     fallback_line: Color32,
 ) {
     let (head_arrow, tail_arrow) = kind.default_arrows();
-    let prims = build_primitives(kind, rect, 0.0, flip_h, flip_v, None, None);
+    let cached = cached_local_shape(kind, rect, 0.0, flip_h, flip_v, None, None);
+    let center_off = rect.center().to_vec2();
     let eff_line = line.or_else(|| {
         kind.is_open_stroke()
             .then(|| Stroke::new(1.5_f32, fallback_line))
     });
-    for prim in &prims {
+    for prim in &cached.prims {
         match prim {
-            ShapePrimitive::Polygon(pts) => {
+            CachedLocalPrim::Polygon { pts, indices } => {
                 if !kind.is_open_stroke()
                     && let Some(fc) = fill
                 {
-                    paint_filled_polygon(painter, pts, fc);
+                    paint_cached_polygon_mesh(painter, pts, indices, center_off, fc);
                 }
                 if let Some(st) = eff_line {
-                    paint_stroked_path(painter, pts, true, st, ShapeLineDash::Solid);
+                    paint_cached_stroked_path(
+                        painter,
+                        pts,
+                        center_off,
+                        true,
+                        st,
+                        ShapeLineDash::Solid,
+                    );
                 }
             }
-            ShapePrimitive::Ring { outer, inner } => {
+            CachedLocalPrim::Ring { outer, inner } => {
                 if let Some(fc) = fill {
-                    paint_filled_ring(painter, outer, inner, fc);
+                    paint_cached_ring_mesh(painter, outer, inner, center_off, fc);
                 }
                 if let Some(st) = eff_line {
-                    paint_stroked_path(painter, outer, true, st, ShapeLineDash::Solid);
-                    paint_stroked_path(painter, inner, true, st, ShapeLineDash::Solid);
+                    paint_cached_stroked_path(
+                        painter,
+                        outer,
+                        center_off,
+                        true,
+                        st,
+                        ShapeLineDash::Solid,
+                    );
+                    paint_cached_stroked_path(
+                        painter,
+                        inner,
+                        center_off,
+                        true,
+                        st,
+                        ShapeLineDash::Solid,
+                    );
                 }
             }
-            ShapePrimitive::Polyline { pts, arrows } => {
+            CachedLocalPrim::Polyline { pts, arrows } => {
                 if let Some(st) = eff_line {
-                    paint_stroked_path(painter, pts, false, st, ShapeLineDash::Solid);
+                    paint_cached_stroked_path(
+                        painter,
+                        pts,
+                        center_off,
+                        false,
+                        st,
+                        ShapeLineDash::Solid,
+                    );
                     if *arrows && pts.len() >= 2 {
-                        paint_arrow_end(painter, pts[0], pts[1], head_arrow, st.color, st.width);
+                        paint_arrow_end(
+                            painter,
+                            pts[0] + center_off,
+                            pts[1] + center_off,
+                            head_arrow,
+                            st.color,
+                            st.width,
+                        );
                         let n = pts.len();
                         paint_arrow_end(
                             painter,
-                            pts[n - 1],
-                            pts[n - 2],
+                            pts[n - 1] + center_off,
+                            pts[n - 2] + center_off,
                             tail_arrow,
                             st.color,
                             st.width,
@@ -1706,24 +2005,43 @@ fn point_in_polygon(p: Pos2, pts: &[Pos2]) -> bool {
     inside
 }
 
+/// 保守屏幕包围盒（覆盖旋转、线条描边、连接符拐点以及任意外探标注尖端），
+/// 供鼠标移动命中阶段 O(1) 剔除屏外或远离指针的形状，避免对数百个屏外连接符/标注构建几何。
+#[inline]
+pub(crate) fn shape_hit_aabb(rect: Rect, tb: &TextBox) -> Rect {
+    let tol = (tb.line_width_pt * 0.75 + 7.0).clamp(7.0, 14.0);
+    let w = rect.width().abs();
+    let h = rect.height().abs();
+    let base_r = w.hypot(h) * 0.5;
+    let extra_r = if matches!(
+        tb.kind,
+        ShapeKind::Callout
+            | ShapeKind::RectCallout
+            | ShapeKind::OvalCallout
+            | ShapeKind::CloudCallout
+    ) {
+        let a1 = tb.adj1.unwrap_or(-0.25).abs().max(0.5);
+        let a2 = tb.adj2.unwrap_or(0.75).abs().max(0.75);
+        (a1 * w).hypot(a2 * h).max(base_r) + 24.0
+    } else if tb.kind.is_line_like() {
+        let elbow_a = tb.adj1.unwrap_or(0.5).abs().max(1.0);
+        (base_r * elbow_a.max(1.0)) + 24.0
+    } else {
+        base_r + 24.0
+    };
+    let r = extra_r + tol;
+    Rect::from_center_size(rect.center(), Vec2::splat(r * 2.0))
+}
+
 /// 精确命中测试形状本体（支持旋转形状、凹多边形、线条/连接符宽容 8px 描边命中、透明填充文本框内部命中）。
 pub(crate) fn hit_test_shape_body(rect: Rect, tb: &TextBox, pos: Pos2) -> bool {
-    let tol = (tb.line_width_pt * 0.75 + 7.0).clamp(7.0, 14.0);
-    // 快速外接圆/包围盒排除
-    let diag = (rect.width().hypot(rect.height()) * 0.5 + tol + 40.0).max(40.0);
-    if !tb.kind.is_line_like()
-        && !matches!(
-            tb.kind,
-            ShapeKind::Callout
-                | ShapeKind::RectCallout
-                | ShapeKind::OvalCallout
-                | ShapeKind::CloudCallout
-        )
-        && pos.distance(rect.center()) > diag
-    {
+    // 1. O(1) 保守包围盒剔除（涵盖全部 52 种形状，含连接符与任意外探标注尖端）
+    if !shape_hit_aabb(rect, tb).contains(pos) {
         return false;
     }
-    let prims = build_primitives(
+    let tol = (tb.line_width_pt * 0.75 + 7.0).clamp(7.0, 14.0);
+    let local_pos = Pos2::ZERO + (pos - rect.center());
+    let cached = cached_local_shape(
         tb.kind,
         rect,
         tb.rot_deg,
@@ -1732,40 +2050,43 @@ pub(crate) fn hit_test_shape_body(rect: Rect, tb: &TextBox, pos: Pos2) -> bool {
         tb.adj1,
         tb.adj2,
     );
-    for prim in &prims {
+    if !cached.local_bounds.expand(tol).contains(local_pos) {
+        return false;
+    }
+    for prim in &cached.prims {
         match prim {
-            ShapePrimitive::Polygon(pts) => {
+            CachedLocalPrim::Polygon { pts, .. } => {
                 // 文本框即便无填充也允许点中内部区域拖动/编辑（WPS 体验一致）
                 let allow_interior = tb.fill.is_some()
                     || tb.kind == ShapeKind::TextBox
                     || !tb.text.is_empty();
-                if allow_interior && point_in_polygon(pos, pts) {
+                if allow_interior && point_in_polygon(local_pos, pts) {
                     return true;
                 }
                 for i in 0..pts.len() {
-                    if dist_to_segment(pos, pts[i], pts[(i + 1) % pts.len()]) <= tol {
+                    if dist_to_segment(local_pos, pts[i], pts[(i + 1) % pts.len()]) <= tol {
                         return true;
                     }
                 }
             }
-            ShapePrimitive::Ring { outer, inner } => {
+            CachedLocalPrim::Ring { outer, inner } => {
                 if tb.fill.is_some()
-                    && point_in_polygon(pos, outer)
-                    && !point_in_polygon(pos, inner)
+                    && point_in_polygon(local_pos, outer)
+                    && !point_in_polygon(local_pos, inner)
                 {
                     return true;
                 }
                 for ring in [outer, inner] {
                     for i in 0..ring.len() {
-                        if dist_to_segment(pos, ring[i], ring[(i + 1) % ring.len()]) <= tol {
+                        if dist_to_segment(local_pos, ring[i], ring[(i + 1) % ring.len()]) <= tol {
                             return true;
                         }
                     }
                 }
             }
-            ShapePrimitive::Polyline { pts, .. } => {
+            CachedLocalPrim::Polyline { pts, .. } => {
                 for w in pts.windows(2) {
-                    if dist_to_segment(pos, w[0], w[1]) <= tol {
+                    if dist_to_segment(local_pos, w[0], w[1]) <= tol {
                         return true;
                     }
                 }
@@ -2130,5 +2451,50 @@ mod tests {
         let (delta, guides) = compute_smart_snap_move(moving, &[other], 6.0);
         assert!((delta.x + 3.0).abs() < 0.01);
         assert!(guides.iter().any(|&(vert, x)| vert && (x - 100.0).abs() < 0.01));
+    }
+
+    #[test]
+    fn shape_geom_cache_hits_bounds_size_and_culls_far_callout() {
+        clear_shape_geom_cache_for_test();
+        let star = TextBox {
+            kind: ShapeKind::Star5,
+            shadow: true,
+            fill: Some([80, 140, 220]),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let r1 = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(100.0, 100.0));
+        let r2 = Rect::from_min_size(Pos2::new(240.0, 180.0), Vec2::new(100.0, 100.0));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            paint_textbox_shape(&p, r1, &star, 1.0, Color32::BLACK);
+            paint_textbox_shape(&p, r2, &star, 1.0, Color32::BLACK);
+        });
+        let (hits, misses, _) = shape_geom_cache_stats_for_test();
+        assert_eq!(misses, 1, "same-size translated shape + shadow must triangulate once");
+        assert!(hits >= 1, "second paint must reuse cached local mesh");
+
+        // Bounded LRU capacity
+        for i in 0..500 {
+            let r = Rect::from_min_size(Pos2::ZERO, Vec2::new(20.0 + i as f32, 40.0));
+            let _ = cached_local_shape(ShapeKind::Star5, r, 0.0, false, false, None, None);
+        }
+        let (_, _, len) = shape_geom_cache_stats_for_test();
+        assert!(len <= SHAPE_GEOM_CACHE_MAX, "cache len={len} exceeded bound");
+
+        // Off-screen callout must be culled before touching geometry cache, while its extended tip still hits!
+        clear_shape_geom_cache_for_test();
+        let mut callout = TextBox {
+            kind: ShapeKind::Callout,
+            fill: Some([255, 255, 255]),
+            ..Default::default()
+        };
+        let cr = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(100.0, 60.0));
+        apply_adj_drag(cr, &mut callout, 0, Pos2::new(260.0, 220.0));
+        assert!(!hit_test_shape_body(cr, &callout, Pos2::new(5000.0, 5000.0)));
+        let (_, misses_after_far, _) = shape_geom_cache_stats_for_test();
+        assert_eq!(misses_after_far, 0, "far callout must be AABB-culled without building primitives");
+        let tip = adj_handle_points(cr, &callout)[0].pos;
+        assert!(hit_test_shape_body(cr, &callout, tip), "callout tip must remain hittable");
     }
 }

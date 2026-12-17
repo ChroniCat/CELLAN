@@ -120,6 +120,8 @@ pub(crate) struct ChartStudioState {
     pub refresh_eval_count: u64,
     /// 连续输入/拖动控件修改前捕获的快照，松手/失焦时合并提交为单条 `ChartUndoEdit`
     pub pending_undo: Option<(usize, String, SharedList<Chart>, Vec<(String, String)>)>,
+    /// 大图表异步 SVG 导出后台回传通道
+    pub bg_svg_export_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
 }
 
 impl ChartStudioState {
@@ -158,6 +160,7 @@ impl Default for ChartStudioState {
             refresh_cache_clock: 0,
             refresh_eval_count: 0,
             pending_undo: None,
+            bg_svg_export_rx: None,
         }
     }
 }
@@ -1784,6 +1787,35 @@ impl SheetApp {
             return;
         };
         let Some(target) = self.selected_export_target(&path) else { return };
+        let total_pts: usize = ch.series.iter().map(|s| s.vals.len()).sum();
+        if total_pts > 16_000 {
+            if self.chart_studio.bg_svg_export_rx.is_some() {
+                self.status = pick(
+                    "正在后台导出 SVG，请稍候…",
+                    "An SVG export is already running in background…",
+                )
+                .into();
+                return;
+            }
+            let ds = self.wb.date_system;
+            let out_path = path.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.chart_studio.bg_svg_export_rx = Some(rx);
+            self.status = if is_en() {
+                format!("Exporting vector SVG in background: {}", path.display())
+            } else {
+                format!("正在后台导出高清矢量图：{}", path.display())
+            };
+            let _ = crate::recalc_sched::bg_calc_worker_pool().submit(move || {
+                let svg = sheetcore::chart_svg::render_chart_svg(&ch, 960.0, 560.0, ds);
+                let res = target
+                    .write_export(|stage| Ok(std::fs::write(stage, svg)?))
+                    .map(|()| out_path)
+                    .map_err(|e| format!("{e}"));
+                let _ = tx.send(res);
+            });
+            return;
+        }
         let svg = sheetcore::chart_svg::render_chart_svg(&ch, 960.0, 560.0, self.wb.date_system);
         match target.write_export(|stage| Ok(std::fs::write(stage, svg)?)) {
             Ok(()) => {
@@ -1799,6 +1831,36 @@ impl SheetApp {
                 } else {
                     format!("导出 SVG 失败：{e}")
                 };
+            }
+        }
+    }
+
+    pub(crate) fn poll_bg_svg_export(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.chart_studio.bg_svg_export_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(path)) => {
+                self.chart_studio.bg_svg_export_rx = None;
+                self.status = if is_en() {
+                    format!("Exported vector SVG: {}", path.display())
+                } else {
+                    format!("已导出高清矢量图：{}", path.display())
+                };
+            }
+            Ok(Err(e)) => {
+                self.chart_studio.bg_svg_export_rx = None;
+                self.status = if is_en() {
+                    format!("Failed to export SVG: {e}")
+                } else {
+                    format!("导出 SVG 失败：{e}")
+                };
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.chart_studio.bg_svg_export_rx = None;
             }
         }
     }
@@ -2032,6 +2094,7 @@ impl SheetApp {
     // 1. 智能新建图表向导（数据画像 + Top-N 推荐 + 22 种全图库 + 实时 GPU 预览）
     // =========================================================================
     pub(crate) fn draw_chart_create_wizard(&mut self, ctx: &egui::Context) {
+        self.poll_bg_svg_export(ctx);
         let Some(mut w) = self.chart_studio.wizard.take() else {
             return;
         };

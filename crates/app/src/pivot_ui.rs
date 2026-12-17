@@ -38,9 +38,10 @@ use sheetcore::pivot::{member_caption, member_is_selected, member_matches};
 #[cfg(test)]
 use sheetcore::pivot_engine::compute_table;
 use sheetcore::pivot_engine::{
-    compute_table_with_styles, detect_expanded_source_excluding,
+    build_drill_down_sheet, compute_filter_pages_with_styles, compute_table_with_styles,
+    detect_expanded_source_excluding,
     distinct_field_items_with_counts_and_date, distinct_field_items_with_styles,
-    drill_down_row_indices, next_pivot_id, pivot_item_matches_query, profile_source_fields,
+    next_pivot_id, pivot_item_matches_query, profile_source_fields,
     source_field_names, suggest_presets, write_table_styled, AxisFieldExt, ComputedPivot,
     DistinctFieldItem, DistinctFieldItemsSummary, FieldKind, FieldProfile, FieldSortMode,
     PivotFilterTarget, PivotGridMeta, PivotPreset, PivotRowKind, PivotSlicerSpec,
@@ -489,6 +490,7 @@ pub(crate) enum FieldSettingsPopup {
         bucket_step: String,
         top_n_count: String,
         search: String,
+        selected: std::collections::HashSet<String>,
         distinct_items: Vec<DistinctFieldItem>,
     },
     Filter {
@@ -572,6 +574,20 @@ struct DeferredFieldLayout {
     edited: PivotTableModel,
 }
 
+pub(crate) struct BgDrillDownDone {
+    pub doc_uid: u64,
+    pub coord_epoch: u64,
+    pub source_id: u64,
+    pub source_rev: u64,
+    pub styles_len_before: usize,
+    pub ins_idx: usize,
+    pub prev_focus: (usize, u32, u32),
+    pub sh_name: String,
+    pub detail_sh: Sheet,
+    pub data_rows: usize,
+    pub styles: sheetcore::style::StyleTable,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PivotChangeSourceDialog {
     pub pivot_id: u64,
@@ -589,6 +605,8 @@ pub(crate) struct PivotChangeSourceDialog {
     pub orig_sel: (u32, u32),
     pub orig_sel_end: (u32, u32),
     pub return_to_options: Option<PivotOptionsDraft>,
+    /// 缓存「更改数据源」弹窗的自动扩展探测，避免每帧对源表跑 5 万行扫描。
+    pub expand_probe_cache: Option<(u64, u64, (u32, u32, u32, u32), u64, bool)>,
 }
 
 #[derive(Clone, Debug)]
@@ -772,6 +790,11 @@ pub(crate) struct PivotUiState {
     /// 切片器拖动开始前的 `wb.pivots` 快照，松手后记入单步 Undo
     pub slicer_drag_before: Option<Vec<PivotTableModel>>,
     pub bg_rx: Option<std::sync::mpsc::Receiver<BgModelPivotDone>>,
+    bg_filter_pages_rx: Option<std::sync::mpsc::Receiver<filter_pages::BgFilterPagesDone>>,
+    ready_bg_filter_pages: Option<filter_pages::ReadyBgFilterPages>,
+    bg_drill_rx: Option<std::sync::mpsc::Receiver<BgDrillDownDone>>,
+    ready_bg_drill: Option<BgDrillDownDone>,
+    pub(crate) slicer_keep_cache: std::collections::HashMap<(u64, u64), std::sync::Arc<slicer_ui::CachedSlicerKeep>>,
     queued_refreshes: std::collections::VecDeque<QueuedPivotRefresh>,
     pub(super) save_after_refresh: Option<(u64, bool, Option<crate::document_sign_ui::SignatureChoice>)>,
     pub last_auto_check_rev: std::collections::HashMap<u64, u64>,
@@ -826,6 +849,15 @@ impl PivotUiState {
         self.source_expand_cache.clear();
         self.distinct_items_cache.clear();
         self.timeline_cache.clear();
+        self.slicer_keep_cache.clear();
+        if let Some(rx) = self.bg_filter_pages_rx.take() {
+            crate::recalc_sched::dispose_large_value(rx);
+        }
+        self.ready_bg_filter_pages = None;
+        if let Some(rx) = self.bg_drill_rx.take() {
+            crate::recalc_sched::dispose_large_value(rx);
+        }
+        self.ready_bg_drill = None;
         self.overlay_hit_rects.clear();
         self.timeline_drag_draft.clear();
         self.slicer_drag_before = None;
@@ -1689,6 +1721,7 @@ impl SheetApp {
             orig_sel: self.sel,
             orig_sel_end: self.sel_end,
             return_to_options: None,
+            expand_probe_cache: None,
         });
     }
 
@@ -1779,6 +1812,8 @@ impl SheetApp {
 
     pub(crate) fn poll_pivot_model_bg(&mut self) {
         self.advance_pivot_refreshes(false);
+        self.poll_bg_filter_pages();
+        self.poll_bg_drill_down();
     }
 
     /// A committed remote pivot patch supplies the full authoritative model
@@ -2057,15 +2092,11 @@ impl SheetApp {
         self.wb.pivots[pidx]
             .snapshot_user_style_overrides(&self.wb.sheets[target_sheet], &self.wb.styles);
 
-        // 清除旧透视表占用的单元格与样式
+        // 清除旧透视表占用的单元格与样式（页级批量清除，避免升序逐格拆解 Uniform 样式页）
         {
             let sh = &mut self.wb.sheets[target_sheet];
-            for r in old_rect.0..=old_rect.2 {
-                for c in old_rect.1..=old_rect.3 {
-                    sh.remove(r, c);
-                    sh.set_style(r, c, 0);
-                }
-            }
+            sh.clear_cells_rect(old_rect.0, old_rect.1, old_rect.2, old_rect.3);
+            sh.set_style_rect(old_rect.0, old_rect.1, old_rect.2, old_rect.3, 0);
         }
 
         let model_clone = self.wb.pivots[pidx].clone_for_write();
@@ -2725,181 +2756,180 @@ impl SheetApp {
         }
     }
 
-    /// 双击透视表数据/小计/总计格 → 自动新建明细工作表展示构成该数字的全部源记录。
-    pub(crate) fn try_drill_down_pivot_at(&mut self, r: u32, c: u32) -> bool {
-        if self.external_pivot_at((r,c)).is_some() {
-            self.sel=(r,c);
-            return self.external_pivot_command("PivotDrillDown");
-        }
-        let Some(pidx) = self
-            .wb
-            .pivots
-            .iter()
-            .position(|p| p.contains_cell(self.sheet_idx, r, c))
-        else {
-            return false;
+    fn poll_bg_drill_down(&mut self) {
+        let Some(rx) = &self.pivot_ui.bg_drill_rx else {
+            return;
         };
-        let Some(drill) = self.wb.pivots[pidx].last_meta.drill_filter_at(r, c) else {
-            return false;
-        };
-        if !self.wb.pivots[pidx].options.enable_drill {
-            self.status = "当前数据透视表已禁用“显示明细数据”（可在「数据透视表选项 → 数据」中开启）".into();
-            return true;
-        }
-        if self.edit_blocked() {
-            return true;
-        }
-        if let Some(reason) = self.pivot_new_sheet_unavailable_reason() {
-            self.status = reason.into();
-            return true;
-        }
-        let model = self.wb.pivots[pidx].clone();
-        let Some(src_idx) = self.source_sheet_index_of(&model) else {
-            self.status = format!("找不到源工作表「{}」，无法下钻明细", model.source_sheet);
-            return true;
-        };
-        let (_, c1, _, c2) = model.spec.source;
-        let width = (c2.saturating_sub(c1) + 1) as usize;
-        let matched_rows = sheetcore::formula::with_date_system(self.wb.date_system, || {
-            drill_down_row_indices(&self.wb.sheets[src_idx], &model, &drill)
-        });
-        let data_rows = matched_rows.len();
-        // 生成合法且唯一的工作表名（Excel 限制 <= 31 字符且不含 \/?*[]:' 与控制字符）
-        let clean_lbl: String = drill
-            .label
-            .chars()
-            .filter(|ch| !ch.is_control() && !matches!(ch, '\\' | '/' | '?' | '*' | '[' | ']' | ':' | '\''))
-            .take(18)
-            .collect();
-        let clean_lbl = clean_lbl.trim();
-        let base_name = if clean_lbl.is_empty() {
-            "透视明细".to_string()
-        } else {
-            format!("明细-{clean_lbl}")
-        };
-        let mut sh_name: String = base_name.chars().take(31).collect();
-        let mut seq = 2usize;
-        while self
-            .wb
-            .sheets
-            .iter()
-            .any(|s| s.name.eq_ignore_ascii_case(&sh_name))
-        {
-            let suffix = format!("({seq})");
-            let prefix: String = base_name
-                .chars()
-                .take(31usize.saturating_sub(suffix.chars().count()))
-                .collect();
-            sh_name = format!("{prefix}{suffix}");
-            seq += 1;
-        }
-        let ins_idx = self.sheet_idx + 1;
-        let mut detail_sh = Sheet::new(&sh_name);
-        detail_sh.edited = true;
-        let pal = model.options.style_theme.palette();
-        let thin_b = sheetcore::style::Border {
-            style: 1,
-            color: pal.border,
-        };
-        let hdr_st = self.wb.styles.intern(sheetcore::style::CellStyle {
-            bold: true,
-            color: pal.header_fg,
-            fill: Some(pal.header_bg),
-            halign: 1,
-            valign: 2,
-            border: [thin_b, thin_b, thin_b, thin_b],
-            ..sheetcore::style::CellStyle::default_dark()
-        });
-        let band_st = self.wb.styles.intern(sheetcore::style::CellStyle {
-            fill: Some(pal.banded_bg),
-            ..sheetcore::style::CellStyle::default_dark()
-        });
-        let mut col_w: Vec<f32> = vec![76.0; width];
-        let mut fmt_style_cache: std::collections::HashMap<(String, bool), u16> =
-            std::collections::HashMap::new();
-
-        // 表头行
-        for (ci, hdr_txt) in source_field_names(self.wb.sheet(src_idx), model.spec.source).into_iter().enumerate() {
-            let px: f32 = hdr_txt
-                .chars()
-                .map(|ch| if ch.is_ascii() { 7.5 } else { 13.5 })
-                .sum::<f32>()
-                + 28.0;
-            col_w[ci] = col_w[ci].max(px.clamp(72.0, 260.0));
-            detail_sh.set(
-                0,
-                ci as u32,
-                Cell {
-                    value: Value::Text(hdr_txt.into()),
-                    formula: None,
-                },
-            );
-            detail_sh.set_style(0, ci as u32, hdr_st);
-        }
-
-        // 数据明细行：保留源单元格的日期/货币/百分比数字格式
-        for (idx, &src_r) in matched_rows.iter().enumerate() {
-            let dst_r = (idx + 1) as u32;
-            let is_banded = dst_r % 2 == 0;
-            for ci in 0..width {
-                let src_c = c1 + ci as u32;
-                let (val, src_fmt) = {
-                    let src_sh = &self.wb.sheets[src_idx];
-                    let v = src_sh.value_ref(src_r, src_c).into_owned();
-                    let sid = src_sh.style_of(src_r, src_c);
-                    let fmt = self.wb.styles.get(sid).format.clone();
-                    (v, fmt)
-                };
-                if !matches!(val, Value::Empty) {
-                    let disp = self.wb.display_cell(src_idx, src_r, src_c);
-                    let px: f32 = disp
-                        .chars()
-                        .map(|ch| if ch.is_ascii() { 7.5 } else { 13.5 })
-                        .sum::<f32>()
-                        + 26.0;
-                    col_w[ci] = col_w[ci].max(px.clamp(72.0, 260.0));
-                    detail_sh.set(
-                        dst_r,
-                        ci as u32,
-                        Cell {
-                            value: val,
-                            formula: None,
-                        },
-                    );
+        match rx.try_recv() {
+            Ok(done) => {
+                self.pivot_ui.bg_drill_rx = None;
+                if done.doc_uid != self.doc_uid {
+                    return;
                 }
-                if !src_fmt.is_empty() {
-                    let st_id = *fmt_style_cache
-                        .entry((src_fmt.clone(), is_banded))
-                        .or_insert_with(|| {
-                            let mut cs = sheetcore::style::CellStyle::default_dark();
-                            cs.format = src_fmt;
-                            if is_banded {
-                                cs.fill = Some(pal.banded_bg);
-                            }
-                            self.wb.styles.intern(cs)
-                        });
-                    detail_sh.set_style(dst_r, ci as u32, st_id);
-                } else if is_banded {
-                    detail_sh.set_style(dst_r, ci as u32, band_st);
+                let still_valid = self.wb.coord_epoch() == done.coord_epoch
+                    && self.wb.styles.len() == done.styles_len_before
+                    && self.wb.sheets.iter().any(|s| {
+                        s.identity == done.source_id && s.cell_revision() == done.source_rev
+                    })
+                    && !self.is_edit_blocked()
+                    && self.pivot_new_sheet_unavailable_reason().is_none()
+                    && !self
+                        .wb
+                        .sheets
+                        .iter()
+                        .any(|s| s.name.eq_ignore_ascii_case(&done.sh_name));
+                if !still_valid {
+                    self.status = crate::i18n::pick(
+                        "工作簿在后台提取下钻明细期间已变更，请重试",
+                        "Workbook changed while extracting drill-down details; please retry",
+                    )
+                    .into();
+                    return;
                 }
+                self.pivot_ui.ready_bg_drill = Some(done);
+                self.try_drill_down_pivot_at(u32::MAX, u32::MAX);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pivot_ui.bg_drill_rx = None;
             }
         }
-        for (ci, w) in col_w.iter().enumerate() {
-            detail_sh.cols.set(ci as u32, *w);
-        }
-        if !col_w.is_empty() && data_rows > 0 {
-            detail_sh.filter = Some(sheetcore::sort_filter::Filter::new(
-                0,
-                0,
-                data_rows as u32,
-                col_w.len() as u32 - 1,
-            ));
-            detail_sh.filter_dirty = true;
-        }
-        detail_sh.layout_dirty = true;
-        detail_sh.styles_dirty = true;
+    }
 
-        let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
+    /// 双击透视表数据/小计/总计格 → 自动新建明细工作表展示构成该数字的全部源记录。
+    pub(crate) fn try_drill_down_pivot_at(&mut self, r: u32, c: u32) -> bool {
+        let (ins_idx, prev_focus, sh_name, detail_sh, data_rows) =
+            if let Some(done) = self.pivot_ui.ready_bg_drill.take() {
+                self.wb.styles = done.styles;
+                (
+                    done.ins_idx,
+                    done.prev_focus,
+                    done.sh_name,
+                    done.detail_sh,
+                    done.data_rows,
+                )
+            } else {
+                if self.external_pivot_at((r, c)).is_some() {
+                    self.sel = (r, c);
+                    return self.external_pivot_command("PivotDrillDown");
+                }
+                let Some(pidx) = self
+                    .wb
+                    .pivots
+                    .iter()
+                    .position(|p| p.contains_cell(self.sheet_idx, r, c))
+                else {
+                    return false;
+                };
+                let Some(drill) = self.wb.pivots[pidx].last_meta.drill_filter_at(r, c) else {
+                    return false;
+                };
+                if !self.wb.pivots[pidx].options.enable_drill {
+                    self.status = "当前数据透视表已禁用“显示明细数据”（可在「数据透视表选项 → 数据」中开启）".into();
+                    return true;
+                }
+                if self.edit_blocked() {
+                    return true;
+                }
+                if let Some(reason) = self.pivot_new_sheet_unavailable_reason() {
+                    self.status = reason.into();
+                    return true;
+                }
+                if self.pivot_ui.bg_drill_rx.is_some() {
+                    self.status = crate::i18n::pick(
+                        "正在后台提取下钻明细，请稍候…",
+                        "Extracting drill-down details in background…",
+                    )
+                    .into();
+                    return true;
+                }
+                let model = self.wb.pivots[pidx].clone();
+                let Some(src_idx) = self.source_sheet_index_of(&model) else {
+                    self.status = format!("找不到源工作表「{}」，无法下钻明细", model.source_sheet);
+                    return true;
+                };
+                // 生成合法且唯一的工作表名（Excel 限制 <= 31 字符且不含 \/?*[]:' 与控制字符）
+                let clean_lbl: String = drill
+                    .label
+                    .chars()
+                    .filter(|ch| !ch.is_control() && !matches!(ch, '\\' | '/' | '?' | '*' | '[' | ']' | ':' | '\''))
+                    .take(18)
+                    .collect();
+                let clean_lbl = clean_lbl.trim();
+                let base_name = if clean_lbl.is_empty() {
+                    "透视明细".to_string()
+                } else {
+                    format!("明细-{clean_lbl}")
+                };
+                let mut sh_name: String = base_name.chars().take(31).collect();
+                let mut seq = 2usize;
+                while self
+                    .wb
+                    .sheets
+                    .iter()
+                    .any(|s| s.name.eq_ignore_ascii_case(&sh_name))
+                {
+                    let suffix = format!("({seq})");
+                    let prefix: String = base_name
+                        .chars()
+                        .take(31usize.saturating_sub(suffix.chars().count()))
+                        .collect();
+                    sh_name = format!("{prefix}{suffix}");
+                    seq += 1;
+                }
+                let ins_idx = self.sheet_idx + 1;
+                let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
+                let source_rows = model.spec.source.2.saturating_sub(model.spec.source.0) as usize;
+                if source_rows > 8_000 {
+                    let doc_uid = self.doc_uid;
+                    let coord_epoch = self.wb.coord_epoch();
+                    let source_id = self.wb.sheets[src_idx].identity;
+                    let source_rev = self.wb.sheets[src_idx].cell_revision();
+                    let styles_len_before = self.wb.styles.len();
+                    let ds = self.wb.date_system;
+                    let src_snap = self.wb.sheets[src_idx].clone();
+                    let mut styles_snap = self.wb.styles.clone();
+                    let name_clone = sh_name.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.pivot_ui.bg_drill_rx = Some(rx);
+                    self.status = format!("正在后台提取下钻明细「{sh_name}」…");
+                    let _ = crate::recalc_sched::bg_calc_worker_pool().submit(move || {
+                        let (detail_sh, data_rows) = build_drill_down_sheet(
+                            &src_snap,
+                            &mut styles_snap,
+                            ds,
+                            &model,
+                            &drill,
+                            &name_clone,
+                        );
+                        let _ = tx.send(BgDrillDownDone {
+                            doc_uid,
+                            coord_epoch,
+                            source_id,
+                            source_rev,
+                            styles_len_before,
+                            ins_idx,
+                            prev_focus,
+                            sh_name: name_clone,
+                            detail_sh,
+                            data_rows,
+                            styles: styles_snap,
+                        });
+                    });
+                    return true;
+                }
+                let src_snap = self.wb.sheets[src_idx].clone();
+                let (detail_sh, data_rows) = build_drill_down_sheet(
+                    &src_snap,
+                    &mut self.wb.styles,
+                    self.wb.date_system,
+                    &model,
+                    &drill,
+                    &sh_name,
+                );
+                (ins_idx, prev_focus, sh_name, detail_sh, data_rows)
+            };
+
         let pivots_before = self.wb.pivots.clone();
         let removed_before = self.wb.pivots_removed_parts.clone();
         let sheet_undo = detail_sh.clone();
@@ -6178,6 +6208,7 @@ impl SheetApp {
                             .find(|p| p.col == col)
                             .map(|p| p.kind)
                             .unwrap_or(FieldKind::Text);
+                        let selected = grid_filter::selected_member_keys(&items, &ext.hidden_items, false);
                         *open_settings_req = Some(FieldSettingsPopup::Axis {
                             pivot_id: pid,
                             is_row: false,
@@ -6188,6 +6219,7 @@ impl SheetApp {
                             bucket_step: step,
                             top_n_count: tn,
                             search: String::new(),
+                            selected,
                             distinct_items: items,
                         });
                     }
@@ -6328,6 +6360,7 @@ impl SheetApp {
                             .find(|p| p.col == col)
                             .map(|p| p.kind)
                             .unwrap_or(FieldKind::Text);
+                        let selected = grid_filter::selected_member_keys(&items, &ext.hidden_items, false);
                         *open_settings_req = Some(FieldSettingsPopup::Axis {
                             pivot_id: pid,
                             is_row: true,
@@ -6338,6 +6371,7 @@ impl SheetApp {
                             bucket_step: step,
                             top_n_count: tn,
                             search: String::new(),
+                            selected,
                             distinct_items: items,
                         });
                     }
@@ -6601,13 +6635,14 @@ impl SheetApp {
         rect
     }
 
-    pub(super) fn distinct_items_for_col_arc(
+    pub(super) fn distinct_items_for_source_arc(
         &mut self,
-        model: &PivotTableModel,
+        src_si: Option<usize>,
+        source: (u32, u32, u32, u32),
         col: u32,
         group: &GroupBy,
     ) -> std::sync::Arc<[DistinctFieldItem]> {
-        let Some(si) = self.source_sheet_index_of(model) else {
+        let Some(si) = src_si else {
             return std::sync::Arc::from(Vec::new());
         };
         let sheet = &self.wb.sheets[si];
@@ -6618,7 +6653,7 @@ impl SheetApp {
             sheet.display_style_revision(),
             self.wb.styles.len(),
             self.wb.date_system.is_1904(),
-            model.spec.source,
+            source,
             col,
             GroupByCacheKey::from_group(group),
         );
@@ -6630,7 +6665,7 @@ impl SheetApp {
                 distinct_field_items_with_styles(
                     sheet,
                     Some(&self.wb.styles),
-                    model.spec.source,
+                    source,
                     col,
                     group,
                 )
@@ -6647,6 +6682,16 @@ impl SheetApp {
             },
         );
         items
+    }
+
+    pub(super) fn distinct_items_for_col_arc(
+        &mut self,
+        model: &PivotTableModel,
+        col: u32,
+        group: &GroupBy,
+    ) -> std::sync::Arc<[DistinctFieldItem]> {
+        let si = self.source_sheet_index_of(model);
+        self.distinct_items_for_source_arc(si, model.spec.source, col, group)
     }
 
     pub(super) fn distinct_field_summary_for_col(
@@ -6946,28 +6991,150 @@ impl SheetApp {
                                             &cur_item_lbl,
                                             240.0,
                                             |ui, close| {
-                                                for (choice_key, choice_label) in [
-                                                    (PREVIOUS_ITEM.to_owned(), prev_lbl.to_owned()),
-                                                    (NEXT_ITEM.to_owned(), next_lbl.to_owned()),
-                                                ]
-                                                .into_iter()
-                                                .chain(
-                                                    base_items
-                                                        .iter()
-                                                        .map(|it| (it.key.clone(), it.label.clone())),
-                                                ) {
-                                                    if ui_kit::combo_option_row(
-                                                        ui,
-                                                        &choice_label,
-                                                        member_matches(&choice_key, &item),
-                                                        228.0,
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        vf.base = Some((col, choice_key));
-                                                        *close = true;
-                                                    }
+                                                let search_id = egui::Id::new((
+                                                    "pivot_base_item_search",
+                                                    pid,
+                                                    vi,
+                                                    col,
+                                                ));
+                                                let mut base_item_search: String = ui
+                                                    .ctx()
+                                                    .data(|d| d.get_temp::<String>(search_id))
+                                                    .unwrap_or_default();
+                                                let search_resp = ui_kit::singleline_edit(
+                                                    ui,
+                                                    &mut base_item_search,
+                                                    |te| {
+                                                        te.desired_width(224.0).hint_text(
+                                                            crate::i18n::pick(
+                                                                "搜索基本项…",
+                                                                "Search base item…",
+                                                            ),
+                                                        )
+                                                    },
+                                                );
+                                                if search_resp.changed() {
+                                                    ui.ctx().data_mut(|d| {
+                                                        d.insert_temp(
+                                                            search_id,
+                                                            base_item_search.clone(),
+                                                        );
+                                                    });
                                                 }
+                                                ui.add_space(4.0);
+                                                let q = base_item_search.trim();
+                                                let prev_match = q.is_empty()
+                                                    || prev_lbl
+                                                        .to_lowercase()
+                                                        .contains(&q.to_lowercase());
+                                                let next_match = q.is_empty()
+                                                    || next_lbl
+                                                        .to_lowercase()
+                                                        .contains(&q.to_lowercase());
+                                                // Cache filtered item indices by (Arc ptr, len, query) so
+                                                // scrolling/hovering a 50k base-item list stays O(visible).
+                                                #[derive(Clone)]
+                                                struct BaseItemFilterCache {
+                                                    ptr: usize,
+                                                    len: usize,
+                                                    query: String,
+                                                    indices: std::sync::Arc<[usize]>,
+                                                }
+                                                let cache_id = egui::Id::new("pivot_base_item_flt");
+                                                let arc_ptr = base_items.as_ptr() as usize;
+                                                let filtered_indices: std::sync::Arc<[usize]> =
+                                                    if q.is_empty() {
+                                                        std::sync::Arc::from([])
+                                                    } else if let Some(c) = ui.ctx().data(|d| {
+                                                        d.get_temp::<BaseItemFilterCache>(cache_id)
+                                                    }) && c.ptr == arc_ptr
+                                                        && c.len == base_items.len()
+                                                        && c.query == q
+                                                    {
+                                                        c.indices
+                                                    } else {
+                                                        let matched: Vec<usize> = base_items
+                                                            .iter()
+                                                            .enumerate()
+                                                            .filter(|(_, it)| {
+                                                                pivot_item_matches_query(it, q)
+                                                            })
+                                                            .map(|(idx, _)| idx)
+                                                            .collect();
+                                                        let arc: std::sync::Arc<[usize]> =
+                                                            std::sync::Arc::from(matched);
+                                                        ui.ctx().data_mut(|d| {
+                                                            d.insert_temp(
+                                                                cache_id,
+                                                                BaseItemFilterCache {
+                                                                    ptr: arc_ptr,
+                                                                    len: base_items.len(),
+                                                                    query: q.to_owned(),
+                                                                    indices: std::sync::Arc::clone(
+                                                                        &arc,
+                                                                    ),
+                                                                },
+                                                            );
+                                                        });
+                                                        arc
+                                                    };
+                                                let mut specials: [(&str, &str); 2] = [("", ""); 2];
+                                                let mut n_specials = 0usize;
+                                                if prev_match {
+                                                    specials[n_specials] = (PREVIOUS_ITEM, prev_lbl);
+                                                    n_specials += 1;
+                                                }
+                                                if next_match {
+                                                    specials[n_specials] = (NEXT_ITEM, next_lbl);
+                                                    n_specials += 1;
+                                                }
+                                                let dyn_count = if q.is_empty() {
+                                                    base_items.len()
+                                                } else {
+                                                    filtered_indices.len()
+                                                };
+                                                let total_rows = n_specials + dyn_count;
+                                                let row_h = 24.0_f32;
+                                                let list_h =
+                                                    ((total_rows.max(1) as f32) * (row_h + 2.0))
+                                                        .min(200.0);
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("pivot_base_item_scroll")
+                                                    .max_height(list_h)
+                                                    .auto_shrink([false, false])
+                                                    .show_rows(ui, row_h, total_rows, |ui, range| {
+                                                        for row_i in range {
+                                                            let (choice_key, choice_label): (
+                                                                &str,
+                                                                &str,
+                                                            ) = if row_i < n_specials {
+                                                                specials[row_i]
+                                                            } else {
+                                                                let bi = row_i - n_specials;
+                                                                let real_idx = if q.is_empty() {
+                                                                    bi
+                                                                } else {
+                                                                    filtered_indices[bi]
+                                                                };
+                                                                let it = &base_items[real_idx];
+                                                                (it.key.as_str(), it.label.as_str())
+                                                            };
+                                                            if ui_kit::combo_option_row(
+                                                                ui,
+                                                                choice_label,
+                                                                member_matches(choice_key, &item),
+                                                                218.0,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                vf.base = Some((
+                                                                    col,
+                                                                    choice_key.to_owned(),
+                                                                ));
+                                                                *close = true;
+                                                            }
+                                                        }
+                                                    });
                                             },
                                         );
                                         ui.end_row();
@@ -7224,6 +7391,7 @@ impl SheetApp {
                 bucket_step,
                 top_n_count,
                 search,
+                selected: sel_set,
                 distinct_items,
             } => {
                 let fi = *field_idx;
@@ -7699,7 +7867,6 @@ impl SheetApp {
                             });
                         });
 
-                        let mut sel_set = grid_filter::selected_member_keys(distinct_items, &ext.hidden_items, false);
                         ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui_kit::dialog_section_title(
@@ -7723,7 +7890,7 @@ impl SheetApp {
                                 |it| it.key.as_str(),
                                 |it| it.label.as_str(),
                                 pivot_item_matches_query,
-                                &mut sel_set,
+                                sel_set,
                             );
                             if flt_out.changed {
                                 ext.hidden_items = distinct_items
@@ -7806,6 +7973,7 @@ impl SheetApp {
                     let new_items = self.distinct_items_for_col(&model_snap, field.col, &field.group);
                     *distinct_items = new_items;
                     ext.hidden_items.clear();
+                    *sel_set = grid_filter::selected_member_keys(distinct_items, &ext.hidden_items, false);
                 }
             }
             FieldSettingsPopup::Filter {
@@ -8081,15 +8249,31 @@ impl SheetApp {
 
         let parsed_preview =
             parse_pivot_source_text(&self.wb, dlg.source_sheet_idx, &dlg.source_text);
-        let will_clamp_auto_expand = parsed_preview.as_ref().ok().is_some_and(|&(si, rect)| {
-            dlg.auto_expand
-                && detect_expanded_source_excluding(
-                    &self.wb.sheets[si],
-                    rect,
-                    &existing_pivot_rects(&self.wb, si),
-                )
-                .is_some()
-        });
+        let will_clamp_auto_expand = if dlg.auto_expand
+            && let Ok((si, rect)) = parsed_preview
+        {
+            let sh = &self.wb.sheets[si];
+            let excluded = existing_pivot_rects(&self.wb, si);
+            let mut ex_fp = 0xcbf29ce484222325u64;
+            for r in &excluded {
+                for v in [r.0, r.1, r.2, r.3] {
+                    ex_fp ^= v as u64;
+                    ex_fp = ex_fp.wrapping_mul(0x100000001b3);
+                }
+            }
+            let key = (sh.identity, sh.cell_revision(), rect, ex_fp);
+            if let Some((cid, crev, crect, cfp, cached)) = dlg.expand_probe_cache
+                && (cid, crev, crect, cfp) == key
+            {
+                cached
+            } else {
+                let res = detect_expanded_source_excluding(sh, rect, &excluded).is_some();
+                dlg.expand_probe_cache = Some((key.0, key.1, key.2, key.3, res));
+                res
+            }
+        } else {
+            false
+        };
 
         let mut open = true;
         let mut confirm = false;
@@ -9532,8 +9716,8 @@ fn source_formula_digest(sheet: &Sheet, rect: Region) -> u64 {
         return 0;
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for (pos, view) in sheet.iter_rect_views(rect) {
-        if view.has_formula() {
+    for (pos, view) in sheet.formula_cells() {
+        if (rect.0..=rect.2).contains(&pos.row) && (rect.1..=rect.3).contains(&pos.col) {
             pos.row.hash(&mut hasher);
             pos.col.hash(&mut hasher);
             match view.value().as_ref() {

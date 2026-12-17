@@ -1144,6 +1144,216 @@ pub struct FunnelStage {
     pub total_conv: Option<f64>, // 较首阶段总转化率
 }
 
+/// Pixel-space min/max decimation for ordered `(x, y)` series (line, area, MovingAverage trendline).
+/// Buckets points by x-pixel column across `[x_min, x_max]` and preserves each column's min & max
+/// (in chronological order) plus the exact first and last points.
+/// Output length is strictly bounded by `<= 2 * cols + 2` (where `cols = pixel_width.ceil().clamp(1, 4096)`).
+pub fn decimate_xy_for_pixels(
+    pts: &[(f64, f64)],
+    x_min: f64,
+    x_max: f64,
+    pixel_width: f32,
+) -> Vec<(f64, f64)> {
+    let cols = (pixel_width.ceil().max(1.0) as usize).clamp(1, 4096);
+    if pts.len() <= cols.saturating_mul(2).saturating_add(2) {
+        return pts.to_vec();
+    }
+    let span = x_max - x_min;
+    if !span.is_finite() || span.abs() <= 1e-12 {
+        // Degenerate x span: emit first, global min-y, global max-y, last.
+        let mut out = Vec::with_capacity(4);
+        if let Some(&first) = pts.first() {
+            out.push(first);
+        }
+        let mut min_i = 0usize;
+        let mut max_i = 0usize;
+        for (i, &(_, y)) in pts.iter().enumerate() {
+            if y.is_finite() {
+                if !pts[min_i].1.is_finite() || y < pts[min_i].1 {
+                    min_i = i;
+                }
+                if !pts[max_i].1.is_finite() || y > pts[max_i].1 {
+                    max_i = i;
+                }
+            }
+        }
+        if min_i <= max_i {
+            if min_i > 0 && min_i + 1 < pts.len() {
+                out.push(pts[min_i]);
+            }
+            if max_i != min_i && max_i > 0 && max_i + 1 < pts.len() {
+                out.push(pts[max_i]);
+            }
+        } else {
+            if max_i > 0 && max_i + 1 < pts.len() {
+                out.push(pts[max_i]);
+            }
+            if min_i > 0 && min_i + 1 < pts.len() {
+                out.push(pts[min_i]);
+            }
+        }
+        if let Some(&last) = pts.last()
+            && pts.len() > 1
+        {
+            out.push(last);
+        }
+        return out;
+    }
+
+    let inv_span = (cols.saturating_sub(1) as f64) / span;
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(cols * 2 + 2);
+    let mut cur_bucket: Option<usize> = None;
+    let mut b_min_i = 0usize;
+    let mut b_max_i = 0usize;
+    let mut b_min_y = f64::INFINITY;
+    let mut b_max_y = f64::NEG_INFINITY;
+
+    let flush_bucket = |out: &mut Vec<(f64, f64)>, min_i: usize, max_i: usize| {
+        if min_i == max_i {
+            out.push(pts[min_i]);
+        } else if min_i < max_i {
+            out.push(pts[min_i]);
+            out.push(pts[max_i]);
+        } else {
+            out.push(pts[max_i]);
+            out.push(pts[min_i]);
+        }
+    };
+
+    // Always preserve the very first point.
+    out.push(pts[0]);
+    let last_idx = pts.len() - 1;
+    let mut bucket_changes = 0usize;
+    let max_emitted = cols.saturating_mul(2);
+
+    for (i, &(x, y)) in pts.iter().enumerate().take(last_idx).skip(1) {
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        let b = ((x - x_min) * inv_span).clamp(0.0, (cols - 1) as f64) as usize;
+        match cur_bucket {
+            Some(cb) if cb == b => {
+                if y < b_min_y {
+                    b_min_y = y;
+                    b_min_i = i;
+                }
+                if y > b_max_y {
+                    b_max_y = y;
+                    b_max_i = i;
+                }
+            }
+            Some(_) => {
+                flush_bucket(&mut out, b_min_i, b_max_i);
+                bucket_changes += 1;
+                if bucket_changes >= cols && out.len() >= max_emitted {
+                    // Non-monotonic high-oscillation input fallback: merge remaining by pixel-column array.
+                    return decimate_xy_unordered_buckets(pts, x_min, span, cols);
+                }
+                cur_bucket = Some(b);
+                b_min_i = i;
+                b_max_i = i;
+                b_min_y = y;
+                b_max_y = y;
+            }
+            None => {
+                cur_bucket = Some(b);
+                b_min_i = i;
+                b_max_i = i;
+                b_min_y = y;
+                b_max_y = y;
+            }
+        }
+    }
+    if cur_bucket.is_some() {
+        flush_bucket(&mut out, b_min_i, b_max_i);
+    }
+    out.push(pts[last_idx]);
+    out
+}
+
+fn decimate_xy_unordered_buckets(
+    pts: &[(f64, f64)],
+    x_min: f64,
+    span: f64,
+    cols: usize,
+) -> Vec<(f64, f64)> {
+    let inv_span = (cols.saturating_sub(1) as f64) / span;
+    let mut buckets: Vec<Option<(usize, usize)>> = vec![None; cols];
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        let b = ((x - x_min) * inv_span).clamp(0.0, (cols - 1) as f64) as usize;
+        match &mut buckets[b] {
+            Some((mn, mx)) => {
+                if y < pts[*mn].1 {
+                    *mn = i;
+                }
+                if y > pts[*mx].1 {
+                    *mx = i;
+                }
+            }
+            slot => *slot = Some((i, i)),
+        }
+    }
+    let mut out = Vec::with_capacity(cols * 2 + 2);
+    if let Some(&first) = pts.first() {
+        out.push(first);
+    }
+    for slot in buckets.into_iter().flatten() {
+        let (mn, mx) = slot;
+        if mn == mx {
+            out.push(pts[mn]);
+        } else if mn < mx {
+            out.push(pts[mn]);
+            out.push(pts[mx]);
+        } else {
+            out.push(pts[mx]);
+            out.push(pts[mn]);
+        }
+    }
+    if let Some(&last) = pts.last()
+        && pts.len() > 1
+    {
+        out.push(last);
+    }
+    out
+}
+
+/// Cap funnel stages to visible pixel height (`<= (plot_h / 2.0).clamp(16, 256)`),
+/// merging sub-pixel tail stages into one summary stage so 50k-stage funnels stay O(pixels).
+pub fn cap_funnel_stages_for_height<'a>(
+    stages: &'a [FunnelStage],
+    plot_h: f32,
+) -> std::borrow::Cow<'a, [FunnelStage]> {
+    let max_stages = (plot_h / 2.0).floor().clamp(16.0, 256.0) as usize;
+    if stages.len() <= max_stages {
+        return std::borrow::Cow::Borrowed(stages);
+    }
+    let keep = max_stages.saturating_sub(1).max(1);
+    let mut out = Vec::with_capacity(keep + 1);
+    out.extend_from_slice(&stages[..keep]);
+    let tail = &stages[keep..];
+    let tail_count = tail.len();
+    let tail_sum: f64 = tail.iter().map(|s| s.value).sum();
+    let tail_max_frac = tail
+        .iter()
+        .map(|s| s.width_frac)
+        .fold(0.08_f64, f64::max)
+        .clamp(0.08, 1.0);
+    let first_v = stages[0].value.max(1e-12);
+    let prev_v = stages[keep - 1].value;
+    out.push(FunnelStage {
+        index: tail[0].index,
+        label: format!("其他 ({tail_count} 项)"),
+        value: tail_sum,
+        width_frac: tail_max_frac,
+        step_conv: (prev_v > 1e-12).then_some(tail_sum / prev_v),
+        total_conv: Some(tail_sum / first_v),
+    });
+    std::borrow::Cow::Owned(out)
+}
+
 pub fn compute_funnel(series: &Series) -> Vec<FunnelStage> {
     let items: Vec<(usize, String, f64)> = series
         .vals
@@ -1229,13 +1439,28 @@ pub fn compute_treemap(series: &Series, x0: f32, y0: f32, w0: f32, h0: f32) -> V
     if items.is_empty() {
         return Vec::new();
     }
-    items.sort_by(|a, b| b.2.total_cmp(&a.2));
     let total: f64 = items.iter().map(|x| x.2).sum();
     if total <= 0.0 {
         return Vec::new();
     }
+    // Cap treemap tiles to a bounded visible budget (1024 tiles) using O(N) quickselect
+    // so 100k-category series never sort/layout/hover-scan 100k sub-pixel rectangles.
+    const MAX_TREEMAP_TILES: usize = 1024;
+    if items.len() > MAX_TREEMAP_TILES {
+        let keep = MAX_TREEMAP_TILES - 1;
+        items.select_nth_unstable_by(keep, |a, b| b.2.total_cmp(&a.2));
+        let tail_count = items.len() - keep;
+        let tail_sum: f64 = items[keep..].iter().map(|x| x.2).sum();
+        let tail_idx = items[keep].0;
+        items.truncate(keep);
+        if tail_sum > 0.0 {
+            items.push((tail_idx, format!("其他 ({tail_count} 项)"), tail_sum));
+        }
+    }
+    items.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let prune_subpixel = items.len() > 64;
 
-    let mut out = Vec::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len().min(MAX_TREEMAP_TILES));
     let mut rx = x0 as f64;
     let mut ry = y0 as f64;
     let mut rw = w0 as f64;
@@ -1294,6 +1519,9 @@ pub fn compute_treemap(series: &Series, x0: f32, y0: f32, w0: f32, h0: f32) -> V
                 (rx + offset, ry, len, thickness)
             };
             offset += len;
+            if prune_subpixel && (tw < 0.75 || th < 0.75) {
+                continue;
+            }
             out.push(TreemapTile {
                 index: orig_i,
                 label: lbl.clone(),
@@ -2889,5 +3117,42 @@ mod tests {
             assert!((x - i as f64).abs() < 1e-9);
             assert!((y - expected).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn decimate_xy_bounds_count_and_preserves_extremes_and_endpoints() {
+        let n = 100_000usize;
+        let mut pts: Vec<(f64, f64)> = (0..n)
+            .map(|i| (i as f64, ((i as f64) * 0.01).sin() * 10.0))
+            .collect();
+        pts[12_345].1 = 9999.0;
+        pts[67_890].1 = -8888.0;
+        let out = decimate_xy_for_pixels(&pts, 0.0, (n - 1) as f64, 400.0);
+        assert!(out.len() <= 400 * 2 + 2, "got {} points", out.len());
+        assert_eq!(out.first().copied(), pts.first().copied());
+        assert_eq!(out.last().copied(), pts.last().copied());
+        assert!(out.iter().any(|&(_, y)| (y - 9999.0).abs() < 1e-9), "must preserve spike max");
+        assert!(out.iter().any(|&(_, y)| (y + 8888.0).abs() < 1e-9), "must preserve dip min");
+    }
+
+    #[test]
+    fn funnel_cap_and_treemap_cap_bound_large_series() {
+        let s = Series {
+            name: "Big".into(),
+            cats: (0..20_000).map(|i| format!("Item{i}")).collect(),
+            vals: (1..=20_000).rev().map(|v| v as f64).collect(),
+            ..Default::default()
+        };
+        let stages = compute_funnel(&s);
+        let capped = cap_funnel_stages_for_height(&stages, 300.0);
+        assert!(capped.len() <= 150, "capped funnel len={}", capped.len());
+        let orig_sum: f64 = stages.iter().map(|st| st.value).sum();
+        let cap_sum: f64 = capped.iter().map(|st| st.value).sum();
+        assert!((orig_sum - cap_sum).abs() < 1e-3);
+
+        let tiles = compute_treemap(&s, 0.0, 0.0, 400.0, 300.0);
+        assert!(tiles.len() <= 1024, "treemap tiles={}", tiles.len());
+        let share_sum: f64 = tiles.iter().map(|t| t.share).sum();
+        assert!(share_sum > 0.99 && share_sum <= 1.0001, "share_sum={share_sum}");
     }
 }

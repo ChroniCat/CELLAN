@@ -11,7 +11,7 @@ use super::{
 use crate::{SheetApp, theme, ui_kit};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::model::Value;
-use sheetcore::pivot::{member_caption, member_is_selected};
+use sheetcore::pivot::member_caption;
 use sheetcore::undo::PivotUndoEdit;
 use std::collections::{BTreeMap, HashSet};
 
@@ -235,23 +235,26 @@ fn build_timeline_buckets(
 }
 
 /// 单次扫描计算当前选中的起止桶下标（未筛选时 O(1)，零 `Vec<usize>` 堆分配）。
-fn timeline_selected_bounds(
+fn timeline_selected_bounds_cached(
     buckets: &[TimelineBucket],
-    saved: &HashSet<&str>,
+    saved: Option<&CachedSlicerKeep>,
     is_filtered: bool,
 ) -> Option<(usize, usize)> {
     if buckets.is_empty() {
         return None;
     }
-    if !is_filtered || saved.is_empty() {
+    let Some(saved) = saved else {
+        return Some((0, buckets.len() - 1));
+    };
+    if !is_filtered || saved.exact.is_empty() {
         return Some((0, buckets.len() - 1));
     }
     let first = buckets
         .iter()
-        .position(|b| b.keys.iter().any(|k| member_is_selected(k, saved)))?;
+        .position(|b| b.keys.iter().any(|k| saved.matches(k)))?;
     let last = buckets
         .iter()
-        .rposition(|b| b.keys.iter().any(|k| member_is_selected(k, saved)))
+        .rposition(|b| b.keys.iter().any(|k| saved.matches(k)))
         .unwrap_or(first);
     Some((first, last))
 }
@@ -278,17 +281,67 @@ pub(crate) fn visible_timeline_tile_range(
     first..last_excl
 }
 
-pub(super) fn slicer_active_keep(model: &PivotTableModel, col: u32) -> Vec<String> {
+/// 缓存切片器激活筛选集合，避免每帧把 `keep: Vec<String>` 重建为 `HashSet`。
+#[derive(Clone, Debug)]
+pub(crate) struct CachedSlicerKeep {
+    pub(crate) doc_uid: u64,
+    pub(crate) doc_gen: u64,
+    pub(crate) slice_ptr: usize,
+    pub(crate) slice_len: usize,
+    pub(crate) sample_fp: u64,
+    pub(crate) exact: std::sync::Arc<HashSet<String>>,
+    pub(crate) has_ambiguous: bool,
+}
+
+impl CachedSlicerKeep {
+    #[inline]
+    pub(crate) fn matches(&self, actual: &str) -> bool {
+        if self.exact.contains(actual) {
+            return true;
+        }
+        if !self.has_ambiguous {
+            return false;
+        }
+        self.exact
+            .iter()
+            .any(|saved| sheetcore::pivot::member_matches(actual, saved))
+    }
+}
+
+#[inline]
+fn slicer_keep_sample_fp(keep: &[String]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    keep.len().hash(&mut h);
+    if let Some(first) = keep.first() {
+        first.hash(&mut h);
+    }
+    if keep.len() > 1 {
+        if let Some(mid) = keep.get(keep.len() / 2) {
+            mid.hash(&mut h);
+        }
+        if let Some(last) = keep.last() {
+            last.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+pub(super) fn slicer_active_keep_slice(model: &PivotTableModel, col: u32) -> &[String] {
     if let Some(f) = model.spec.filters.iter().find(|f| f.col == col) {
-        f.keep.clone()
+        f.keep.as_slice()
     } else {
         model
             .options
             .slicer_filters
             .get(&col)
-            .cloned()
-            .unwrap_or_default()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
+}
+
+pub(super) fn slicer_active_keep(model: &PivotTableModel, col: u32) -> Vec<String> {
+    slicer_active_keep_slice(model, col).to_vec()
 }
 
 pub(super) fn set_slicer_keep_non_intrusive(model: &mut PivotTableModel, col: u32, keep: Vec<String>) {
@@ -839,8 +892,74 @@ impl SheetApp {
         built
     }
 
+    fn cached_slicer_keep(
+        &mut self,
+        pid: u64,
+        slicer_id: u64,
+        pidx: usize,
+        col: u32,
+    ) -> Option<std::sync::Arc<CachedSlicerKeep>> {
+        let keep = slicer_active_keep_slice(&self.wb.pivots[pidx], col);
+        if keep.is_empty() {
+            return None;
+        }
+        let ptr = keep.as_ptr() as usize;
+        let len = keep.len();
+        let fp = slicer_keep_sample_fp(keep);
+        let key = (pid, slicer_id);
+        if let Some(entry) = self.pivot_ui.slicer_keep_cache.get(&key)
+            && entry.doc_uid == self.doc_uid
+            && entry.doc_gen == self.doc_gen
+            && entry.slice_ptr == ptr
+            && entry.slice_len == len
+            && entry.sample_fp == fp
+        {
+            return Some(std::sync::Arc::clone(entry));
+        }
+        let mut exact: HashSet<String> = HashSet::with_capacity(len);
+        let mut has_ambiguous = false;
+        const PIVOT_KEY_PREFIX: &str = "\u{e000}pt:";
+        let is_legacy_ambiguous = |key: &str| -> bool {
+            if let Some(rest) = key.strip_prefix(PIVOT_KEY_PREFIX)
+                && let Some(&tag) = rest.as_bytes().first()
+                && matches!(tag, b's' | b'b' | b'n' | b'g' | b'd' | b'e' | b'm')
+            {
+                return tag == b'n';
+            }
+            key.is_empty()
+                || key == "(空白)"
+                || key.starts_with(PIVOT_KEY_PREFIX)
+                || matches!(key, "TRUE" | "FALSE")
+                || key.parse::<f64>().is_ok()
+                || sheetcore::formula::ErrKind::from_text(key).is_some()
+        };
+        for s in keep {
+            if is_legacy_ambiguous(s) {
+                has_ambiguous = true;
+            }
+            exact.insert(s.clone());
+        }
+        let built = std::sync::Arc::new(CachedSlicerKeep {
+            doc_uid: self.doc_uid,
+            doc_gen: self.doc_gen,
+            slice_ptr: ptr,
+            slice_len: len,
+            sample_fp: fp,
+            exact: std::sync::Arc::new(exact),
+            has_ambiguous,
+        });
+        if self.pivot_ui.slicer_keep_cache.len() >= 128 {
+            self.pivot_ui.slicer_keep_cache.clear();
+        }
+        self.pivot_ui
+            .slicer_keep_cache
+            .insert(key, std::sync::Arc::clone(&built));
+        Some(built)
+    }
+
     pub(crate) fn draw_modern_pivot_slicers(&mut self, ctx: &egui::Context) {
         let sheet_idx = self.sheet_idx;
+        let sheet_identity = self.wb.sheet(sheet_idx).identity;
         // 悬浮在网格上的切片器/日程表跟随纸面语义：Dark + 白纸网格模式下渲染为浅色卡片
         let pal = self.effective_grid_palette().canvas_ui_palette();
         let blocked = self.is_edit_blocked()
@@ -848,7 +967,7 @@ impl SheetApp {
             || ui_kit::is_dialog_blocking(ctx);
         let mut to_refresh: Vec<(u64, u32, Vec<String>, Option<Option<(String, String)>>)> =
             Vec::new();
-        let mut drawn = HashSet::new();
+        let mut drawn: HashSet<(String, String)> = HashSet::new();
         let mut remove_slicer: Option<(u64, u64, String)> = None;
         let mut open_settings: Option<PivotSlicerSettingsDialog> = None;
 
@@ -858,43 +977,50 @@ impl SheetApp {
         let mut rendered_timeline_tiles = 0usize;
 
         for pidx in 0..self.wb.pivots.len() {
-            if self.wb.pivots[pidx].options.slicers.is_empty() {
+            let n_slicers = self.wb.pivots[pidx].options.slicers.len();
+            if n_slicers == 0 {
                 continue;
             }
             let pid = self.wb.pivots[pidx].id;
-            let model_snap = Self::clone_pivot_light(&self.wb.pivots[pidx]);
-            let slicers_snap = model_snap.options.slicers.clone();
+            let pivot_target_sheet = self.wb.pivots[pidx].target_sheet;
 
-            for (si, mut sl) in slicers_snap.into_iter().enumerate() {
-                if !sl
-                    .display_sheet
-                    .map_or(model_snap.target_sheet == sheet_idx, |id| {
-                        id == self.wb.sheet(sheet_idx).identity
-                    })
-                {
-                    continue;
-                }
-                if !sl.cache_name.is_empty()
-                    && !drawn.insert((sl.native_name.clone(), sl.cache_name.clone()))
-                {
-                    continue;
-                }
-                let (screen_pos, scale, visible) = if let Some((ox, oy, sc, vis)) = grid_anchor {
-                    let sc = sc.max(0.25);
-                    let sp = Pos2::new(ox + sl.pos[0] * sc, oy + sl.pos[1] * sc);
-                    let card_rect = Rect::from_min_size(
-                        sp,
-                        Vec2::new(sl.width * sc, sl.height.max(100.0) * sc),
-                    );
-                    (sp, sc, card_rect.intersects(vis))
-                } else {
-                    (Pos2::new(sl.pos[0], sl.pos[1]), 1.0_f32, true)
+            for si in 0..n_slicers {
+                // 先借用判断当前表与视口可见性，对其他表或屏外切片器零克隆跳过。
+                let (screen_pos, scale) = {
+                    let sl_ref = &self.wb.pivots[pidx].options.slicers[si];
+                    if !sl_ref
+                        .display_sheet
+                        .map_or(pivot_target_sheet == sheet_idx, |id| id == sheet_identity)
+                    {
+                        continue;
+                    }
+                    let (sp, sc, visible) = if let Some((ox, oy, sc, vis)) = grid_anchor {
+                        let sc = sc.max(0.25);
+                        let sp = Pos2::new(ox + sl_ref.pos[0] * sc, oy + sl_ref.pos[1] * sc);
+                        let card_rect = Rect::from_min_size(
+                            sp,
+                            Vec2::new(sl_ref.width * sc, sl_ref.height.max(100.0) * sc),
+                        );
+                        (sp, sc, card_rect.intersects(vis))
+                    } else {
+                        (Pos2::new(sl_ref.pos[0], sl_ref.pos[1]), 1.0_f32, true)
+                    };
+                    if !visible {
+                        continue;
+                    }
+                    if !sl_ref.cache_name.is_empty()
+                        && !drawn.insert((sl_ref.native_name.clone(), sl_ref.cache_name.clone()))
+                    {
+                        continue;
+                    }
+                    (sp, sc)
                 };
-                if !visible {
-                    continue;
-                }
 
-                let items = self.distinct_items_for_col_arc(&model_snap, sl.col, &GroupBy::None);
+                let mut sl = self.wb.pivots[pidx].options.slicers[si].clone();
+                let src_si = self.source_sheet_index_of(&self.wb.pivots[pidx]);
+                let src_rect = self.wb.pivots[pidx].spec.source;
+                let items =
+                    self.distinct_items_for_source_arc(src_si, src_rect, sl.col, &GroupBy::None);
                 let timeline_buckets = if sl.timeline {
                     Some(self.timeline_buckets_for_slicer(
                         pid,
@@ -905,9 +1031,8 @@ impl SheetApp {
                 } else {
                     None
                 };
-                let existing_keep = slicer_active_keep(&self.wb.pivots[pidx], sl.col);
-                let is_filtered = !existing_keep.is_empty();
-                let saved: HashSet<&str> = existing_keep.iter().map(String::as_str).collect();
+                let cached_keep = self.cached_slicer_keep(pid, sl.id, pidx, sl.col);
+                let is_filtered = cached_keep.is_some();
                 let (accent, hdr_bg, active_fill, active_fg) =
                     slicer_preset_colors(sl.style_preset, pal);
 
@@ -1154,8 +1279,11 @@ impl SheetApp {
                                             let buckets: &[TimelineBucket] = timeline_buckets
                                                 .as_deref()
                                                 .unwrap_or(&[]);
-                                            let sel_bounds =
-                                                timeline_selected_bounds(buckets, &saved, is_filtered);
+                                            let sel_bounds = timeline_selected_bounds_cached(
+                                                buckets,
+                                                cached_keep.as_deref(),
+                                                is_filtered,
+                                            );
                                             let range_text = if !is_filtered || buckets.is_empty() {
                                                 crate::i18n::pick("全部期间", "All Periods")
                                                     .to_string()
@@ -1528,10 +1656,9 @@ impl SheetApp {
                                                                         .item_spacing
                                                                         .x = 5.0;
                                                                     for it in chunk {
-                                                                        let active = saved.is_empty()
-                                                                            || member_is_selected(
-                                                                                &it.key, &saved,
-                                                                            );
+                                                                        let active = cached_keep
+                                                                            .as_deref()
+                                                                            .is_none_or(|ck| ck.matches(&it.key));
                                                                         let fill = if active {
                                                                             active_fill
                                                                         } else {
@@ -1581,10 +1708,19 @@ impl SheetApp {
                                                                             })
                                                                             .clicked()
                                                                         {
+                                                                            let saved_refs: HashSet<&str> = cached_keep
+                                                                                .as_deref()
+                                                                                .map(|ck| {
+                                                                                    ck.exact
+                                                                                        .iter()
+                                                                                        .map(String::as_str)
+                                                                                        .collect()
+                                                                                })
+                                                                                .unwrap_or_default();
                                                                             new_keep = Some((
                                                                                 grid_filter::slicer_click_selection(
                                                                                     &items,
-                                                                                    &saved,
+                                                                                    &saved_refs,
                                                                                     &it.key,
                                                                                     multi,
                                                                                 ),

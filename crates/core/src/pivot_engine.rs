@@ -4757,42 +4757,106 @@ pub fn is_date_formatted_col(
     is_date_formatted_col_with_ds(sheet, &ds, source, col)
 }
 
+#[inline]
+fn ascii_contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+#[inline]
+fn str_contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.contains(needle) {
+        return true;
+    }
+    if needle.is_ascii() {
+        // ASCII bytes (0x00..=0x7F) never appear as UTF-8 continuation bytes, so an ASCII
+        // byte-window match inside any UTF-8 string is guaranteed to align to char boundaries.
+        if ascii_contains_ci(haystack.as_bytes(), needle.as_bytes()) {
+            return true;
+        }
+        if haystack.is_ascii()
+            || haystack.chars().all(|c| {
+                c.is_ascii()
+                    || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                    || ('\u{3000}'..='\u{303F}').contains(&c)
+                    || ('\u{FF00}'..='\u{FFEF}').contains(&c)
+            })
+        {
+            return false;
+        }
+    } else if !needle.chars().any(|c| c.is_uppercase() || c.is_lowercase()) {
+        return false;
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
 /// 透视筛选搜索匹配：兼容展示标签、原始键、通配符 `*`/`?` 以及 `2025/5/1` 与 `2025-05-01` / `2025/05` 等常见日期写法。
 pub fn pivot_item_matches_query(item: &DistinctFieldItem, query: &str) -> bool {
     let raw_q = query.trim();
     if raw_q.is_empty() {
         return true;
     }
+    let cap = member_caption(&item.key);
+    let cap_differs = cap.as_ref() != item.label.as_str();
     if raw_q.contains('*') || raw_q.contains('?') {
-        let cap = member_caption(&item.key);
         if crate::sort_filter::wildcard_match_ci(&item.label, raw_q)
-            || crate::sort_filter::wildcard_match_ci(&cap, raw_q)
+            || (cap_differs && crate::sort_filter::wildcard_match_ci(&cap, raw_q))
         {
             return true;
         }
     }
-    let q = raw_q.to_lowercase();
-    let lbl = item.label.to_lowercase();
-    if lbl.contains(&q) || member_caption(&item.key).to_lowercase().contains(&q) {
+    if str_contains_ci(&item.label, raw_q)
+        || (cap_differs && str_contains_ci(&cap, raw_q))
+    {
         return true;
     }
-    if lbl.contains('/') {
-        let q_slash = q.replace('-', "/");
-        if lbl.contains(&q_slash) {
+    if item.label.contains('/') {
+        let q_slash_cow: std::borrow::Cow<'_, str> = if raw_q.contains('-') {
+            std::borrow::Cow::Owned(raw_q.replace('-', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(raw_q)
+        };
+        if str_contains_ci(&item.label, &q_slash_cow) {
             return true;
         }
         // 生成补零版日期（如 `2021/8/1` -> `2021/08/01`），方便按 `2021/08` 或 `2021-08` 搜索
-        let date_part = lbl.split_whitespace().next().unwrap_or(&lbl);
-        let parts: Vec<&str> = date_part.split('/').collect();
-        if parts.len() == 3
+        let date_part = item.label.split_whitespace().next().unwrap_or(&item.label);
+        let mut parts = date_part.split('/');
+        if let (Some(ys), Some(ms), Some(ds), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
             && let (Ok(y), Ok(m), Ok(d)) = (
-                parts[0].parse::<i32>(),
-                parts[1].parse::<u32>(),
-                parts[2].parse::<u32>(),
+                ys.parse::<i32>(),
+                ms.parse::<u32>(),
+                ds.parse::<u32>(),
             )
+            && (0..=9999).contains(&y)
+            && m <= 99
+            && d <= 99
         {
-            let padded_slash = format!("{y:04}/{m:02}/{d:02}");
-            if padded_slash.contains(&q_slash) {
+            let mut buf = [0u8; 10];
+            buf[0] = b'0' + ((y / 1000) % 10) as u8;
+            buf[1] = b'0' + ((y / 100) % 10) as u8;
+            buf[2] = b'0' + ((y / 10) % 10) as u8;
+            buf[3] = b'0' + (y % 10) as u8;
+            buf[4] = b'/';
+            buf[5] = b'0' + (m / 10) as u8;
+            buf[6] = b'0' + (m % 10) as u8;
+            buf[7] = b'/';
+            buf[8] = b'0' + (d / 10) as u8;
+            buf[9] = b'0' + (d % 10) as u8;
+            if let Ok(padded_slash) = std::str::from_utf8(&buf)
+                && str_contains_ci(padded_slash, &q_slash_cow)
+            {
                 return true;
             }
         }
@@ -6067,6 +6131,22 @@ impl RowCols {
     }
 }
 
+enum RowColsRef<'a> {
+    Borrowed(&'a RowCols),
+    Owned(RowCols),
+}
+
+impl<'a> std::ops::Deref for RowColsRef<'a> {
+    type Target = RowCols;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(r) => r,
+            Self::Owned(o) => o,
+        }
+    }
+}
+
 #[derive(Default)]
 struct RowStore {
     rows: Vec<(Vec<String>, RowCols)>,
@@ -6119,23 +6199,272 @@ struct PivotChunkAgg {
     matched_row_count: usize,
 }
 
-pub(crate) fn compute_table_inner(
+struct PreaggregatedShared {
+    src_headers: Vec<String>,
+    date_cols: FxHashSet<u32>,
+    date_styles: Option<crate::pivot_field_filter::date::DateStyles>,
+    page_col: u32,
+    page_col_items: Option<Vec<DistinctFieldItem>>,
+    row0_all_items: Option<Vec<DistinctFieldItem>>,
+    col0_all_items: Option<Vec<DistinctFieldItem>>,
+}
+
+struct PreaggregatedPivot {
+    data: RowStore,
+    unfiltered_data: RowStore,
+    col_first: FxHashMap<Vec<String>, usize>,
+    matched_row_count: usize,
+}
+
+#[derive(Clone)]
+enum PageTargets {
+    None,
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl PageTargets {
+    #[inline]
+    fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    fn push(&mut self, idx: u32) {
+        match self {
+            Self::None => *self = Self::One(idx),
+            Self::One(prev) => {
+                if *prev != idx {
+                    *self = Self::Many(vec![*prev, idx]);
+                }
+            }
+            Self::Many(v) => {
+                if !v.contains(&idx) {
+                    v.push(idx);
+                }
+            }
+        }
+    }
+}
+
+struct PagePartitionEval<'a> {
+    col: u32,
+    page_keys: &'a [&'a str],
+    exact_map: FxHashMap<&'a str, PageTargets>,
+    caption_map: FxHashMap<&'a str, Vec<u32>>,
+    num_tagged_by_bits: FxHashMap<u64, Vec<u32>>,
+    empty_res: Option<PageTargets>,
+    bool_res: [Option<PageTargets>; 2],
+    err_res: Vec<(crate::formula::ErrKind, PageTargets)>,
+    ptr_map: FxHashMap<usize, PageTargets>,
+    str_map: FxHashMap<&'a str, PageTargets>,
+    num_map: FxHashMap<u64, PageTargets>,
+    date_map: FxHashMap<u64, PageTargets>,
+}
+
+impl<'a> PagePartitionEval<'a> {
+    fn new(col: u32, page_keys: &'a [&'a str]) -> Self {
+        let mut exact_map: FxHashMap<&'a str, PageTargets> =
+            FxHashMap::with_capacity_and_hasher(page_keys.len(), Default::default());
+        let mut caption_map: FxHashMap<&'a str, Vec<u32>> = Default::default();
+        let mut num_tagged_by_bits: FxHashMap<u64, Vec<u32>> = Default::default();
+        for (i, &pk) in page_keys.iter().enumerate() {
+            let pidx = i as u32;
+            exact_map
+                .entry(pk)
+                .or_insert(PageTargets::None)
+                .push(pidx);
+            // Untagged saved keys can match any tagged actual key sharing the same caption.
+            if member_caption(pk).as_ref() == pk {
+                caption_map.entry(pk).or_default().push(pidx);
+            }
+            if let Some(n) = member_number(pk) {
+                let bits = if n == 0.0 { 0.0f64.to_bits() } else { n.to_bits() };
+                num_tagged_by_bits.entry(bits).or_default().push(pidx);
+            }
+        }
+        Self {
+            col,
+            page_keys,
+            exact_map,
+            caption_map,
+            num_tagged_by_bits,
+            empty_res: None,
+            bool_res: [None, None],
+            err_res: Vec::new(),
+            ptr_map: Default::default(),
+            str_map: Default::default(),
+            num_map: Default::default(),
+            date_map: Default::default(),
+        }
+    }
+
+    fn resolve_key(&self, k: &str) -> PageTargets {
+        let mut out = self
+            .exact_map
+            .get(k)
+            .cloned()
+            .unwrap_or(PageTargets::None);
+        if !self.caption_map.is_empty() {
+            let cap = member_caption(k);
+            if let Some(cands) = self.caption_map.get(cap.as_ref()) {
+                for &pidx in cands {
+                    if member_matches(k, self.page_keys[pidx as usize]) {
+                        out.push(pidx);
+                    }
+                }
+            }
+        }
+        if !self.num_tagged_by_bits.is_empty()
+            && let Some(serial) = crate::pivot::member_date(k)
+        {
+            let bits = if serial == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                serial.to_bits()
+            };
+            if let Some(cands) = self.num_tagged_by_bits.get(&bits) {
+                for &pidx in cands {
+                    if member_matches(k, self.page_keys[pidx as usize]) {
+                        out.push(pidx);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn eval_empty(&mut self) -> PageTargets {
+        if let Some(res) = &self.empty_res {
+            return res.clone();
+        }
+        let k = crate::pivot::typed_member_key(&Value::Empty, &GroupBy::None, false);
+        let res = self.resolve_key(&k);
+        self.empty_res = Some(res.clone());
+        res
+    }
+
+    #[inline]
+    fn eval_num(&mut self, n: f64, is_date_style: bool) -> PageTargets {
+        let bits = n.to_bits();
+        if is_date_style {
+            if let Some(res) = self.date_map.get(&bits) {
+                return res.clone();
+            }
+            let is_date = crate::formula::serial_to_date_pub(n).is_some();
+            let k = crate::pivot::typed_member_key(&Value::Number(n), &GroupBy::None, is_date);
+            let res = self.resolve_key(&k);
+            self.date_map.insert(bits, res.clone());
+            res
+        } else {
+            if let Some(res) = self.num_map.get(&bits) {
+                return res.clone();
+            }
+            let k = crate::pivot::typed_member_key(&Value::Number(n), &GroupBy::None, false);
+            let res = self.resolve_key(&k);
+            self.num_map.insert(bits, res.clone());
+            res
+        }
+    }
+
+    #[inline]
+    fn eval_val(&mut self, v: &'a Value, is_date_style: bool) -> PageTargets {
+        match v {
+            Value::Empty => self.eval_empty(),
+            Value::Number(n) => self.eval_num(*n, is_date_style),
+            Value::Text(s) => {
+                if Arc::strong_count(s) > 1 {
+                    let ptr = Arc::as_ptr(s) as *const () as usize;
+                    if let Some(res) = self.ptr_map.get(&ptr) {
+                        return res.clone();
+                    }
+                    let res = match self.str_map.get(s.as_ref()) {
+                        Some(r) => r.clone(),
+                        None => {
+                            let k = crate::pivot::typed_member_key(v, &GroupBy::None, false);
+                            let r = self.resolve_key(&k);
+                            self.str_map.insert(s.as_ref(), r.clone());
+                            r
+                        }
+                    };
+                    self.ptr_map.insert(ptr, res.clone());
+                    return res;
+                }
+                if let Some(res) = self.str_map.get(s.as_ref()) {
+                    return res.clone();
+                }
+                let k = crate::pivot::typed_member_key(v, &GroupBy::None, false);
+                let res = self.resolve_key(&k);
+                self.str_map.insert(s.as_ref(), res.clone());
+                res
+            }
+            Value::Bool(b) => {
+                let idx = usize::from(*b);
+                if let Some(res) = &self.bool_res[idx] {
+                    return res.clone();
+                }
+                let k = crate::pivot::typed_member_key(v, &GroupBy::None, false);
+                let res = self.resolve_key(&k);
+                self.bool_res[idx] = Some(res.clone());
+                res
+            }
+            Value::Error(e) => {
+                if let Some((_, res)) = self.err_res.iter().find(|(ek, _)| ek == e) {
+                    return res.clone();
+                }
+                let k = crate::pivot::typed_member_key(v, &GroupBy::None, false);
+                let res = self.resolve_key(&k);
+                self.err_res.push((*e, res.clone()));
+                res
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PageLocalAgg {
+    row_first: FxHashMap<u32, usize>,
+    col_first: FxHashMap<u32, usize>,
+    col_first_empty: usize,
+    buckets: FxHashMap<u64, PivotCellBucket>,
+    matched_row_count: usize,
+}
+
+struct MultiPageChunkAgg {
+    row_keys: Vec<Vec<String>>,
+    row_hidden: Vec<Vec<bool>>,
+    col_keys: Vec<Vec<String>>,
+    col_hidden: Vec<Vec<bool>>,
+    row_paths: Vec<AxisPathId>,
+    col_paths: Vec<AxisPathId>,
+    pages: FxHashMap<u32, PageLocalAgg>,
+}
+
+/// 单遍 O(N) 按报表筛选字段分区并行计算全部筛选页，避免 `K × N` 反复扫源表。
+/// `page_models` 中的每个模型应与 `base_model` 共享同一源区域、行/列/值/计算字段配置，
+/// 且仅在 `page_col` 的筛选 `keep`（通常为单值 `[key]`）和目标工作表元信息上不同。
+pub fn compute_filter_pages_with_styles(
     source_sheet: &Sheet,
     styles: Option<&StyleTable>,
-    model: &PivotTableModel,
-    cached_date: Option<f64>,
-) -> ComputedPivot {
-    let spec = &model.spec;
-    let opts = &model.options;
-    let (r1, c1, r2, c2) = spec.source;
-    let n_src_cols = (c2.saturating_sub(c1) + 1) as usize;
-    let src_headers = source_field_names(source_sheet, spec.source);
-    let hdr = |col: u32| col.checked_sub(c1)
-        .and_then(|i| src_headers.get(i as usize)).cloned().unwrap_or_else(|| col_label(col));
+    base_model: &PivotTableModel,
+    page_col: u32,
+    page_models: &[PivotTableModel],
+) -> Vec<ComputedPivot> {
+    let k_pages = page_models.len();
+    if k_pages == 0 {
+        return Vec::new();
+    }
+    if k_pages == 1 {
+        return vec![compute_table_inner(source_sheet, styles, &page_models[0], None)];
+    }
 
+    let spec = &base_model.spec;
+    let opts = &base_model.options;
+    let (r1, c1, r2, c2) = spec.source;
+    let src_headers = source_field_names(source_sheet, spec.source);
     let live_date_styles = styles.map(crate::pivot_field_filter::date::DateStyles::new);
 
-    // 预检引用到的筛选/行/列字段哪些列为日期格式列，避免把序列号原样展示给用户
     let mut date_cols: FxHashSet<u32> = FxHashSet::default();
     if let Some(ds) = &live_date_styles
         && ds.has_dates()
@@ -6161,6 +6490,1710 @@ pub(crate) fn compute_table_inner(
             }
         }
     }
+
+    let mut parsed_calc_fields: Vec<(String, CompiledCalcField)> = Vec::new();
+    let mut prev_calc_names: Vec<String> = Vec::new();
+    let mut calc_ref_src_indices: Vec<usize> = Vec::new();
+    for (name, formula) in &opts.calc_fields {
+        if let Some(compiled) = compile_calc_field(formula, &src_headers, &prev_calc_names) {
+            let mut prev_deps = Vec::new();
+            compiled.collect_refs(&mut calc_ref_src_indices, &mut prev_deps);
+            parsed_calc_fields.push((name.clone(), compiled));
+            prev_calc_names.push(name.clone());
+        }
+    }
+    calc_ref_src_indices.sort_unstable();
+    calc_ref_src_indices.dedup();
+    let calc_ref_cols: Vec<u32> = calc_ref_src_indices
+        .iter()
+        .map(|&orig_ci| c1 + orig_ci as u32)
+        .collect();
+    let base_val_count = spec.values.len();
+    let has_calc_sums = !calc_ref_cols.is_empty();
+
+    // All page models share every filter EXCEPT `page_col`.
+    let mut compiled_common_filters: Vec<(u32, FxHashSet<&str>)> = spec
+        .filters
+        .iter()
+        .filter(|f| f.col != page_col && !f.keep.is_empty())
+        .map(|f| (f.col, f.keep.iter().map(String::as_str).collect()))
+        .collect();
+    for (&col, keep) in &opts.slicer_filters {
+        if col != page_col
+            && !keep.is_empty()
+            && !spec.filters.iter().any(|f| f.col == col)
+        {
+            compiled_common_filters.push((col, keep.iter().map(String::as_str).collect()));
+        }
+    }
+
+    // Collect each page model's target key on `page_col`.
+    let page_keys: Vec<&str> = page_models
+        .iter()
+        .map(|m| {
+            m.spec
+                .filters
+                .iter()
+                .find(|f| f.col == page_col)
+                .and_then(|f| f.keep.first())
+                .map(String::as_str)
+                .unwrap_or("")
+        })
+        .collect();
+
+    let date_system = crate::formula::current_date_system();
+    let date_reference_day = opts
+        .row_ext
+        .iter()
+        .chain(&opts.col_ext)
+        .any(|f| f.date_filter.is_some())
+        .then(|| crate::pivot_field_filter::date::today(date_system));
+    let date_predicates: Vec<_> = spec
+        .rows
+        .iter()
+        .zip(&opts.row_ext)
+        .chain(spec.cols.iter().zip(&opts.col_ext))
+        .filter_map(|(axis, ext)| {
+            let predicate = ext.date_filter?.prepare(date_system, date_reference_day?)?;
+            Some((axis.col, predicate))
+        })
+        .collect();
+    let date_styles = live_date_styles.or_else(|| base_model.last_meta.date_styles.clone());
+
+    let row_hidden: Vec<FxHashSet<&str>> = spec
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            opts.row_ext
+                .get(i)
+                .map(|e| e.hidden_items.iter().map(String::as_str).collect())
+                .unwrap_or_default()
+        })
+        .collect();
+    let col_hidden: Vec<FxHashSet<&str>> = spec
+        .cols
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            opts.col_ext
+                .get(i)
+                .map(|e| e.hidden_items.iter().map(String::as_str).collect())
+                .unwrap_or_default()
+        })
+        .collect();
+
+    let mut extra_subtotal_aggs: Vec<Agg> = Vec::new();
+    for ext in opts.row_ext.iter().chain(&opts.col_ext) {
+        if let SubtotalMode::Custom(aggs) = ext.effective_subtotal_mode() {
+            for a in aggs {
+                if !extra_subtotal_aggs.contains(&a) {
+                    extra_subtotal_aggs.push(a);
+                }
+            }
+        }
+    }
+    type CellBucket = PivotCellBucket;
+    let make_bucket = || -> CellBucket {
+        let accs = spec
+            .values
+            .iter()
+            .map(|vf| RichAcc::for_aggs(vf.agg, &extra_subtotal_aggs))
+            .collect();
+        let sums = if has_calc_sums {
+            vec![0.0f64; calc_ref_cols.len()]
+        } else {
+            Vec::new()
+        };
+        (accs, sums, 0)
+    };
+
+    let track_hidden_for_subtotals = opts.subtotal_hidden_items
+        && (row_hidden.iter().any(|h| !h.is_empty()) || col_hidden.iter().any(|h| !h.is_empty()));
+
+    let mut per_page: Vec<PreaggregatedPivot> = (0..k_pages)
+        .map(|_| PreaggregatedPivot {
+            data: RowStore::default(),
+            unfiltered_data: RowStore::default(),
+            col_first: Default::default(),
+            matched_row_count: 0,
+        })
+        .collect();
+
+    let first_row = r1.saturating_add(1);
+    let scan_r2 = source_sheet
+        .used_bounds()
+        .map_or(r1, |(_, _, ur2, _)| ur2.min(r2));
+
+    if first_row <= scan_r2 {
+        let p_lo = first_row / PAGE_ROWS;
+        let p_hi = scan_r2 / PAGE_ROWS;
+        let occupied_pages: Vec<(u32, &crate::store::Page)> = source_sheet
+            .cells()
+            .iter_pages_in(p_lo, p_hi)
+            .map(|(pi, p)| (pi, p.as_ref()))
+            .collect();
+
+        if !occupied_pages.is_empty() {
+            let ds_ref = date_styles.as_ref();
+            let any_row_date = ds_ref.is_some_and(|ds| {
+                ds.has_dates()
+                    && source_sheet
+                        .row_styles
+                        .span_style_ids()
+                        .any(|sid| ds.contains(sid))
+            });
+            let col_is_fb_date = |col: u32| -> bool {
+                ds_ref.is_some_and(|ds| {
+                    ds.has_dates()
+                        && ds.contains(source_sheet.col_styles.get(&col).copied().unwrap_or(0))
+                })
+            };
+
+            let pf_fb_date: Vec<bool> = compiled_common_filters
+                .iter()
+                .map(|(c, _)| col_is_fb_date(*c))
+                .collect();
+            let page_col_fb_date = col_is_fb_date(page_col);
+            let dp_fb_date: Vec<bool> = date_predicates
+                .iter()
+                .map(|(c, _)| col_is_fb_date(*c))
+                .collect();
+            let row_fb_date: Vec<bool> = spec.rows.iter().map(|rf| col_is_fb_date(rf.col)).collect();
+            let col_fb_date: Vec<bool> = spec.cols.iter().map(|cf| col_is_fb_date(cf.col)).collect();
+            let row_fmt_date_col: Vec<bool> = spec
+                .rows
+                .iter()
+                .map(|rf| date_cols.contains(&rf.col))
+                .collect();
+            let col_fmt_date_col: Vec<bool> = spec
+                .cols
+                .iter()
+                .map(|cf| date_cols.contains(&cf.col))
+                .collect();
+
+            let run_pages = |pages: &[(u32, &crate::store::Page)]| -> MultiPageChunkAgg {
+                crate::formula::with_date_system(date_system, || {
+                    let mut pf_evals: Vec<PageFilterEval<'_>> = compiled_common_filters
+                        .iter()
+                        .map(|(fc, allowed)| PageFilterEval::new(*fc, allowed))
+                        .collect();
+                    let mut part_eval = PagePartitionEval::new(page_col, &page_keys);
+                    let mut row_encs: Vec<AxisFieldEncoder<'_>> = spec
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, rf)| {
+                            AxisFieldEncoder::new(
+                                rf.col,
+                                &rf.group,
+                                &row_hidden[i],
+                                track_hidden_for_subtotals,
+                                opts.row_ext.get(i),
+                                row_fmt_date_col[i],
+                            )
+                        })
+                        .collect();
+                    let mut col_encs: Vec<AxisFieldEncoder<'_>> = spec
+                        .cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, cf)| {
+                            AxisFieldEncoder::new(
+                                cf.col,
+                                &cf.group,
+                                &col_hidden[i],
+                                track_hidden_for_subtotals,
+                                opts.col_ext.get(i),
+                                col_fmt_date_col[i],
+                            )
+                        })
+                        .collect();
+
+                    let mut pf_dict_caches: Vec<[u8; crate::store::DICT_TEXT_TABLE_LEN]> =
+                        vec![[0u8; crate::store::DICT_TEXT_TABLE_LEN]; pf_evals.len()];
+                    let mut part_dict_cache: Vec<Option<PageTargets>> =
+                        vec![None; crate::store::DICT_TEXT_TABLE_LEN];
+                    let mut row_dict_caches: Vec<[u32; crate::store::DICT_TEXT_TABLE_LEN]> =
+                        vec![[AxisFieldEncoder::UNSEEN; crate::store::DICT_TEXT_TABLE_LEN]; row_encs.len()];
+                    let mut col_dict_caches: Vec<[u32; crate::store::DICT_TEXT_TABLE_LEN]> =
+                        vec![[AxisFieldEncoder::UNSEEN; crate::store::DICT_TEXT_TABLE_LEN]; col_encs.len()];
+
+                    let mut pf_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(pf_evals.len());
+                    let mut pf_modes: Vec<PageDateMode> = Vec::with_capacity(pf_evals.len());
+                    let mut dp_slabs: Vec<Option<&ColSlab>> =
+                        Vec::with_capacity(date_predicates.len());
+                    let mut dp_modes: Vec<PageDateMode> =
+                        Vec::with_capacity(date_predicates.len());
+                    let mut row_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(row_encs.len());
+                    let mut row_modes: Vec<PageDateMode> = Vec::with_capacity(row_encs.len());
+                    let mut row_empty_ids: Vec<u32> = Vec::with_capacity(row_encs.len());
+                    let mut col_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(col_encs.len());
+                    let mut col_modes: Vec<PageDateMode> = Vec::with_capacity(col_encs.len());
+                    let mut col_empty_ids: Vec<u32> = Vec::with_capacity(col_encs.len());
+                    let mut val_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(base_val_count);
+                    let mut calc_slabs: Vec<Option<&ColSlab>> =
+                        Vec::with_capacity(calc_ref_cols.len());
+
+                    let mut rids_buf: Vec<u32> = vec![0u32; row_encs.len()];
+                    let mut cids_buf: Vec<u32> = vec![0u32; col_encs.len()];
+
+                    let mut row_path_to_idx: FxHashMap<AxisPathId, u32> = Default::default();
+                    let mut row_paths: Vec<AxisPathId> = Vec::new();
+                    let mut col_path_to_idx: FxHashMap<AxisPathId, u32> = Default::default();
+                    let mut col_paths: Vec<AxisPathId> = Vec::new();
+                    let single_col_mode = col_encs.is_empty();
+                    let mut page_aggs: FxHashMap<u32, PageLocalAgg> = Default::default();
+
+                    'page_loop: for &(pi, page) in pages {
+                        let base = pi * PAGE_ROWS;
+                        let lo = first_row.saturating_sub(base) as usize;
+                        let hi = (scan_r2 - base).min(PAGE_ROWS - 1) as usize;
+                        if lo > hi {
+                            continue;
+                        }
+
+                        let mut range_mask = [0u64; 4];
+                        for w in (lo / 64)..=(hi / 64) {
+                            let mut m = !0u64;
+                            if w == lo / 64 {
+                                m &= !0u64 << (lo % 64);
+                            }
+                            if w == hi / 64 && (hi % 64) < 63 {
+                                m &= (1u64 << ((hi % 64) + 1)) - 1;
+                            }
+                            range_mask[w] = m;
+                        }
+                        let mut any_mask = [0u64; 4];
+                        let accumulate_slab = |slab: &ColSlab, any_mask: &mut [u64; 4]| match slab {
+                            ColSlab::Numbers(ns) => {
+                                for w in 0..4 {
+                                    any_mask[w] |= ns.present[w] & range_mask[w];
+                                }
+                            }
+                            ColSlab::Values(vs) => {
+                                for w in 0..4 {
+                                    any_mask[w] |= vs.present[w] & range_mask[w];
+                                }
+                            }
+                            ColSlab::Mixed(cs) => {
+                                let pm = cs.row_mask();
+                                for w in 0..4 {
+                                    let mut rem = (pm[w] & range_mask[w]) & !any_mask[w];
+                                    while rem != 0 {
+                                        let tz = rem.trailing_zeros() as usize;
+                                        rem &= rem - 1;
+                                        let r_off = w * 64 + tz;
+                                        if cs
+                                            .get_cell(r_off)
+                                            .is_some_and(|c| !matches!(c.value, Value::Empty))
+                                        {
+                                            any_mask[w] |= 1u64 << tz;
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        if c2.saturating_sub(c1) <= 64 {
+                            for c in c1..=c2 {
+                                if let Some(slab) = page.cols.get(c) {
+                                    accumulate_slab(slab.as_ref(), &mut any_mask);
+                                    if any_mask == range_mask {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (c, slab) in page.cols.iter_entries() {
+                                if c >= c1 && c <= c2 {
+                                    accumulate_slab(slab.as_ref(), &mut any_mask);
+                                    if any_mask == range_mask {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if any_mask == [0u64; 4] {
+                            continue;
+                        }
+
+                        // Partition column slab & whole-page empty check
+                        let part_slab = page.cols.get(part_eval.col).map(Arc::as_ref);
+                        let part_empty_targets = if part_slab.is_none() {
+                            let t = part_eval.eval_empty();
+                            if t.is_none() {
+                                continue 'page_loop;
+                            }
+                            t
+                        } else {
+                            if let Some(ColSlab::Values(vs)) = part_slab
+                                && let Some((_, dict)) = vs.dict_text()
+                            {
+                                for slot in &mut part_dict_cache[..dict.len()] {
+                                    *slot = None;
+                                }
+                            }
+                            PageTargets::None
+                        };
+                        let part_mode = resolve_page_date_mode(
+                            source_sheet,
+                            ds_ref,
+                            any_row_date,
+                            pi,
+                            part_eval.col,
+                            page_col_fb_date,
+                        );
+
+                        pf_slabs.clear();
+                        pf_modes.clear();
+                        for (i, pf) in pf_evals.iter_mut().enumerate() {
+                            let slab = page.cols.get(pf.col).map(Arc::as_ref);
+                            if slab.is_none() {
+                                if !pf.eval_empty() {
+                                    continue 'page_loop;
+                                }
+                            } else if let Some(ColSlab::Values(vs)) = slab
+                                && let Some((_, dict)) = vs.dict_text()
+                            {
+                                pf_dict_caches[i][..dict.len()].fill(0);
+                            }
+                            pf_slabs.push(slab);
+                            pf_modes.push(resolve_page_date_mode(
+                                source_sheet,
+                                ds_ref,
+                                any_row_date,
+                                pi,
+                                pf.col,
+                                pf_fb_date[i],
+                            ));
+                        }
+
+                        dp_slabs.clear();
+                        dp_modes.clear();
+                        for (i, &(dp_col, _)) in date_predicates.iter().enumerate() {
+                            let mode = resolve_page_date_mode(
+                                source_sheet,
+                                ds_ref,
+                                any_row_date,
+                                pi,
+                                dp_col,
+                                dp_fb_date[i],
+                            );
+                            if ds_ref.is_some() && matches!(mode, PageDateMode::AllFalse) {
+                                continue 'page_loop;
+                            }
+                            let slab = page.cols.get(dp_col).map(Arc::as_ref);
+                            if slab.is_none()
+                                || matches!(slab, Some(ColSlab::Values(vs)) if vs.dict_text().is_some())
+                            {
+                                continue 'page_loop;
+                            }
+                            dp_slabs.push(slab);
+                            dp_modes.push(mode);
+                        }
+
+                        row_slabs.clear();
+                        row_modes.clear();
+                        row_empty_ids.clear();
+                        for (i, enc) in row_encs.iter_mut().enumerate() {
+                            let slab = page.cols.get(enc.col).map(Arc::as_ref);
+                            let mut eid = AxisFieldEncoder::UNSEEN;
+                            if slab.is_none() {
+                                eid = enc.encode_empty();
+                                if eid == AxisFieldEncoder::REJECTED {
+                                    continue 'page_loop;
+                                }
+                            } else if let Some(ColSlab::Values(vs)) = slab
+                                && let Some((_, dict)) = vs.dict_text()
+                            {
+                                row_dict_caches[i][..dict.len()].fill(AxisFieldEncoder::UNSEEN);
+                            }
+                            row_slabs.push(slab);
+                            row_modes.push(resolve_page_date_mode(
+                                source_sheet,
+                                ds_ref,
+                                any_row_date,
+                                pi,
+                                enc.col,
+                                row_fb_date[i],
+                            ));
+                            row_empty_ids.push(eid);
+                        }
+
+                        col_slabs.clear();
+                        col_modes.clear();
+                        col_empty_ids.clear();
+                        for (i, enc) in col_encs.iter_mut().enumerate() {
+                            let slab = page.cols.get(enc.col).map(Arc::as_ref);
+                            let mut eid = AxisFieldEncoder::UNSEEN;
+                            if slab.is_none() {
+                                eid = enc.encode_empty();
+                                if eid == AxisFieldEncoder::REJECTED {
+                                    continue 'page_loop;
+                                }
+                            } else if let Some(ColSlab::Values(vs)) = slab
+                                && let Some((_, dict)) = vs.dict_text()
+                            {
+                                col_dict_caches[i][..dict.len()].fill(AxisFieldEncoder::UNSEEN);
+                            }
+                            col_slabs.push(slab);
+                            col_modes.push(resolve_page_date_mode(
+                                source_sheet,
+                                ds_ref,
+                                any_row_date,
+                                pi,
+                                enc.col,
+                                col_fb_date[i],
+                            ));
+                            col_empty_ids.push(eid);
+                        }
+
+                        val_slabs.clear();
+                        for vf in &spec.values {
+                            val_slabs.push(page.cols.get(vf.col).map(Arc::as_ref));
+                        }
+                        if has_calc_sums {
+                            calc_slabs.clear();
+                            for &col in &calc_ref_cols {
+                                calc_slabs.push(page.cols.get(col).map(Arc::as_ref));
+                            }
+                        }
+
+                        for w in (lo / 64)..=(hi / 64) {
+                            let mut bits = any_mask[w];
+                            'row_loop: while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let r_off = w * 64 + tz;
+                                let abs_row = base + r_off as u32;
+                                let bit_w = r_off / 64;
+                                let bit_m = 1u64 << (r_off % 64);
+
+                                // 3a. Partition key lookup on `page_col`
+                                let targets = match part_slab {
+                                    None => part_empty_targets.clone(),
+                                    Some(ColSlab::Values(vs)) => {
+                                        if let Some((codes, dict)) = vs.dict_text() {
+                                            let code = if r_off < codes.len() {
+                                                codes[r_off] as usize
+                                            } else {
+                                                0
+                                            };
+                                            if let Some(cached) = &part_dict_cache[code] {
+                                                cached.clone()
+                                            } else {
+                                                let t = part_eval.eval_val(&dict[code], false);
+                                                part_dict_cache[code] = Some(t.clone());
+                                                t
+                                            }
+                                        } else if (vs.present[bit_w] & bit_m) != 0 {
+                                            match vs.get_view(r_off) {
+                                                Some(crate::store::CellView::Number(n)) => {
+                                                    let is_d = match part_mode {
+                                                        PageDateMode::AllFalse => false,
+                                                        PageDateMode::AllTrue => true,
+                                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                            ds.contains(source_sheet.style_of(abs_row, part_eval.col))
+                                                        }),
+                                                    };
+                                                    part_eval.eval_num(n, is_d)
+                                                }
+                                                Some(crate::store::CellView::Value(v)) => {
+                                                    let is_d = matches!(v, Value::Number(_))
+                                                        && match part_mode {
+                                                            PageDateMode::AllFalse => false,
+                                                            PageDateMode::AllTrue => true,
+                                                            PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                                ds.contains(source_sheet.style_of(abs_row, part_eval.col))
+                                                            }),
+                                                        };
+                                                    part_eval.eval_val(v, is_d)
+                                                }
+                                                _ => part_eval.eval_empty(),
+                                            }
+                                        } else {
+                                            part_eval.eval_empty()
+                                        }
+                                    }
+                                    Some(ColSlab::Numbers(ns)) => {
+                                        if (ns.present[bit_w] & bit_m) != 0 {
+                                            let is_d = match part_mode {
+                                                PageDateMode::AllFalse => false,
+                                                PageDateMode::AllTrue => true,
+                                                PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                    ds.contains(source_sheet.style_of(abs_row, part_eval.col))
+                                                }),
+                                            };
+                                            part_eval.eval_num(ns.get_present(r_off), is_d)
+                                        } else {
+                                            part_eval.eval_empty()
+                                        }
+                                    }
+                                    Some(ColSlab::Mixed(cs)) => match cs.get_view(r_off) {
+                                        Some(crate::store::CellView::Number(n))
+                                        | Some(crate::store::CellView::Shared {
+                                            value: crate::store::SharedCellValue::Number(n),
+                                            ..
+                                        }) => {
+                                            let is_d = match part_mode {
+                                                PageDateMode::AllFalse => false,
+                                                PageDateMode::AllTrue => true,
+                                                PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                    ds.contains(source_sheet.style_of(abs_row, part_eval.col))
+                                                }),
+                                            };
+                                            part_eval.eval_num(n, is_d)
+                                        }
+                                        Some(crate::store::CellView::Value(val))
+                                        | Some(crate::store::CellView::Shared {
+                                            value: crate::store::SharedCellValue::Value(val),
+                                            ..
+                                        }) => {
+                                            let is_d = matches!(val, Value::Number(_))
+                                                && match part_mode {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                        ds.contains(source_sheet.style_of(abs_row, part_eval.col))
+                                                    }),
+                                                };
+                                            part_eval.eval_val(val, is_d)
+                                        }
+                                        Some(crate::store::CellView::Cell(cell)) => {
+                                            let is_d = matches!(cell.value, Value::Number(_))
+                                                && match part_mode {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                        ds.contains(source_sheet.style_of(abs_row, part_eval.col))
+                                                    }),
+                                                };
+                                            part_eval.eval_val(&cell.value, is_d)
+                                        }
+                                        Some(crate::store::CellView::Shared {
+                                            value: crate::store::SharedCellValue::Empty,
+                                            ..
+                                        })
+                                        | None => part_eval.eval_empty(),
+                                    },
+                                };
+                                if targets.is_none() {
+                                    continue 'row_loop;
+                                }
+
+                                // 3b. Common other page filters
+                                for i in 0..pf_evals.len() {
+                                    let Some(slab) = pf_slabs[i] else {
+                                        continue;
+                                    };
+                                    let pass = match slab {
+                                        ColSlab::Values(vs) => {
+                                            if let Some((codes, dict)) = vs.dict_text() {
+                                                let code = if r_off < codes.len() {
+                                                    codes[r_off] as usize
+                                                } else {
+                                                    0
+                                                };
+                                                let cached = pf_dict_caches[i][code];
+                                                if cached != 0 {
+                                                    cached == 1
+                                                } else {
+                                                    let ok = pf_evals[i].eval_val(&dict[code], false);
+                                                    pf_dict_caches[i][code] = if ok { 1 } else { 2 };
+                                                    ok
+                                                }
+                                            } else if (vs.present[bit_w] & bit_m) != 0 {
+                                                match vs.get_view(r_off) {
+                                                    Some(crate::store::CellView::Number(n)) => {
+                                                        let is_d = match pf_modes[i] {
+                                                            PageDateMode::AllFalse => false,
+                                                            PageDateMode::AllTrue => true,
+                                                            PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                                ds.contains(source_sheet.style_of(abs_row, pf_evals[i].col))
+                                                            }),
+                                                        };
+                                                        pf_evals[i].eval_num(n, is_d)
+                                                    }
+                                                    Some(crate::store::CellView::Value(v)) => {
+                                                        let is_d = matches!(v, Value::Number(_))
+                                                            && match pf_modes[i] {
+                                                                PageDateMode::AllFalse => false,
+                                                                PageDateMode::AllTrue => true,
+                                                                PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                                    ds.contains(source_sheet.style_of(abs_row, pf_evals[i].col))
+                                                                }),
+                                                            };
+                                                        pf_evals[i].eval_val(v, is_d)
+                                                    }
+                                                    _ => pf_evals[i].eval_empty(),
+                                                }
+                                            } else {
+                                                pf_evals[i].eval_empty()
+                                            }
+                                        }
+                                        ColSlab::Numbers(ns) => {
+                                            if (ns.present[bit_w] & bit_m) != 0 {
+                                                let is_d = match pf_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                        ds.contains(source_sheet.style_of(abs_row, pf_evals[i].col))
+                                                    }),
+                                                };
+                                                pf_evals[i].eval_num(ns.get_present(r_off), is_d)
+                                            } else {
+                                                pf_evals[i].eval_empty()
+                                            }
+                                        }
+                                        ColSlab::Mixed(cs) => match cs.get_view(r_off) {
+                                            Some(crate::store::CellView::Number(n))
+                                            | Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Number(n),
+                                                ..
+                                            }) => {
+                                                let is_d = match pf_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                        ds.contains(source_sheet.style_of(abs_row, pf_evals[i].col))
+                                                    }),
+                                                };
+                                                pf_evals[i].eval_num(n, is_d)
+                                            }
+                                            Some(crate::store::CellView::Value(val))
+                                            | Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Value(val),
+                                                ..
+                                            }) => {
+                                                let is_d = matches!(val, Value::Number(_))
+                                                    && match pf_modes[i] {
+                                                        PageDateMode::AllFalse => false,
+                                                        PageDateMode::AllTrue => true,
+                                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                            ds.contains(source_sheet.style_of(abs_row, pf_evals[i].col))
+                                                        }),
+                                                    };
+                                                pf_evals[i].eval_val(val, is_d)
+                                            }
+                                            Some(crate::store::CellView::Cell(cell)) => {
+                                                let is_d = matches!(cell.value, Value::Number(_))
+                                                    && match pf_modes[i] {
+                                                        PageDateMode::AllFalse => false,
+                                                        PageDateMode::AllTrue => true,
+                                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                            ds.contains(source_sheet.style_of(abs_row, pf_evals[i].col))
+                                                        }),
+                                                    };
+                                                pf_evals[i].eval_val(&cell.value, is_d)
+                                            }
+                                            Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Empty,
+                                                ..
+                                            })
+                                            | None => pf_evals[i].eval_empty(),
+                                        },
+                                    };
+                                    if !pass {
+                                        continue 'row_loop;
+                                    }
+                                }
+
+                                // 3c. Date predicates
+                                for (i, &(dp_col, filter)) in date_predicates.iter().enumerate() {
+                                    if let Some(ds) = ds_ref
+                                        && matches!(dp_modes[i], PageDateMode::PerRow)
+                                        && !ds.contains(source_sheet.style_of(abs_row, dp_col))
+                                    {
+                                        continue 'row_loop;
+                                    }
+                                    let num_opt = match dp_slabs[i].unwrap() {
+                                        ColSlab::Numbers(ns) => {
+                                            ((ns.present[bit_w] & bit_m) != 0)
+                                                .then(|| ns.get_present(r_off))
+                                        }
+                                        ColSlab::Values(vs) => {
+                                            if (vs.present[bit_w] & bit_m) != 0 {
+                                                vs.get_f64(r_off)
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        ColSlab::Mixed(cs) => cs.get_f64(r_off),
+                                    };
+                                    let Some(n) = num_opt else {
+                                        continue 'row_loop;
+                                    };
+                                    if !filter.matches(&Value::Number(n), date_system) {
+                                        continue 'row_loop;
+                                    }
+                                }
+
+                                // 3d. Row axis fields -> dense IDs
+                                let mut hidden_by_manual = false;
+                                for i in 0..row_encs.len() {
+                                    let id = match row_slabs[i] {
+                                        None => row_empty_ids[i],
+                                        Some(ColSlab::Values(vs)) => {
+                                            if let Some((codes, dict)) = vs.dict_text() {
+                                                let code = if r_off < codes.len() {
+                                                    codes[r_off] as usize
+                                                } else {
+                                                    0
+                                                };
+                                                let cached = row_dict_caches[i][code];
+                                                if cached != AxisFieldEncoder::UNSEEN {
+                                                    cached
+                                                } else {
+                                                    let id = row_encs[i].encode_val(&dict[code], false);
+                                                    row_dict_caches[i][code] = id;
+                                                    id
+                                                }
+                                            } else if (vs.present[bit_w] & bit_m) != 0 {
+                                                match vs.get_view(r_off) {
+                                                    Some(crate::store::CellView::Number(n)) => {
+                                                        let is_d = match row_modes[i] {
+                                                            PageDateMode::AllFalse => false,
+                                                            PageDateMode::AllTrue => true,
+                                                            PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                                ds.contains(source_sheet.style_of(abs_row, row_encs[i].col))
+                                                            }),
+                                                        };
+                                                        row_encs[i].encode_num(n, is_d)
+                                                    }
+                                                    Some(crate::store::CellView::Value(v)) => {
+                                                        let is_d = matches!(v, Value::Number(_))
+                                                            && match row_modes[i] {
+                                                                PageDateMode::AllFalse => false,
+                                                                PageDateMode::AllTrue => true,
+                                                                PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                                    ds.contains(source_sheet.style_of(abs_row, row_encs[i].col))
+                                                                }),
+                                                            };
+                                                        row_encs[i].encode_val(v, is_d)
+                                                    }
+                                                    _ => row_encs[i].encode_empty(),
+                                                }
+                                            } else {
+                                                row_encs[i].encode_empty()
+                                            }
+                                        }
+                                        Some(ColSlab::Numbers(ns)) => {
+                                            if (ns.present[bit_w] & bit_m) != 0 {
+                                                let is_d = match row_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                        ds.contains(source_sheet.style_of(abs_row, row_encs[i].col))
+                                                    }),
+                                                };
+                                                row_encs[i].encode_num(ns.get_present(r_off), is_d)
+                                            } else {
+                                                row_encs[i].encode_empty()
+                                            }
+                                        }
+                                        Some(ColSlab::Mixed(cs)) => match cs.get_view(r_off) {
+                                            Some(crate::store::CellView::Number(n))
+                                            | Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Number(n),
+                                                ..
+                                            }) => {
+                                                let is_d = match row_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                        ds.contains(source_sheet.style_of(abs_row, row_encs[i].col))
+                                                    }),
+                                                };
+                                                row_encs[i].encode_num(n, is_d)
+                                            }
+                                            Some(crate::store::CellView::Value(val))
+                                            | Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Value(val),
+                                                ..
+                                            }) => {
+                                                let is_d = matches!(val, Value::Number(_))
+                                                    && match row_modes[i] {
+                                                        PageDateMode::AllFalse => false,
+                                                        PageDateMode::AllTrue => true,
+                                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                            ds.contains(source_sheet.style_of(abs_row, row_encs[i].col))
+                                                        }),
+                                                    };
+                                                row_encs[i].encode_val(val, is_d)
+                                            }
+                                            Some(crate::store::CellView::Cell(cell)) => {
+                                                let is_d = matches!(cell.value, Value::Number(_))
+                                                    && match row_modes[i] {
+                                                        PageDateMode::AllFalse => false,
+                                                        PageDateMode::AllTrue => true,
+                                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                            ds.contains(source_sheet.style_of(abs_row, row_encs[i].col))
+                                                        }),
+                                                    };
+                                                row_encs[i].encode_val(&cell.value, is_d)
+                                            }
+                                            Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Empty,
+                                                ..
+                                            })
+                                            | None => row_encs[i].encode_empty(),
+                                        },
+                                    };
+                                    if id == AxisFieldEncoder::REJECTED {
+                                        continue 'row_loop;
+                                    }
+                                    if track_hidden_for_subtotals
+                                        && row_encs[i].hidden_flags[id as usize]
+                                    {
+                                        hidden_by_manual = true;
+                                    }
+                                    rids_buf[i] = id;
+                                }
+
+                                // 3e. Col axis fields -> dense IDs
+                                for i in 0..col_encs.len() {
+                                    let id = match col_slabs[i] {
+                                        None => col_empty_ids[i],
+                                        Some(ColSlab::Values(vs)) => {
+                                            if let Some((codes, dict)) = vs.dict_text() {
+                                                let code = if r_off < codes.len() {
+                                                    codes[r_off] as usize
+                                                } else {
+                                                    0
+                                                };
+                                                let cached = col_dict_caches[i][code];
+                                                if cached != AxisFieldEncoder::UNSEEN {
+                                                    cached
+                                                } else {
+                                                    let id = col_encs[i].encode_val(&dict[code], false);
+                                                    col_dict_caches[i][code] = id;
+                                                    id
+                                                }
+                                            } else if (vs.present[bit_w] & bit_m) != 0 {
+                                                match vs.get_view(r_off) {
+                                                    Some(crate::store::CellView::Number(n)) => {
+                                                        let is_d = match col_modes[i] {
+                                                            PageDateMode::AllFalse => false,
+                                                            PageDateMode::AllTrue => true,
+                                                            PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                                ds.contains(source_sheet.style_of(abs_row, col_encs[i].col))
+                                                            }),
+                                                        };
+                                                        col_encs[i].encode_num(n, is_d)
+                                                    }
+                                                    Some(crate::store::CellView::Value(v)) => {
+                                                        let is_d = matches!(v, Value::Number(_))
+                                                            && match col_modes[i] {
+                                                                PageDateMode::AllFalse => false,
+                                                                PageDateMode::AllTrue => true,
+                                                                PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                                    ds.contains(source_sheet.style_of(abs_row, col_encs[i].col))
+                                                                }),
+                                                            };
+                                                        col_encs[i].encode_val(v, is_d)
+                                                    }
+                                                    _ => col_encs[i].encode_empty(),
+                                                }
+                                            } else {
+                                                col_encs[i].encode_empty()
+                                            }
+                                        }
+                                        Some(ColSlab::Numbers(ns)) => {
+                                            if (ns.present[bit_w] & bit_m) != 0 {
+                                                let is_d = match col_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                        ds.contains(source_sheet.style_of(abs_row, col_encs[i].col))
+                                                    }),
+                                                };
+                                                col_encs[i].encode_num(ns.get_present(r_off), is_d)
+                                            } else {
+                                                col_encs[i].encode_empty()
+                                            }
+                                        }
+                                        Some(ColSlab::Mixed(cs)) => match cs.get_view(r_off) {
+                                            Some(crate::store::CellView::Number(n))
+                                            | Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Number(n),
+                                                ..
+                                            }) => {
+                                                let is_d = match col_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                        ds.contains(source_sheet.style_of(abs_row, col_encs[i].col))
+                                                    }),
+                                                };
+                                                col_encs[i].encode_num(n, is_d)
+                                            }
+                                            Some(crate::store::CellView::Value(val))
+                                            | Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Value(val),
+                                                ..
+                                            }) => {
+                                                let is_d = matches!(val, Value::Number(_))
+                                                    && match col_modes[i] {
+                                                        PageDateMode::AllFalse => false,
+                                                        PageDateMode::AllTrue => true,
+                                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                            ds.contains(source_sheet.style_of(abs_row, col_encs[i].col))
+                                                        }),
+                                                    };
+                                                col_encs[i].encode_val(val, is_d)
+                                            }
+                                            Some(crate::store::CellView::Cell(cell)) => {
+                                                let is_d = matches!(cell.value, Value::Number(_))
+                                                    && match col_modes[i] {
+                                                        PageDateMode::AllFalse => false,
+                                                        PageDateMode::AllTrue => true,
+                                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                            ds.contains(source_sheet.style_of(abs_row, col_encs[i].col))
+                                                        }),
+                                                    };
+                                                col_encs[i].encode_val(&cell.value, is_d)
+                                            }
+                                            Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Empty,
+                                                ..
+                                            })
+                                            | None => col_encs[i].encode_empty(),
+                                        },
+                                    };
+                                    if id == AxisFieldEncoder::REJECTED {
+                                        continue 'row_loop;
+                                    }
+                                    if track_hidden_for_subtotals
+                                        && col_encs[i].hidden_flags[id as usize]
+                                    {
+                                        hidden_by_manual = true;
+                                    }
+                                    cids_buf[i] = id;
+                                }
+
+                                let row_ord = if hidden_by_manual {
+                                    usize::MAX
+                                } else {
+                                    abs_row as usize
+                                };
+                                let r_idx: u32 = match row_encs.len() {
+                                    0 => 0,
+                                    1 => rids_buf[0],
+                                    _ => {
+                                        let pid = AxisPathId::from_slice(&rids_buf);
+                                        if let Some(&idx) = row_path_to_idx.get(&pid) {
+                                            idx
+                                        } else {
+                                            let idx = row_paths.len() as u32;
+                                            row_paths.push(pid.clone());
+                                            row_path_to_idx.insert(pid, idx);
+                                            idx
+                                        }
+                                    }
+                                };
+                                let c_idx: u32 = match col_encs.len() {
+                                    0 => 0,
+                                    1 => cids_buf[0],
+                                    _ => {
+                                        let pid = AxisPathId::from_slice(&cids_buf);
+                                        if let Some(&idx) = col_path_to_idx.get(&pid) {
+                                            idx
+                                        } else {
+                                            let idx = col_paths.len() as u32;
+                                            col_paths.push(pid.clone());
+                                            col_path_to_idx.insert(pid, idx);
+                                            idx
+                                        }
+                                    }
+                                };
+                                let bkey = ((r_idx as u64) << 32) | (c_idx as u64);
+
+                                let mut push_into_page = |pidx: u32| {
+                                    let pagg = page_aggs.entry(pidx).or_insert_with(|| PageLocalAgg {
+                                        col_first_empty: usize::MAX,
+                                        ..Default::default()
+                                    });
+                                    if !hidden_by_manual {
+                                        pagg.matched_row_count += 1;
+                                    }
+                                    pagg.row_first
+                                        .entry(r_idx)
+                                        .and_modify(|cur| {
+                                            if row_ord < *cur {
+                                                *cur = row_ord;
+                                            }
+                                        })
+                                        .or_insert(row_ord);
+                                    if single_col_mode {
+                                        if row_ord < pagg.col_first_empty {
+                                            pagg.col_first_empty = row_ord;
+                                        }
+                                    } else {
+                                        pagg.col_first
+                                            .entry(c_idx)
+                                            .and_modify(|cur| {
+                                                if row_ord < *cur {
+                                                    *cur = row_ord;
+                                                }
+                                            })
+                                            .or_insert(row_ord);
+                                    }
+                                    let bucket =
+                                        pagg.buckets.entry(bkey).or_insert_with(make_bucket);
+                                    bucket.2 += 1;
+                                    for vi in 0..base_val_count {
+                                        let Some(slab) = val_slabs[vi] else {
+                                            continue;
+                                        };
+                                        match slab {
+                                            ColSlab::Numbers(ns) => {
+                                                if (ns.present[bit_w] & bit_m) != 0 {
+                                                    bucket.0[vi].push_number(ns.get_present(r_off));
+                                                }
+                                            }
+                                            ColSlab::Values(vs) => {
+                                                if let Some((codes, dict)) = vs.dict_text() {
+                                                    if r_off < codes.len() {
+                                                        let code = codes[r_off] as usize;
+                                                        if code != 0 {
+                                                            bucket.0[vi].push(Some(&dict[code]));
+                                                        }
+                                                    }
+                                                } else if (vs.present[bit_w] & bit_m) != 0
+                                                    && let Some(v) = vs.get_val_cow(r_off)
+                                                {
+                                                    bucket.0[vi].push(Some(v.as_ref()));
+                                                }
+                                            }
+                                            ColSlab::Mixed(cs) => {
+                                                if let Some(val) = cs.value_ref(r_off) {
+                                                    bucket.0[vi].push(Some(val.as_ref()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if has_calc_sums {
+                                        for ci in 0..calc_slabs.len() {
+                                            let Some(slab) = calc_slabs[ci] else {
+                                                continue;
+                                            };
+                                            match slab {
+                                                ColSlab::Numbers(ns) => {
+                                                    if (ns.present[bit_w] & bit_m) != 0 {
+                                                        let n = ns.get_present(r_off);
+                                                        if n.is_finite() {
+                                                            bucket.1[ci] += n;
+                                                        }
+                                                    }
+                                                }
+                                                ColSlab::Values(vs) => {
+                                                    if vs.dict_text().is_none()
+                                                        && (vs.present[bit_w] & bit_m) != 0
+                                                        && let Some(n) = vs.get_f64(r_off)
+                                                        && n.is_finite()
+                                                    {
+                                                        bucket.1[ci] += n;
+                                                    }
+                                                }
+                                                ColSlab::Mixed(cs) => {
+                                                    if let Some(n) = cs.get_f64(r_off)
+                                                        && n.is_finite()
+                                                    {
+                                                        bucket.1[ci] += n;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                };
+
+                                match targets {
+                                    PageTargets::None => {}
+                                    PageTargets::One(pidx) => push_into_page(pidx),
+                                    PageTargets::Many(list) => {
+                                        for pidx in list {
+                                            push_into_page(pidx);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut row_keys_out = Vec::with_capacity(row_encs.len());
+                    let mut row_hidden_out = Vec::with_capacity(row_encs.len());
+                    for e in row_encs {
+                        row_keys_out.push(e.keys);
+                        row_hidden_out.push(e.hidden_flags);
+                    }
+                    let mut col_keys_out = Vec::with_capacity(col_encs.len());
+                    let mut col_hidden_out = Vec::with_capacity(col_encs.len());
+                    for e in col_encs {
+                        col_keys_out.push(e.keys);
+                        col_hidden_out.push(e.hidden_flags);
+                    }
+                    MultiPageChunkAgg {
+                        row_keys: row_keys_out,
+                        row_hidden: row_hidden_out,
+                        col_keys: col_keys_out,
+                        col_hidden: col_hidden_out,
+                        row_paths,
+                        col_paths,
+                        pages: page_aggs,
+                    }
+                })
+            };
+
+            let n_pages = occupied_pages.len();
+            let n_workers = if n_pages >= 32 {
+                (n_pages / 16).min(data_pool::max_workers()).max(1)
+            } else {
+                1
+            };
+            let mut chunks: Vec<MultiPageChunkAgg> = if n_workers <= 1 {
+                vec![run_pages(&occupied_pages)]
+            } else {
+                let mut results: Vec<Option<MultiPageChunkAgg>> =
+                    (0..n_workers).map(|_| None).collect();
+                let chunk_sz = n_pages.div_ceil(n_workers);
+                let next_idx = AtomicUsize::new(0);
+                let res_ptr = results.as_mut_ptr() as usize;
+                let pages_slice = occupied_pages.as_slice();
+                data_pool::run_parallel(n_workers, |_| loop {
+                    let wi = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if wi >= n_workers {
+                        break;
+                    }
+                    let start = wi * chunk_sz;
+                    let end = (start + chunk_sz).min(n_pages);
+                    let agg = if start < end {
+                        run_pages(&pages_slice[start..end])
+                    } else {
+                        run_pages(&[])
+                    };
+                    unsafe {
+                        *(res_ptr as *mut Option<MultiPageChunkAgg>).add(wi) = Some(agg);
+                    }
+                });
+                results.into_iter().map(Option::unwrap).collect()
+            };
+
+            // Merge per-chunk dictionaries & per-page buckets into `per_page`.
+            let n_r = spec.rows.len();
+            let n_c = spec.cols.len();
+            let single_col_mode = n_c == 0;
+            let need_row_index =
+                n_r == 1 && opts.row_ext.first().is_some_and(|e| e.show_all_items);
+
+            let mut global_row_keys: Vec<Vec<String>> = (0..n_r).map(|_| Vec::new()).collect();
+            let mut global_row_hidden: Vec<Vec<bool>> = (0..n_r).map(|_| Vec::new()).collect();
+            let mut global_row_key_maps: Vec<FxHashMap<String, u32>> =
+                (0..n_r).map(|_| Default::default()).collect();
+            let mut global_col_keys: Vec<Vec<String>> = (0..n_c).map(|_| Vec::new()).collect();
+            let mut global_col_hidden: Vec<Vec<bool>> = (0..n_c).map(|_| Vec::new()).collect();
+            let mut global_col_key_maps: Vec<FxHashMap<String, u32>> =
+                (0..n_c).map(|_| Default::default()).collect();
+
+            let mut global_row_paths: Vec<AxisPathId> = Vec::new();
+            let mut global_row_path_map: FxHashMap<AxisPathId, u32> = Default::default();
+            let mut global_row_is_hidden: Vec<bool> = Vec::new();
+            let mut global_col_paths: Vec<AxisPathId> = Vec::new();
+            let mut global_col_path_map: FxHashMap<AxisPathId, u32> = Default::default();
+            let mut global_col_is_hidden: Vec<bool> = Vec::new();
+
+            let mut merged_pages: Vec<PageLocalAgg> = (0..k_pages)
+                .map(|_| PageLocalAgg {
+                    col_first_empty: usize::MAX,
+                    ..Default::default()
+                })
+                .collect();
+
+            let mut remap_buf: Vec<u32> = Vec::with_capacity(n_r.max(n_c));
+            for chunk in &mut chunks {
+                if chunk.pages.is_empty() {
+                    continue;
+                }
+                let row_key_remap: Vec<Vec<u32>> = (0..n_r)
+                    .map(|d| {
+                        let local_keys = std::mem::take(&mut chunk.row_keys[d]);
+                        let local_hid = std::mem::take(&mut chunk.row_hidden[d]);
+                        local_keys
+                            .into_iter()
+                            .enumerate()
+                            .map(|(li, k)| {
+                                if let Some(&gid) = global_row_key_maps[d].get(&k) {
+                                    gid
+                                } else {
+                                    let gid = global_row_keys[d].len() as u32;
+                                    global_row_keys[d].push(k.clone());
+                                    if track_hidden_for_subtotals {
+                                        global_row_hidden[d].push(local_hid[li]);
+                                    }
+                                    global_row_key_maps[d].insert(k, gid);
+                                    gid
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let col_key_remap: Vec<Vec<u32>> = (0..n_c)
+                    .map(|d| {
+                        let local_keys = std::mem::take(&mut chunk.col_keys[d]);
+                        let local_hid = std::mem::take(&mut chunk.col_hidden[d]);
+                        local_keys
+                            .into_iter()
+                            .enumerate()
+                            .map(|(li, k)| {
+                                if let Some(&gid) = global_col_key_maps[d].get(&k) {
+                                    gid
+                                } else {
+                                    let gid = global_col_keys[d].len() as u32;
+                                    global_col_keys[d].push(k.clone());
+                                    if track_hidden_for_subtotals {
+                                        global_col_hidden[d].push(local_hid[li]);
+                                    }
+                                    global_col_key_maps[d].insert(k, gid);
+                                    gid
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+
+                let local_r_to_global: Vec<u32> = match n_r {
+                    0 => {
+                        if global_row_is_hidden.is_empty() {
+                            global_row_is_hidden.push(false);
+                        }
+                        vec![0]
+                    }
+                    1 => {
+                        let n_g = global_row_keys[0].len();
+                        if global_row_is_hidden.len() < n_g {
+                            if track_hidden_for_subtotals {
+                                global_row_is_hidden
+                                    .extend_from_slice(&global_row_hidden[0][global_row_is_hidden.len()..n_g]);
+                            } else {
+                                global_row_is_hidden.resize(n_g, false);
+                            }
+                        }
+                        row_key_remap[0].clone()
+                    }
+                    _ => std::mem::take(&mut chunk.row_paths)
+                        .into_iter()
+                        .map(|local_pid| {
+                            remap_buf.clear();
+                            for (d, &lid) in local_pid.as_slice().iter().enumerate() {
+                                remap_buf.push(row_key_remap[d][lid as usize]);
+                            }
+                            let gpid = AxisPathId::from_slice(&remap_buf);
+                            if let Some(&gr) = global_row_path_map.get(&gpid) {
+                                gr
+                            } else {
+                                let gr = global_row_paths.len() as u32;
+                                let is_hid = track_hidden_for_subtotals
+                                    && gpid
+                                        .as_slice()
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(d, &id)| global_row_hidden[d][id as usize]);
+                                global_row_path_map.insert(gpid.clone(), gr);
+                                global_row_paths.push(gpid);
+                                global_row_is_hidden.push(is_hid);
+                                gr
+                            }
+                        })
+                        .collect(),
+                };
+
+                let local_c_to_global: Vec<u32> = match n_c {
+                    0 => {
+                        if global_col_is_hidden.is_empty() {
+                            global_col_is_hidden.push(false);
+                        }
+                        vec![0]
+                    }
+                    1 => {
+                        let n_g = global_col_keys[0].len();
+                        if global_col_is_hidden.len() < n_g {
+                            if track_hidden_for_subtotals {
+                                global_col_is_hidden
+                                    .extend_from_slice(&global_col_hidden[0][global_col_is_hidden.len()..n_g]);
+                            } else {
+                                global_col_is_hidden.resize(n_g, false);
+                            }
+                        }
+                        col_key_remap[0].clone()
+                    }
+                    _ => std::mem::take(&mut chunk.col_paths)
+                        .into_iter()
+                        .map(|local_pid| {
+                            remap_buf.clear();
+                            for (d, &lid) in local_pid.as_slice().iter().enumerate() {
+                                remap_buf.push(col_key_remap[d][lid as usize]);
+                            }
+                            let gpid = AxisPathId::from_slice(&remap_buf);
+                            if let Some(&gc) = global_col_path_map.get(&gpid) {
+                                gc
+                            } else {
+                                let gc = global_col_paths.len() as u32;
+                                let is_hid = track_hidden_for_subtotals
+                                    && gpid
+                                        .as_slice()
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(d, &id)| global_col_hidden[d][id as usize]);
+                                global_col_path_map.insert(gpid.clone(), gc);
+                                global_col_paths.push(gpid);
+                                global_col_is_hidden.push(is_hid);
+                                gc
+                            }
+                        })
+                        .collect(),
+                };
+
+                for (pidx, pagg) in std::mem::take(&mut chunk.pages) {
+                    let dst = &mut merged_pages[pidx as usize];
+                    dst.matched_row_count += pagg.matched_row_count;
+                    if single_col_mode {
+                        if pagg.col_first_empty < dst.col_first_empty {
+                            dst.col_first_empty = pagg.col_first_empty;
+                        }
+                    } else {
+                        for (lc, ord) in pagg.col_first {
+                            let gc = local_c_to_global[lc as usize];
+                            dst.col_first
+                                .entry(gc)
+                                .and_modify(|cur| {
+                                    if ord < *cur {
+                                        *cur = ord;
+                                    }
+                                })
+                                .or_insert(ord);
+                        }
+                    }
+                    for (lr, ord) in pagg.row_first {
+                        let gr = local_r_to_global[lr as usize];
+                        dst.row_first
+                            .entry(gr)
+                            .and_modify(|cur| {
+                                if ord < *cur {
+                                    *cur = ord;
+                                }
+                            })
+                            .or_insert(ord);
+                    }
+                    let mut entries: Vec<(u64, CellBucket)> = pagg.buckets.into_iter().collect();
+                    entries.sort_unstable_by_key(|(bkey, _)| *bkey);
+                    for (bkey, bucket) in entries {
+                        let gr = local_r_to_global[(bkey >> 32) as usize];
+                        let gc = local_c_to_global[(bkey as u32) as usize];
+                        let gbkey = ((gr as u64) << 32) | (gc as u64);
+                        if let Some(existing) = dst.buckets.get_mut(&gbkey) {
+                            merge_pivot_bucket(existing, &bucket);
+                        } else {
+                            dst.buckets.insert(gbkey, bucket);
+                        }
+                    }
+                }
+            }
+
+            let n_gr = global_row_is_hidden.len();
+            let n_gc = global_col_is_hidden.len();
+            let decoded_rows: Vec<Vec<String>> = (0..n_gr)
+                .map(|gr| match n_r {
+                    0 => Vec::new(),
+                    1 => vec![global_row_keys[0][gr].clone()],
+                    _ => global_row_paths[gr]
+                        .as_slice()
+                        .iter()
+                        .enumerate()
+                        .map(|(d, &id)| global_row_keys[d][id as usize].clone())
+                        .collect(),
+                })
+                .collect();
+            let decoded_cols: Vec<Vec<String>> = (0..n_gc)
+                .map(|gc| match n_c {
+                    0 => Vec::new(),
+                    1 => vec![global_col_keys[0][gc].clone()],
+                    _ => global_col_paths[gc]
+                        .as_slice()
+                        .iter()
+                        .enumerate()
+                        .map(|(d, &id)| global_col_keys[d][id as usize].clone())
+                        .collect(),
+                })
+                .collect();
+
+            for (pidx, pagg) in merged_pages.into_iter().enumerate() {
+                if pagg.buckets.is_empty() {
+                    continue;
+                }
+                let out = &mut per_page[pidx];
+                out.matched_row_count = pagg.matched_row_count;
+                if single_col_mode {
+                    if !track_hidden_for_subtotals || pagg.col_first_empty < usize::MAX {
+                        out.col_first.insert(Vec::new(), pagg.col_first_empty);
+                    }
+                    let mut entries: Vec<(u32, CellBucket)> = pagg
+                        .buckets
+                        .into_iter()
+                        .map(|(bkey, b)| ((bkey >> 32) as u32, b))
+                        .collect();
+                    entries.sort_unstable_by_key(|(gr, _)| *gr);
+                    out.data.reserve(entries.len());
+                    if track_hidden_for_subtotals {
+                        out.unfiltered_data.reserve(entries.len());
+                    }
+                    for (gr, bucket) in entries {
+                        if bucket.2 == 0 {
+                            continue;
+                        }
+                        let rpath = decoded_rows[gr as usize].clone();
+                        let ord = pagg.row_first.get(&gr).copied().unwrap_or(usize::MAX);
+                        let is_hid = global_row_is_hidden[gr as usize];
+                        if track_hidden_for_subtotals {
+                            if is_hid {
+                                out.unfiltered_data.push_unique(
+                                    rpath,
+                                    RowCols::Single(Vec::new(), bucket),
+                                    usize::MAX,
+                                    false,
+                                );
+                            } else {
+                                out.unfiltered_data.push_unique(
+                                    rpath.clone(),
+                                    RowCols::Single(Vec::new(), bucket.clone()),
+                                    usize::MAX,
+                                    false,
+                                );
+                                out.data.push_unique(
+                                    rpath,
+                                    RowCols::Single(Vec::new(), bucket),
+                                    ord,
+                                    need_row_index,
+                                );
+                            }
+                        } else {
+                            out.data.push_unique(
+                                rpath,
+                                RowCols::Single(Vec::new(), bucket),
+                                ord,
+                                need_row_index,
+                            );
+                        }
+                    }
+                } else {
+                    for (&gc, &ord) in &pagg.col_first {
+                        if !global_col_is_hidden[gc as usize] && ord < usize::MAX {
+                            out.col_first.insert(decoded_cols[gc as usize].clone(), ord);
+                        }
+                    }
+                    let mut entries: Vec<(u64, CellBucket)> = pagg.buckets.into_iter().collect();
+                    entries.sort_unstable_by_key(|(bkey, _)| *bkey);
+                    let mut data_rid_of: FxHashMap<u32, usize> = Default::default();
+                    let mut unfilt_rid_of: FxHashMap<u32, usize> = Default::default();
+                    for (bkey, bucket) in entries {
+                        let gr = (bkey >> 32) as u32;
+                        let gc = bkey as u32;
+                        let is_hid =
+                            global_row_is_hidden[gr as usize] || global_col_is_hidden[gc as usize];
+                        if track_hidden_for_subtotals {
+                            let uid = *unfilt_rid_of.entry(gr).or_insert_with(|| {
+                                let id = out.unfiltered_data.rows.len();
+                                out.unfiltered_data.push_unique(
+                                    decoded_rows[gr as usize].clone(),
+                                    RowCols::Empty,
+                                    usize::MAX,
+                                    false,
+                                );
+                                id
+                            });
+                            if is_hid {
+                                out.unfiltered_data.rows[uid]
+                                    .1
+                                    .insert_or_merge(decoded_cols[gc as usize].clone(), bucket);
+                                continue;
+                            }
+                            out.unfiltered_data.rows[uid]
+                                .1
+                                .insert_or_merge(decoded_cols[gc as usize].clone(), bucket.clone());
+                        }
+                        let rid = *data_rid_of.entry(gr).or_insert_with(|| {
+                            let id = out.data.rows.len();
+                            let ord = pagg.row_first.get(&gr).copied().unwrap_or(usize::MAX);
+                            out.data.push_unique(
+                                decoded_rows[gr as usize].clone(),
+                                RowCols::Empty,
+                                ord,
+                                need_row_index,
+                            );
+                            id
+                        });
+                        out.data.rows[rid]
+                            .1
+                            .insert_or_merge(decoded_cols[gc as usize].clone(), bucket);
+                    }
+                }
+            }
+        }
+    }
+
+    let need_page_col_items = page_keys
+        .iter()
+        .any(|k| crate::pivot::legacy_ambiguous(k));
+    let page_col_items = need_page_col_items.then(|| {
+        distinct_field_items_with_styles(source_sheet, styles, spec.source, page_col, &GroupBy::None)
+    });
+    let row0_all_items = (spec.rows.len() == 1
+        && opts.row_ext.first().is_some_and(|e| e.show_all_items))
+    .then(|| {
+        distinct_field_items_with_styles(
+            source_sheet,
+            styles,
+            spec.source,
+            spec.rows[0].col,
+            &spec.rows[0].group,
+        )
+    });
+    let col0_all_items = (spec.cols.len() == 1
+        && opts.col_ext.first().is_some_and(|e| e.show_all_items))
+    .then(|| {
+        distinct_field_items_with_styles(
+            source_sheet,
+            styles,
+            spec.source,
+            spec.cols[0].col,
+            &spec.cols[0].group,
+        )
+    });
+    let shared = PreaggregatedShared {
+        src_headers,
+        date_cols,
+        date_styles,
+        page_col,
+        page_col_items,
+        row0_all_items,
+        col0_all_items,
+    };
+
+    let n_fin_workers = if k_pages >= 4 {
+        (k_pages / 2).min(data_pool::max_workers()).max(1)
+    } else {
+        1
+    };
+    if n_fin_workers <= 1 {
+        page_models
+            .iter()
+            .zip(per_page)
+            .map(|(m, pa)| {
+                compute_table_with_preagg(
+                    source_sheet,
+                    styles,
+                    m,
+                    date_reference_day,
+                    Some((&shared, pa)),
+                )
+            })
+            .collect()
+    } else {
+        let mut inputs: Vec<Option<PreaggregatedPivot>> =
+            per_page.into_iter().map(Some).collect();
+        let mut outputs: Vec<Option<ComputedPivot>> = (0..k_pages).map(|_| None).collect();
+        let next_idx = AtomicUsize::new(0);
+        let in_ptr = inputs.as_mut_ptr() as usize;
+        let out_ptr = outputs.as_mut_ptr() as usize;
+        data_pool::run_parallel(n_fin_workers, |_| {
+            crate::formula::with_date_system(date_system, || loop {
+                let pi = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if pi >= k_pages {
+                    break;
+                }
+                let pa = unsafe { (*(in_ptr as *mut Option<PreaggregatedPivot>).add(pi)).take().unwrap() };
+                let computed = compute_table_with_preagg(
+                    source_sheet,
+                    styles,
+                    &page_models[pi],
+                    date_reference_day,
+                    Some((&shared, pa)),
+                );
+                unsafe {
+                    *(out_ptr as *mut Option<ComputedPivot>).add(pi) = Some(computed);
+                }
+            });
+        });
+        outputs.into_iter().map(Option::unwrap).collect()
+    }
+}
+
+pub(crate) fn compute_table_inner(
+    source_sheet: &Sheet,
+    styles: Option<&StyleTable>,
+    model: &PivotTableModel,
+    cached_date: Option<f64>,
+) -> ComputedPivot {
+    compute_table_with_preagg(source_sheet, styles, model, cached_date, None)
+}
+
+fn compute_table_with_preagg(
+    source_sheet: &Sheet,
+    styles: Option<&StyleTable>,
+    model: &PivotTableModel,
+    cached_date: Option<f64>,
+    preagg: Option<(&PreaggregatedShared, PreaggregatedPivot)>,
+) -> ComputedPivot {
+    let (pre_shared, pre_data) = match preagg {
+        Some((s, d)) => (Some(s), Some(d)),
+        None => (None, None),
+    };
+    let spec = &model.spec;
+    let opts = &model.options;
+    let (r1, c1, r2, c2) = spec.source;
+    let n_src_cols = (c2.saturating_sub(c1) + 1) as usize;
+    let src_headers = match pre_shared {
+        Some(s) => s.src_headers.clone(),
+        None => source_field_names(source_sheet, spec.source),
+    };
+    let hdr = |col: u32| col.checked_sub(c1)
+        .and_then(|i| src_headers.get(i as usize)).cloned().unwrap_or_else(|| col_label(col));
+
+    let live_date_styles = if pre_shared.is_some() {
+        None
+    } else {
+        styles.map(crate::pivot_field_filter::date::DateStyles::new)
+    };
+
+    // 预检引用到的筛选/行/列字段哪些列为日期格式列，避免把序列号原样展示给用户
+    let date_cols: FxHashSet<u32> = if let Some(s) = pre_shared {
+        s.date_cols.clone()
+    } else {
+        let mut dc: FxHashSet<u32> = FxHashSet::default();
+        if let Some(ds) = &live_date_styles
+            && ds.has_dates()
+        {
+            let mut check_col = |col: u32| {
+                if !dc.contains(&col)
+                    && is_date_formatted_col_with_ds(source_sheet, ds, spec.source, col)
+                {
+                    dc.insert(col);
+                }
+            };
+            for f in &spec.filters {
+                check_col(f.col);
+            }
+            for rf in &spec.rows {
+                if rf.group == GroupBy::None {
+                    check_col(rf.col);
+                }
+            }
+            for cf in &spec.cols {
+                if cf.group == GroupBy::None {
+                    check_col(cf.col);
+                }
+            }
+        }
+        dc
+    };
     let fmt_key = |col: u32, group: &GroupBy, raw: &str| -> String {
         fmt_pivot_key(date_cols.contains(&col), group, raw)
     };
@@ -6305,8 +8338,20 @@ pub(crate) fn compute_table_inner(
         .map(|f| {
             let selected_count = if f.keep.iter().any(|key| crate::pivot::legacy_ambiguous(key)) {
                 let selected = f.keep.iter().map(String::as_str).collect::<HashSet<_>>();
-                distinct_field_items_with_styles(source_sheet, styles, spec.source, f.col, &GroupBy::None)
-                    .iter().filter(|item| member_is_selected(&item.key, &selected)).count()
+                if let Some(s) = pre_shared
+                    && s.page_col == f.col
+                    && let Some(items) = &s.page_col_items
+                {
+                    items
+                        .iter()
+                        .filter(|item| member_is_selected(&item.key, &selected))
+                        .count()
+                } else {
+                    distinct_field_items_with_styles(source_sheet, styles, spec.source, f.col, &GroupBy::None)
+                        .iter()
+                        .filter(|item| member_is_selected(&item.key, &selected))
+                        .count()
+                }
             } else {
                 f.keep.len()
             };
@@ -6346,7 +8391,10 @@ pub(crate) fn compute_table_inner(
             Some((axis.col, predicate))
         })
         .collect();
-    let date_styles = live_date_styles.or_else(|| model.last_meta.date_styles.clone());
+    let date_styles = match pre_shared {
+        Some(s) => s.date_styles.clone(),
+        None => live_date_styles.or_else(|| model.last_meta.date_styles.clone()),
+    };
     let row_hidden: Vec<FxHashSet<&str>> = spec
         .rows
         .iter()
@@ -6412,7 +8460,12 @@ pub(crate) fn compute_table_inner(
 
     let merge_bucket = merge_pivot_bucket;
 
-    {
+    if let Some(pa) = pre_data {
+        data = pa.data;
+        unfiltered_data = pa.unfiltered_data;
+        col_first = pa.col_first;
+        matched_row_count = pa.matched_row_count;
+    } else {
         let scan_r2 = source_sheet
             .used_bounds()
             .map_or(r1, |(_, _, ur2, _)| ur2.min(r2));
@@ -8073,14 +10126,22 @@ pub(crate) fn compute_table_inner(
         && opts.row_ext.first().is_some_and(|e| e.show_all_items)
     {
         data.ensure_index();
-        let items = distinct_field_items_with_styles(
-            source_sheet,
-            styles,
-            spec.source,
-            spec.rows[0].col,
-            &spec.rows[0].group,
-        );
-        for (idx, it) in items.into_iter().enumerate() {
+        let owned_items;
+        let items: &[DistinctFieldItem] = if let Some(s) = pre_shared
+            && let Some(cached) = &s.row0_all_items
+        {
+            cached.as_slice()
+        } else {
+            owned_items = distinct_field_items_with_styles(
+                source_sheet,
+                styles,
+                spec.source,
+                spec.rows[0].col,
+                &spec.rows[0].group,
+            );
+            &owned_items
+        };
+        for (idx, it) in items.iter().enumerate() {
             let field = &spec.rows[0];
             if member_is_selected(&it.key, &row_hidden[0])
                 || !matches_axis_label(
@@ -8089,7 +10150,7 @@ pub(crate) fn compute_table_inner(
             {
                 continue;
             }
-            let rp = vec![it.key];
+            let rp = vec![it.key.clone()];
             if !data.index.contains_key(&rp) {
                 data.push_unique(rp, RowCols::Empty, matched_row_count + idx + 1, true);
                 if !spec.cols.is_empty() {
@@ -8101,14 +10162,22 @@ pub(crate) fn compute_table_inner(
     if spec.cols.len() == 1
         && opts.col_ext.first().is_some_and(|e| e.show_all_items)
     {
-        let items = distinct_field_items_with_styles(
-            source_sheet,
-            styles,
-            spec.source,
-            spec.cols[0].col,
-            &spec.cols[0].group,
-        );
-        for (idx, it) in items.into_iter().enumerate() {
+        let owned_items;
+        let items: &[DistinctFieldItem] = if let Some(s) = pre_shared
+            && let Some(cached) = &s.col0_all_items
+        {
+            cached.as_slice()
+        } else {
+            owned_items = distinct_field_items_with_styles(
+                source_sheet,
+                styles,
+                spec.source,
+                spec.cols[0].col,
+                &spec.cols[0].group,
+            );
+            &owned_items
+        };
+        for (idx, it) in items.iter().enumerate() {
             let field = &spec.cols[0];
             if member_is_selected(&it.key, &col_hidden[0])
                 || !matches_axis_label(
@@ -8117,7 +10186,7 @@ pub(crate) fn compute_table_inner(
             {
                 continue;
             }
-            let cp = vec![it.key];
+            let cp = vec![it.key.clone()];
             col_first.entry(cp.clone()).or_insert(matched_row_count + idx + 1);
             col_totals_map.entry(cp).or_insert_with(make_bucket);
         }
@@ -9452,24 +11521,41 @@ pub(crate) fn compute_table_inner(
         v
     };
 
+    let (col_parent_prefix_idx, col_parent_depths): (FxHashMap<Vec<String>, usize>, Vec<usize>) = {
+        let mut idx_map: FxHashMap<Vec<String>, usize> =
+            FxHashMap::with_capacity_and_hasher(col_parent_prefixes.len(), Default::default());
+        let mut depths: Vec<usize> = Vec::new();
+        for (i, pref) in col_parent_prefixes.iter().enumerate() {
+            idx_map.insert(pref.clone(), i);
+            let d = pref.len();
+            if !depths.contains(&d) {
+                depths.push(d);
+            }
+        }
+        depths.sort_unstable();
+        (idx_map, depths)
+    };
+
     let eval_parent_col_totals_for_cm =
         |cols_map: &RowCols| -> HashMap<(Vec<String>, usize), f64> {
             let mut out = HashMap::new();
-            if !need_true_parent_col {
+            if !need_true_parent_col || cols_map.is_empty() {
                 return out;
             }
-            for pref in &col_parent_prefixes {
-                let mut merged = make_bucket();
-                let mut matched = false;
-                cols_map.for_each(|cp, b| {
-                    if cp.starts_with(pref) {
-                        merge_bucket(&mut merged, b);
-                        matched = true;
+            // Single O(C * depth) pass over `cols_map` instead of O(|prefixes| * C).
+            let mut acc_by_pref: FxHashMap<usize, CellBucket> = Default::default();
+            cols_map.for_each(|cp, b| {
+                for &d in &col_parent_depths {
+                    if d <= cp.len()
+                        && let Some(&pi) = col_parent_prefix_idx.get(&cp[..d])
+                    {
+                        let entry = acc_by_pref.entry(pi).or_insert_with(make_bucket);
+                        merge_bucket(entry, b);
                     }
-                });
-                if !matched {
-                    continue;
                 }
+            });
+            for (pi, merged) in acc_by_pref {
+                let pref = &col_parent_prefixes[pi];
                 for vi in 0..total_val_count {
                     if let Value::Number(n) = finish_slot(&merged, vi)
                         && n.is_finite()
@@ -9507,6 +11593,40 @@ pub(crate) fn compute_table_inner(
             .collect()
     };
 
+    // Pre-index Collapsed/Subtotal column slot prefixes once so `fill_row_values_for_agg` runs in
+    // O(C * depth) per row instead of O(C^2).
+    let (col_slot_prefix_map, col_slot_to_pidx, col_slot_prefix_depths, has_grand_col_entry): (
+        FxHashMap<Vec<String>, usize>,
+        Vec<Option<usize>>,
+        Vec<usize>,
+        bool,
+    ) = if spec.cols.is_empty() {
+        (Default::default(), Vec::new(), Vec::new(), false)
+    } else {
+        let mut pmap: FxHashMap<Vec<String>, usize> = Default::default();
+        let mut slot_pidx: Vec<Option<usize>> = Vec::with_capacity(col_slots.len());
+        let mut depths: Vec<usize> = Vec::new();
+        for slot in &col_slots {
+            match slot {
+                ActiveColSlot::Leaf(_) => slot_pidx.push(None),
+                ActiveColSlot::Collapsed { prefix, .. }
+                | ActiveColSlot::Subtotal { prefix, .. } => {
+                    let next = pmap.len();
+                    let pidx = *pmap.entry(prefix.clone()).or_insert(next);
+                    slot_pidx.push(Some(pidx));
+                    let d = prefix.len();
+                    if !depths.contains(&d) {
+                        depths.push(d);
+                    }
+                }
+            }
+        }
+        depths.sort_unstable();
+        let has_grand = col_entries.iter().any(|e| e.is_grand);
+        (pmap, slot_pidx, depths, has_grand)
+    };
+    let has_col_prefix_slots = !col_slot_prefix_map.is_empty();
+
     let fill_row_values_for_agg = |cols_map: &RowCols,
                                    row_vi: Option<usize>,
                                    row_sub_agg: Option<Agg>,
@@ -9526,8 +11646,29 @@ pub(crate) fn compute_table_inner(
             }
             return;
         }
-        let mut row_all_cache: Option<Option<CellBucket>> = None;
-        let mut merged_slot_cache: Option<(usize, Option<CellBucket>)> = None;
+        // Single O(C * depth) pass to pre-aggregate every needed column subtotal/collapsed prefix
+        // (and row grand total simultaneously if present).
+        let mut pref_buckets: FxHashMap<usize, CellBucket> = Default::default();
+        let mut row_all_cache: Option<CellBucket> = None;
+        let need_row_all = has_grand_col_entry && cols_map.single_bucket().is_none();
+        if has_col_prefix_slots || need_row_all {
+            cols_map.for_each(|cp, b| {
+                if need_row_all {
+                    let acc = row_all_cache.get_or_insert_with(make_bucket);
+                    merge_bucket(acc, b);
+                }
+                if has_col_prefix_slots {
+                    for &d in &col_slot_prefix_depths {
+                        if d <= cp.len()
+                            && let Some(&pidx) = col_slot_prefix_map.get(&cp[..d])
+                        {
+                            let entry = pref_buckets.entry(pidx).or_insert_with(make_bucket);
+                            merge_bucket(entry, b);
+                        }
+                    }
+                }
+            });
+        }
         for (cell, entry) in out.iter_mut().zip(col_entries.iter()) {
             let Some(vi) = row_vi.or(entry.val_idx) else {
                 continue;
@@ -9535,19 +11676,8 @@ pub(crate) fn compute_table_inner(
             if entry.is_grand {
                 if let Some(b) = cols_map.single_bucket() {
                     *cell = finish_slot_agg(b, vi, row_sub_agg);
-                } else {
-                    let cached = row_all_cache.get_or_insert_with(|| {
-                        let mut row_all = make_bucket();
-                        let mut matched = false;
-                        cols_map.for_each(|_, b| {
-                            merge_bucket(&mut row_all, b);
-                            matched = true;
-                        });
-                        matched.then_some(row_all)
-                    });
-                    if let Some(row_all) = cached {
-                        *cell = finish_slot_agg(row_all, vi, row_sub_agg);
-                    }
+                } else if let Some(row_all) = row_all_cache.as_ref() {
+                    *cell = finish_slot_agg(row_all, vi, row_sub_agg);
                 }
             } else if let Some(si) = entry.slot_idx {
                 let col_agg = col_slots[si].subtotal_agg();
@@ -9557,26 +11687,10 @@ pub(crate) fn compute_table_inner(
                             *cell = finish_slot_agg(b, vi, row_sub_agg.or(col_agg));
                         }
                     }
-                    ActiveColSlot::Collapsed { prefix, .. }
-                    | ActiveColSlot::Subtotal { prefix, .. } => {
-                        let cached_bucket = match &merged_slot_cache {
-                            Some((prev_si, _)) if *prev_si == si => {
-                                merged_slot_cache.as_ref().unwrap().1.as_ref()
-                            }
-                            _ => {
-                                let mut merged = make_bucket();
-                                let mut matched = false;
-                                cols_map.for_each(|cp, b| {
-                                    if cp.starts_with(prefix) {
-                                        merge_bucket(&mut merged, b);
-                                        matched = true;
-                                    }
-                                });
-                                merged_slot_cache = Some((si, matched.then_some(merged)));
-                                merged_slot_cache.as_ref().unwrap().1.as_ref()
-                            }
-                        };
-                        if let Some(b) = cached_bucket {
+                    ActiveColSlot::Collapsed { .. } | ActiveColSlot::Subtotal { .. } => {
+                        if let Some(pidx) = col_slot_to_pidx[si]
+                            && let Some(b) = pref_buckets.get(&pidx)
+                        {
                             *cell = finish_slot_agg(b, vi, row_sub_agg.or(col_agg));
                         }
                     }
@@ -9605,18 +11719,42 @@ pub(crate) fn compute_table_inner(
         }
         out
     };
-    // 开启「分类汇总中包含隐藏项目」时，按前缀从包含手动隐藏项的 unfiltered_data 聚合小计与总计
-    let merge_prefix_for_subtotal = |prefix: &[String], fallback_ids: &[usize]| -> RowCols {
-        if !track_hidden_for_subtotals {
-            return merge_cols_maps(fallback_ids);
-        }
-        let mut out = RowCols::Empty;
-        for (rp, cm) in &unfiltered_data.rows {
-            if rp.starts_with(prefix) {
-                out.merge_from(cm, &make_bucket);
+    // 开启「分类汇总中包含隐藏项目」时，预构建 O(R * depth) 前缀聚合表，避免每个小计 O(R) 全扫 unfiltered_data。
+    let (unfiltered_prefix_index, unfiltered_leaf_index): (
+        FxHashMap<Vec<String>, RowCols>,
+        FxHashMap<&[String], usize>,
+    ) = if track_hidden_for_subtotals {
+        let mut pmap: FxHashMap<Vec<String>, RowCols> = Default::default();
+        let mut lmap: FxHashMap<&[String], usize> =
+            FxHashMap::with_capacity_and_hasher(unfiltered_data.rows.len(), Default::default());
+        for (uid, (rp, cm)) in unfiltered_data.rows.iter().enumerate() {
+            lmap.insert(rp.as_slice(), uid);
+            // Aggregate every strict prefix `0..rp.len()` (including grand total `&[]`).
+            for d in 0..rp.len() {
+                pmap.entry(rp[..d].to_vec())
+                    .or_default()
+                    .merge_from(cm, &make_bucket);
             }
         }
-        out
+        (pmap, lmap)
+    } else {
+        (Default::default(), Default::default())
+    };
+    static EMPTY_ROW_COLS: RowCols = RowCols::Empty;
+    let merge_prefix_for_subtotal = |prefix: &[String], fallback_ids: &[usize]| -> RowColsRef<'_> {
+        if !track_hidden_for_subtotals {
+            return RowColsRef::Owned(merge_cols_maps(fallback_ids));
+        }
+        if prefix.len() == spec.rows.len() {
+            if let Some(&uid) = unfiltered_leaf_index.get(prefix) {
+                return RowColsRef::Borrowed(&unfiltered_data.rows[uid].1);
+            }
+            return RowColsRef::Borrowed(&EMPTY_ROW_COLS);
+        }
+        match unfiltered_prefix_index.get(prefix) {
+            Some(cm) => RowColsRef::Borrowed(cm),
+            None => RowColsRef::Borrowed(&EMPTY_ROW_COLS),
+        }
     };
 
     // 预计算多级行路径所有非空真前缀的真实聚合分母，供任意层级「占父行汇总% / 占父级汇总%」使用
@@ -10235,14 +12373,14 @@ pub(crate) fn compute_table_inner(
                 previous = path;
             }
             if matches!(row.kind, PivotRowKind::Detail | PivotRowKind::Subtotal(_)) {
-                let merged;
-                let cm = if matches!(row.kind, PivotRowKind::Subtotal(_)) && track_hidden_for_subtotals {
+                let merged: RowColsRef<'_>;
+                let cm: &RowCols = if matches!(row.kind, PivotRowKind::Subtotal(_)) && track_hidden_for_subtotals {
                     merged = merge_prefix_for_subtotal(path, &row_ids[row.leaves]);
                     &merged
                 } else if row.leaves.len() == 1 {
                     &data.rows[row_ids[row.leaves.start]].1
                 } else {
-                    merged = merge_cols_maps(&row_ids[row.leaves]);
+                    merged = RowColsRef::Owned(merge_cols_maps(&row_ids[row.leaves]));
                     &merged
                 };
                 fill_row_values_for_agg(cm, None, row.subtotal_agg, &mut line[row_label_cols..]);
@@ -10276,7 +12414,7 @@ pub(crate) fn compute_table_inner(
     if need_grand_row || has_show_as {
         let all_cm_total = if !track_hidden_for_subtotals {
             col_totals_map.retain(|_, b| b.2 > 0);
-            RowCols::from_map(col_totals_map)
+            RowColsRef::Owned(RowCols::from_map(col_totals_map))
         } else {
             merge_prefix_for_subtotal(&[], &row_ids)
         };
@@ -10845,25 +12983,34 @@ fn apply_rich_show_as(
                     .sum()
             });
 
-        // 父行分组总计（用于 PercentOfParentRow）：按直接父前缀 rp[..len-1] 聚合
+        // 父行分组总计（仅在 PercentOfParentRow / PercentOfParent 时构建，避免无条件克隆前缀）
         let mut parent_row_tot: HashMap<(Vec<String>, usize), f64> = HashMap::new();
-        for r in 0..orig.len() {
-            if !row_matches_vi(r) || row_kinds.get(r) != Some(&PivotRowKind::Detail) {
-                continue;
-            }
-            let Some(rp) = row_paths.get(r).and_then(|o| o.as_ref()) else {
-                continue;
-            };
-            if rp.len() < 2 {
-                continue;
-            }
-            for depth in 1..rp.len() {
-                let pref = rp[..depth].to_vec();
-                for &c in &all_cols {
-                    if let Some(&true_p) = true_parent_row_totals.get(&(pref.clone(), c, vi)) {
-                        parent_row_tot.insert((pref.clone(), c), true_p);
-                    } else if let Some(v) = num_at(r, c) {
-                        *parent_row_tot.entry((pref.clone(), c)).or_insert(0.0) += v;
+        if matches!(mode, ShowAs::PercentOfParentRow | ShowAs::PercentOfParent) {
+            let mut key_buf: (Vec<String>, usize, usize) = (Vec::new(), 0, vi);
+            for r in 0..orig.len() {
+                if !row_matches_vi(r) || row_kinds.get(r) != Some(&PivotRowKind::Detail) {
+                    continue;
+                }
+                let Some(rp) = row_paths.get(r).and_then(|o| o.as_ref()) else {
+                    continue;
+                };
+                if rp.len() < 2 {
+                    continue;
+                }
+                for depth in 1..rp.len() {
+                    key_buf.0.clear();
+                    key_buf.0.extend_from_slice(&rp[..depth]);
+                    for &c in &all_cols {
+                        key_buf.1 = c;
+                        if let Some(&true_p) = true_parent_row_totals.get(&key_buf) {
+                            if let Some(slot) = parent_row_tot.get_mut(&(key_buf.0.clone(), c)) {
+                                *slot = true_p;
+                            } else {
+                                parent_row_tot.insert((key_buf.0.clone(), c), true_p);
+                            }
+                        } else if let Some(v) = num_at(r, c) {
+                            *parent_row_tot.entry((key_buf.0.clone(), c)).or_insert(0.0) += v;
+                        }
                     }
                 }
             }
@@ -11901,6 +14048,276 @@ pub fn build_rect_deltas_fast(
 // 6. 双击下钻明细（提取构成任意汇总格的全部源数据明细行）
 // =========================================================================
 
+struct DrillAxisMatcher<'a> {
+    col: u32,
+    group: &'a GroupBy,
+    hidden: &'a FxHashSet<&'a str>,
+    target: Option<&'a str>,
+    empty_res: Option<bool>,
+    bool_res: [Option<bool>; 2],
+    err_res: Vec<(crate::formula::ErrKind, bool)>,
+    ptr_map: FxHashMap<usize, bool>,
+    str_map: FxHashMap<&'a str, bool>,
+    num_map: FxHashMap<u64, bool>,
+    date_map: FxHashMap<u64, bool>,
+}
+
+impl<'a> DrillAxisMatcher<'a> {
+    fn new(
+        col: u32,
+        group: &'a GroupBy,
+        hidden: &'a FxHashSet<&'a str>,
+        target: Option<&'a str>,
+    ) -> Self {
+        Self {
+            col,
+            group,
+            hidden,
+            target,
+            empty_res: None,
+            bool_res: [None; 2],
+            err_res: Vec::new(),
+            ptr_map: Default::default(),
+            str_map: Default::default(),
+            num_map: Default::default(),
+            date_map: Default::default(),
+        }
+    }
+
+    #[inline]
+    fn check_key(&self, k: &str) -> bool {
+        !member_is_selected(k, self.hidden)
+            && self.target.is_none_or(|t| member_matches(k, t))
+    }
+
+    #[inline]
+    fn eval_empty(&mut self) -> bool {
+        if let Some(res) = self.empty_res {
+            return res;
+        }
+        let k = crate::pivot::typed_member_key(&Value::Empty, self.group, false);
+        let res = self.check_key(&k);
+        self.empty_res = Some(res);
+        res
+    }
+
+    #[inline]
+    fn eval_num(&mut self, n: f64, is_date_style: bool) -> bool {
+        let bits = n.to_bits();
+        if is_date_style {
+            if let Some(&res) = self.date_map.get(&bits) {
+                return res;
+            }
+            let is_date = crate::formula::serial_to_date_pub(n).is_some();
+            let k = crate::pivot::typed_member_key(&Value::Number(n), self.group, is_date);
+            let res = self.check_key(&k);
+            self.date_map.insert(bits, res);
+            res
+        } else {
+            if let Some(&res) = self.num_map.get(&bits) {
+                return res;
+            }
+            let k = crate::pivot::typed_member_key(&Value::Number(n), self.group, false);
+            let res = self.check_key(&k);
+            self.num_map.insert(bits, res);
+            res
+        }
+    }
+
+    #[inline]
+    fn eval_val(&mut self, v: &'a Value, is_date_style: bool) -> bool {
+        match v {
+            Value::Empty => self.eval_empty(),
+            Value::Number(n) => self.eval_num(*n, is_date_style),
+            Value::Text(s) => {
+                if Arc::strong_count(s) > 1 {
+                    let ptr = Arc::as_ptr(s) as *const () as usize;
+                    if let Some(&res) = self.ptr_map.get(&ptr) {
+                        return res;
+                    }
+                    let res = match self.str_map.get(s.as_ref()) {
+                        Some(&r) => r,
+                        None => {
+                            let k = crate::pivot::typed_member_key(v, self.group, false);
+                            let r = self.check_key(&k);
+                            self.str_map.insert(s.as_ref(), r);
+                            r
+                        }
+                    };
+                    self.ptr_map.insert(ptr, res);
+                    return res;
+                }
+                if let Some(&res) = self.str_map.get(s.as_ref()) {
+                    return res;
+                }
+                let k = crate::pivot::typed_member_key(v, self.group, false);
+                let res = self.check_key(&k);
+                self.str_map.insert(s.as_ref(), res);
+                res
+            }
+            Value::Bool(b) => {
+                let idx = usize::from(*b);
+                if let Some(res) = self.bool_res[idx] {
+                    return res;
+                }
+                let k = crate::pivot::typed_member_key(v, self.group, false);
+                let res = self.check_key(&k);
+                self.bool_res[idx] = Some(res);
+                res
+            }
+            Value::Error(e) => {
+                if let Some(&(_, res)) = self.err_res.iter().find(|(ek, _)| ek == e) {
+                    return res;
+                }
+                let k = crate::pivot::typed_member_key(v, self.group, false);
+                let res = self.check_key(&k);
+                self.err_res.push((*e, res));
+                res
+            }
+        }
+    }
+}
+
+/// 构造下钻明细工作表：仅对前 300 条采样列宽，按 `u16` 源样式 ID 缓存目标样式，
+/// 并在 `loading = true` 下写入以保持撤销快照的 CoW 低开销。
+pub fn build_drill_down_sheet(
+    src_sh: &Sheet,
+    styles: &mut crate::style::StyleTable,
+    date_system: crate::model::DateSystem,
+    model: &PivotTableModel,
+    drill: &DrillFilter,
+    sh_name: &str,
+) -> (Sheet, usize) {
+    const DRILL_DOWN_WIDTH_SAMPLE_ROWS: usize = 300;
+    let matched_rows =
+        crate::formula::with_date_system(date_system, || drill_down_row_indices(src_sh, model, drill));
+    let (_, c1, _, c2) = model.spec.source;
+    let width = (c2.saturating_sub(c1) + 1) as usize;
+    let data_rows = matched_rows.len();
+
+    let mut detail_sh = Sheet::new(sh_name.to_owned());
+    detail_sh.loading = true;
+    let pal = model.options.style_theme.palette();
+    let thin_b = crate::style::Border {
+        style: 1,
+        color: pal.border,
+    };
+    let hdr_st = styles.intern(crate::style::CellStyle {
+        bold: true,
+        color: pal.header_fg,
+        fill: Some(pal.header_bg),
+        halign: 1,
+        valign: 2,
+        border: [thin_b, thin_b, thin_b, thin_b],
+        ..crate::style::CellStyle::default_dark()
+    });
+    let band_st = styles.intern(crate::style::CellStyle {
+        fill: Some(pal.banded_bg),
+        ..crate::style::CellStyle::default_dark()
+    });
+    let mut col_w: Vec<f32> = vec![76.0; width];
+    let mut sid_style_cache: HashMap<(u16, bool), u16> = HashMap::new();
+    let mut fmt_style_cache: HashMap<(String, bool), u16> = HashMap::new();
+
+    for (ci, hdr_txt) in source_field_names(src_sh, model.spec.source)
+        .into_iter()
+        .enumerate()
+    {
+        let px: f32 = hdr_txt
+            .chars()
+            .map(|ch| if ch.is_ascii() { 7.5 } else { 13.5 })
+            .sum::<f32>()
+            + 28.0;
+        col_w[ci] = col_w[ci].max(px.clamp(72.0, 260.0));
+        detail_sh.set(
+            0,
+            ci as u32,
+            Cell {
+                value: Value::Text(hdr_txt.into()),
+                formula: None,
+            },
+        );
+        detail_sh.set_style(0, ci as u32, hdr_st);
+    }
+
+    for (idx, &src_r) in matched_rows.iter().enumerate() {
+        let dst_r = (idx + 1) as u32;
+        let is_banded = dst_r % 2 == 0;
+        let sample_width = idx < DRILL_DOWN_WIDTH_SAMPLE_ROWS;
+        for ci in 0..width {
+            let src_c = c1 + ci as u32;
+            let val_cow = src_sh.value_ref(src_r, src_c);
+            if !matches!(val_cow.as_ref(), Value::Empty) {
+                if sample_width {
+                    let disp =
+                        crate::style::format_cell_display(src_sh, styles, date_system, src_r, src_c);
+                    let px: f32 = disp
+                        .chars()
+                        .map(|ch| if ch.is_ascii() { 7.5 } else { 13.5 })
+                        .sum::<f32>()
+                        + 26.0;
+                    col_w[ci] = col_w[ci].max(px.clamp(72.0, 260.0));
+                }
+                detail_sh.set(
+                    dst_r,
+                    ci as u32,
+                    Cell {
+                        value: val_cow.into_owned(),
+                        formula: None,
+                    },
+                );
+            }
+            let src_sid = src_sh.style_of(src_r, src_c);
+            let dst_sid = if src_sid == 0 {
+                if is_banded { band_st } else { 0 }
+            } else if let Some(&cached) = sid_style_cache.get(&(src_sid, is_banded)) {
+                cached
+            } else {
+                let src_fmt = styles.get(src_sid).format.clone();
+                let resolved = if !src_fmt.is_empty() {
+                    *fmt_style_cache
+                        .entry((src_fmt.clone(), is_banded))
+                        .or_insert_with(|| {
+                            let mut cs = crate::style::CellStyle::default_dark();
+                            cs.format = src_fmt;
+                            if is_banded {
+                                cs.fill = Some(pal.banded_bg);
+                            }
+                            styles.intern(cs)
+                        })
+                } else if is_banded {
+                    band_st
+                } else {
+                    0
+                };
+                sid_style_cache.insert((src_sid, is_banded), resolved);
+                resolved
+            };
+            if dst_sid != 0 {
+                detail_sh.set_style(dst_r, ci as u32, dst_sid);
+            }
+        }
+    }
+    for (ci, w) in col_w.iter().enumerate() {
+        detail_sh.cols.set(ci as u32, *w);
+    }
+    if !col_w.is_empty() && data_rows > 0 {
+        detail_sh.filter = Some(crate::sort_filter::Filter::new(
+            0,
+            0,
+            data_rows as u32,
+            col_w.len() as u32 - 1,
+        ));
+        detail_sh.filter_dirty = true;
+    }
+    detail_sh.loading = false;
+    detail_sh.edited = true;
+    detail_sh.layout_dirty = true;
+    detail_sh.styles_dirty = true;
+    detail_sh.bump_display_style_revision();
+    (detail_sh, data_rows)
+}
+
 /// 返回构成下钻汇总格的全部源数据行号（0-based，不含表头行）。
 pub fn drill_down_row_indices(
     source_sheet: &Sheet,
@@ -11918,9 +14335,12 @@ pub fn drill_down_row_indices(
     }
     let computed_meta;
     let meta = if model.last_meta.row_kinds.is_empty()
-        && opts.row_ext.iter().chain(&opts.col_ext).any(|f|
-            f.top_n.is_some() || f.value_filter.is_some() || f.label_filter.is_some() || f.date_filter.is_some())
-    {
+        && opts.row_ext.iter().chain(&opts.col_ext).any(|f| {
+            f.top_n.is_some()
+                || f.value_filter.is_some()
+                || f.label_filter.is_some()
+                || f.date_filter.is_some()
+        }) {
         computed_meta = compute_table(source_sheet, model).meta;
         &computed_meta
     } else {
@@ -11961,54 +14381,939 @@ pub fn drill_down_row_indices(
         })
         .collect();
 
+    let ds_ref = meta.date_styles.as_ref();
+    let any_row_date = ds_ref.is_some_and(|ds| {
+        ds.has_dates()
+            && source_sheet
+                .row_styles
+                .span_style_ids()
+                .any(|sid| ds.contains(sid))
+    });
+    let col_is_fb_date = |col: u32| -> bool {
+        ds_ref.is_some_and(|ds| {
+            ds.has_dates()
+                && ds.contains(source_sheet.col_styles.get(&col).copied().unwrap_or(0))
+        })
+    };
+
+    let mut pf_evals: Vec<PageFilterEval<'_>> = compiled_page_filters
+        .iter()
+        .map(|(fc, allowed)| PageFilterEval::new(*fc, allowed))
+        .collect();
+    let pf_fb_date: Vec<bool> = pf_evals.iter().map(|p| col_is_fb_date(p.col)).collect();
+    let dp_fb_date: Vec<bool> = meta
+        .date_predicates
+        .iter()
+        .map(|(c, _)| col_is_fb_date(*c))
+        .collect();
+
+    let mut row_matchers: Vec<DrillAxisMatcher<'_>> = spec
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let target = (!drill.is_grand_row)
+                .then(|| drill.row_path.get(i).map(String::as_str))
+                .flatten();
+            DrillAxisMatcher::new(field.col, &field.group, &row_hidden[i], target)
+        })
+        .collect();
+    let row_fb_date: Vec<bool> = spec.rows.iter().map(|f| col_is_fb_date(f.col)).collect();
+
+    let mut col_matchers: Vec<DrillAxisMatcher<'_>> = spec
+        .cols
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let target = (!drill.is_grand_col)
+                .then(|| drill.col_path.get(i).map(String::as_str))
+                .flatten();
+            DrillAxisMatcher::new(field.col, &field.group, &col_hidden[i], target)
+        })
+        .collect();
+    let col_fb_date: Vec<bool> = spec.cols.iter().map(|f| col_is_fb_date(f.col)).collect();
+
+    // Only needed when Top-N / value / label filter restricted rows or cols (`meta.ranked_*`).
+    let mut row_rank_encs: Vec<AxisFieldEncoder<'_>> = if meta.ranked_rows.is_some() {
+        spec.rows
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                AxisFieldEncoder::new(f.col, &f.group, &row_hidden[i], false, None, false)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut col_rank_encs: Vec<AxisFieldEncoder<'_>> = if meta.ranked_cols.is_some() {
+        spec.cols
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                AxisFieldEncoder::new(f.col, &f.group, &col_hidden[i], false, None, false)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut ranked_row_cache: FxHashMap<AxisPathId, bool> = Default::default();
+    let mut ranked_col_cache: FxHashMap<AxisPathId, bool> = Default::default();
+    let mut rank_ids_buf: Vec<u32> = Vec::with_capacity(spec.rows.len().max(spec.cols.len()));
+    let mut rank_path_buf: Vec<String> = Vec::with_capacity(spec.rows.len().max(spec.cols.len()));
+
+    let mut pf_dict_caches: Vec<[u8; crate::store::DICT_TEXT_TABLE_LEN]> =
+        vec![[0u8; crate::store::DICT_TEXT_TABLE_LEN]; pf_evals.len()];
+    let mut row_dict_caches: Vec<[u8; crate::store::DICT_TEXT_TABLE_LEN]> =
+        vec![[0u8; crate::store::DICT_TEXT_TABLE_LEN]; row_matchers.len()];
+    let mut col_dict_caches: Vec<[u8; crate::store::DICT_TEXT_TABLE_LEN]> =
+        vec![[0u8; crate::store::DICT_TEXT_TABLE_LEN]; col_matchers.len()];
+    let mut row_rank_dict_caches: Vec<[u32; crate::store::DICT_TEXT_TABLE_LEN]> =
+        vec![[AxisFieldEncoder::UNSEEN; crate::store::DICT_TEXT_TABLE_LEN]; row_rank_encs.len()];
+    let mut col_rank_dict_caches: Vec<[u32; crate::store::DICT_TEXT_TABLE_LEN]> =
+        vec![[AxisFieldEncoder::UNSEEN; crate::store::DICT_TEXT_TABLE_LEN]; col_rank_encs.len()];
+
+    let mut pf_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(pf_evals.len());
+    let mut pf_modes: Vec<PageDateMode> = Vec::with_capacity(pf_evals.len());
+    let mut dp_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(meta.date_predicates.len());
+    let mut dp_modes: Vec<PageDateMode> = Vec::with_capacity(meta.date_predicates.len());
+    let mut row_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(row_matchers.len());
+    let mut row_modes: Vec<PageDateMode> = Vec::with_capacity(row_matchers.len());
+    let mut col_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(col_matchers.len());
+    let mut col_modes: Vec<PageDateMode> = Vec::with_capacity(col_matchers.len());
+
     let mut matched = Vec::new();
     let date_system = crate::formula::current_date_system();
-    for r in first_row..=eff_r2 {
-        if meta.date_predicates.iter().any(|(col, filter)| {
-            meta.date_styles.as_ref().is_some_and(|s| !s.contains(source_sheet.style_of(r, *col)))
-                || !filter.matches(source_sheet.value_ref(r, *col).as_ref(), date_system)
-        }) {
+    let p_lo = first_row / PAGE_ROWS;
+    let p_hi = eff_r2 / PAGE_ROWS;
+
+    'page_loop: for (pi, page) in source_sheet.cells().iter_pages_in(p_lo, p_hi) {
+        let base = pi * PAGE_ROWS;
+        let lo = first_row.saturating_sub(base) as usize;
+        let hi = (eff_r2 - base).min(PAGE_ROWS - 1) as usize;
+        if lo > hi {
             continue;
         }
-        let mut any = false;
-        for c in c1..=c2 {
-            if !matches!(source_sheet.value_ref(r, c).as_ref(), Value::Empty) {
-                any = true;
-                break;
+        let mut range_mask = [0u64; 4];
+        for w in (lo / 64)..=(hi / 64) {
+            let mut m = !0u64;
+            if w == lo / 64 {
+                m &= !0u64 << (lo % 64);
             }
-        }
-        if !any {
-            continue;
-        }
-        let mut ok = true;
-        for (fc, allowed) in &compiled_page_filters {
-            let key = cached_source_key(source_sheet, meta.date_styles.as_ref(), r, *fc, &GroupBy::None);
-            if !member_is_selected(&key, allowed) {
-                ok = false;
-                break;
+            if w == hi / 64 && (hi % 64) < 63 {
+                m &= (1u64 << ((hi % 64) + 1)) - 1;
             }
+            range_mask[w] = m;
         }
-        if !ok {
-            continue;
-        }
-        let matches_axis = |fields: &[AxisField], hidden: &[FxHashSet<&str>], target: &[String],
-                            grand: bool, ranked: &Option<HashSet<Vec<String>>>| {
-            let mut path = Vec::new();
-            for (i, field) in fields.iter().enumerate() {
-                let key = cached_source_key(source_sheet, meta.date_styles.as_ref(), r, field.col, &field.group);
-                if member_is_selected(&key, &hidden[i]) || (!grand && target.get(i).is_some_and(|t| !member_matches(&key, t))) {
-                    return false;
-                }
-                if ranked.is_some() {
-                    path.push(key);
+        let mut any_mask = [0u64; 4];
+        let accumulate_slab = |slab: &ColSlab, any_mask: &mut [u64; 4]| match slab {
+            ColSlab::Numbers(ns) => {
+                for w in 0..4 {
+                    any_mask[w] |= ns.present[w] & range_mask[w];
                 }
             }
-            ranked.as_ref().is_none_or(|members| members.contains(&path))
+            ColSlab::Values(vs) => {
+                for w in 0..4 {
+                    any_mask[w] |= vs.present[w] & range_mask[w];
+                }
+            }
+            ColSlab::Mixed(cs) => {
+                let pm = cs.row_mask();
+                for w in 0..4 {
+                    let mut rem = (pm[w] & range_mask[w]) & !any_mask[w];
+                    while rem != 0 {
+                        let tz = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        let r_off = w * 64 + tz;
+                        if cs
+                            .get_cell(r_off)
+                            .is_some_and(|c| !matches!(c.value, Value::Empty))
+                        {
+                            any_mask[w] |= 1u64 << tz;
+                        }
+                    }
+                }
+            }
         };
-        if matches_axis(&spec.rows, &row_hidden, &drill.row_path, drill.is_grand_row, &meta.ranked_rows)
-            && matches_axis(&spec.cols, &col_hidden, &drill.col_path, drill.is_grand_col, &meta.ranked_cols)
-        {
-            matched.push(r);
+        if c2.saturating_sub(c1) <= 64 {
+            for c in c1..=c2 {
+                if let Some(slab) = page.cols.get(c) {
+                    accumulate_slab(slab.as_ref(), &mut any_mask);
+                    if any_mask == range_mask {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (c, slab) in page.cols.iter_entries() {
+                if c >= c1 && c <= c2 {
+                    accumulate_slab(slab.as_ref(), &mut any_mask);
+                    if any_mask == range_mask {
+                        break;
+                    }
+                }
+            }
+        }
+        if any_mask == [0u64; 4] {
+            continue;
+        }
+
+        dp_slabs.clear();
+        dp_modes.clear();
+        for (i, &(dp_col, _)) in meta.date_predicates.iter().enumerate() {
+            let mode = resolve_page_date_mode(
+                source_sheet,
+                ds_ref,
+                any_row_date,
+                pi,
+                dp_col,
+                dp_fb_date[i],
+            );
+            if ds_ref.is_some() && matches!(mode, PageDateMode::AllFalse) {
+                continue 'page_loop;
+            }
+            let slab = page.cols.get(dp_col).map(Arc::as_ref);
+            if slab.is_none()
+                || matches!(slab, Some(ColSlab::Values(vs)) if vs.dict_text().is_some())
+            {
+                continue 'page_loop;
+            }
+            dp_slabs.push(slab);
+            dp_modes.push(mode);
+        }
+
+        pf_slabs.clear();
+        pf_modes.clear();
+        for (i, pf) in pf_evals.iter_mut().enumerate() {
+            let slab = page.cols.get(pf.col).map(Arc::as_ref);
+            if slab.is_none() {
+                if !pf.eval_empty() {
+                    continue 'page_loop;
+                }
+            } else if let Some(ColSlab::Values(vs)) = slab
+                && let Some((_, dict)) = vs.dict_text()
+            {
+                pf_dict_caches[i][..dict.len()].fill(0);
+            }
+            pf_slabs.push(slab);
+            pf_modes.push(resolve_page_date_mode(
+                source_sheet,
+                ds_ref,
+                any_row_date,
+                pi,
+                pf.col,
+                pf_fb_date[i],
+            ));
+        }
+
+        row_slabs.clear();
+        row_modes.clear();
+        for (i, rm) in row_matchers.iter_mut().enumerate() {
+            let slab = page.cols.get(rm.col).map(Arc::as_ref);
+            if slab.is_none() {
+                if !rm.eval_empty() {
+                    continue 'page_loop;
+                }
+            } else if let Some(ColSlab::Values(vs)) = slab
+                && let Some((_, dict)) = vs.dict_text()
+            {
+                row_dict_caches[i][..dict.len()].fill(0);
+                if !row_rank_dict_caches.is_empty() {
+                    row_rank_dict_caches[i][..dict.len()].fill(AxisFieldEncoder::UNSEEN);
+                }
+            }
+            row_slabs.push(slab);
+            row_modes.push(resolve_page_date_mode(
+                source_sheet,
+                ds_ref,
+                any_row_date,
+                pi,
+                rm.col,
+                row_fb_date[i],
+            ));
+        }
+
+        col_slabs.clear();
+        col_modes.clear();
+        for (i, cm) in col_matchers.iter_mut().enumerate() {
+            let slab = page.cols.get(cm.col).map(Arc::as_ref);
+            if slab.is_none() {
+                if !cm.eval_empty() {
+                    continue 'page_loop;
+                }
+            } else if let Some(ColSlab::Values(vs)) = slab
+                && let Some((_, dict)) = vs.dict_text()
+            {
+                col_dict_caches[i][..dict.len()].fill(0);
+                if !col_rank_dict_caches.is_empty() {
+                    col_rank_dict_caches[i][..dict.len()].fill(AxisFieldEncoder::UNSEEN);
+                }
+            }
+            col_slabs.push(slab);
+            col_modes.push(resolve_page_date_mode(
+                source_sheet,
+                ds_ref,
+                any_row_date,
+                pi,
+                cm.col,
+                col_fb_date[i],
+            ));
+        }
+
+        for w in (lo / 64)..=(hi / 64) {
+            let mut bits = any_mask[w];
+            'row_loop: while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let r_off = w * 64 + tz;
+                let abs_row = base + r_off as u32;
+                let bit_w = r_off / 64;
+                let bit_m = 1u64 << (r_off % 64);
+
+                // 1. Date predicates
+                for (i, &(dp_col, filter)) in meta.date_predicates.iter().enumerate() {
+                    if let Some(ds) = ds_ref
+                        && matches!(dp_modes[i], PageDateMode::PerRow)
+                        && !ds.contains(source_sheet.style_of(abs_row, dp_col))
+                    {
+                        continue 'row_loop;
+                    }
+                    let num_opt = match dp_slabs[i].unwrap() {
+                        ColSlab::Numbers(ns) => {
+                            ((ns.present[bit_w] & bit_m) != 0).then(|| ns.get_present(r_off))
+                        }
+                        ColSlab::Values(vs) => {
+                            if (vs.present[bit_w] & bit_m) != 0 {
+                                vs.get_f64(r_off)
+                            } else {
+                                None
+                            }
+                        }
+                        ColSlab::Mixed(cs) => cs.get_f64(r_off),
+                    };
+                    let Some(n) = num_opt else {
+                        continue 'row_loop;
+                    };
+                    if !filter.matches(&Value::Number(n), date_system) {
+                        continue 'row_loop;
+                    }
+                }
+
+                // 2. Page / slicer filters
+                for i in 0..pf_evals.len() {
+                    let Some(slab) = pf_slabs[i] else { continue };
+                    let pass = match slab {
+                        ColSlab::Values(vs) => {
+                            if let Some((codes, dict)) = vs.dict_text() {
+                                let code = if r_off < codes.len() {
+                                    codes[r_off] as usize
+                                } else {
+                                    0
+                                };
+                                let cached = pf_dict_caches[i][code];
+                                if cached != 0 {
+                                    cached == 1
+                                } else {
+                                    let ok = pf_evals[i].eval_val(&dict[code], false);
+                                    pf_dict_caches[i][code] = if ok { 1 } else { 2 };
+                                    ok
+                                }
+                            } else if (vs.present[bit_w] & bit_m) != 0 {
+                                match vs.get_view(r_off) {
+                                    Some(crate::store::CellView::Number(n)) => {
+                                        let is_d = match pf_modes[i] {
+                                            PageDateMode::AllFalse => false,
+                                            PageDateMode::AllTrue => true,
+                                            PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                ds.contains(source_sheet.style_of(abs_row, pf_evals[i].col))
+                                            }),
+                                        };
+                                        pf_evals[i].eval_num(n, is_d)
+                                    }
+                                    Some(crate::store::CellView::Value(v)) => {
+                                        let is_d = matches!(v, Value::Number(_))
+                                            && match pf_modes[i] {
+                                                PageDateMode::AllFalse => false,
+                                                PageDateMode::AllTrue => true,
+                                                PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                    ds.contains(source_sheet.style_of(abs_row, pf_evals[i].col))
+                                                }),
+                                            };
+                                        pf_evals[i].eval_val(v, is_d)
+                                    }
+                                    _ => pf_evals[i].eval_empty(),
+                                }
+                            } else {
+                                pf_evals[i].eval_empty()
+                            }
+                        }
+                        ColSlab::Numbers(ns) => {
+                            if (ns.present[bit_w] & bit_m) != 0 {
+                                let is_d = match pf_modes[i] {
+                                    PageDateMode::AllFalse => false,
+                                    PageDateMode::AllTrue => true,
+                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                        ds.contains(source_sheet.style_of(abs_row, pf_evals[i].col))
+                                    }),
+                                };
+                                pf_evals[i].eval_num(ns.get_present(r_off), is_d)
+                            } else {
+                                pf_evals[i].eval_empty()
+                            }
+                        }
+                        ColSlab::Mixed(cs) => match cs.get_view(r_off) {
+                            Some(crate::store::CellView::Number(n))
+                            | Some(crate::store::CellView::Shared {
+                                value: crate::store::SharedCellValue::Number(n),
+                                ..
+                            }) => {
+                                let is_d = match pf_modes[i] {
+                                    PageDateMode::AllFalse => false,
+                                    PageDateMode::AllTrue => true,
+                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                        ds.contains(source_sheet.style_of(abs_row, pf_evals[i].col))
+                                    }),
+                                };
+                                pf_evals[i].eval_num(n, is_d)
+                            }
+                            Some(crate::store::CellView::Value(val))
+                            | Some(crate::store::CellView::Shared {
+                                value: crate::store::SharedCellValue::Value(val),
+                                ..
+                            }) => {
+                                let is_d = matches!(val, Value::Number(_))
+                                    && match pf_modes[i] {
+                                        PageDateMode::AllFalse => false,
+                                        PageDateMode::AllTrue => true,
+                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                            ds.contains(source_sheet.style_of(abs_row, pf_evals[i].col))
+                                        }),
+                                    };
+                                pf_evals[i].eval_val(val, is_d)
+                            }
+                            Some(crate::store::CellView::Cell(cell)) => {
+                                let is_d = matches!(cell.value, Value::Number(_))
+                                    && match pf_modes[i] {
+                                        PageDateMode::AllFalse => false,
+                                        PageDateMode::AllTrue => true,
+                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                            ds.contains(source_sheet.style_of(abs_row, pf_evals[i].col))
+                                        }),
+                                    };
+                                pf_evals[i].eval_val(&cell.value, is_d)
+                            }
+                            Some(crate::store::CellView::Shared {
+                                value: crate::store::SharedCellValue::Empty,
+                                ..
+                            })
+                            | None => pf_evals[i].eval_empty(),
+                        },
+                    };
+                    if !pass {
+                        continue 'row_loop;
+                    }
+                }
+
+                // 3. Row axis matchers
+                for i in 0..row_matchers.len() {
+                    let Some(slab) = row_slabs[i] else { continue };
+                    let pass = match slab {
+                        ColSlab::Values(vs) => {
+                            if let Some((codes, dict)) = vs.dict_text() {
+                                let code = if r_off < codes.len() {
+                                    codes[r_off] as usize
+                                } else {
+                                    0
+                                };
+                                let cached = row_dict_caches[i][code];
+                                if cached != 0 {
+                                    cached == 1
+                                } else {
+                                    let ok = row_matchers[i].eval_val(&dict[code], false);
+                                    row_dict_caches[i][code] = if ok { 1 } else { 2 };
+                                    ok
+                                }
+                            } else if (vs.present[bit_w] & bit_m) != 0 {
+                                match vs.get_view(r_off) {
+                                    Some(crate::store::CellView::Number(n)) => {
+                                        let is_d = match row_modes[i] {
+                                            PageDateMode::AllFalse => false,
+                                            PageDateMode::AllTrue => true,
+                                            PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                ds.contains(source_sheet.style_of(abs_row, row_matchers[i].col))
+                                            }),
+                                        };
+                                        row_matchers[i].eval_num(n, is_d)
+                                    }
+                                    Some(crate::store::CellView::Value(v)) => {
+                                        let is_d = matches!(v, Value::Number(_))
+                                            && match row_modes[i] {
+                                                PageDateMode::AllFalse => false,
+                                                PageDateMode::AllTrue => true,
+                                                PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                    ds.contains(source_sheet.style_of(abs_row, row_matchers[i].col))
+                                                }),
+                                            };
+                                        row_matchers[i].eval_val(v, is_d)
+                                    }
+                                    _ => row_matchers[i].eval_empty(),
+                                }
+                            } else {
+                                row_matchers[i].eval_empty()
+                            }
+                        }
+                        ColSlab::Numbers(ns) => {
+                            if (ns.present[bit_w] & bit_m) != 0 {
+                                let is_d = match row_modes[i] {
+                                    PageDateMode::AllFalse => false,
+                                    PageDateMode::AllTrue => true,
+                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                        ds.contains(source_sheet.style_of(abs_row, row_matchers[i].col))
+                                    }),
+                                };
+                                row_matchers[i].eval_num(ns.get_present(r_off), is_d)
+                            } else {
+                                row_matchers[i].eval_empty()
+                            }
+                        }
+                        ColSlab::Mixed(cs) => match cs.get_view(r_off) {
+                            Some(crate::store::CellView::Number(n))
+                            | Some(crate::store::CellView::Shared {
+                                value: crate::store::SharedCellValue::Number(n),
+                                ..
+                            }) => {
+                                let is_d = match row_modes[i] {
+                                    PageDateMode::AllFalse => false,
+                                    PageDateMode::AllTrue => true,
+                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                        ds.contains(source_sheet.style_of(abs_row, row_matchers[i].col))
+                                    }),
+                                };
+                                row_matchers[i].eval_num(n, is_d)
+                            }
+                            Some(crate::store::CellView::Value(val))
+                            | Some(crate::store::CellView::Shared {
+                                value: crate::store::SharedCellValue::Value(val),
+                                ..
+                            }) => {
+                                let is_d = matches!(val, Value::Number(_))
+                                    && match row_modes[i] {
+                                        PageDateMode::AllFalse => false,
+                                        PageDateMode::AllTrue => true,
+                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                            ds.contains(source_sheet.style_of(abs_row, row_matchers[i].col))
+                                        }),
+                                    };
+                                row_matchers[i].eval_val(val, is_d)
+                            }
+                            Some(crate::store::CellView::Cell(cell)) => {
+                                let is_d = matches!(cell.value, Value::Number(_))
+                                    && match row_modes[i] {
+                                        PageDateMode::AllFalse => false,
+                                        PageDateMode::AllTrue => true,
+                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                            ds.contains(source_sheet.style_of(abs_row, row_matchers[i].col))
+                                        }),
+                                    };
+                                row_matchers[i].eval_val(&cell.value, is_d)
+                            }
+                            Some(crate::store::CellView::Shared {
+                                value: crate::store::SharedCellValue::Empty,
+                                ..
+                            })
+                            | None => row_matchers[i].eval_empty(),
+                        },
+                    };
+                    if !pass {
+                        continue 'row_loop;
+                    }
+                }
+
+                // 4. Col axis matchers
+                for i in 0..col_matchers.len() {
+                    let Some(slab) = col_slabs[i] else { continue };
+                    let pass = match slab {
+                        ColSlab::Values(vs) => {
+                            if let Some((codes, dict)) = vs.dict_text() {
+                                let code = if r_off < codes.len() {
+                                    codes[r_off] as usize
+                                } else {
+                                    0
+                                };
+                                let cached = col_dict_caches[i][code];
+                                if cached != 0 {
+                                    cached == 1
+                                } else {
+                                    let ok = col_matchers[i].eval_val(&dict[code], false);
+                                    col_dict_caches[i][code] = if ok { 1 } else { 2 };
+                                    ok
+                                }
+                            } else if (vs.present[bit_w] & bit_m) != 0 {
+                                match vs.get_view(r_off) {
+                                    Some(crate::store::CellView::Number(n)) => {
+                                        let is_d = match col_modes[i] {
+                                            PageDateMode::AllFalse => false,
+                                            PageDateMode::AllTrue => true,
+                                            PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                ds.contains(source_sheet.style_of(abs_row, col_matchers[i].col))
+                                            }),
+                                        };
+                                        col_matchers[i].eval_num(n, is_d)
+                                    }
+                                    Some(crate::store::CellView::Value(v)) => {
+                                        let is_d = matches!(v, Value::Number(_))
+                                            && match col_modes[i] {
+                                                PageDateMode::AllFalse => false,
+                                                PageDateMode::AllTrue => true,
+                                                PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                    ds.contains(source_sheet.style_of(abs_row, col_matchers[i].col))
+                                                }),
+                                            };
+                                        col_matchers[i].eval_val(v, is_d)
+                                    }
+                                    _ => col_matchers[i].eval_empty(),
+                                }
+                            } else {
+                                col_matchers[i].eval_empty()
+                            }
+                        }
+                        ColSlab::Numbers(ns) => {
+                            if (ns.present[bit_w] & bit_m) != 0 {
+                                let is_d = match col_modes[i] {
+                                    PageDateMode::AllFalse => false,
+                                    PageDateMode::AllTrue => true,
+                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                        ds.contains(source_sheet.style_of(abs_row, col_matchers[i].col))
+                                    }),
+                                };
+                                col_matchers[i].eval_num(ns.get_present(r_off), is_d)
+                            } else {
+                                col_matchers[i].eval_empty()
+                            }
+                        }
+                        ColSlab::Mixed(cs) => match cs.get_view(r_off) {
+                            Some(crate::store::CellView::Number(n))
+                            | Some(crate::store::CellView::Shared {
+                                value: crate::store::SharedCellValue::Number(n),
+                                ..
+                            }) => {
+                                let is_d = match col_modes[i] {
+                                    PageDateMode::AllFalse => false,
+                                    PageDateMode::AllTrue => true,
+                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                        ds.contains(source_sheet.style_of(abs_row, col_matchers[i].col))
+                                    }),
+                                };
+                                col_matchers[i].eval_num(n, is_d)
+                            }
+                            Some(crate::store::CellView::Value(val))
+                            | Some(crate::store::CellView::Shared {
+                                value: crate::store::SharedCellValue::Value(val),
+                                ..
+                            }) => {
+                                let is_d = matches!(val, Value::Number(_))
+                                    && match col_modes[i] {
+                                        PageDateMode::AllFalse => false,
+                                        PageDateMode::AllTrue => true,
+                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                            ds.contains(source_sheet.style_of(abs_row, col_matchers[i].col))
+                                        }),
+                                    };
+                                col_matchers[i].eval_val(val, is_d)
+                            }
+                            Some(crate::store::CellView::Cell(cell)) => {
+                                let is_d = matches!(cell.value, Value::Number(_))
+                                    && match col_modes[i] {
+                                        PageDateMode::AllFalse => false,
+                                        PageDateMode::AllTrue => true,
+                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                            ds.contains(source_sheet.style_of(abs_row, col_matchers[i].col))
+                                        }),
+                                    };
+                                col_matchers[i].eval_val(&cell.value, is_d)
+                            }
+                            Some(crate::store::CellView::Shared {
+                                value: crate::store::SharedCellValue::Empty,
+                                ..
+                            })
+                            | None => col_matchers[i].eval_empty(),
+                        },
+                    };
+                    if !pass {
+                        continue 'row_loop;
+                    }
+                }
+
+                // 5. Optional Top-N / value / label ranked-members check (cached by AxisPathId)
+                if let Some(ranked) = &meta.ranked_rows {
+                    rank_ids_buf.clear();
+                    for i in 0..row_rank_encs.len() {
+                        let id = match row_slabs[i] {
+                            None => row_rank_encs[i].encode_empty(),
+                            Some(ColSlab::Values(vs)) => {
+                                if let Some((codes, dict)) = vs.dict_text() {
+                                    let code = if r_off < codes.len() {
+                                        codes[r_off] as usize
+                                    } else {
+                                        0
+                                    };
+                                    let cached = row_rank_dict_caches[i][code];
+                                    if cached != AxisFieldEncoder::UNSEEN {
+                                        cached
+                                    } else {
+                                        let id = row_rank_encs[i].encode_val(&dict[code], false);
+                                        row_rank_dict_caches[i][code] = id;
+                                        id
+                                    }
+                                } else if (vs.present[bit_w] & bit_m) != 0 {
+                                    match vs.get_view(r_off) {
+                                        Some(crate::store::CellView::Number(n)) => {
+                                            let is_d = match row_modes[i] {
+                                                PageDateMode::AllFalse => false,
+                                                PageDateMode::AllTrue => true,
+                                                PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                    ds.contains(source_sheet.style_of(abs_row, row_rank_encs[i].col))
+                                                }),
+                                            };
+                                            row_rank_encs[i].encode_num(n, is_d)
+                                        }
+                                        Some(crate::store::CellView::Value(v)) => {
+                                            let is_d = matches!(v, Value::Number(_))
+                                                && match row_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                        ds.contains(source_sheet.style_of(abs_row, row_rank_encs[i].col))
+                                                    }),
+                                                };
+                                            row_rank_encs[i].encode_val(v, is_d)
+                                        }
+                                        _ => row_rank_encs[i].encode_empty(),
+                                    }
+                                } else {
+                                    row_rank_encs[i].encode_empty()
+                                }
+                            }
+                            Some(ColSlab::Numbers(ns)) => {
+                                if (ns.present[bit_w] & bit_m) != 0 {
+                                    let is_d = match row_modes[i] {
+                                        PageDateMode::AllFalse => false,
+                                        PageDateMode::AllTrue => true,
+                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                            ds.contains(source_sheet.style_of(abs_row, row_rank_encs[i].col))
+                                        }),
+                                    };
+                                    row_rank_encs[i].encode_num(ns.get_present(r_off), is_d)
+                                } else {
+                                    row_rank_encs[i].encode_empty()
+                                }
+                            }
+                            Some(ColSlab::Mixed(cs)) => match cs.get_view(r_off) {
+                                Some(crate::store::CellView::Number(n))
+                                | Some(crate::store::CellView::Shared {
+                                    value: crate::store::SharedCellValue::Number(n),
+                                    ..
+                                }) => {
+                                    let is_d = match row_modes[i] {
+                                        PageDateMode::AllFalse => false,
+                                        PageDateMode::AllTrue => true,
+                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                            ds.contains(source_sheet.style_of(abs_row, row_rank_encs[i].col))
+                                        }),
+                                    };
+                                    row_rank_encs[i].encode_num(n, is_d)
+                                }
+                                Some(crate::store::CellView::Value(val))
+                                | Some(crate::store::CellView::Shared {
+                                    value: crate::store::SharedCellValue::Value(val),
+                                    ..
+                                }) => {
+                                    let is_d = matches!(val, Value::Number(_))
+                                        && match row_modes[i] {
+                                            PageDateMode::AllFalse => false,
+                                            PageDateMode::AllTrue => true,
+                                            PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                ds.contains(source_sheet.style_of(abs_row, row_rank_encs[i].col))
+                                            }),
+                                        };
+                                    row_rank_encs[i].encode_val(val, is_d)
+                                }
+                                Some(crate::store::CellView::Cell(cell)) => {
+                                    let is_d = matches!(cell.value, Value::Number(_))
+                                        && match row_modes[i] {
+                                            PageDateMode::AllFalse => false,
+                                            PageDateMode::AllTrue => true,
+                                            PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                ds.contains(source_sheet.style_of(abs_row, row_rank_encs[i].col))
+                                            }),
+                                        };
+                                    row_rank_encs[i].encode_val(&cell.value, is_d)
+                                }
+                                Some(crate::store::CellView::Shared {
+                                    value: crate::store::SharedCellValue::Empty,
+                                    ..
+                                })
+                                | None => row_rank_encs[i].encode_empty(),
+                            },
+                        };
+                        if id == AxisFieldEncoder::REJECTED {
+                            continue 'row_loop;
+                        }
+                        rank_ids_buf.push(id);
+                    }
+                    let pid = AxisPathId::from_slice(&rank_ids_buf);
+                    let in_ranked = match ranked_row_cache.get(&pid) {
+                        Some(&ok) => ok,
+                        None => {
+                            rank_path_buf.clear();
+                            for (d, &id) in rank_ids_buf.iter().enumerate() {
+                                rank_path_buf.push(row_rank_encs[d].keys[id as usize].clone());
+                            }
+                            let ok = ranked.contains(&rank_path_buf);
+                            ranked_row_cache.insert(pid, ok);
+                            ok
+                        }
+                    };
+                    if !in_ranked {
+                        continue 'row_loop;
+                    }
+                }
+
+                if let Some(ranked) = &meta.ranked_cols {
+                    rank_ids_buf.clear();
+                    for i in 0..col_rank_encs.len() {
+                        let id = match col_slabs[i] {
+                            None => col_rank_encs[i].encode_empty(),
+                            Some(ColSlab::Values(vs)) => {
+                                if let Some((codes, dict)) = vs.dict_text() {
+                                    let code = if r_off < codes.len() {
+                                        codes[r_off] as usize
+                                    } else {
+                                        0
+                                    };
+                                    let cached = col_rank_dict_caches[i][code];
+                                    if cached != AxisFieldEncoder::UNSEEN {
+                                        cached
+                                    } else {
+                                        let id = col_rank_encs[i].encode_val(&dict[code], false);
+                                        col_rank_dict_caches[i][code] = id;
+                                        id
+                                    }
+                                } else if (vs.present[bit_w] & bit_m) != 0 {
+                                    match vs.get_view(r_off) {
+                                        Some(crate::store::CellView::Number(n)) => {
+                                            let is_d = match col_modes[i] {
+                                                PageDateMode::AllFalse => false,
+                                                PageDateMode::AllTrue => true,
+                                                PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                    ds.contains(source_sheet.style_of(abs_row, col_rank_encs[i].col))
+                                                }),
+                                            };
+                                            col_rank_encs[i].encode_num(n, is_d)
+                                        }
+                                        Some(crate::store::CellView::Value(v)) => {
+                                            let is_d = matches!(v, Value::Number(_))
+                                                && match col_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                        ds.contains(source_sheet.style_of(abs_row, col_rank_encs[i].col))
+                                                    }),
+                                                };
+                                            col_rank_encs[i].encode_val(v, is_d)
+                                        }
+                                        _ => col_rank_encs[i].encode_empty(),
+                                    }
+                                } else {
+                                    col_rank_encs[i].encode_empty()
+                                }
+                            }
+                            Some(ColSlab::Numbers(ns)) => {
+                                if (ns.present[bit_w] & bit_m) != 0 {
+                                    let is_d = match col_modes[i] {
+                                        PageDateMode::AllFalse => false,
+                                        PageDateMode::AllTrue => true,
+                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                            ds.contains(source_sheet.style_of(abs_row, col_rank_encs[i].col))
+                                        }),
+                                    };
+                                    col_rank_encs[i].encode_num(ns.get_present(r_off), is_d)
+                                } else {
+                                    col_rank_encs[i].encode_empty()
+                                }
+                            }
+                            Some(ColSlab::Mixed(cs)) => match cs.get_view(r_off) {
+                                Some(crate::store::CellView::Number(n))
+                                | Some(crate::store::CellView::Shared {
+                                    value: crate::store::SharedCellValue::Number(n),
+                                    ..
+                                }) => {
+                                    let is_d = match col_modes[i] {
+                                        PageDateMode::AllFalse => false,
+                                        PageDateMode::AllTrue => true,
+                                        PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                            ds.contains(source_sheet.style_of(abs_row, col_rank_encs[i].col))
+                                        }),
+                                    };
+                                    col_rank_encs[i].encode_num(n, is_d)
+                                }
+                                Some(crate::store::CellView::Value(val))
+                                | Some(crate::store::CellView::Shared {
+                                    value: crate::store::SharedCellValue::Value(val),
+                                    ..
+                                }) => {
+                                    let is_d = matches!(val, Value::Number(_))
+                                        && match col_modes[i] {
+                                            PageDateMode::AllFalse => false,
+                                            PageDateMode::AllTrue => true,
+                                            PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                ds.contains(source_sheet.style_of(abs_row, col_rank_encs[i].col))
+                                            }),
+                                        };
+                                    col_rank_encs[i].encode_val(val, is_d)
+                                }
+                                Some(crate::store::CellView::Cell(cell)) => {
+                                    let is_d = matches!(cell.value, Value::Number(_))
+                                        && match col_modes[i] {
+                                            PageDateMode::AllFalse => false,
+                                            PageDateMode::AllTrue => true,
+                                            PageDateMode::PerRow => ds_ref.is_some_and(|ds| {
+                                                ds.contains(source_sheet.style_of(abs_row, col_rank_encs[i].col))
+                                            }),
+                                        };
+                                    col_rank_encs[i].encode_val(&cell.value, is_d)
+                                }
+                                Some(crate::store::CellView::Shared {
+                                    value: crate::store::SharedCellValue::Empty,
+                                    ..
+                                })
+                                | None => col_rank_encs[i].encode_empty(),
+                            },
+                        };
+                        if id == AxisFieldEncoder::REJECTED {
+                            continue 'row_loop;
+                        }
+                        rank_ids_buf.push(id);
+                    }
+                    let pid = AxisPathId::from_slice(&rank_ids_buf);
+                    let in_ranked = match ranked_col_cache.get(&pid) {
+                        Some(&ok) => ok,
+                        None => {
+                            rank_path_buf.clear();
+                            for (d, &id) in rank_ids_buf.iter().enumerate() {
+                                rank_path_buf.push(col_rank_encs[d].keys[id as usize].clone());
+                            }
+                            let ok = ranked.contains(&rank_path_buf);
+                            ranked_col_cache.insert(pid, ok);
+                            ok
+                        }
+                    };
+                    if !in_ranked {
+                        continue 'row_loop;
+                    }
+                }
+
+                matched.push(abs_row);
+            }
         }
     }
     matched
@@ -12681,5 +15986,176 @@ mod tests {
             (as_num(&grand_row[grand_col]) - total_all).abs() < 1e-6,
             "Grand total must include all hidden items when subtotal_hidden_items=true"
         );
+    }
+
+    #[test]
+    fn compute_filter_pages_matches_per_page_compute_with_subtotals_and_hidden() {
+        let mut sh = Sheet::new("Sales");
+        for (c, h) in ["Store", "Region", "Category", "Quarter", "SubQ", "Amount"]
+            .into_iter()
+            .enumerate()
+        {
+            sh.set(0, c as u32, Cell { value: Value::text(h), formula: None });
+        }
+        let stores = ["S01", "S02", "S03", "S04", "S05", "S06"];
+        let regions = ["East", "West"];
+        let cats = ["Phone", "Laptop", "Tablet"];
+        let quarters = ["Q1", "Q2"];
+        let subqs = ["M1", "M2"];
+        let mut r = 1u32;
+        for (si, st) in stores.iter().enumerate() {
+            for (ri, reg) in regions.iter().enumerate() {
+                for (ci, cat) in cats.iter().enumerate() {
+                    for (qi, q) in quarters.iter().enumerate() {
+                        for (mi, m) in subqs.iter().enumerate() {
+                            let amt = ((si + 1) * 100 + (ri + 1) * 10 + ci * 3 + qi * 2 + mi + 1) as f64;
+                            sh.set(r, 0, Cell { value: Value::text(*st), formula: None });
+                            sh.set(r, 1, Cell { value: Value::text(*reg), formula: None });
+                            sh.set(r, 2, Cell { value: Value::text(*cat), formula: None });
+                            sh.set(r, 3, Cell { value: Value::text(*q), formula: None });
+                            sh.set(r, 4, Cell { value: Value::text(*m), formula: None });
+                            sh.set(r, 5, Cell { value: Value::Number(amt), formula: None });
+                            r += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let styles = StyleTable::default();
+        let mut base = PivotTableModel::new(
+            "P".into(),
+            "Sales".into(),
+            Some(sh.identity),
+            0,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, r - 1, 5),
+                rows: vec![AxisField::plain(1), AxisField::plain(2)],
+                cols: vec![AxisField::plain(3), AxisField::plain(4)],
+                filters: vec![crate::pivot_multi::FilterField { col: 0, keep: vec![] }],
+                values: vec![ValueField {
+                    col: 5,
+                    agg: Agg::Sum,
+                    label: Some("Sales".into()),
+                    show_as: ShowAs::PercentOfParentCol,
+                    base: None,
+                }],
+                layout: Default::default(),
+            },
+        );
+        base.ensure_ext_synced();
+        base.options.subtotal_hidden_items = true;
+        base.options.row_ext[1].hidden_items = vec!["Laptop".into()];
+        base.options.col_ext[0].subtotal_mode = SubtotalMode::Auto;
+
+        let page_models: Vec<PivotTableModel> = stores
+            .iter()
+            .map(|st| {
+                let mut m = base.clone();
+                m.spec.filters[0].keep = vec![(*st).to_owned()];
+                m
+            })
+            .collect();
+
+        let batch = compute_filter_pages_with_styles(&sh, Some(&styles), &base, 0, &page_models);
+        assert_eq!(batch.len(), page_models.len());
+        for (i, m) in page_models.iter().enumerate() {
+            let single = compute_table_with_styles(&sh, &styles, m);
+            assert_eq!(batch[i].grid.rows.len(), single.grid.rows.len(), "page {i} row count");
+            for (ri, (br, sr)) in batch[i].grid.rows.iter().zip(&single.grid.rows).enumerate() {
+                assert_eq!(br.len(), sr.len(), "page {i} row {ri} len");
+                for (ci, (bv, sv)) in br.iter().zip(sr).enumerate() {
+                    match (bv, sv) {
+                        (Value::Number(a), Value::Number(b)) => {
+                            assert!((a - b).abs() < 1e-9, "page {i} ({ri},{ci}): {a} vs {b}");
+                        }
+                        _ => assert_eq!(bv, sv, "page {i} ({ri},{ci})"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pivot_item_matches_query_ascii_cjk_and_padded_date() {
+        let ascii = DistinctFieldItem { key: "EastRegion".into(), label: "EastRegion".into() };
+        assert!(pivot_item_matches_query(&ascii, "east"));
+        assert!(pivot_item_matches_query(&ascii, "REGION"));
+        assert!(pivot_item_matches_query(&ascii, "e*gion"));
+        assert!(!pivot_item_matches_query(&ascii, "west"));
+
+        let cjk = DistinctFieldItem { key: "华东区Sales".into(), label: "华东区Sales".into() };
+        assert!(pivot_item_matches_query(&cjk, "华东"));
+        assert!(pivot_item_matches_query(&cjk, "sales"));
+        assert!(!pivot_item_matches_query(&cjk, "华北"));
+
+        let dt = DistinctFieldItem { key: "44409".into(), label: "2021/8/1".into() };
+        assert!(pivot_item_matches_query(&dt, "2021-08"));
+        assert!(pivot_item_matches_query(&dt, "2021/08/01"));
+        assert!(pivot_item_matches_query(&dt, "2021/8"));
+    }
+
+    #[test]
+    fn drill_down_row_indices_slab_fast_path_matches_filters_and_hidden() {
+        let mut sh = Sheet::new("Data");
+        for (c, h) in ["Region", "Dept", "Amount"].into_iter().enumerate() {
+            sh.set(0, c as u32, Cell { value: Value::text(h), formula: None });
+        }
+        let rows_data = [
+            ("East", "A", 10.0),
+            ("East", "B", 20.0),
+            ("West", "A", 30.0),
+            ("East", "A", 40.0),
+            ("East", "Hidden", 50.0),
+        ];
+        for (i, (reg, dept, amt)) in rows_data.iter().enumerate() {
+            let r = (i + 1) as u32;
+            sh.set(r, 0, Cell { value: Value::text(*reg), formula: None });
+            sh.set(r, 1, Cell { value: Value::text(*dept), formula: None });
+            sh.set(r, 2, Cell { value: Value::Number(*amt), formula: None });
+        }
+        let mut model = PivotTableModel::new(
+            "D".into(),
+            "Data".into(),
+            Some(sh.identity),
+            0,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 5, 2),
+                rows: vec![AxisField::plain(1)],
+                cols: vec![],
+                filters: vec![crate::pivot_multi::FilterField { col: 0, keep: vec!["East".into()] }],
+                values: vec![ValueField {
+                    col: 2,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                layout: Default::default(),
+            },
+        );
+        model.ensure_ext_synced();
+        model.options.row_ext[0].hidden_items = vec!["Hidden".into()];
+        let comp = compute_table(&sh, &model);
+        model.last_meta = comp.meta;
+
+        let drill_a = DrillFilter {
+            row_path: vec!["A".into()],
+            col_path: vec![],
+            is_grand_row: false,
+            is_grand_col: true,
+            label: "A".into(),
+        };
+        assert_eq!(drill_down_row_indices(&sh, &model, &drill_a), vec![1, 4]);
+
+        let drill_grand = DrillFilter {
+            row_path: vec![],
+            col_path: vec![],
+            is_grand_row: true,
+            is_grand_col: true,
+            label: "Total".into(),
+        };
+        assert_eq!(drill_down_row_indices(&sh, &model, &drill_grand), vec![1, 2, 4]);
     }
 }
