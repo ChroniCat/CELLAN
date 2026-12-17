@@ -429,6 +429,21 @@ impl SheetTabLayout {
     }
 }
 
+#[derive(Clone, Default)]
+struct SheetTabScrollState {
+    doc_uid: u64,
+    /// 平滑滚动目标偏移（`None` 表示静止）。
+    target: Option<f32>,
+    /// 上一帧末尾生效的 `tab_scroll`；用于感知外部写入（切表、测试设值、键盘焦点滚动）并立即清空过期目标。
+    last_scroll: f32,
+    /// 连续同向物理刻度滚轮的时间戳、方向与连击计数，用于长表快速拨轮时的温和动量提速。
+    last_line_wheel_time: f64,
+    line_wheel_dir: i8,
+    line_wheel_streak: u8,
+    /// `<` / `>` 翻页按钮长按连续滚动状态：(按钮序号 0=左/1=右, 按下时间, 是否已进入连续滚动)。
+    nav_hold: Option<(usize, f64, bool)>,
+}
+
 /// 将底栏区域（工作表标签栏 / 横向滚动条）上的滚轮增量转换为横向偏移增量：
 /// - 横向滚轮或 Shift+滚轮优先使用 `-d.x`；
 /// - 常规纵向滚轮向下（`d.y < 0`）向右滚动（正增量），向上（`d.y > 0`）向左滚动（负增量），与 WPS 横向滚动条一致。
@@ -441,6 +456,161 @@ fn bottom_bar_wheel_scroll_delta(d: Vec2) -> Option<f32> {
     } else {
         -d.y * 1.8
     })
+}
+
+/// 解析工作表标签栏上的滚轮输入为 `(横向偏移增量, 是否走平滑缓动, 是否物理刻度滚轮)`：
+/// - 物理刻度滚轮（`MouseWheelUnit::Line`，含纵向、横向拨轮与 `Shift+滚轮`）：按系统滚轮行数换算单格步进（默认 3 行约 `120px`），走平滑缓动并支持连拨动量提速；
+/// - 翻页滚轮（`MouseWheelUnit::Page`）：按标签可视区 85% 平滑翻页；
+/// - 精密触控板细粒度像素手势（`MouseWheelUnit::Point` 且单事件幅度 `< 12px`）：`1:1` 零延迟直跟手指；
+/// - 离散大步 `Point` 事件（幅度 `>= 12px`）：按横向/`Shift` `-x` 或纵向 `-y * 1.8` 走平滑缓动。
+fn sheet_tab_wheel_step(
+    events: &[egui::Event],
+    raw_scroll_delta: Vec2,
+    global_ctrl: bool,
+    wheel_scroll_lines: u32,
+    viewport_w: f32,
+) -> Option<(f32, bool, bool)> {
+    if global_ctrl {
+        return None;
+    }
+    let line_px = if wheel_scroll_lines == u32::MAX {
+        (viewport_w * 0.75).clamp(160.0, 480.0)
+    } else {
+        ((wheel_scroll_lines.clamp(1, 10) as f32) / 3.0).clamp(0.6, 2.0) * 120.0
+    };
+    let mut sum_delta = 0.0_f32;
+    let mut saw_wheel_event = false;
+    let mut any_discrete = false;
+    let mut any_line = false;
+    for ev in events {
+        let egui::Event::MouseWheel { unit, delta, modifiers } = ev else {
+            continue;
+        };
+        if modifiers.command || modifiers.ctrl || modifiers.mac_cmd {
+            return None;
+        }
+        saw_wheel_event = true;
+        let shifted = if modifiers.shift {
+            Vec2::new(delta.x + delta.y, 0.0)
+        } else {
+            *delta
+        };
+        let (step, discrete, is_line) = match unit {
+            egui::MouseWheelUnit::Line => {
+                let axis = if shifted.x.abs() > shifted.y.abs() { shifted.x } else { shifted.y };
+                (-axis * line_px, true, true)
+            }
+            egui::MouseWheelUnit::Page => {
+                let axis = if shifted.x.abs() > shifted.y.abs() { shifted.x } else { shifted.y };
+                (-axis * (viewport_w * 0.85).max(160.0), true, true)
+            }
+            egui::MouseWheelUnit::Point => {
+                let mag = shifted.x.abs().max(shifted.y.abs());
+                if mag < 12.0 {
+                    let axis = if shifted.x.abs() > shifted.y.abs() { shifted.x } else { shifted.y };
+                    (-axis, false, false)
+                } else if shifted.x.abs() > shifted.y.abs() {
+                    (-shifted.x, true, false)
+                } else {
+                    (-shifted.y * 1.8, true, false)
+                }
+            }
+        };
+        sum_delta += step;
+        any_discrete |= discrete;
+        any_line |= is_line;
+    }
+    if saw_wheel_event {
+        return (sum_delta.abs() > 0.05).then_some((sum_delta, any_discrete, any_line));
+    }
+    bottom_bar_wheel_scroll_delta(raw_scroll_delta).map(|d| (d, d.abs() >= 12.0, false))
+}
+
+/// 将单次标签栏滚轮输入写入目标偏移（支持连续拨轮提速、反向即时折返与精密触控板 1:1 直跟）。
+#[allow(clippy::too_many_arguments)]
+fn apply_tab_scroll_impulse(
+    current: &mut f32,
+    state: &mut SheetTabScrollState,
+    raw_delta: f32,
+    discrete: bool,
+    is_line_wheel: bool,
+    smooth_enabled: bool,
+    now: f64,
+    max_scroll: f32,
+) -> bool {
+    let limit = max_scroll.max(0.0);
+    *current = current.clamp(0.0, limit);
+    if raw_delta.abs() <= 0.05 || limit <= 0.0 {
+        return false;
+    }
+    if !discrete || !smooth_enabled {
+        state.target = None;
+        state.line_wheel_streak = 0;
+        let next = (*current + raw_delta).clamp(0.0, limit);
+        if (next - *current).abs() > 0.01 {
+            *current = next;
+            return true;
+        }
+        return false;
+    }
+    let mut delta = raw_delta;
+    if is_line_wheel && now > 0.0 {
+        let dir = if raw_delta > 0.0 { 1i8 } else { -1i8 };
+        let gap = now - state.last_line_wheel_time;
+        // 仅对标准机械刻度连拨（单次幅度 >= 60px 且间隔 25..=160ms）温和提速，
+        // 防止高分辨率无极滚轮（8..16ms 连续小增量）误触发加速过冲。
+        if state.line_wheel_dir == dir && raw_delta.abs() >= 60.0 && gap >= 0.025 && gap <= 0.16 {
+            state.line_wheel_streak = state.line_wheel_streak.saturating_add(1).min(4);
+        } else if state.line_wheel_dir != dir || gap > 0.16 {
+            state.line_wheel_streak = 0;
+        }
+        state.line_wheel_dir = dir;
+        state.last_line_wheel_time = now;
+        delta *= 1.0 + 0.2 * state.line_wheel_streak as f32;
+    } else {
+        state.line_wheel_streak = 0;
+    }
+    // 反向滚轮立即从当前视觉位置折返，不与残留前向惯性对抗
+    let base = match state.target {
+        Some(t) if (t - *current) * delta >= 0.0 => t.clamp(0.0, limit),
+        _ => *current,
+    };
+    let next_target = (base + delta).clamp(0.0, limit);
+    if (next_target - *current).abs() <= 0.35 {
+        state.target = None;
+        return false;
+    }
+    state.target = Some(next_target);
+    true
+}
+
+/// 帧率无关的指数缓动单步推进（与主网格 `advance_smooth_scroll` 同一数学口径，零过冲、边界立即收敛）。
+fn advance_tab_smooth_scroll(
+    current: &mut f32,
+    target: &mut Option<f32>,
+    max_scroll: f32,
+    dt: f32,
+) -> bool {
+    let limit = max_scroll.max(0.0);
+    *current = current.clamp(0.0, limit);
+    let Some(raw_dest) = *target else {
+        return false;
+    };
+    let dest = raw_dest.clamp(0.0, limit);
+    if !dt.is_finite() || dt <= 0.0 {
+        return (dest - *current).abs() > 0.35;
+    }
+    let alpha = 1.0 - (-16.0 * dt.clamp(0.001, 0.05)).exp();
+    let next = *current + (dest - *current) * alpha;
+    if (dest - *current).abs() <= 0.35 || next == *current {
+        *current = dest;
+        *target = None;
+        false
+    } else {
+        *current = next;
+        *target = Some(dest);
+        true
+    }
 }
 
 /// Use one description in the tab, overflow list and accessibility tree.
@@ -721,6 +891,7 @@ mod sheet_tab_tests {
         env.sc("SC_AUTO_SHARE", "0");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.prefs.smooth_scroll = false;
         app.new_document();
         let mut kframe = eframe::Frame::_new_kittest();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 720.0));
@@ -857,6 +1028,7 @@ mod sheet_tab_tests {
         env.sc("SC_AUTO_SHARE", "0");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.prefs.smooth_scroll = false;
         app.new_document();
         for i in 1..=16 {
             app.wb.sheets.push(sheetcore::Sheet::new(&format!("分区汇总表{i:02}")));
@@ -940,6 +1112,175 @@ mod sheet_tab_tests {
             app.doc.view.tab_scroll < baseline - 100.0,
             "关闭遮挡层后应恢复标签条滚轮滚动: before={baseline}, after={}",
             app.doc.view.tab_scroll
+        );
+    }
+
+    #[test]
+    fn sheet_tab_smooth_scroll_glides_accelerates_reverses_tracks_touchpad_and_holds_nav() {
+        // 1) 纯缓动核心：零过冲收敛、边界钳位、同帧 dt=0 不误跳
+        {
+            let mut cur = 0.0_f32;
+            let mut tgt = Some(120.0_f32);
+            assert!(advance_tab_smooth_scroll(&mut cur, &mut tgt, 500.0, 0.0));
+            assert_eq!(cur, 0.0, "dt=0 多 pass 重排不得推进或吞掉目标");
+            assert!(advance_tab_smooth_scroll(&mut cur, &mut tgt, 500.0, 1.0 / 60.0));
+            assert!(cur > 15.0 && cur < 60.0, "首帧应平滑起步而非硬跳: cur={cur}");
+            for _ in 0..80 {
+                if !advance_tab_smooth_scroll(&mut cur, &mut tgt, 500.0, 1.0 / 60.0) {
+                    break;
+                }
+            }
+            assert_eq!(cur, 120.0);
+            assert_eq!(tgt, None);
+            // 边界钳位：目标超出上限时立即收敛
+            cur = 500.0;
+            tgt = Some(700.0);
+            assert!(!advance_tab_smooth_scroll(&mut cur, &mut tgt, 500.0, 1.0 / 60.0));
+            assert_eq!(cur, 500.0);
+            assert_eq!(tgt, None);
+        }
+
+        let env = crate::test_env::TestEnv::new("sheet-tab-smooth-scroll");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.prefs.smooth_scroll = true;
+        app.app.wheel_scroll_lines = 3;
+        app.new_document();
+        app.wb.sheets[0].name = "总表00".into();
+        // 36 张工作表，同时覆盖 >24 张虚拟化窗口滑动与长表流畅滚轮
+        for i in 1..=35 {
+            app.wb.sheets.push(sheetcore::Sheet::new(&format!("财务明细工作表{i:02}")));
+        }
+
+        let mut kframe = eframe::Frame::_new_kittest();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let mut t_sec = 1.0_f64;
+        let mut step_frame = |app: &mut SheetApp, dt: f64, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            t_sec += dt;
+            ctx.run(
+                egui::RawInput {
+                    time: Some(t_sec),
+                    predicted_dt: dt as f32,
+                    screen_rect: Some(screen),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(app, ctx, &mut kframe),
+            )
+        };
+        let wheel_line = |pos: egui::Pos2, delta: Vec2, modifiers: egui::Modifiers| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta,
+                    modifiers,
+                },
+            ]
+        };
+
+        let init = step_frame(&mut app, 1.0 / 60.0, vec![], egui::Modifiers::NONE);
+        let (tab0_rect, _, _) = text_rect(&init, "总表00").expect("first tab visible");
+        let tab_pos = tab0_rect.center();
+
+        // 2) 单格物理滚轮（MouseWheelUnit::Line）：首帧平滑起步，经多帧单调滑行并精确落位至 120.0px
+        step_frame(&mut app, 1.0 / 60.0, wheel_line(tab_pos, Vec2::new(0.0, -1.0), egui::Modifiers::NONE), egui::Modifiers::NONE);
+        let f1 = app.doc.view.tab_scroll;
+        assert!(f1 > 10.0 && f1 < 60.0, "开启平滑滚动后首帧应平滑起步而非直接硬跳 120px: f1={f1}");
+        let mut prev = f1;
+        for _ in 0..60 {
+            step_frame(&mut app, 1.0 / 60.0, vec![], egui::Modifiers::NONE);
+            assert!(app.doc.view.tab_scroll >= prev - 1e-4, "平滑滑行过程必须单调不抖动");
+            prev = app.doc.view.tab_scroll;
+        }
+        assert!(
+            (app.doc.view.tab_scroll - 120.0).abs() < 0.5,
+            "单格物理滚轮最终应精确收敛至 120.0px: got={}",
+            app.doc.view.tab_scroll
+        );
+
+        // 3) 连续快速同向拨轮（80ms 间隔）：叠加在途目标并温和动量提速（2 格合计 > 240px）
+        let start_rapid = app.doc.view.tab_scroll;
+        step_frame(&mut app, 0.25, wheel_line(tab_pos, Vec2::new(0.0, -1.0), egui::Modifiers::NONE), egui::Modifiers::NONE);
+        step_frame(&mut app, 0.08, wheel_line(tab_pos, Vec2::new(0.0, -1.0), egui::Modifiers::NONE), egui::Modifiers::NONE);
+        for _ in 0..80 {
+            step_frame(&mut app, 1.0 / 60.0, vec![], egui::Modifiers::NONE);
+        }
+        let rapid_delta = app.doc.view.tab_scroll - start_rapid;
+        assert!(
+            rapid_delta > 255.0 && rapid_delta < 275.0,
+            "连续快速拨轮应温和提速至 120 + 144 = 264px: rapid_delta={rapid_delta}"
+        );
+
+        // 4) 滑行中途反向拨轮：立即从当前视觉位置折返，不再继续往前冲
+        step_frame(&mut app, 0.30, wheel_line(tab_pos, Vec2::new(0.0, -2.0), egui::Modifiers::NONE), egui::Modifiers::NONE);
+        let mid_forward = app.doc.view.tab_scroll;
+        step_frame(&mut app, 1.0 / 60.0, wheel_line(tab_pos, Vec2::new(0.0, 1.0), egui::Modifiers::NONE), egui::Modifiers::NONE);
+        assert!(
+            app.doc.view.tab_scroll < mid_forward,
+            "滑行中途反向滚轮必须当帧立即折返: before={mid_forward}, after={}",
+            app.doc.view.tab_scroll
+        );
+        for _ in 0..60 {
+            step_frame(&mut app, 1.0 / 60.0, vec![], egui::Modifiers::NONE);
+        }
+
+        // 5) 精密触控板细粒度像素手势（Point < 12px）：1:1 零延迟直跟手指，不叠加二次平滑
+        let before_tp = app.doc.view.tab_scroll;
+        step_frame(
+            &mut app,
+            1.0 / 60.0,
+            vec![
+                egui::Event::PointerMoved(tab_pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(-4.5, 0.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            ((app.doc.view.tab_scroll - before_tp) - 4.5).abs() < 0.1,
+            "精密触控板细粒度手势应 1:1 零延迟直跟: delta={}",
+            app.doc.view.tab_scroll - before_tp
+        );
+
+        // 6) 右翻页按钮 > 连续快速双击平滑翻两张表，且长按 >240ms 可持续平稳滑动
+        let right_btn = ctx.read_response(egui::Id::new(("tabscroll", 1usize))).unwrap().rect.center();
+        let before_nav = app.doc.view.tab_scroll;
+        // 连续两次快点 >
+        step_frame(&mut app, 1.0 / 60.0, button_event(right_btn, true), egui::Modifiers::NONE);
+        step_frame(&mut app, 1.0 / 60.0, button_event(right_btn, false), egui::Modifiers::NONE);
+        step_frame(&mut app, 1.0 / 60.0, button_event(right_btn, true), egui::Modifiers::NONE);
+        step_frame(&mut app, 1.0 / 60.0, button_event(right_btn, false), egui::Modifiers::NONE);
+        for _ in 0..60 {
+            step_frame(&mut app, 1.0 / 60.0, vec![], egui::Modifiers::NONE);
+        }
+        assert!(
+            app.doc.view.tab_scroll > before_nav + 140.0,
+            "快速双击右翻页按钮应连续推进两张标签而不是吞掉第二次点击: delta={}",
+            app.doc.view.tab_scroll - before_nav
+        );
+
+        // 长按 > 按钮超过 240ms：持续平稳右移，松手后不再额外跳动
+        let before_hold = app.doc.view.tab_scroll;
+        step_frame(&mut app, 0.05, button_event(right_btn, true), egui::Modifiers::NONE);
+        for _ in 0..10 {
+            step_frame(&mut app, 0.05, vec![egui::Event::PointerMoved(right_btn)], egui::Modifiers::NONE);
+        }
+        let after_hold = app.doc.view.tab_scroll;
+        assert!(
+            after_hold > before_hold + 80.0,
+            "长按翻页按钮应触发持续平稳滚动: before={before_hold}, after={after_hold}"
+        );
+        step_frame(&mut app, 1.0 / 60.0, button_event(right_btn, false), egui::Modifiers::NONE);
+        step_frame(&mut app, 1.0 / 60.0, vec![], egui::Modifiers::NONE);
+        assert_eq!(
+            app.doc.view.tab_scroll, after_hold,
+            "长按松手后应立即停稳，不得再触发一次额外单步跳转"
         );
     }
 
@@ -4848,56 +5189,52 @@ impl SheetApp {
                 let theme_now = pal.theme;
                 let font_atlas_now = crate::grid_render_cache::FontAtlasId::current(ctx);
                 let sys_fonts_gen_now = crate::system_fonts::generation();
-                let cached_tab_label = |ui: &egui::Ui, sheet_id: u64, name: &str, active: bool, max_w: f32| -> std::sync::Arc<egui::Galley> {
+                // 每帧一次性取出字形缓存本地查表再回写，避免多表滚动画帧里对 `ctx.data_mut` 反复加锁 O(N) 次
+                let mut tab_galley_cache = ui.ctx().data_mut(|d| {
+                    d.remove_temp::<SheetTabGalleyCache>(tab_galley_cache_id)
+                        .unwrap_or_default()
+                });
+                if tab_galley_cache.ppp_bits != ppp_bits
+                    || tab_galley_cache.theme != theme_now
+                    || tab_galley_cache.font_atlas != font_atlas_now
+                    || tab_galley_cache.sys_fonts_gen != sys_fonts_gen_now
+                {
+                    tab_galley_cache.ppp_bits = ppp_bits;
+                    tab_galley_cache.theme = theme_now;
+                    tab_galley_cache.font_atlas = font_atlas_now;
+                    tab_galley_cache.sys_fonts_gen = sys_fonts_gen_now;
+                    tab_galley_cache.tick = 0;
+                    tab_galley_cache.entries.clear();
+                }
+                let mut cached_tab_label = |ui: &egui::Ui, sheet_id: u64, name: &str, active: bool, max_w: f32| -> std::sync::Arc<egui::Galley> {
                     let key = (sheet_id, active, max_w.to_bits());
-                    let hit = ui.ctx().data_mut(|d| {
-                        let cache = d.get_temp_mut_or_default::<SheetTabGalleyCache>(tab_galley_cache_id);
-                        if cache.ppp_bits != ppp_bits
-                            || cache.theme != theme_now
-                            || cache.font_atlas != font_atlas_now
-                            || cache.sys_fonts_gen != sys_fonts_gen_now
-                        {
-                            cache.ppp_bits = ppp_bits;
-                            cache.theme = theme_now;
-                            cache.font_atlas = font_atlas_now.clone();
-                            cache.sys_fonts_gen = sys_fonts_gen_now;
-                            cache.tick = 0;
-                            cache.entries.clear();
-                            return None;
-                        }
-                        cache.tick = cache.tick.wrapping_add(1);
-                        let now_tick = cache.tick;
-                        cache
-                            .entries
-                            .get_mut(&key)
-                            .filter(|(cached_name, _, _)| cached_name == name)
-                            .map(|(_, g, stamp)| {
-                                *stamp = now_tick;
-                                std::sync::Arc::clone(g)
-                            })
-                    });
-                    if let Some(galley) = hit {
+                    tab_galley_cache.tick = tab_galley_cache.tick.wrapping_add(1);
+                    let now_tick = tab_galley_cache.tick;
+                    if let Some(galley) = tab_galley_cache
+                        .entries
+                        .get_mut(&key)
+                        .filter(|(cached_name, _, _)| cached_name == name)
+                        .map(|(_, g, stamp)| {
+                            *stamp = now_tick;
+                            std::sync::Arc::clone(g)
+                        })
+                    {
                         return galley;
                     }
                     let galley = ui_kit::sheet_tab_label(ui, name, active, max_w);
-                    ui.ctx().data_mut(|d| {
-                        let cache = d.get_temp_mut_or_default::<SheetTabGalleyCache>(tab_galley_cache_id);
-                        cache.tick = cache.tick.wrapping_add(1);
-                        let now_tick = cache.tick;
-                        if cache.entries.len() >= TAB_GALLEY_LRU_CAP
-                            && !cache.entries.contains_key(&key)
-                        {
-                            // LRU 淘汰最久未使用的前 1/4 条目，避免 >256 工作表每帧全清重排
-                            let mut stamps: Vec<u64> =
-                                cache.entries.values().map(|(_, _, st)| *st).collect();
-                            let drop_n = (stamps.len() / 4).max(1);
-                            let (_, &mut cutoff, _) = stamps.select_nth_unstable(drop_n);
-                            cache.entries.retain(|_, (_, _, st)| *st > cutoff);
-                        }
-                        cache
-                            .entries
-                            .insert(key, (name.to_owned(), std::sync::Arc::clone(&galley), now_tick));
-                    });
+                    if tab_galley_cache.entries.len() >= TAB_GALLEY_LRU_CAP
+                        && !tab_galley_cache.entries.contains_key(&key)
+                    {
+                        // LRU 淘汰最久未使用的前 1/4 条目，避免 >256 工作表每帧全清重排
+                        let mut stamps: Vec<u64> =
+                            tab_galley_cache.entries.values().map(|(_, _, st)| *st).collect();
+                        let drop_n = (stamps.len() / 4).max(1);
+                        let (_, &mut cutoff, _) = stamps.select_nth_unstable(drop_n);
+                        tab_galley_cache.entries.retain(|_, (_, _, st)| *st > cutoff);
+                    }
+                    tab_galley_cache
+                        .entries
+                        .insert(key, (name.to_owned(), std::sync::Arc::clone(&galley), now_tick));
                     galley
                 };
                 let mut sheet_tabs: Vec<_> = self.wb.sheets.iter().enumerate()
@@ -4912,6 +5249,7 @@ impl SheetApp {
                         }
                     })
                     .collect();
+                let mut revealed_active_tab = false;
                 let mut tab_end = 0.0;
                 for tab in &mut sheet_tabs {
                     let sheet = &self.wb.sheets[tab.index];
@@ -4932,30 +5270,83 @@ impl SheetApp {
                         });
                         if reveal {
                             self.doc.view.tab_scroll = self.doc.view.tab_scroll.max(tab_end - scroll_rect.width()).min(tab.start);
+                            revealed_active_tab = true;
                         }
                     }
                 }
+                ui.ctx().data_mut(|d| d.insert_temp(tab_galley_cache_id, tab_galley_cache));
                 let max_tab_scroll = (tab_end - scroll_rect.width()).max(0.0);
                 let overflow = max_tab_scroll > 0.5;
                 self.doc.view.tab_scroll = self.doc.view.tab_scroll.clamp(0.0, max_tab_scroll);
 
-                // 光标悬停在底部工作表标签栏（含左右翻页/列表/新建区）且标签溢出时，滚轮直接横向滚动标签条，对齐右侧横向滚动条交互
+                // 工作表标签栏平滑滚动状态（按 doc_uid 隔离，多 pass 同帧仅消费一次输入与时间步进）
+                let tab_scroll_state_id = egui::Id::new("wps_sheet_tab_scroll_state");
+                let mut tab_scroll_state = ctx.data_mut(|d| {
+                    d.get_temp::<SheetTabScrollState>(tab_scroll_state_id).unwrap_or_default()
+                });
+                if tab_scroll_state.doc_uid != self.doc_uid {
+                    tab_scroll_state = SheetTabScrollState {
+                        doc_uid: self.doc_uid,
+                        last_scroll: self.doc.view.tab_scroll,
+                        ..Default::default()
+                    };
+                }
+                if revealed_active_tab || (tab_scroll_state.last_scroll - self.doc.view.tab_scroll).abs() > 0.05 {
+                    tab_scroll_state.target = None;
+                    tab_scroll_state.line_wheel_streak = 0;
+                    tab_scroll_state.last_scroll = self.doc.view.tab_scroll;
+                }
+                let is_first_pass = ctx.output(|o| o.num_completed_passes == 0);
+                let smooth_tab_scroll = self.app.prefs.smooth_scroll
+                    && pal.theme != crate::theme::AppTheme::HighContrast
+                    && !crate::debug_flags::is_set("SC_SHOT")
+                    && !crate::debug_flags::is_set("SC_DUMP");
+                let (now, stable_dt) = ui.input(|ip| (ip.time, ip.stable_dt));
+
+                // 光标悬停在底部工作表标签栏（含左右翻页/列表/新建区）且标签溢出时，滚轮平滑横向滚动标签条
                 let hover_tab_bar = max_tab_scroll > 0.0
                     && !self.chrome.dialog_modal
                     && !self.app.backstage
                     && self.interaction.ctx_menu.is_none()
                     && ui.rect_contains_pointer(left_rect);
-                if hover_tab_bar {
-                    let (ctrl, d) = ui.input(|ip| (ip.modifiers.command, ip.raw_scroll_delta));
-                    if !ctrl {
-                        if let Some(delta) = bottom_bar_wheel_scroll_delta(d) {
-                            let next = (self.doc.view.tab_scroll + delta).clamp(0.0, max_tab_scroll);
-                            if (next - self.doc.view.tab_scroll).abs() > 0.01 {
-                                self.doc.view.tab_scroll = next;
-                                ctx.request_repaint();
-                            }
+                if hover_tab_bar && is_first_pass {
+                    let wheel_input = ui.input(|ip| {
+                        sheet_tab_wheel_step(
+                            &ip.events,
+                            ip.raw_scroll_delta,
+                            ip.modifiers.command || ip.modifiers.ctrl,
+                            self.app.wheel_scroll_lines,
+                            scroll_rect.width(),
+                        )
+                    });
+                    if let Some((delta, discrete, is_line_wheel)) = wheel_input {
+                        if apply_tab_scroll_impulse(
+                            &mut self.doc.view.tab_scroll,
+                            &mut tab_scroll_state,
+                            delta,
+                            discrete,
+                            is_line_wheel,
+                            smooth_tab_scroll,
+                            now,
+                            max_tab_scroll,
+                        ) {
+                            ctx.request_repaint();
                         }
                     }
+                }
+                if smooth_tab_scroll {
+                    if is_first_pass {
+                        if advance_tab_smooth_scroll(
+                            &mut self.doc.view.tab_scroll,
+                            &mut tab_scroll_state.target,
+                            max_tab_scroll,
+                            stable_dt,
+                        ) {
+                            ctx.request_repaint();
+                        }
+                    }
+                } else if let Some(dest) = tab_scroll_state.target.take() {
+                    self.doc.view.tab_scroll = dest.clamp(0.0, max_tab_scroll);
                 }
 
                 // 底栏工作表标签拖拽微动效状态：兄弟标签弹簧让位 + 悬浮拖拽胶囊 + 松手丝滑落位
@@ -5016,9 +5407,11 @@ impl SheetApp {
                         let step_dt = dt.clamp(0.0, 0.05);
                         if p.x < scroll_rect.left() + edge && self.doc.view.tab_scroll > 0.0 {
                             self.doc.view.tab_scroll = (self.doc.view.tab_scroll - 260.0 * step_dt).max(0.0);
+                            tab_scroll_state.target = None;
                             ctx.request_repaint();
                         } else if p.x > scroll_rect.right() - edge && self.doc.view.tab_scroll < max_tab_scroll {
                             self.doc.view.tab_scroll = (self.doc.view.tab_scroll + 260.0 * step_dt).min(max_tab_scroll);
+                            tab_scroll_state.target = None;
                             ctx.request_repaint();
                         }
                     }
@@ -5056,9 +5449,18 @@ impl SheetApp {
                 }
 
                 let mut newly_started_drag: Option<(usize, Rect)> = None;
-                let mut tab_rects: Vec<(u64, Rect, f32)> = Vec::with_capacity(sheet_tabs.len());
+                let mut tab_rects: Vec<(u64, Rect, f32)> = if active_drag_id.is_some() {
+                    Vec::with_capacity(sheet_tabs.len())
+                } else {
+                    Vec::new()
+                };
                 let mut drop_indicator: Option<(f32, Rect)> = None;
                 let mut dragged_source_rect: Option<Rect> = None;
+                let tab_scroll_gliding = tab_scroll_state
+                    .target
+                    .is_some_and(|t| (t - self.doc.view.tab_scroll).abs() > 4.0)
+                    || tab_scroll_state.nav_hold.is_some_and(|(_, _, held)| held);
+                let suppress_tab_hover = active_drag_id.is_some() || tab_scroll_gliding;
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(scroll_rect), |ui| {
                     ui.set_clip_rect(scroll_rect);
@@ -5113,18 +5515,25 @@ impl SheetApp {
                                 } else {
                                     sheet_anim.offsets.get(&sid).map_or(0.0, |s| s.x)
                                 };
-                                let resp = ui_kit::sheet_tab_animated(
-                                    ui,
-                                    name,
-                                    tab.label.clone(),
-                                    self.sheet_idx == i,
-                                    is_grouped,
-                                    tab_color,
-                                    visual_dx,
-                                    is_dragged_tab,
-                                    active_drag_id.is_some(),
-                                );
-                                tab_rects.push((sid, resp.rect, visual_dx));
+                                // 以稳定的 sheet identity 作为 ID 作用域，防止 >24 表虚拟化窗口滑动时相邻标签的悬停/提示态错位闪烁
+                                let resp = ui
+                                    .push_id(sid, |ui| {
+                                        ui_kit::sheet_tab_animated(
+                                            ui,
+                                            name,
+                                            tab.label.clone(),
+                                            self.sheet_idx == i,
+                                            is_grouped,
+                                            tab_color,
+                                            visual_dx,
+                                            is_dragged_tab,
+                                            suppress_tab_hover,
+                                        )
+                                    })
+                                    .inner;
+                                if active_drag_id.is_some() {
+                                    tab_rects.push((sid, resp.rect, visual_dx));
+                                }
                                 if is_dragged_tab {
                                     dragged_source_rect = Some(resp.rect);
                                 }
@@ -5220,8 +5629,46 @@ impl SheetApp {
                             }
                         });
                     });
+                    if (out.state.offset.x - self.doc.view.tab_scroll).abs() > 0.05 {
+                        tab_scroll_state.target = None;
+                    }
                     self.doc.view.tab_scroll = out.state.offset.x;
                 });
+
+                // 溢出边缘柔和羽化遮罩（非高对比模式），让滑动中的标签自然隐入左右边界而非生硬截断字形
+                if pal.theme != crate::theme::AppTheme::HighContrast && scroll_rect.width() > 36.0 {
+                    let fade_w = 14.0_f32;
+                    let fade_top = scroll_rect.top() + hairline;
+                    let fade_bottom = scroll_rect.bottom();
+                    let paint_edge_fade = |x0: f32, x1: f32, left_col: Color32, right_col: Color32| {
+                        let mut mesh = egui::Mesh::default();
+                        let uv = egui::epaint::WHITE_UV;
+                        mesh.vertices.extend_from_slice(&[
+                            egui::epaint::Vertex { pos: egui::pos2(x0, fade_top), uv, color: left_col },
+                            egui::epaint::Vertex { pos: egui::pos2(x1, fade_top), uv, color: right_col },
+                            egui::epaint::Vertex { pos: egui::pos2(x1, fade_bottom), uv, color: right_col },
+                            egui::epaint::Vertex { pos: egui::pos2(x0, fade_bottom), uv, color: left_col },
+                        ]);
+                        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                        ui.painter().add(egui::Shape::mesh(mesh));
+                    };
+                    if self.doc.view.tab_scroll > 0.5 {
+                        paint_edge_fade(
+                            scroll_rect.left(),
+                            (scroll_rect.left() + fade_w).min(scroll_rect.right()),
+                            pal.page_bg,
+                            Color32::TRANSPARENT,
+                        );
+                    }
+                    if self.doc.view.tab_scroll + 0.5 < max_tab_scroll {
+                        paint_edge_fade(
+                            (scroll_rect.right() - fade_w).max(scroll_rect.left()),
+                            scroll_rect.right(),
+                            Color32::TRANSPARENT,
+                            pal.page_bg,
+                        );
+                    }
+                }
 
                 // 渲染工作表拖拽悬浮胶囊 + 柔和落点预览与圆头插入指示条
                 let effective_drag_vis = if let Some((vis_i, src_rect)) = newly_started_drag {
@@ -5307,23 +5754,77 @@ impl SheetApp {
                 .enumerate()
                 {
                     let b = Rect::from_min_size(egui::pos2(content_left + i as f32 * 24.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
-                    let can = if d < 0.0 { self.doc.view.tab_scroll > 0.5 } else { self.doc.view.tab_scroll + 0.5 < max_tab_scroll };
+                    let can = if d < 0.0 {
+                        self.doc.view.tab_scroll > 0.5
+                            || tab_scroll_state.target.is_some_and(|t| t > 0.5)
+                    } else {
+                        self.doc.view.tab_scroll + 0.5 < max_tab_scroll
+                            || tab_scroll_state.target.is_some_and(|t| t + 0.5 < max_tab_scroll)
+                    };
                     let sense = if can { Sense::click() } else { Sense::hover() };
                     let resp = ui.interact(b, egui::Id::new(("tabscroll", i)), sense);
                     ui_kit::a11y_name(&resp, label, can, None);
                     let nav_hov = ui_kit::anim_hover(ctx, resp.id.with("hov"), resp.hovered() && can);
-                    let nav_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover_on_page, nav_hov);
+                    let nav_bg = if resp.is_pointer_button_down_on() && can {
+                        pal.pressed
+                    } else {
+                        ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover_on_page, nav_hov)
+                    };
                     if nav_bg != Color32::TRANSPARENT {
                         ui.painter().rect_filled(b.shrink(4.0), 3.0, nav_bg);
                     }
-                    if resp.clicked() && can {
+                    let mut was_continuous_hold = false;
+                    if resp.is_pointer_button_down_on() && can {
+                        match tab_scroll_state.nav_hold {
+                            Some((idx, start, held)) if idx == i => {
+                                let elapsed = now - start;
+                                if elapsed >= 0.24 {
+                                    tab_scroll_state.nav_hold = Some((i, start, true));
+                                    if is_first_pass {
+                                        let hold_secs = (elapsed - 0.24).max(0.0) as f32;
+                                        let speed = (420.0 + hold_secs * 700.0).min(960.0);
+                                        let step_dt = stable_dt.clamp(0.001, 0.05);
+                                        self.doc.view.tab_scroll = (self.doc.view.tab_scroll
+                                            + d * speed * step_dt)
+                                            .clamp(0.0, max_tab_scroll);
+                                        tab_scroll_state.target = None;
+                                    }
+                                    ctx.request_repaint();
+                                } else {
+                                    if !held {
+                                        ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                                    }
+                                }
+                            }
+                            _ => {
+                                tab_scroll_state.nav_hold = Some((i, now, false));
+                                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                            }
+                        }
+                    } else if let Some((idx, _, held)) = tab_scroll_state.nav_hold {
+                        if idx == i {
+                            was_continuous_hold = held;
+                            tab_scroll_state.nav_hold = None;
+                        }
+                    }
+                    if resp.clicked() && can && !was_continuous_hold {
+                        let anchor = tab_scroll_state
+                            .target
+                            .unwrap_or(self.doc.view.tab_scroll)
+                            .clamp(0.0, max_tab_scroll);
                         let boundary = if d < 0.0 {
-                            sheet_tabs.iter().rev().find(|tab| tab.start < self.doc.view.tab_scroll - 0.5)
+                            sheet_tabs.iter().rev().find(|tab| tab.start < anchor - 0.5)
                         } else {
-                            sheet_tabs.iter().find(|tab| tab.start > self.doc.view.tab_scroll + 0.5)
+                            sheet_tabs.iter().find(|tab| tab.start > anchor + 0.5)
                         };
                         let edge = if d < 0.0 { 0.0 } else { max_tab_scroll };
-                        self.doc.view.tab_scroll = boundary.map_or(edge, |tab| tab.start).clamp(0.0, max_tab_scroll);
+                        let dest = boundary.map_or(edge, |tab| tab.start).clamp(0.0, max_tab_scroll);
+                        if smooth_tab_scroll {
+                            tab_scroll_state.target = Some(dest);
+                        } else {
+                            self.doc.view.tab_scroll = dest;
+                            tab_scroll_state.target = None;
+                        }
                         ctx.request_repaint();
                     }
                     let c = b.center();
@@ -5342,6 +5843,8 @@ impl SheetApp {
                         ui_kit::caret_right(ui, c, nav_col);
                     }
                 }
+                tab_scroll_state.last_scroll = self.doc.view.tab_scroll;
+                ctx.data_mut(|d| d.insert_temp(tab_scroll_state_id, tab_scroll_state));
                 let list = Rect::from_min_size(egui::pos2(content_left + 48.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
                 let resp = ui.interact(list, egui::Id::new("sheet_list_button"), Sense::click());
                 ui_kit::a11y_name(&resp, crate::i18n::pick("工作表列表", "Worksheet list"), true, None);

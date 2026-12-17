@@ -1502,6 +1502,7 @@ try {
         "wps_chrome::sheet_tab_tests::sheet_tab_wheel_scrolls_overflowing_tabs_without_grid_bleed_or_double_scroll",
         "wps_chrome::sheet_tab_tests::sheet_tab_wheel_respects_modals_context_menu_backstage_and_covering_windows",
         "wps_chrome::sheet_tab_tests::sheet_tab_left_controls_stay_visible_when_dragging_splitter_and_hsb",
+        "wps_chrome::sheet_tab_tests::sheet_tab_smooth_scroll_glides_accelerates_reverses_tracks_touchpad_and_holds_nav",
         "doc_tab_menu::tests::doc_tab_menu_enablement_reflects_saved_untitled_pinned_and_collab_states",
         "doc_tab_menu::tests::strip_menu_respects_reopen_save_all_and_close_all_enablement",
         "wps_chrome::sheet_tab_tests::doc_tab_right_click_opens_wps_menu_supports_keyboard_submenus_copy_rename_and_strip_menu",
