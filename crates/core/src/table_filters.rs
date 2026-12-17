@@ -70,9 +70,30 @@ impl Sheet {
     /// worksheet AutoFilter that are not explained by active table filters alone
     /// (i.e. an active in-place Advanced Filter).
     pub fn has_in_place_advanced_filter(&self, styles: &StyleTable, sys: DateSystem) -> bool {
-        self.ordinary_filter().is_none()
-            && !self.hidden_rows.is_empty()
-            && self.hidden_rows != self.filtered_rows(styles, sys)
+        if self.ordinary_filter().is_some() || self.hidden_rows.is_empty() {
+            return false;
+        }
+        // 快路径 1：无任何活跃表筛选时，`filtered_rows` 必为空，而非空 `hidden_rows` 必源于就地高级筛选。
+        let mut active_ranges: Vec<(u32, u32)> = Vec::new();
+        for f in self.filters() {
+            if f.has_any_active() {
+                let data_start = f.range.0.saturating_add(1);
+                if data_start <= f.range.2 {
+                    active_ranges.push((data_start, f.range.2));
+                }
+            }
+        }
+        if active_ranges.is_empty() {
+            return true;
+        }
+        // 快路径 2：若存在任何隐藏行落在全部活跃表筛选的数据行并集之外，则必然不等于 `filtered_rows`，无需重算百万行筛选。
+        if self.hidden_rows.intervals().iter().any(|&(lo, hi)| {
+            !active_ranges.iter().any(|&(a, b)| lo >= a && hi <= b)
+                && (lo..=hi).any(|r| !active_ranges.iter().any(|&(a, b)| r >= a && r <= b))
+        }) {
+            return true;
+        }
+        self.hidden_rows != self.filtered_rows(styles, sys)
     }
 
     pub fn filter_for_range_mut(&mut self, range: Rect) -> Option<&mut Filter> {

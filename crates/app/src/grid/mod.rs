@@ -196,6 +196,8 @@ pub(crate) enum GridPressMode {
         before_nav_rect: Option<CellRect>,
         before_extra: Vec<(u32, u32, u32, u32)>,
         before_rects: Vec<(u32, u32, u32, u32)>,
+        /// 上一次已应用的扣除矩形：鼠标静止时扣除区不变，跳过重算/重绘，避免 100% FPS 空转。
+        last_cut: Option<CellRect>,
     },
     /// Shift+按下连续扩选：保留原锚点 `anchor`，拖动时按合并闭包扩展。
     ShiftExtend { anchor: (u32, u32) },
@@ -224,6 +226,8 @@ pub(crate) struct HeaderSelDrag {
     pub(crate) is_row: bool,
     pub(crate) anchor: u32,
     pub(crate) deselect: Option<HeaderDeselectSnapshot>,
+    /// 上一次已应用的拖选终点行/列：鼠标静止时终点不变即跳过选区重算与 `request_repaint`。
+    pub(crate) last_cur: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -1024,7 +1028,8 @@ impl SheetApp {
         self.interaction.paint_scale = 1.0;
         if page_mode {
             let sh = self.wb.sheet(self.sheet_idx);
-            let key = (sh.identity, sh.cell_revision(), rows.revision(), cols.revision(), self.doc.view.view_mode, self.doc.view.zoom.to_bits());
+            let page_bounds_fp = page_geometry_bounds_fingerprint(sh);
+            let key = (sh.identity, page_bounds_fp, rows.revision(), cols.revision(), self.doc.view.view_mode, self.doc.view.zoom.to_bits());
             if let Some((_, _, existing)) = self.caches.page_geometry.as_ref()
                 .filter(|(k, setup, _)| *k == key && setup == &sh.page) {
                 self.interaction.paint_scale = existing.scale;
@@ -1284,6 +1289,7 @@ impl SheetApp {
         let grid_stroke = if self.doc.view.show_gridlines { Stroke::new(pixel, grid_line) } else { Stroke::NONE };
         let lines = GridLines {painter: &painter, pixel};
         let visible = VisibleCells { body_rows: &body_rows, body_cols: &body_cols, frozen_rows: &frozen_rows, frozen_cols: &frozen_cols };
+        self.caches.cf_inputs.ensure_single_pane_mode();
         let cur_sh = self.wb.sheet(self.sheet_idx);
         self.caches.cf_inputs.activate_sheet_for_doc(
             cur_sh.identity,
@@ -1305,7 +1311,8 @@ impl SheetApp {
         if !self.wb.sheet(si).cf.blocks.is_empty() || self.caches.cf_inputs.has_definitions() {
             let has_wb_names = !self.wb.names.is_empty();
             match self.caches.cf_inputs.refresh_responsive(
-                self.wb.sheet(si),
+                &self.wb,
+                si,
                 self.wb.date_system,
                 (self.doc_gen, self.wb.coord_epoch()),
                 self.caches.cf_stats_gen == u64::MAX,
@@ -1316,14 +1323,20 @@ impl SheetApp {
             ) {
                 grid_render_cache::CfRefreshOutcome::Full => {
                     self.caches.cf_cache = None;
+                    self.caches.cf_inputs.clear_split_cf_caches();
                 }
                 grid_render_cache::CfRefreshOutcome::CellOnly => {
                     cf_cell_only_dirty = true;
+                    self.caches.cf_inputs.mark_cf_cell_only_dirty();
                 }
                 grid_render_cache::CfRefreshOutcome::Unchanged => {}
             }
             self.caches.cf_stats_gen = self.caches.cf_inputs.generation;
         }
+        if self.caches.cf_inputs.take_slot_cf_cell_only_dirty() {
+            cf_cell_only_dirty = true;
+        }
+        let allow_dup_fallback = self.caches.cf_inputs.allow_dup_fallback(dumping);
         self.caches.cf_inputs
             .merges
             .ensure(self.wb.sheet(si), self.doc_gen, self.workspace.wb_epoch);
@@ -1351,26 +1364,35 @@ impl SheetApp {
                 if cf_cell_only_dirty {
                     let sheet = self.wb.sheet(si);
                     let mut changed_coords: Vec<(u32, u32)> = Vec::new();
-                    let cells = frozen_rows.iter().chain(&body_rows).flat_map(|&r| {
-                        frozen_cols.iter().chain(&body_cols).map(move |&c| (r, c))
-                    });
-                    for (r, c) in cells {
-                        let same = self
-                            .caches.cf_inputs
-                            .grid
-                            .cells
-                            .get(&(r, c))
-                            .is_some_and(|p| {
-                                grid_render_cache::cell_eq_fast(
-                                    p.cell_snap.as_ref(),
-                                    sheet.get(r, c).as_deref(),
-                                )
-                            });
-                        if !same {
-                            changed_coords.push((r, c));
+                    let (split_changed_overflow, prev_split_changed) =
+                        self.caches.cf_inputs.split_cf_changed_state();
+                    if split_changed_overflow {
+                        self.caches.cf_cache = None;
+                    } else {
+                        let cells = frozen_rows.iter().chain(&body_rows).flat_map(|&r| {
+                            frozen_cols.iter().chain(&body_cols).map(move |&c| (r, c))
+                        });
+                        for (r, c) in cells {
+                            let same = self
+                                .caches.cf_inputs
+                                .grid
+                                .cells
+                                .get(&(r, c))
+                                .is_some_and(|p| {
+                                    grid_render_cache::cell_eq_fast(
+                                        p.cell_snap.as_ref(),
+                                        sheet.get(r, c).as_deref(),
+                                    )
+                                });
+                            if !same || prev_split_changed.contains(&(r, c)) {
+                                changed_coords.push((r, c));
+                            }
                         }
+                        self.caches.cf_inputs.record_split_cf_changed(&changed_coords);
                     }
-                    if let Some((key, cached, _seen)) = self.caches.cf_cache.as_mut().filter(|(k, _, _)| *k == cf_key) {
+                    if !split_changed_overflow
+                        && let Some((key, cached, _seen)) = self.caches.cf_cache.as_mut().filter(|(k, _, _)| *k == cf_key)
+                    {
                         let _ = key;
                         if !changed_coords.is_empty() {
                             let map_mut = std::sync::Arc::make_mut(cached);
@@ -1382,7 +1404,7 @@ impl SheetApp {
                                     Some(rules) if rules.row == r => rules,
                                     slot => slot.insert(self.caches.cf_inputs.index.row(&sheet.cf, r)),
                                 };
-                                let ov = rules.overlay_at_with_eval(
+                                let ov = rules.overlay_at_with_eval_gated(
                                     &self.caches.cf_stats,
                                     sheet,
                                     c,
@@ -1406,6 +1428,7 @@ impl SheetApp {
                                             }
                                         })
                                     },
+                                    allow_dup_fallback,
                                 );
                                 if ov.is_empty() {
                                     map_mut.remove(&(r, c));
@@ -1482,7 +1505,7 @@ impl SheetApp {
                             Some(rules) if rules.row == r => rules,
                             slot => slot.insert(self.caches.cf_inputs.index.row(&sheet.cf, r)),
                         };
-                        let ov = rules.overlay_at_with_eval(
+                        let ov = rules.overlay_at_with_eval_gated(
                             &self.caches.cf_stats,
                             sheet,
                             c,
@@ -1509,6 +1532,7 @@ impl SheetApp {
                                     }
                                 })
                             },
+                            allow_dup_fallback,
                         );
                         if !ov.is_empty() {
                             overlays.insert((r, c), ov);
@@ -1523,7 +1547,7 @@ impl SheetApp {
                     // re-validate their `cf_overlay` and never stick as missing-CF replays.
                     if cf_timed_out || resuming_partial {
                         self.caches.cf_inputs.grid.content_rev = self.caches.cf_inputs.grid.content_rev.wrapping_add(1);
-                        self.caches.cf_inputs.grid.invalidate_viewport();
+                        self.caches.cf_inputs.grid.invalidate_active_viewport();
                     }
                     cf_partial = cf_timed_out;
                     let store_key = if cf_timed_out {
@@ -1690,6 +1714,13 @@ impl SheetApp {
             .filter(|lp| lp.table_style_name.is_some())
             .map(|_| retained::compute_preview_table_rect(ctx, self.wb.sheet(si), self.sel_rect()));
 
+        let view_r1 = body_rows.first().copied().unwrap_or(first_row);
+        let view_r2 = body_rows.last().copied().unwrap_or(first_row);
+        self.caches
+            .cf_inputs
+            .grid
+            .record_split_visible_band(view_r1, view_r2, fy);
+
         let viewport_hit = !dumping
             && !has_live_preview
             && self.caches.cf_inputs.grid.viewport.key.as_ref() == Some(&vp_key);
@@ -1806,9 +1837,10 @@ impl SheetApp {
                 .grid
                 .ensure_epoch_with_sheet(&cell_epoch, Some(self.wb.sheet(si)));
             self.caches.cf_inputs.grid.viewport.cell_image_candidates.clear();
-            let view_r1 = body_rows.first().copied().unwrap_or(first_row);
-            let view_r2 = body_rows.last().copied().unwrap_or(first_row);
-            self.caches.cf_inputs.grid.prune_distant_rows(view_r1, view_r2, fy);
+            self.caches
+                .cf_inputs
+                .grid
+                .prune_distant_rows_or_defer(view_r1, view_r2, fy);
             let mut extra_sparks = Vec::new();
             let mut extra_icons = Vec::new();
             let mut body_rec = grid_render_cache::BatchRecorder::default();
@@ -4109,4 +4141,19 @@ mod tests {
             }
         }
     }
+}
+
+/// 计算分页几何缓存键中替代 `sh.cell_revision()` 的边界与隐藏行列指纹：
+/// 仅当 `print_area`、`used_bounds` 或隐藏行列版本变化时才失效，普通单元格值编辑不重算分页线。
+pub(crate) fn page_geometry_bounds_fingerprint(sh: &sheetcore::Sheet) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sh.page.print_area.hash(&mut h);
+    sh.used_bounds().hash(&mut h);
+    sh.hidden_rows.revision().hash(&mut h);
+    sh.hidden_rows_user.revision().hash(&mut h);
+    sh.hidden_cols.revision().hash(&mut h);
+    sh.rows.revision().hash(&mut h);
+    sh.cols.revision().hash(&mut h);
+    h.finish()
 }

@@ -6478,32 +6478,83 @@ impl SheetApp {
     //  清除 / 删除 / 格式 / 图表 / 符号 / 数据验证补充动作
     // ========================================================================
 
+    #[inline]
+    fn extra_selection_pred_base_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let sh = self.wb.sheet(self.sheet_idx);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        sh.identity.hash(&mut h);
+        self.doc_uid.hash(&mut h);
+        self.workspace.wb_epoch.hash(&mut h);
+        self.doc_gen.hash(&mut h);
+        self.sel.hash(&mut h);
+        self.sel_end.hash(&mut h);
+        self.doc.view.extra_sel_rev.hash(&mut h);
+        self.doc.view.extra_sel.len().hash(&mut h);
+        h.finish()
+    }
+
     pub(crate) fn selection_has_dv(&self) -> bool {
+        use std::hash::{Hash, Hasher};
         let sh = self.wb.sheet(self.sheet_idx);
         if sh.dv.is_empty() {
             return false;
         }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.extra_selection_pred_base_hash().hash(&mut h);
+        sh.dv.len().hash(&mut h);
+        (sh.dv.as_ptr() as usize).hash(&mut h);
+        if let Some(first) = sh.dv.first() {
+            first.ranges.len().hash(&mut h);
+            first.ranges.first().hash(&mut h);
+        }
+        if let Some(last) = sh.dv.last() {
+            last.ranges.len().hash(&mut h);
+            last.ranges.last().hash(&mut h);
+        }
+        let key = h.finish();
+        if let Some((prev, val)) = self.caches.cf_inputs.extra_selection_preds.borrow().has_dv
+            && prev == key
+        {
+            return val;
+        }
         let idx = self.selection_index();
-        sh.dv.iter().any(|d| {
+        let found = sh.dv.iter().any(|d| {
             d.ranges
                 .iter()
                 .any(|&(a, b, c, d2)| idx.overlaps_rect(a, b, c, d2))
-        })
+        });
+        self.caches.cf_inputs.extra_selection_preds.borrow_mut().has_dv = Some((key, found));
+        found
     }
 
     pub(crate) fn selection_has_hyperlink(&self) -> bool {
+        use std::hash::{Hash, Hasher};
         let sh = self.wb.sheet(self.sheet_idx);
         if sh.hyperlinks.is_empty() {
             return false;
         }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.extra_selection_pred_base_hash().hash(&mut h);
+        sh.hyperlinks.len().hash(&mut h);
+        sh.merges_revision().hash(&mut h);
+        let key = h.finish();
+        if let Some((prev, val)) = self.caches.cf_inputs.extra_selection_preds.borrow().has_hyperlink
+            && prev == key
+        {
+            return val;
+        }
         let idx = self.selection_index();
-        sh.hyperlinks.iter().any(|(&pos, link)| {
+        let found = sh.hyperlinks.iter().any(|(&pos, link)| {
             let (lr1, lc1, lr2, lc2) = link.rect(pos);
             idx.overlaps_rect(lr1, lc1, lr2, lc2)
-        })
+        });
+        self.caches.cf_inputs.extra_selection_preds.borrow_mut().has_hyperlink = Some((key, found));
+        found
     }
 
     pub(crate) fn selection_has_pictures_or_textboxes(&self) -> bool {
+        use std::hash::{Hash, Hasher};
         let sh = self.wb.sheet(self.sheet_idx);
         if sh.pictures.is_empty() && sh.textboxes.is_empty() {
             return false;
@@ -6514,8 +6565,20 @@ impl SheetApp {
                 return true;
             }
         }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.extra_selection_pred_base_hash().hash(&mut h);
+        sh.pictures.len().hash(&mut h);
+        (sh.pictures.as_ptr() as usize).hash(&mut h);
+        sh.textboxes.len().hash(&mut h);
+        (sh.textboxes.as_ptr() as usize).hash(&mut h);
+        let key = h.finish();
+        if let Some((prev, val)) = self.caches.cf_inputs.extra_selection_preds.borrow().has_objects
+            && prev == key
+        {
+            return val;
+        }
         let idx = self.selection_index();
-        sh.pictures
+        let found = sh.pictures
             .iter()
             .any(|p| idx.overlaps_rect(p.rect.0, p.rect.1, p.rect.2, p.rect.3))
             || sh.textboxes.iter().any(|tb| {
@@ -6524,7 +6587,9 @@ impl SheetApp {
                 let r2 = tb.from.2.max(tb.to.2);
                 let c2 = tb.from.0.max(tb.to.0);
                 idx.overlaps_rect(r1, c1, r2, c2)
-            })
+            });
+        self.caches.cf_inputs.extra_selection_preds.borrow_mut().has_objects = Some((key, found));
+        found
     }
 
     pub(crate) fn clear_comments_in_sel(&mut self) {

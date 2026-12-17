@@ -92,34 +92,40 @@ pub fn scan(sheet: &Sheet, rules: &ProofRules) -> Vec<ProofIssue> {
                 hit = Some((ProofKind::FullWidth, format!("含 {c}")));
             }
         }
-        if hit.is_none() && rules.repeat_punct {
-            let chars: Vec<char> = text.chars().collect();
-            for w in chars.windows(2) {
-                if is_cjk_punct(w[0]) && is_cjk_punct(w[1]) {
-                    // 「……」是合法省略号，其余重复都算
-                    if !(w[0] == '…' && w[1] == '…') {
-                        hit = Some((
-                            ProofKind::RepeatPunct,
-                            format!("{}{}", w[0], w[1]),
-                        ));
+        if hit.is_none() && (rules.repeat_punct || rules.half_punct) {
+            // 单遍字符流滑动窗口同时检测「重复中文标点」与「中文间半角标点」，消除每格两次 `Vec<char>` 堆分配。
+            let mut prev2: Option<char> = None;
+            let mut prev1: Option<char> = None;
+            let mut first_half: Option<(char, char, char)> = None;
+            for ch in text.chars() {
+                if rules.repeat_punct
+                    && let Some(p1) = prev1
+                    && is_cjk_punct(p1)
+                    && is_cjk_punct(ch)
+                    && !(p1 == '…' && ch == '…')
+                {
+                    hit = Some((ProofKind::RepeatPunct, format!("{p1}{ch}")));
+                    break;
+                }
+                if first_half.is_none()
+                    && rules.half_punct
+                    && let (Some(p2), Some(p1)) = (prev2, prev1)
+                    && matches!(p1, ',' | '.' | ';' | ':' | '!' | '?')
+                    && is_cjk(p2)
+                    && is_cjk(ch)
+                {
+                    first_half = Some((p2, p1, ch));
+                    if !rules.repeat_punct {
                         break;
                     }
                 }
+                prev2 = prev1;
+                prev1 = Some(ch);
             }
-        }
-        if hit.is_none() && rules.half_punct {
-            let chars: Vec<char> = text.chars().collect();
-            for i in 1..chars.len().saturating_sub(1) {
-                if matches!(chars[i], ',' | '.' | ';' | ':' | '!' | '?')
-                    && is_cjk(chars[i - 1])
-                    && is_cjk(chars[i + 1])
-                {
-                    hit = Some((
-                        ProofKind::HalfPunct,
-                        format!("{}{}{}", chars[i - 1], chars[i], chars[i + 1]),
-                    ));
-                    break;
-                }
+            if hit.is_none()
+                && let Some((a, b, c)) = first_half
+            {
+                hit = Some((ProofKind::HalfPunct, format!("{a}{b}{c}")));
             }
         }
         if let Some((kind, text)) = hit {
@@ -288,5 +294,23 @@ mod tests {
         let mut r = ProofRules::default();
         r.edge_space = false;
         assert!(scan(&s, &r).is_empty());
+    }
+
+    #[test]
+    fn single_pass_scan_prioritizes_repeat_punct_over_half_punct_even_when_half_appears_earlier() {
+        // 验证单遍滑动窗口严格维持原优先级：repeat_punct 优先于更靠前出现的 half_punct
+        let s = sheet_with(&[
+            (0, 0, "甲,乙并且好的。。"),
+            (1, 0, "只有甲,乙"),
+            (2, 0, "省略号……与甲,乙"),
+        ]);
+        let got = scan(&s, &ProofRules::default());
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got[0].kind, ProofKind::RepeatPunct);
+        assert_eq!(got[0].text, "。。");
+        assert_eq!(got[1].kind, ProofKind::HalfPunct);
+        assert_eq!(got[1].text, "甲,乙");
+        assert_eq!(got[2].kind, ProofKind::HalfPunct);
+        assert_eq!(got[2].text, "甲,乙");
     }
 }

@@ -631,27 +631,215 @@ fn parse_rect(text: &str) -> Option<(u32, u32, u32, u32)> {
     Some((r1, c1, r2, c2))
 }
 
-/// 取矩形里的非空显示文本；统一走稀疏迭代器，绝不逐格空扫。
+/// Excel 数据验证下拉列表条目上限（与 Excel 32,767 限制对齐）。
+const MAX_DV_LIST_ITEMS: usize = 32_767;
+
+/// 取矩形里的去重非空显示文本（保留首次出现顺序，复用 `DictText` 字典快路径并限幅 32,767 项），
+/// 避免 50 万行重复文本源列物化 50 万份重复 `String`。
 fn collect_rect(sheet: &Sheet, rect: (u32, u32, u32, u32)) -> Vec<String> {
-    let (_, c1, _, c2) = rect;
+    let (r1, c1, r2, c2) = rect;
+    let mut out: Vec<String> = Vec::new();
+    let mut seen_str: crate::sort_filter::FxHashSet<String> = Default::default();
+    let mut seen_ptrs: crate::sort_filter::FxHashSet<usize> = Default::default();
+    let mut seen_nums: crate::sort_filter::FxHashSet<u64> = Default::default();
+    let mut seen_true = false;
+    let mut seen_false = false;
+
     if c1 == c2 {
-        sheet
-            .cells()
-            .stored_cells_in(rect)
-            .filter_map(|(_, cell)| {
-                let t = cell.value().display();
-                (!t.is_empty()).then_some(t)
-            })
-            .collect()
+        let p1 = r1 / crate::store::PAGE_ROWS;
+        let p2 = r2 / crate::store::PAGE_ROWS;
+        for (pi, page) in sheet.cells().iter_pages_in(p1, p2) {
+            if out.len() >= MAX_DV_LIST_ITEMS {
+                break;
+            }
+            let base = pi * crate::store::PAGE_ROWS;
+            let lo = r1.saturating_sub(base) as usize;
+            let hi_incl = (r2 - base).min(crate::store::PAGE_ROWS - 1) as usize;
+            let Some(slab) = page.cols.get(c1) else {
+                continue;
+            };
+            let end = (hi_incl + 1).min(slab.len());
+            if lo >= end {
+                continue;
+            }
+            let hi = end - 1;
+            let start_w = lo / 64;
+            let end_w = hi / 64;
+            match slab.as_ref() {
+                crate::store::ColSlab::Numbers(ns) => {
+                    ns.for_each_occupied_in(lo, end, |_, n| {
+                        if out.len() >= MAX_DV_LIST_ITEMS {
+                            return;
+                        }
+                        let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
+                        if seen_nums.insert(nb) {
+                            let s = crate::model::format_number(n);
+                            if seen_str.insert(s.clone()) {
+                                out.push(s);
+                            }
+                        }
+                    });
+                }
+                crate::store::ColSlab::Values(vs) => {
+                    if let Some((codes, dict)) = vs.dict_text() {
+                        // 按首次出现顺序扫描代码数组：每个重复码仅做 1 次数组查表，零 String 分配
+                        let mut page_seen = [false; crate::store::DICT_TEXT_TABLE_LEN];
+                        for &code in &codes[lo..end] {
+                            let ci = code as usize;
+                            if ci == 0 || page_seen[ci] {
+                                continue;
+                            }
+                            page_seen[ci] = true;
+                            if let Some(Value::Text(s)) = dict.get(ci)
+                                && !s.is_empty()
+                            {
+                                let ptr = s.as_ptr() as usize;
+                                if seen_ptrs.insert(ptr) && !seen_str.contains(s.as_ref()) {
+                                    let owned = s.to_string();
+                                    seen_str.insert(owned.clone());
+                                    out.push(owned);
+                                    if out.len() >= MAX_DV_LIST_ITEMS {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for w in start_w..=end_w {
+                            if out.len() >= MAX_DV_LIST_ITEMS {
+                                break;
+                            }
+                            let mut bits = vs.present[w];
+                            if w == start_w {
+                                bits &= !0u64 << (lo % 64);
+                            }
+                            if w == end_w && (hi % 64) < 63 {
+                                bits &= (1u64 << ((hi % 64) + 1)) - 1;
+                            }
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                if let Some(v) = vs.get_val_cow(w * 64 + tz) {
+                                    v.with_display_str(|s| {
+                                        if !s.is_empty() && !seen_str.contains(s) {
+                                            let owned = s.to_owned();
+                                            seen_str.insert(owned.clone());
+                                            out.push(owned);
+                                        }
+                                    });
+                                    if out.len() >= MAX_DV_LIST_ITEMS {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::store::ColSlab::Mixed(cs) => {
+                    let pm = cs.row_mask();
+                    for w in start_w..=end_w {
+                        if out.len() >= MAX_DV_LIST_ITEMS {
+                            break;
+                        }
+                        let mut bits = pm[w];
+                        if w == start_w {
+                            bits &= !0u64 << (lo % 64);
+                        }
+                        if w == end_w && (hi % 64) < 63 {
+                            bits &= (1u64 << ((hi % 64) + 1)) - 1;
+                        }
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if let Some(val_cow) = cs.value_ref(w * 64 + tz) {
+                                match val_cow.as_ref() {
+                                    Value::Empty => {}
+                                    Value::Number(n) => {
+                                        let nb = if *n == 0.0 { 0u64 } else { n.to_bits() };
+                                        if seen_nums.insert(nb) {
+                                            let s = crate::model::format_number(*n);
+                                            if seen_str.insert(s.clone()) {
+                                                out.push(s);
+                                            }
+                                        }
+                                    }
+                                    Value::Text(s) if !s.is_empty() => {
+                                        let ptr = s.as_ptr() as usize;
+                                        if seen_ptrs.insert(ptr) && !seen_str.contains(s.as_ref()) {
+                                            let owned = s.to_string();
+                                            seen_str.insert(owned.clone());
+                                            out.push(owned);
+                                        }
+                                    }
+                                    Value::Bool(true) => {
+                                        if !seen_true {
+                                            seen_true = true;
+                                            if seen_str.insert("TRUE".to_owned()) {
+                                                out.push("TRUE".to_owned());
+                                            }
+                                        }
+                                    }
+                                    Value::Bool(false) => {
+                                        if !seen_false {
+                                            seen_false = true;
+                                            if seen_str.insert("FALSE".to_owned()) {
+                                                out.push("FALSE".to_owned());
+                                            }
+                                        }
+                                    }
+                                    v => v.with_display_str(|s| {
+                                        if !s.is_empty() && !seen_str.contains(s) {
+                                            let owned = s.to_owned();
+                                            seen_str.insert(owned.clone());
+                                            out.push(owned);
+                                        }
+                                    }),
+                                }
+                                if out.len() >= MAX_DV_LIST_ITEMS {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } else {
-        sheet
-            .iter_rect_views(rect)
-            .filter_map(|(_, cell)| {
-                let t = cell.value().display();
-                (!t.is_empty()).then_some(t)
-            })
-            .collect()
+        for (_, cell) in sheet.iter_rect_views(rect) {
+            if out.len() >= MAX_DV_LIST_ITEMS {
+                break;
+            }
+            let v = cell.value();
+            match v.as_ref() {
+                Value::Empty => {}
+                Value::Number(n) => {
+                    let nb = if *n == 0.0 { 0u64 } else { n.to_bits() };
+                    if seen_nums.insert(nb) {
+                        let s = crate::model::format_number(*n);
+                        if seen_str.insert(s.clone()) {
+                            out.push(s);
+                        }
+                    }
+                }
+                Value::Text(s) if !s.is_empty() => {
+                    let ptr = s.as_ptr() as usize;
+                    if seen_ptrs.insert(ptr) && !seen_str.contains(s.as_ref()) {
+                        let owned = s.to_string();
+                        seen_str.insert(owned.clone());
+                        out.push(owned);
+                    }
+                }
+                other => other.with_display_str(|s| {
+                    if !s.is_empty() && !seen_str.contains(s) {
+                        let owned = s.to_owned();
+                        seen_str.insert(owned.clone());
+                        out.push(owned);
+                    }
+                }),
+            }
+        }
     }
+    out
 }
 
 /// Build deduplicated `HashSet<String>` directly from slab bitmasks (`DictText` / `Arc::as_ptr` / `f64::to_bits`)
@@ -955,14 +1143,29 @@ fn is_nonblank_filter(range: &str, cond: &str) -> bool {
     norm_ref(cond) == want
 }
 
-/// 数字优先、其余按文本排序，和 Excel 的 SORT 默认升序一致。
+/// 数字优先、其余按文本排序，和 Excel 的 SORT 默认升序一致；
+/// 预先一次性解析 `Option<f64>` 避免排序比较器中 O(N log N) 次重复字符串浮点解析。
 fn sort_items(items: &mut [String]) {
-    items.sort_by(|a, b| match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-        (Err(_), Err(_)) => a.cmp(b),
+    if items.len() <= 1 {
+        return;
+    }
+    let mut keyed: Vec<(Option<f64>, String)> = items
+        .iter_mut()
+        .map(|s| {
+            let owned = std::mem::take(s);
+            let num = owned.parse::<f64>().ok();
+            (num, owned)
+        })
+        .collect();
+    keyed.sort_by(|(na, a), (nb, b)| match (na, nb) {
+        (Some(x), Some(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
     });
+    for (dst, (_, owned)) in items.iter_mut().zip(keyed) {
+        *dst = owned;
+    }
 }
 
 /// 把来源文本解析成候选（静态引用或动态公式），供 UNIQUE/SORT 之类包装函数复用。
@@ -2561,5 +2764,68 @@ mod wave5_dv_cache_tests {
         assert!(idx.any_overlapping_rect(500, 0, 1000, 0));
         assert!(!idx.any_overlapping_rect(500, 1, 2000, 5));
         assert!(!idx.any_overlapping_rect(20, 0, 10, 5)); // inverted
+    }
+
+    #[test]
+    fn collect_rect_dedups_preserving_first_seen_order_and_sort_items_numeric_first() {
+        let mut sh = Sheet::new("DvDedup");
+        let vals = ["华东", "华北", "华东", "华南", "华北", "10", "2", "10"];
+        for (r, &v) in vals.iter().enumerate() {
+            if let Ok(n) = v.parse::<f64>() {
+                sh.set(r as u32, 0, crate::model::Cell { value: Value::Number(n), formula: None });
+            } else {
+                sh.set(r as u32, 0, crate::model::Cell { value: Value::Text(v.into()), formula: None });
+            }
+        }
+        // 大量重复值验证去重后仅保留首次出现的唯一项
+        for r in 10..2_000u32 {
+            sh.set(r, 0, crate::model::Cell { value: Value::Text("华东".into()), formula: None });
+        }
+        let mut got = collect_rect(&sh, (0, 0, 2_000, 0));
+        assert_eq!(got, vec!["华东", "华北", "华南", "10", "2"]);
+        sort_items(&mut got);
+        assert_eq!(got, vec!["2", "10", "华东", "华北", "华南"]);
+    }
+
+    #[test]
+    fn collect_rect_does_not_materialize_shared_formula_slabs() {
+        let mut sh = Sheet::new("SharedDv");
+        let tpl = std::sync::Arc::new(
+            crate::refs::SharedFormulaTemplate::compile_normalized("=A1*2"),
+        );
+        for r in 0..512u32 {
+            sh.set_loaded_shared_formula(
+                r,
+                1,
+                Value::Number(f64::from((r % 5) * 2)),
+                tpl.clone(),
+                r as i32,
+                0,
+            );
+        }
+        let got = collect_rect(&sh, (0, 1, 511, 1));
+        assert_eq!(got, vec!["0", "2", "4", "6", "8"]);
+        let mut checked_slabs = 0usize;
+        for (_, page) in sh.cells().iter_pages_in(0, 1) {
+            if let Some(slab) = page.cols.get(1) {
+                checked_slabs += 1;
+                match slab.as_ref() {
+                    crate::store::ColSlab::Mixed(cs) => {
+                        assert!(
+                            !cs.is_materialized(),
+                            "collect_rect must not trigger dense_cache materialization on Shared formula slabs"
+                        );
+                    }
+                    crate::store::ColSlab::Values(vs) => {
+                        assert!(
+                            !vs.is_materialized(),
+                            "collect_rect must not trigger dense_cache materialization on Values slabs"
+                        );
+                    }
+                    crate::store::ColSlab::Numbers(_) => {}
+                }
+            }
+        }
+        assert!(checked_slabs >= 2, "must cover at least 2 shared formula pages");
     }
 }
