@@ -234,6 +234,52 @@ pub fn merge_tables(
     Ok(out)
 }
 
+/// Remap all style IDs on `sheet` (explicit `styles`, `row_styles`, `col_styles`) from
+/// `src_styles` into `dst_styles` without overwriting `dst_styles`, preserving any styles
+/// concurrently added to `dst_styles` while a background worker ran.
+pub fn remap_sheet_styles_into(
+    sheet: &mut Sheet,
+    src_styles: &StyleTable,
+    dst_styles: &mut StyleTable,
+) {
+    let mut cache: Vec<u16> = vec![u16::MAX; src_styles.len()];
+    let mut map_sid = |sid: u16| -> u16 {
+        if sid == 0 {
+            return 0;
+        }
+        let idx = sid as usize;
+        if idx < cache.len() && cache[idx] != u16::MAX {
+            return cache[idx];
+        }
+        let mapped = dst_styles.copy_from(src_styles, sid);
+        if idx < cache.len() {
+            cache[idx] = mapped;
+        }
+        mapped
+    };
+    sheet.styles.remap_ids(&mut map_sid);
+    if !sheet.row_styles.is_empty() {
+        let spans: Vec<_> = sheet.row_styles.spans().to_vec();
+        sheet.row_styles.clear();
+        for sp in spans {
+            let mapped = map_sid(sp.style_id);
+            if mapped != 0 {
+                sheet.row_styles.set_range(sp.start, sp.end, mapped);
+            }
+        }
+    }
+    if !sheet.col_styles.is_empty() {
+        let spans: Vec<_> = sheet.col_styles.spans().to_vec();
+        sheet.col_styles.clear();
+        for sp in spans {
+            let mapped = map_sid(sp.style_id);
+            if mapped != 0 {
+                sheet.col_styles.set_range(sp.start, sp.end, mapped);
+            }
+        }
+    }
+}
+
 /// Load external `.xlsx` files, recalculate pending formulas on the cloned snapshot & loaded
 /// workbooks, and merge selected sheets off the UI thread.
 pub fn merge_workbooks_with_external_files(

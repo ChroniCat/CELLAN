@@ -603,18 +603,24 @@ impl SheetApp {
         ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
         match output {
             WpsBgOutput::Merge {
-                sheet,
+                mut sheet,
                 styles,
                 assets,
             } => {
                 ensure!(self.can_change_sheets(), "{}", self.status);
-                self.wb.styles = styles;
-                self.wb.cell_images = assets;
+                // Remap output sheet styles into live `self.wb.styles` and merge only new image
+                // assets so concurrent styles/images added while the worker ran are never clobbered.
+                self.wb.remap_sheet_styles_from(&mut sheet, &styles);
+                for (id, asset) in assets {
+                    self.wb.cell_images.entry(id).or_insert(asset);
+                }
                 self.add_tool_sheets(vec![sheet], "已生成合并总表")
             }
-            WpsBgOutput::SplitInsert { sheets, styles } => {
+            WpsBgOutput::SplitInsert { mut sheets, styles } => {
                 ensure!(self.can_change_sheets(), "{}", self.status);
-                self.wb.styles = styles;
+                for sh in sheets.iter_mut() {
+                    self.wb.remap_sheet_styles_from(sh, &styles);
+                }
                 self.add_tool_sheets(sheets, "已按列拆分工作表")
             }
             WpsBgOutput::SplitExport { count, loc } => {
@@ -1167,6 +1173,12 @@ mod tests {
         dlg.key = 0;
         dlg.split_files = false;
         let job = app.start_wps_bg_job(&dlg).unwrap();
+        // Simulate a concurrent style added to live `app.wb.styles` while the bg worker is in flight.
+        let concurrent_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            fill: Some([12, 34, 56]),
+            ..Default::default()
+        });
+        app.wb.sheets[0].set_style(0, 0, concurrent_sid);
         let output = job
             .rx
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -1174,6 +1186,8 @@ mod tests {
             .unwrap();
         app.commit_wps_bg_output(dlg.document, output).unwrap();
         assert_eq!(app.wb.sheets.len(), 4, "1 source + 3 split sheets");
+        assert_eq!(app.wb.styles.get(concurrent_sid).fill, Some([12, 34, 56]), "concurrent live style must not be clobbered");
+        assert_eq!(app.wb.sheet(0).style_of(0, 0), concurrent_sid);
         assert_eq!(app.undo.depth().0, undo_before + 1, "all split sheets must commit as 1 undo step");
 
         // Single undo removes all 3 split sheets atomically!

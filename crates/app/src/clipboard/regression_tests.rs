@@ -5766,4 +5766,52 @@ fn paste_special_filtered_ctrl_a_streams_without_oom_and_oversized_blank_tile_us
     app2.do_undo(false);
     assert_eq!(app2.wb.sheet(0).value(5, 5), Value::Number(99.0));
     assert_eq!(app2.wb.sheet(0).style_of(500_000, 10_000), 0);
+
+    // 3) Deferred Paste Special Formats (Branch 3 non-streaming sparse_entries path!) must
+    //    NEVER wipe or overwrite existing destination values/formulas, and PasteFormulas copies formulas only.
+    let mut app3 = SheetApp::new_with_context(&ctx, None);
+    let src_red = app3.wb.styles.intern(sheetcore::style::CellStyle {
+        fill: Some([255, 100, 100]),
+        ..Default::default()
+    });
+    let dst_bold = app3.wb.styles.intern(sheetcore::style::CellStyle {
+        bold: true,
+        ..Default::default()
+    });
+    app3.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+    app3.wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(20.0), formula: Some("=A1*2".into()) });
+    app3.wb.sheet_mut(0).set_style(1, 0, src_red);
+    app3.wb.sheet_mut(0).hidden_rows.insert(2);
+    // Copy filtered Ctrl+A (large deferred clip) and paste into Dest sheet with pre-existing values & formulas.
+    app3.sel = (0, 0);
+    app3.sel_end = (1_048_575, 16_383);
+    app3.clip_copy(false, &ctx);
+    app3.wb.sheets.push(sheetcore::model::Sheet::new("DestFmt"));
+    app3.switch_sheet_view(1);
+    app3.wb.sheet_mut(1).set(0, 0, Cell { value: Value::Text("KEEP-A1".into()), formula: None });
+    app3.wb.sheet_mut(1).set(1, 0, Cell { value: Value::Number(777.0), formula: Some("=700+77".into()) });
+    app3.wb.sheet_mut(1).set_style(0, 0, dst_bold);
+    // Force Branch 3 (`sparse_entries` path: `room_lost == true` disables `uncapped_cow` & `streaming_cow`!).
+    app3.doc.collab.room_lost = true;
+    app3.sel = (0, 0);
+    app3.sel_end = (0, 0);
+    app3.dialogs.cell_sheet.ps_kind = 3; // PasteFormats
+    app3.paste_special_apply_text(&ctx, None);
+    assert_eq!(app3.wb.sheet(1).value(0, 0), Value::Text("KEEP-A1".into()), "Branch 3 PasteFormats must preserve A1 text");
+    assert_eq!(app3.wb.sheet(1).formula_of(1, 0), Some("=700+77"), "Branch 3 PasteFormats must preserve A2 formula");
+    assert_eq!(app3.wb.sheet(1).style_of(1, 0), src_red, "Branch 3 PasteFormats must apply source style");
+    assert_eq!(app3.wb.sheet(1).style_of(0, 0), 0, "Branch 3 PasteFormats resets unstyled source cell style");
+
+    // Verify Branch 2 (`uncapped_cow` with > 4096 sparse cells) & PasteFormulas via non-streaming path.
+    app3.doc.collab.room_lost = false;
+    app3.wb.sheets.push(sheetcore::model::Sheet::new("DestFormula"));
+    app3.switch_sheet_view(2);
+    app3.wb.sheet_mut(2).set_style(1, 0, dst_bold);
+    app3.sel = (0, 0);
+    app3.sel_end = (0, 0);
+    app3.dialogs.cell_sheet.ps_kind = 2; // PasteFormulas
+    app3.paste_special_apply_text(&ctx, None);
+    assert_eq!(app3.wb.sheet(2).value(0, 0), Value::Number(10.0));
+    assert_eq!(app3.wb.sheet(2).formula_of(1, 0), Some("=A1*2"));
+    assert_eq!(app3.wb.sheet(2).style_of(1, 0), dst_bold, "PasteFormulas must preserve destination style");
 }

@@ -439,7 +439,9 @@ impl SheetApp {
         // `BTreeSet` + intermediate `Vec` in `sparse_entries_with_limit(None)`.
         if streaming_cow {
             let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
-            dest_rows.append_content_rects(&mut req, c, target_rect.3);
+            if policy.writes_cells() {
+                dest_rows.append_content_rects(&mut req, c, target_rect.3);
+            }
             if target_format_needed {
                 req = req.with_format_cells();
             }
@@ -742,7 +744,9 @@ impl SheetApp {
                 || u64::from(h) * u64::from(w) > sheetcore::undo::COW_BATCH_THRESHOLD as u64)
         {
             let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
-            dest_rows.append_content_rects(&mut req, c, target_rect.3);
+            if policy.writes_cells() {
+                dest_rows.append_content_rects(&mut req, c, target_rect.3);
+            }
             if target_format_needed {
                 req = req.with_format_cells();
             }
@@ -787,14 +791,14 @@ impl SheetApp {
             let mut style_map: HashMap<u16, u16> = HashMap::new();
             let before_links = self.wb.capture_external_links();
             let was_shared_links = self.only_shared_cell_edits();
-            let mut cross_book = (!policy.evaluates_formulas_to_values())
+            let mut cross_book = (policy.writes_cells() && !policy.evaluates_formulas_to_values())
                 .then(|| self.cross_book_session_for_deferred(&range))
                 .flatten();
             let mut fill_cache = sheetcore::refs::FillFormulas::default();
             for (rel_r, rel_c, src_r, cell_opt, src_sid) in sparse_entries {
                 let rr = dest_rows.at(rel_r);
                 let cc = c + rel_c;
-                if let Some(mut cell) = cell_opt {
+                if policy.writes_cells() && let Some(mut cell) = cell_opt {
                     if !policy.evaluates_formulas_to_values() {
                         let row_shift = rr as i64 - src_r as i64;
                         if let Some(f) = cell.formula.as_deref() {
@@ -889,12 +893,21 @@ impl SheetApp {
 
         let max_keys = sheetcore::undo::MAX_DENSE_RECT_KEYS;
         let mut target_coord_set: BTreeSet<(u32, u32)> = BTreeSet::new();
-        for &(rel_r, rel_c, _, _, _) in &sparse_entries {
-            target_coord_set.insert((dest_rows.at(rel_r), c + rel_c));
+        for (rel_r, rel_c, _, cell_opt, src_sid) in &sparse_entries {
+            if (policy.writes_cells() && cell_opt.is_some())
+                || (policy.writes_styles() && *src_sid != 0)
+            {
+                target_coord_set.insert((dest_rows.at(*rel_r), c + *rel_c));
+            }
         }
         {
             let target_sh = self.wb.sheet(si);
-            for (k, _) in target_sh.iter_rect(target_rect) {
+            for (k, _) in policy
+                .writes_cells()
+                .then(|| target_sh.iter_rect(target_rect))
+                .into_iter()
+                .flatten()
+            {
                 if !dest_rows.contains(k.row) { continue; }
                 target_coord_set.insert((k.row, k.col));
                 if target_coord_set.len() > max_keys {
@@ -912,7 +925,12 @@ impl SheetApp {
                     }
                 }
             }
-            for &k in &target_sh.spilled {
+            for &k in policy
+                .writes_cells()
+                .then_some(&target_sh.spilled)
+                .into_iter()
+                .flatten()
+            {
                 if k.row >= target_rect.0
                     && k.row <= target_rect.2
                     && k.col >= target_rect.1
@@ -931,8 +949,10 @@ impl SheetApp {
         let cut_rich = movement.as_ref().map_or_else(Vec::new, |m| m.rich_changes_for_policy(&self.wb, si, &policy));
 
         let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
-        req.content_cells = target_keys.clone();
-        dest_rows.append_content_rects(&mut req, c, target_rect.3);
+        if policy.writes_cells() {
+            req.content_cells = target_keys.clone();
+            dest_rows.append_content_rects(&mut req, c, target_rect.3);
+        }
         let cut_rich_dst = cut_rich
             .iter()
             .any(|e| e.sheet == si && e.before_runs != e.after_runs);
@@ -1033,24 +1053,18 @@ impl SheetApp {
             }
         }
         // 先清空目标矩形中原本存在而本次可能被空单元格覆盖的稀疏旧值与显式样式
-        for &(rr, cc) in &target_coord_set {
-            self.wb.sheet_mut(si).set(rr, cc, Cell::default());
-            if policy.writes_styles() {
-                let inherited = self
-                    .wb
-                    .sheet(si)
-                    .row_styles
-                    .get(&rr)
-                    .or_else(|| self.wb.sheet(si).col_styles.get(&cc))
-                    .copied()
-                    .unwrap_or(0);
-                self.wb.sheet_mut(si).set_style(rr, cc, inherited);
-            }
-        }
+        self.wb.clear_paste_targets(
+            si,
+            &target_coord_set,
+            policy.writes_cells(),
+            policy.writes_styles(),
+        );
 
         let before_links = self.wb.capture_external_links();
         let was_shared_links = self.only_shared_cell_edits();
-        let mut cross_book = (!policy.evaluates_formulas_to_values() && movement.is_none())
+        let mut cross_book = (policy.writes_cells()
+            && !policy.evaluates_formulas_to_values()
+            && movement.is_none())
             .then(|| self.cross_book_session_for_deferred(&range))
             .flatten();
         let mut fill_cache = sheetcore::refs::FillFormulas::default();
@@ -1059,7 +1073,7 @@ impl SheetApp {
         for (rel_r, rel_c, src_r, cell_opt, src_sid) in sparse_entries {
             let rr = dest_rows.at(rel_r);
             let cc = c + rel_c;
-            if let Some(mut cell) = cell_opt {
+            if policy.writes_cells() && let Some(mut cell) = cell_opt {
                 if !policy.evaluates_formulas_to_values() {
                     let row_shift = rr as i64 - src_r as i64;
                     if let Some(f) = &cell.formula {

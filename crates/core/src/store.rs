@@ -2033,6 +2033,116 @@ impl CellStyles {
         }
     }
 
+    /// Batch-insert style `id` across `[r1..=r2]` for multiple sorted column spans `(c1, c2)`.
+    /// Coalesces adjacent/overlapping spans and builds ONE shared template `Arc<StylePage>`
+    /// across all full 256-row pages whose existing columns are subsumed by `col_spans`,
+    /// avoiding O(pages * cols) writes when clearing multi-span `col_styles`.
+    pub fn insert_rect_col_spans(
+        &mut self,
+        r1: u32,
+        r2: u32,
+        col_spans: &[(u32, u32)],
+        id: u16,
+    ) {
+        if r1 > r2 || col_spans.is_empty() {
+            return;
+        }
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(col_spans.len());
+        for &(c1, c2) in col_spans {
+            if c1 > c2 {
+                continue;
+            }
+            if let Some(last) = merged.last_mut()
+                && c1 <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(c2);
+                continue;
+            }
+            merged.push((c1, c2));
+        }
+        if merged.is_empty() {
+            return;
+        }
+        if merged.len() == 1 {
+            let (c1, c2) = merged[0];
+            self.insert_rect(r1, c1, r2, c2, id);
+            return;
+        }
+        self.version.advance();
+        let first_p = r1 / PAGE_ROWS;
+        let last_p = r2 / PAGE_ROWS;
+        let uniform = Arc::new(StyleColumn::Uniform(id));
+        let total_cols: usize = merged.iter().map(|&(c1, c2)| (c2 - c1 + 1) as usize).sum();
+        let full_page_len = total_cols * PAGE_ROWS as usize;
+        let mut shared_full_page: Option<Arc<StylePage>> = None;
+        let covers_existing = |existing: &StylePage| -> bool {
+            existing.cols.iter_entries().all(|(col, _)| {
+                let idx = merged.partition_point(|&(c1, _)| c1 <= col);
+                idx > 0 && merged[idx - 1].1 >= col
+            })
+        };
+        for p in first_p..=last_p {
+            let base = p * PAGE_ROWS;
+            let lo = r1.saturating_sub(base);
+            let hi = (r2 - base).min(PAGE_ROWS - 1);
+            if lo == 0 && hi == PAGE_ROWS - 1 && first_p < last_p {
+                let can_share = match self.page(p) {
+                    None => true,
+                    Some(existing) => covers_existing(existing),
+                };
+                if can_share {
+                    let prev_len: usize = self
+                        .page(p)
+                        .map_or(0, |existing| existing.cols.iter_entries().map(|(_, sc)| sc.len()).sum());
+                    let tpl = shared_full_page.get_or_insert_with(|| {
+                        let mut tpl_page = StylePage::default();
+                        for &(c1, c2) in &merged {
+                            for col in c1..=c2 {
+                                tpl_page.set_col(col, uniform.clone());
+                            }
+                        }
+                        Arc::new(tpl_page)
+                    });
+                    self.insert_page_arc(p, Arc::clone(tpl));
+                    self.len = (self.len as isize + full_page_len as isize - prev_len as isize) as usize;
+                    continue;
+                }
+            }
+            let page = self.page_mut_or_insert(p);
+            let mut delta: isize = 0;
+            if lo == 0 && hi == PAGE_ROWS - 1 {
+                for &(c1, c2) in &merged {
+                    for col in c1..=c2 {
+                        let prev_len = page.set_col(col, uniform.clone());
+                        delta += PAGE_ROWS as isize - prev_len as isize;
+                    }
+                }
+            } else {
+                for &(c1, c2) in &merged {
+                    for col in c1..=c2 {
+                        let slot = page
+                            .cols
+                            .get_or_insert_with(col, || Arc::new(StyleColumn::default()));
+                        if let StyleColumn::Uniform(cur) = slot.as_ref()
+                            && *cur == id
+                        {
+                            continue;
+                        }
+                        let col_mut = Arc::make_mut(slot);
+                        let added = col_mut.insert_range(lo, hi, id);
+                        delta += added as isize;
+                        if let StyleColumn::Uniform(cur) = col_mut
+                            && *cur == id
+                        {
+                            *slot = uniform.clone();
+                        }
+                    }
+                }
+            }
+            self.len = (self.len as isize + delta) as usize;
+        }
+    }
+
     /// Slab-level remap of every stored style ID in `self`, preserving `StyleColumn::Uniform`
     /// and shared `Arc<StylePage>` slabs in `O(unique pages * cols)` without per-cell expansion.
     pub fn remap_ids(&mut self, mut map: impl FnMut(u16) -> u16) {

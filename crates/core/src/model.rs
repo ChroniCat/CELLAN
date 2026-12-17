@@ -1378,8 +1378,7 @@ impl CellJournal {
             for &(r1, c1, r2, c2) in old_rects.iter() {
                 let fp = r1 / crate::store::PAGE_ROWS;
                 let lp = r2 / crate::store::PAGE_ROWS;
-                let mut all_unchanged = true;
-                let mut spilled: Vec<(u32, u32, [u64; 4])> = Vec::new();
+                let mut mutated = false;
                 for p in fp..=lp {
                     let base = p * crate::store::PAGE_ROWS;
                     let lo = r1.saturating_sub(base);
@@ -1388,26 +1387,40 @@ impl CellJournal {
                     for col in c1..=c2 {
                         let mut bits = orig;
                         f(p, col, &mut bits);
-                        if bits != orig {
-                            all_unchanged = false;
+                        if !mutated {
+                            if bits == orig {
+                                continue;
+                            }
+                            mutated = true;
+                            // Preserve untouched full prefix pages as a compact rect instead of expanding.
+                            if p > fp {
+                                let prefix = (r1, c1, base - 1, c2);
+                                new_len += journal_rect_area(prefix);
+                                kept_rects.push(prefix);
+                            }
+                            // Backfill untouched prefix columns on the current page `p`.
+                            for prev_col in c1..col {
+                                let entry = pages.entry((p, prev_col)).or_default();
+                                for w in 0..4 {
+                                    let added = orig[w] & !entry[w];
+                                    entry[w] |= added;
+                                    new_len += added.count_ones() as usize;
+                                }
+                            }
                         }
                         if bits != [0; 4] {
-                            spilled.push((p, col, bits));
+                            let entry = pages.entry((p, col)).or_default();
+                            for w in 0..4 {
+                                let added = bits[w] & !entry[w];
+                                entry[w] |= added;
+                                new_len += added.count_ones() as usize;
+                            }
                         }
                     }
                 }
-                if all_unchanged {
+                if !mutated {
                     new_len += journal_rect_area((r1, c1, r2, c2));
                     kept_rects.push((r1, c1, r2, c2));
-                } else {
-                    for (p, col, bits) in spilled {
-                        let entry = pages.entry((p, col)).or_default();
-                        for w in 0..4 {
-                            let added = bits[w] & !entry[w];
-                            entry[w] |= added;
-                            new_len += added.count_ones() as usize;
-                        }
-                    }
                 }
             }
             self.rects = std::sync::Arc::new(kept_rects);
@@ -1542,45 +1555,52 @@ impl CellJournal {
             let mut kept_rects = Vec::new();
             let mut extra_pages: Vec<(u32, u32, [u64; 4])> = Vec::new();
             for &(r1, c1, r2, c2) in old_rects.iter() {
-                let mut all_kept = true;
-                let mut any_kept = false;
+                let mut mutated = false;
                 let fp = r1 / crate::store::PAGE_ROWS;
                 let lp = r2 / crate::store::PAGE_ROWS;
-                let start_extra = extra_pages.len();
                 for p in fp..=lp {
                     let base = p * crate::store::PAGE_ROWS;
                     let lo = r1.saturating_sub(base);
                     let hi = (r2 - base).min(crate::store::PAGE_ROWS - 1);
+                    let orig = crate::store::row_range_mask(lo, hi);
                     for col in c1..=c2 {
                         let mut bits = [0u64; 4];
                         let mut page_kept = 0usize;
+                        let mut page_all = true;
                         for off in lo..=hi {
                             let cref = CellRef::new(base + off, col);
                             if f(&cref) {
                                 bits[(off / 64) as usize] |= 1u64 << (off % 64);
                                 page_kept += 1;
                             } else {
-                                all_kept = false;
+                                page_all = false;
+                            }
+                        }
+                        if !mutated {
+                            if page_all {
+                                continue;
+                            }
+                            mutated = true;
+                            if p > fp {
+                                let prefix = (r1, c1, base - 1, c2);
+                                new_len += journal_rect_area(prefix);
+                                kept_rects.push(prefix);
+                            }
+                            let full_cnt = (hi - lo + 1) as usize;
+                            for prev_col in c1..col {
+                                extra_pages.push((p, prev_col, orig));
+                                new_len += full_cnt;
                             }
                         }
                         if page_kept > 0 {
-                            any_kept = true;
                             extra_pages.push((p, col, bits));
+                            new_len += page_kept;
                         }
                     }
                 }
-                if all_kept {
-                    extra_pages.truncate(start_extra);
+                if !mutated {
                     kept_rects.push((r1, c1, r2, c2));
                     new_len += journal_rect_area((r1, c1, r2, c2));
-                } else if any_kept {
-                    for &(p, col, bits) in &extra_pages[start_extra..] {
-                        new_len += (bits[0].count_ones()
-                            + bits[1].count_ones()
-                            + bits[2].count_ones()
-                            + bits[3].count_ones()) as usize;
-                        let _ = (p, col);
-                    }
                 }
             }
             if !extra_pages.is_empty() {
@@ -3479,7 +3499,21 @@ impl Sheet {
         std::mem::swap(&mut self.cells, &mut result.cells);
         self.removed_spill_requires_recalc |= result.removed_spill_requires_recalc;
         std::mem::swap(&mut self.spilled, &mut result.spilled);
-        self.cleared.retain(|key| !self.cells.contains(key.row, key.col));
+        if !self.cleared.is_empty() {
+            if !self.cleared.rects().is_empty() || self.cells.len() < self.cleared.len() {
+                // O(occupied cell pages) removal instead of scanning a whole-sheet compact rect.
+                for (pi, page) in self.cells.iter_pages() {
+                    for (col, slab) in page.cols.iter_entries() {
+                        let mask = slab.row_mask();
+                        if mask != [0; 4] {
+                            self.cleared.clear_page_mask(pi, col, mask);
+                        }
+                    }
+                }
+            } else {
+                self.cleared.retain(|key| !self.cells.contains(key.row, key.col));
+            }
+        }
         if self.cleared.is_empty() {
             self.cleared = std::mem::take(&mut result.cleared);
         } else {
@@ -4030,9 +4064,11 @@ impl Sheet {
             .collect();
         for &(first, last) in runs {
             self.styles.remove_rect_recording(first, c1, last, c2, &mut self.style_edits);
-            for &(col_lo, col_hi) in &cols {
-                self.styles.insert_rect(first, col_lo, last, col_hi, 0);
-                self.style_edits.insert_rect(first, col_lo, last, col_hi);
+            if !cols.is_empty() {
+                self.styles.insert_rect_col_spans(first, last, &cols, 0);
+                for &(col_lo, col_hi) in &cols {
+                    self.style_edits.insert_rect(first, col_lo, last, col_hi);
+                }
             }
         }
         if !self.row_styles.is_empty() {
@@ -7345,6 +7381,45 @@ pub fn resolve_entity(name: &str) -> String {
 }
 
 impl Workbook {
+    /// Remap all style IDs on `sheet` from `src_styles` into `self.styles` without clobbering
+    /// any styles concurrently added to `self.styles`.
+    pub fn remap_sheet_styles_from(
+        &mut self,
+        sheet: &mut Sheet,
+        src_styles: &crate::style::StyleTable,
+    ) {
+        crate::wps_data::remap_sheet_styles_into(sheet, src_styles, &mut self.styles);
+    }
+
+    /// Clear destination cells and/or reset explicit styles to their inherited axis style
+    /// across sparse target coordinates before writing a paste payload.
+    pub fn clear_paste_targets(
+        &mut self,
+        si: usize,
+        coords: &std::collections::BTreeSet<(u32, u32)>,
+        clear_cells: bool,
+        clear_styles: bool,
+    ) {
+        if (!clear_cells && !clear_styles) || si >= self.sheets.len() {
+            return;
+        }
+        let sh = &mut self.sheets[si];
+        for &(rr, cc) in coords {
+            if clear_cells {
+                sh.set(rr, cc, Cell::default());
+            }
+            if clear_styles {
+                let inherited = sh
+                    .row_styles
+                    .get(&rr)
+                    .or_else(|| sh.col_styles.get(&cc))
+                    .copied()
+                    .unwrap_or(0);
+                sh.set_style(rr, cc, inherited);
+            }
+        }
+    }
+
     /// Apply a pre-planned Advanced Filter copy-to-location result directly on `self.sheets[sheet]`.
     pub fn apply_advanced_filter_copy(
         &mut self,
@@ -7637,5 +7712,43 @@ mod store_edit_perf_regression_tests {
         assert!(t0.elapsed() < std::time::Duration::from_secs(2));
         assert!(ff.filled >= 3 && !written.is_empty());
         assert_eq!(wb.sheets[0].value(4, 40), Value::Text("005".into()));
+    }
+
+    #[test]
+    fn take_row_changes_with_whole_sheet_cleared_rect_and_multispan_col_styles_clear_stay_fast() {
+        // 1) Whole-sheet compact `cleared` rect in `take_row_changes` must stay O(occupied pages).
+        let mut live = Sheet::new("Live");
+        live.cleared.insert_rect(0, 0, 1_048_575, 16_383);
+        let mut worker = Sheet::new("Live");
+        worker.set(5, 2, Cell { value: Value::Number(99.0), formula: None });
+        worker.set(1000, 3, Cell { value: Value::Text("ok".into()), formula: None });
+        let t0 = std::time::Instant::now();
+        live.take_row_changes(&mut worker);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!live.cleared.contains(&CellRef::new(5, 2)));
+        assert!(!live.cleared.contains(&CellRef::new(1000, 3)));
+        assert!(live.cleared.contains(&CellRef::new(5, 3)));
+        assert!(live.cleared.contains(&CellRef::new(500_000, 8_000)));
+        assert!(live.cleared.payload_bytes() < 64_000);
+
+        // 2) `clear_full_width_row_styles` on `5000:1048576` with multi-span `col_styles` (including gap)
+        //    must share one template `StylePage` across full pages and stay fast & exact.
+        let mut sh = Sheet::new("MultiSpan");
+        sh.set_col_style_range(0, 0, 1);
+        sh.set_col_style_range(2, 16_383, 2);
+        let t1 = std::time::Instant::now();
+        sh.clear_full_width_row_styles(&[(5_000, 1_048_575)]);
+        assert!(t1.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(sh.style_of(0, 0), 1);
+        assert_eq!(sh.style_of(4_999, 0), 1);
+        assert_eq!(sh.style_of(4_999, 1), 0);
+        assert_eq!(sh.style_of(4_999, 500), 2);
+        assert_eq!(sh.style_of(5_000, 0), 0);
+        assert_eq!(sh.style_of(5_000, 500), 0);
+        assert_eq!(sh.style_of(1_048_575, 16_383), 0);
+        // Full pages after row 5120 should share the same Arc<StylePage> template!
+        let p_a = sh.styles.page(30).expect("page 30");
+        let p_b = sh.styles.page(3000).expect("page 3000");
+        assert!(std::sync::Arc::ptr_eq(p_a, p_b));
     }
 }

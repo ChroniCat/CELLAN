@@ -643,7 +643,8 @@ fn extract_cross_book_a1_tokens(s: &str) -> Option<Vec<ParsedA1Token>> {
             c if c.is_ascii_alphabetic() || c == b'$' => {
                 let start = i;
                 let prev_ident = start > 0
-                    && (b[start - 1].is_ascii_alphanumeric()
+                    && (!b[start - 1].is_ascii()
+                        || b[start - 1].is_ascii_alphanumeric()
                         || matches!(b[start - 1], b'_' | b'.'));
                 i += 1;
                 while i < b.len()
@@ -652,8 +653,11 @@ fn extract_cross_book_a1_tokens(s: &str) -> Option<Vec<ParsedA1Token>> {
                     i += 1;
                 }
                 let next_ch = b.get(i).copied();
+                let next_ident_or_call = next_ch.is_some_and(|ch| {
+                    !ch.is_ascii() || matches!(ch, b'(' | b'!')
+                });
                 if !prev_ident
-                    && !matches!(next_ch, Some(b'(' | b'!'))
+                    && !next_ident_or_call
                     && let Some((row, col, row_abs, col_abs)) = parse_a1_cell_token(&s[start..i])
                 {
                     out.push(ParsedA1Token {
@@ -986,5 +990,17 @@ impl CrossBookPasteSession {
             new_tab_uids: self.stager.new_tab_uids,
             new_resolved: self.stager.new_resolved,
         })
+    }
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+
+    #[test]
+    fn extract_cross_book_a1_tokens_skips_cjk_defined_names() {
+        let toks = extract_cross_book_a1_tokens("=收入A1+A1总计+Sheet2!B1").expect("B1 extracted");
+        assert_eq!(toks.len(), 1);
+        assert_eq!(&"=收入A1+A1总计+Sheet2!B1"[toks[0].start..toks[0].end], "B1");
     }
 }
