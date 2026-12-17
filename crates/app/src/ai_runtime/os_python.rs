@@ -30,7 +30,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,12 +47,13 @@ use crate::ai_sandbox::SandboxHost;
 
 use super::sandbox_backend::{
     GuardedSandboxHost, InternalizedSliceRunner, SliceAttemptOutcome, box_staged_patch,
-    build_sandbox_limits, exported_records_from_created, is_image_limit_error, link_sandbox_cancel,
-    mount_specs_from_attachments, sanitize_json_with_mounts, workbook_from_snapshot,
+    bridge_from_snapshot, build_sandbox_limits, exported_records_from_created,
+    is_image_limit_error, link_sandbox_cancel, mount_specs_from_attachments,
+    sanitize_json_with_mounts, workbook_from_snapshot,
 };
 use super::traits::{
     CancelToken, CodeExecOutcome, CodeExecRequest, CodeExecutionBackend, SandboxBackendKind,
-    SandboxProgressEvent, WorkbookHostPort,
+    SandboxProgressEvent, SandboxSnapshot, SliceMode, WorkbookHostPort,
 };
 
 const OS_PY_FRAME_PREFIX: &str = "\x1eCELLAN_OSPY1 ";
@@ -171,6 +172,83 @@ _EXC_MAP = {
 
 _next_call_id = 0
 
+class _RangeDict(dict):
+    __slots__ = ("_sparse_formulas", "_formulas_loaded")
+
+    def __init__(self, base, sparse_formulas):
+        super().__init__(base)
+        self._sparse_formulas = sparse_formulas
+        self._formulas_loaded = False
+
+    def _ensure_formulas(self):
+        if not self._formulas_loaded:
+            rows = int(super().get("rows", 0))
+            cols = int(super().get("cols", 0))
+            grid = [[None] * cols for _ in range(rows)]
+            for item in self._sparse_formulas:
+                r, c, formula = item[0], item[1], item[2]
+                if 0 <= r < rows and 0 <= c < cols:
+                    grid[r][c] = formula
+            super().__setitem__("formulas", grid)
+            self._sparse_formulas = None
+            self._formulas_loaded = True
+
+    def __getitem__(self, key):
+        if key == "formulas" and not self._formulas_loaded:
+            self._ensure_formulas()
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        if key == "formulas" and not self._formulas_loaded:
+            self._ensure_formulas()
+        return super().get(key, default)
+
+    def __contains__(self, key):
+        if key == "formulas" and not self._formulas_loaded:
+            return True
+        return super().__contains__(key)
+
+    def __len__(self):
+        return super().__len__() + (0 if self._formulas_loaded else 1)
+
+    def __iter__(self):
+        self._ensure_formulas()
+        return super().__iter__()
+
+    def keys(self):
+        self._ensure_formulas()
+        return super().keys()
+
+    def values(self):
+        self._ensure_formulas()
+        return super().values()
+
+    def items(self):
+        self._ensure_formulas()
+        return super().items()
+
+    def pop(self, key, *args):
+        if key == "formulas" and not self._formulas_loaded:
+            self._ensure_formulas()
+        return super().pop(key, *args)
+
+    def setdefault(self, key, default=None):
+        if key == "formulas" and not self._formulas_loaded:
+            self._ensure_formulas()
+        return super().setdefault(key, default)
+
+    def copy(self):
+        self._ensure_formulas()
+        return dict(self)
+
+    def __eq__(self, other):
+        self._ensure_formulas()
+        return super().__eq__(other)
+
+    def __repr__(self):
+        self._ensure_formulas()
+        return super().__repr__()
+
 def _ipc_host_call(name, args, kwargs):
     global _next_call_id
     _next_call_id += 1
@@ -188,7 +266,11 @@ def _ipc_host_call(name, args, kwargs):
     if reply.get("type") != "host_reply" or reply.get("id") != cid:
         raise RuntimeError("CELLAN host IPC protocol mismatch")
     if reply.get("status") == "ok":
-        return reply.get("value")
+        val = reply.get("value")
+        if isinstance(val, dict) and "__cellan_sparse_formulas__" in val:
+            sparse = val.pop("__cellan_sparse_formulas__")
+            return _RangeDict(val, sparse)
+        return val
     exc_cls = _EXC_MAP.get(reply.get("exc_type", "RuntimeError"), RuntimeError)
     raise exc_cls(reply.get("message", "host call failed"))
 
@@ -548,10 +630,8 @@ pub fn detect_python_runtime(explicit: Option<&Path>) -> Option<DetectedPythonRu
                 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
-            if let Ok(output) = cmd.output()
-                && output.status.success()
-            {
-                let exe_str = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if let Some(exe_str) = run_probe_command_with_timeout(cmd, OS_PY_PROBE_TIMEOUT) {
+                let exe_str = exe_str.trim().to_owned();
                 if !exe_str.is_empty() {
                     let exe = PathBuf::from(exe_str);
                     if let Some(version) = probe_python_version(&exe) {
@@ -567,6 +647,39 @@ pub fn detect_python_runtime(explicit: Option<&Path>) -> Option<DetectedPythonRu
     }
 
     None
+}
+
+#[cfg(windows)]
+fn run_probe_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<String> {
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = String::new();
+                if let Some(mut pipe) = child.stdout.take() {
+                    let _ = pipe.read_to_string(&mut stdout);
+                }
+                return Some(stdout);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -826,7 +939,7 @@ fn run_os_python_protocol<R: BufRead, W: Write>(
                         }
                     }
                     HostResponse::RangeData(data) => {
-                        let mut value = data.into_json();
+                        let mut value = data.into_compact_wire_json();
                         sanitize_json_with_mounts(&mut value, mounts);
                         OsPyParentMsg::HostReply {
                             id,
@@ -1957,7 +2070,7 @@ fn spawn_ospy_watchdog(
 #[derive(Clone, Debug)]
 pub struct OsPythonBackend {
     config: OsPythonConfig,
-    detected: Option<DetectedPythonRuntime>,
+    detected: Arc<OnceLock<Option<DetectedPythonRuntime>>>,
 }
 
 impl OsPythonBackend {
@@ -1966,16 +2079,50 @@ impl OsPythonBackend {
     #[must_use]
     pub fn new(config: OsPythonConfig) -> Self {
         let detected = detect_python_runtime(config.python_exe.as_deref());
-        Self { config, detected }
+        Self::from_detected(config, detected)
+    }
+
+    /// Creates an [`OsPythonBackend`] from an already-probed [`DetectedPythonRuntime`]
+    /// without spawning any detection subprocesses on the caller thread.
+    #[must_use]
+    pub fn from_detected(
+        config: OsPythonConfig,
+        detected: Option<DetectedPythonRuntime>,
+    ) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(detected);
+        Self {
+            config,
+            detected: Arc::new(cell),
+        }
+    }
+
+    /// Creates an [`OsPythonBackend`] whose runtime detection is deferred lazily until
+    /// first use on a worker thread (never blocks the UI thread during session setup).
+    #[must_use]
+    pub fn new_lazy(config: OsPythonConfig) -> Self {
+        Self {
+            config,
+            detected: Arc::new(OnceLock::new()),
+        }
     }
 
     /// Creates an [`OsPythonBackend`] without probing the host filesystem (marks unavailable).
     #[must_use]
     pub fn unavailable(config: OsPythonConfig) -> Self {
-        Self {
-            config,
-            detected: None,
-        }
+        Self::from_detected(config, None)
+    }
+
+    fn resolve_detected(&self) -> Option<&DetectedPythonRuntime> {
+        self.detected
+            .get_or_init(|| detect_python_runtime(self.config.python_exe.as_deref()))
+            .as_ref()
+    }
+
+    /// Non-blocking peek at an already-completed detection result (`None` while unprobed).
+    #[must_use]
+    pub fn detected_cached(&self) -> Option<Option<&DetectedPythonRuntime>> {
+        self.detected.get().map(Option::as_ref)
     }
 
     #[must_use]
@@ -1985,12 +2132,12 @@ impl OsPythonBackend {
 
     #[must_use]
     pub fn detected_executable(&self) -> Option<&PathBuf> {
-        self.detected.as_ref().map(|d| &d.executable)
+        self.resolve_detected().map(|d| &d.executable)
     }
 
     #[must_use]
     pub fn detected_runtime(&self) -> Option<&DetectedPythonRuntime> {
-        self.detected.as_ref()
+        self.resolve_detected()
     }
 
     fn execute_single_attempt(
@@ -1999,9 +2146,10 @@ impl OsPythonBackend {
         host: &dyn WorkbookHostPort,
         cancel: &CancelToken,
         on_progress: &mut dyn FnMut(SandboxProgressEvent),
+        shared_snapshot: Option<&SandboxSnapshot>,
     ) -> Result<SliceAttemptOutcome, String> {
         let started = Instant::now();
-        let Some(runtime) = &self.detected else {
+        let Some(runtime) = self.resolve_detected() else {
             return Err("未配置或未找到可用的本机 Python 解释器".to_owned());
         };
         if req.code.trim().is_empty() || req.code.len() > OS_PY_MAX_CODE_BYTES {
@@ -2023,21 +2171,22 @@ impl OsPythonBackend {
             None
         };
 
-        let snapshot = req.capture_snapshot(host, cancel)?;
+        let owned_snapshot;
+        let snapshot: &SandboxSnapshot = match shared_snapshot {
+            Some(s) => s,
+            None => {
+                owned_snapshot = req.capture_snapshot(host, cancel)?;
+                &owned_snapshot
+            }
+        };
         let snapshot_revision = snapshot.revision;
-        let wb = workbook_from_snapshot(&snapshot)?;
+        let wb = workbook_from_snapshot(snapshot)?;
 
         let sbx_cancel = link_sandbox_cancel(cancel);
         let progress = Arc::new(SandboxProgress::new());
-        let bridge = WorkbookBridge::from_workbook(
-            wb,
-            snapshot.active_sheet_idx,
-            &mount_specs,
-            output_spec,
-        )
-        .map_err(|e| format!("初始化工作簿桥接失败：{e}"))?
-        .with_progress(Arc::clone(&progress))
-        .with_cancel(sbx_cancel);
+        let bridge = bridge_from_snapshot(snapshot, &mount_specs, output_spec)?
+            .with_progress(Arc::clone(&progress))
+            .with_cancel(sbx_cancel);
 
         let mut guarded_host = GuardedSandboxHost::new(
             bridge,
@@ -2158,6 +2307,7 @@ impl OsPythonBackend {
         let sanitized_stderr = scrubber.scrub_str(&captured_stderr);
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+        guarded_host.flush_progress();
         if let Err(err) = guarded_host.record_reads(host, snapshot_revision, cancel) {
             return guarded_host.rejected_reads(snapshot_revision, err, false);
         }
@@ -2438,13 +2588,12 @@ impl CodeExecutionBackend for OsPythonBackend {
     }
 
     fn is_available(&self) -> bool {
-        self.detected
-            .as_ref()
+        self.resolve_detected()
             .is_some_and(|rt| rt.executable.is_file())
     }
 
     fn capabilities_summary(&self) -> String {
-        match &self.detected {
+        match self.resolve_detected() {
             Some(rt) => format!(
                 "Windows OS-sandboxed Python {} (source={}; Restricted Token + Job Object + WorkbookBridge IPC)",
                 rt.version, rt.source
@@ -2477,6 +2626,11 @@ impl CodeExecutionBackend for OsPythonBackend {
         }
         if let Some(spec) = req.slice.clone() {
             self.preflight(&req.code)?;
+            let shared_export_snapshot = if spec.mode == SliceMode::Export {
+                Some(req.capture_snapshot(host, cancel)?)
+            } else {
+                None
+            };
             return InternalizedSliceRunner::execute(
                 &req,
                 &spec,
@@ -2484,11 +2638,17 @@ impl CodeExecutionBackend for OsPythonBackend {
                 cancel,
                 on_progress,
                 |slice_req, _start, _end, progress_cb| {
-                    self.execute_single_attempt(&slice_req, host, cancel, progress_cb)
+                    self.execute_single_attempt(
+                        &slice_req,
+                        host,
+                        cancel,
+                        progress_cb,
+                        shared_export_snapshot.as_ref(),
+                    )
                 },
             );
         }
-        let attempt = self.execute_single_attempt(&req, host, cancel, on_progress)?;
+        let attempt = self.execute_single_attempt(&req, host, cancel, on_progress, None)?;
         Ok(attempt.exec)
     }
 
@@ -2944,14 +3104,14 @@ print('ospy-ok', total)
         fs::write(&fake_py_exe, b"stub").unwrap();
 
         // 1. capabilities_summary MUST NOT leak runtime.executable or username.
-        let backend = OsPythonBackend {
-            config: OsPythonConfig::default(),
-            detected: Some(DetectedPythonRuntime {
+        let backend = OsPythonBackend::from_detected(
+            OsPythonConfig::default(),
+            Some(DetectedPythonRuntime {
                 executable: fake_py_exe.clone(),
                 version: "3.12.4".to_owned(),
                 source: "configured".to_owned(),
             }),
-        };
+        );
         let caps = backend.capabilities_summary();
         assert!(caps.contains("3.12.4"), "caps={caps}");
         assert!(caps.contains("configured"), "caps={caps}");

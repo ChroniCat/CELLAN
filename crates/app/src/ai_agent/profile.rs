@@ -3,8 +3,20 @@ use sheetcore::model::Sheet;
 use sheetcore::style::StyleTable;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const SAMPLE_ROWS: u32 = 4_000;
+pub(super) const SAMPLE_ROWS: u32 = 4_000;
 const UNIQUE_LIMIT: usize = 1_000;
+
+/// Exact cell rectangle actually scanned by [`compute`], including any header row.
+pub(super) fn sampled_rect(rect: (u32, u32, u32, u32), exact: bool, header: bool) -> (u32, u32, u32, u32) {
+    let (r1, c1, r2, c2) = rect;
+    let first = r1.saturating_add(u32::from(header));
+    let last = if exact {
+        r2
+    } else {
+        r2.min(first.saturating_add(SAMPLE_ROWS - 1))
+    };
+    (r1, c1, last.max(r1), c2)
+}
 
 fn sample_text(value: &Value) -> String {
     match value {

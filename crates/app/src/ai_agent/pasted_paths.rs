@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::ai_sandbox::{ALLOWED_OUTPUT_EXTS, virtual_path_for_mount};
@@ -126,22 +127,69 @@ fn has_allowed_output_ext(path: &Path) -> bool {
         .is_some_and(|e| ALLOWED_OUTPUT_EXTS.iter().any(|ok| ok.eq_ignore_ascii_case(e)))
 }
 
-fn classify_candidate(raw: &str, export_cue: bool) -> Option<ResolvedCandidate> {
+fn unc_share_root(raw: &str) -> Option<String> {
+    if !looks_like_unc_prefix(raw) {
+        return None;
+    }
+    let after = &raw[2..];
+    let mut parts = after.split(['\\', '/']).filter(|s| !s.is_empty());
+    let server = parts.next()?;
+    let share = parts.next()?;
+    Some(format!(
+        "\\\\{}\\{}",
+        server.to_ascii_lowercase(),
+        share.to_ascii_lowercase()
+    ))
+}
+
+fn is_unc_root_itself(cleaned: &str, root: &str) -> bool {
+    let trimmed = cleaned.trim_end_matches(['\\', '/']);
+    let mut norm = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        norm.push(if ch == '/' { '\\' } else { ch.to_ascii_lowercase() });
+    }
+    norm == root
+}
+
+fn classify_candidate(
+    raw: &str,
+    export_cue: bool,
+    dead_unc_roots: &mut HashSet<String>,
+) -> Option<ResolvedCandidate> {
     let cleaned = strip_non_root_trailing_seps(raw);
     if !looks_like_host_path(cleaned) || contains_illegal_windows_path_chars(cleaned) {
         return None;
     }
+    let unc_root = unc_share_root(cleaned);
+    if let Some(ref root) = unc_root
+        && dead_unc_roots.contains(root)
+    {
+        return None;
+    }
+
     let path = PathBuf::from(cleaned);
+    let path_meta = std::fs::metadata(&path);
+    if path_meta.is_err()
+        && let Some(root) = unc_root
+    {
+        if is_unc_root_itself(cleaned, &root) || std::fs::metadata(&root).is_err() {
+            dead_unc_roots.insert(root);
+            return None;
+        }
+    }
+
     if export_cue {
-        if let Ok(meta) = std::fs::metadata(&path)
+        if let Ok(ref meta) = path_meta
             && meta.is_dir()
         {
             return Some(ResolvedCandidate::OutputDir(path));
         }
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()));
         if has_allowed_output_ext(&path)
-            && let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && std::fs::metadata(parent).is_ok_and(|m| m.is_dir())
+            && let Some(parent) = parent_dir
             && let Some(file_name) = path.file_name().and_then(|s| s.to_str())
             && !file_name.is_empty()
         {
@@ -150,16 +198,14 @@ fn classify_candidate(raw: &str, export_cue: bool) -> Option<ResolvedCandidate> 
                 file_name: file_name.to_owned(),
             });
         }
-        if std::fs::metadata(&path).is_err()
-            && let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && std::fs::metadata(parent).is_ok_and(|m| m.is_dir())
+        if path_meta.is_err()
+            && parent_dir.is_some()
             && path.file_name().is_some()
         {
             return Some(ResolvedCandidate::OutputDir(path));
         }
     }
-    if std::fs::metadata(&path).is_ok() {
+    if path_meta.is_ok() {
         return Some(ResolvedCandidate::ReadOnlyInput(path));
     }
     None
@@ -230,7 +276,11 @@ fn find_unquoted_hard_end(rest: &str, prefix_len: usize) -> usize {
     rest.len()
 }
 
-fn resolve_unquoted_span(rest: &str, export_cue: bool) -> Option<(usize, ResolvedCandidate)> {
+fn resolve_unquoted_span(
+    rest: &str,
+    export_cue: bool,
+    dead_unc_roots: &mut HashSet<String>,
+) -> Option<(usize, ResolvedCandidate)> {
     let prefix_len = if looks_like_drive_prefix(rest) {
         3
     } else if looks_like_unc_prefix(rest) {
@@ -246,8 +296,13 @@ fn resolve_unquoted_span(rest: &str, export_cue: bool) -> Option<(usize, Resolve
     }
 
     // 1) Full trimmed span.
-    if let Some(res) = classify_candidate(&full[..end0], export_cue) {
+    if let Some(res) = classify_candidate(&full[..end0], export_cue, dead_unc_roots) {
         return Some((end0, res));
+    }
+    if let Some(root) = unc_share_root(&full[..end0])
+        && dead_unc_roots.contains(&root)
+    {
+        return None;
     }
 
     // 2) Right-to-left whitespace boundaries (never stripping a tail containing `\`, which would
@@ -264,7 +319,7 @@ fn resolve_unquoted_span(rest: &str, export_cue: bool) -> Option<(usize, Resolve
         }
         let cand_end = trim_trailing_punct_end(&full[..sp]);
         if cand_end >= prefix_len
-            && let Some(res) = classify_candidate(&full[..cand_end], export_cue)
+            && let Some(res) = classify_candidate(&full[..cand_end], export_cue, dead_unc_roots)
         {
             return Some((cand_end, res));
         }
@@ -295,7 +350,8 @@ fn resolve_unquoted_span(rest: &str, export_cue: bool) -> Option<(usize, Resolve
             }
             let cand_end = trim_trailing_punct_end(&full[..floor + cut]);
             if cand_end > floor
-                && let Some(res) = classify_candidate(&full[..cand_end], export_cue)
+                && let Some(res) =
+                    classify_candidate(&full[..cand_end], export_cue, dead_unc_roots)
             {
                 return Some((cand_end, res));
             }
@@ -324,6 +380,8 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
     let mut out = String::with_capacity(prompt.len());
     let mut attached_inputs: Vec<(PathBuf, String)> = Vec::new();
     let mut custom_output_dir: Option<PathBuf> = None;
+    let mut dead_unc_roots: HashSet<String> = HashSet::new();
+    let mut added_mounts = false;
 
     let mut pos = 0usize;
     while pos < prompt.len() {
@@ -346,7 +404,7 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
             if let Some(rel_close) = after_open[..line_end].find(close_ch) {
                 let inner = &after_open[..rel_close];
                 let export_cue = is_preceded_by_export_cue(&prompt[..pos]);
-                if let Some(resolved) = classify_candidate(inner, export_cue) {
+                if let Some(resolved) = classify_candidate(inner, export_cue, &mut dead_unc_roots) {
                     matched = Some((open_len + rel_close + close_ch.len_utf8(), resolved));
                 }
             }
@@ -358,16 +416,15 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
             && (looks_like_drive_prefix(rest) || looks_like_unc_prefix(rest))
         {
             let export_cue = is_preceded_by_export_cue(&prompt[..pos]);
-            matched = resolve_unquoted_span(rest, export_cue);
+            matched = resolve_unquoted_span(rest, export_cue, &mut dead_unc_roots);
         }
 
         if let Some((span_len, resolved)) = matched {
             let replacement = match resolved {
                 ResolvedCandidate::ReadOnlyInput(path) => {
-                    ai.add_sandbox_mount(doc_uid, path.clone());
-                    let vpath = ai
-                        .find_sandbox_mount_idx(&path)
-                        .and_then(|idx| virtual_path_for_mount(&ai.sandbox_mounts, idx))
+                    let idx = ai.add_sandbox_mount_no_scan(doc_uid, path.clone());
+                    added_mounts = true;
+                    let vpath = virtual_path_for_mount(&ai.sandbox_mounts, idx)
                         .unwrap_or_else(|| "/input".to_owned());
                     if !attached_inputs.iter().any(|(_, vp)| vp == &vpath) {
                         attached_inputs.push((path, vpath.clone()));
@@ -392,6 +449,9 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
             out.push(ch);
             pos += ch.len_utf8();
         }
+    }
+    if added_mounts {
+        ai.refresh_mount_hint_stats();
     }
 
     PastedPathIngest {

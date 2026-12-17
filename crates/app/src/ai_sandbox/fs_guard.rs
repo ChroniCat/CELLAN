@@ -1927,6 +1927,206 @@ impl CreateOnlyOutputDir {
         self.write_impl(rel_path, bytes, false)
     }
 
+    /// Stream an existing temporary file into a brand-new create-only output file
+    /// without reading the entire payload back into RAM.
+    pub fn write_new_file_from_path(
+        &mut self,
+        rel_path: &str,
+        src_path: &Path,
+    ) -> Result<CreatedOutputFile, GuardError> {
+        let norm_rel = self.validate_new_path(rel_path)?;
+        let vpath = format!("/output/{norm_rel}");
+        if self.created.len() >= self.max_files {
+            return Err(GuardError::new(
+                HostExcType::PermissionError,
+                format!(
+                    "output file count limit exceeded (max {} files)",
+                    self.max_files
+                ),
+            ));
+        }
+        let mut src_file = fs::File::open(src_path).map_err(|e| {
+            GuardError::new(
+                HostExcType::OSError,
+                format!("failed to open generated output file: {}", e.kind()),
+            )
+        })?;
+        let byte_len_u64 = src_file
+            .metadata()
+            .map_err(|e| {
+                GuardError::new(
+                    HostExcType::OSError,
+                    format!("failed to stat generated output file: {}", e.kind()),
+                )
+            })?
+            .len();
+        let byte_len = usize::try_from(byte_len_u64).unwrap_or(usize::MAX);
+        if byte_len > self.max_file_bytes {
+            return Err(GuardError::new(
+                HostExcType::ValueError,
+                format!(
+                    "output file '{vpath}' size ({byte_len} bytes) exceeds per-file limit ({} bytes)",
+                    self.max_file_bytes
+                ),
+            ));
+        }
+        let next_total = self.total_bytes_written.saturating_add(byte_len);
+        if next_total > self.max_total_bytes {
+            return Err(GuardError::new(
+                HostExcType::ValueError,
+                format!(
+                    "output directory total size ({next_total} bytes) exceeds limit ({} bytes)",
+                    self.max_total_bytes
+                ),
+            ));
+        }
+
+        let canonical_root = self.ensure_root_created()?;
+        let segments: Vec<&str> = norm_rel.split('/').collect();
+        let (parents, file_name) = segments.split_at(segments.len() - 1);
+        let mut cur = canonical_root.clone();
+        for seg in parents {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_symlink_or_junction(&cur, &meta) || !meta.is_dir() {
+                        return Err(GuardError::new(
+                            HostExcType::PermissionError,
+                            format!("output parent is invalid or symlinked: '{vpath}'"),
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    fs::create_dir(&cur).map_err(|_| {
+                        GuardError::new(
+                            HostExcType::OSError,
+                            format!("failed to create output subdirectory for '{vpath}'"),
+                        )
+                    })?;
+                    let meta = fs::symlink_metadata(&cur).map_err(|_| {
+                        GuardError::new(
+                            HostExcType::PermissionError,
+                            format!("cannot verify created output subdirectory: '{vpath}'"),
+                        )
+                    })?;
+                    if is_symlink_or_junction(&cur, &meta) || !meta.is_dir() {
+                        return Err(GuardError::new(
+                            HostExcType::PermissionError,
+                            format!("created output subdirectory failed symlink check: '{vpath}'"),
+                        ));
+                    }
+                }
+                Err(_) => {
+                    return Err(GuardError::new(
+                        HostExcType::PermissionError,
+                        format!("cannot access output subdirectory for '{vpath}'"),
+                    ));
+                }
+            }
+            let canon = fs::canonicalize(&cur).map_err(|_| {
+                GuardError::new(
+                    HostExcType::PermissionError,
+                    format!("cannot verify output subdirectory confinement: '{vpath}'"),
+                )
+            })?;
+            if !path_is_within(&canon, &canonical_root) {
+                return Err(GuardError::new(
+                    HostExcType::PermissionError,
+                    format!("output subdirectory escapes authorized directory: '{vpath}'"),
+                ));
+            }
+        }
+
+        let target = cur.join(file_name[0]);
+        if fs::symlink_metadata(&target).is_ok() {
+            return Err(GuardError::new(
+                HostExcType::FileExistsError,
+                format!(
+                    "output directory is create-only; existing file cannot be overwritten: '{vpath}'"
+                ),
+            ));
+        }
+        let mut dst_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|err| match err.kind() {
+                ErrorKind::AlreadyExists => GuardError::new(
+                    HostExcType::FileExistsError,
+                    format!(
+                        "output directory is create-only; existing file cannot be overwritten: '{vpath}'"
+                    ),
+                ),
+                ErrorKind::PermissionDenied => GuardError::new(
+                    HostExcType::PermissionError,
+                    format!("permission denied creating output file: '{vpath}'"),
+                ),
+                _ => GuardError::new(
+                    HostExcType::OSError,
+                    scrub_host_paths(
+                        &format!("failed to create output file '{vpath}': {err}"),
+                        &self.scrub_prefixes,
+                    ),
+                ),
+            })?;
+
+        let copy_res = (|| -> io::Result<u64> {
+            let mut buf = [0u8; 64 * 1024];
+            let mut copied = 0u64;
+            loop {
+                let n = src_file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                copied = copied.saturating_add(n as u64);
+                if copied > self.max_file_bytes as u64 {
+                    return Err(io::Error::other("output file grew past per-file limit"));
+                }
+                dst_file.write_all(&buf[..n])?;
+            }
+            dst_file.flush()?;
+            Ok(copied)
+        })();
+        let copied_bytes = match copy_res {
+            Ok(n) => usize::try_from(n).unwrap_or(byte_len),
+            Err(err) => {
+                drop(dst_file);
+                let _ = fs::remove_file(&target);
+                return Err(GuardError::new(
+                    HostExcType::OSError,
+                    scrub_host_paths(
+                        &format!("failed to write output file '{vpath}': {err}"),
+                        &self.scrub_prefixes,
+                    ),
+                ));
+            }
+        };
+        drop(dst_file);
+
+        let canon_target = fs::canonicalize(&target).map_err(|_| {
+            GuardError::new(
+                HostExcType::PermissionError,
+                format!("cannot verify created output file: '{vpath}'"),
+            )
+        })?;
+        if !path_is_within(&canon_target, &canonical_root) {
+            let _ = fs::remove_file(&target);
+            return Err(GuardError::new(
+                HostExcType::PermissionError,
+                format!("created output file escaped authorized directory: '{vpath}'"),
+            ));
+        }
+
+        self.total_bytes_written = self.total_bytes_written.saturating_add(copied_bytes);
+        let record = CreatedOutputFile {
+            virtual_path: vpath,
+            relative_path: norm_rel,
+            bytes_written: copied_bytes,
+        };
+        self.created.push(record.clone());
+        Ok(record)
+    }
+
     // Only read back a file created by this request, on its original handle.
     pub(super) fn write_verified_file(
         &mut self,

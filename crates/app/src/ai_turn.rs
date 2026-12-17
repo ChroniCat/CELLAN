@@ -296,6 +296,47 @@ impl Drop for StyleRangePrepJob {
     }
 }
 
+pub(super) struct InsertImagesPrepJob {
+    rx: mpsc::Receiver<Result<crate::ai_sandbox::host_ops::StagedWorkbookPatch, String>>,
+    cancel: crate::ai_sandbox::SandboxCancel,
+    expected_revision: (u64, u64, u64),
+    sheet_id: u64,
+}
+
+impl Drop for InsertImagesPrepJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+pub(super) struct CompoundPreviewState {
+    patch: WorkbookPatch,
+    next_op_idx: usize,
+    rev_triple: (u64, u64, u64),
+    default_sheet: String,
+    sheet_previews: Vec<SheetPatchPreview>,
+    overwritten_non_blank_cells: usize,
+    requires_private_parts_consent: bool,
+    risk: RiskLevel,
+    summary_parts: Vec<String>,
+    notes: Vec<String>,
+    settled_pending_calc: bool,
+    prepared_objects: std::collections::HashMap<usize, workbook_commands::PreparedObject>,
+}
+
+pub(super) struct CompoundCommitState {
+    patch: WorkbookPatch,
+    next_op_idx: usize,
+    committed_undo_ids: Vec<u64>,
+    before_rev: (u64, u64, u64),
+    stats: PatchCommitStats,
+    last_details: JsonValue,
+    pending_collab: Option<(u64, PendingRoomTxKind)>,
+    single_op: bool,
+    needs_calc_flush: bool,
+    readback_written: Option<WrittenCells>,
+}
+
 
 fn eval_preview_is_self_contained(wb: &sheetcore::Workbook, si: usize, f: &str) -> bool {
     if f.is_empty() || !wb.names.is_empty() || f.contains('!') {
@@ -325,8 +366,8 @@ fn eval_preview_is_self_contained(wb: &sheetcore::Workbook, si: usize, f: &str) 
 }
 
 #[inline]
-fn hash_single_cell(
-    wb: &sheetcore::Workbook,
+fn hash_single_cell_with_styles(
+    styles: &sheetcore::style::StyleTable,
     sheet: &sheetcore::model::Sheet,
     r: u32,
     c: u32,
@@ -343,7 +384,7 @@ fn hash_single_cell(
             *needs_calculation = cell.formula.is_some()
                 || sheet.spilled.contains(&sheetcore::model::CellRef::new(r, c));
         }
-        wb.styles.get(sheet.style_of(r, c)).format.hash(&mut h);
+        styles.get(sheet.style_of(r, c)).format.hash(&mut h);
     }
     if values || cell.formula.is_none() {
         match &cell.value {
@@ -357,10 +398,46 @@ fn hash_single_cell(
     h.finish()
 }
 
+const LARGE_READ_DRIFT_AREA_THRESHOLD: u64 = 50_000;
+
+fn effective_rect_area(sheet: &sheetcore::model::Sheet, rect: Rect) -> u64 {
+    let (mut r1, mut c1, mut r2, mut c2) = rect;
+    let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+    if area > 4096 {
+        let Some((ur1, uc1, ur2, uc2)) = sheet.used_bounds() else {
+            return 0;
+        };
+        (r1, c1, r2, c2) = (r1.max(ur1), c1.max(uc1), r2.min(ur2), c2.min(uc2));
+        if r1 > r2 || c1 > c2 {
+            return 0;
+        }
+        return u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+    }
+    area
+}
+
+/// Fingerprint a rectangle against a standalone CoW sheet snapshot + style table
+/// (safe to run on background worker threads).
+pub(crate) fn sheet_range_hash(
+    sheet: &sheetcore::model::Sheet,
+    styles: &sheetcore::style::StyleTable,
+    date_1904: bool,
+    rect: Rect,
+) -> u64 {
+    target_hash_parts(
+        sheet,
+        styles,
+        date_1904,
+        &FootprintTarget::Rect(rect),
+        true,
+        true,
+    )
+    .expect("calculated value hash is always available")
+}
+
 /// Fingerprint what the script actually saw, before any later staged writes.
 pub(crate) fn python_range_hash(wb: &sheetcore::Workbook, si: usize, rect: Rect) -> u64 {
-    target_hash(wb, si, &FootprintTarget::Rect(rect), true, true)
-        .expect("calculated value hash is always available")
+    sheet_range_hash(wb.sheet(si), &wb.styles, wb.date_system.is_1904(), rect)
 }
 
 /// Hash stored cells without expanding sparse selections such as entire columns.
@@ -371,14 +448,31 @@ fn target_hash(
     values: bool,
     calculated: bool,
 ) -> Option<u64> {
-    let sheet = wb.sheet(si);
+    target_hash_parts(
+        wb.sheet(si),
+        &wb.styles,
+        wb.date_system.is_1904(),
+        target,
+        values,
+        calculated,
+    )
+}
+
+fn target_hash_parts(
+    sheet: &sheetcore::model::Sheet,
+    styles: &sheetcore::style::StyleTable,
+    date_1904: bool,
+    target: &FootprintTarget,
+    values: bool,
+    calculated: bool,
+) -> Option<u64> {
     let mut needs_calculation = false;
     // Calls on the wire use sheet names. An old name must not silently resolve to
     // a different sheet while a confirmation card is open.
     let mut identity = DefaultHasher::new();
     sheet.name.hash(&mut identity);
     if values {
-        wb.date_system.is_1904().hash(&mut identity);
+        date_1904.hash(&mut identity);
     }
     let mut sum = identity.finish();
     match target {
@@ -400,8 +494,8 @@ fn target_hash(
                 for r in r1..=r2 {
                     for c in c1..=c2 {
                         if let Some(cell) = sheet.get(r, c).filter(|cell| !cell.is_blank()) {
-                            sum = sum.wrapping_add(hash_single_cell(
-                                wb,
+                            sum = sum.wrapping_add(hash_single_cell_with_styles(
+                                styles,
                                 sheet,
                                 r,
                                 c,
@@ -415,8 +509,8 @@ fn target_hash(
                 }
             } else {
                 for (at, cell) in sheetcore::sync::iter_sheet_rect(sheet, (r1, c1, r2, c2)) {
-                    sum = sum.wrapping_add(hash_single_cell(
-                        wb,
+                    sum = sum.wrapping_add(hash_single_cell_with_styles(
+                        styles,
                         sheet,
                         at.row,
                         at.col,
@@ -431,8 +525,8 @@ fn target_hash(
         FootprintTarget::Cells(coords) => {
             for &(r, c) in coords {
                 if let Some(cell) = sheet.get(r, c).filter(|cell| !cell.is_blank()) {
-                    sum = sum.wrapping_add(hash_single_cell(
-                        wb,
+                    sum = sum.wrapping_add(hash_single_cell_with_styles(
+                        styles,
                         sheet,
                         r,
                         c,
@@ -718,6 +812,7 @@ impl SheetApp {
         }
         self.ai.record_live_python_exports();
         self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
+        self.poll_pending_rollout_resume(ctx);
         if self.ai.runtime_session.is_some()
             || !self.ai.runtime_pending_host_ops.is_empty()
             || self.ai.runtime_rpc_rx.is_some()
@@ -1240,6 +1335,19 @@ pub(super) enum StashedRoomEdit {
     },
 }
 
+pub(super) struct PendingRolloutResume {
+    pub(super) doc_uid: u64,
+    pub(super) rx: mpsc::Receiver<
+        Result<
+            (
+                crate::ai_runtime::rollout::ResumedSessionState,
+                Option<RolloutRecorder>,
+            ),
+            String,
+        >,
+    >,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RuntimeReadKind {
     ProfileColumns,
@@ -1258,10 +1366,61 @@ pub(super) struct EvalPreviewCacheKey {
     pub(super) default_format: String,
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) struct SheetHashKey {
+    pub(super) sheet_name: String,
+    pub(super) cell_ver: sheetcore::store::CellVersion,
+    pub(super) style_rev: u64,
+    pub(super) date_1904: bool,
+}
+
+fn sheet_hash_key(wb: &sheetcore::Workbook, si: usize) -> SheetHashKey {
+    let sh = wb.sheet(si);
+    SheetHashKey {
+        sheet_name: sh.name.clone(),
+        cell_ver: sh.cell_version().clone(),
+        style_rev: sh.display_style_revision(),
+        date_1904: wb.date_system.is_1904(),
+    }
+}
+
+fn clamp_inspect_window(rect: Rect) -> Rect {
+    (
+        rect.0,
+        rect.1,
+        rect.2.min(rect.0.saturating_add(39)),
+        rect.3.min(rect.1.saturating_add(15)),
+    )
+}
+
+#[derive(Default)]
+pub(super) struct OsPythonProbeState {
+    pub(super) generation: u64,
+    pub(super) debounce_until: Option<std::time::Instant>,
+    pub(super) pending_path: Option<String>,
+    pub(super) pending_rx: Option<
+        mpsc::Receiver<(
+            u64,
+            String,
+            Option<crate::ai_runtime::os_python::DetectedPythonRuntime>,
+        )>,
+    >,
+    pub(super) cached_path: Option<String>,
+}
+
+pub(crate) enum OsPythonProbeStatus {
+    Detecting,
+    Ready(Option<crate::ai_runtime::os_python::DetectedPythonRuntime>),
+}
+
 #[derive(Clone)]
 pub(super) enum PendingReadObsSpec {
     Query(ReadQuery),
-    UsedBounds(u64),
+    InspectWindow {
+        sheet_id: u64,
+        bounds: Option<Rect>,
+        rect: Rect,
+    },
     Range(RuntimeReadKind, u64, Rect),
     EvalPreview { sheet_id: u64, formula: String },
 }
@@ -1278,14 +1437,19 @@ pub(super) enum RuntimeReadObs {
         kind: RuntimeReadKind,
         sheet_id: u64,
         rect: Rect,
-        hash: u64,
+        /// `None` means fenced on `sheet_key` (for large sheets modified after read).
+        hash: Option<u64>,
         read_rev: (u64, u64),
+        sheet_key: SheetHashKey,
     },
     UsedBounds {
         sheet_id: u64,
         bounds: Option<Rect>,
+        /// Actual clamped inspect window (<= 40x16), never full-sheet hash.
+        window: Rect,
         hash: u64,
         read_rev: (u64, u64),
+        sheet_key: SheetHashKey,
     },
     EvalPreview {
         sheet_id: u64,
@@ -1293,6 +1457,39 @@ pub(super) enum RuntimeReadObs {
         result_hash: u64,
         read_rev: (u64, u64),
         cache: Option<EvalPreviewCacheKey>,
+    },
+}
+
+enum AsyncDriftWork {
+    Range {
+        kind: RuntimeReadKind,
+        sheet_name: String,
+        rect: Rect,
+        expected_hash: u64,
+        sheet: sheetcore::model::Sheet,
+        styles: sheetcore::style::StyleTable,
+        date_1904: bool,
+    },
+    EvalPreview {
+        si: usize,
+        formula: String,
+        expected_hash: u64,
+    },
+}
+
+pub(super) enum DriftCheckCont {
+    PreviewPatch {
+        patch: WorkbookPatch,
+        reply: mpsc::SyncSender<Result<PatchPreview, String>>,
+    },
+    CommitPatch {
+        patch: WorkbookPatch,
+        reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
+    },
+    CommitStagedSandboxPatch {
+        patch: StagedSandboxPatchBox,
+        expected_revision: Option<WorkbookRevision>,
+        reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
     },
 }
 
@@ -1323,19 +1520,43 @@ pub(super) enum PendingHostOp {
     },
     FillFormulaPrep {
         job: FillFormulaPrepJob,
-        summary: String,
+        op_before_rev: (u64, u64, u64),
+        state: Box<CompoundCommitState>,
         cancel: CancelToken,
         reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
     },
     StyleRangePrep {
         job: StyleRangePrepJob,
-        summary: String,
+        state: Box<CompoundCommitState>,
+        cancel: CancelToken,
+        reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
+    },
+    InsertImagesPrep {
+        job: InsertImagesPrepJob,
+        has_trailing: bool,
+        state: Box<CompoundCommitState>,
+        cancel: CancelToken,
+        reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
+    },
+    CommitObjectAfterCalc {
+        job: AiToolCalculation,
+        spec: ToolCallSpec,
+        has_trailing: bool,
+        state: Box<CompoundCommitState>,
+        cancel: CancelToken,
+        reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
+    },
+    CommitObject {
+        job: ObjectPreviewJob,
+        has_trailing: bool,
+        state: Box<CompoundCommitState>,
         cancel: CancelToken,
         reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
     },
     Reorder {
         ticket: Arc<()>,
         expected_revision: (u64, u64, u64),
+        stats: PatchCommitStats,
         summary: String,
         cancel: CancelToken,
         reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
@@ -1348,25 +1569,41 @@ pub(super) enum PendingHostOp {
         cancel: CancelToken,
         reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
     },
+    PreviewCalcBeforePatch {
+        job: AiToolCalculation,
+        patch: WorkbookPatch,
+        before_rev: (u64, u64, u64),
+        before_undo_cp: u64,
+        cancel: CancelToken,
+        reply: mpsc::SyncSender<Result<PatchPreview, String>>,
+    },
     PreviewReorder {
         job: confirmation::BackgroundDiff,
-        base_preview: PatchPreview,
         sheet_name: String,
+        state: Box<CompoundPreviewState>,
         cancel: CancelToken,
         reply: mpsc::SyncSender<Result<PatchPreview, String>>,
     },
     PreviewObjectAfterCalc {
         job: AiToolCalculation,
         spec: ToolCallSpec,
-        patch: WorkbookPatch,
+        op_idx: usize,
+        state: Box<CompoundPreviewState>,
         cancel: CancelToken,
         reply: mpsc::SyncSender<Result<PatchPreview, String>>,
     },
     PreviewObject {
         job: ObjectPreviewJob,
-        patch: WorkbookPatch,
+        op_idx: usize,
+        state: Box<CompoundPreviewState>,
         cancel: CancelToken,
         reply: mpsc::SyncSender<Result<PatchPreview, String>>,
+    },
+    DriftCheck {
+        rx: mpsc::Receiver<Option<String>>,
+        revision: (u64, u64, u64),
+        cont: DriftCheckCont,
+        cancel: CancelToken,
     },
 }
 
@@ -2254,12 +2491,24 @@ impl SheetApp {
 
         let monty = Arc::new(MontyBackend::new());
         let os_py = if self.ai.cfg.code_backend == SandboxBackendKind::OsPython {
-            let explicit = (!self.ai.cfg.python_exe_path.trim().is_empty())
-                .then(|| std::path::PathBuf::from(self.ai.cfg.python_exe_path.trim()));
-            Some(Arc::new(OsPythonBackend::new(OsPythonConfig {
+            let trimmed = self.ai.cfg.python_exe_path.trim();
+            let explicit = (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed));
+            let os_cfg = OsPythonConfig {
                 python_exe: explicit,
                 ..OsPythonConfig::default()
-            })))
+            };
+            if let Some(cached) = self.ai.detected_os_python.as_ref()
+                && self.ai.os_python_probe.cached_path.as_deref() == Some(trimmed)
+            {
+                Some(Arc::new(OsPythonBackend::from_detected(
+                    os_cfg,
+                    cached.clone(),
+                )))
+            } else {
+                // Never synchronously spawn python.exe/py.exe on UI thread during session init;
+                // probe lazily on the AgentSession worker thread on first execution.
+                Some(Arc::new(OsPythonBackend::new_lazy(os_cfg)))
+            }
         } else {
             None
         };
@@ -2267,10 +2516,11 @@ impl SheetApp {
             CompositeCodeBackend::new(monty, os_py)
                 .with_fallback_to_monty(self.ai.cfg.fallback_to_monty),
         );
-        self.ai.active_backend_label = if self.ai.cfg.code_backend == SandboxBackendKind::OsPython
-            && composite.os_python_available()
-        {
-            "OS Python".to_owned()
+        self.ai.active_backend_label = if self.ai.cfg.code_backend == SandboxBackendKind::OsPython {
+            match composite.os_python_cached_available() {
+                Some(true) | None => "OS Python".to_owned(),
+                Some(false) => "Monty".to_owned(),
+            }
         } else {
             "Monty".to_owned()
         };
@@ -2576,12 +2826,112 @@ impl SheetApp {
         self.ai.rollouts_scanned_doc = Some(key);
     }
 
-    /// Resumes a persisted JSONL session via `RolloutRecorder::resume_session` + `AgentSession::spawn_resumed`.
+    /// Starts an asynchronous off-UI-thread resume of a persisted JSONL rollout file.
+    pub(crate) fn start_resume_ai_rollout(
+        &mut self,
+        path: std::path::PathBuf,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        if self.ai.busy {
+            return Err("AI 正在执行中，请先停止后再恢复会话".to_owned());
+        }
+        let doc_uid = self.doc_uid;
+        let open_recorder = self.ai.cfg.enable_rollout && rollout_storage_allowed();
+        let wake = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("ai-rollout-resume".into())
+            .spawn(move || {
+                let outcome = RolloutRecorder::resume_session(&path).map(|resumed| {
+                    let session_id = if resumed.session_id.is_empty() {
+                        format!("resumed-{}", now_unix_ms())
+                    } else {
+                        resumed.session_id.clone()
+                    };
+                    let recorder = if open_recorder {
+                        RolloutRecorder::open_with_next_seq(
+                            session_id,
+                            path,
+                            Default::default(),
+                            resumed.last_seq.saturating_add(1),
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+                    (resumed, recorder)
+                });
+                let _ = tx.send(outcome);
+                wake.request_repaint();
+            })
+            .map_err(|e| format!("无法启动后台恢复历史会话：{e}"))?;
+        self.ai.pending_rollout_resume = Some(PendingRolloutResume { doc_uid, rx });
+        self.ai.status_hint = "正在后台加载历史会话…".into();
+        Ok(())
+    }
+
+    pub(crate) fn poll_pending_rollout_resume(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.ai.pending_rollout_resume.as_ref() else {
+            return;
+        };
+        if pending.doc_uid != self.doc_uid {
+            self.ai.pending_rollout_resume = None;
+            return;
+        }
+        match pending.rx.try_recv() {
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.ai.pending_rollout_resume = None;
+                self.ai.status_hint = "恢复历史会话任务中断".into();
+            }
+            Ok(Err(err)) => {
+                self.ai.pending_rollout_resume = None;
+                self.ai.status_hint = err;
+            }
+            Ok(Ok((resumed, recorder))) => {
+                self.ai.pending_rollout_resume = None;
+                if self.ai.busy {
+                    return;
+                }
+                self.apply_resumed_rollout(resumed, recorder);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Resumes a persisted JSONL session synchronously (kept for tests & direct callers).
     pub(crate) fn resume_ai_rollout(&mut self, path: &std::path::Path) -> Result<(), String> {
         if self.ai.busy {
             return Err("AI 正在执行中，请先停止后再恢复会话".to_owned());
         }
-        let mut resumed = RolloutRecorder::resume_session(path)?;
+        let resumed = RolloutRecorder::resume_session(path)?;
+        let session_id = if resumed.session_id.is_empty() {
+            format!("resumed-{}", now_unix_ms())
+        } else {
+            resumed.session_id.clone()
+        };
+        let recorder = if self.ai.cfg.enable_rollout && rollout_storage_allowed() {
+            RolloutRecorder::open_with_next_seq(
+                session_id,
+                path.to_path_buf(),
+                Default::default(),
+                resumed.last_seq.saturating_add(1),
+            )
+            .ok()
+        } else {
+            None
+        };
+        self.apply_resumed_rollout(resumed, recorder);
+        Ok(())
+    }
+
+    fn apply_resumed_rollout(
+        &mut self,
+        mut resumed: crate::ai_runtime::rollout::ResumedSessionState,
+        recorder: Option<RolloutRecorder>,
+    ) {
         // A historical log is evidence of past actions, not authority in the new
         // workbook session. Neither remembered grants nor undo numbers survive.
         resumed.approval_rules.clear();
@@ -2595,8 +2945,27 @@ impl SheetApp {
         self.ai.pending_preview = None;
         self.ai.bound_doc_uid = Some(self.doc_uid);
 
-        // Replay visible conversation timeline items into `self.ai.messages`.
-        let items = resumed.transcript.items();
+        // Enforce `DISPLAY_TURNS` on UI replay so long resumed rollouts never materialize
+        // unbounded UI message cards while the full transcript remains in `resumed`.
+        let all_items = resumed.transcript.items();
+        let mut user_turn_starts: Vec<usize> = Vec::new();
+        for (idx, item) in all_items.iter().enumerate() {
+            if matches!(
+                item,
+                AgentItem::UserMessage {
+                    steered: false,
+                    ..
+                }
+            ) {
+                user_turn_starts.push(idx);
+            }
+        }
+        let replay_start = if user_turn_starts.len() > DISPLAY_TURNS {
+            user_turn_starts[user_turn_starts.len() - DISPLAY_TURNS]
+        } else {
+            0
+        };
+        let items = &all_items[replay_start..];
         let mut replay_calls: std::collections::HashMap<String, (String, JsonValue)> =
             std::collections::HashMap::new();
         let mut pending_compactions: Vec<AiTimelineEntry> = Vec::new();
@@ -2651,10 +3020,6 @@ impl SheetApp {
                             &mut self.ai.messages,
                             &mut pending_compactions,
                         );
-                        if !last.reasoning.is_empty() {
-                            last.reasoning.push('\n');
-                        }
-                        last.reasoning.push_str(r_text);
                         let round = last
                             .timeline
                             .iter()
@@ -2665,6 +3030,7 @@ impl SheetApp {
                             AiTimelineKind::Reasoning {
                                 item_id: *id,
                                 round,
+                                char_count: r_text.chars().count(),
                                 text: r_text.to_owned(),
                                 live: false,
                             },
@@ -2768,6 +3134,11 @@ impl SheetApp {
                 &mut pending_compactions,
             );
         }
+        let max_msgs = 2 * DISPLAY_TURNS;
+        if self.ai.messages.len() > max_msgs {
+            let drop_n = self.ai.messages.len() - max_msgs;
+            self.ai.messages.drain(0..drop_n);
+        }
         for msg in &mut self.ai.messages {
             for entry in &mut msg.timeline {
                 if let AiTimelineKind::ToolCall {
@@ -2789,11 +3160,6 @@ impl SheetApp {
         } else {
             resumed.session_id.clone()
         };
-        let recorder = if self.ai.cfg.enable_rollout && rollout_storage_allowed() {
-            RolloutRecorder::open(session_id.clone(), path.to_path_buf()).ok()
-        } else {
-            None
-        };
         let approval_count = resumed.approval_rules.len();
         let incomplete = resumed.context_incomplete;
         let deps = self.build_runtime_deps(&session_id, recorder);
@@ -2804,10 +3170,10 @@ impl SheetApp {
             "历史记录不完整，继续前请重新读取相关工作表和文件"
         } else {
             "已恢复上次会话记录"
-        }.into();
+        }
+        .into();
         self.ai.scroll_bottom = true;
         self.ai.stick_bottom_active = true;
-        Ok(())
     }
 
     pub(crate) fn new_ai_chat(&mut self) {
@@ -2857,7 +3223,8 @@ impl SheetApp {
         } else if let Some(handle) = self.ai.runtime_session.as_ref() {
             let _ = handle.submit(Op::Interrupt);
         }
-        for op in self.ai.runtime_pending_host_ops.drain(..) {
+        let pending_ops = std::mem::take(&mut self.ai.runtime_pending_host_ops);
+        for op in pending_ops {
             match op {
                 PendingHostOp::ReadCalc { reply, .. }
                 | PendingHostOp::VerifyAfterCalc { reply, .. } => {
@@ -2870,17 +3237,35 @@ impl SheetApp {
                     receipt.details["readback_warning"] = json!("写入已提交，已停止后续核对");
                     let _ = reply.send(Ok(receipt));
                 }
-                PendingHostOp::FillFormulaPrep { reply, .. }
-                | PendingHostOp::StyleRangePrep { reply, .. }
-                | PendingHostOp::Reorder { reply, .. }
-                | PendingHostOp::RoomReceipt { reply, .. } => {
+                PendingHostOp::FillFormulaPrep { state, reply, .. }
+                | PendingHostOp::StyleRangePrep { state, reply, .. }
+                | PendingHostOp::InsertImagesPrep { state, reply, .. }
+                | PendingHostOp::CommitObjectAfterCalc { state, reply, .. }
+                | PendingHostOp::CommitObject { state, reply, .. } => {
+                    let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, "已停止生成".to_owned());
+                    let _ = reply.send(Err(msg));
+                }
+                PendingHostOp::Reorder { reply, .. } => {
                     let _ = reply.send(Err("已停止生成".to_owned()));
                 }
-                PendingHostOp::PreviewReorder { reply, .. }
+                PendingHostOp::RoomReceipt { reply, .. } => {
+                    let _ = reply.send(Err("已停止生成".to_owned()));
+                }
+                PendingHostOp::PreviewCalcBeforePatch { reply, .. }
+                | PendingHostOp::PreviewReorder { reply, .. }
                 | PendingHostOp::PreviewObjectAfterCalc { reply, .. }
                 | PendingHostOp::PreviewObject { reply, .. } => {
                     let _ = reply.send(Err("已停止生成".to_owned()));
                 }
+                PendingHostOp::DriftCheck { cont, .. } => match cont {
+                    DriftCheckCont::PreviewPatch { reply, .. } => {
+                        let _ = reply.send(Err("已停止生成".to_owned()));
+                    }
+                    DriftCheckCont::CommitPatch { reply, .. }
+                    | DriftCheckCont::CommitStagedSandboxPatch { reply, .. } => {
+                        let _ = reply.send(Err("已停止生成".to_owned()));
+                    }
+                },
             }
         }
         self.ai.runtime_pending_room_edits.clear();
@@ -2889,7 +3274,7 @@ impl SheetApp {
         self.ai.pending_python = None;
         self.ai.pending_preview = None;
         self.ai.deny_reason_draft.clear();
-        self.ai.pending_object = None;
+        self.ai.pending_objects.clear();
         self.ai.pending_command_revision = None;
         self.ai.structure_receipt = None;
         self.ai.pending_canvas_room_tx = None;
@@ -3138,6 +3523,7 @@ impl SheetApp {
                         expected_revision,
                         cancel,
                         reply,
+                        ctx,
                     );
                 }
                 HostRpcOp::AwaitRoomReceipt {
@@ -3195,8 +3581,9 @@ impl SheetApp {
                             });
                         }
                         CalcPoll::Ready(_, val) => {
+                            let precomputed = job.take_precomputed_range_hash();
                             if val["ok"] == true {
-                                self.record_host_read(&cancel, obs, &val);
+                                self.record_host_read_with_hash(&cancel, obs, &val, precomputed);
                             }
                             let _ = reply.send(Ok(val));
                         }
@@ -3317,20 +3704,24 @@ impl SheetApp {
                 }
                 PendingHostOp::FillFormulaPrep {
                     job,
-                    summary,
+                    op_before_rev,
+                    mut state,
                     cancel,
                     reply,
                 } => {
                     if let Err(reason) = self.check_ai_attempt(&cancel) {
-                        let _ = reply.send(Err(reason));
+                        let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, reason);
+                        let _ = reply.send(Err(msg));
                         continue;
                     }
                     if self.ai_calc_revision() != job.expected_revision
                         || self.ai_sheet_by_identity(job.sheet_id).is_none()
                     {
-                        let _ = reply.send(Err(
+                        let msg = self.fail_compound_patch_ids(
+                            &state.committed_undo_ids,
                             "填充公式期间工作簿已变更，已取消写入以保护数据。".to_owned(),
-                        ));
+                        );
+                        let _ = reply.send(Err(msg));
                         continue;
                     }
                     match job.rx.try_recv() {
@@ -3338,74 +3729,48 @@ impl SheetApp {
                             self.ai.status_hint = "正在后台准备批量公式…".into();
                             remaining.push(PendingHostOp::FillFormulaPrep {
                                 job,
-                                summary,
+                                op_before_rev,
+                                state,
                                 cancel,
                                 reply,
                             });
                         }
                         Err(TryRecvError::Disconnected) | Ok(None) => {
-                            let _ = reply.send(Err(
+                            let msg = self.fail_compound_patch_ids(
+                                &state.committed_undo_ids,
                                 "批量公式准备中断，当前工作簿未被修改。".to_owned(),
-                            ));
+                            );
+                            let _ = reply.send(Err(msg));
                         }
                         Ok(Some(prepared)) => {
-                            let checkpoint = self.undo.checkpoint();
-                            let before_rev = self.ai_calc_revision();
+                            let op_cp = self.undo.checkpoint();
                             match self.commit_prepared_fill_formula_range(prepared, true, true) {
                                 Err((_, err_json)) => {
                                     let msg = err_json["error"]
                                         .as_str()
                                         .unwrap_or("批量填充公式失败")
                                         .to_owned();
+                                    let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, msg);
                                     let _ = reply.send(Err(msg));
                                 }
                                 Ok((written, touched)) => {
-                                    let undo_ids = self.undo.ids_since(checkpoint);
-                                    self.record_confirmed_ai_undo(&undo_ids);
+                                    state.committed_undo_ids.extend(self.undo.ids_since(op_cp));
                                     self.fast_recalc_cells(&touched);
+                                    let count = written.keys.len();
                                     self.note_ai_written_cells(
-                                        before_rev,
+                                        op_before_rev,
                                         written.sheet_id,
                                         &written.keys,
                                     );
-                                    self.refresh_runtime_read_baselines();
-                                    let count = written.keys.len();
-                                    let mut receipt = PatchCommitReceipt {
-                                        summary,
-                                        mutated_workbook: !undo_ids.is_empty() || count > 0,
-                                        undo_ids,
-                                        collab: CollabDeliveryStatus::LocalCommitted,
-                                        revision_after: WorkbookRevision::from_triple(
-                                            self.ai_calc_revision(),
-                                        ),
-                                        active_sheet: self.wb.sheet(self.sheet_idx).name.clone(),
-                                        stats: PatchCommitStats {
-                                            cells_written: count,
-                                            ..Default::default()
-                                        },
-                                        details: json!({"ok": true, "written": count}),
-                                    };
-                                    match self.with_calculated_ai_view(
-                                        ctx,
-                                        Box::new(move |view| written.result(view.wb)),
-                                    ) {
-                                        AiToolOutput::Ready(_, val) => {
-                                            receipt.details = val;
-                                            let _ = reply.send(Ok(receipt));
-                                        }
-                                        AiToolOutput::Calculating(calc_job) => {
-                                            self.ai.status_hint = "正在核对表格计算结果…".into();
-                                            remaining.push(PendingHostOp::WriteCalcReadback {
-                                                job: calc_job,
-                                                receipt,
-                                                cancel,
-                                                reply,
-                                            });
-                                        }
-                                        AiToolOutput::Reordering { .. } => {
-                                            let _ = reply.send(Ok(receipt));
-                                        }
+                                    state.stats.cells_written =
+                                        state.stats.cells_written.saturating_add(count);
+                                    state.last_details = json!({"ok": true, "written": count});
+                                    state.needs_calc_flush = true;
+                                    if state.single_op {
+                                        state.readback_written = Some(written);
                                     }
+                                    state.next_op_idx += 1;
+                                    self.advance_compound_commit(*state, cancel, reply, ctx);
                                 }
                             }
                         }
@@ -3413,21 +3778,24 @@ impl SheetApp {
                 }
                 PendingHostOp::StyleRangePrep {
                     job,
-                    summary,
+                    mut state,
                     cancel,
                     reply,
                 } => {
                     if let Err(reason) = self.check_ai_attempt(&cancel) {
-                        let _ = reply.send(Err(reason));
+                        let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, reason);
+                        let _ = reply.send(Err(msg));
                         continue;
                     }
                     if self.ai_calc_revision() != job.expected_revision
                         || self.ai_sheet_by_identity(job.sheet_id).is_none()
                         || self.net.is_some() != job.expected_has_net
                     {
-                        let _ = reply.send(Err(
+                        let msg = self.fail_compound_patch_ids(
+                            &state.committed_undo_ids,
                             "设置样式期间工作簿已变更，已取消写入以保护数据。".to_owned(),
-                        ));
+                        );
+                        let _ = reply.send(Err(msg));
                         continue;
                     }
                     match job.rx.try_recv() {
@@ -3435,18 +3803,20 @@ impl SheetApp {
                             self.ai.status_hint = "正在后台准备批量样式…".into();
                             remaining.push(PendingHostOp::StyleRangePrep {
                                 job,
-                                summary,
+                                state,
                                 cancel,
                                 reply,
                             });
                         }
                         Err(TryRecvError::Disconnected) | Ok(None) => {
-                            let _ = reply.send(Err(
+                            let msg = self.fail_compound_patch_ids(
+                                &state.committed_undo_ids,
                                 "批量样式准备中断，当前工作簿未被修改。".to_owned(),
-                            ));
+                            );
+                            let _ = reply.send(Err(msg));
                         }
                         Ok(Some(prepared)) => {
-                            let checkpoint = self.undo.checkpoint();
+                            let op_cp = self.undo.checkpoint();
                             let before_gen = self.doc_gen;
                             let (label, result) = self.commit_prepared_style_range(prepared);
                             if self.doc_gen != before_gen {
@@ -3457,38 +3827,225 @@ impl SheetApp {
                                     .as_str()
                                     .unwrap_or(&label)
                                     .to_owned();
+                                let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, msg);
                                 let _ = reply.send(Err(msg));
                             } else {
-                                let undo_ids = self.undo.ids_since(checkpoint);
-                                self.record_confirmed_ai_undo(&undo_ids);
-                                self.refresh_runtime_read_baselines();
-                                let _ = reply.send(Ok(PatchCommitReceipt {
-                                    summary,
-                                    mutated_workbook: !undo_ids.is_empty(),
-                                    undo_ids,
-                                    collab: CollabDeliveryStatus::LocalCommitted,
-                                    revision_after: WorkbookRevision::from_triple(
-                                        self.ai_calc_revision(),
-                                    ),
-                                    active_sheet: self.wb.sheet(self.sheet_idx).name.clone(),
-                                    stats: PatchCommitStats {
-                                        styles_updated: 1,
-                                        ..Default::default()
-                                    },
-                                    details: result,
-                                }));
+                                state.committed_undo_ids.extend(self.undo.ids_since(op_cp));
+                                state.stats.styles_updated += 1;
+                                state.last_details = result;
+                                state.next_op_idx += 1;
+                                self.advance_compound_commit(*state, cancel, reply, ctx);
                             }
                         }
                     }
                 }
-                PendingHostOp::Reorder { ticket, expected_revision, summary, cancel, reply } => {
+                PendingHostOp::InsertImagesPrep {
+                    job,
+                    has_trailing,
+                    mut state,
+                    cancel,
+                    reply,
+                } => {
+                    if let Err(reason) = self.check_ai_attempt(&cancel) {
+                        let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, reason);
+                        let _ = reply.send(Err(msg));
+                        continue;
+                    }
+                    if self.ai_calc_revision() != job.expected_revision
+                        || self.ai_sheet_by_identity(job.sheet_id).is_none()
+                    {
+                        let msg = self.fail_compound_patch_ids(
+                            &state.committed_undo_ids,
+                            "准备插图期间工作簿已变更，已取消写入以保护数据。".to_owned(),
+                        );
+                        let _ = reply.send(Err(msg));
+                        continue;
+                    }
+                    match job.rx.try_recv() {
+                        Err(TryRecvError::Empty) => {
+                            self.ai.status_hint = "正在后台解码并准备插入图片…".into();
+                            remaining.push(PendingHostOp::InsertImagesPrep {
+                                job,
+                                has_trailing,
+                                state,
+                                cancel,
+                                reply,
+                            });
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            let msg = self.fail_compound_patch_ids(
+                                &state.committed_undo_ids,
+                                "后台插图准备任务中断，当前工作簿未被修改。".to_owned(),
+                            );
+                            let _ = reply.send(Err(msg));
+                        }
+                        Ok(Err(err)) => {
+                            let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, err);
+                            let _ = reply.send(Err(msg));
+                        }
+                        Ok(Ok(staged_patch)) => {
+                            let op_cp = self.undo.checkpoint();
+                            match staged_patch.commit_to_app(self) {
+                                Ok(receipt) => {
+                                    state.committed_undo_ids.extend(self.undo.ids_since(op_cp));
+                                    if self.apply_sandbox_receipt_to_compound_state(
+                                        &mut state,
+                                        receipt,
+                                        has_trailing,
+                                    ) {
+                                        self.finalize_compound_commit(*state, cancel, reply, ctx);
+                                    } else {
+                                        state.next_op_idx += 1;
+                                        self.advance_compound_commit(*state, cancel, reply, ctx);
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, err);
+                                    let _ = reply.send(Err(msg));
+                                }
+                            }
+                        }
+                    }
+                }
+                PendingHostOp::CommitObjectAfterCalc {
+                    mut job,
+                    spec,
+                    has_trailing,
+                    state,
+                    cancel,
+                    reply,
+                } => {
+                    if let Err(reason) = self.check_ai_attempt(&cancel) {
+                        let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, reason);
+                        let _ = reply.send(Err(msg));
+                        continue;
+                    }
+                    match self.poll_ai_calculation(&mut job, ctx) {
+                        CalcPoll::Pending(_) => {
+                            self.ai.status_hint = "正在核对分析数据的公式结果…".into();
+                            remaining.push(PendingHostOp::CommitObjectAfterCalc {
+                                job,
+                                spec,
+                                has_trailing,
+                                state,
+                                cancel,
+                                reply,
+                            });
+                        }
+                        CalcPoll::Failed(err) => {
+                            let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, err);
+                            let _ = reply.send(Err(msg));
+                        }
+                        CalcPoll::Ready(_, _) => {
+                            match workbook_commands::prepare_ai_object(self, &spec, ctx) {
+                                Ok(rx) => {
+                                    self.ai.status_hint =
+                                        "正在后台准备图表或数据透视表对象…".into();
+                                    remaining.push(PendingHostOp::CommitObject {
+                                        job: ObjectPreviewJob {
+                                            rx,
+                                            revision: self.ai_calc_revision(),
+                                        },
+                                        has_trailing,
+                                        state,
+                                        cancel,
+                                        reply,
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, err);
+                                    let _ = reply.send(Err(msg));
+                                }
+                            }
+                        }
+                    }
+                }
+                PendingHostOp::CommitObject {
+                    job,
+                    has_trailing,
+                    mut state,
+                    cancel,
+                    reply,
+                } => {
+                    if let Err(reason) = self.check_ai_attempt(&cancel) {
+                        let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, reason);
+                        let _ = reply.send(Err(msg));
+                        continue;
+                    }
+                    if job.revision != self.ai_calc_revision() {
+                        let msg = self.fail_compound_patch_ids(
+                            &state.committed_undo_ids,
+                            "准备分析对象期间工作簿已变更，已取消写入以保护数据。".to_owned(),
+                        );
+                        let _ = reply.send(Err(msg));
+                        continue;
+                    }
+                    match job.rx.try_recv() {
+                        Err(TryRecvError::Empty) => {
+                            self.ai.status_hint = "正在后台准备图表或数据透视表对象…".into();
+                            remaining.push(PendingHostOp::CommitObject {
+                                job,
+                                has_trailing,
+                                state,
+                                cancel,
+                                reply,
+                            });
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            let msg = self.fail_compound_patch_ids(
+                                &state.committed_undo_ids,
+                                "分析对象准备任务中断".to_owned(),
+                            );
+                            let _ = reply.send(Err(msg));
+                        }
+                        Ok(Err(err)) => {
+                            let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, err);
+                            let _ = reply.send(Err(msg));
+                        }
+                        Ok(Ok(plan)) => {
+                            let op_cp = self.undo.checkpoint();
+                            let (label, res) = plan.apply(self);
+                            if self.handle_object_or_rule_commit_result(
+                                &mut state,
+                                label,
+                                res,
+                                true,
+                                false,
+                                has_trailing,
+                                &reply,
+                            ) {
+                                state.committed_undo_ids.extend(self.undo.ids_since(op_cp));
+                                if state.pending_collab.is_some() {
+                                    self.finalize_compound_commit(*state, cancel, reply, ctx);
+                                } else {
+                                    state.next_op_idx += 1;
+                                    self.advance_compound_commit(*state, cancel, reply, ctx);
+                                }
+                            }
+                        }
+                    }
+                }
+                PendingHostOp::Reorder {
+                    ticket,
+                    expected_revision,
+                    stats,
+                    summary,
+                    cancel,
+                    reply,
+                } => {
                     // The document scheduler settles the exact ticket as it commits.
-                    // A dropped worker must never be mistaken for a later reorder.
+                    // A dropped worker must never be mistaken for a later reorder,
+                    // and must never roll back across intervening manual edits.
                     if Arc::weak_count(&ticket) == 0 {
                         let _ = reply.send(Err("数据操作已中止，请重新核对工作簿。".into()));
                     } else {
                         remaining.push(PendingHostOp::Reorder {
-                            ticket, expected_revision, summary, cancel, reply,
+                            ticket,
+                            expected_revision,
+                            stats,
+                            summary,
+                            cancel,
+                            reply,
                         });
                     }
                 }
@@ -3673,8 +4230,8 @@ impl SheetApp {
                 }
                 PendingHostOp::PreviewReorder {
                     job,
-                    mut base_preview,
                     sheet_name,
+                    mut state,
                     cancel,
                     reply,
                 } => {
@@ -3693,8 +4250,8 @@ impl SheetApp {
                             self.ai.status_hint = "正在生成排序或去重的前后值预览…".into();
                             remaining.push(PendingHostOp::PreviewReorder {
                                 job,
-                                base_preview,
                                 sheet_name,
+                                state,
                                 cancel,
                                 reply,
                             });
@@ -3706,17 +4263,68 @@ impl SheetApp {
                             let _ = reply.send(Err(e));
                         }
                         Ok(Ok(prev)) => {
-                            base_preview
+                            state
                                 .sheet_previews
                                 .push(ai_pending_preview_to_sheet_patch(prev, sheet_name));
-                            let _ = reply.send(Ok(base_preview));
+                            state.next_op_idx += 1;
+                            self.advance_compound_preview(*state, cancel, reply, ctx);
+                        }
+                    }
+                }
+                PendingHostOp::PreviewCalcBeforePatch {
+                    mut job,
+                    patch,
+                    before_rev,
+                    before_undo_cp,
+                    cancel,
+                    reply,
+                } => {
+                    if cancel.is_cancelled() {
+                        let _ = reply.send(Err("已停止生成".to_owned()));
+                        continue;
+                    }
+                    match self.poll_ai_calculation(&mut job, ctx) {
+                        CalcPoll::Pending(_) => {
+                            self.ai.status_hint = "正在核对分析数据的公式结果…".into();
+                            remaining.push(PendingHostOp::PreviewCalcBeforePatch {
+                                job,
+                                patch,
+                                before_rev,
+                                before_undo_cp,
+                                cancel,
+                                reply,
+                            });
+                        }
+                        CalcPoll::Failed(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                        CalcPoll::Ready(_, _) => {
+                            let cur_rev = self.ai_calc_revision();
+                            if cur_rev.0 != before_rev.0
+                                || cur_rev.2 != before_rev.2
+                                || self.undo.checkpoint() != before_undo_cp
+                            {
+                                let _ = reply.send(Err(
+                                    "准备分析期间工作簿已变更，请重新生成预览".to_owned(),
+                                ));
+                                continue;
+                            }
+                            let settled_calc = cur_rev != before_rev;
+                            self.execute_host_preview_patch_after_calc(
+                                patch,
+                                settled_calc,
+                                cancel,
+                                reply,
+                                ctx,
+                            );
                         }
                     }
                 }
                 PendingHostOp::PreviewObjectAfterCalc {
                     mut job,
                     spec,
-                    patch,
+                    op_idx,
+                    mut state,
                     cancel,
                     reply,
                 } => {
@@ -3730,7 +4338,8 @@ impl SheetApp {
                             remaining.push(PendingHostOp::PreviewObjectAfterCalc {
                                 job,
                                 spec,
-                                patch,
+                                op_idx,
+                                state,
                                 cancel,
                                 reply,
                             });
@@ -3739,6 +4348,17 @@ impl SheetApp {
                             let _ = reply.send(Err(e));
                         }
                         CalcPoll::Ready(_, _) => {
+                            let cur_rev = self.ai_calc_revision();
+                            if cur_rev != state.rev_triple {
+                                if op_idx == 0 {
+                                    state.rev_triple = cur_rev;
+                                } else {
+                                    let _ = reply.send(Err(
+                                        "准备分析期间工作簿已变更，请重新生成预览".to_owned(),
+                                    ));
+                                    continue;
+                                }
+                            }
                             match workbook_commands::prepare_ai_object(self, &spec, ctx) {
                                 Ok(rx) => {
                                     self.ai.status_hint =
@@ -3746,9 +4366,10 @@ impl SheetApp {
                                     remaining.push(PendingHostOp::PreviewObject {
                                         job: ObjectPreviewJob {
                                             rx,
-                                            revision: self.ai_calc_revision(),
+                                            revision: state.rev_triple,
                                         },
-                                        patch,
+                                        op_idx,
+                                        state,
                                         cancel,
                                         reply,
                                     });
@@ -3762,7 +4383,8 @@ impl SheetApp {
                 }
                 PendingHostOp::PreviewObject {
                     job,
-                    patch,
+                    op_idx,
+                    mut state,
                     cancel,
                     reply,
                 } => {
@@ -3780,7 +4402,8 @@ impl SheetApp {
                         Err(TryRecvError::Empty) => {
                             remaining.push(PendingHostOp::PreviewObject {
                                 job,
-                                patch,
+                                op_idx,
+                                state,
                                 cancel,
                                 reply,
                             });
@@ -3798,20 +4421,13 @@ impl SheetApp {
                                     .get(prev.sheet_idx)
                                     .map(|s| s.name.clone())
                                     .unwrap_or_default();
-                                self.ai.pending_object = Some(plan);
-                                self.ai.pending_command_revision = Some(job.revision);
-                                let preview = PatchPreview {
-                                    summary: label,
-                                    risk: patch.max_risk_hint(),
-                                    overwritten_non_blank_cells: 0,
-                                    requires_private_parts_consent: false,
-                                    sheet_previews: vec![ai_pending_preview_to_sheet_patch(
-                                        prev, sheet_name,
-                                    )],
-                                    captured_revision: WorkbookRevision::from_triple(job.revision),
-                                    notes: Vec::new(),
-                                };
-                                let _ = reply.send(Ok(preview));
+                                state.prepared_objects.insert(op_idx, plan);
+                                state.summary_parts.push(label);
+                                state
+                                    .sheet_previews
+                                    .push(ai_pending_preview_to_sheet_patch(prev, sheet_name));
+                                state.next_op_idx += 1;
+                                self.advance_compound_preview(*state, cancel, reply, ctx);
                             }
                             Err(err) => {
                                 let _ = reply.send(Err(err));
@@ -3819,31 +4435,157 @@ impl SheetApp {
                         },
                     }
                 }
+                PendingHostOp::DriftCheck {
+                    rx,
+                    revision,
+                    cont,
+                    cancel,
+                } => {
+                    if cancel.is_cancelled() {
+                        match cont {
+                            DriftCheckCont::PreviewPatch { reply, .. } => {
+                                let _ = reply.send(Err("已停止生成".to_owned()));
+                            }
+                            DriftCheckCont::CommitPatch { reply, .. } => {
+                                let _ = reply.send(Err("已停止生成".to_owned()));
+                            }
+                            DriftCheckCont::CommitStagedSandboxPatch { reply, .. } => {
+                                if let Some(cb) = self.ai.runtime_code_backend.as_ref() {
+                                    cb.monty().reject_last_exec();
+                                }
+                                let _ = reply.send(Err("已停止生成".to_owned()));
+                            }
+                        }
+                        continue;
+                    }
+                    if revision != self.ai_calc_revision() {
+                        let msg =
+                            "核对来源一致性期间工作簿已变更，已中止依赖写入，请重新读取后再操作。"
+                                .to_owned();
+                        self.abort_runtime_turn_with_error(msg.clone());
+                        match cont {
+                            DriftCheckCont::PreviewPatch { reply, .. } => {
+                                let _ = reply.send(Err(msg));
+                            }
+                            DriftCheckCont::CommitPatch { reply, .. } => {
+                                let _ = reply.send(Err(msg));
+                            }
+                            DriftCheckCont::CommitStagedSandboxPatch { reply, .. } => {
+                                if let Some(cb) = self.ai.runtime_code_backend.as_ref() {
+                                    cb.monty().reject_last_exec();
+                                }
+                                let _ = reply.send(Err(msg));
+                            }
+                        }
+                        continue;
+                    }
+                    match rx.try_recv() {
+                        Err(TryRecvError::Empty) => {
+                            self.ai.status_hint = "正在后台核对来源数据一致性…".into();
+                            remaining.push(PendingHostOp::DriftCheck {
+                                rx,
+                                revision,
+                                cont,
+                                cancel,
+                            });
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            let msg = "后台来源一致性核对中断，已中止写入，请重新读取后再操作。"
+                                .to_owned();
+                            self.abort_runtime_turn_with_error(msg.clone());
+                            match cont {
+                                DriftCheckCont::PreviewPatch { reply, .. } => {
+                                    let _ = reply.send(Err(msg));
+                                }
+                                DriftCheckCont::CommitPatch { reply, .. } => {
+                                    let _ = reply.send(Err(msg));
+                                }
+                                DriftCheckCont::CommitStagedSandboxPatch { reply, .. } => {
+                                    if let Some(cb) = self.ai.runtime_code_backend.as_ref() {
+                                        cb.monty().reject_last_exec();
+                                    }
+                                    let _ = reply.send(Err(msg));
+                                }
+                            }
+                        }
+                        Ok(Some(drift_err)) => {
+                            if matches!(cont, DriftCheckCont::CommitStagedSandboxPatch { .. })
+                                && let Some(cb) = self.ai.runtime_code_backend.as_ref()
+                            {
+                                cb.monty().reject_last_exec();
+                            }
+                            self.abort_runtime_turn_with_error(drift_err.clone());
+                            match cont {
+                                DriftCheckCont::PreviewPatch { reply, .. } => {
+                                    let _ = reply.send(Err(drift_err));
+                                }
+                                DriftCheckCont::CommitPatch { reply, .. }
+                                | DriftCheckCont::CommitStagedSandboxPatch { reply, .. } => {
+                                    let _ = reply.send(Err(drift_err));
+                                }
+                            }
+                        }
+                        Ok(None) => match cont {
+                            DriftCheckCont::PreviewPatch { patch, reply } => {
+                                self.execute_host_preview_patch_checked(patch, cancel, reply, ctx);
+                            }
+                            DriftCheckCont::CommitPatch { patch, reply } => {
+                                self.execute_host_commit_patch_checked(patch, cancel, reply, ctx);
+                            }
+                            DriftCheckCont::CommitStagedSandboxPatch {
+                                patch,
+                                expected_revision,
+                                reply,
+                            } => {
+                                self.execute_host_commit_staged_sandbox_patch_checked(
+                                    patch,
+                                    expected_revision,
+                                    cancel,
+                                    reply,
+                                );
+                            }
+                        },
+                    }
+                }
             }
         }
+        remaining.extend(self.ai.runtime_pending_host_ops.drain(..));
         self.ai.runtime_pending_host_ops = remaining;
     }
 
     fn extract_read_obs_spec(&self, query: &ReadQuery) -> Option<PendingReadObsSpec> {
         match query {
-            ReadQuery::ProfileColumns { sheet, range, .. } => {
+            ReadQuery::ProfileColumns {
+                sheet,
+                range,
+                exact,
+                header,
+            } => {
                 let si = self.runtime_resolve_sheet_index(sheet.as_deref())?;
                 let rect = checked_ai_range(range)?;
+                let obs_rect = super::profile::sampled_rect(rect, *exact, *header);
                 Some(PendingReadObsSpec::Range(
                     RuntimeReadKind::ProfileColumns,
                     self.wb.sheet(si).identity,
-                    rect,
+                    obs_rect,
                 ))
             }
             ReadQuery::InspectSheet { sheet, range } => {
                 let si = self.runtime_resolve_sheet_index(sheet.as_deref())?;
+                let sh = self.wb.sheet(si);
                 let Some(range) = range.as_deref().filter(|s| !s.trim().is_empty()) else {
-                    return Some(PendingReadObsSpec::UsedBounds(self.wb.sheet(si).identity));
+                    let bounds = sh.used_bounds();
+                    let raw = bounds.unwrap_or((0, 0, 9, 7));
+                    return Some(PendingReadObsSpec::InspectWindow {
+                        sheet_id: sh.identity,
+                        bounds,
+                        rect: clamp_inspect_window(raw),
+                    });
                 };
-                let rect = checked_ai_range(range)?;
+                let rect = clamp_inspect_window(checked_ai_range(range)?);
                 Some(PendingReadObsSpec::Range(
                     RuntimeReadKind::InspectSheet,
-                    self.wb.sheet(si).identity,
+                    sh.identity,
                     rect,
                 ))
             }
@@ -3910,20 +4652,65 @@ impl SheetApp {
         spec: Option<PendingReadObsSpec>,
         val: &JsonValue,
     ) {
+        self.record_host_read_with_hash(cancel, spec, val, None);
+    }
+
+    fn record_host_read_with_hash(
+        &mut self,
+        cancel: &CancelToken,
+        spec: Option<PendingReadObsSpec>,
+        val: &JsonValue,
+        precomputed_hash: Option<(Rect, u64)>,
+    ) {
         if self.check_runtime_read_drift().is_some() {
             cancel.note_source_refresh();
         }
-        self.record_runtime_read_obs(spec, val);
+        self.record_runtime_read_obs_with_hash(spec, val, precomputed_hash);
     }
 
     fn record_runtime_read_obs(&mut self, spec: Option<PendingReadObsSpec>, val: &JsonValue) {
+        self.record_runtime_read_obs_with_hash(spec, val, None);
+    }
+
+    fn record_runtime_read_obs_with_hash(
+        &mut self,
+        spec: Option<PendingReadObsSpec>,
+        val: &JsonValue,
+        precomputed_hash: Option<(Rect, u64)>,
+    ) {
         let Some(spec) = spec else {
             return;
         };
         let read_rev = (self.doc_gen, self.workspace.wb_epoch);
         match spec {
-            PendingReadObsSpec::UsedBounds(id) => {
-                self.record_runtime_python_reads(&[], self.ai_sheet_by_identity(id));
+            PendingReadObsSpec::InspectWindow {
+                sheet_id,
+                bounds,
+                rect,
+            } => {
+                let Some(si) = self.ai_sheet_by_identity(sheet_id) else {
+                    return;
+                };
+                let window = val
+                    .get("range")
+                    .and_then(JsonValue::as_str)
+                    .and_then(checked_ai_range)
+                    .map(clamp_inspect_window)
+                    .unwrap_or(rect);
+                let hash = python_range_hash(&self.wb, si, window);
+                let sheet_key = sheet_hash_key(&self.wb, si);
+                self.ai.runtime_turn_reads.retain(|obs| {
+                    !matches!(obs, RuntimeReadObs::UsedBounds { sheet_id: prior, .. } if *prior == sheet_id)
+                });
+                self.reserve_runtime_observation();
+                self.ai.runtime_turn_reads.push(RuntimeReadObs::UsedBounds {
+                    sheet_id,
+                    bounds,
+                    window,
+                    hash,
+                    read_rev,
+                    sheet_key,
+                });
             }
             PendingReadObsSpec::Query(query) => {
                 self.ai.runtime_turn_reads.retain(|obs| {
@@ -3932,11 +4719,30 @@ impl SheetApp {
                 self.reserve_runtime_observation();
                 self.ai.runtime_turn_reads.push(RuntimeReadObs::Query { query, read_rev });
             }
-            PendingReadObsSpec::Range(kind, sheet_id, rect) => {
+            PendingReadObsSpec::Range(kind, sheet_id, mut rect) => {
                 let Some(si) = self.ai_sheet_by_identity(sheet_id) else {
                     return;
                 };
-                let hash = python_range_hash(&self.wb, si, rect);
+                if kind == RuntimeReadKind::InspectSheet
+                    && let Some(actual_rect) = val
+                        .get("range")
+                        .and_then(JsonValue::as_str)
+                        .and_then(checked_ai_range)
+                {
+                    rect = clamp_inspect_window(actual_rect);
+                }
+                let hash = if let Some((pre_rect, pre_h)) = precomputed_hash {
+                    rect = pre_rect;
+                    Some(pre_h)
+                } else if effective_rect_area(self.wb.sheet(si), rect)
+                    <= LARGE_READ_DRIFT_AREA_THRESHOLD
+                {
+                    Some(python_range_hash(&self.wb, si, rect))
+                } else {
+                    // Avoid synchronous full-sheet hashing on UI thread; fence on sheet_key.
+                    None
+                };
+                let sheet_key = sheet_hash_key(&self.wb, si);
                 if let Some(existing) = self.ai.runtime_turn_reads.iter_mut().find(|o| {
                     matches!(
                         o,
@@ -3951,11 +4757,13 @@ impl SheetApp {
                     if let RuntimeReadObs::Range {
                         hash: h,
                         read_rev: rev,
+                        sheet_key: sk,
                         ..
                     } = existing
                     {
                         *h = hash;
                         *rev = read_rev;
+                        *sk = sheet_key;
                     }
                     return;
                 }
@@ -3966,6 +4774,7 @@ impl SheetApp {
                     rect,
                     hash,
                     read_rev,
+                    sheet_key,
                 });
             }
             PendingReadObsSpec::EvalPreview { sheet_id, formula } => {
@@ -4019,10 +4828,13 @@ impl SheetApp {
             };
             let sheet_id = sh.identity;
             let live_hash = if hash != 0 {
-                hash
+                Some(hash)
+            } else if effective_rect_area(sh, rect) <= LARGE_READ_DRIFT_AREA_THRESHOLD {
+                Some(python_range_hash(&self.wb, si, rect))
             } else {
-                python_range_hash(&self.wb, si, rect)
+                None
             };
+            let sheet_key = sheet_hash_key(&self.wb, si);
             if let Some(existing) = self.ai.runtime_turn_reads.iter_mut().find(|o| {
                 matches!(
                     o,
@@ -4037,11 +4849,13 @@ impl SheetApp {
                 if let RuntimeReadObs::Range {
                     hash: h,
                     read_rev: rev,
+                    sheet_key: sk,
                     ..
                 } = existing
                 {
                     *h = live_hash;
                     *rev = read_rev;
+                    *sk = sheet_key;
                 }
                 continue;
             }
@@ -4052,16 +4866,17 @@ impl SheetApp {
                 rect,
                 hash: live_hash,
                 read_rev,
+                sheet_key,
             });
         }
         if let Some(si) = used_sheet
             && let Some(sh) = self.wb.sheets.get(si)
         {
             let bounds = sh.used_bounds();
-            let hash = bounds
-                .map(|r| python_range_hash(&self.wb, si, r))
-                .unwrap_or(0);
+            let window = clamp_inspect_window(bounds.unwrap_or((0, 0, 9, 7)));
+            let hash = python_range_hash(&self.wb, si, window);
             let sheet_id = sh.identity;
+            let sheet_key = sheet_hash_key(&self.wb, si);
             self.ai.runtime_turn_reads.retain(|obs| {
                 !matches!(obs, RuntimeReadObs::UsedBounds { sheet_id: prior, .. } if *prior == sheet_id)
             });
@@ -4069,22 +4884,43 @@ impl SheetApp {
             self.ai.runtime_turn_reads.push(RuntimeReadObs::UsedBounds {
                 sheet_id,
                 bounds,
+                window,
                 hash,
                 read_rev,
+                sheet_key,
             });
         }
     }
 
-    fn check_runtime_read_drift(&self) -> Option<String> {
+    fn range_drift_message(kind: RuntimeReadKind, sheet_name: &str, rect: Rect) -> String {
+        let target = format!(
+            "{sheet_name}!{}",
+            range_label((rect.0, rect.1), (rect.2, rect.3))
+        );
+        match kind {
+            RuntimeReadKind::ProfileColumns => format!(
+                "此前列统计来源「{target}」已发生变化，已中止依赖写入，请重新统计后再操作。"
+            ),
+            RuntimeReadKind::VerifyWorkbookResult => format!(
+                "此前核对结果对应区域「{target}」已发生变化，已中止依赖写入，请重新核对后再操作。"
+            ),
+            RuntimeReadKind::InspectSheet | RuntimeReadKind::PythonRange => format!(
+                "此前读取的来源区域「{target}」已发生变化，已中止依赖写入，请重新核对后再操作。"
+            ),
+        }
+    }
+
+    fn check_runtime_read_drift_plan(&self) -> Result<Option<Vec<AsyncDriftWork>>, String> {
         let cur_rev = (self.doc_gen, self.workspace.wb_epoch);
         if self.ai.runtime_read_fence.is_some_and(|rev| rev != cur_rev) {
-            return Some("本轮读取范围较多且工作簿已变更，无法核对全部来源，请重新发起任务。".into());
+            return Err("本轮读取范围较多且工作簿已变更，无法核对全部来源，请重新发起任务。".into());
         }
+        let mut async_items: Vec<AsyncDriftWork> = Vec::new();
         for obs in &self.ai.runtime_turn_reads {
             match obs {
                 RuntimeReadObs::Query { read_rev, .. } => {
                     if *read_rev != cur_rev {
-                        return Some("工作簿已变化，请重新执行此前的查询以核对来源后再写入。".into());
+                        return Err("工作簿已变化，请重新执行此前的查询以核对来源后再写入。".into());
                     }
                 }
                 RuntimeReadObs::Range {
@@ -4093,12 +4929,13 @@ impl SheetApp {
                     rect,
                     hash,
                     read_rev,
+                    sheet_key,
                 } => {
                     if cur_rev == *read_rev {
                         continue;
                     }
                     let Some(si) = self.ai_sheet_by_identity(*sheet_id) else {
-                        return Some(match kind {
+                        return Err(match kind {
                             RuntimeReadKind::ProfileColumns => {
                                 "此前列统计来源所在工作表已不存在，已中止依赖写入，请重新统计后再操作。"
                                     .to_owned()
@@ -4113,47 +4950,63 @@ impl SheetApp {
                             }
                         });
                     };
-                    let cur_hash = python_range_hash(&self.wb, si, *rect);
-                    if cur_hash != *hash {
-                        let target = format!(
-                            "{}!{}",
-                            self.wb.sheet(si).name,
-                            range_label((rect.0, rect.1), (rect.2, rect.3))
-                        );
-                        return Some(match kind {
-                            RuntimeReadKind::ProfileColumns => format!(
-                                "此前列统计来源「{target}」已发生变化，已中止依赖写入，请重新统计后再操作。"
-                            ),
-                            RuntimeReadKind::VerifyWorkbookResult => format!(
-                                "此前核对结果对应区域「{target}」已发生变化，已中止依赖写入，请重新核对后再操作。"
-                            ),
-                            RuntimeReadKind::InspectSheet | RuntimeReadKind::PythonRange => format!(
-                                "此前读取的来源区域「{target}」已发生变化，已中止依赖写入，请重新核对后再操作。"
-                            ),
+                    // O(1) short-circuit when this sheet's cells/styles/name/date_system did not change.
+                    if sheet_hash_key(&self.wb, si) == *sheet_key {
+                        continue;
+                    }
+                    let Some(expected_hash) = *hash else {
+                        return Err(Self::range_drift_message(
+                            *kind,
+                            &self.wb.sheet(si).name,
+                            *rect,
+                        ));
+                    };
+                    if effective_rect_area(self.wb.sheet(si), *rect)
+                        > LARGE_READ_DRIFT_AREA_THRESHOLD
+                    {
+                        async_items.push(AsyncDriftWork::Range {
+                            kind: *kind,
+                            sheet_name: self.wb.sheet(si).name.clone(),
+                            rect: *rect,
+                            expected_hash,
+                            sheet: self.wb.sheet(si).search_snapshot(),
+                            styles: self.wb.styles.clone(),
+                            date_1904: self.wb.date_system.is_1904(),
                         });
+                        continue;
+                    }
+                    let cur_hash = python_range_hash(&self.wb, si, *rect);
+                    if cur_hash != expected_hash {
+                        return Err(Self::range_drift_message(
+                            *kind,
+                            &self.wb.sheet(si).name,
+                            *rect,
+                        ));
                     }
                 }
                 RuntimeReadObs::UsedBounds {
                     sheet_id,
                     bounds,
+                    window,
                     hash,
                     read_rev,
+                    sheet_key,
                 } => {
                     if cur_rev == *read_rev {
                         continue;
                     }
                     let Some(si) = self.ai_sheet_by_identity(*sheet_id) else {
-                        return Some(
+                        return Err(
                             "此前读取的工作表已不存在，已中止依赖写入，请重新核对后再操作。"
                                 .to_owned(),
                         );
                     };
+                    if sheet_hash_key(&self.wb, si) == *sheet_key {
+                        continue;
+                    }
                     let cur_bounds = self.wb.sheet(si).used_bounds();
-                    let cur_hash = cur_bounds
-                        .map(|r| python_range_hash(&self.wb, si, r))
-                        .unwrap_or(0);
-                    if cur_bounds != *bounds || cur_hash != *hash {
-                        return Some(format!(
+                    if cur_bounds != *bounds || python_range_hash(&self.wb, si, *window) != *hash {
+                        return Err(format!(
                             "此前读取的工作表「{}」有效区域已发生变化，已中止依赖写入，请重新读取后再操作。",
                             self.wb.sheet(si).name
                         ));
@@ -4170,7 +5023,7 @@ impl SheetApp {
                         continue;
                     }
                     let Some(si) = self.ai_sheet_by_identity(*sheet_id) else {
-                        return Some(
+                        return Err(
                             "此前试算公式所在工作表已不存在，已中止依赖写入，请重新试算后再操作。"
                                 .to_owned(),
                         );
@@ -4180,22 +5033,158 @@ impl SheetApp {
                     {
                         continue;
                     }
-                    let deadline =
-                        std::time::Instant::now() + std::time::Duration::from_millis(500);
-                    let cur_res =
-                        sheetcore::formula::eval_formula_cancelable(&self.wb, si, formula, None, Some(deadline));
-                    let cur_hash = cur_res
-                        .map(|fv| Self::eval_preview_hash(&fv.display()))
-                        .unwrap_or(u64::MAX);
-                    if cur_hash != *result_hash {
-                        return Some(format!(
-                            "此前公式试算「{formula}」的结果已发生变化，已中止依赖写入，请重新试算后再操作。"
-                        ));
-                    }
+                    async_items.push(AsyncDriftWork::EvalPreview {
+                        si,
+                        formula: formula.clone(),
+                        expected_hash: *result_hash,
+                    });
                 }
             }
         }
-        None
+        if async_items.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(async_items))
+        }
+    }
+
+    fn check_runtime_read_drift(&self) -> Option<String> {
+        match self.check_runtime_read_drift_plan() {
+            Ok(None) => None,
+            Err(err) => Some(err),
+            Ok(Some(items)) => {
+                // Synchronous callers (retry / read-refresh fence) must never block the UI thread
+                // with large range hashes or 500ms eval_formula_cancelable; fence conservatively.
+                items.into_iter().next().map(|item| match item {
+                    AsyncDriftWork::Range {
+                        kind,
+                        sheet_name,
+                        rect,
+                        ..
+                    } => Self::range_drift_message(kind, &sheet_name, rect),
+                    AsyncDriftWork::EvalPreview { formula, .. } => format!(
+                        "此前公式试算「{formula}」的结果可能已发生变化，已中止依赖写入，请重新试算后再操作。"
+                    ),
+                })
+            }
+        }
+    }
+
+    fn spawn_async_drift_check(
+        &mut self,
+        items: Vec<AsyncDriftWork>,
+        cont: DriftCheckCont,
+        cancel: CancelToken,
+        ctx: &egui::Context,
+    ) {
+        let needs_eval_snap = items
+            .iter()
+            .any(|item| matches!(item, AsyncDriftWork::EvalPreview { .. }));
+        let eval_snapshot = if needs_eval_snap {
+            let mut snap = sheetcore::sync::calc_snapshot_workbook(&self.wb);
+            let needs_pivots = !self.wb.pivots.is_empty()
+                && items.iter().any(|item| match item {
+                    AsyncDriftWork::EvalPreview { formula, .. } => formula
+                        .as_bytes()
+                        .windows(12)
+                        .any(|w| w.eq_ignore_ascii_case(b"getpivotdata")),
+                    _ => false,
+                });
+            if needs_pivots {
+                snap.pivots = self.wb.pivots.clone();
+            }
+            Some(Arc::new(snap))
+        } else {
+            None
+        };
+        let revision = self.ai_calc_revision();
+        let wake = ctx.clone();
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("ai-drift-check".into())
+            .spawn(move || {
+                let mut err: Option<String> = None;
+                for item in items {
+                    if worker_cancel.is_cancelled() {
+                        break;
+                    }
+                    match item {
+                        AsyncDriftWork::Range {
+                            kind,
+                            sheet_name,
+                            rect,
+                            expected_hash,
+                            sheet,
+                            styles,
+                            date_1904,
+                        } => {
+                            let cur_hash = sheet_range_hash(&sheet, &styles, date_1904, rect);
+                            if cur_hash != expected_hash {
+                                err = Some(Self::range_drift_message(kind, &sheet_name, rect));
+                                break;
+                            }
+                        }
+                        AsyncDriftWork::EvalPreview {
+                            si,
+                            formula,
+                            expected_hash,
+                        } => {
+                            let Some(ref snap) = eval_snapshot else {
+                                continue;
+                            };
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_millis(500);
+                            let cur_res = sheetcore::formula::eval_formula_cancelable(
+                                snap,
+                                si,
+                                &formula,
+                                None,
+                                Some(deadline),
+                            );
+                            let cur_hash = cur_res
+                                .map(|fv| Self::eval_preview_hash(&fv.display()))
+                                .unwrap_or(u64::MAX);
+                            if cur_hash != expected_hash {
+                                err = Some(format!(
+                                    "此前公式试算「{formula}」的结果已发生变化，已中止依赖写入，请重新试算后再操作。"
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(err);
+                wake.request_repaint();
+            });
+        if spawned.is_err() {
+            let msg = "无法启动后台来源一致性核对，已中止写入，请重新读取后再操作。".to_owned();
+            if matches!(cont, DriftCheckCont::CommitStagedSandboxPatch { .. })
+                && let Some(cb) = self.ai.runtime_code_backend.as_ref()
+            {
+                cb.monty().reject_last_exec();
+            }
+            self.abort_runtime_turn_with_error(msg.clone());
+            match cont {
+                DriftCheckCont::PreviewPatch { reply, .. } => {
+                    let _ = reply.send(Err(msg));
+                }
+                DriftCheckCont::CommitPatch { reply, .. }
+                | DriftCheckCont::CommitStagedSandboxPatch { reply, .. } => {
+                    let _ = reply.send(Err(msg));
+                }
+            }
+            return;
+        }
+        self.ai.status_hint = "正在后台核对来源数据一致性…".into();
+        self.ai
+            .runtime_pending_host_ops
+            .push(PendingHostOp::DriftCheck {
+                rx,
+                revision,
+                cont,
+                cancel,
+            });
     }
 
     fn refresh_runtime_read_baselines(&mut self) {
@@ -4210,31 +5199,66 @@ impl SheetApp {
                     kind,
                     sheet_id,
                     rect,
+                    hash,
+                    sheet_key,
                     ..
                 } => {
                     if let Some(si) = self.ai_sheet_by_identity(sheet_id) {
-                        let hash = python_range_hash(&self.wb, si, rect);
+                        let cur_key = sheet_hash_key(&self.wb, si);
+                        let next_hash = if cur_key == sheet_key {
+                            // O(1) reuse when this sheet was not modified by our write.
+                            hash
+                        } else if effective_rect_area(self.wb.sheet(si), rect)
+                            <= LARGE_READ_DRIFT_AREA_THRESHOLD
+                        {
+                            Some(python_range_hash(&self.wb, si, rect))
+                        } else {
+                            // Large modified sheet: fence on new sheet_key without UI scan.
+                            None
+                        };
                         updated.push(RuntimeReadObs::Range {
                             kind,
                             sheet_id,
                             rect,
-                            hash,
+                            hash: next_hash,
                             read_rev: cur_rev,
+                            sheet_key: cur_key,
                         });
                     }
                 }
-                RuntimeReadObs::UsedBounds { sheet_id, .. } => {
+                RuntimeReadObs::UsedBounds {
+                    sheet_id,
+                    bounds,
+                    window,
+                    hash,
+                    sheet_key,
+                    ..
+                } => {
                     if let Some(si) = self.ai_sheet_by_identity(sheet_id) {
-                        let bounds = self.wb.sheet(si).used_bounds();
-                        let hash = bounds
-                            .map(|r| python_range_hash(&self.wb, si, r))
-                            .unwrap_or(0);
-                        updated.push(RuntimeReadObs::UsedBounds {
-                            sheet_id,
-                            bounds,
-                            hash,
-                            read_rev: cur_rev,
-                        });
+                        let cur_key = sheet_hash_key(&self.wb, si);
+                        if cur_key == sheet_key {
+                            updated.push(RuntimeReadObs::UsedBounds {
+                                sheet_id,
+                                bounds,
+                                window,
+                                hash,
+                                read_rev: cur_rev,
+                                sheet_key: cur_key,
+                            });
+                        } else {
+                            let next_bounds = self.wb.sheet(si).used_bounds();
+                            let next_window =
+                                clamp_inspect_window(next_bounds.unwrap_or((0, 0, 9, 7)));
+                            let next_hash = python_range_hash(&self.wb, si, next_window);
+                            updated.push(RuntimeReadObs::UsedBounds {
+                                sheet_id,
+                                bounds: next_bounds,
+                                window: next_window,
+                                hash: next_hash,
+                                read_rev: cur_rev,
+                                sheet_key: cur_key,
+                            });
+                        }
                     }
                 }
                 RuntimeReadObs::EvalPreview {
@@ -4461,11 +5485,33 @@ impl SheetApp {
         reply: mpsc::SyncSender<Result<PatchPreview, String>>,
         ctx: &egui::Context,
     ) {
-        if let Some(drift_err) = self.check_runtime_read_drift() {
-            self.abort_runtime_turn_with_error(drift_err.clone());
-            let _ = reply.send(Err(drift_err));
-            return;
+        match self.check_runtime_read_drift_plan() {
+            Err(drift_err) => {
+                self.abort_runtime_turn_with_error(drift_err.clone());
+                let _ = reply.send(Err(drift_err));
+                return;
+            }
+            Ok(Some(items)) => {
+                self.spawn_async_drift_check(
+                    items,
+                    DriftCheckCont::PreviewPatch { patch, reply },
+                    cancel,
+                    ctx,
+                );
+                return;
+            }
+            Ok(None) => {}
         }
+        self.execute_host_preview_patch_checked(patch, cancel, reply, ctx);
+    }
+
+    fn execute_host_preview_patch_checked(
+        &mut self,
+        patch: WorkbookPatch,
+        cancel: CancelToken,
+        reply: mpsc::SyncSender<Result<PatchPreview, String>>,
+        ctx: &egui::Context,
+    ) {
         if patch.ops.is_empty() {
             let _ = reply.send(Err("补丁操作列表 ops 不能为空".to_owned()));
             return;
@@ -4474,64 +5520,77 @@ impl SheetApp {
             let _ = reply.send(Err(err));
             return;
         }
-        let rev = WorkbookRevision::from_triple(self.ai_calc_revision());
-        let default_sheet = self.runtime_default_sheet_name();
-
-        // Single Chart/Pivot op uses off-thread object preparation for exact live preview.
-        if patch.ops.len() == 1
-            && matches!(patch.ops[0], PatchOp::Chart { .. } | PatchOp::Pivot { .. })
-            && let Some(spec) = patch_op_to_legacy_tool_spec(&patch.ops[0], Some(&default_sheet))
-        {
-            if self.ai_calculated_workbook().is_none()
-                && let AiToolOutput::Calculating(job) = self.with_calculated_ai_view(
-                    ctx,
-                    Box::new(|_| (String::new(), JsonValue::Null)),
-                )
+        self.ai.pending_objects.clear();
+        self.ai.pending_command_revision = None;
+        // If any Chart/Pivot op needs calculation, settle calc BEFORE capturing `rev_triple`
+        // so `captured_revision` and `pending_command_revision` stay strictly consistent even
+        // when `CalcKind::Live` bumps `doc_gen` in auto-calc mode.
+        let needs_calc = patch
+            .ops
+            .iter()
+            .any(|op| matches!(op, PatchOp::Chart { .. } | PatchOp::Pivot { .. }));
+        if needs_calc && self.ai_calculated_workbook().is_none() {
+            let before_rev = self.ai_calc_revision();
+            let before_undo_cp = self.undo.checkpoint();
+            if let AiToolOutput::Calculating(job) =
+                self.with_calculated_ai_view(ctx, Box::new(|_| (String::new(), JsonValue::Null)))
             {
                 self.ai.status_hint = "正在核对分析数据的公式结果…".into();
                 self.ai
                     .runtime_pending_host_ops
-                    .push(PendingHostOp::PreviewObjectAfterCalc {
+                    .push(PendingHostOp::PreviewCalcBeforePatch {
                         job,
-                        spec,
                         patch,
+                        before_rev,
+                        before_undo_cp,
                         cancel,
                         reply,
                     });
                 return;
             }
-            match workbook_commands::prepare_ai_object(self, &spec, ctx) {
-                Ok(rx) => {
-                    self.ai.status_hint = "正在后台生成图表或数据透视表预览…".into();
-                    self.ai
-                        .runtime_pending_host_ops
-                        .push(PendingHostOp::PreviewObject {
-                            job: ObjectPreviewJob {
-                                rx,
-                                revision: self.ai_calc_revision(),
-                            },
-                            patch,
-                            cancel,
-                            reply,
-                        });
-                    return;
-                }
-                Err(err) => {
-                    let _ = reply.send(Err(err));
-                    return;
-                }
-            }
         }
+        self.execute_host_preview_patch_after_calc(patch, false, cancel, reply, ctx);
+    }
 
-        let mut sheet_previews: Vec<SheetPatchPreview> = Vec::new();
-        let mut overwritten_non_blank_cells = 0usize;
-        let mut requires_private_parts_consent = false;
-        let mut risk = patch.max_risk_hint();
-        let mut summary_parts: Vec<String> = Vec::new();
-        let mut notes: Vec<String> = Vec::new();
+    fn execute_host_preview_patch_after_calc(
+        &mut self,
+        patch: WorkbookPatch,
+        settled_pending_calc: bool,
+        cancel: CancelToken,
+        reply: mpsc::SyncSender<Result<PatchPreview, String>>,
+        ctx: &egui::Context,
+    ) {
+        let rev_triple = self.ai_calc_revision();
+        let default_sheet = self.runtime_default_sheet_name();
+        let risk = patch.max_risk_hint();
+        let state = CompoundPreviewState {
+            patch,
+            next_op_idx: 0,
+            rev_triple,
+            default_sheet,
+            sheet_previews: Vec::new(),
+            overwritten_non_blank_cells: 0,
+            requires_private_parts_consent: false,
+            risk,
+            summary_parts: Vec::new(),
+            notes: Vec::new(),
+            settled_pending_calc,
+            prepared_objects: std::collections::HashMap::new(),
+        };
+        self.advance_compound_preview(state, cancel, reply, ctx);
+    }
 
-        for op in &patch.ops {
-            match op {
+    fn advance_compound_preview(
+        &mut self,
+        mut state: CompoundPreviewState,
+        cancel: CancelToken,
+        reply: mpsc::SyncSender<Result<PatchPreview, String>>,
+        ctx: &egui::Context,
+    ) {
+        while state.next_op_idx < state.patch.ops.len() {
+            let op_idx = state.next_op_idx;
+            let op = state.patch.ops[op_idx].clone();
+            match &op {
                 PatchOp::SetCells { sheet, edits } => {
                     let Some(si) = self.runtime_resolve_sheet_index(sheet.as_deref()) else {
                         let _ = reply.send(Err("未找到指定工作表".to_owned()));
@@ -4549,25 +5608,35 @@ impl SheetApp {
                             let _ = reply.send(Err(format!("单元格地址无效：{}", edit.cell)));
                             return;
                         };
-                        bounds = (bounds.0.min(r), bounds.1.min(c), bounds.2.max(r), bounds.3.max(c));
+                        bounds = (
+                            bounds.0.min(r),
+                            bounds.1.min(c),
+                            bounds.2.max(r),
+                            bounds.3.max(c),
+                        );
                         if (edit.value.is_some() || edit.formula.is_some())
                             && sh.get(r, c).is_some_and(|cell| !cell.is_blank())
                         {
                             overwritten.insert((r, c));
                         }
                     }
-                    overwritten_non_blank_cells =
-                        overwritten_non_blank_cells.saturating_add(overwritten.len());
-                    if let Some(spec) = patch_op_to_legacy_tool_spec(op, Some(&sh.name))
+                    state.overwritten_non_blank_cells = state
+                        .overwritten_non_blank_cells
+                        .saturating_add(overwritten.len());
+                    if let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&sh.name))
                         && let Some(prev) = self.build_ai_pending_preview(&spec)
                     {
-                        sheet_previews
+                        state
+                            .sheet_previews
                             .push(ai_pending_preview_to_sheet_patch(prev, sh.name.clone()));
                     }
                     let area = range_label((bounds.0, bounds.1), (bounds.2, bounds.3));
-                    summary_parts.push(format!(
+                    state.summary_parts.push(format!(
                         "写入 · {}!{} 内 {} 项，覆盖已有内容 {} 格",
-                        sh.name, area, edits.len(), overwritten.len()
+                        sh.name,
+                        area,
+                        edits.len(),
+                        overwritten.len()
                     ));
                 }
                 PatchOp::FillFormulaRange {
@@ -4602,15 +5671,16 @@ impl SheetApp {
                             }
                         }
                     }
-                    overwritten_non_blank_cells =
-                        overwritten_non_blank_cells.saturating_add(count);
-                    if let Some(spec) = patch_op_to_legacy_tool_spec(op, Some(&sh.name))
+                    state.overwritten_non_blank_cells =
+                        state.overwritten_non_blank_cells.saturating_add(count);
+                    if let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&sh.name))
                         && let Some(prev) = self.build_ai_pending_preview(&spec)
                     {
-                        sheet_previews
+                        state
+                            .sheet_previews
                             .push(ai_pending_preview_to_sheet_patch(prev, sh.name.clone()));
                     }
-                    summary_parts.push(format!("填充公式 · {}!{range}", sh.name));
+                    state.summary_parts.push(format!("填充公式 · {}!{range}", sh.name));
                 }
                 PatchOp::StyleRange { sheet, range, .. } => {
                     let Some(si) = self.runtime_resolve_sheet_index(sheet.as_deref()) else {
@@ -4622,7 +5692,7 @@ impl SheetApp {
                         return;
                     };
                     let sh_name = self.wb.sheet(si).name.clone();
-                    if let Some(spec) = patch_op_to_legacy_tool_spec(op, Some(&sh_name)) {
+                    if let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&sh_name)) {
                         if let Err((_, err)) = ai_style_modifier(&spec.arguments, rect) {
                             let _ = reply.send(Err(err["error"]
                                 .as_str()
@@ -4631,10 +5701,12 @@ impl SheetApp {
                             return;
                         }
                         if let Some(prev) = self.build_ai_pending_preview(&spec) {
-                            sheet_previews.push(ai_pending_preview_to_sheet_patch(prev, sh_name.clone()));
+                            state
+                                .sheet_previews
+                                .push(ai_pending_preview_to_sheet_patch(prev, sh_name.clone()));
                         }
                     }
-                    summary_parts.push(format!("设置样式 · {sh_name}!{range}"));
+                    state.summary_parts.push(format!("设置样式 · {sh_name}!{range}"));
                 }
                 PatchOp::ManageSheet {
                     action,
@@ -4649,10 +5721,10 @@ impl SheetApp {
                     }
                     match action {
                         SheetOpKind::Create => {
-                            summary_parts.push(format!("新建工作表「{name}」"));
+                            state.summary_parts.push(format!("新建工作表「{name}」"));
                         }
                         SheetOpKind::Rename => {
-                            summary_parts.push(format!(
+                            state.summary_parts.push(format!(
                                 "重命名工作表「{name}」为「{}」",
                                 new_name.as_deref().unwrap_or("")
                             ));
@@ -4666,14 +5738,17 @@ impl SheetApp {
                                 let _ = reply.send(Err("无法切换到已隐藏的工作表".to_owned()));
                                 return;
                             }
-                            summary_parts.push(format!("切换至工作表「{name}」"));
+                            state.summary_parts.push(format!("切换至工作表「{name}」"));
                         }
                     }
-                    if let Some(spec) = patch_op_to_legacy_tool_spec(op, Some(&default_sheet))
+                    if let Some(spec) =
+                        patch_op_to_legacy_tool_spec(&op, Some(&state.default_sheet))
                         && let Some(prev) = self.build_ai_pending_preview(&spec)
                     {
-                        sheet_previews
-                            .push(ai_pending_preview_to_sheet_patch(prev, default_sheet.clone()));
+                        state.sheet_previews.push(ai_pending_preview_to_sheet_patch(
+                            prev,
+                            state.default_sheet.clone(),
+                        ));
                     }
                 }
                 PatchOp::DataOperation {
@@ -4687,7 +5762,8 @@ impl SheetApp {
                         return;
                     };
                     let sh_name = self.wb.sheet(si).name.clone();
-                    let Some(mut spec) = patch_op_to_legacy_tool_spec(op, Some(&sh_name)) else {
+                    let Some(mut spec) = patch_op_to_legacy_tool_spec(&op, Some(&sh_name)) else {
+                        state.next_op_idx += 1;
                         continue;
                     };
                     let Some(rect) = checked_ai_range(range) else {
@@ -4709,34 +5785,26 @@ impl SheetApp {
                         DataOpKind::HighlightDuplicates => "添加重复值条件格式",
                     };
                     let lbl = format!("{op_lbl} · {sh_name}!{range}");
-                    summary_parts.push(lbl.clone());
+                    state.summary_parts.push(lbl.clone());
                     spec.arguments["sheet"] = json!(sh_name);
-                    if patch.ops.len() == 1
-                        && let Some(bg) = self.start_reorder_diff(&spec, &lbl, ctx)
-                    {
-                        let base_preview = PatchPreview {
-                            summary: lbl,
-                            risk,
-                            overwritten_non_blank_cells,
-                            requires_private_parts_consent,
-                            sheet_previews,
-                            captured_revision: rev,
-                            notes,
-                        };
+                    // Offload reorder preview for BOTH single-op AND compound patches.
+                    if let Some(bg) = self.start_reorder_diff(&spec, &lbl, ctx) {
                         self.ai.status_hint = "正在生成排序或去重的前后值预览…".into();
                         self.ai
                             .runtime_pending_host_ops
                             .push(PendingHostOp::PreviewReorder {
                                 job: bg,
-                                base_preview,
                                 sheet_name: sh_name,
+                                state: Box::new(state),
                                 cancel,
                                 reply,
                             });
                         return;
                     }
                     if let Some(prev) = self.build_ai_pending_preview(&spec) {
-                        sheet_previews.push(ai_pending_preview_to_sheet_patch(prev, sh_name));
+                        state
+                            .sheet_previews
+                            .push(ai_pending_preview_to_sheet_patch(prev, sh_name));
                     }
                 }
                 PatchOp::Comments { sheet, ops } => {
@@ -4766,28 +5834,86 @@ impl SheetApp {
                         }
                     }
                     if deleting > 0 {
-                        risk = risk.max(RiskLevel::DestructiveOrExternal);
+                        state.risk = state.risk.max(RiskLevel::DestructiveOrExternal);
                     }
-                    if let Some(spec) = patch_op_to_legacy_tool_spec(op, Some(&sh_name))
+                    if let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&sh_name))
                         && let Some(prev) = self.build_ai_pending_preview(&spec)
                     {
-                        sheet_previews.push(ai_pending_preview_to_sheet_patch(prev, sh_name.clone()));
+                        state
+                            .sheet_previews
+                            .push(ai_pending_preview_to_sheet_patch(prev, sh_name.clone()));
                     }
-                    summary_parts.push(format!("修改批注 · {sh_name}（{} 项）", ops.len()));
+                    state
+                        .summary_parts
+                        .push(format!("修改批注 · {sh_name}（{} 项）", ops.len()));
+                }
+                PatchOp::Chart { .. } | PatchOp::Pivot { .. } => {
+                    // Offload Chart/Pivot preparation off the UI thread for BOTH single-op AND
+                    // compound patches, and cache PreparedObject for commit reuse.
+                    let Some(spec) =
+                        patch_op_to_legacy_tool_spec(&op, Some(&state.default_sheet))
+                    else {
+                        state.next_op_idx += 1;
+                        continue;
+                    };
+                    if self.ai_calculated_workbook().is_none()
+                        && let AiToolOutput::Calculating(job) = self.with_calculated_ai_view(
+                            ctx,
+                            Box::new(|_| (String::new(), JsonValue::Null)),
+                        )
+                    {
+                        self.ai.status_hint = "正在核对分析数据的公式结果…".into();
+                        self.ai
+                            .runtime_pending_host_ops
+                            .push(PendingHostOp::PreviewObjectAfterCalc {
+                                job,
+                                spec,
+                                op_idx,
+                                state: Box::new(state),
+                                cancel,
+                                reply,
+                            });
+                        return;
+                    }
+                    match workbook_commands::prepare_ai_object(self, &spec, ctx) {
+                        Ok(rx) => {
+                            self.ai.status_hint = "正在后台生成图表或数据透视表预览…".into();
+                            self.ai
+                                .runtime_pending_host_ops
+                                .push(PendingHostOp::PreviewObject {
+                                    job: ObjectPreviewJob {
+                                        rx,
+                                        revision: self.ai_calc_revision(),
+                                    },
+                                    op_idx,
+                                    state: Box::new(state),
+                                    cancel,
+                                    reply,
+                                });
+                            return;
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    }
                 }
                 PatchOp::Structure { .. }
                 | PatchOp::Filter { .. }
                 | PatchOp::ConditionalFormat { .. }
-                | PatchOp::Validation { .. }
-                | PatchOp::Chart { .. }
-                | PatchOp::Pivot { .. } => {
+                | PatchOp::Validation { .. } => {
                     if matches!(op, PatchOp::Structure { .. })
                         && self.ai_edit_structure_needs_native_consent()
                     {
-                        requires_private_parts_consent = true;
-                        notes.push("涉及原生 Office 扩展部件，结构调整需确认".to_owned());
+                        state.requires_private_parts_consent = true;
+                        state
+                            .notes
+                            .push("涉及原生 Office 扩展部件，结构调整需确认".to_owned());
                     }
-                    let Some(spec) = patch_op_to_legacy_tool_spec(op, Some(&default_sheet)) else {
+                    let Some(spec) =
+                        patch_op_to_legacy_tool_spec(&op, Some(&state.default_sheet))
+                    else {
+                        state.next_op_idx += 1;
                         continue;
                     };
                     match self.stage_ai_workbook_command(&spec) {
@@ -4797,9 +5923,11 @@ impl SheetApp {
                                 .sheets
                                 .get(prev.sheet_idx)
                                 .map(|s| s.name.clone())
-                                .unwrap_or_else(|| default_sheet.clone());
-                            summary_parts.push(lbl);
-                            sheet_previews.push(ai_pending_preview_to_sheet_patch(prev, sh_name));
+                                .unwrap_or_else(|| state.default_sheet.clone());
+                            state.summary_parts.push(lbl);
+                            state
+                                .sheet_previews
+                                .push(ai_pending_preview_to_sheet_patch(prev, sh_name));
                         }
                         Err(err) => {
                             let _ = reply.send(Err(err));
@@ -4817,7 +5945,7 @@ impl SheetApp {
                         return;
                     };
                     let sh_name = self.wb.sheet(si).name.clone();
-                    summary_parts.push(format!(
+                    state.summary_parts.push(format!(
                         "调整行高/列宽 · {sh_name}（行 {} 处、列 {} 处）",
                         row_heights.len(),
                         col_widths.len()
@@ -4840,7 +5968,7 @@ impl SheetApp {
                             continue;
                         }
                         if sh.get(row, col).is_some_and(|c| !c.is_blank()) {
-                            overwritten_non_blank_cells += 1;
+                            state.overwritten_non_blank_cells += 1;
                         }
                         if cells.len() < 512 {
                             cells.push(PatchDiffEntry {
@@ -4852,36 +5980,62 @@ impl SheetApp {
                         }
                     }
                     if !targets.is_empty() {
-                        sheet_previews.push(SheetPatchPreview {
+                        let mut rects: Vec<Rect> =
+                            targets.iter().map(|&(r, c)| (r, c, r, c)).collect();
+                        if rects.len() > 256 {
+                            let (mut r1, mut c1, mut r2, mut c2) = rects[0];
+                            for &(a, b, c, d) in &rects[1..] {
+                                r1 = r1.min(a);
+                                c1 = c1.min(b);
+                                r2 = r2.max(c);
+                                c2 = c2.max(d);
+                            }
+                            rects = vec![(r1, c1, r2, c2)];
+                        }
+                        state.sheet_previews.push(SheetPatchPreview {
                             sheet_idx: si,
                             sheet_name: sh.name.clone(),
-                            rects: targets.iter().map(|&(r, c)| (r, c, r, c)).collect(),
+                            rects,
                             cells,
                         });
                     }
-                    summary_parts.push(format!(
-                        "插入图片 · {}（{} 张，其中嵌入 {} 格）", sh.name, items.len(), targets.len()
+                    state.summary_parts.push(format!(
+                        "插入图片 · {}（{} 张，其中嵌入 {} 格）",
+                        sh.name,
+                        items.len(),
+                        targets.len()
                     ));
                 }
             }
+            state.next_op_idx += 1;
+        }
+
+        if self.ai_calc_revision() != state.rev_triple {
+            let _ = reply.send(Err("准备分析期间工作簿已变更，请重新生成预览".to_owned()));
+            return;
+        }
+        if !state.prepared_objects.is_empty() {
+            self.ai.pending_objects = state.prepared_objects;
+            self.ai.pending_command_revision = Some(state.rev_triple);
         }
 
         // Show the actual ordered host operations, even when a model supplied
         // a shorter description which omits later writes or other sheets.
-        let summary = if !summary_parts.is_empty() {
-            summary_parts.join("；")
+        let summary = if !state.summary_parts.is_empty() {
+            state.summary_parts.join("；")
         } else {
-            patch.summary
+            state.patch.summary
         };
 
         let _ = reply.send(Ok(PatchPreview {
             summary,
-            risk,
-            overwritten_non_blank_cells,
-            requires_private_parts_consent,
-            sheet_previews,
-            captured_revision: rev,
-            notes,
+            risk: state.risk,
+            overwritten_non_blank_cells: state.overwritten_non_blank_cells,
+            requires_private_parts_consent: state.requires_private_parts_consent,
+            sheet_previews: state.sheet_previews,
+            captured_revision: WorkbookRevision::from_triple(state.rev_triple),
+            settled_pending_calc: state.settled_pending_calc,
+            notes: state.notes,
         }));
     }
 
@@ -5001,94 +6155,249 @@ impl SheetApp {
         Ok((total_cells, writtens))
     }
 
-    fn commit_patch_via_sandbox_bridge(
+    /// Commit `PatchOp::Layout` directly via `MetaEdit` on the live sheet without
+    /// constructing `WorkbookBridge` or calling `ReadOnlyMounts::from_specs`.
+    fn commit_patch_layout_direct(
         &mut self,
-        op: &PatchOp,
+        sheet: Option<&str>,
+        row_heights: &[(u32, f32)],
+        col_widths: &[(u32, f32)],
     ) -> Result<crate::ai_sandbox::host_ops::CommitReceipt, String> {
-        use crate::ai_sandbox::{
-            SandboxHost,
-            protocol::{HostRequest, HostResponse},
-        };
-        let input_mounts = crate::ai_sandbox::mount_specs_from_paths(&self.ai.sandbox_mounts);
-        let target_si = self.python_target_sheet().unwrap_or(self.sheet_idx);
-        let wb_ref = self.ai_calculated_workbook().unwrap_or(&self.wb);
-        let mut bridge =
-            crate::ai_sandbox::host_ops::WorkbookBridge::from_calculated_workbook(
-                wb_ref,
-                &self.wb,
-                target_si,
-                &input_mounts,
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        let mut dispatch = |name: &str,
-                            args: Vec<JsonValue>,
-                            kwargs: std::collections::BTreeMap<String, JsonValue>|
-         -> Result<(), String> {
-            match bridge.handle_call(HostRequest {
-                name: name.to_owned(),
-                args,
-                kwargs,
-            }) {
-                HostResponse::Ok { .. } | HostResponse::RangeData(_) => Ok(()),
-                HostResponse::Err { message, .. } => Err(message),
-            }
-        };
-        match op {
-            PatchOp::Layout {
-                sheet,
-                row_heights,
-                col_widths,
-            } => {
-                let sheet_kw = sheet
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| ("sheet".to_owned(), json!(s)));
-                for &(row, px) in row_heights {
-                    let kwargs = sheet_kw.clone().into_iter().collect();
-                    dispatch(
-                        "wb_set_row_height",
-                        vec![json!(row.saturating_add(1)), json!(px)],
-                        kwargs,
-                    )?;
-                }
-                for &(col, px) in col_widths {
-                    let kwargs = sheet_kw.clone().into_iter().collect();
-                    dispatch(
-                        "wb_set_col_width",
-                        vec![json!(col.saturating_add(1)), json!(px)],
-                        kwargs,
-                    )?;
-                }
-            }
-            PatchOp::InsertImages { sheet, items } => {
-                let arr: Vec<JsonValue> = items
-                    .iter()
-                    .map(|it| {
-                        let fit = match it.fit {
-                            ImageFitMode::Contain => "contain",
-                            ImageFitMode::Embed => "embed",
-                            ImageFitMode::Stretch => "stretch",
-                        };
-                        let mut m = serde_json::Map::new();
-                        m.insert("cell".into(), json!(it.cell));
-                        m.insert("virtual_path".into(), json!(it.virtual_path));
-                        m.insert("fit".into(), json!(fit));
-                        if let Some(dim) = it.max_dim_px {
-                            m.insert("max_dim_px".into(), json!(dim));
-                        }
-                        JsonValue::Object(m)
-                    })
-                    .collect();
-                let mut kwargs = std::collections::BTreeMap::new();
-                if let Some(sh) = sheet.as_deref().filter(|s| !s.trim().is_empty()) {
-                    kwargs.insert("sheet".to_owned(), json!(sh));
-                }
-                dispatch("wb_insert_images", vec![JsonValue::Array(arr)], kwargs)?;
-            }
-            _ => return Err("不支持通过沙箱桥提交该补丁类型".to_owned()),
+        let si = self
+            .runtime_resolve_sheet_index(sheet)
+            .ok_or_else(|| "未找到指定工作表".to_owned())?;
+        let orig_sheet_ids: Vec<u64> = self.wb.sheets.iter().map(|s| s.identity).collect();
+        let staged = crate::ai_sandbox::host_ops::StagedWorkbookPatch::from_layout(
+            orig_sheet_ids,
+            si,
+            row_heights,
+            col_widths,
+        )?;
+        staged.commit_to_app(self)
+    }
+
+    /// Spawn off-UI-thread preparation for `PatchOp::InsertImages` (file I/O, hashing,
+    /// decoding, resampling & re-encoding).
+    fn start_ai_insert_images_prep(
+        &self,
+        sheet: Option<&str>,
+        items: &[crate::ai_runtime::patch::ImageInsertSpec],
+        ctx: &egui::Context,
+    ) -> Result<InsertImagesPrepJob, String> {
+        let si = self
+            .runtime_resolve_sheet_index(sheet)
+            .ok_or_else(|| "未找到指定工作表".to_owned())?;
+        let sheet_id = self.wb.sheet(si).identity;
+        let mut specs = Vec::with_capacity(items.len());
+        for (idx, it) in items.iter().enumerate() {
+            let Some((row, col)) = checked_address(&it.cell) else {
+                return Err(format!("items[{idx}].cell invalid A1 address '{}'", it.cell));
+            };
+            let fit_mode = match it.fit {
+                ImageFitMode::Contain => "contain",
+                ImageFitMode::Embed => "embed",
+                ImageFitMode::Stretch => "stretch",
+            };
+            specs.push(crate::ai_sandbox::host_ops::InsertImagePrepSpec {
+                row,
+                col,
+                virtual_path: it.virtual_path.clone(),
+                fit_mode,
+                max_dim_px: it.max_dim_px,
+            });
         }
-        bridge.into_patch().commit_to_app(self)
+        let orig_sheet_ids: Vec<u64> = self.wb.sheets.iter().map(|s| s.identity).collect();
+        let mount_specs = crate::ai_sandbox::mount_specs_from_paths(&self.ai.sandbox_mounts);
+        let existing_cell_images: std::collections::BTreeMap<String, Arc<Vec<u8>>> = self
+            .wb
+            .cell_images
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(&v.data)))
+            .collect();
+        let existing_picture_count = self.wb.sheet(si).pictures.len();
+        let expected_revision = self.ai_calc_revision();
+        let cancel = crate::ai_sandbox::SandboxCancel::new();
+        let worker_cancel = cancel.clone();
+        let wake = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("ai-insert-images-prep".into())
+            .spawn(move || {
+                let res =
+                    crate::ai_sandbox::host_ops::StagedWorkbookPatch::prepare_insert_images_off_thread(
+                        orig_sheet_ids,
+                        si,
+                        specs,
+                        mount_specs,
+                        existing_cell_images,
+                        existing_picture_count,
+                        Some(worker_cancel),
+                    );
+                let _ = tx.send(res);
+                wake.request_repaint();
+            })
+            .map_err(|e| format!("无法启动后台插图准备线程：{e}"))?;
+        Ok(InsertImagesPrepJob {
+            rx,
+            cancel,
+            expected_revision,
+            sheet_id,
+        })
+    }
+
+    /// Returns `true` if a pending room echo was registered and the compound loop must stop.
+    fn apply_sandbox_receipt_to_compound_state(
+        &mut self,
+        state: &mut CompoundCommitState,
+        receipt: crate::ai_sandbox::host_ops::CommitReceipt,
+        has_trailing: bool,
+    ) -> bool {
+        state.stats.images_inserted = state
+            .stats
+            .images_inserted
+            .saturating_add(receipt.stats.images_inserted);
+        if let Some(tx_id) = receipt.pending_room_tx {
+            let (kind, edit) = if receipt.pending_canvas_objects {
+                let Some(net) = &self.net else {
+                    return false;
+                };
+                (
+                    PendingRoomTxKind::CanvasObjects,
+                    RoomEdit::CanvasObjects {
+                        doc: self.doc_uid,
+                        room: net.outbox_session_id(),
+                        switch_to: receipt.pending_room_sheet,
+                        rejection: None,
+                    },
+                )
+            } else {
+                (
+                    PendingRoomTxKind::Image,
+                    RoomEdit::Image {
+                        switch_to: receipt.pending_room_sheet,
+                    },
+                )
+            };
+            let mut details = json!({
+                "ok": true,
+                "images_inserted": receipt.stats.images_inserted
+            });
+            if has_trailing {
+                details["warning"] = json!(
+                    "插图操作需等待协作主持人确认，后续复合步骤未执行，请确认后再单独提交"
+                );
+            }
+            self.ai.runtime_pending_room_edits.insert(
+                tx_id,
+                StashedRoomEdit::Room {
+                    edit,
+                    summary: state.patch.summary.clone(),
+                    details: details.clone(),
+                    stats: state.stats.clone(),
+                    from_sandbox: false,
+                },
+            );
+            state.pending_collab = Some((tx_id, kind));
+            state.last_details = details;
+            return true;
+        }
+        state.last_details = json!({
+            "ok": true,
+            "images_inserted": receipt.stats.images_inserted,
+            "row_heights_set": receipt.stats.row_heights_set,
+            "col_widths_set": receipt.stats.col_widths_set,
+        });
+        false
+    }
+
+    /// Returns `true` to continue / finalize, or `false` if already replied with error.
+    fn handle_object_or_rule_commit_result(
+        &mut self,
+        state: &mut CompoundCommitState,
+        label: String,
+        res: JsonValue,
+        is_chart_or_pivot: bool,
+        is_rule: bool,
+        has_trailing: bool,
+        reply: &mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
+    ) -> bool {
+        if let Some(tx_id) = res.get("pending_room_tx").and_then(JsonValue::as_u64) {
+            let Some(net) = &self.net else {
+                let msg = self.fail_compound_patch_ids(
+                    &state.committed_undo_ids,
+                    "协作会话已结束，无法确认画布对象操作".to_owned(),
+                );
+                let _ = reply.send(Err(msg));
+                return false;
+            };
+            let mut details = res.clone();
+            if has_trailing {
+                details["warning"] = json!(
+                    "画布对象操作需等待协作主持人确认，后续复合步骤未执行，请确认后再单独提交"
+                );
+            }
+            self.ai.runtime_pending_room_edits.insert(
+                tx_id,
+                StashedRoomEdit::Room {
+                    edit: RoomEdit::CanvasObjects {
+                        doc: self.doc_uid,
+                        room: net.outbox_session_id(),
+                        switch_to: None,
+                        rejection: None,
+                    },
+                    summary: state.patch.summary.clone(),
+                    details: details.clone(),
+                    stats: state.stats.clone(),
+                    from_sandbox: false,
+                },
+            );
+            state.pending_collab = Some((tx_id, PendingRoomTxKind::CanvasObjects));
+            state.last_details = details;
+            return true;
+        }
+        if res["pending_structure"] == true {
+            let Some(receipt) = self.ai.structure_receipt.clone() else {
+                let msg = self.fail_compound_patch_ids(
+                    &state.committed_undo_ids,
+                    "无法核对本次结构操作的协作回执".to_owned(),
+                );
+                let _ = reply.send(Err(msg));
+                return false;
+            };
+            let synth_id = self.ai.runtime_next_synth_room_tx;
+            self.ai.runtime_next_synth_room_tx = synth_id.saturating_add(1);
+            let mut details = res.clone();
+            if has_trailing {
+                details["warning"] = json!(
+                    "行列结构操作需等待协作主持人确认，后续复合步骤未执行，请确认后再单独提交"
+                );
+            }
+            self.ai.runtime_pending_room_edits.insert(
+                synth_id,
+                StashedRoomEdit::Structure {
+                    receipt,
+                    summary: state.patch.summary.clone(),
+                    details: details.clone(),
+                    stats: state.stats.clone(),
+                },
+            );
+            state.pending_collab = Some((synth_id, PendingRoomTxKind::Structure));
+            state.last_details = details;
+            return true;
+        }
+        if res["ok"] != true {
+            let msg = res["error"].as_str().unwrap_or(&label).to_owned();
+            let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, msg);
+            let _ = reply.send(Err(msg));
+            return false;
+        }
+        if is_chart_or_pivot {
+            state.stats.objects_changed += 1;
+        } else if is_rule {
+            state.stats.rules_changed += 1;
+        }
+        state.last_details = res;
+        true
     }
 
     // A recalculation or a provider round can still be cancelled after the
@@ -5113,11 +6422,33 @@ impl SheetApp {
             let _ = reply.send(Err(reason));
             return;
         }
-        if let Some(drift_err) = self.check_runtime_read_drift() {
-            self.abort_runtime_turn_with_error(drift_err.clone());
-            let _ = reply.send(Err(drift_err));
-            return;
+        match self.check_runtime_read_drift_plan() {
+            Err(drift_err) => {
+                self.abort_runtime_turn_with_error(drift_err.clone());
+                let _ = reply.send(Err(drift_err));
+                return;
+            }
+            Ok(Some(items)) => {
+                self.spawn_async_drift_check(
+                    items,
+                    DriftCheckCont::CommitPatch { patch, reply },
+                    cancel,
+                    ctx,
+                );
+                return;
+            }
+            Ok(None) => {}
         }
+        self.execute_host_commit_patch_checked(patch, cancel, reply, ctx);
+    }
+
+    fn execute_host_commit_patch_checked(
+        &mut self,
+        patch: WorkbookPatch,
+        cancel: CancelToken,
+        reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
+        ctx: &egui::Context,
+    ) {
         // A preview is mandatory even on the automatic path. Check and apply
         // within one UI call so edits arriving after approval cannot slip in.
         if patch.expected_revision != Some(WorkbookRevision::from_triple(self.ai_calc_revision()))
@@ -5140,7 +6471,6 @@ impl SheetApp {
 
         let checkpoint = self.undo.checkpoint();
         let before_rev = self.ai_calc_revision();
-        let default_sheet = self.runtime_default_sheet_name();
 
         // Fast & atomic multi-sheet path when all ops are `SetCells`.
         if patch
@@ -5211,189 +6541,174 @@ impl SheetApp {
             return;
         }
 
-        // Single-op async off-UI-thread paths for large FillFormulaRange and StyleRange.
-        if patch.ops.len() == 1 {
-            if let PatchOp::FillFormulaRange { .. } = &patch.ops[0]
-                && let Some(spec) =
-                    patch_op_to_legacy_tool_spec(&patch.ops[0], Some(&default_sheet))
-                && Self::fill_formula_range_needs_async(&spec.arguments)
-            {
-                match self.start_ai_fill_formula_prep(&spec.arguments, ctx) {
-                    Ok((rx, prep_cancel, sheet_id)) => {
-                        self.ai.status_hint = "正在后台准备批量公式…".into();
-                        self.ai
-                            .runtime_pending_host_ops
-                            .push(PendingHostOp::FillFormulaPrep {
-                                job: FillFormulaPrepJob {
-                                    rx,
-                                    cancel: prep_cancel,
-                                    expected_revision: before_rev,
-                                    sheet_id,
-                                },
-                                summary: patch.summary,
-                                cancel,
-                                reply,
-                            });
-                        return;
-                    }
-                    Err((_, err_json)) => {
-                        let msg = err_json["error"]
-                            .as_str()
-                            .unwrap_or("批量公式填充失败")
-                            .to_owned();
-                        let _ = reply.send(Err(msg));
-                        return;
-                    }
-                }
-            }
-            if let PatchOp::StyleRange { .. } = &patch.ops[0]
-                && let Some(spec) =
-                    patch_op_to_legacy_tool_spec(&patch.ops[0], Some(&default_sheet))
-                && Self::style_range_needs_async(&spec.arguments)
-            {
-                match self.start_ai_style_range_prep(&spec.arguments, ctx) {
-                    Ok((rx, prep_cancel, sheet_id, expected_has_net)) => {
-                        self.ai.status_hint = "正在后台准备批量样式…".into();
-                        self.ai
-                            .runtime_pending_host_ops
-                            .push(PendingHostOp::StyleRangePrep {
-                                job: StyleRangePrepJob {
-                                    rx,
-                                    cancel: prep_cancel,
-                                    expected_revision: before_rev,
-                                    sheet_id,
-                                    expected_has_net,
-                                },
-                                summary: patch.summary,
-                                cancel,
-                                reply,
-                            });
-                        return;
-                    }
-                    Err((_, err_json)) => {
-                        let msg = err_json["error"]
-                            .as_str()
-                            .unwrap_or("批量设置样式失败")
-                            .to_owned();
-                        let _ = reply.send(Err(msg));
-                        return;
-                    }
-                }
-            }
-        }
-
-        // General sequential execution for remaining single or compound ops.
-        let mut stats = PatchCommitStats::default();
-        let mut last_details = json!({"ok": true});
-        let mut pending_collab: Option<(u64, PendingRoomTxKind)> = None;
+        // Unified async compound-patch state machine: offloads heavy ops (FillFormulaRange,
+        // StyleRange, InsertImages, Chart/Pivot, DataOperation reorder) off UI thread for BOTH
+        // single-op AND multi-op patches.
         let single_op = patch.ops.len() == 1;
+        let state = CompoundCommitState {
+            patch,
+            next_op_idx: 0,
+            committed_undo_ids: Vec::new(),
+            before_rev,
+            stats: PatchCommitStats::default(),
+            last_details: json!({"ok": true}),
+            pending_collab: None,
+            single_op,
+            needs_calc_flush: false,
+            readback_written: None,
+        };
+        self.advance_compound_commit(state, cancel, reply, ctx);
+    }
 
-        for (op_idx, op) in patch.ops.iter().enumerate() {
-            let has_trailing = op_idx + 1 < patch.ops.len();
+    fn advance_compound_commit(
+        &mut self,
+        mut state: CompoundCommitState,
+        cancel: CancelToken,
+        reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
+        ctx: &egui::Context,
+    ) {
+        while state.next_op_idx < state.patch.ops.len() {
+            let op_idx = state.next_op_idx;
+            let has_trailing = op_idx + 1 < state.patch.ops.len();
             let cur_default = self.runtime_default_sheet_name();
-            match op {
+            let op_before_rev = self.ai_calc_revision();
+            let op_cp = self.undo.checkpoint();
+            let op = state.patch.ops[op_idx].clone();
+            match &op {
                 PatchOp::SetCells { .. } => {
-                    match self.commit_patch_set_cells_atomic(&[op], "AI 写入") {
+                    match self.commit_patch_set_cells_atomic(&[&op], "AI 写入") {
                         Ok((n, writtens)) => {
-                            stats.cells_written = stats.cells_written.saturating_add(n);
+                            state.stats.cells_written = state.stats.cells_written.saturating_add(n);
                             for w in &writtens {
-                                self.note_ai_written_cells(before_rev, w.sheet_id, &w.keys);
+                                self.note_ai_written_cells(op_before_rev, w.sheet_id, &w.keys);
                             }
-                            last_details = json!({"ok": true, "written": n});
+                            state.last_details = json!({"ok": true, "written": n});
                         }
                         Err(e) => {
-                            let msg = self.fail_compound_patch(checkpoint, e);
+                            let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, e);
                             let _ = reply.send(Err(msg));
                             return;
                         }
                     }
                 }
                 PatchOp::FillFormulaRange { .. } => {
-                    let Some(spec) = patch_op_to_legacy_tool_spec(op, Some(&cur_default)) else {
+                    let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&cur_default)) else {
+                        state.next_op_idx += 1;
                         continue;
                     };
+                    if Self::fill_formula_range_needs_async(&spec.arguments) {
+                        match self.start_ai_fill_formula_prep(&spec.arguments, ctx) {
+                            Ok((rx, prep_cancel, sheet_id)) => {
+                                self.ai.status_hint = "正在后台准备批量公式…".into();
+                                self.ai.runtime_pending_host_ops.push(
+                                    PendingHostOp::FillFormulaPrep {
+                                        job: FillFormulaPrepJob {
+                                            rx,
+                                            cancel: prep_cancel,
+                                            expected_revision: op_before_rev,
+                                            sheet_id,
+                                        },
+                                        op_before_rev,
+                                        state: Box::new(state),
+                                        cancel,
+                                        reply,
+                                    },
+                                );
+                                return;
+                            }
+                            Err((_, err_json)) => {
+                                let msg = err_json["error"]
+                                    .as_str()
+                                    .unwrap_or("批量公式填充失败")
+                                    .to_owned();
+                                let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, msg);
+                                let _ = reply.send(Err(msg));
+                                return;
+                            }
+                        }
+                    }
                     match self.tool_fill_formula_range(&spec.arguments, false) {
                         Ok((written, _)) => {
                             let count = written.keys.len();
-                            stats.cells_written = stats.cells_written.saturating_add(count);
-                            self.note_ai_written_cells(before_rev, written.sheet_id, &written.keys);
-                            if single_op {
-                                let undo_ids = self.undo.ids_since(checkpoint);
-                                self.record_confirmed_ai_undo(&undo_ids);
-                                self.refresh_runtime_read_baselines();
-                                let mut receipt = PatchCommitReceipt {
-                                    summary: patch.summary,
-                                    mutated_workbook: !undo_ids.is_empty() || count > 0,
-                                    undo_ids,
-                                    collab: CollabDeliveryStatus::LocalCommitted,
-                                    revision_after: WorkbookRevision::from_triple(
-                                        self.ai_calc_revision(),
-                                    ),
-                                    active_sheet: self.wb.sheet(self.sheet_idx).name.clone(),
-                                    stats,
-                                    details: json!({"ok": true, "written": count}),
-                                };
-                                match self.with_calculated_ai_view(
-                                    ctx,
-                                    Box::new(move |view| written.result(view.wb)),
-                                ) {
-                                    AiToolOutput::Ready(_, val) => {
-                                        receipt.details = val;
-                                        let _ = reply.send(Ok(receipt));
-                                    }
-                                    AiToolOutput::Calculating(calc_job) => {
-                                        self.ai.status_hint = "正在核对表格计算结果…".into();
-                                        self.ai.runtime_pending_host_ops.push(
-                                            PendingHostOp::WriteCalcReadback {
-                                                job: calc_job,
-                                                receipt,
-                                                cancel,
-                                                reply,
-                                            },
-                                        );
-                                    }
-                                    AiToolOutput::Reordering { .. } => {
-                                        let _ = reply.send(Ok(receipt));
-                                    }
-                                }
-                                return;
+                            state.stats.cells_written =
+                                state.stats.cells_written.saturating_add(count);
+                            self.note_ai_written_cells(
+                                op_before_rev,
+                                written.sheet_id,
+                                &written.keys,
+                            );
+                            state.last_details = json!({"ok": true, "written": count});
+                            if state.single_op {
+                                state.readback_written = Some(written);
                             }
-                            last_details = json!({"ok": true, "written": count});
                         }
                         Err((_, err_json)) => {
                             let msg = err_json["error"]
                                 .as_str()
                                 .unwrap_or("填充公式失败")
                                 .to_owned();
-                            let msg = self.fail_compound_patch(checkpoint, msg);
+                            let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, msg);
                             let _ = reply.send(Err(msg));
                             return;
                         }
                     }
                 }
                 PatchOp::StyleRange { .. } => {
-                    let Some(spec) = patch_op_to_legacy_tool_spec(op, Some(&cur_default)) else {
+                    let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&cur_default)) else {
+                        state.next_op_idx += 1;
                         continue;
                     };
+                    if Self::style_range_needs_async(&spec.arguments) {
+                        match self.start_ai_style_range_prep(&spec.arguments, ctx) {
+                            Ok((rx, prep_cancel, sheet_id, expected_has_net)) => {
+                                self.ai.status_hint = "正在后台准备批量样式…".into();
+                                self.ai.runtime_pending_host_ops.push(
+                                    PendingHostOp::StyleRangePrep {
+                                        job: StyleRangePrepJob {
+                                            rx,
+                                            cancel: prep_cancel,
+                                            expected_revision: op_before_rev,
+                                            sheet_id,
+                                            expected_has_net,
+                                        },
+                                        state: Box::new(state),
+                                        cancel,
+                                        reply,
+                                    },
+                                );
+                                return;
+                            }
+                            Err((_, err_json)) => {
+                                let msg = err_json["error"]
+                                    .as_str()
+                                    .unwrap_or("批量设置样式失败")
+                                    .to_owned();
+                                let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, msg);
+                                let _ = reply.send(Err(msg));
+                                return;
+                            }
+                        }
+                    }
                     let (label, res) = self.tool_style_range(&spec.arguments);
                     if res["ok"] != true {
                         let msg = res["error"].as_str().unwrap_or(&label).to_owned();
-                        let msg = self.fail_compound_patch(checkpoint, msg);
+                        let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, msg);
                         let _ = reply.send(Err(msg));
                         return;
                     }
-                    stats.styles_updated += 1;
-                    last_details = res;
+                    state.stats.styles_updated += 1;
+                    state.last_details = res;
                 }
                 PatchOp::ManageSheet { action, .. } => {
-                    let Some(spec) = patch_op_to_legacy_tool_spec(op, Some(&cur_default)) else {
+                    let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&cur_default)) else {
+                        state.next_op_idx += 1;
                         continue;
                     };
                     let (label, res) = self.tool_manage_sheet(&spec.arguments);
                     if let Some(tx_id) = res.get("pending_room_tx").and_then(JsonValue::as_u64) {
                         let Some(net) = &self.net else {
-                            let msg = self.fail_compound_patch(
-                                checkpoint,
+                            let msg = self.fail_compound_patch_ids(
+                                &state.committed_undo_ids,
                                 "协作会话已结束，无法确认工作表操作".to_owned(),
                             );
                             let _ = reply.send(Err(msg));
@@ -5417,42 +6732,44 @@ impl SheetApp {
                                     switch_to,
                                     rejection: None,
                                 },
-                                summary: patch.summary.clone(),
+                                summary: state.patch.summary.clone(),
                                 details: details.clone(),
-                                stats: stats.clone(),
+                                stats: state.stats.clone(),
                                 from_sandbox: false,
                             },
                         );
-                        pending_collab = Some((tx_id, PendingRoomTxKind::SheetTab));
-                        last_details = details;
+                        state.pending_collab = Some((tx_id, PendingRoomTxKind::SheetTab));
+                        state.last_details = details;
                         break;
                     }
                     if res["ok"] != true {
                         let msg = res["error"].as_str().unwrap_or(&label).to_owned();
-                        let msg = self.fail_compound_patch(checkpoint, msg);
+                        let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, msg);
                         let _ = reply.send(Err(msg));
                         return;
                     }
                     match action {
                         SheetOpKind::Create => {
-                            stats.sheets_created += 1;
+                            state.stats.sheets_created += 1;
                             self.ai.runtime_turn_view = Some(self.ai_view_now());
                         }
-                        SheetOpKind::Rename => stats.sheets_renamed += 1,
+                        SheetOpKind::Rename => state.stats.sheets_renamed += 1,
                         SheetOpKind::Switch => {
                             self.ai.runtime_turn_view = Some(self.ai_view_now());
                         }
                     }
-                    last_details = res;
+                    state.last_details = res;
                 }
                 PatchOp::DataOperation { .. } => {
-                    let Some(spec) = patch_op_to_legacy_tool_spec(op, Some(&cur_default)) else {
+                    let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&cur_default)) else {
+                        state.next_op_idx += 1;
                         continue;
                     };
                     match self.tool_data_operation(&spec.arguments) {
                         AiToolOutput::Ready(label, res) => {
-                            if let Some(id) = res.get("pending_room_tx").and_then(JsonValue::as_u64) {
-                                let _ = reply.send(self.stash_ai_reorder(id, patch.summary));
+                            if let Some(id) = res.get("pending_room_tx").and_then(JsonValue::as_u64)
+                            {
+                                let _ = reply.send(self.stash_ai_reorder(id, state.patch.summary));
                                 return;
                             }
                             if res["ok"] != true {
@@ -5461,39 +6778,45 @@ impl SheetApp {
                                     .or_else(|| res["status"].as_str())
                                     .unwrap_or(&label)
                                     .to_owned();
-                                let msg = self.fail_compound_patch(checkpoint, msg);
+                                let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, msg);
                                 let _ = reply.send(Err(msg));
                                 return;
                             }
-                            last_details = res;
+                            state.last_details = res;
                         }
                         AiToolOutput::Reordering { op_desc, range_lbl } => {
                             let Some(pending) = self.tasks.reorder.as_mut() else {
-                                let _ = reply.send(Err("数据操作未启动，请重新核对工作簿。".into()));
+                                let msg = self.fail_compound_patch_ids(
+                                    &state.committed_undo_ids,
+                                    "数据操作未启动，请重新核对工作簿。".into(),
+                                );
+                                let _ = reply.send(Err(msg));
                                 return;
                             };
                             let ticket = pending.bind_ai_reorder();
                             self.ai.status_hint = format!("正在执行{op_desc}…");
                             self.ai.runtime_pending_host_ops.push(PendingHostOp::Reorder {
                                 ticket,
-                                expected_revision: before_rev,
-                                summary: format!("{} ({range_lbl})", patch.summary),
+                                expected_revision: op_before_rev,
+                                stats: state.stats,
+                                summary: format!("{} ({range_lbl})", state.patch.summary),
                                 cancel,
                                 reply,
                             });
                             return;
                         }
                         AiToolOutput::Calculating(calc_job) => {
+                            state.committed_undo_ids.extend(self.undo.ids_since(op_cp));
                             let receipt = PatchCommitReceipt {
-                                summary: patch.summary,
+                                summary: state.patch.summary,
                                 mutated_workbook: true,
-                                undo_ids: self.undo.ids_since(checkpoint),
+                                undo_ids: state.committed_undo_ids,
                                 collab: CollabDeliveryStatus::LocalCommitted,
                                 revision_after: WorkbookRevision::from_triple(
                                     self.ai_calc_revision(),
                                 ),
                                 active_sheet: self.wb.sheet(self.sheet_idx).name.clone(),
-                                stats,
+                                stats: state.stats,
                                 details: json!({"ok": true}),
                             };
                             self.record_confirmed_ai_undo(&receipt.undo_ids);
@@ -5511,221 +6834,259 @@ impl SheetApp {
                     }
                 }
                 PatchOp::Comments { ops: comment_ops, .. } => {
-                    let Some(spec) = patch_op_to_legacy_tool_spec(op, Some(&cur_default)) else {
+                    let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&cur_default)) else {
+                        state.next_op_idx += 1;
                         continue;
                     };
                     let (label, res) = self.tool_manage_comments(&spec.arguments);
                     if res["ok"] != true {
                         let msg = res["error"].as_str().unwrap_or(&label).to_owned();
-                        let msg = self.fail_compound_patch(checkpoint, msg);
+                        let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, msg);
                         let _ = reply.send(Err(msg));
                         return;
                     }
-                    stats.comments_changed = stats.comments_changed.saturating_add(comment_ops.len());
-                    last_details = res;
+                    state.stats.comments_changed = state
+                        .stats
+                        .comments_changed
+                        .saturating_add(comment_ops.len());
+                    state.last_details = res;
+                }
+                PatchOp::Chart { .. } | PatchOp::Pivot { .. } => {
+                    let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&cur_default)) else {
+                        state.next_op_idx += 1;
+                        continue;
+                    };
+                    if self.ai.pending_command_revision == Some(self.ai_calc_revision())
+                        && let Some(plan) = self.ai.pending_objects.remove(&op_idx)
+                    {
+                        if self.ai.pending_objects.is_empty() {
+                            self.ai.pending_command_revision = None;
+                        }
+                        let (label, res) = plan.apply(self);
+                        if !self.handle_object_or_rule_commit_result(
+                            &mut state,
+                            label,
+                            res,
+                            true,
+                            false,
+                            has_trailing,
+                            &reply,
+                        ) {
+                            return;
+                        }
+                        if state.pending_collab.is_some() {
+                            break;
+                        }
+                    } else {
+                        self.ai.pending_objects.clear();
+                        self.ai.pending_command_revision = None;
+                        // Prepare off-UI-thread when no matching cached preview object exists.
+                        if self.ai_calculated_workbook().is_none()
+                            && let AiToolOutput::Calculating(job) = self.with_calculated_ai_view(
+                                ctx,
+                                Box::new(|_| (String::new(), JsonValue::Null)),
+                            )
+                        {
+                            self.ai.status_hint = "正在核对分析数据的公式结果…".into();
+                            self.ai.runtime_pending_host_ops.push(
+                                PendingHostOp::CommitObjectAfterCalc {
+                                    job,
+                                    spec,
+                                    has_trailing,
+                                    state: Box::new(state),
+                                    cancel,
+                                    reply,
+                                },
+                            );
+                            return;
+                        }
+                        match workbook_commands::prepare_ai_object(self, &spec, ctx) {
+                            Ok(rx) => {
+                                self.ai.status_hint = "正在后台准备图表或数据透视表对象…".into();
+                                self.ai.runtime_pending_host_ops.push(
+                                    PendingHostOp::CommitObject {
+                                        job: ObjectPreviewJob {
+                                            rx,
+                                            revision: self.ai_calc_revision(),
+                                        },
+                                        has_trailing,
+                                        state: Box::new(state),
+                                        cancel,
+                                        reply,
+                                    },
+                                );
+                                return;
+                            }
+                            Err(err) => {
+                                let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, err);
+                                let _ = reply.send(Err(msg));
+                                return;
+                            }
+                        }
+                    }
                 }
                 PatchOp::Structure { .. }
                 | PatchOp::Filter { .. }
                 | PatchOp::ConditionalFormat { .. }
-                | PatchOp::Validation { .. }
-                | PatchOp::Chart { .. }
-                | PatchOp::Pivot { .. } => {
-                    let Some(spec) = patch_op_to_legacy_tool_spec(op, Some(&cur_default)) else {
+                | PatchOp::Validation { .. } => {
+                    let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&cur_default)) else {
+                        state.next_op_idx += 1;
                         continue;
                     };
                     if matches!(op, PatchOp::Structure { .. }) {
                         self.approve_ai_native_structure(&spec);
                     }
-                    let (label, res) = if single_op
-                        && matches!(op, PatchOp::Chart { .. } | PatchOp::Pivot { .. })
-                        && self.ai.pending_command_revision == Some(self.ai_calc_revision())
-                        && let Some(plan) = self.ai.pending_object.take()
-                    {
-                        self.ai.pending_command_revision = None;
-                        plan.apply(self)
-                    } else {
-                        self.ai.pending_object = None;
-                        self.ai.pending_command_revision = None;
-                        self.ai_workbook_command(&spec.name, &spec.arguments)
-                    };
-                    if let Some(tx_id) = res.get("pending_room_tx").and_then(JsonValue::as_u64) {
-                        let Some(net) = &self.net else {
-                            let msg = self.fail_compound_patch(
-                                checkpoint,
-                                "协作会话已结束，无法确认画布对象操作".to_owned(),
-                            );
-                            let _ = reply.send(Err(msg));
-                            return;
-                        };
-                        let mut details = res.clone();
-                        if has_trailing {
-                            details["warning"] = json!(
-                                "画布对象操作需等待协作主持人确认，后续复合步骤未执行，请确认后再单独提交"
-                            );
-                        }
-                        self.ai.runtime_pending_room_edits.insert(
-                            tx_id,
-                            StashedRoomEdit::Room {
-                                edit: RoomEdit::CanvasObjects {
-                                    doc: self.doc_uid,
-                                    room: net.outbox_session_id(),
-                                    switch_to: None,
-                                    rejection: None,
-                                },
-                                summary: patch.summary.clone(),
-                                details: details.clone(),
-                                stats: stats.clone(),
-                                from_sandbox: false,
-                            },
-                        );
-                        pending_collab = Some((tx_id, PendingRoomTxKind::CanvasObjects));
-                        last_details = details;
-                        break;
-                    }
-                    if res["pending_structure"] == true {
-                        let Some(receipt) = self.ai.structure_receipt.clone() else {
-                            let msg = self.fail_compound_patch(
-                                checkpoint,
-                                "无法核对本次结构操作的协作回执".to_owned(),
-                            );
-                            let _ = reply.send(Err(msg));
-                            return;
-                        };
-                        let synth_id = self.ai.runtime_next_synth_room_tx;
-                        self.ai.runtime_next_synth_room_tx = synth_id.saturating_add(1);
-                        let mut details = res.clone();
-                        if has_trailing {
-                            details["warning"] = json!(
-                                "行列结构操作需等待协作主持人确认，后续复合步骤未执行，请确认后再单独提交"
-                            );
-                        }
-                        self.ai.runtime_pending_room_edits.insert(
-                            synth_id,
-                            StashedRoomEdit::Structure {
-                                receipt,
-                                summary: patch.summary.clone(),
-                                details: details.clone(),
-                                stats: stats.clone(),
-                            },
-                        );
-                        pending_collab = Some((synth_id, PendingRoomTxKind::Structure));
-                        last_details = details;
-                        break;
-                    }
-                    if res["ok"] != true {
-                        let msg = res["error"].as_str().unwrap_or(&label).to_owned();
-                        let msg = self.fail_compound_patch(checkpoint, msg);
-                        let _ = reply.send(Err(msg));
-                        return;
-                    }
-                    if matches!(op, PatchOp::Chart { .. } | PatchOp::Pivot { .. }) {
-                        stats.objects_changed += 1;
-                    } else if matches!(
+                    let (label, res) = self.ai_workbook_command(&spec.name, &spec.arguments);
+                    let is_rule = matches!(
                         op,
                         PatchOp::Filter { .. }
                             | PatchOp::ConditionalFormat { .. }
                             | PatchOp::Validation { .. }
+                    );
+                    if !self.handle_object_or_rule_commit_result(
+                        &mut state,
+                        label,
+                        res,
+                        false,
+                        is_rule,
+                        has_trailing,
+                        &reply,
                     ) {
-                        stats.rules_changed += 1;
+                        return;
                     }
-                    last_details = res;
+                    if state.pending_collab.is_some() {
+                        break;
+                    }
                 }
-                PatchOp::Layout { .. } | PatchOp::InsertImages { .. } => {
-                    match self.commit_patch_via_sandbox_bridge(op) {
+                PatchOp::Layout {
+                    sheet,
+                    row_heights,
+                    col_widths,
+                } => {
+                    match self.commit_patch_layout_direct(sheet.as_deref(), row_heights, col_widths)
+                    {
                         Ok(receipt) => {
-                            stats.images_inserted = stats
-                                .images_inserted
-                                .saturating_add(receipt.stats.images_inserted);
-                            if let Some(tx_id) = receipt.pending_room_tx {
-                                let (kind, edit) = if receipt.pending_canvas_objects {
-                                    let Some(net) = &self.net else {
-                                        let msg = self.fail_compound_patch(
-                                            checkpoint,
-                                            "协作会话已结束，无法确认图片操作".to_owned(),
-                                        );
-                                        let _ = reply.send(Err(msg));
-                                        return;
-                                    };
-                                    (
-                                        PendingRoomTxKind::CanvasObjects,
-                                        RoomEdit::CanvasObjects {
-                                            doc: self.doc_uid,
-                                            room: net.outbox_session_id(),
-                                            switch_to: receipt.pending_room_sheet,
-                                            rejection: None,
-                                        },
-                                    )
-                                } else {
-                                    (
-                                        PendingRoomTxKind::Image,
-                                        RoomEdit::Image {
-                                            switch_to: receipt.pending_room_sheet,
-                                        },
-                                    )
-                                };
-                                let mut details = json!({
-                                    "ok": true,
-                                    "images_inserted": receipt.stats.images_inserted
-                                });
-                                if has_trailing {
-                                    details["warning"] = json!(
-                                        "插图操作需等待协作主持人确认，后续复合步骤未执行，请确认后再单独提交"
-                                    );
-                                }
-                                self.ai.runtime_pending_room_edits.insert(
-                                    tx_id,
-                                    StashedRoomEdit::Room {
-                                        edit,
-                                        summary: patch.summary.clone(),
-                                        details: details.clone(),
-                                        stats: stats.clone(),
-                                        from_sandbox: false,
-                                    },
-                                );
-                                pending_collab = Some((tx_id, kind));
-                                last_details = details;
+                            if self.apply_sandbox_receipt_to_compound_state(
+                                &mut state,
+                                receipt,
+                                has_trailing,
+                            ) {
                                 break;
                             }
-                            last_details = json!({
-                                "ok": true,
-                                "images_inserted": receipt.stats.images_inserted,
-                                "row_heights_set": receipt.stats.row_heights_set,
-                                "col_widths_set": receipt.stats.col_widths_set,
-                            });
                         }
                         Err(err) => {
-                            let msg = self.fail_compound_patch(checkpoint, err);
+                            let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, err);
+                            let _ = reply.send(Err(msg));
+                            return;
+                        }
+                    }
+                }
+                PatchOp::InsertImages { sheet, items } => {
+                    match self.start_ai_insert_images_prep(sheet.as_deref(), items, ctx) {
+                        Ok(job) => {
+                            self.ai.status_hint = "正在后台解码并准备插入图片…".into();
+                            self.ai.runtime_pending_host_ops.push(
+                                PendingHostOp::InsertImagesPrep {
+                                    job,
+                                    has_trailing,
+                                    state: Box::new(state),
+                                    cancel,
+                                    reply,
+                                },
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            let msg = self.fail_compound_patch_ids(&state.committed_undo_ids, err);
                             let _ = reply.send(Err(msg));
                             return;
                         }
                     }
                 }
             }
+            state.committed_undo_ids.extend(self.undo.ids_since(op_cp));
+            state.next_op_idx += 1;
         }
 
-        let undo_ids = self.undo.ids_since(checkpoint);
-        let collab = match pending_collab {
+        self.finalize_compound_commit(state, cancel, reply, ctx);
+    }
+
+    fn finalize_compound_commit(
+        &mut self,
+        state: CompoundCommitState,
+        cancel: CancelToken,
+        reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
+        ctx: &egui::Context,
+    ) {
+        self.ai.pending_objects.clear();
+        self.ai.pending_command_revision = None;
+        let undo_ids = state.committed_undo_ids;
+        let collab = match state.pending_collab {
             Some((room_tx_id, kind)) => CollabDeliveryStatus::PendingRoomEcho { room_tx_id, kind },
             None => CollabDeliveryStatus::LocalCommitted,
         };
-        let mutated_workbook = pending_collab.is_none()
-            && (!undo_ids.is_empty() || self.ai_calc_revision() != before_rev);
+        let mutated_workbook = state.pending_collab.is_none()
+            && (!undo_ids.is_empty()
+                || state.stats.cells_written > 0
+                || self.ai_calc_revision() != state.before_rev);
         if mutated_workbook {
             self.record_confirmed_ai_undo(&undo_ids);
-            self.ai.calc_base = None;
+            if state.readback_written.is_none() {
+                self.ai.calc_base = None;
+            }
             self.ai.runtime_python_snapshot = None;
             self.refresh_runtime_read_baselines();
         }
-        let _ = reply.send(Ok(PatchCommitReceipt {
-            summary: patch.summary,
+        let mut receipt = PatchCommitReceipt {
+            summary: state.patch.summary,
             mutated_workbook,
             undo_ids,
             collab,
             revision_after: WorkbookRevision::from_triple(self.ai_calc_revision()),
             active_sheet: self.wb.sheet(self.sheet_idx).name.clone(),
-            stats,
-            details: last_details,
-        }));
+            stats: state.stats,
+            details: state.last_details,
+        };
+        if let Some(written) = state.readback_written {
+            match self.with_calculated_ai_view(ctx, Box::new(move |view| written.result(view.wb))) {
+                AiToolOutput::Ready(_, val) => {
+                    receipt.details = val;
+                    let _ = reply.send(Ok(receipt));
+                }
+                AiToolOutput::Calculating(calc_job) => {
+                    self.ai.status_hint = "正在核对表格计算结果…".into();
+                    self.ai
+                        .runtime_pending_host_ops
+                        .push(PendingHostOp::WriteCalcReadback {
+                            job: calc_job,
+                            receipt,
+                            cancel,
+                            reply,
+                        });
+                }
+                AiToolOutput::Reordering { .. } => {
+                    let _ = reply.send(Ok(receipt));
+                }
+            }
+            return;
+        }
+        if state.needs_calc_flush && state.pending_collab.is_none() {
+            if let AiToolOutput::Calculating(calc_job) =
+                self.with_calculated_ai_view(ctx, Box::new(|_| (String::new(), JsonValue::Null)))
+            {
+                self.ai.status_hint = "正在核对表格计算结果…".into();
+                self.ai
+                    .runtime_pending_host_ops
+                    .push(PendingHostOp::WriteCalcReadback {
+                        job: calc_job,
+                        receipt,
+                        cancel,
+                        reply,
+                    });
+                return;
+            }
+        }
+        let _ = reply.send(Ok(receipt));
     }
 
     pub(crate) fn check_ai_reorder(&self, ticket: &Arc<()>) -> Result<(), String> {
@@ -5757,13 +7118,20 @@ impl SheetApp {
         let Some(idx) = self.ai.runtime_pending_host_ops.iter().position(|op| {
             matches!(op, PendingHostOp::Reorder { ticket: active, .. } if Arc::ptr_eq(active, ticket))
         }) else { return };
-        let PendingHostOp::Reorder { summary, reply, .. } =
-            self.ai.runtime_pending_host_ops.remove(idx) else { unreachable!() };
+        let PendingHostOp::Reorder {
+            stats,
+            summary,
+            reply,
+            ..
+        } = self.ai.runtime_pending_host_ops.remove(idx)
+        else {
+            unreachable!()
+        };
         let result = match outcome {
             ReorderResult::Rejected => Err(self.status.clone()),
             ReorderResult::Queued(id) => self.stash_ai_reorder(id, summary),
             ReorderResult::Applied | ReorderResult::Unchanged => {
-                let changed = matches!(outcome, ReorderResult::Applied);
+                let changed = matches!(outcome, ReorderResult::Applied) || !undo_ids.is_empty();
                 if changed {
                     self.record_confirmed_ai_undo(&undo_ids);
                     self.ai.calc_base = None;
@@ -5777,7 +7145,7 @@ impl SheetApp {
                     collab: CollabDeliveryStatus::LocalCommitted,
                     revision_after: WorkbookRevision::from_triple(self.ai_calc_revision()),
                     active_sheet: self.wb.sheet(self.sheet_idx).name.clone(),
-                    stats: PatchCommitStats::default(),
+                    stats,
                     details: json!({"ok": true, "status": self.status}),
                 })
             }
@@ -5878,11 +7246,13 @@ impl SheetApp {
         Ok(())
     }
 
-    fn fail_compound_patch(&mut self, checkpoint: u64, err: String) -> String {
-        let mut remaining = self.undo.ids_since(checkpoint);
-        if remaining.is_empty() {
+    fn fail_compound_patch_ids(&mut self, committed_ids: &[u64], err: String) -> String {
+        if committed_ids.is_empty() {
             return err;
         }
+        let mut remaining = committed_ids.to_vec();
+        // `prepare_group_undo` only succeeds when `remaining` are contiguous at the top of
+        // the undo stack, so intervening manual user edits are NEVER rolled back.
         if self.net.is_none() && self.undo.prepare_group_undo(&remaining) {
             while let Some(id) = remaining.last().copied() {
                 if self.undo.next_undo_id() != Some(id) || !self.apply_undo(false) {
@@ -5940,6 +7310,7 @@ impl SheetApp {
         expected_revision: Option<WorkbookRevision>,
         cancel: CancelToken,
         reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
+        ctx: &egui::Context,
     ) {
         if let Err(reason) = self.check_ai_attempt(&cancel) {
             if let Some(cb) = self.ai.runtime_code_backend.as_ref()
@@ -5950,20 +7321,51 @@ impl SheetApp {
             let _ = reply.send(Err(reason));
             return;
         }
+        match self.check_runtime_read_drift_plan() {
+            Err(drift_err) => {
+                if let Some(cb) = self.ai.runtime_code_backend.as_ref() {
+                    cb.monty().reject_last_exec();
+                }
+                self.abort_runtime_turn_with_error(drift_err.clone());
+                let _ = reply.send(Err(drift_err));
+                return;
+            }
+            Ok(Some(items)) => {
+                self.spawn_async_drift_check(
+                    items,
+                    DriftCheckCont::CommitStagedSandboxPatch {
+                        patch: patch_box,
+                        expected_revision,
+                        reply,
+                    },
+                    cancel,
+                    ctx,
+                );
+                return;
+            }
+            Ok(None) => {}
+        }
+        self.execute_host_commit_staged_sandbox_patch_checked(
+            patch_box,
+            expected_revision,
+            cancel,
+            reply,
+        );
+    }
+
+    fn execute_host_commit_staged_sandbox_patch_checked(
+        &mut self,
+        patch_box: StagedSandboxPatchBox,
+        expected_revision: Option<WorkbookRevision>,
+        cancel: CancelToken,
+        reply: mpsc::SyncSender<Result<PatchCommitReceipt, String>>,
+    ) {
         let Ok(staged) =
             patch_box.downcast::<crate::ai_sandbox::host_ops::StagedWorkbookPatch>()
         else {
             let _ = reply.send(Err("暂存沙箱补丁载荷类型不匹配".to_owned()));
             return;
         };
-        if let Some(drift_err) = self.check_runtime_read_drift() {
-            if let Some(cb) = self.ai.runtime_code_backend.as_ref() {
-                cb.monty().reject_last_exec();
-            }
-            self.abort_runtime_turn_with_error(drift_err.clone());
-            let _ = reply.send(Err(drift_err));
-            return;
-        }
         if cancel.needs_new_response() {
             if let Some(cb) = self.ai.runtime_code_backend.as_ref() {
                 cb.monty().reject_last_exec();
@@ -6190,9 +7592,23 @@ impl SheetApp {
         if events.is_empty() {
             return;
         }
+        // Coalesce multiple SandboxProgress events per call_id within a single frame drain so
+        // rapid host progress updates never trigger redundant timeline rebuilds/invalidations.
+        let mut last_progress_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (idx, ev) in events.iter().enumerate() {
+            if let EventMsg::SandboxProgress { call_id, .. } = &ev.msg {
+                last_progress_idx.insert(call_id.clone(), idx);
+            }
+        }
         let suppress_live_prose = self.net.is_some() || self.doc.collab.room_lost;
         let active = self.ai.runtime_session.as_ref().map(AgentSessionHandle::current_attempt);
-        for ev in events {
+        for (idx, ev) in events.into_iter().enumerate() {
+            if let EventMsg::SandboxProgress { call_id, .. } = &ev.msg
+                && last_progress_idx.get(call_id).copied() != Some(idx)
+            {
+                continue;
+            }
             if ev.attempt != 0 && active.as_ref().is_some_and(|a| {
                 ev.attempt != a.attempt()
                     || (a.is_cancelled() && matches!(&ev.msg,
@@ -6279,6 +7695,7 @@ impl SheetApp {
                                         item_id: id,
                                         round,
                                         text: String::new(),
+                                        char_count: 0,
                                         live: true,
                                     },
                                     true,
@@ -6308,17 +7725,22 @@ impl SheetApp {
                         if let Some(last) = self.ai.messages.last_mut()
                             && last.role == AiRole::Assistant
                         {
-                            last.reasoning.push_str(&delta);
+                            let delta_chars = delta.chars().count();
                             if let Some(entry) = last.timeline.iter_mut().rev().find(|e| {
                                 matches!(
                                     &e.kind,
                                     AiTimelineKind::Reasoning { item_id: rid, .. } if *rid == item_id
                                 )
                             }) {
-                                if let AiTimelineKind::Reasoning { text, live, .. } =
-                                    &mut entry.kind
+                                if let AiTimelineKind::Reasoning {
+                                    text,
+                                    char_count,
+                                    live,
+                                    ..
+                                } = &mut entry.kind
                                 {
                                     text.push_str(&delta);
+                                    *char_count = char_count.saturating_add(delta_chars);
                                     *live = true;
                                 }
                                 if !entry.user_toggled {
@@ -6336,6 +7758,7 @@ impl SheetApp {
                                         item_id,
                                         round,
                                         text: delta,
+                                        char_count: delta_chars,
                                         live: true,
                                     },
                                     true,
@@ -6370,9 +7793,6 @@ impl SheetApp {
                         if let Some(last) = self.ai.messages.last_mut()
                             && last.role == AiRole::Assistant
                         {
-                            if last.reasoning.is_empty() && !completed_text.is_empty() {
-                                last.reasoning = completed_text.to_owned();
-                            }
                             if let Some(pos) = last.timeline.iter().rposition(|e| {
                                 matches!(
                                     &e.kind,
@@ -6381,11 +7801,16 @@ impl SheetApp {
                             }) {
                                 let should_remove = {
                                     let entry = &mut last.timeline[pos];
-                                    if let AiTimelineKind::Reasoning { text, live, .. } =
-                                        &mut entry.kind
+                                    if let AiTimelineKind::Reasoning {
+                                        text,
+                                        char_count,
+                                        live,
+                                        ..
+                                    } = &mut entry.kind
                                     {
                                         if text.is_empty() && !completed_text.is_empty() {
                                             *text = completed_text.to_owned();
+                                            *char_count = completed_text.chars().count();
                                         }
                                         *live = false;
                                         if !entry.user_toggled {
@@ -6410,6 +7835,7 @@ impl SheetApp {
                                     AiTimelineKind::Reasoning {
                                         item_id: id,
                                         round,
+                                        char_count: completed_text.chars().count(),
                                         text: completed_text.to_owned(),
                                         live: false,
                                     },
@@ -6833,15 +8259,107 @@ impl SheetApp {
                 }
             }
         }
+        if self.ai.cfg.code_backend == SandboxBackendKind::OsPython
+            && let Some(cb) = self.ai.runtime_code_backend.as_ref()
+            && let Some(avail) = cb.os_python_cached_available()
+        {
+            self.ai.active_backend_label = if avail {
+                "OS Python".to_owned()
+            } else {
+                "Monty".to_owned()
+            };
+        }
         ctx.request_repaint();
     }
 
-    pub(crate) fn probe_os_python_cached(&mut self) -> Option<crate::ai_runtime::os_python::DetectedPythonRuntime> {
-        let explicit = (!self.ai.draft_cfg.python_exe_path.trim().is_empty())
-            .then(|| std::path::PathBuf::from(self.ai.draft_cfg.python_exe_path.trim()));
-        if self.ai.detected_os_python.is_none() {
-            self.ai.detected_os_python = Some(detect_python_runtime(explicit.as_deref()));
+    pub(crate) fn schedule_os_python_probe(&mut self, path: &str, debounce_ms: u64) {
+        let trimmed = path.trim().to_owned();
+        if self.ai.detected_os_python.is_some()
+            && self.ai.os_python_probe.cached_path.as_deref() == Some(trimmed.as_str())
+        {
+            return;
         }
+        self.ai.os_python_probe.generation = self.ai.os_python_probe.generation.wrapping_add(1);
+        self.ai.os_python_probe.pending_path = Some(trimmed);
+        self.ai.os_python_probe.pending_rx = None;
+        self.ai.os_python_probe.debounce_until = (debounce_ms > 0)
+            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(debounce_ms));
+        self.ai.detected_os_python = None;
+        self.ai.os_python_probe.cached_path = None;
+    }
+
+    pub(crate) fn poll_os_python_probe(
+        &mut self,
+        path: &str,
+        ctx: &egui::Context,
+    ) -> OsPythonProbeStatus {
+        let trimmed = path.trim().to_owned();
+        if let Some(rx) = self.ai.os_python_probe.pending_rx.as_ref() {
+            match rx.try_recv() {
+                Ok((res_gen, res_path, rt)) => {
+                    self.ai.os_python_probe.pending_rx = None;
+                    if res_gen == self.ai.os_python_probe.generation && res_path == trimmed {
+                        self.ai.detected_os_python = Some(rt);
+                        self.ai.os_python_probe.cached_path = Some(res_path);
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.ai.os_python_probe.pending_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(cached) = self.ai.detected_os_python.as_ref()
+            && self.ai.os_python_probe.cached_path.as_deref() == Some(trimmed.as_str())
+        {
+            return OsPythonProbeStatus::Ready(cached.clone());
+        }
+
+        if self.ai.os_python_probe.pending_rx.is_some() {
+            return OsPythonProbeStatus::Detecting;
+        }
+
+        if self.ai.os_python_probe.pending_path.as_deref() != Some(trimmed.as_str()) {
+            self.schedule_os_python_probe(&trimmed, 0);
+        }
+
+        if let Some(until) = self.ai.os_python_probe.debounce_until {
+            let now = std::time::Instant::now();
+            if now < until {
+                ctx.request_repaint_after(until.saturating_duration_since(now));
+                return OsPythonProbeStatus::Detecting;
+            }
+            self.ai.os_python_probe.debounce_until = None;
+        }
+
+        let generation = self.ai.os_python_probe.generation;
+        let explicit = (!trimmed.is_empty()).then(|| std::path::PathBuf::from(&trimmed));
+        let path_for_thread = trimmed;
+        let wake = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("ai-os-python-probe".into())
+            .spawn(move || {
+                let detected = detect_python_runtime(explicit.as_deref());
+                let _ = tx.send((generation, path_for_thread, detected));
+                wake.request_repaint();
+            })
+            .is_ok()
+        {
+            self.ai.os_python_probe.pending_rx = Some(rx);
+            OsPythonProbeStatus::Detecting
+        } else {
+            self.ai.detected_os_python = Some(None);
+            OsPythonProbeStatus::Ready(None)
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn probe_os_python_cached(
+        &mut self,
+    ) -> Option<crate::ai_runtime::os_python::DetectedPythonRuntime> {
         self.ai.detected_os_python.clone().flatten()
     }
 }
@@ -8287,6 +9805,177 @@ mod tests {
             assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
             assert!(!app.undo.can_undo());
         }
+    }
+
+    #[test]
+    fn perf_read_obs_clamps_inspect_sheet_and_short_circuits_unchanged_sheets() {
+        let _env = crate::test_env::TestEnv::new("ai-perf-read-obs-clamp");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+        app.wb.sheet_mut(0).set(0, 0, sheetcore::Cell { value: Value::Number(10.0), formula: None });
+        app.wb.sheet_mut(0).set(200, 30, sheetcore::Cell { value: Value::Number(999.0), formula: None });
+        let harness = RuntimeToolHarness::attach(&mut app, &ctx);
+
+        let r = harness.run_tool(&mut app, &ctx, "c_insp", "inspect_sheet", json!({"sheet": "Sheet1"}));
+        assert!(r.ok, "{:?}", r.output);
+        match app.ai.runtime_turn_reads.last() {
+            Some(RuntimeReadObs::UsedBounds { window, .. }) => {
+                assert!(window.2 - window.0 < 40 && window.3 - window.1 < 16, "window must be clamped: {window:?}");
+            }
+            other => panic!("expected UsedBounds with clamped window, got {}", other.is_some()),
+        }
+
+        app.wb.sheet_mut(1).set(0, 0, sheetcore::Cell { value: Value::Number(42.0), formula: None });
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        assert!(
+            app.check_runtime_read_drift().is_none(),
+            "edit on Sheet2 must short-circuit unchanged Sheet1 without drift"
+        );
+    }
+
+    #[test]
+    fn perf_layout_direct_and_compound_patch_offloads_multi_op() {
+        let _env = crate::test_env::TestEnv::new("ai-perf-compound-patch");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+        app.wb.sheet_mut(0).set(0, 0, sheetcore::Cell { value: Value::Number(5.0), formula: None });
+        let harness = RuntimeToolHarness::attach(&mut app, &ctx);
+
+        let r_layout = harness.run_tool(
+            &mut app,
+            &ctx,
+            "c_layout",
+            "apply_workbook_patch",
+            json!({
+                "summary": "调整行高列宽",
+                "ops": [{
+                    "op": "layout",
+                    "row_heights": [[0, 36.0]],
+                    "col_widths": [[0, 140.0]]
+                }]
+            }),
+        );
+        assert!(r_layout.ok, "layout patch failed: {:?}", r_layout.output);
+        assert!((app.wb.sheet(0).rows.size(0) - 36.0).abs() < 0.01);
+        assert!((app.wb.sheet(0).cols.size(0) - 140.0).abs() < 0.01);
+
+        let r_multi = harness.run_tool(
+            &mut app,
+            &ctx,
+            "c_multi",
+            "apply_workbook_patch",
+            json!({
+                "summary": "复合写入并填充样式",
+                "ops": [
+                    { "op": "set_cells", "edits": [{ "cell": "A2", "value": 10 }] },
+                    { "op": "fill_formula_range", "range": "B1:B2500", "top_left_formula": "=A1*2" },
+                    { "op": "style_range", "range": "B1:B2500", "style": { "bold": true } }
+                ]
+            }),
+        );
+        assert!(r_multi.ok, "compound multi-op patch failed: {:?}", r_multi.output);
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(10.0));
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(10.0));
+        assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(20.0));
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(2499, 1)).bold);
+    }
+
+    #[test]
+    fn perf_os_python_probe_is_async_debounced_and_nonblocking() {
+        let _env = crate::test_env::TestEnv::new("ai-perf-ospy-probe");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.schedule_os_python_probe(r"C:\nonexistent-cellan-py\python.exe", 350);
+        let status = app.poll_os_python_probe(r"C:\nonexistent-cellan-py\python.exe", &ctx);
+        assert!(
+            matches!(status, OsPythonProbeStatus::Detecting),
+            "debounced probe must return Detecting immediately without spawning python.exe"
+        );
+        let lazy = crate::ai_runtime::os_python::OsPythonBackend::new_lazy(Default::default());
+        assert!(lazy.detected_cached().is_none(), "lazy backend must not probe synchronously");
+    }
+
+    #[test]
+    fn perf_chart_and_pivot_preview_commit_succeeds_when_calc_pending() {
+        let _env = crate::test_env::TestEnv::new("ai-perf-chart-pivot-calc-pending");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, sheetcore::Cell { value: Value::Text("区域".into()), formula: None });
+            sh.set(0, 1, sheetcore::Cell { value: Value::Text("金额".into()), formula: None });
+            sh.set(1, 0, sheetcore::Cell { value: Value::Text("华东".into()), formula: None });
+            sh.set(1, 1, sheetcore::Cell { value: Value::Empty, formula: Some("10+20".into()) });
+            sh.set(2, 0, sheetcore::Cell { value: Value::Text("华南".into()), formula: None });
+            sh.set(2, 1, sheetcore::Cell { value: Value::Empty, formula: Some("15+25".into()) });
+        }
+        app.wb.calc_manual = false;
+        app.wb.calc_pending = true;
+        let harness = RuntimeToolHarness::attach(&mut app, &ctx);
+
+        // 1) Single-op Chart preview -> commit with `calc_pending = true` must succeed.
+        let r_chart = harness.run_tool(
+            &mut app,
+            &ctx,
+            "c_chart_calc",
+            "apply_workbook_patch",
+            json!({
+                "summary": "生成柱状图",
+                "ops": [{
+                    "op": "chart",
+                    "range": "A1:B3",
+                    "operation": "create",
+                    "kind": "column",
+                    "title": "区域金额"
+                }]
+            }),
+        );
+        assert!(r_chart.ok, "single-op chart with calc_pending failed: {:?}", r_chart.output);
+        assert_eq!(app.wb.sheet(0).charts.len(), 1);
+        assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(30.0));
+
+        // 2) Compound [SetCells, Pivot] preview -> commit with `calc_pending = true` must succeed.
+        app.wb.sheet_mut(0).set(
+            2,
+            1,
+            sheetcore::Cell {
+                value: Value::Empty,
+                formula: Some("20+30".into()),
+            },
+        );
+        app.wb.calc_pending = true;
+        let r_compound = harness.run_tool(
+            &mut app,
+            &ctx,
+            "c_pivot_calc",
+            "apply_workbook_patch",
+            json!({
+                "summary": "更新说明并生成透视表",
+                "ops": [
+                    { "op": "set_cells", "edits": [{ "cell": "D1", "value": "备注" }] },
+                    {
+                        "op": "pivot",
+                        "range": "A1:B3",
+                        "operation": "create",
+                        "group_column": 1,
+                        "value_column": 2,
+                        "aggregation": "sum",
+                        "destination": "E1"
+                    }
+                ]
+            }),
+        );
+        assert!(
+            r_compound.ok,
+            "compound [set_cells, pivot] with calc_pending failed: {:?}",
+            r_compound.output
+        );
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("备注".into()));
+        assert_eq!(app.wb.pivots.len(), 1);
+        assert_eq!(app.wb.sheet(0).value(2, 1), Value::Number(50.0));
     }
 }
 

@@ -484,30 +484,62 @@ pub(crate) fn check(
     prior: Option<BTreeSet<String>>,
     cancel: &SandboxCancel,
 ) -> Result<BTreeSet<String>, String> {
+    check_with_session(None, code, sheets, paths, prior, cancel)
+}
+
+/// Runs side-effect-free AST/context preflight. When an already-alive warm
+/// [`SandboxSession`] is supplied, reuses it over `ParentMsg::Preflight` (which
+/// never mutates the worker REPL state) instead of spawning a disposable
+/// `CELLAN.exe --sandbox-worker` subprocess.
+pub(crate) fn check_with_session(
+    session: Option<&mut SandboxSession>,
+    code: &str,
+    sheets: &[String],
+    paths: &[PathBuf],
+    prior: Option<BTreeSet<String>>,
+    cancel: &SandboxCancel,
+) -> Result<BTreeSet<String>, String> {
     let warm = prior.is_some();
     if code.trim().is_empty() || code.len() > 256 * 1024 {
         return Err("请提供非空且不超过 256 KiB 的脚本".into());
     }
     let mut cfg = SandboxConfig::new(code);
     cfg.limits.wall_timeout_ms = 5000;
-    let run = || {
-        let mut session = SandboxSession::spawn_internal(
-            vec![],
-            cfg.limits.max_process_memory_bytes,
-            None,
-            &[],
-            Some(cancel),
-        )?;
-        session.exec_timed(
-            &cfg,
-            &mut NoCalls,
-            cancel,
-            &mut super::HostTiming::default(),
-            Some(prior.unwrap_or_default()),
-            false,
-        )
+    let shadowed_in = prior.unwrap_or_default();
+    let result = match session {
+        Some(existing) if existing.is_alive() => existing
+            .exec_timed(
+                &cfg,
+                &mut NoCalls,
+                cancel,
+                &mut super::HostTiming::default(),
+                Some(shadowed_in),
+                false,
+            )
+            .map_err(|e| format!("预检进程未能完成，{e}"))?
+            .value,
+        _ => {
+            let mut spawned = SandboxSession::spawn_internal(
+                vec![],
+                cfg.limits.max_process_memory_bytes,
+                None,
+                &[],
+                Some(cancel),
+            )
+            .map_err(|e| format!("预检进程未能完成，{e}"))?;
+            spawned
+                .exec_timed(
+                    &cfg,
+                    &mut NoCalls,
+                    cancel,
+                    &mut super::HostTiming::default(),
+                    Some(shadowed_in),
+                    false,
+                )
+                .map_err(|e| format!("预检进程未能完成，{e}"))?
+                .value
+        }
     };
-    let result = run().map_err(|e| format!("预检进程未能完成，{e}"))?.value;
     if let Some(error) = result["error"].as_str() {
         return Err(error.into());
     }

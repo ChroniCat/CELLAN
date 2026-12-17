@@ -191,7 +191,7 @@ impl WorkbookBridge {
         let v = if let Some(v) = self.job_policy.reuse.json(k) {
             v
         } else {
-            let v = io_helpers::read_table_impl(
+            let v = io_helpers::read_table_impl_cached(
                 &mut self.mounts,
                 path,
                 sheet,
@@ -201,6 +201,7 @@ impl WorkbookBridge {
                 self.cancel.as_ref(),
                 false,
                 Some(&file.bytes),
+                Some((&mut self.table_wb_cache, file.key)),
             )
             .map_err(HostResponse::from)?;
             self.job_policy.reuse.remember(k, &v);
@@ -241,7 +242,8 @@ impl WorkbookBridge {
             self.file_usage.record_read(path);
             return Ok(table.clone());
         }
-        let data = io_helpers::read_table_impl(
+        let wb_cache = file.as_ref().map(|s| (&mut self.table_wb_cache, s.key));
+        let data = io_helpers::read_table_impl_cached(
             &mut self.mounts,
             path,
             source.sheet.as_deref(),
@@ -251,6 +253,7 @@ impl WorkbookBridge {
             self.cancel.as_ref(),
             true,
             file.as_ref().map(|s| s.bytes.as_slice()),
+            wb_cache,
         )
         .map_err(HostResponse::from)?;
         let multi = data["sheets"].as_array().is_some_and(|s| s.len() > 1);

@@ -1746,7 +1746,14 @@ fn codex_responses_api_e2e_streaming_reasoning_patch_and_undo() {
     let last = chat.app.ai.messages.last().unwrap();
     assert!(last.error.is_none(), "unexpected error: {:?}", last.error);
     assert_eq!(last.content, "已通过原子补丁写入 B3 = 25.00。");
-    assert!(last.reasoning.contains("apply_workbook_patch"));
+    assert!(
+        last.timeline.iter().any(|entry| matches!(
+            &entry.kind,
+            AiTimelineKind::Reasoning { text, .. } if text.contains("apply_workbook_patch")
+        )),
+        "expected reasoning timeline entry mentioning apply_workbook_patch, got {:?}",
+        last.timeline
+    );
     assert_eq!(chat.app.ai.token_usage.cached_input_tokens, 200);
     assert_eq!(chat.app.ai.token_usage.reasoning_tokens, 15);
     assert_eq!(chat.app.ai.token_usage.total_tokens, 360);

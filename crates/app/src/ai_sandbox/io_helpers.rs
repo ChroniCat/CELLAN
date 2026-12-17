@@ -6,7 +6,7 @@
 //! (`create_new(true)` + extension/quota enforcement). No raw host paths are
 //! ever accepted from or leaked back to Python scripts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -471,6 +471,225 @@ pub fn read_table_json_with_progress(
     read_table_impl(mounts, virtual_path, sheet, max_rows, max_cols, progress, cancel, false, None)
 }
 
+pub(super) const TABLE_WORKBOOK_CACHE_CAP: usize = 2;
+
+/// Small LRU cache of parsed read-only attachment workbooks keyed by content
+/// fingerprint (`[u8; 32]`), eliminating repeated temp-file writes and full
+/// OOXML ZIP/XML parsing when scripts read multiple sheets from one workbook.
+#[derive(Default)]
+pub(super) struct TableWorkbookCache {
+    entries: VecDeque<([u8; 32], Arc<Workbook>)>,
+    #[cfg(test)]
+    pub(super) hits: usize,
+}
+
+impl TableWorkbookCache {
+    pub(super) fn get(&mut self, key: &[u8; 32]) -> Option<Arc<Workbook>> {
+        let idx = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(idx)?;
+        let wb = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
+        Some(wb)
+    }
+
+    pub(super) fn insert(&mut self, key: [u8; 32], wb: Arc<Workbook>) {
+        if let Some(idx) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(idx);
+        }
+        while self.entries.len() >= TABLE_WORKBOOK_CACHE_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, wb));
+    }
+}
+
+enum CsvBoundedErr {
+    Syntax,
+    Cancelled,
+}
+
+/// Stream-parses CSV/TSV text while only allocating `JsonValue::String` cells
+/// for the first `max_rows` × `max_cols` window. Rows/columns past the bounds
+/// are still counted for accurate `total_rows`, `total_cols`, and `truncated`
+/// without materializing 32 MiB of `Vec<Vec<String>>`.
+fn scan_csv_bounded(
+    text: &str,
+    delim: char,
+    max_rows: usize,
+    max_cols: usize,
+    strict: bool,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<(Vec<JsonValue>, usize, usize), CsvBoundedErr> {
+    let mut rows: Vec<JsonValue> = Vec::new();
+    let mut cur_row: Vec<JsonValue> = Vec::new();
+    let mut field = String::new();
+    let mut field_nonempty = false;
+    let mut cur_cols = 0usize;
+    let mut has_delimiter = false;
+    let mut in_quotes = false;
+    let mut quoted_field = false;
+    let mut closed = false;
+    let mut total_rows = 0usize;
+    let mut total_cols = 0usize;
+    let mut chars = text.chars().peekable();
+    let mut ticks = 0usize;
+
+    let finish_row = |rows: &mut Vec<JsonValue>,
+                      cur_row: &mut Vec<JsonValue>,
+                      field: &mut String,
+                      field_nonempty: &mut bool,
+                      cur_cols: &mut usize,
+                      has_delimiter: &mut bool,
+                      total_rows: &mut usize,
+                      total_cols: &mut usize| {
+        let keep_row = *total_rows < max_rows;
+        if keep_row && *cur_cols < max_cols {
+            cur_row.push(JsonValue::String(std::mem::take(field)));
+        } else {
+            field.clear();
+        }
+        *cur_cols += 1;
+        let is_blank = !*has_delimiter && !*field_nonempty;
+        if !is_blank {
+            if keep_row {
+                rows.push(JsonValue::Array(std::mem::take(cur_row)));
+            } else {
+                cur_row.clear();
+            }
+            *total_rows += 1;
+            *total_cols = (*total_cols).max(*cur_cols);
+        } else {
+            cur_row.clear();
+        }
+        *field_nonempty = false;
+        *cur_cols = 0;
+        *has_delimiter = false;
+    };
+
+    while let Some(ch) = chars.next() {
+        if ticks.is_multiple_of(8192) {
+            if is_cancelled(cancel) {
+                return Err(CsvBoundedErr::Cancelled);
+            }
+            touch_progress(progress);
+        }
+        ticks += 1;
+
+        let capture = total_rows < max_rows && cur_cols < max_cols;
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    if capture {
+                        field.push('"');
+                    }
+                    field_nonempty = true;
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                    closed = true;
+                }
+            } else {
+                if capture {
+                    field.push(ch);
+                }
+                field_nonempty = true;
+            }
+            continue;
+        }
+        if strict && closed && ch != delim && ch != '\r' && ch != '\n' {
+            return Err(CsvBoundedErr::Syntax);
+        }
+        match ch {
+            '"' if !field_nonempty && (!strict || !quoted_field) => {
+                in_quotes = true;
+                quoted_field = true;
+            }
+            '"' if strict && quoted_field => {
+                return Err(CsvBoundedErr::Syntax);
+            }
+            c if c == delim => {
+                if capture {
+                    cur_row.push(JsonValue::String(std::mem::take(&mut field)));
+                } else {
+                    field.clear();
+                }
+                cur_cols += 1;
+                field_nonempty = false;
+                has_delimiter = true;
+                quoted_field = false;
+                closed = false;
+            }
+            '\r' => {}
+            '\n' => {
+                finish_row(
+                    &mut rows,
+                    &mut cur_row,
+                    &mut field,
+                    &mut field_nonempty,
+                    &mut cur_cols,
+                    &mut has_delimiter,
+                    &mut total_rows,
+                    &mut total_cols,
+                );
+                quoted_field = false;
+                closed = false;
+            }
+            c => {
+                if capture {
+                    field.push(c);
+                }
+                field_nonempty = true;
+            }
+        }
+    }
+    if is_cancelled(cancel) {
+        return Err(CsvBoundedErr::Cancelled);
+    }
+    if strict && in_quotes {
+        return Err(CsvBoundedErr::Syntax);
+    }
+    if field_nonempty || has_delimiter {
+        finish_row(
+            &mut rows,
+            &mut cur_row,
+            &mut field,
+            &mut field_nonempty,
+            &mut cur_cols,
+            &mut has_delimiter,
+            &mut total_rows,
+            &mut total_cols,
+        );
+    }
+    touch_progress(progress);
+    Ok((rows, total_rows, total_cols))
+}
+
+fn parse_csv_bounded(
+    text: &str,
+    delim: char,
+    max_rows: usize,
+    max_cols: usize,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<(Vec<JsonValue>, usize, usize), GuardError> {
+    match scan_csv_bounded(text, delim, max_rows, max_cols, true, progress, cancel) {
+        Ok(res) => Ok(res),
+        Err(CsvBoundedErr::Cancelled) => Err(cancelled_guard_error()),
+        Err(CsvBoundedErr::Syntax) => {
+            match scan_csv_bounded(text, delim, max_rows, max_cols, false, progress, cancel) {
+                Ok(res) => Ok(res),
+                Err(CsvBoundedErr::Cancelled) => Err(cancelled_guard_error()),
+                Err(CsvBoundedErr::Syntax) => unreachable!("lenient CSV scan never returns syntax error"),
+            }
+        }
+    }
+}
+
 // The optional snapshot was read from the current authorized mount. Always
 // decode the very bytes that were fingerprinted, avoiding a second open and
 // an identity/content race when a file is replaced between calls.
@@ -485,6 +704,33 @@ pub(super) fn read_table_impl(
     cancel: Option<&SandboxCancel>,
     analysis: bool,
     snapshot: Option<&[u8]>,
+) -> Result<JsonValue, GuardError> {
+    read_table_impl_cached(
+        mounts,
+        virtual_path,
+        sheet,
+        max_rows,
+        max_cols,
+        progress,
+        cancel,
+        analysis,
+        snapshot,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn read_table_impl_cached(
+    mounts: &mut ReadOnlyMounts,
+    virtual_path: &str,
+    sheet: Option<&str>,
+    max_rows: usize,
+    max_cols: usize,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+    analysis: bool,
+    snapshot: Option<&[u8]>,
+    mut wb_cache: Option<(&mut TableWorkbookCache, [u8; 32])>,
 ) -> Result<JsonValue, GuardError> {
     let check_size = |rows: usize, cols: usize| {
         if analysis && (rows > max_rows || cols > max_cols || rows.saturating_mul(cols) > 500_000) {
@@ -528,41 +774,41 @@ pub(super) fn read_table_impl(
             } else {
                 sheetcore::csv::sniff(&text)
             };
-            let parsed = if analysis {
+            let (rows, total_rows, total_cols) = if analysis {
                 if _bad {
                     return Err(guard_err(HostExcType::ValueError, "文本编码有误，请核对来源文件"));
                 }
-                sheetcore::csv::bounded_records(&text, delim, max_rows, max_cols, 500_000, || {
+                let parsed = sheetcore::csv::bounded_records(&text, delim, max_rows, max_cols, 500_000, || {
                     touch_progress(progress);
                     !is_cancelled(cancel)
-                }).map_err(|e| guard_err(HostExcType::ValueError, e))?
-            } else {
-                sheetcore::csv::records_strict(&text, delim)
-                    .unwrap_or_else(|_| sheetcore::csv::parse(&text, delim))
-            };
-            if is_cancelled(cancel) {
-                return Err(cancelled_guard_error());
-            }
-            touch_progress(progress);
-            let total_rows = parsed.len();
-            let total_cols = parsed.iter().map(Vec::len).max().unwrap_or(0);
-            check_size(total_rows, total_cols)?;
-            let truncated = total_rows > max_rows || total_cols > max_cols;
-            let mut rows = Vec::with_capacity(total_rows.min(max_rows));
-            for (idx, r) in parsed.into_iter().take(max_rows).enumerate() {
-                if idx.is_multiple_of(256) {
-                    if is_cancelled(cancel) {
-                        return Err(cancelled_guard_error());
-                    }
-                    touch_progress(progress);
+                }).map_err(|e| guard_err(HostExcType::ValueError, e))?;
+                if is_cancelled(cancel) {
+                    return Err(cancelled_guard_error());
                 }
-                rows.push(JsonValue::Array(
-                    r.into_iter()
-                        .take(max_cols)
-                        .map(JsonValue::String)
-                        .collect(),
-                ));
-            }
+                touch_progress(progress);
+                let total_rows = parsed.len();
+                let total_cols = parsed.iter().map(Vec::len).max().unwrap_or(0);
+                check_size(total_rows, total_cols)?;
+                let mut rows = Vec::with_capacity(total_rows.min(max_rows));
+                for (idx, r) in parsed.into_iter().take(max_rows).enumerate() {
+                    if idx.is_multiple_of(256) {
+                        if is_cancelled(cancel) {
+                            return Err(cancelled_guard_error());
+                        }
+                        touch_progress(progress);
+                    }
+                    rows.push(JsonValue::Array(
+                        r.into_iter()
+                            .take(max_cols)
+                            .map(JsonValue::String)
+                            .collect(),
+                    ));
+                }
+                (rows, total_rows, total_cols)
+            } else {
+                parse_csv_bounded(&text, delim, max_rows, max_cols, progress, cancel)?
+            };
+            let truncated = total_rows > max_rows || total_cols > max_cols;
             touch_progress(progress);
             let stem = virtual_stem(virtual_path);
             Ok(json!({
@@ -575,24 +821,37 @@ pub(super) fn read_table_impl(
             }))
         }
         "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => {
-            let bytes = load()?;
-            if is_cancelled(cancel) {
-                return Err(cancelled_guard_error());
-            }
-            touch_progress(progress);
-            let tmp = TempFileGuard::create_with_bytes(&ext, &bytes)?;
-            touch_progress(progress);
-            let wb = sheetcore::xlsx::load(tmp.path()).map_err(|e| {
-                let clean = tmp.sanitize(&mounts.sanitize_error(&e.to_string()), virtual_path);
-                guard_err(
-                    HostExcType::ValueError,
-                    format!("failed to read workbook '{virtual_path}': {clean}"),
-                )
-            })?;
-            if is_cancelled(cancel) {
-                return Err(cancelled_guard_error());
-            }
-            touch_progress(progress);
+            let cached_wb = wb_cache
+                .as_mut()
+                .and_then(|(cache, key)| cache.get(key));
+            let wb: Arc<Workbook> = if let Some(wb) = cached_wb {
+                touch_progress(progress);
+                wb
+            } else {
+                let bytes = load()?;
+                if is_cancelled(cancel) {
+                    return Err(cancelled_guard_error());
+                }
+                touch_progress(progress);
+                let tmp = TempFileGuard::create_with_bytes(&ext, &bytes)?;
+                touch_progress(progress);
+                let loaded = sheetcore::xlsx::load(tmp.path()).map_err(|e| {
+                    let clean = tmp.sanitize(&mounts.sanitize_error(&e.to_string()), virtual_path);
+                    guard_err(
+                        HostExcType::ValueError,
+                        format!("failed to read workbook '{virtual_path}': {clean}"),
+                    )
+                })?;
+                if is_cancelled(cancel) {
+                    return Err(cancelled_guard_error());
+                }
+                touch_progress(progress);
+                let arc = Arc::new(loaded);
+                if let Some((cache, key)) = wb_cache.as_mut() {
+                    cache.insert(*key, Arc::clone(&arc));
+                }
+                arc
+            };
             if analysis && wb.load_incomplete {
                 return Err(guard_err(HostExcType::ValueError, "附件工作簿未完整加载，不能核对"));
             }
@@ -1594,6 +1853,7 @@ fn fvalue_to_value(fv: sheetcore::formula::FValue) -> Value {
 /// formatting, column widths, remapped row heights, wholly-contained contiguous merged
 /// cells, floating pictures (with lazy disk bytes loaded), and referenced `DISPIMG`
 /// embedded cell images.
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub fn export_filtered_xlsx_file<'a>(
     output_dir: &mut CreateOnlyOutputDir,
@@ -1607,9 +1867,39 @@ pub fn export_filtered_xlsx_file<'a>(
     values_only: bool,
     progress: Option<&SandboxProgress>,
 ) -> Result<FilteredXlsxExportReceipt, GuardError> {
-    if let Some(p) = progress {
-        p.touch_activity();
+    export_filtered_xlsx_file_cancelable(
+        output_dir,
+        src_wb,
+        sheet_idx,
+        staged,
+        rel_path,
+        row_indices_1based,
+        header_rows,
+        include_images,
+        values_only,
+        progress,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_filtered_xlsx_file_cancelable<'a>(
+    output_dir: &mut CreateOnlyOutputDir,
+    src_wb: &'a Workbook,
+    sheet_idx: usize,
+    staged: impl Iterator<Item = &'a sheetcore::pic::Picture>,
+    rel_path: &str,
+    row_indices_1based: &[u32],
+    header_rows: u32,
+    include_images: bool,
+    values_only: bool,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<FilteredXlsxExportReceipt, GuardError> {
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
     }
+    touch_progress(progress);
     let norm_rel = output_dir.validate_new_path(rel_path)?;
     if virtual_ext_lower(&norm_rel) != "xlsx" {
         return Err(guard_err(
@@ -1686,21 +1976,49 @@ pub fn export_filtered_xlsx_file<'a>(
 
     let mut projected = sheetcore::model::FilteredSheetBuilder::new(src_sh, &kept_rows, header_rows);
 
-    // Copy cells, styles, rich text, and referenced embedded DISPIMG cell images.
+    // Group kept rows by 256-row page bands so we never scan irrelevant pages of a huge sheet.
+    const PAGE_ROWS: u32 = 256;
+    let mut kept_by_page: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+    for (dst_idx, &src_r) in kept_rows.iter().enumerate() {
+        kept_by_page
+            .entry(src_r / PAGE_ROWS)
+            .or_default()
+            .push((src_r, dst_idx as u32));
+    }
+    for rows in kept_by_page.values_mut() {
+        rows.sort_unstable_by_key(|&(src_r, _)| src_r);
+    }
+
+    // Copy cells, styles, rich text, and referenced embedded DISPIMG cell images by page band.
     let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
     let formula_rows = (!values_only).then(|| {
         super::filtered_formulas::ExportRows::new(&sheet_name, &kept_rows, &src_to_dst)
     });
     let mut formulas_as_values = 0usize;
     let mut copied_cells = 0usize;
+    let mut scanned_cells = 0usize;
 
-    for (pos, cell_view, explicit_style) in src_sh.iter_with_styles() {
-        let Some(&dst_r) = src_to_dst.get(&pos.row) else {
-            continue;
-        };
-        let c = pos.col;
+    for (&_page_idx, page_rows) in &kept_by_page {
+        if is_cancelled(cancel) {
+            return Err(cancelled_guard_error());
+        }
+        touch_progress(progress);
+        let band_lo = page_rows[0].0;
+        let band_hi = page_rows[page_rows.len() - 1].0;
 
-        if let Some(view) = cell_view {
+        // 1. Cells in this 256-row band.
+        for (pos, view) in src_sh.iter_rect_views((band_lo, 0, band_hi, 16_383)) {
+            scanned_cells += 1;
+            if scanned_cells & 2047 == 0 {
+                if is_cancelled(cancel) {
+                    return Err(cancelled_guard_error());
+                }
+                touch_progress(progress);
+            }
+            let Some(&dst_r) = src_to_dst.get(&pos.row) else {
+                continue;
+            };
+            let c = pos.col;
             copied_cells += 1;
             if copied_cells > MAX_XLSX_EXPORT_CELLS {
                 return Err(guard_err(
@@ -1767,15 +2085,37 @@ pub fn export_filtered_xlsx_file<'a>(
                 .flatten();
             projected.push_cell(dst_r, c, out_cell, rich);
         }
-        if let Some(sid) = explicit_style.filter(|sid| *sid != 0) {
-            projected.push_style(dst_r, c, sid);
-        }
+
+        // 2. Explicit cell styles in this 256-row band via compressed style runs.
+        src_sh
+            .styles
+            .visit_rect_style_runs((band_lo, 0, band_hi, 16_383), |c, run_lo, run_hi, sid| {
+                if sid == 0 {
+                    return std::ops::ControlFlow::Continue(());
+                }
+                let start = page_rows.partition_point(|&(src_r, _)| src_r < run_lo);
+                for &(src_r, dst_r) in &page_rows[start..] {
+                    if src_r > run_hi {
+                        break;
+                    }
+                    projected.push_style(dst_r, c, sid);
+                }
+                std::ops::ControlFlow::Continue(())
+            });
     }
     let mut dst_sh = projected.finish();
 
     // Preserve merged cell ranges lying wholly within header or a contiguous block of kept rows.
-    let mut dst_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
-    for &(r1, c1, r2, c2) in src_sh.merges.iter() {
+    // Sort candidate merges and sweep with an active-row set to avoid O(M^2) overlap checks.
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
+    }
+    touch_progress(progress);
+    let mut cand_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for (idx, &(r1, c1, r2, c2)) in src_sh.merges.iter().enumerate() {
+        if idx & 2047 == 0 && is_cancelled(cancel) {
+            return Err(cancelled_guard_error());
+        }
         let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
         let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
         let Some(&dst_r1) = src_to_dst.get(&r_lo) else {
@@ -1793,13 +2133,20 @@ pub fn export_filtered_xlsx_file<'a>(
         if !contiguous {
             continue;
         }
-        let cand = (dst_r1, c_lo, dst_r2, c_hi);
-        if dst_merges
+        cand_merges.push((dst_r1, c_lo, dst_r2, c_hi));
+    }
+    cand_merges.sort_unstable_by_key(|&(r1, c1, r2, c2)| (r1, c1, r2, c2));
+    let mut dst_merges: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(cand_merges.len());
+    let mut active_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for cand in cand_merges {
+        active_merges.retain(|m| m.2 >= cand.0);
+        if active_merges
             .iter()
-            .any(|m| m.0 <= cand.2 && cand.0 <= m.2 && m.1 <= cand.3 && cand.1 <= m.3)
+            .any(|m| m.1 <= cand.3 && cand.1 <= m.3)
         {
             continue;
         }
+        active_merges.push(cand);
         dst_merges.push(cand);
     }
     if !dst_merges.is_empty() {
@@ -1807,10 +2154,18 @@ pub fn export_filtered_xlsx_file<'a>(
         dst_sh.merges_dirty = true;
     }
 
-    // Copy floating pictures anchored within kept rows (loading lazy disk bytes when needed).
+    // Copy floating pictures anchored within kept rows, opening the source ZIP archive AT MOST ONCE.
     let mut floating_copied = 0usize;
     if include_images {
-        for pic in src_sh.pictures.iter().chain(staged) {
+        let mut media_archive: Option<Option<sheetcore::pic::MediaZipSource>> = None;
+        let mut media_cache: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
+        for (pic_idx, pic) in src_sh.pictures.iter().chain(staged).enumerate() {
+            if pic_idx & 63 == 0 {
+                if is_cancelled(cancel) {
+                    return Err(cancelled_guard_error());
+                }
+                touch_progress(progress);
+            }
             let (r1, c1, r2, c2) = pic.rect;
             let new_rect = if r1 == r2 {
                 // Single-row anchor (e.g. fit="contain" with positive dy2 > dy1)
@@ -1859,7 +2214,12 @@ pub fn export_filtered_xlsx_file<'a>(
                 continue;
             };
 
-            let Some(bytes) = load_picture_bytes(src_wb, pic) else {
+            let Some(bytes) = load_picture_bytes_cached(
+                src_wb,
+                pic,
+                &mut media_archive,
+                &mut media_cache,
+            ) else {
                 continue;
             };
             let part = sheetcore::pic_write::memory_part(&bytes, &pic.ext);
@@ -1883,9 +2243,10 @@ pub fn export_filtered_xlsx_file<'a>(
     dst_sh.edited = true;
     out_wb.sheets.push(dst_sh);
 
-    if let Some(p) = progress {
-        p.touch_activity();
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
     }
+    touch_progress(progress);
     let tmp = TempFileGuard::reserve("xlsx")?;
     let _ = std::fs::remove_file(tmp.path());
     sheetcore::xlsx::save_atomic(tmp.path(), &out_wb).map_err(|e| {
@@ -1895,16 +2256,11 @@ pub fn export_filtered_xlsx_file<'a>(
             format!("failed to generate filtered xlsx '{rel_path}': {clean}"),
         )
     })?;
-    if let Some(p) = progress {
-        p.touch_activity();
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
     }
-    let bytes = std::fs::read(tmp.path()).map_err(|e| {
-        guard_err(
-            HostExcType::OSError,
-            format!("failed to read generated filtered xlsx: {}", e.kind()),
-        )
-    })?;
-    let created = output_dir.write_new_file(rel_path, &bytes)?;
+    touch_progress(progress);
+    let created = output_dir.write_new_file_from_path(rel_path, tmp.path())?;
     let images_copied = floating_copied + out_wb.cell_images.len();
 
     Ok(FilteredXlsxExportReceipt {
@@ -1914,6 +2270,30 @@ pub fn export_filtered_xlsx_file<'a>(
         formulas_as_values,
         images_copied,
     })
+}
+
+fn load_picture_bytes_cached(
+    wb: &Workbook,
+    pic: &sheetcore::pic::Picture,
+    archive_slot: &mut Option<Option<sheetcore::pic::MediaZipSource>>,
+    cache: &mut HashMap<String, Arc<Vec<u8>>>,
+) -> Option<Arc<Vec<u8>>> {
+    if let Some(data) = pic.data.as_ref() {
+        return Some(Arc::clone(data));
+    }
+    if pic.part.is_empty() {
+        return None;
+    }
+    if let Some(cached) = cache.get(&pic.part) {
+        return Some(Arc::clone(cached));
+    }
+    let archive = archive_slot
+        .get_or_insert_with(|| wb.open_media_zip_source())
+        .as_mut()?;
+    let max_bytes = MAX_IMAGE_FILE_BYTES.max(64 * 1024 * 1024);
+    let bytes = Arc::new(archive.read_part(&pic.part, max_bytes)?);
+    cache.insert(pic.part.clone(), Arc::clone(&bytes));
+    Some(bytes)
 }
 
 fn load_picture_bytes(wb: &Workbook, pic: &sheetcore::pic::Picture) -> Option<Arc<Vec<u8>>> {
@@ -2140,4 +2520,123 @@ pub(crate) fn export_sheet_image_file_with_extra_pictures(
 
     let created = output_dir.write_new_file(rel_path, &out_bytes)?;
     Ok((created, norm_ext.to_owned()))
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use crate::ai_sandbox::fs_guard::OutputDirSpec;
+    use crate::ai_sandbox::protocol::MountSpec;
+    use crate::test_env::TestEnv;
+
+    #[test]
+    fn perf_bounded_csv_table_wb_cache_and_cancelable_filtered_export() {
+        let env = TestEnv::new("ai-io-helpers-perf");
+        let in_dir = env.path("in");
+        let out_dir = env.path("out");
+        std::fs::create_dir_all(&in_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        // 1) Bounded CSV scan returns exact total_rows/total_cols without allocating all rows.
+        let mut csv = String::from("a,b,c,d\n");
+        for i in 0..500 {
+            csv.push_str(&format!("{i},v{i},\"x,{i}\",z\n"));
+        }
+        let (rows, total_rows, total_cols) =
+            parse_csv_bounded(&csv, ',', 5, 3, None, None).unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].as_array().unwrap().len(), 3);
+        assert_eq!(total_rows, 501);
+        assert_eq!(total_cols, 4);
+
+        // 2) TableWorkbookCache hits on second sheet read of same multi-sheet XLSX.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "S1".into();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(11.0), formula: None });
+        let mut s2 = Sheet::new("S2");
+        s2.set(0, 0, Cell { value: Value::Number(22.0), formula: None });
+        wb.sheets.push(s2);
+        let xlsx_path = in_dir.join("multi.xlsx");
+        sheetcore::xlsx::save_atomic(&xlsx_path, &wb).unwrap();
+
+        let mut mounts = ReadOnlyMounts::from_specs(&[MountSpec {
+            virtual_path: "/input".into(),
+            host_path: in_dir.clone(),
+        }])
+        .unwrap();
+        let mut cache = TableWorkbookCache::default();
+        let key = [7u8; 32];
+        let r1 = read_table_impl_cached(
+            &mut mounts,
+            "/input/multi.xlsx",
+            Some("S1"),
+            10,
+            10,
+            None,
+            None,
+            false,
+            None,
+            Some((&mut cache, key)),
+        )
+        .unwrap();
+        let r2 = read_table_impl_cached(
+            &mut mounts,
+            "/input/multi.xlsx",
+            Some("S2"),
+            10,
+            10,
+            None,
+            None,
+            false,
+            None,
+            Some((&mut cache, key)),
+        )
+        .unwrap();
+        assert_eq!(r1["rows"][0][0].as_f64(), Some(11.0));
+        assert_eq!(r2["rows"][0][0].as_f64(), Some(22.0));
+        assert_eq!(cache.hits, 1, "second sheet read must hit TableWorkbookCache");
+
+        // 3) Cancelable filtered export honors cancellation and filters across page bands.
+        let mut big = Workbook::new_blank();
+        big.sheets[0].set(0, 0, Cell { value: Value::Text("Header".into()), formula: None });
+        big.sheets[0].set(520, 0, Cell { value: Value::Text("Page2Row".into()), formula: None });
+        big.sheets[0].merges = vec![(0, 0, 0, 2), (520, 0, 520, 1)].into();
+        let mut out_guard = CreateOnlyOutputDir::new(OutputDirSpec::new_lazy(out_dir.clone())).unwrap();
+        let cancel = SandboxCancel::new();
+        cancel.cancel();
+        let cancelled = export_filtered_xlsx_file_cancelable(
+            &mut out_guard,
+            &big,
+            0,
+            std::iter::empty(),
+            "cancelled.xlsx",
+            &[1, 521],
+            0,
+            false,
+            false,
+            None,
+            Some(&cancel),
+        );
+        assert!(cancelled.is_err(), "pre-cancelled export must fail fast");
+
+        let ok = export_filtered_xlsx_file_cancelable(
+            &mut out_guard,
+            &big,
+            0,
+            std::iter::empty(),
+            "kept.xlsx",
+            &[1, 521],
+            0,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.rows_written, 2);
+        let reloaded = sheetcore::xlsx::load(&out_dir.join("kept.xlsx")).unwrap();
+        assert_eq!(reloaded.sheet(0).value(0, 0), Value::Text("Header".into()));
+        assert_eq!(reloaded.sheet(0).value(1, 0), Value::Text("Page2Row".into()));
+        assert_eq!(reloaded.sheet(0).merges.len(), 2);
+    }
 }

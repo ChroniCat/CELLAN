@@ -160,6 +160,16 @@ struct StagedPicture {
     contain_dims: Option<(u32, u32)>,
 }
 
+/// Input item for off-UI-thread [`StagedWorkbookPatch::prepare_insert_images_off_thread`].
+#[derive(Clone, Debug)]
+pub(crate) struct InsertImagePrepSpec {
+    pub row: u32,
+    pub col: u32,
+    pub virtual_path: String,
+    pub fit_mode: &'static str,
+    pub max_dim_px: Option<u32>,
+}
+
 /// Buffered workbook mutations produced during a background sandbox run.
 ///
 /// Apply on the UI thread via [`StagedWorkbookPatch::commit_to_app`] only when
@@ -180,6 +190,258 @@ pub struct StagedWorkbookPatch {
 }
 
 impl StagedWorkbookPatch {
+    /// Build a layout-only patch directly on the UI thread without cloning a workbook
+    /// or scanning sandbox mounts.
+    pub(crate) fn from_layout(
+        orig_sheet_ids: Vec<u64>,
+        si: usize,
+        row_heights: &[(u32, f32)],
+        col_widths: &[(u32, f32)],
+    ) -> Result<Self, String> {
+        let total = row_heights.len().saturating_add(col_widths.len());
+        if total > MAX_LAYOUT_EDITS_PER_SCRIPT {
+            return Err(format!(
+                "layout edit limit exceeded ({MAX_LAYOUT_EDITS_PER_SCRIPT} per script)"
+            ));
+        }
+        let mut staged_rows: BTreeMap<u32, f32> = BTreeMap::new();
+        for &(r, px) in row_heights {
+            if i64::from(r) >= MAX_ROW_1BASED {
+                return Err(format!("row index out of range: {}", r.saturating_add(1)));
+            }
+            if !px.is_finite() || !(1.0..=2000.0).contains(&px) {
+                return Err(format!(
+                    "row height px must be between 1 and 2000, got {px}"
+                ));
+            }
+            staged_rows.insert(r, px);
+        }
+        let mut staged_cols: BTreeMap<u32, f32> = BTreeMap::new();
+        for &(c, px) in col_widths {
+            if i64::from(c) >= MAX_COL_1BASED {
+                return Err(format!("column index out of range: {}", c.saturating_add(1)));
+            }
+            if !px.is_finite() || !(1.0..=2000.0).contains(&px) {
+                return Err(format!(
+                    "column width px must be between 1 and 2000, got {px}"
+                ));
+            }
+            staged_cols.insert(c, px);
+        }
+        let mut row_map = BTreeMap::new();
+        if !staged_rows.is_empty() {
+            row_map.insert(si, staged_rows);
+        }
+        let mut col_map = BTreeMap::new();
+        if !staged_cols.is_empty() {
+            col_map.insert(si, staged_cols);
+        }
+        let mut stats = HostBridgeStats::default();
+        stats.row_heights_set = row_heights.len();
+        stats.col_widths_set = col_widths.len();
+        Ok(Self {
+            orig_sheet_ids,
+            sheet_ops: Vec::new(),
+            cell_edits: BTreeMap::new(),
+            cell_images: BTreeMap::new(),
+            row_heights: row_map,
+            col_widths: col_map,
+            pictures: BTreeMap::new(),
+            final_active_sheet: None,
+            stats,
+            exported_files: Vec::new(),
+            output_root: None,
+        })
+    }
+
+    /// Prepare a `PatchOp::InsertImages` batch completely off the UI thread (file I/O,
+    /// SHA-256 hashing, decoding, resampling & re-encoding) into a ready-to-commit
+    /// [`StagedWorkbookPatch`].
+    pub(crate) fn prepare_insert_images_off_thread(
+        orig_sheet_ids: Vec<u64>,
+        si: usize,
+        items: Vec<InsertImagePrepSpec>,
+        mount_specs: Vec<MountSpec>,
+        existing_cell_images: BTreeMap<String, Arc<Vec<u8>>>,
+        existing_picture_count: usize,
+        cancel: Option<SandboxCancel>,
+    ) -> Result<Self, String> {
+        if items.is_empty() {
+            return Ok(Self {
+                orig_sheet_ids,
+                sheet_ops: Vec::new(),
+                cell_edits: BTreeMap::new(),
+                cell_images: BTreeMap::new(),
+                row_heights: BTreeMap::new(),
+                col_widths: BTreeMap::new(),
+                pictures: BTreeMap::new(),
+                final_active_sheet: None,
+                stats: HostBridgeStats::default(),
+                exported_files: Vec::new(),
+                output_root: None,
+            });
+        }
+        if items.len() > MAX_IMAGES_PER_SCRIPT {
+            return Err(format!(
+                "IMAGE_COUNT_LIMIT: image insertion limit exceeded (max {MAX_IMAGES_PER_SCRIPT} images per script)."
+            ));
+        }
+        let mut prep_inputs: Vec<(String, u32)> = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            if item.virtual_path.trim().is_empty() {
+                return Err(format!("items[{idx}].virtual_path cannot be empty"));
+            }
+            let max_dim = match item.max_dim_px {
+                Some(px) if (MIN_MAX_DIM_PX..=HARD_MAX_DIM_PX).contains(&px) => px,
+                Some(px) => {
+                    return Err(format!(
+                        "max_dim_px must be between {MIN_MAX_DIM_PX} and {HARD_MAX_DIM_PX}, got {px}"
+                    ));
+                }
+                None => DEFAULT_MAX_DIM_PX,
+            };
+            prep_inputs.push((item.virtual_path.clone(), max_dim));
+        }
+
+        let mut mounts = ReadOnlyMounts::from_specs(&mount_specs).map_err(|e| e.to_string())?;
+        let mut image_cache = io_helpers::ImageCache::new();
+        let prepared_list = io_helpers::prepare_images_batch_parallel(
+            &mut mounts,
+            &prep_inputs,
+            &mut image_cache,
+            MAX_TOTAL_IMAGE_BYTES,
+            None,
+            cancel.as_ref(),
+        )
+        .map_err(|e| e.message)?;
+
+        let mut cell_edits: BTreeMap<usize, BTreeMap<(u32, u32), StagedCellEdit>> =
+            BTreeMap::new();
+        let mut cell_images: BTreeMap<String, CellImage> = BTreeMap::new();
+        let mut known_images = existing_cell_images;
+        let mut pictures: Vec<StagedPicture> = Vec::new();
+        let mut stats = HostBridgeStats::default();
+
+        for (item, prepared) in items.into_iter().zip(prepared_list) {
+            let file_label = item
+                .virtual_path
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if item.fit_mode == "embed" {
+                let alt = file_label.unwrap_or_else(|| "image".to_owned());
+                let data_arc = prepared.bytes;
+                let mut hash = Sha256::new();
+                hash.update(data_arc.as_slice());
+                hash.update(alt.as_bytes());
+                let base_id = format!("ID_{}", hex::encode_upper(&hash.finalize()[..16]));
+                let mut id = base_id.clone();
+                let mut suffix = 1u32;
+                while known_images
+                    .get(&id)
+                    .is_some_and(|existing| existing.as_slice() != data_arc.as_slice())
+                {
+                    id = format!("{base_id}_{suffix}");
+                    suffix = suffix.saturating_add(1);
+                }
+                known_images.insert(id.clone(), Arc::clone(&data_arc));
+                let asset = CellImage {
+                    data: data_arc,
+                    ext: prepared.ext.clone(),
+                    alt: alt.clone(),
+                    width: prepared.stored_width,
+                    height: prepared.stored_height,
+                };
+                let formula = format!("_xlfn.DISPIMG(\"{id}\",1)");
+                let cell = Cell {
+                    value: Value::Text(alt.into()),
+                    formula: Some(formula.into()),
+                };
+                cell_images.entry(id.clone()).or_insert(asset);
+                let entry = cell_edits
+                    .entry(si)
+                    .or_default()
+                    .entry((item.row, item.col))
+                    .or_default();
+                entry.merge_from(StagedCellEdit {
+                    cell: Some(cell),
+                    embed_image_id: Some(id),
+                    ..Default::default()
+                });
+                stats.images_inserted += 1;
+            } else {
+                let (rect, off, contain_dims) = match item.fit_mode {
+                    "contain" => (
+                        (item.row, item.col, item.row, item.col),
+                        [0; 4],
+                        Some((prepared.stored_width, prepared.stored_height)),
+                    ),
+                    "stretch" => (
+                        (
+                            item.row,
+                            item.col,
+                            item.row.saturating_add(1).min(1_048_575),
+                            item.col.saturating_add(1).min(16_383),
+                        ),
+                        [0; 4],
+                        None,
+                    ),
+                    _ => {
+                        let cols = (prepared.stored_width.saturating_add(63) / 64).max(1);
+                        let rows = (prepared.stored_height.saturating_add(19) / 20).max(1);
+                        (
+                            (
+                                item.row,
+                                item.col,
+                                item.row.saturating_add(rows).min(1_048_575),
+                                item.col.saturating_add(cols).min(16_383),
+                            ),
+                            [0; 4],
+                            None,
+                        )
+                    }
+                };
+                let part = sheetcore::pic_write::memory_part(&prepared.bytes, &prepared.ext);
+                let pic_num = existing_picture_count + pictures.len() + 1;
+                let pic_name = file_label.unwrap_or_else(|| format!("图片 {pic_num}"));
+                let picture = Picture {
+                    rect,
+                    off,
+                    part,
+                    data: Some(prepared.bytes),
+                    ext: prepared.ext.clone(),
+                    name: pic_name,
+                    rot_deg: 0.0,
+                    crop: [0.0; 4],
+                };
+                pictures.push(StagedPicture {
+                    picture,
+                    contain_dims,
+                });
+                stats.images_inserted += 1;
+            }
+        }
+
+        let mut pictures_map = BTreeMap::new();
+        if !pictures.is_empty() {
+            pictures_map.insert(si, pictures);
+        }
+        Ok(Self {
+            orig_sheet_ids,
+            sheet_ops: Vec::new(),
+            cell_edits,
+            cell_images,
+            row_heights: BTreeMap::new(),
+            col_widths: BTreeMap::new(),
+            pictures: pictures_map,
+            final_active_sheet: None,
+            stats,
+            exported_files: Vec::new(),
+            output_root: None,
+        })
+    }
+
     /// True when the script staged no workbook mutations (exports may still exist).
     pub fn is_empty(&self) -> bool {
         self.sheet_ops.is_empty()
@@ -927,6 +1189,7 @@ pub struct WorkbookBridge {
     final_active_sheet: Option<usize>,
     total_image_bytes: usize,
     image_cache: io_helpers::ImageCache,
+    table_wb_cache: io_helpers::TableWorkbookCache,
     file_usage: file_workflow::FileUsage,
     business: crate::ai_agent::business::Receipt,
     analyzed_workbook: bool,
@@ -963,6 +1226,27 @@ impl WorkbookBridge {
             None => None,
         };
         Self::with_snapshot(Self::capture_workbook(wb, live), active_sheet_idx, mounts, output_guard)
+    }
+
+    /// Build a host bridge directly from a workbook already captured via [`Self::capture_workbook`],
+    /// eliminating redundant second `capture_workbook` clones.
+    pub(crate) fn from_captured_snapshot(
+        captured: Arc<Workbook>,
+        active_sheet_idx: usize,
+        input_mounts: &[MountSpec],
+        output_dir: Option<OutputDirSpec>,
+    ) -> Result<Self, GuardError> {
+        let mounts = ReadOnlyMounts::from_specs(input_mounts)?;
+        let output_guard = match output_dir {
+            Some(spec) => Some(CreateOnlyOutputDir::new(spec)?),
+            None => None,
+        };
+        Self::with_snapshot(
+            Arc::unwrap_or_clone(captured),
+            active_sheet_idx,
+            mounts,
+            output_guard,
+        )
     }
 
     pub(crate) fn capture_workbook(wb: &Workbook, live: &Workbook) -> Workbook {
@@ -1018,6 +1302,7 @@ impl WorkbookBridge {
             final_active_sheet: None,
             total_image_bytes: 0,
             image_cache: io_helpers::ImageCache::new(),
+            table_wb_cache: io_helpers::TableWorkbookCache::default(),
             file_usage: Default::default(),
             business: Default::default(),
             analyzed_workbook: false,
@@ -2569,7 +2854,7 @@ impl WorkbookBridge {
             );
         };
         let staged = self.pictures.get(&si).into_iter().flatten().map(|sp| &sp.picture);
-        match io_helpers::export_filtered_xlsx_file(
+        match io_helpers::export_filtered_xlsx_file_cancelable(
             output_dir,
             &self.working_wb,
             si,
@@ -2580,6 +2865,7 @@ impl WorkbookBridge {
             include_images,
             values_only,
             self.progress.as_deref(),
+            self.cancel.as_ref(),
         ) {
             Ok(receipt) => {
                 self.stats.files_exported += 1;
