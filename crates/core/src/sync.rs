@@ -1667,49 +1667,58 @@ impl AxisStyleSpanPatch {
         Self { palette, rows, cols }
     }
 
-    /// Expand spans into bounded legacy [`AxisStylePatch`] chunks for Gen 8 / legacy peers.
-    pub fn to_legacy_chunks(&self, max_entries_per_chunk: usize) -> Vec<AxisStylePatch> {
+    /// Stream bounded legacy [`AxisStylePatch`] chunks for Gen 8 / legacy peers without
+    /// expanding all spans into memory at once. Returns early if `f` returns `false`.
+    pub fn for_each_legacy_chunk(
+        &self,
+        max_entries_per_chunk: usize,
+        mut f: impl FnMut(AxisStylePatch) -> bool,
+    ) {
         let cap = max_entries_per_chunk.max(1);
-        let mut out = Vec::new();
-        let mut cur_rows = Vec::new();
-        let mut cur_cols = Vec::new();
+        let mut cur_rows = Vec::with_capacity(cap.min(256));
         for &(lo, hi, idx) in &self.rows {
             let st = idx.and_then(|i| self.palette.get(i as usize).cloned());
             for r in lo..=hi {
                 cur_rows.push((r, st.clone()));
                 if cur_rows.len() >= cap {
-                    out.push(AxisStylePatch {
+                    if !f(AxisStylePatch {
                         rows: std::mem::take(&mut cur_rows),
                         cols: Vec::new(),
-                    });
+                    }) {
+                        return;
+                    }
                 }
             }
         }
-        if !cur_rows.is_empty() {
-            out.push(AxisStylePatch {
-                rows: std::mem::take(&mut cur_rows),
+        if !cur_rows.is_empty()
+            && !f(AxisStylePatch {
+                rows: cur_rows,
                 cols: Vec::new(),
-            });
+            })
+        {
+            return;
         }
+        let mut cur_cols = Vec::with_capacity(cap.min(256));
         for &(lo, hi, idx) in &self.cols {
             let st = idx.and_then(|i| self.palette.get(i as usize).cloned());
             for c in lo..=hi {
                 cur_cols.push((c, st.clone()));
                 if cur_cols.len() >= cap {
-                    out.push(AxisStylePatch {
+                    if !f(AxisStylePatch {
                         rows: Vec::new(),
                         cols: std::mem::take(&mut cur_cols),
-                    });
+                    }) {
+                        return;
+                    }
                 }
             }
         }
         if !cur_cols.is_empty() {
-            out.push(AxisStylePatch {
+            let _ = f(AxisStylePatch {
                 rows: Vec::new(),
                 cols: cur_cols,
             });
         }
-        out
     }
 }
 
@@ -6760,6 +6769,10 @@ fn rewrite_formula_through_pending(
 #[derive(Clone, Debug)]
 pub struct BaselineBook {
     pub site: u32,
+    /// Authoritative logical timestamp floor of cells stored in this baseline (`1` on initial
+    /// seed; `saved_clock.max(1)` after post-save compaction so delayed stale ops cannot overwrite
+    /// compacted cells).
+    pub base_ts: u64,
     pub sheets: Vec<Sheet>,
     pub styles: Arc<crate::style::StyleTable>,
     /// Source grid for rewriting formulas in the room snapshot, never sent as a capability.
@@ -6770,8 +6783,13 @@ pub struct BaselineBook {
 
 impl BaselineBook {
     pub fn from_workbook(site: u32, wb: &crate::model::Workbook) -> Self {
+        Self::from_workbook_at(site, wb, 1)
+    }
+
+    pub fn from_workbook_at(site: u32, wb: &crate::model::Workbook, base_ts: u64) -> Self {
         Self {
             site,
+            base_ts: base_ts.max(1),
             sheets: wb.sheets.iter().map(Sheet::search_snapshot).collect(),
             styles: Arc::new(wb.styles.clone()),
             biff8: wb.biff8_source.is_some(),
@@ -7018,7 +7036,7 @@ impl BaselineBook {
             col,
             value,
             formula,
-            ts: 1,
+            ts: self.base_ts,
             site: self.site,
         })
     }
@@ -8769,7 +8787,7 @@ impl Peer {
             }
             std::collections::btree_map::Entry::Vacant(vac) => {
                 if let Some(base) = self.cells.baseline.as_ref()
-                    && (op.ts, op.site) <= (1, base.site)
+                    && (op.ts, op.site) <= (base.base_ts, base.site)
                     && !self.cells.removed_baseline.contains(&key)
                     && base.has_cell(op.sheet, op.row, op.col)
                 {
@@ -8799,15 +8817,15 @@ impl Peer {
         if batch.len() < 32 {
             return None;
         }
-        let base_site = self.cells.baseline.as_ref().map(|b| b.site);
+        let base_stamp = self.cells.baseline.as_ref().map(|b| (b.base_ts, b.site));
         let mut prev_key: Option<(usize, u32, u32)> = None;
         let mut max_ts = self.clock;
         for op in batch {
             if !op.is_valid() {
                 return None;
             }
-            if let Some(bs) = base_site
-                && (op.ts, op.site) <= (1, bs)
+            if let Some((bt, bs)) = base_stamp
+                && (op.ts, op.site) <= (bt, bs)
             {
                 return None;
             }
@@ -9073,7 +9091,7 @@ impl Peer {
                             col,
                             value: ValueWire::from(&cell.value),
                             formula: cell.formula.clone(),
-                            ts: 1,
+                            ts: base.base_ts,
                             site: base.site,
                         },
                     );
@@ -11866,23 +11884,59 @@ mod tests {
             other => panic!("unexpected decoded msg: {other:?}"),
         }
 
-        // CellOps::compact_overlay_into_baseline rebases old entries and keeps newer concurrent ops.
+        // Streaming legacy chunker stops early without expanding all 1M rows.
+        let mut streamed_chunks = 0usize;
+        patch.for_each_legacy_chunk(2_048, |ch| {
+            assert_eq!(ch.rows.len(), 2_048);
+            streamed_chunks += 1;
+            streamed_chunks < 2
+        });
+        assert_eq!(streamed_chunks, 2);
+
+        // CellOps::compact_overlay_into_baseline rebases old entries with preserved `base_ts`,
+        // keeps newer concurrent ops, and rejects delayed stale ops with `ts < cutoff`.
         let mut wb = crate::model::Workbook::new_blank();
         wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
         wb.sheets[0].set(1, 0, Cell { value: Value::Number(20.0), formula: None });
         let mut peer = Peer::new(1);
         peer.seed_workbook(&wb);
-        let _ = peer.local_set(0, 0, 0, &Cell { value: Value::Number(11.0), formula: None });
-        let _ = peer.local_set(0, 1, 0, &Cell { value: Value::Number(21.0), formula: None });
+        peer.clock = 499;
+        let _ = peer.local_set(0, 0, 0, &Cell { value: Value::Number(11.0), formula: None }); // ts=500
+        let _ = peer.local_set(0, 1, 0, &Cell { value: Value::Number(21.0), formula: None }); // ts=501
         let cutoff = peer.clock;
-        let _ = peer.local_set(0, 2, 0, &Cell { value: Value::Number(31.0), formula: None });
+        let _ = peer.local_set(0, 2, 0, &Cell { value: Value::Number(31.0), formula: None }); // ts=502
         wb.sheets[0].set(0, 0, Cell { value: Value::Number(11.0), formula: None });
         wb.sheets[0].set(1, 0, Cell { value: Value::Number(21.0), formula: None });
-        let saved_base = BaselineBook::from_workbook(1, &wb);
+        let saved_base = BaselineBook::from_workbook_at(1, &wb, cutoff);
         let evicted = peer.cells.compact_overlay_into_baseline(saved_base, cutoff);
         assert_eq!(evicted, 2);
         assert_eq!(peer.cells.overlay_len(), 1);
         assert_eq!(peer.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(11.0));
+        assert_eq!(peer.cells.get(&(0, 0, 0)).unwrap().ts, cutoff);
         assert_eq!(peer.cells.get(&(0, 2, 0)).unwrap().value, ValueWire::Number(31.0));
+        // Delayed op with ts=400 < cutoff must NOT overwrite compacted cell (0, 0).
+        let stale = Op {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            value: ValueWire::Number(999.0),
+            formula: None,
+            ts: 400,
+            site: 2,
+        };
+        assert!(!peer.apply(stale), "delayed op ts < cutoff must be rejected after compaction");
+        assert_eq!(peer.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(11.0));
+        // Newer op with ts > cutoff must still win.
+        let newer = Op {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            value: ValueWire::Number(777.0),
+            formula: None,
+            ts: cutoff + 5,
+            site: 2,
+        };
+        assert!(peer.apply(newer));
+        assert_eq!(peer.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(777.0));
     }
 }

@@ -2100,11 +2100,12 @@ impl SheetApp {
                                 self.status = protected_axis::LIMIT_MESSAGE.into();
                                 continue;
                             } else {
-                                span_patch
-                                    .to_legacy_chunks(2_048)
-                                    .into_iter()
-                                    .next()
-                                    .unwrap_or_default()
+                                let mut first = sheetcore::sync::AxisStylePatch::default();
+                                span_patch.for_each_legacy_chunk(2_048, |ch| {
+                                    first = ch;
+                                    false
+                                });
+                                first
                             }
                         } else {
                             legacy_opt.unwrap_or_default()
@@ -3977,8 +3978,12 @@ impl SheetApp {
                         && let Some(peer) = self.doc.collab.peer.as_mut()
                         && peer.cells.overlay_len() >= PEER_OVERLAY_COMPACT_THRESHOLD
                     {
-                        let cutoff = clock.max(acked_op_ts);
-                        let base = sheetcore::sync::BaselineBook::from_workbook(peer.site, &self.wb);
+                        let cutoff = clock.max(acked_op_ts).max(1);
+                        let base = sheetcore::sync::BaselineBook::from_workbook_at(
+                            peer.site,
+                            &self.wb,
+                            cutoff,
+                        );
                         let evicted = peer.cells.compact_overlay_into_baseline(base, cutoff);
                         if evicted > 0 {
                             crate::recalc_sched::collect_current_thread_heap();

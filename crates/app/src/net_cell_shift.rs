@@ -1969,14 +1969,13 @@ impl CellShiftHost {
         manual_calc: bool,
         is_capture_point: bool,
     ) {
-        self.sync_app_overlay_state_with_stamp(wb, 0, 0, manual_calc, is_capture_point);
+        self.sync_app_overlay_state_with_stamp(wb, None, manual_calc, is_capture_point);
     }
 
     pub(super) fn sync_app_overlay_state_with_stamp(
         &self,
         wb: &sheetcore::Workbook,
-        doc_gen: u64,
-        wb_epoch: u64,
+        stamp_keys: Option<(u64, u64)>,
         manual_calc: bool,
         is_capture_point: bool,
     ) {
@@ -1988,10 +1987,13 @@ impl CellShiftHost {
         {
             return;
         }
-        let stamp = workbook_fast_sync_stamp(wb, doc_gen, wb_epoch, manual_calc);
+        let stamp = stamp_keys.map(|(doc_gen, wb_epoch)| {
+            workbook_fast_sync_stamp(wb, doc_gen, wb_epoch, manual_calc)
+        });
         if !is_capture_point
+            && let Some(cur_stamp) = stamp
             && self.app_tracks_overlay.load(Ordering::Acquire)
-            && *lock_unpoison(&self.app_overlay_sync_stamp) == Some(stamp)
+            && *lock_unpoison(&self.app_overlay_sync_stamp) == Some(cur_stamp)
         {
             return;
         }
@@ -2002,7 +2004,7 @@ impl CellShiftHost {
             self.app_overlay_uncacheable.store(true, Ordering::Release);
             self.cached_overlay_tag.store(0, Ordering::Release);
             *lock_unpoison(&self.app_overlay_fp) = None;
-            *lock_unpoison(&self.app_overlay_sync_stamp) = Some(stamp);
+            *lock_unpoison(&self.app_overlay_sync_stamp) = stamp;
             {
                 let mut cache = lock_unpoison(&self.overlay_cache);
                 cache.cached = None;
@@ -2038,7 +2040,7 @@ impl CellShiftHost {
             });
         }
         drop(prev_guard);
-        *lock_unpoison(&self.app_overlay_sync_stamp) = Some(stamp);
+        *lock_unpoison(&self.app_overlay_sync_stamp) = stamp;
         self.app_tracks_overlay.store(true, Ordering::Release);
         if changed {
             // If we are right at a `CaptureCellShiftOverlay` point and the cached overlay is
@@ -4111,8 +4113,8 @@ impl CellShiftHost {
         if id == 0 || !patch.wire_valid() {
             return Err("无效的透视表同步操作".into());
         }
-        let has_peers = self.has_pivot_sync_peers();
-        if !has_peers {
+        let has_pivot_peers = self.has_pivot_sync_peers();
+        if !has_pivot_peers {
             check_pivot_sync_wire_len(&patch)?;
             #[cfg(test)]
             {
@@ -4149,29 +4151,27 @@ impl CellShiftHost {
             self.store_seeded_overlay(wm.overlay_rev, wm.save_gen, wm.current_overlay_tag(), ov);
         }
         drop(wm);
-        if has_peers {
-            let (pivot_peers, legacy_peers) = lock_unpoison(&self.roster).split_pivot_sync_senders(None);
-            if !pivot_peers.is_empty() {
-                #[cfg(test)]
-                {
-                    lock_unpoison(&self.transactions).preencoded_room_deliveries += 1;
-                }
-                let _ = self.cmd.send(Cmd::Deliver(
-                    pivot_peers,
-                    RoomChange::HostPivotSync {
-                        site,
-                        id,
-                        first_ts,
-                        seq,
-                        patch: patch.clone(),
-                        #[cfg(test)]
-                        ser_counter: Arc::clone(&self.bg_pivot_sync_json_serializations),
-                    },
-                ));
+        let (pivot_peers, legacy_peers) = lock_unpoison(&self.roster).split_pivot_sync_senders(None);
+        if !pivot_peers.is_empty() {
+            #[cfg(test)]
+            {
+                lock_unpoison(&self.transactions).preencoded_room_deliveries += 1;
             }
-            if !legacy_peers.is_empty() && !patch.changes_sheets() {
-                self.deliver_pivot_sync_legacy_peers(legacy_peers, site, first_ts, &patch);
-            }
+            let _ = self.cmd.send(Cmd::Deliver(
+                pivot_peers,
+                RoomChange::HostPivotSync {
+                    site,
+                    id,
+                    first_ts,
+                    seq,
+                    patch: patch.clone(),
+                    #[cfg(test)]
+                    ser_counter: Arc::clone(&self.bg_pivot_sync_json_serializations),
+                },
+            ));
+        }
+        if !legacy_peers.is_empty() && !patch.changes_sheets() {
+            self.deliver_pivot_sync_legacy_peers(legacy_peers, site, first_ts, &patch);
         }
         if let Some(ts) = accepted_ts {
             emit_room_watermark_ack(&self.cmd, &self.roster, seq, revision, site, ts);
@@ -4769,7 +4769,12 @@ impl Net {
         manual_calc: bool,
     ) {
         if let Some(host) = &self.shift_host {
-            host.sync_app_overlay_state_with_stamp(wb, doc_gen, wb_epoch, manual_calc, false);
+            host.sync_app_overlay_state_with_stamp(
+                wb,
+                Some((doc_gen, wb_epoch)),
+                manual_calc,
+                false,
+            );
         }
     }
     pub(crate) fn note_app_overlay_captured(&self, wb: &sheetcore::Workbook, manual_calc: bool) {
@@ -6441,12 +6446,17 @@ mod shift_journal_tests {
         // Mutating doc_gen without changing overlay metadata re-checks once and keeps cache live.
         host.sync_app_overlay_state_stamped(&wb, 11, 1, false);
         assert_eq!(host.overlay_hash_runs_for_test(), after_first + 1);
-        // Mutating manual_calc triggers a re-check and invalidates the cached overlay.
-        host.sync_app_overlay_state_stamped(&wb, 11, 1, true);
-        assert_eq!(host.overlay_hash_runs_for_test(), after_first + 2);
-        // Once invalidated, subsequent frames short-circuit in O(1) until the next capture.
-        wb.sheets[0].name = "Renamed".into();
-        host.sync_app_overlay_state_stamped(&wb, 12, 1, true);
+        // Un-stamped sync_app_overlay_state must NEVER falsely short-circuit when overlay metadata
+        // (such as sheet name) mutates without a stamped doc_gen/wb_epoch.
+        wb.sheets[0].name = "RenamedUnstamped".into();
+        host.sync_app_overlay_state(&wb, false);
+        assert_eq!(
+            host.overlay_hash_runs_for_test(),
+            after_first + 2,
+            "un-stamped sync_app_overlay_state must rehash and detect sheet rename"
+        );
+        // Once invalidated by the rename above, subsequent frames short-circuit in O(1).
+        host.sync_app_overlay_state_stamped(&wb, 12, 1, false);
         assert_eq!(host.overlay_hash_runs_for_test(), after_first + 2);
     }
 }

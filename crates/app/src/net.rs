@@ -3289,6 +3289,11 @@ struct HostWatermark {
     readback_gen: u64,
     op_seqs: SeqMap,
     style_seqs: SeqMap,
+    /// Minimum watermark sequence that may still serve a watermark-delta resume/checkpoint.
+    /// Raised to `self.seq` whenever `compact_host_shadow_grids_after_save` folds `state`/`host_styles`
+    /// into `host_baseline`, forcing pre-compaction reconnectors onto a full snapshot instead of
+    /// dropping compacted edits.
+    min_delta_wm: u64,
     log_floor_seq: u64,
     op_log: SeqLog,
     style_log: SeqLog,
@@ -3321,6 +3326,7 @@ impl Default for HostWatermark {
             readback_gen: 0,
             op_seqs: SeqMap::new(),
             style_seqs: SeqMap::new(),
+            min_delta_wm: 0,
             log_floor_seq: 0,
             op_log: SeqLog::default(),
             style_log: SeqLog::default(),
@@ -5899,6 +5905,22 @@ fn update_host_shared_ops(
     max_clock: &AtomicU64,
     ops: impl IntoIterator<Item = Arc<Op>>,
 ) -> bool {
+    update_host_shared_ops_with_baseline(None, state, delta, formula_keys, max_clock, ops)
+}
+
+fn update_host_shared_ops_with_baseline(
+    baseline: Option<&BaselineBook>,
+    state: &Mutex<Arc<Grid<Op>>>,
+    delta: &Mutex<Arc<Grid<Op>>>,
+    formula_keys: &Mutex<BTreeSet<(usize, u32, u32)>>,
+    max_clock: &AtomicU64,
+    ops: impl IntoIterator<Item = Arc<Op>>,
+) -> bool {
+    let beats_baseline = |op: &Op| -> bool {
+        baseline.is_none_or(|b| {
+            (op.ts, op.site) > (b.base_ts, b.site) || !b.has_cell(op.sheet, op.row, op.col)
+        })
+    };
     let iter = ops.into_iter();
     if iter.size_hint().0 > 64 {
         let mut batch: Vec<(SeqKey, Arc<Op>)> = Vec::with_capacity(iter.size_hint().0);
@@ -5943,7 +5965,10 @@ fn update_host_shared_ops(
 
         if shared_tree {
             let next_state = state.update_many(batch, |key, op, cur| {
-                let wins = cur.is_none_or(|(_, v)| (op.ts, op.site) > (v.ts, v.site));
+                let wins = cur.map_or_else(
+                    || beats_baseline(&op),
+                    |(_, v)| (op.ts, op.site) > (v.ts, v.site),
+                );
                 if wins {
                     if op.formula.is_some() {
                         new_fkeys.push(key);
@@ -5961,7 +5986,10 @@ fn update_host_shared_ops(
             let next_state = state.update_many(
                 batch.iter().map(|(k, op)| (*k, Arc::clone(op))),
                 |key, op, cur| {
-                    let wins = cur.is_none_or(|(_, v)| (op.ts, op.site) > (v.ts, v.site));
+                    let wins = cur.map_or_else(
+                        || beats_baseline(&op),
+                        |(_, v)| (op.ts, op.site) > (v.ts, v.site),
+                    );
                     if wins {
                         if op.formula.is_some() {
                             new_fkeys.push(key);
@@ -5975,7 +6003,10 @@ fn update_host_shared_ops(
                 },
             );
             let next_delta = delta.update_many(batch, |key, op, cur| {
-                let wins = cur.is_none_or(|(_, v)| (op.ts, op.site) > (v.ts, v.site));
+                let wins = cur.map_or_else(
+                    || beats_baseline(&op),
+                    |(_, v)| (op.ts, op.site) > (v.ts, v.site),
+                );
                 if wins {
                     Some((key, op))
                 } else {
@@ -6018,15 +6049,16 @@ fn update_host_shared_ops(
     for op in iter {
         batch_max_ts = batch_max_ts.max(op.ts);
         let key = (op.sheet, op.row, op.col);
-        let wins = state_map
-            .get(&key)
-            .is_none_or(|v| (op.ts, op.site) > (v.ts, v.site));
+        let wins = state_map.get(&key).map_or_else(
+            || beats_baseline(&op),
+            |v| (op.ts, op.site) > (v.ts, v.site),
+        );
         let has_formula = op.formula.is_some();
         if let Some(dmap) = delta_map.as_deref_mut() {
             if wins {
                 state_map.insert_cow(key, Arc::clone(&op));
+                upsert(dmap, &op);
             }
-            upsert(dmap, &op);
         } else if wins {
             state_map.insert_cow(key, op);
         }
@@ -8232,7 +8264,7 @@ fn stream_snapshot_ops(
                     col,
                     value: (&cell.value).into(),
                     formula: cell.formula.clone(),
-                    ts: 1,
+                    ts: base.base_ts,
                     site: base.site,
                 };
                 let text_len = op.value.text_payload_len();
@@ -10538,6 +10570,19 @@ impl Net {
         saved_clock: u64,
     ) -> bool {
         const HOST_SHADOW_COMPACT_THRESHOLD: usize = 16_384;
+        self.compact_host_shadow_grids_after_save_with_threshold(
+            saved_wb,
+            saved_clock,
+            HOST_SHADOW_COMPACT_THRESHOLD,
+        )
+    }
+
+    fn compact_host_shadow_grids_after_save_with_threshold(
+        &self,
+        saved_wb: &sheetcore::Workbook,
+        saved_clock: u64,
+        threshold: usize,
+    ) -> bool {
         if !self.hosting || saved_wb.dirty {
             return false;
         }
@@ -10549,8 +10594,8 @@ impl Net {
         ) else {
             return false;
         };
-        let needs_compact = lock_unpoison(state).len() >= HOST_SHADOW_COMPACT_THRESHOLD
-            || lock_unpoison(styles).len() >= HOST_SHADOW_COMPACT_THRESHOLD;
+        let needs_compact = lock_unpoison(state).len() >= threshold
+            || lock_unpoison(styles).len() >= threshold;
         if !needs_compact {
             return false;
         }
@@ -10571,8 +10616,13 @@ impl Net {
         if !lock_unpoison(wm).clean_since_seed_or_save {
             return false;
         }
-        // Build new immutable BaselineBook before swapping grids.
-        let next_base = Arc::new(BaselineBook::from_workbook(self.site, saved_wb));
+        // Build new immutable BaselineBook preserving `saved_clock.max(1)` as its LWW floor
+        // so delayed stale ops with `ts < saved_clock` cannot overwrite compacted saved cells.
+        let next_base = Arc::new(BaselineBook::from_workbook_at(
+            self.site,
+            saved_wb,
+            saved_clock.max(1),
+        ));
         let old_base = lock_unpoison(baseline).replace(next_base);
         let old_state = std::mem::replace(&mut *lock_unpoison(state), Arc::new(Grid::default()));
         let old_styles = std::mem::replace(&mut *lock_unpoison(styles), Arc::new(Grid::default()));
@@ -10593,6 +10643,16 @@ impl Net {
         }
         {
             let mut w = lock_unpoison(wm);
+            // Raise the delta-resume floor to `w.seq` so any guest resuming from a pre-compaction
+            // watermark receives a full snapshot from the rebased `host_baseline` instead of
+            // missing compacted overlay entries.
+            w.min_delta_wm = w.min_delta_wm.max(w.seq);
+            w.log_floor_seq = w.log_floor_seq.max(w.seq);
+            w.op_seqs = SeqMap::new();
+            w.style_seqs = SeqMap::new();
+            w.op_log.clear();
+            w.style_log.clear();
+            Arc::make_mut(&mut w.checkpoints).clear();
             w.bump_all_snapshot_revs();
         }
         drop(_order);
@@ -10816,7 +10876,14 @@ impl Net {
                 let revert_legacy = revert_spans
                     .as_ref()
                     .filter(|s| s.total_indices() <= 2_048)
-                    .and_then(|s| s.to_legacy_chunks(2_048).into_iter().next());
+                    .and_then(|s| {
+                        let mut first = None;
+                        s.for_each_legacy_chunk(2_048, |ch| {
+                            first = Some(ch);
+                            false
+                        });
+                        first
+                    });
                 let _ = self.evt_tx.send(NetEvent::WriteRejected {
                     holder,
                     holder_name,
@@ -10962,20 +11029,24 @@ impl Net {
                     ts: 0,
                     patch: span_patch,
                 }));
-            } else {
-                let patch = legacy_opt.unwrap_or_else(|| {
-                    span_patch
-                        .to_legacy_chunks(2_048)
-                        .into_iter()
-                        .next()
-                        .unwrap_or_default()
-                });
+            } else if let Some(patch) = legacy_opt {
                 let _ = self.cmd.send(Cmd::Style(Msg::AxisStyleOp {
                     site: self.site,
                     sheet,
                     ts: 0,
                     patch,
                 }));
+            } else {
+                span_patch.for_each_legacy_chunk(2_048, |patch| {
+                    self.cmd
+                        .send(Cmd::Style(Msg::AxisStyleOp {
+                            site: self.site,
+                            sheet,
+                            ts: 0,
+                            patch,
+                        }))
+                        .is_ok()
+                });
             }
         }
     }
@@ -12228,7 +12299,7 @@ fn host_initialized(
                                     }
                                 }
                                 if !legacy_peers.is_empty() {
-                                    for chunk in patch.to_legacy_chunks(2_048) {
+                                    patch.for_each_legacy_chunk(2_048, |chunk| {
                                         let msg = Msg::AxisStyleOp {
                                             site,
                                             sheet,
@@ -12247,9 +12318,10 @@ fn host_initialized(
                                             let _ = dispatch_events.send(NetEvent::Error(
                                                 "协作修改未能完整发送".into(),
                                             ));
-                                            break;
+                                            return false;
                                         }
-                                    }
+                                        true
+                                    });
                                 }
                             }
                             RoomChange::Message(msg) => match &msg {
@@ -13315,6 +13387,7 @@ fn host_initialized(
                                 let can_resume = !resume_room.is_empty()
                                     && resume_room == room_session_id
                                     && resume_watermark >= 1
+                                    && resume_watermark >= wm_snapshot.min_delta_wm
                                     && resume_watermark >= wm_snapshot.meta_floor_seq
                                     && resume_watermark <= current_wm
                                     && resume_struct_rev >= struct_base_rev
@@ -13333,6 +13406,7 @@ fn host_initialized(
                                 let can_checkpoint_delta = !can_resume
                                     && checkpoint_match.is_some_and(|(cp_wm, cp_srev)| {
                                         cp_wm >= 1
+                                            && cp_wm >= wm_snapshot.min_delta_wm
                                             && cp_wm >= wm_snapshot.meta_floor_seq
                                             && cp_wm <= current_wm
                                             && cp_srev >= struct_base_rev
@@ -14344,7 +14418,15 @@ fn host_initialized(
                                     }
                                 }
                                 let shared: Vec<Arc<Op>> = ops.iter().cloned().map(Arc::new).collect();
-                                let touched_formula = update_host_shared_ops(&state, &delta_ops, &formula_keys, &host_max_clock, shared.iter().cloned());
+                                let base_arc = host_baseline.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let touched_formula = update_host_shared_ops_with_baseline(
+                                    base_arc.as_deref(),
+                                    &state,
+                                    &delta_ops,
+                                    &formula_keys,
+                                    &host_max_clock,
+                                    shared.iter().cloned(),
+                                );
                                 let seq = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).record_ops_with_overlay(shared.iter().map(Arc::as_ref), touched_formula);
                                 let struct_rev = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
                                 queue_room_change(&cmd, &roster, Some(conn_site), RoomChange::SharedCells(shared));
@@ -14797,6 +14879,7 @@ fn host_initialized(
                                 let struct_rev = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
                                 let exclude = (!can_sort.load(Ordering::Acquire)).then_some(conn_site);
                                 let is_small = patch.rows.len() + patch.cols.len() <= STYLE_PALETTE_EVENT_THRESHOLD;
+                                let span_for_evt = (!is_small).then(|| span_patch.clone());
                                 queue_room_change(
                                     &cmd,
                                     &roster,
@@ -14805,22 +14888,22 @@ fn host_initialized(
                                         site: conn_site,
                                         sheet,
                                         ts,
-                                        patch: if is_small { span_patch } else { span_patch.clone() },
+                                        patch: span_patch,
                                     },
                                 );
                                 emit_room_watermark(&cmd, &roster, seq, struct_rev);
-                                if is_small {
+                                if let Some(evt_patch) = span_for_evt {
+                                    let _ = evt_tx.send(NetEvent::AxisStyleSpans {
+                                        site: conn_site,
+                                        sheet,
+                                        patch: evt_patch,
+                                        snapshot: false,
+                                    });
+                                } else {
                                     let _ = evt_tx.send(NetEvent::AxisStyles {
                                         site: conn_site,
                                         sheet,
                                         patch,
-                                        snapshot: false,
-                                    });
-                                } else {
-                                    let _ = evt_tx.send(NetEvent::AxisStyleSpans {
-                                        site: conn_site,
-                                        sheet,
-                                        patch: AxisStyleSpanPatch::from_legacy(&patch),
                                         snapshot: false,
                                     });
                                 }
@@ -14856,14 +14939,14 @@ fn host_initialized(
                                         .unwrap_or_else(|e| e.into_inner())
                                         .authoritative_axis_span_revert(sheet, &patch);
                                     let send_inline_legacy = revert_spans.total_indices() <= 2_048;
-                                    let revert_axis_styles = send_inline_legacy
-                                        .then(|| {
-                                            revert_spans
-                                                .to_legacy_chunks(2_048)
-                                                .into_iter()
-                                                .next()
-                                                .unwrap_or_default()
+                                    let revert_axis_styles = send_inline_legacy.then(|| {
+                                        let mut first = AxisStylePatch::default();
+                                        revert_spans.for_each_legacy_chunk(2_048, |ch| {
+                                            first = ch;
+                                            false
                                         });
+                                        first
+                                    });
                                     let _ = host_dispatch.push_priority(Cmd::Deliver(
                                         vec![tx.clone()],
                                         RoomChange::Message(Msg::WriteDeny {
@@ -25656,5 +25739,209 @@ mod perf_regression_tests {
         assert_eq!(evicted, vec![7]);
         assert!(!roster.auth_hashes.contains_key(&7));
         assert!(roster.auth_hashes.contains_key(&8));
+    }
+
+    #[test]
+    fn host_post_save_compaction_forces_full_snapshot_on_pre_compaction_reconnect_and_preserves_lww_ts() {
+        let _env = crate::test_env::TestEnv::new("host-compact-wm-lww");
+        let (host, port) = host_for_test(1, "Host", "CompactDoc", "pw-cmp");
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(1.0),
+                formula: None,
+            },
+        );
+        wb.dirty = false;
+        let mut host_peer = sheetcore::sync::Peer::new(1);
+        host_peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &host_peer,
+            &wb,
+            Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+
+        // Record a pre-compaction watermark cursor from before edits.
+        let (pre_wm, pre_srev) = host.current_watermark_cursor().expect("host watermark cursor");
+        let room_id = host.session_id.clone();
+
+        // Host makes edits at ts=500..=505, then saves cleanly & compacts shadow grids.
+        let mut edits = Vec::new();
+        for r in 0..6u32 {
+            let v = 100.0 + f64::from(r);
+            wb.sheets[0].set(
+                r,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(v),
+                    formula: None,
+                },
+            );
+            edits.push(Op {
+                sheet: 0,
+                row: r,
+                col: 0,
+                value: ValueWire::Number(v),
+                formula: None,
+                ts: 500 + u64::from(r),
+                site: 1,
+            });
+        }
+        host.broadcast_ops(edits);
+        // Wait for host dispatch worker to ingest ops into `self.state` & advance `host_max_clock`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while host.host_max_clock.as_ref().unwrap().load(Ordering::Acquire) < 505 {
+            assert!(std::time::Instant::now() < deadline, "host clock did not advance");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        wb.dirty = false;
+        host.broadcast_saved(505);
+        // Wait until `broadcast_saved` marks `clean_since_seed_or_save = true`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !lock_unpoison(host.host_watermark.as_ref().unwrap()).clean_since_seed_or_save {
+            assert!(std::time::Instant::now() < deadline, "host clean_since_seed_or_save not set");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            host.compact_host_shadow_grids_after_save_with_threshold(&wb, 505, 4),
+            "host shadow grid compaction must run once threshold is met"
+        );
+        assert_eq!(lock_unpoison(host.state.as_ref().unwrap()).len(), 0);
+        // Rebased Host BaselineBook must carry `base_ts == 505` (not 1) so stale delayed ops lose LWW.
+        let rebased_op = lock_unpoison(host.host_baseline.as_ref().unwrap())
+            .as_ref()
+            .unwrap()
+            .cell_op(0, 0, 0)
+            .expect("compacted cell in host_baseline");
+        assert_eq!(rebased_op.ts, 505);
+        assert_eq!(rebased_op.value, ValueWire::Number(100.0));
+
+        // 1a: Pre-compaction guest attempts watermark resume at `pre_wm < min_delta_wm`:
+        // Host MUST refuse delta resume (`delta_sync == false`) and send a full snapshot containing
+        // all 6 compacted edits with `ts == 505`.
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut w = stream.try_clone().unwrap();
+        let mut reader = std::io::BufReader::new(stream);
+        let challenge_line = read_line_bounded(&mut reader, MAX_PREAUTH_LINE)
+            .unwrap()
+            .unwrap();
+        let Msg::ChallengeSalt { nonce, salt, room_salt, .. } =
+            serde_json::from_str::<Msg>(&challenge_line).unwrap()
+        else {
+            panic!("expected ChallengeSalt");
+        };
+        let raw_salt = sheetcore::wire::b64_decode(&salt).unwrap();
+        let room_raw = sheetcore::wire::b64_decode(&room_salt).unwrap();
+        let room = sheetcore::wire::RoomKey::derive("pw-cmp", &room_raw);
+        let mut sess = sheetcore::wire::Session::client_side(&room, &raw_salt);
+        let hello = Msg::Hello {
+            site: 2,
+            name: "Reconnector".into(),
+            doc: "CompactDoc".into(),
+            proof: room.proof(nonce),
+            auth: "auth-reconnector".into(),
+            protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            base_hash: String::new(),
+            cell_shifts: true,
+            room_tx: true,
+            full_tx_overlay: true,
+            conditional_paste: true,
+            reorder_tx: true,
+            table_image_sync: true,
+            sort_permutation: true,
+            palette_styles: true,
+            resume_room: room_id,
+            resume_watermark: pre_wm,
+            resume_struct_rev: pre_srev,
+            binary_v3: false,
+            compact_v3: false,
+            overlay_unicode_labels: true,
+            pivot_sync: true,
+            validation_sync: true,
+            table_filter_sync: true,
+        };
+        write_line(&mut w, &sess.seal(&serde_json::to_string(&hello).unwrap())).unwrap();
+        let wline = read_line_bounded(&mut reader, MAX_LINE).unwrap().unwrap();
+        let wmsg: Msg = serde_json::from_str(&sess.open(&wline).unwrap()).unwrap();
+        assert!(
+            matches!(wmsg, Msg::Welcome { delta_sync: false, .. }),
+            "pre-compaction watermark resume must fall back to full snapshot, got {wmsg:?}"
+        );
+        let mut received: std::collections::HashMap<u32, (ValueWire, u64)> =
+            std::collections::HashMap::new();
+        loop {
+            let line = read_line_bounded(&mut reader, MAX_LINE).unwrap().unwrap();
+            let msg: Msg = serde_json::from_str(&sess.open(&line).unwrap()).unwrap();
+            match msg {
+                Msg::SnapshotChunk { ops, .. } | Msg::Ops { ops } => {
+                    for o in ops {
+                        received.insert(o.row, (o.value, o.ts));
+                    }
+                }
+                Msg::Op(o) => {
+                    received.insert(o.row, (o.value, o.ts));
+                }
+                Msg::Snapshot { ops } => {
+                    for o in ops {
+                        received.insert(o.row, (o.value, o.ts));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        for r in 0..6u32 {
+            assert_eq!(
+                received.get(&r),
+                Some(&(ValueWire::Number(100.0 + f64::from(r)), 505)),
+                "compacted row {r} must arrive in full snapshot with preserved ts=505"
+            );
+        }
+
+        // 1b: Reconnecting guest sends a delayed stale op (ts=400 < 505) over the wire to Host:
+        // Host shadow grid MUST NOT overwrite compacted cell (0, 0) at ts=505!
+        let stale_wire = Op {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            value: ValueWire::Number(999.0),
+            formula: None,
+            ts: 400,
+            site: 2,
+        };
+        write_line(&mut w, &sess.seal(&serde_json::to_string(&Msg::Op(stale_wire.clone())).unwrap())).unwrap();
+        // Wait for host to process the wire op (host forwards NetEvent::Ops and records acked_ts).
+        let _ = wait_ev(&host, 3000, |e| matches!(e, NetEvent::Ops(ops) if ops.iter().any(|o| o.ts == 400)));
+        let host_latest = latest_cell_op(
+            host.host_baseline.as_ref(),
+            host.state.as_ref().unwrap(),
+            0,
+            0,
+            0,
+        )
+        .expect("host latest cell (0,0)");
+        assert_eq!(
+            (host_latest.value, host_latest.ts),
+            (ValueWire::Number(100.0), 505),
+            "Host shadow state must reject delayed op ts=400 < compacted base_ts=505"
+        );
+        // Guest Peer applying the compacted baseline also rejects stale ts=400.
+        let mut guest_peer = sheetcore::sync::Peer::new(2);
+        guest_peer.cells.set_baseline(BaselineBook::from_workbook_at(1, &wb, 505));
+        assert!(!guest_peer.apply(stale_wire), "reconnected peer must reject stale ts=400 < base_ts=505");
+        assert_eq!(guest_peer.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(100.0));
     }
 }

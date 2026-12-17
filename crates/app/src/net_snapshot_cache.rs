@@ -588,7 +588,7 @@ pub(crate) fn build_snapshot_cells_chunks(
                     col,
                     value: (&cell.value).into(),
                     formula: cell.formula.clone(),
-                    ts: 1,
+                    ts: base.base_ts,
                     site: base.site,
                 };
                 let text_len = op.value.text_payload_len();
@@ -1174,7 +1174,7 @@ pub(crate) fn build_snapshot_axis_styles_chunks(
                 emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
             }
         } else {
-            for legacy_chunk in span_patch.to_legacy_chunks(LEGACY_AXIS_STYLE_CHUNK_ENTRIES) {
+            span_patch.for_each_legacy_chunk(LEGACY_AXIS_STYLE_CHUNK_ENTRIES, |legacy_chunk| {
                 let msg = Msg::AxisStyleSnapshot {
                     sheet: *sheet,
                     patch: legacy_chunk,
@@ -1182,7 +1182,8 @@ pub(crate) fn build_snapshot_axis_styles_chunks(
                 if let Ok(line) = serde_json::to_string(&msg) {
                     emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
                 }
-            }
+                true
+            });
         }
     }
 }
