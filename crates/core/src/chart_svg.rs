@@ -4,12 +4,13 @@
 //! 瀑布/漏斗/树图/直方图/箱线图与牵引线防撞排版算法，直接生成可直接嵌入 PPT / Word / 研报的高清 `.svg`。
 
 use crate::chart_engine::{
-    box_whisker_is_category_grouped, chart_has_visible_data_labels, chart_label_capabilities,
-    compose_data_label, compute_axis_scale, compute_box_whisker, compute_error_bar_deltas,
-    compute_funnel, compute_histogram, compute_insight_summary, compute_treemap, compute_trendline,
-    compute_waterfall, effective_label_position, format_chart_number, format_percent,
-    layout_pie_callouts, pie_labels_use_callout, resolve_reference_line, series_rgb, theme_spec,
-    ResolvedRefLine, WaterfallBarKind,
+    box_whisker_is_category_grouped, cap_funnel_stages_for_height, chart_has_visible_data_labels,
+    chart_label_capabilities, compose_data_label, compute_axis_scale, compute_box_whisker,
+    compute_error_bar_deltas, compute_funnel, compute_histogram, compute_insight_summary,
+    compute_treemap, compute_trendline, compute_waterfall, decimate_xy_for_pixels,
+    effective_label_position, format_chart_number, format_percent, layout_pie_callouts,
+    pie_labels_use_callout, resolve_reference_line, series_rgb, theme_spec, ResolvedRefLine,
+    WaterfallBarKind,
 };
 use crate::charts::{Chart, ChartKind, LineDash, RefLineAxis, Series};
 use crate::model::DateSystem;
@@ -398,13 +399,14 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
         }
         ChartKind::Funnel => {
             if let Some((_, s)) = vis_series.first() {
-                let stages = compute_funnel(s);
+                let raw_stages = compute_funnel(s);
+                let stages = cap_funnel_stages_for_height(&raw_stages, ph);
                 let n = stages.len().max(1);
                 let row_h = (ph / n as f32).min(48.0);
                 let y_off = py0 + (ph - row_h * n as f32) * 0.5;
                 let cx = px0 + pw * 0.5;
                 let caps = chart_label_capabilities(chart);
-                let has_lbl = chart_has_visible_data_labels(chart);
+                let has_lbl = chart_has_visible_data_labels(chart) && row_h >= 10.0;
                 let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
                 let raw_y_fmt = chart.effective_y_axis().num_fmt;
                 let val_fmt = svg_val_fmt(chart, s, &raw_y_fmt);
@@ -717,8 +719,14 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                     out,
                     "<circle cx=\"{cx:.1}\" cy=\"{y_mean:.1}\" r=\"3\" fill=\"#FFFFFF\" stroke=\"{col}\" stroke-width=\"1.5\"/>"
                 );
+                let mut seen_outlier_y: std::collections::HashSet<i32> =
+                    std::collections::HashSet::new();
                 for &ov in &b.outliers {
                     let yo = y_of(ov);
+                    let py_bucket = yo.round() as i32;
+                    if !seen_outlier_y.insert(py_bucket) {
+                        continue;
+                    }
                     let _ = writeln!(
                         out,
                         "<circle cx=\"{cx:.1}\" cy=\"{yo:.1}\" r=\"3\" fill=\"{col}\"/>"
@@ -1164,8 +1172,8 @@ fn render_cartesian_svg(
         let val_fmt = svg_val_fmt(chart, s, &y_ax.num_fmt);
         let y_of = |v: f64| py0 + ph * (1.0 - sc.norm(v));
         if matches!(skind, ChartKind::Line | ChartKind::LineStacked | ChartKind::Area | ChartKind::AreaStacked | ChartKind::AreaStacked100) {
-            let mut poly = String::new();
-            let mut pts = Vec::new();
+            let mut raw_xy: Vec<(f64, f64)> = Vec::with_capacity(n.min(4096));
+            let mut label_pts: Vec<(usize, f32, f32, f64)> = Vec::new();
             for (i, &raw) in s.vals.iter().enumerate().take(n) {
                 if !raw.is_finite() {
                     continue;
@@ -1181,20 +1189,27 @@ fn render_cartesian_svg(
                 };
                 let x = px0 + (i as f32 + 0.5) * slot;
                 let y = y_of(v);
-                pts.push((i, x, y, raw));
+                raw_xy.push((x as f64, y as f64));
+                if has_lbl && i % lbl_stride == 0 {
+                    label_pts.push((i, x, y, raw));
+                }
+            }
+            let decimated = decimate_xy_for_pixels(&raw_xy, px0 as f64, (px0 + pw) as f64, pw);
+            let mut poly = String::with_capacity(decimated.len().saturating_mul(12));
+            for &(x, y) in &decimated {
                 let _ = write!(poly, "{x:.1},{y:.1} ");
             }
             if matches!(skind, ChartKind::Area | ChartKind::AreaStacked | ChartKind::AreaStacked100)
-                && pts.len() >= 2
+                && decimated.len() >= 2
             {
-                let first_x = pts[0].1;
-                let last_x = pts[pts.len() - 1].1;
+                let first_x = decimated[0].0;
+                let last_x = decimated[decimated.len() - 1].0;
                 let _ = writeln!(
                     out,
                     "<polygon points=\"{first_x:.1},{zero_y:.1} {poly}{last_x:.1},{zero_y:.1}\" fill=\"{col}\" fill-opacity=\"0.22\"/>"
                 );
             }
-            if pts.len() >= 2 {
+            if decimated.len() >= 2 {
                 let lw = if s.line_width > 0.0 { s.line_width } else { 2.2 };
                 let _ = writeln!(
                     out,
@@ -1202,8 +1217,8 @@ fn render_cartesian_svg(
                     dash_attr(s.dash)
                 );
             }
-            if pts.len() <= 40 {
-                for &(_, x, y, _) in &pts {
+            if raw_xy.len() <= 40 {
+                for &(x, y) in &raw_xy {
                     let _ = writeln!(
                         out,
                         "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"3\" fill=\"#FFFFFF\" stroke=\"{col}\" stroke-width=\"1.8\"/>"
@@ -1211,7 +1226,7 @@ fn render_cartesian_svg(
                 }
             }
             if has_lbl {
-                for &(idx, x, y, raw) in pts.iter().step_by(lbl_stride) {
+                for &(idx, x, y, raw) in &label_pts {
                     let cat_s = svg_cat_name(s, idx);
                     let val_s = format_chart_number(raw, val_fmt, sys);
                     let pct_s = skind.is_stacked().then(|| format_percent(raw.abs() / totals[idx]));
@@ -1239,6 +1254,12 @@ fn render_cartesian_svg(
             let b_pos = bar_series.iter().position(|&k| k == vis_idx).unwrap_or(0);
             let b_cnt = bar_series.len().max(1);
             let rx = if chart.style.rounded_bars { 2.5 } else { 0.0 };
+            let bar_decimate = n > (pw.ceil() as usize * 2).max(256);
+            let mut seen_bar_px: std::collections::HashSet<(i32, bool)> = if bar_decimate {
+                std::collections::HashSet::with_capacity((pw.ceil() as usize).min(2048))
+            } else {
+                std::collections::HashSet::new()
+            };
             for (i, &raw) in s.vals.iter().enumerate().take(n) {
                 if !raw.is_finite() {
                     continue;
@@ -1260,6 +1281,9 @@ fn render_cartesian_svg(
                     };
                     let bw = (slot * 0.62).max(3.0);
                     let bx = px0 + i as f32 * slot + (slot - bw) * 0.5;
+                    if bar_decimate && !seen_bar_px.insert((bx.round() as i32, v >= 0.0)) {
+                        continue;
+                    }
                     let y0 = y_of(v0);
                     let y1 = y_of(v1);
                     let by = y0.min(y1);
@@ -1272,6 +1296,9 @@ fn render_cartesian_svg(
                 } else {
                     let bw = (slot * 0.72 / b_cnt as f32).max(2.0);
                     let bx = px0 + i as f32 * slot + slot * 0.14 + bw * b_pos as f32;
+                    if bar_decimate && !seen_bar_px.insert((bx.round() as i32, v >= 0.0)) {
+                        continue;
+                    }
                     let vy = y_of(v);
                     let by = zero_y.min(vy);
                     let bh = (vy - zero_y).abs().max(1.0);
@@ -1326,11 +1353,16 @@ fn render_cartesian_svg(
             }
         }
 
-        // 误差线
+        // 误差线（大系列按像素列抽稀，避免 100 万点生成百万条 SVG <line>）
         if let Some(eb) = &s.error_bars {
             let deltas = compute_error_bar_deltas(&s.vals, eb);
             let ecol = hex(eb.color.unwrap_or(th.axis_line));
-            for (i, (&v, &d)) in s.vals.iter().zip(deltas.iter()).enumerate().take(n) {
+            let eb_stride = if n > (pw.ceil() as usize).max(64) {
+                (n / (pw.ceil() as usize).max(64)).max(1)
+            } else {
+                1
+            };
+            for (i, (&v, &d)) in s.vals.iter().zip(deltas.iter()).enumerate().take(n).step_by(eb_stride) {
                 if !v.is_finite() || d <= 0.0 {
                     continue;
                 }
@@ -1344,7 +1376,7 @@ fn render_cartesian_svg(
             }
         }
 
-        // 趋势线 + 方程 & R²
+        // 趋势线 + 方程 & R²（移动平均等长趋势线按像素宽度抽稀）
         for tl in &s.trendlines {
             let raw: Vec<(f64, f64)> = s
                 .vals
@@ -1354,8 +1386,9 @@ fn render_cartesian_svg(
                 .collect();
             if let Some(comp) = compute_trendline(&raw, tl) {
                 let tcol = hex(tl.color.unwrap_or(series_rgb(chart, si)));
-                let mut tpts = String::new();
-                for &(tx, ty) in &comp.points {
+                let dec_tl = decimate_xy_for_pixels(&comp.points, 0.0, n.saturating_sub(1) as f64, pw);
+                let mut tpts = String::with_capacity(dec_tl.len().saturating_mul(12));
+                for &(tx, ty) in &dec_tl {
                     let sx = px0 + ((tx + 0.5) as f32 / n as f32) * pw;
                     let sy = y_of(ty);
                     let _ = write!(tpts, "{sx:.1},{sy:.1} ");
@@ -1469,6 +1502,13 @@ fn render_scatter_bubble_svg(
         let val_fmt = svg_val_fmt(chart, s, &raw_y_fmt);
         let lbl_stride = (s.vals.len() / 32).max(1);
         let has_x = s.xv.len() == s.vals.len() && !s.xv.is_empty();
+        let dedupe_px = s.vals.len() > 2_000;
+        let mut seen_px: std::collections::HashSet<(i32, i32)> = if dedupe_px {
+            std::collections::HashSet::with_capacity(2048)
+        } else {
+            std::collections::HashSet::new()
+        };
+        let cell_px = if s.vals.len() > 10_000 { 4.0_f32 } else { 2.0_f32 };
         for (i, &y) in s.vals.iter().enumerate() {
             let x = if has_x { s.xv[i] } else { (i + 1) as f64 };
             if !x.is_finite() || !y.is_finite() {
@@ -1476,6 +1516,13 @@ fn render_scatter_bubble_svg(
             }
             let cx = px0 + pw * xsc.norm(x);
             let cy = py0 + ph * (1.0 - ysc.norm(y));
+            if dedupe_px {
+                if seen_px.len() >= 4_096
+                    || !seen_px.insert(((cx / cell_px).round() as i32, (cy / cell_px).round() as i32))
+                {
+                    continue;
+                }
+            }
             let r = if is_bubble {
                 let sz = s.sizes.get(i).copied().unwrap_or(10.0).max(0.1);
                 (5.0 + 22.0 * (sz / smax).sqrt() as f32).clamp(4.0, 28.0)
@@ -1824,5 +1871,61 @@ fn render_radar_svg(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod perf_svg_tests {
+    use super::*;
+    use crate::charts::{ChartKind, Trendline, TrendlineKind};
+
+    #[test]
+    fn svg_export_decimates_large_line_trendline_scatter_funnel_and_boxwhisker() {
+        let n = 50_000usize;
+        let mut line_ch = Chart {
+            kind: ChartKind::Line,
+            series: vec![Series {
+                name: "S".into(),
+                vals: (0..n).map(|i| ((i as f64) * 0.01).sin() * 50.0).collect(),
+                trendlines: vec![Trendline {
+                    kind: TrendlineKind::MovingAverage(10),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let svg_line = render_chart_svg(&line_ch, 960.0, 560.0, DateSystem::default());
+        assert!(svg_line.contains("<polyline"));
+        assert!(svg_line.len() < 150_000, "decimated line+MA SVG too large: {}", svg_line.len());
+
+        line_ch.kind = ChartKind::Scatter;
+        line_ch.series[0].trendlines.clear();
+        line_ch.series[0].xv = (0..n).map(|i| (i % 500) as f64).collect();
+        let svg_scatter = render_chart_svg(&line_ch, 960.0, 560.0, DateSystem::default());
+        assert!(svg_scatter.len() < 550_000, "deduped scatter SVG too large: {}", svg_scatter.len());
+
+        let funnel_ch = Chart {
+            kind: ChartKind::Funnel,
+            show_labels: true,
+            series: vec![Series {
+                name: "F".into(),
+                vals: (1..=10_000).rev().map(|v| v as f64).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let svg_funnel = render_chart_svg(&funnel_ch, 960.0, 560.0, DateSystem::default());
+        assert!(svg_funnel.len() < 100_000, "capped funnel SVG too large: {}", svg_funnel.len());
+
+        let mut bw_vals = vec![10.0; 10_000];
+        bw_vals.extend(std::iter::repeat_n(500.0, 5_000));
+        let bw_ch = Chart {
+            kind: ChartKind::BoxWhisker,
+            series: vec![Series { name: "B".into(), vals: bw_vals, ..Default::default() }],
+            ..Default::default()
+        };
+        let svg_bw = render_chart_svg(&bw_ch, 960.0, 560.0, DateSystem::default());
+        assert!(svg_bw.len() < 50_000, "deduped boxwhisker SVG too large: {}", svg_bw.len());
     }
 }

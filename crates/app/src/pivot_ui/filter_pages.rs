@@ -2,11 +2,81 @@ use super::*;
 use crate::i18n::{is_en, pick};
 use std::collections::HashSet;
 
+pub(super) const MAX_FILTER_PAGE_SHEETS: usize = 256;
+const MAX_TOTAL_WORKBOOK_SHEETS_AFTER_PAGES: usize = 512;
+
 #[derive(Clone)]
 pub(super) struct FilterPagesDialog {
     id: u64,
     field: u32,
     error: Option<String>,
+}
+
+pub(super) struct BgFilterPagesDone {
+    pub(super) doc_uid: u64,
+    pub(super) doc_gen: u64,
+    pub(super) coord_epoch: u64,
+    pub(super) pivot_id: u64,
+    pub(super) source_id: u64,
+    pub(super) source_rev: u64,
+    pub(super) styles_len_before: usize,
+    pub(super) first: usize,
+    pub(super) cache: String,
+    pub(super) focus: (usize, u32, u32),
+    pub(super) result: Result<(Vec<(Sheet, PivotTableModel)>, sheetcore::style::StyleTable), String>,
+}
+
+pub(super) struct ReadyBgFilterPages {
+    first: usize,
+    cache: String,
+    focus: (usize, u32, u32),
+    pages: Vec<(Sheet, PivotTableModel)>,
+    styles: sheetcore::style::StyleTable,
+}
+
+fn build_filter_page_sheets(
+    source: &Sheet,
+    styles: &mut sheetcore::style::StyleTable,
+    date_system: sheetcore::model::DateSystem,
+    original: &PivotTableModel,
+    col: u32,
+    page_models: Vec<PivotTableModel>,
+    sheet_names: Vec<String>,
+) -> Result<Vec<(Sheet, PivotTableModel)>, String> {
+    // Single-pass O(N) source-partitioned multi-page compute instead of K * N rescans.
+    let computed_list = sheetcore::formula::with_date_system(date_system, || {
+        compute_filter_pages_with_styles(source, Some(styles), original, col, &page_models)
+    });
+    let mut pages = Vec::with_capacity(page_models.len());
+    for ((mut page, sheet_name), computed) in page_models
+        .into_iter()
+        .zip(sheet_names)
+        .zip(computed_list)
+    {
+        let rect = pivot_output_rect(&page, &computed);
+        if rect.2 >= sheetcore::sync::MAX_ROWS || rect.3 >= sheetcore::sync::MAX_COLS {
+            return Err(if is_en() {
+                format!("Report filter page \"{sheet_name}\" exceeds worksheet boundaries")
+            } else {
+                format!("筛选页「{sheet_name}」超出了工作表边界")
+            });
+        }
+        let mut sheet = Sheet::new(sheet_name);
+        // Build new sheet in loading mode so cleared/style_edits delta journals stay empty,
+        // making CoW Sheet::clone for Undo O(pages) instead of deep-cloning per-cell journals.
+        sheet.loading = true;
+        page.rect = SheetApp::write_pivot_report(&mut sheet, styles, &page, &computed);
+        page.last_meta = computed.meta;
+        page.last_meta.rect = page.rect;
+        sheet.loading = false;
+        sheet.edited = true;
+        sheet.styles_dirty = true;
+        sheet.layout_dirty = true;
+        sheet.bump_display_style_revision();
+        pages.push((sheet, page));
+    }
+    pages.reverse();
+    Ok(pages)
 }
 
 fn page_sheet_name(caption: &str, used: &mut HashSet<String>, next_sheet: &mut usize) -> String {
@@ -59,7 +129,7 @@ impl SheetApp {
             )
             .into());
         }
-        if self.pivot_ui.bg_rx.is_some() {
+        if self.pivot_ui.bg_rx.is_some() || self.pivot_ui.bg_filter_pages_rx.is_some() {
             return Err(pick(
                 "请在透视表刷新完成后生成筛选页",
                 "Wait for PivotTable refresh to finish before generating filter pages",
@@ -102,6 +172,9 @@ impl SheetApp {
     }
 
     pub(crate) fn draw_pivot_filter_pages(&mut self, ctx: &egui::Context) {
+        if self.pivot_ui.bg_filter_pages_rx.is_some() || self.pivot_ui.bg_drill_rx.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
         let Some(mut dialog) = self.pivot_ui.filter_pages.take() else {
             return;
         };
@@ -168,130 +241,208 @@ impl SheetApp {
     }
 
     pub(crate) fn show_pivot_filter_pages(&mut self, id: u64, col: u32) -> Result<usize, String> {
-        self.filter_pages_guard(id)?;
-        if !self.finish_pending_edit() {
-            return Err(pick("请先完成当前单元格编辑", "Finish editing the current cell first").into());
-        }
-        let original = self.filter_pages_guard(id)?.clone();
-        let page_idx = original
-            .spec
-            .filters
-            .iter()
-            .position(|f| f.col == col)
-            .ok_or_else(|| {
-                pick(
-                    "所选字段已不在筛选器中",
-                    "The selected field is no longer in the Filters area",
-                )
-            })?;
-        let src = self
-            .source_sheet_index_of(&original)
-            .ok_or_else(|| {
-                pick(
-                    "找不到透视表的源工作表",
-                    "Cannot find the PivotTable source worksheet",
-                )
-            })?;
-        let mut items = self.distinct_items_for_col(&original, col, &GroupBy::None);
-        let keep: HashSet<&str> = original.spec.filters[page_idx]
-            .keep
-            .iter()
-            .map(String::as_str)
-            .collect();
-        // A single selected member already has its own report on the original sheet.
-        // Multi-selection is a visibility mask; Show Pages expands just those visible items.
-        if !keep.is_empty() {
-            // Older settings may select several native members with a single display caption.
-            let current = keep.len() == 1
-                && !original.options.page_multiple.contains(&col)
-                && items
-                    .iter()
-                    .filter(|i| member_is_selected(&i.key, &keep))
-                    .take(2)
-                    .count()
-                    == 1;
-            items.retain(|i| member_is_selected(&i.key, &keep) != current);
-        }
-        if items.is_empty() {
-            return Err(pick(
-                "当前筛选字段没有需要另建工作表的项目",
-                "No additional items to create worksheets for in this filter field",
-            )
-            .into());
-        }
-        let first = original.target_sheet;
-        let count = items.len();
-        let mut names: HashSet<_> = self
-            .wb
-            .sheets
-            .iter()
-            .map(|s| s.name.to_lowercase())
-            .collect();
-        let mut next_sheet = self.wb.sheets.len() + 1;
-        let named: Vec<_> = items
-            .into_iter()
-            .rev()
-            .map(|i| {
-                let name = page_sheet_name(&i.label, &mut names, &mut next_sheet);
-                (name, i.key)
-            })
-            .collect();
-        names.extend(self.wb.pivots.iter().map(|p| p.name.to_lowercase()));
-        names.extend(
-            self.wb
-                .external_pivots
-                .iter()
-                .map(|p| p.name.to_lowercase()),
-        );
-        let mut number = self.wb.pivots.len() + 1;
-        let cache = original
-            .imported_cache
-            .clone()
-            .unwrap_or_else(|| format!("cellan:report-pages:{id}"));
-        let source = &self.wb.sheets[src];
-        let mut styles = self.wb.styles.clone();
-        let mut pages = Vec::with_capacity(count);
-        for (i, (sheet_name, key)) in named.into_iter().enumerate() {
-            let mut page = original.clone();
-            page.id = next_pivot_id();
-            page.name = loop {
-                let candidate = format!("数据透视表{number}");
-                number += 1;
-                if names.insert(candidate.to_lowercase()) {
-                    break candidate;
+        let (first, count, cache, focus, pages, styles) =
+            if let Some(ready) = self.pivot_ui.ready_bg_filter_pages.take() {
+                let count = ready.pages.len();
+                if count == 0 {
+                    return Ok(0);
                 }
+                (
+                    ready.first,
+                    count,
+                    ready.cache,
+                    ready.focus,
+                    ready.pages,
+                    ready.styles,
+                )
+            } else {
+                self.filter_pages_guard(id)?;
+                if !self.finish_pending_edit() {
+                    return Err(
+                        pick("请先完成当前单元格编辑", "Finish editing the current cell first")
+                            .into(),
+                    );
+                }
+                let original = self.filter_pages_guard(id)?.clone();
+                let page_idx = original
+                    .spec
+                    .filters
+                    .iter()
+                    .position(|f| f.col == col)
+                    .ok_or_else(|| {
+                        pick(
+                            "所选字段已不在筛选器中",
+                            "The selected field is no longer in the Filters area",
+                        )
+                    })?;
+                let src = self.source_sheet_index_of(&original).ok_or_else(|| {
+                    pick(
+                        "找不到透视表的源工作表",
+                        "Cannot find the PivotTable source worksheet",
+                    )
+                })?;
+                let mut items = self.distinct_items_for_col(&original, col, &GroupBy::None);
+                let keep: HashSet<&str> = original.spec.filters[page_idx]
+                    .keep
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                // A single selected member already has its own report on the original sheet.
+                // Multi-selection is a visibility mask; Show Pages expands just those visible items.
+                if !keep.is_empty() {
+                    // Older settings may select several native members with a single display caption.
+                    let current = keep.len() == 1
+                        && !original.options.page_multiple.contains(&col)
+                        && items
+                            .iter()
+                            .filter(|i| member_is_selected(&i.key, &keep))
+                            .take(2)
+                            .count()
+                            == 1;
+                    items.retain(|i| member_is_selected(&i.key, &keep) != current);
+                }
+                if items.is_empty() {
+                    return Err(pick(
+                        "当前筛选字段没有需要另建工作表的项目",
+                        "No additional items to create worksheets for in this filter field",
+                    )
+                    .into());
+                }
+                let first = original.target_sheet;
+                let count = items.len();
+                if count > MAX_FILTER_PAGE_SHEETS
+                    || self.wb.sheets.len().saturating_add(count)
+                        > MAX_TOTAL_WORKBOOK_SHEETS_AFTER_PAGES
+                {
+                    return Err(if is_en() {
+                        format!(
+                            "Too many filter items ({count}): Show Report Filter Pages is capped at {MAX_FILTER_PAGE_SHEETS} new sheets (max {MAX_TOTAL_WORKBOOK_SHEETS_AFTER_PAGES} total)"
+                        )
+                    } else {
+                        format!(
+                            "筛选项目过多（{count} 项）：单次最多创建 {MAX_FILTER_PAGE_SHEETS} 张筛选页工作表（工作簿总表数上限 {MAX_TOTAL_WORKBOOK_SHEETS_AFTER_PAGES}）"
+                        )
+                    });
+                }
+                let mut names: HashSet<_> = self
+                    .wb
+                    .sheets
+                    .iter()
+                    .map(|s| s.name.to_lowercase())
+                    .collect();
+                let mut next_sheet = self.wb.sheets.len() + 1;
+                let named: Vec<_> = items
+                    .into_iter()
+                    .rev()
+                    .map(|i| {
+                        let name = page_sheet_name(&i.label, &mut names, &mut next_sheet);
+                        (name, i.key)
+                    })
+                    .collect();
+                names.extend(self.wb.pivots.iter().map(|p| p.name.to_lowercase()));
+                names.extend(
+                    self.wb
+                        .external_pivots
+                        .iter()
+                        .map(|p| p.name.to_lowercase()),
+                );
+                let mut number = self.wb.pivots.len() + 1;
+                let cache = original
+                    .imported_cache
+                    .clone()
+                    .unwrap_or_else(|| format!("cellan:report-pages:{id}"));
+                let source_id = self.wb.sheets[src].identity;
+                let source_rev = self.wb.sheets[src].cell_revision();
+                let mut page_models = Vec::with_capacity(count);
+                let mut sheet_names = Vec::with_capacity(count);
+                for (i, (sheet_name, key)) in named.into_iter().enumerate() {
+                    let mut page = original.clone();
+                    page.id = next_pivot_id();
+                    page.name = loop {
+                        let candidate = format!("数据透视表{number}");
+                        number += 1;
+                        if names.insert(candidate.to_lowercase()) {
+                            break candidate;
+                        }
+                    };
+                    page.target_sheet = first + count - i - 1;
+                    page.imported_part = None;
+                    page.imported_cache = Some(cache.clone());
+                    page.spec.filters[page_idx].keep = vec![key];
+                    page.options.page_multiple.remove(&col);
+                    page.anchor = (0, 0);
+                    page.options.slicers.clear();
+                    page.source_sheet_id = Some(source_id);
+                    page.last_source_rev = source_rev;
+                    page.modified = true;
+                    page_models.push(page);
+                    sheet_names.push(sheet_name);
+                }
+
+                let source_rows =
+                    original.spec.source.2.saturating_sub(original.spec.source.0) as usize;
+                let offload_bg =
+                    source_rows > 8_000 || count.saturating_mul(source_rows) > 32_000;
+                let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+                if offload_bg {
+                    let doc_uid = self.doc_uid;
+                    let doc_gen = self.doc_gen;
+                    let coord_epoch = self.wb.coord_epoch();
+                    let styles_len_before = self.wb.styles.len();
+                    let ds = self.wb.date_system;
+                    let src_snap = self.wb.sheets[src].clone();
+                    let mut styles_snap = self.wb.styles.clone();
+                    let orig_snap = original.clone();
+                    let cache_clone = cache;
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.pivot_ui.bg_filter_pages_rx = Some(rx);
+                    self.status = if is_en() {
+                        format!("Generating {count} report filter page(s) in background…")
+                    } else {
+                        format!("正在后台生成 {count} 个报表筛选页…")
+                    };
+                    let _ = crate::recalc_sched::bg_calc_worker_pool().submit(move || {
+                        let res = build_filter_page_sheets(
+                            &src_snap,
+                            &mut styles_snap,
+                            ds,
+                            &orig_snap,
+                            col,
+                            page_models,
+                            sheet_names,
+                        )
+                        .map(|pages| (pages, styles_snap));
+                        let _ = tx.send(BgFilterPagesDone {
+                            doc_uid,
+                            doc_gen,
+                            coord_epoch,
+                            pivot_id: id,
+                            source_id,
+                            source_rev,
+                            styles_len_before,
+                            first,
+                            cache: cache_clone,
+                            focus,
+                            result: res,
+                        });
+                    });
+                    return Ok(count);
+                }
+
+                let mut styles = self.wb.styles.clone();
+                let pages = build_filter_page_sheets(
+                    &self.wb.sheets[src],
+                    &mut styles,
+                    self.wb.date_system,
+                    &original,
+                    col,
+                    page_models,
+                    sheet_names,
+                )?;
+                (first, count, cache, focus, pages, styles)
             };
-            page.target_sheet = first + count - i - 1;
-            page.imported_part = None;
-            page.imported_cache = Some(cache.clone());
-            page.spec.filters[page_idx].keep = vec![key];
-            page.options.page_multiple.remove(&col);
-            page.anchor = (0, 0);
-            page.options.slicers.clear();
-            page.source_sheet_id = Some(source.identity);
-            page.last_source_rev = source.cell_revision();
-            page.modified = true;
-            let computed = sheetcore::formula::with_date_system(self.wb.date_system, || {
-                compute_table_with_styles(source, &styles, &page)
-            });
-            let rect = pivot_output_rect(&page, &computed);
-            if rect.2 >= sheetcore::sync::MAX_ROWS || rect.3 >= sheetcore::sync::MAX_COLS {
-                return Err(if is_en() {
-                    format!("Report filter page \"{sheet_name}\" exceeds worksheet boundaries")
-                } else {
-                    format!("筛选页「{sheet_name}」超出了工作表边界")
-                });
-            }
-            let mut sheet = Sheet::new(sheet_name);
-            page.rect = Self::write_pivot_report(&mut sheet, &mut styles, &page, &computed);
-            page.last_meta = computed.meta;
-            page.last_meta.rect = page.rect;
-            sheet.edited = true;
-            pages.push((sheet, page));
-        }
-        pages.reverse();
+
         let before = self.wb.pivots.clone();
-        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
         let first_id = pages[0].1.id;
         let (sheets, reports): (Vec<_>, Vec<_>) = pages.into_iter().unzip();
         let inserted = sheets
@@ -339,6 +490,60 @@ impl SheetApp {
             format!("已创建 {count} 个报表筛选页")
         };
         Ok(count)
+    }
+
+    pub(super) fn poll_bg_filter_pages(&mut self) {
+        let Some(rx) = &self.pivot_ui.bg_filter_pages_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(done) => {
+                self.pivot_ui.bg_filter_pages_rx = None;
+                if done.doc_uid != self.doc_uid {
+                    return;
+                }
+                let still_valid = self.doc_gen == done.doc_gen
+                    && self.wb.coord_epoch() == done.coord_epoch
+                    && self.wb.styles.len() == done.styles_len_before
+                    && self.wb.pivots.iter().find(|p| p.id == done.pivot_id).is_some_and(|p| {
+                        p.target_sheet == done.first
+                            && self.source_sheet_index_of(p).is_some_and(|si| {
+                                let sh = &self.wb.sheets[si];
+                                sh.identity == done.source_id && sh.cell_revision() == done.source_rev
+                            })
+                    })
+                    && self.filter_pages_guard(done.pivot_id).is_ok();
+                if !still_valid {
+                    self.status = pick(
+                        "工作簿在后台生成报表筛选页期间已变更，已取消插入，请重试",
+                        "Workbook changed while generating report filter pages; please retry",
+                    )
+                    .into();
+                    return;
+                }
+                match done.result {
+                    Ok((pages, styles)) => {
+                        self.pivot_ui.ready_bg_filter_pages = Some(ReadyBgFilterPages {
+                            first: done.first,
+                            cache: done.cache,
+                            focus: done.focus,
+                            pages,
+                            styles,
+                        });
+                        if let Err(reason) = self.show_pivot_filter_pages(done.pivot_id, 0) {
+                            self.status = reason;
+                        }
+                    }
+                    Err(reason) => {
+                        self.status = reason;
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pivot_ui.bg_filter_pages_rx = None;
+            }
+        }
     }
 }
 
@@ -684,5 +889,35 @@ mod tests {
             .map(|p| p.spec.filters[0].keep[0].as_str())
             .collect();
         assert_eq!(kept, HashSet::from(["West", "East"]));
+    }
+
+    #[test]
+    fn pivot_filter_pages_rejects_excessive_sheet_count_above_cap() {
+        let _env = TestEnv::new("pivot-filter-pages-cap");
+        let (mut app, id) = report();
+        let src_idx = 1;
+        let total = MAX_FILTER_PAGE_SHEETS + 10;
+        for i in 1..=total {
+            app.wb.sheets[src_idx].set(
+                i as u32,
+                0,
+                Cell { value: Value::text(format!("Item{i:04}")), formula: None },
+            );
+            app.wb.sheets[src_idx].set(
+                i as u32,
+                1,
+                Cell { value: Value::text("X"), formula: None },
+            );
+            app.wb.sheets[src_idx].set(
+                i as u32,
+                2,
+                Cell { value: Value::Number(1.0), formula: None },
+            );
+        }
+        app.wb.pivots[0].spec.source = (0, 0, total as u32, 2);
+        let sheets_before = app.wb.sheets.len();
+        let err = app.show_pivot_filter_pages(id, 0).unwrap_err();
+        assert!(err.contains("256"), "expected sheet-count cap error, got: {err}");
+        assert_eq!(app.wb.sheets.len(), sheets_before);
     }
 }
