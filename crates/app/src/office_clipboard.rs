@@ -1306,7 +1306,7 @@ pub fn write_office_clipboard(xmlss: &str, html: &str, text: &str) -> bool {
     write_office_clipboard_native(xmlss, html, text)
 }
 
-fn write_office_clipboard_native(xmlss: &str, html: &str, text: &str) -> bool {
+fn with_empty_clipboard(write: impl FnOnce() -> bool) -> bool {
     use windows_sys::Win32::UI::{Input::KeyboardAndMouse::GetActiveWindow, WindowsAndMessaging::*};
     // EmptyClipboard with a null opener leaves no owner for SetClipboardData.
     // Background copies (including private-desktop tests) use a message-only
@@ -1325,19 +1325,6 @@ fn write_office_clipboard_native(xmlss: &str, html: &str, text: &str) -> bool {
         if window.is_null() { return false; }
         temporary.0 = window;
     }
-    let mut xmlss_bytes = xmlss.as_bytes().to_vec();
-    xmlss_bytes.push(0);
-    let mut text_utf16: Vec<u8> = Vec::with_capacity(text.len() * 2 + 2);
-    for u in text.encode_utf16() {
-        text_utf16.extend_from_slice(&u.to_le_bytes());
-    }
-    text_utf16.extend_from_slice(&[0, 0]);
-    let has_formula = xmlss.contains("ss:Formula=");
-    let include_html = !has_formula && !html.is_empty();
-    let html_bytes = if include_html { cf_html(html) } else { Vec::new() };
-    let include_text = true;
-
-    const CF_UNICODETEXT: u32 = 13;
     unsafe {
         // 别的进程/本进程的 arboard 实例可能正开着剪贴板：重试几次再放弃。
         let mut opened = false;
@@ -1354,34 +1341,169 @@ fn write_office_clipboard_native(xmlss: &str, html: &str, text: &str) -> bool {
             }
             return false;
         }
-        if EmptyClipboard() == 0 { CloseClipboard(); return false; }
-        let mut ok = true;
-        let mut put = |fmt: u32, bytes: &[u8]| {
-            let h = alloc_global(bytes);
-            if h.is_null() || SetClipboardData(fmt, h).is_null() {
-                if !h.is_null() {
-                    GlobalFree(h);
-                }
-                ok = false;
+        struct CloseOnDrop;
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                unsafe { CloseClipboard(); }
             }
-        };
+        }
+        let _close = CloseOnDrop;
+        EmptyClipboard() != 0 && write()
+    }
+}
+
+fn put_clipboard_format(fmt: u32, bytes: &[u8]) -> bool {
+    let h = alloc_global(bytes);
+    if h.is_null() {
+        return false;
+    }
+    unsafe {
+        if SetClipboardData(fmt, h).is_null() {
+            GlobalFree(h);
+            return false;
+        }
+    }
+    true // 成功时系统接管 h。
+}
+
+/// 为资源管理器复制一条文件引用。仅处理路径，不打开文件或查询共享盘。
+pub(crate) fn copy_file_reference(path: &std::path::Path) -> bool {
+    !cfg!(test) && copy_file_reference_native(path)
+}
+
+fn file_drop_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+    path.to_str()?;
+    let clean = crate::recent::display_path(path);
+    let path = std::path::Path::new(&clean);
+    if !path.is_absolute() || path.file_name().is_none() || clean.encode_utf16().count() >= 32767 {
+        return None;
+    }
+    // 拒绝设备路径、备用数据流和内嵌 NUL，防止一个记录被解释为多个文件。
+    let parts = clean.split('\\').skip(if clean.starts_with(r"\\") { 2 } else { 1 });
+    for part in parts {
+        let base = part.split('.').next()?.trim_end().to_ascii_uppercase();
+        if part.is_empty() || part.ends_with([' ', '.'])
+            || part.chars().any(|ch| ch.is_control() || matches!(ch, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+            || matches!(base.as_str(), "CON" | "NUL" | "PRN" | "AUX")
+            || matches!(base.as_bytes(), [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9'])
+        {
+            return None;
+        }
+    }
+    // DROPFILES 的五个 32 位字段依次为 pFiles、pt.x/y、fNC、fWide。
+    let mut data = Vec::with_capacity(20 + (clean.len() + 2) * 2);
+    for field in [20u32, 0, 0, 0, 1] {
+        data.extend_from_slice(&field.to_le_bytes());
+    }
+    for unit in clean.encode_utf16().chain([0, 0]) {
+        data.extend_from_slice(&unit.to_le_bytes());
+    }
+    Some(data)
+}
+
+fn copy_file_reference_native(path: &std::path::Path) -> bool {
+    const CF_HDROP: u32 = 15;
+    const DROPEFFECT_COPY: u32 = 1;
+    let Some(bytes) = file_drop_bytes(path) else { return false };
+    let effect = unsafe { RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr()) };
+    effect != 0 && with_empty_clipboard(|| {
+        put_clipboard_format(effect, &DROPEFFECT_COPY.to_le_bytes())
+            && put_clipboard_format(CF_HDROP, &bytes)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn file_reference_hdrop_encodes_one_absolute_path_and_copy_only() {
+    use std::path::Path;
+    use std::ptr::null;
+    use windows_sys::Win32::System::StationsAndDesktops::*;
+
+    const CHILD: &str = "CELLAN_PRIVATE_FILE_CLIPBOARD_TEST";
+    const TEST: &str = "office_clipboard::file_reference_hdrop_encodes_one_absolute_path_and_copy_only";
+    if std::env::var_os(CHILD).is_none() || !std::env::args().any(|arg| arg == TEST) {
+        let _env = crate::test_env::TestEnv::new("file-clipboard");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    // 仅在独立子进程和私有窗口站中读写 Win32 剪贴板。
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    let name = wide(&format!("CellanFileClipTest{}", std::process::id()));
+    unsafe {
+        let station = CreateWindowStationW(name.as_ptr(), 0, MAXIMUM_ALLOWED, null());
+        assert!(!station.is_null());
+        assert_ne!(SetProcessWindowStation(station), 0);
+        let desktop = CreateDesktopW(wide("Default").as_ptr(), null(), null(), 0, MAXIMUM_ALLOWED, null());
+        assert!(!desktop.is_null());
+        assert_ne!(SetThreadDesktop(desktop), 0);
+    }
+    let mut reader = arboard::Clipboard::new().unwrap();
+    assert!(write_office_clipboard_native("<Workbook/>", "<table/>", "old text"));
+    assert_eq!(reader.get_text().unwrap(), "old text");
+    for (raw, expected) in [
+        (r"\\?\C:\部门 1\📊 预算.xlsx", r"C:\部门 1\📊 预算.xlsx"),
+        (r"\\?\UNC\server\share\报表.xls", r"\\server\share\报表.xls"),
+        (r"\\server\share\年度 合计.xlsx", r"\\server\share\年度 合计.xlsx"),
+    ] {
+        let bytes = file_drop_bytes(Path::new(raw)).unwrap();
+        assert_eq!(&bytes[0..4], &20u32.to_le_bytes());
+        assert_eq!(&bytes[4..16], &[0; 12]);
+        assert_eq!(&bytes[16..20], &1u32.to_le_bytes());
+        assert_eq!(bytes.len(), 20 + 2 * (expected.encode_utf16().count() + 2));
+        assert!(bytes.ends_with(&[0; 4]));
+        assert!(copy_file_reference_native(Path::new(raw)));
+        assert_eq!(reader.get().file_list().unwrap(), [Path::new(expected).to_owned()]);
+        assert!(reader.get_text().is_err());
+        let effect = unsafe { RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr()) };
+        assert_eq!(&read_format_raw(effect).unwrap()[..4], &1u32.to_le_bytes());
+    }
+    for invalid in [
+        "", r"report.xlsx", r"C:report.xlsx", r"C:\", r"\\server\share", r"\\.\pipe\name",
+        r"C:\NUL.xlsx", r"C:\folder\", r"C:\..\book.xls", r"C:\*.xls", r"C:\book.xls:stream",
+        "D:\\a.xls\0D:\\b.xls",
+    ] {
+        assert!(!copy_file_reference_native(Path::new(invalid)), "{invalid:?}");
+    }
+    assert_eq!(reader.get().file_list().unwrap(), [Path::new(r"\\server\share\年度 合计.xlsx").to_owned()]);
+}
+
+fn write_office_clipboard_native(xmlss: &str, html: &str, text: &str) -> bool {
+    let mut xmlss_bytes = xmlss.as_bytes().to_vec();
+    xmlss_bytes.push(0);
+    let mut text_utf16: Vec<u8> = Vec::with_capacity(text.len() * 2 + 2);
+    for u in text.encode_utf16() {
+        text_utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    text_utf16.extend_from_slice(&[0, 0]);
+    let has_formula = xmlss.contains("ss:Formula=");
+    let include_html = !has_formula && !html.is_empty();
+    let html_bytes = if include_html { cf_html(html) } else { Vec::new() };
+    let include_text = true;
+
+    const CF_UNICODETEXT: u32 = 13;
+    with_empty_clipboard(|| unsafe {
+        let mut ok = true;
         let xml_fmt = RegisterClipboardFormatW(wide("XML Spreadsheet").as_ptr());
         if xml_fmt != 0 {
-            put(xml_fmt, &xmlss_bytes);
+            ok &= put_clipboard_format(xml_fmt, &xmlss_bytes);
         }
         let html_fmt = RegisterClipboardFormatW(wide("HTML Format").as_ptr());
         if include_html && html_fmt != 0 {
-            put(html_fmt, &html_bytes);
+            ok &= put_clipboard_format(html_fmt, &html_bytes);
         }
         if include_text {
-            put(CF_UNICODETEXT, &text_utf16);
+            ok &= put_clipboard_format(CF_UNICODETEXT, &text_utf16);
         }
         if ok {
             record_internal_clipboard_seq();
         }
-        CloseClipboard();
         ok
-    }
+    })
 }
 
 #[cfg(test)]

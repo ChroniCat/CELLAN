@@ -191,6 +191,34 @@ pub(crate) fn open_dropped_workbooks(host: &mut impl DocIoHost, ctx: &egui::Cont
     }
 }
 
+const WORKBOOK_EXTENSIONS: &[&str] = &[
+    "xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods", "csv", "tsv",
+];
+
+pub(super) fn has_workbook_extension(path: &Path) -> bool {
+    path.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+        WORKBOOK_EXTENSIONS.iter().any(|kind| ext.eq_ignore_ascii_case(kind))
+    })
+}
+
+/// 只替换最近列表的引用。不要用旧目录初始化对话框，原共享盘可能已经断开。
+pub(crate) fn relink_recent(old: &Path) -> std::io::Result<bool> {
+    let title = crate::i18n::pick("重新定位文件", "Locate moved file");
+    let file = old.file_name().unwrap_or_default().to_string_lossy();
+    let Some(new) = rfd::FileDialog::new()
+        .set_title(format!("{title} · {file}"))
+        .set_file_name(file.as_ref())
+        .add_filter(crate::i18n::pick("电子表格", "Spreadsheets"), WORKBOOK_EXTENSIONS)
+        .pick_file()
+    else {
+        return Ok(false);
+    };
+    if !has_workbook_extension(&new) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    recent::relink(old, &new)
+}
+
 /// Ctrl+O / 开始页“打开” / 文件菜单“打开”：支持多选工作簿并全部以多标签页在当前窗口打开。
 /// 无界面验收可用 SC_OPEN_PATH=路径 或 SC_OPEN_PATHS=路径1;路径2 替换系统对话框。
 pub(crate) fn open_dialog(host: &mut impl DocIoHost) {
@@ -201,13 +229,7 @@ pub(crate) fn open_dialog(host: &mut impl DocIoHost) {
         _ => match std::env::var("SC_OPEN_PATH") {
             Ok(p) if !p.trim().is_empty() => vec![PathBuf::from(p)],
             _ => rfd::FileDialog::new()
-                .add_filter(
-                    "电子表格",
-                    &[
-                        "xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods", "csv",
-                        "tsv",
-                    ],
-                )
+                .add_filter("电子表格", WORKBOOK_EXTENSIONS)
                 .pick_files()
                 .unwrap_or_default(),
         },

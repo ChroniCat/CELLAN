@@ -464,9 +464,11 @@ fn render_all_backups_tab(
                     .hint_text("搜索文档名称或原始路径…")
             });
             if search_resp.changed() {
+                ui_state.recent_search_doc = None;
                 ui_state.clear_confirmations();
             }
             if !ui_state.search_query.is_empty() && ui_kit::compact_button(ui, "清除").clicked() {
+                ui_state.recent_search_doc = None;
                 ui_state.search_query.clear();
                 ui_state.clear_confirmations();
             }
@@ -498,6 +500,9 @@ fn render_all_backups_tab(
         .filter(|doc| {
             if needle.is_empty() {
                 return true;
+            }
+            if let Some(id) = &ui_state.recent_search_doc {
+                return doc.doc_id == *id;
             }
             doc.title.to_ascii_lowercase().contains(&needle)
                 || doc
@@ -603,7 +608,11 @@ fn render_all_backups_tab(
                         ui,
                         pal,
                         "all_backups",
-                        &view.selected_doc_snapshots,
+                        if view.selected_doc_snapshots.first().is_some_and(|s| s.doc_id != doc.doc_id) {
+                            &[]
+                        } else {
+                            &view.selected_doc_snapshots
+                        },
                         view,
                         ui_state,
                         detail_h,
@@ -632,6 +641,7 @@ fn render_all_backups_tab(
                                 && filtered_docs.is_empty()
                                 && ui_kit::compact_button(ui, "重置筛选").clicked()
                             {
+                                ui_state.recent_search_doc = None;
                                 ui_state.search_query.clear();
                                 ui_state.doc_filter = BackupDocFilter::All;
                                 ui_state.clear_confirmations();

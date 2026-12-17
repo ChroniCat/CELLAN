@@ -2169,10 +2169,10 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
         }
         if let Some(rx) = &st.app.recent_manual_prune_rx {
             match rx.try_recv() {
-                Ok((removed, paths)) => {
+                Ok(removed) => {
                     st.app.recent_manual_prune_rx = None;
                     st.app.recent_cache = None;
-                    st.app.tree.set_recent(paths);
+                    st.app.tree.set_recent(crate::recent::load());
                     *st.status = if removed > 0 {
                         format!("已清理 {removed} 条失效的本地文件记录（网络共享盘路径已保留）")
                     } else {

@@ -20,6 +20,8 @@ use crate::{
 
 use super::{DocIoHost, open, save, xlinks};
 
+pub(crate) mod recent_rename;
+
 /// 窗口标题：文件名 + 未保存 + 谁在编辑。
 pub(crate) fn update_window_title(host: &mut impl DocIoHost, ctx: &egui::Context) {
     let (c, a) = host.io_mut();
@@ -237,7 +239,7 @@ pub(crate) fn populate_recent_cache_if_needed(host: &mut impl DocIoHost) {
                 name,
                 short_dir,
                 size_txt: "—".into(),
-                mtime_txt: String::new(),
+                modified_ms: None,
                 pinned,
             }
         })

@@ -2185,8 +2185,15 @@ pub(crate) struct HomeRecentEntry {
     pub(crate) name: String,
     pub(crate) short_dir: String,
     pub(crate) size_txt: String,
-    pub(crate) mtime_txt: String,
+    /// 缓存原始时间，切换语言与时间流逝都不必重新探测文件。
+    pub(crate) modified_ms: Option<u64>,
     pub(crate) pinned: bool,
+}
+
+impl HomeRecentEntry {
+    fn size_label(&self) -> &str {
+        if self.size_txt == "共享盘" { i18n::pick("共享盘", "Network") } else { &self.size_txt }
+    }
 }
 
 /// UI-16：移动或复制工作表对话框的草稿（支持当前工作簿、其他已打开标签或新建工作簿）。
@@ -4276,10 +4283,10 @@ impl SheetApp {
     pub(crate) fn poll_recent_manual_prune(&mut self) {
         if let Some(rx) = &self.app.recent_manual_prune_rx {
             match rx.try_recv() {
-                Ok((removed, paths)) => {
+                Ok(removed) => {
                     self.app.recent_manual_prune_rx = None;
                     self.app.recent_cache = None;
-                    self.app.tree.set_recent(paths);
+                    self.app.tree.set_recent(recent::load());
                     self.status = if removed > 0 {
                         format!("已清理 {removed} 条失效的本地文件记录（网络共享盘路径已保留）")
                     } else {
@@ -12366,7 +12373,7 @@ impl SheetApp {
                 self.ensure_recent_cache()
                     .iter()
                     .find(|row| &row.path == p)
-                    .map(|row| row.size_txt.clone())
+                    .map(|row| row.size_label().to_owned())
             })
         } else {
             None
@@ -14194,6 +14201,11 @@ fn elide(s: &str, max_chars: usize) -> String {
 
     /// 首页显示最近与固定文件，以及可恢复的草稿和仍在打开的协作工作簿。
     fn home_page(&mut self, ui: &mut egui::Ui) {
+        use doc_io::tabs::recent_rename;
+        use frame_pipeline::push_floating_toast;
+        use i18n::pick;
+        use ui_kit::ToastLevel;
+        let renaming = recent_rename::is_open(ui.ctx());
         let _ = self.ensure_recent_cache();
         let actions = {
             // 与标题栏共用协作判定。未连接的共享盘文件没有会话，不能只凭路径推断。
@@ -14220,7 +14232,7 @@ fn elide(s: &str, max_chars: usize) -> String {
             let mut hctx = home_page::HomePageCtx {
                 has_open_workbook: self.workspace.has_open_workbook,
                 active_doc_name: active_doc_name.as_deref(),
-                modal_blocking_escape: self.chrome.dialog_modal
+                modal_blocking_escape: renaming || self.chrome.dialog_modal
                     || ui_kit::is_dialog_blocking(ui.ctx())
                     || self.app.backup_center.open
                     || self.dialogs.collab_chart_app.options_dlg_open
@@ -14236,6 +14248,13 @@ fn elide(s: &str, max_chars: usize) -> String {
             };
             home_page::show_home_page(ui, &mut hctx)
         };
+        let ctx = ui.ctx();
+        if renaming {
+            if let Some((old, new)) = recent_rename::show(self, ctx) {
+                self.app.backup_center.on_doc_renamed(Some(ctx), old, new);
+            }
+            return;
+        }
         for act in actions {
             match act {
                 home_page::HomePageAction::OpenAbout => {
@@ -14250,6 +14269,42 @@ fn elide(s: &str, max_chars: usize) -> String {
                 }
                 home_page::HomePageAction::ReviewDrafts => {
                     self.open_backup_center(Some(backup_center::types::BackupCenterTab::CrashRecovery));
+                }
+                home_page::HomePageAction::SearchBackups(path) => {
+                    self.open_backup_center(Some(backup_center::types::BackupCenterTab::AllBackups));
+                    self.app.backup_center.search_recent_file(&path);
+                }
+                home_page::HomePageAction::RecentShell(path, command) => command.launch(ctx, path),
+                home_page::HomePageAction::RenameRecent(path) => recent_rename::start(self, ctx, path),
+                home_page::HomePageAction::CopyRecentText(text) => {
+                    if !text.is_empty() {
+                        selection_stats::copy_status_bar_text(ctx, &mut self.clipboard, &text);
+                        push_floating_toast(ctx, pick("已复制到剪贴板", "Copied to clipboard"), ToastLevel::Success, 1.5);
+                    }
+                }
+                home_page::HomePageAction::CopyRecentFile(path) => {
+                    if office_clipboard::copy_file_reference(&path) {
+                        self.clipboard.replace_with_plain_text();
+                        push_floating_toast(ctx, pick("已复制文件，可在文件夹中粘贴", "File copied. Paste in a folder."), ToastLevel::Success, 2.0);
+                    } else {
+                        push_floating_toast(ctx, pick("无法将文件复制到剪贴板", "Could not copy file to clipboard"), ToastLevel::Warn, 2.0);
+                    }
+                }
+                home_page::HomePageAction::RelinkRecent(path) => {
+                    match doc_io::open::relink_recent(&path) {
+                        Ok(false) => continue,
+                        Ok(true) => push_floating_toast(ctx, pick("已更新文件位置", "File location updated"), ToastLevel::Success, 1.8),
+                        Err(e) => {
+                            let message = match e.kind() {
+                                std::io::ErrorKind::AlreadyExists => pick("所选文件已在最近列表中", "This file is already in the list"),
+                                std::io::ErrorKind::InvalidInput => pick("请选择支持的电子表格文件", "Choose a supported spreadsheet"),
+                                _ => pick("无法更新最近记录，请刷新后重试", "Could not update this entry. Refresh and try again."),
+                            };
+                            push_floating_toast(ctx, message, ToastLevel::Warn, 2.5);
+                        }
+                    }
+                    self.app.recent_cache = None;
+                    self.app.tree.set_recent(recent::load());
                 }
                 home_page::HomePageAction::TogglePin(p) => {
                     recent::toggle_pin(&p);
@@ -14579,15 +14634,21 @@ fn rand_site() -> u32 {
     (nanos % 900_000_000) + 1
 }
 
-/// 修订记录里的时间：只显示相对量，省掉时区换算
+/// 修订记录和最近文件共用的相对时间，按当前界面语言显示。
 pub(crate) fn rel_time(ts: u64) -> String {
     let now = sheetcore::revision::now_ms();
     let d = now.saturating_sub(ts) / 1000;
-    match d {
-        0..=59 => "刚刚".to_string(),
-        60..=3599 => format!("{} 分钟前", d / 60),
-        3600..=86399 => format!("{} 小时前", d / 3600),
-        _ => format!("{} 天前", d / 86400),
+    let (value, zh, en) = match d {
+        0..=59 => return i18n::pick("刚刚", "Just now").to_owned(),
+        60..=3599 => (d / 60, "分钟", "minute"),
+        3600..=86399 => (d / 3600, "小时", "hour"),
+        _ => (d / 86400, "天", "day"),
+    };
+    if i18n::is_en() {
+        let plural = if value == 1 { "" } else { "s" };
+        format!("{value} {en}{plural} ago")
+    } else {
+        format!("{value} {zh}前")
     }
 }
 

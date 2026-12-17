@@ -1643,7 +1643,7 @@ fn home_page_clean_minimal_layout_without_subtitle_sidecards_or_preset_templates
                 name: format!("report_{k}.xlsx"),
                 short_dir: "F:\\docs".to_string(),
                 size_txt: "12.0 KB".to_string(),
-                mtime_txt: "1 小时前".to_string(),
+                modified_ms: Some(sheetcore::revision::now_ms() - 3_600_000),
                 pinned: false,
             })
             .collect(),
@@ -1681,7 +1681,7 @@ fn compact_home_keeps_recent_file_visible_and_fits_long_text_in_its_column() {
     let path = PathBuf::from(r"F:\一组名称很长的财务目录\新年度预算执行情况跟踪").join(&name);
     app.app.recent_cache = Some(vec![HomeRecentEntry {
         path, name: name.clone(), lower_haystack: name.to_lowercase(),
-        short_dir: String::new(), size_txt: "共享盘".into(), mtime_txt: String::new(), pinned: false,
+        short_dir: String::new(), size_txt: "共享盘".into(), modified_ms: None, pinned: false,
     }]);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 420.0));
     let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };

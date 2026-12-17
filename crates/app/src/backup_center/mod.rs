@@ -275,8 +275,26 @@ impl BackupCenterState {
         self.needs_refresh = true;
     }
 
+    /// 从主页按原始路径找备份时，切走旧文档的快照、预览和临时解锁状态。
+    pub(crate) fn search_recent_file(&mut self, path: &Path) {
+        self.ui_state.doc_filter = types::BackupDocFilter::All;
+        self.ui_state.search_query = crate::recent::display_path(path);
+        self.ui_state.selected_doc_id = Some(doc_id_for_path(path));
+        self.ui_state.recent_search_doc = self.ui_state.selected_doc_id.clone();
+        self.ui_state.selected_snap_key = None;
+        self.ui_state.reset_transient();
+        self.selected_doc_snapshots.clear();
+        self.selected_legacy_map.clear();
+        self.preview = None;
+        self.clear_unlocked_passwords();
+        self.mark_needs_refresh();
+    }
+
     pub(crate) fn close_window(&mut self) {
         self.open = false;
+        if self.ui_state.recent_search_doc.take().is_some() {
+            self.ui_state.search_query.clear();
+        }
         self.ui_state.reset_transient();
         self.clear_unlocked_passwords();
     }

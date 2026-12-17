@@ -266,6 +266,8 @@ pub struct BackupCenterView {
 pub struct BackupCenterUiState {
     pub active_tab: BackupCenterTab,
     pub search_query: String,
+    /// 从主页定位时精确限定工作簿；用户编辑搜索词后恢复普通包含查询。
+    pub recent_search_doc: Option<String>,
     pub doc_filter: BackupDocFilter,
     pub selected_doc_id: Option<String>,
     pub selected_snap_key: Option<(String, String)>,
