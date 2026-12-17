@@ -424,6 +424,10 @@ pub(crate) fn shared_strings_from_zip<R: std::io::Read + std::io::Seek>(
                 "t" if in_si && !in_rph => in_t = true,
                 _ => {}
             },
+            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                "si" => out.push(String::new()),
+                _ => {}
+            },
             Ok(Event::End(e)) => match e.local_name().as_ref() {
                 "si" => {
                     out.push(std::mem::take(&mut cur));
@@ -607,6 +611,50 @@ pub(crate) fn read_link_values_from_zip<R: std::io::Read + std::io::Seek>(
                     "t" if cell_wanted && in_is && !in_rph => in_t = true,
                     _ => {}
                 },
+                Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                    "row" => {
+                        next_col = 0;
+                        let mut explicit_row = None;
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref() == "r"
+                                && let Ok(v) = a.value.as_ref().parse::<u32>()
+                            {
+                                explicit_row = Some(v.saturating_sub(1));
+                                break;
+                            }
+                        }
+                        if let Some(r) = explicit_row {
+                            cur_row = r;
+                        }
+                        #[cfg(test)]
+                        STREAM_ROWS_SCANNED.with(|c| c.set(c.get() + 1));
+                        if max_wanted_row.is_some_and(|mr| cur_row > mr) {
+                            stopped_early = true;
+                            break;
+                        }
+                        cur_row = cur_row.saturating_add(1);
+                    }
+                    "c" => {
+                        let mut r_attr: Option<(u32, u32)> = None;
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref() == "r" {
+                                r_attr = parse_ref(a.value.as_ref());
+                                break;
+                            }
+                        }
+                        let (r, c) = r_attr.unwrap_or((cur_row, next_col));
+                        next_col = c.saturating_add(1);
+                        if max_wanted_row.is_some_and(|mr| r > mr) {
+                            stopped_early = true;
+                            break;
+                        }
+                    }
+                    "sheetData" if max_wanted_row.is_some() => {
+                        stopped_early = true;
+                        break;
+                    }
+                    _ => {}
+                },
                 Ok(Event::Text(t)) if cell_wanted && (in_v || (in_t && !in_rph)) => {
                     val.push_str(t.as_ref());
                 }
@@ -689,6 +737,7 @@ pub(crate) fn read_link_values_from_zip<R: std::io::Read + std::io::Seek>(
 
 /// Links need only the cached values. Validate the full XML without building
 /// a cell map for unreferenced coordinates or expanding shared formulas.
+#[allow(dead_code)]
 pub(crate) fn read_link_values(
     path: &Path,
     part: &str,
@@ -1079,6 +1128,66 @@ mod tests {
         let small = r#"<worksheet><dimension ref="A1:H20001"/>"#;
         assert_eq!(declared_area(small), 20001 * 8);
         assert_eq!(declared_area("<worksheet>"), 0);
+    }
+
+    #[test]
+    fn pf_track2_stream_sst_and_sheet_preserve_empty_si_row_and_c_elements() {
+        use std::io::{Cursor, Write};
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4">
+  <si><t>zero</t></si>
+  <si/>
+  <si><t>two &amp; ok</t></si>
+  <si><r><t>three</t></r><rPh sb="0" eb="1"><t>rub</t></rPh></si>
+</sst>"#,
+            )
+            .unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            // Self-closing `<row/>` advances implicit row from 0 -> 1; self-closing `<c/>`
+            // advances implicit col from 0 -> 1 before an implicit-coord `t="s"` cell at (1, 1)!
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row/>
+    <row>
+      <c/>
+      <c t="s"><v>2</v></c>
+      <c t="s"><v>1</v></c>
+      <c t="s"><v>3</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        buf.set_position(0);
+        let mut zip = zip::ZipArchive::new(buf).unwrap();
+        let mut ss_cache: Option<Vec<String>> = None;
+        let out = read_link_values_from_zip(
+            &mut zip,
+            "xl/worksheets/sheet1.xml",
+            &|_, _| true,
+            Some(5),
+            &mut ss_cache,
+        )
+        .unwrap();
+        let ss = ss_cache.expect("sst must have been lazily loaded");
+        assert_eq!(ss, vec!["zero", "", "two & ok", "three"]);
+        let map: HashMap<(u32, u32), Value> = out.into_iter().collect();
+        // Row 1, Col 1 -> SST[2] = "two & ok" (NOT shifted to SST[3]!)
+        assert_eq!(map.get(&(1, 1)), Some(&Value::Text("two & ok".into())));
+        // Row 1, Col 2 -> SST[1] = "" (empty string omitted from sparse cache)
+        assert_eq!(map.get(&(1, 2)), None);
+        // Row 1, Col 3 -> SST[3] = "three" (skipping <rPh>)
+        assert_eq!(map.get(&(1, 3)), Some(&Value::Text("three".into())));
     }
 }
 

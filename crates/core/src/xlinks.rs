@@ -101,17 +101,16 @@ impl ExternalCache {
     }
 
     pub fn insert(&mut self, k: (usize, u32, u32), v: Value) -> Option<Value> {
-        let prev = std::sync::Arc::make_mut(&mut self.0).insert(k, v);
         self.invalidate_col_index();
-        prev
+        std::sync::Arc::make_mut(&mut self.0).insert(k, v)
     }
 
     pub fn remove(&mut self, k: &(usize, u32, u32)) -> Option<Value> {
-        let prev = std::sync::Arc::make_mut(&mut self.0).remove(k);
-        if prev.is_some() {
-            self.invalidate_col_index();
+        if !self.0.contains_key(k) {
+            return None;
         }
-        prev
+        self.invalidate_col_index();
+        std::sync::Arc::make_mut(&mut self.0).remove(k)
     }
 
     #[inline]
@@ -2923,6 +2922,7 @@ impl OpenLinkSync {
                             self.cache = std::sync::Weak::new();
                             detached_weak = true;
                         }
+                        link.cache.invalidate_col_index();
                         let map = std::sync::Arc::make_mut(&mut link.cache.0);
                         for (r, col, val_opt) in pending_patches {
                             match val_opt {
@@ -2934,7 +2934,6 @@ impl OpenLinkSync {
                                 }
                             }
                         }
-                        link.cache.invalidate_col_index();
                         any_changed = true;
                     }
                 }
@@ -2960,6 +2959,7 @@ impl OpenLinkSync {
                         self.cache = std::sync::Weak::new();
                         detached_weak = true;
                     }
+                    link.cache.invalidate_col_index();
                     let map = std::sync::Arc::make_mut(&mut link.cache.0);
                     let old_keys: Vec<(usize, u32, u32)> = map
                         .range((prior.slot, 0, 0)..=(prior.slot, u32::MAX, u32::MAX))
@@ -2971,7 +2971,6 @@ impl OpenLinkSync {
                     for ((r, c), v) in sheet_vals {
                         map.insert((prior.slot, r, c), v);
                     }
-                    link.cache.invalidate_col_index();
                     any_changed = true;
                 }
                 let prev_len = prior.slabs.as_ref().map_or(0, Vec::len);
@@ -3101,6 +3100,7 @@ pub fn sync_link_from_workbook_filtered(
         }
         // Only patch dirty sheets when a minority of sheets changed, preserving unchanged sheets.
         if !has_extra_slots && dirty_slots.len() < src_wb.sheets.len() {
+            link.cache.invalidate_col_index();
             let map = std::sync::Arc::make_mut(&mut link.cache.0);
             for sid in dirty_slots {
                 let old_keys: Vec<(usize, u32, u32)> = map
@@ -3118,7 +3118,6 @@ pub fn sync_link_from_workbook_filtered(
                     });
                 }
             }
-            link.cache.invalidate_col_index();
             link.refreshed = true;
             return true;
         }
@@ -4379,9 +4378,17 @@ mod tests {
         assert_eq!(dst.sheets[0].value(0, 0), Value::Number(sum_s1));
         assert_eq!(dst.sheets[0].value(1, 0), Value::Number(sum_s2));
 
-        // Mutate 1 cell on S1 only; S2 untouched -> incremental patch updates exact value & invalidates ExtColIndex
+        // Mutate 1 cell on S1 only; S2 untouched -> incremental patch updates in-place (preserving
+        // Arc pointer even after `col_index()` installed a Weak) & invalidates ExtColIndex
+        let _ = dst.links[0].cache.col_index();
+        let cache_ptr_before = std::sync::Arc::as_ptr(&dst.links[0].cache.0);
         src.sheets[0].set(5, 0, Cell { value: Value::Number(500.0), formula: None });
         assert!(sync_open_link(&mut dst.links[0], &src, bf, &mut state));
+        assert_eq!(
+            std::sync::Arc::as_ptr(&dst.links[0].cache.0),
+            cache_ptr_before,
+            "incremental open-link sync must mutate BTreeMap in-place without CoW deep clone after col_index()"
+        );
         assert!(!sync_open_link(&mut dst.links[0], &src, bf, &mut state));
         crate::formula::recalc_all_force(&mut dst);
         assert_eq!(dst.sheets[0].value(0, 0), Value::Number(sum_s1 - 5.0 + 500.0));

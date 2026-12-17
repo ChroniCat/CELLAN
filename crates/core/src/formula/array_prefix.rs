@@ -2854,29 +2854,25 @@ impl SumProductGroupIndex {
         scale: f64,
         empty_tail: usize,
     ) -> Option<f64> {
-        // Under Excel `=`, Empty matches Empty, 0.0, and "".
-        // Enumerate only the (usually 1, at most 2^k) combinations where an input equals 0.0/""/Empty
-        // and the corresponding column actually contains Empty cells.
+        // Under Excel `=`, Empty matches Empty, 0.0, "", and FALSE.
+        // If any lookup key is itself `Empty`, fall back to exact row evaluation so it matches
+        // all four representations (`Empty`, `0.0`, `""`, `FALSE`) in the column.
         let mut alt_empty_mask = 0u32;
         if eq_vals.len() > 8 {
             return None;
         }
         for (i, v) in eq_vals.iter().enumerate() {
-            if self.eq_has_empty[i]
-                && matches!(
-                    v,
-                    FValue::Empty
-                        | FValue::Number(0.0)
-                        | FValue::Text(_)
-                )
-            {
+            if matches!(v, FValue::Empty) {
+                return None;
+            }
+            if self.eq_has_empty[i] {
                 let matches_empty = match v {
-                    FValue::Empty => true,
                     FValue::Number(n) => *n == 0.0,
                     FValue::Text(s) => s.is_empty(),
+                    FValue::Bool(false) => true,
                     _ => false,
                 };
-                if matches_empty && !matches!(v, FValue::Empty) {
+                if matches_empty {
                     alt_empty_mask |= 1u32 << i;
                 }
             }
@@ -2963,6 +2959,7 @@ impl SumProductGroupIndex {
                 FValue::Empty => true,
                 FValue::Number(n) => *n == 0.0,
                 FValue::Text(s) => s.is_empty(),
+                FValue::Bool(false) => true,
                 _ => false,
             });
             let ord_match_empty = ord_interval.is_none_or(|iv| iv.contains_num(0.0));
@@ -3079,7 +3076,7 @@ impl Calc<'_> {
             }
             _ => {
                 if let Some(rk) = self.extract_sp_range_col(node, si, expected_rows) {
-                    val_cols.push((rk, in_mul));
+                    val_cols.push((rk, coerced));
                     true
                 } else if in_mul && self.node_uncropped_dims(node, si) == Some((1, 1)) {
                     let sv = self.eval_node(node, si).scalar();
@@ -4262,5 +4259,44 @@ mod wave3_sumproduct_tests {
         num_eq(&sh.value(20, 6), 0.0);
         assert_eq!(sh.value(21, 6), Value::Error(ErrKind::Value));
         num_eq(&sh.value(22, 6), 300.0);
+
+        // Regression parity for Excel `=` Empty/0/""/FALSE + unary `-` coercion on value cols
+        let mut wb_edge = Workbook::new_blank();
+        {
+            let sh = wb_edge.sheet_mut(0);
+            for r in 0..320u32 {
+                let a = match r % 5 {
+                    0 => Value::Empty,
+                    1 => Value::Number(0.0),
+                    2 => Value::Text("".into()),
+                    3 => Value::Bool(false),
+                    _ => Value::Text("North".into()),
+                };
+                sh.set(r, 0, Cell { value: a, formula: None });
+                sh.set(r, 1, Cell { value: Value::Number((r + 1) as f64), formula: None });
+                sh.set(r, 2, Cell { value: Value::Text(if r == 4 { "bad" } else { "ok" }.into()), formula: None });
+                sh.set(r, 3, Cell { value: Value::Bool(r % 2 == 0), formula: None });
+            }
+            // Blank criteria cell `F1` (`FValue::Empty`): must match Empty, 0.0, "", AND FALSE!
+            sh.set(0, 6, fcell("=SUMPRODUCT(($A$1:$A$320=F1)*$B$1:$B$320)"));
+            // `=FALSE` must match both `FALSE` and `Empty` (plus 80 empty tail rows in A1:A400!)
+            sh.set(1, 6, fcell("=SUMPRODUCT(--($A$1:$A$320=FALSE),$B$1:$B$320)"));
+            sh.set(2, 6, fcell("=SUMPRODUCT(--($A$1:$A$400=FALSE))"));
+            // Unary `-` on text value column must propagate `#VALUE!` (NOT treat text as 0.0!)
+            sh.set(3, 6, fcell("=SUMPRODUCT(--($A$1:$A$320=\"North\"),-$C$1:$C$320)"));
+            // Unary `-` on bool value column must coerce TRUE -> -1.0 (NOT treat TRUE as 0.0!)
+            sh.set(4, 6, fcell("=SUMPRODUCT(--($A$1:$A$320=\"North\"),-$D$1:$D$320)"));
+        }
+        recalc_all_force(&mut wb_edge);
+        let sh_e = wb_edge.sheet(0);
+        let exp_empty_eq: f64 = (0..320u32).filter(|r| r % 5 != 4).map(|r| (r + 1) as f64).sum();
+        let exp_false_sum: f64 = (0..320u32).filter(|r| matches!(r % 5, 0 | 3)).map(|r| (r + 1) as f64).sum();
+        let exp_false_cnt: f64 = ((0..320u32).filter(|r| matches!(r % 5, 0 | 3)).count() + 80) as f64;
+        let exp_neg_bool: f64 = -((0..320u32).filter(|r| r % 5 == 4 && r % 2 == 0).count() as f64);
+        num_eq(&sh_e.value(0, 6), exp_empty_eq);
+        num_eq(&sh_e.value(1, 6), exp_false_sum);
+        num_eq(&sh_e.value(2, 6), exp_false_cnt);
+        assert_eq!(sh_e.value(3, 6), Value::Error(ErrKind::Value));
+        num_eq(&sh_e.value(4, 6), exp_neg_bool);
     }
 }
