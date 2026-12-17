@@ -86,9 +86,6 @@ pub struct UiPrefs {
     pub win_w: Option<f32>,
     pub win_h: Option<f32>,
     pub win_maximized: bool,
-    /// 更新弹窗“稍后提醒”记住的版本号与静默截止时间（Unix 秒）。
-    pub update_snoozed_version: String,
-    pub update_snoozed_until: u64,
     /// 鼠标滚轮平滑滚动开关（默认开启）。
     pub smooth_scroll: bool,
     /// 列记忆式键入自动补全开关（默认开启）。
@@ -140,8 +137,6 @@ impl Default for UiPrefs {
             win_w: None,
             win_h: None,
             win_maximized: false,
-            update_snoozed_version: String::new(),
-            update_snoozed_until: 0,
             smooth_scroll: true,
             autocomplete: true,
             flash_fill_preview: false,
@@ -516,12 +511,6 @@ impl UiPrefs {
                 "win_w" => me.win_w = v.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 400.0),
                 "win_h" => me.win_h = v.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 300.0),
                 "win_maximized" => me.win_maximized = v == "1",
-                "update_snoozed_version" => me.update_snoozed_version = sanitize_ini_value(v),
-                "update_snoozed_until" => {
-                    if let Ok(n) = v.parse::<u64>() {
-                        me.update_snoozed_until = n;
-                    }
-                }
                 "smooth_scroll" => me.smooth_scroll = v == "1",
                 "autocomplete" => me.autocomplete = v == "1",
                 "flash_fill_source_totals" => me.flash_fill_source_totals = v == "1",
@@ -554,7 +543,7 @@ impl UiPrefs {
         }
         let fmt_opt = |v: Option<f32>| v.map(|n| format!("{n:.1}")).unwrap_or_default();
         let mut text = format!(
-            "zh_variant={}\nproof_group={}\nstat_mask={}\nuser_name={}\nspotlight={}\nautosave={}\nautorecover={}\nautorecover_secs={}\ntheme={}\nui_scale_pct={}\nwin_x={}\nwin_y={}\nwin_w={}\nwin_h={}\nwin_maximized={}\nupdate_snoozed_version={}\nupdate_snoozed_until={}\nsmooth_scroll={}\nautocomplete={}\ngpu_backend={}\ngpu_backend_env={}\n",
+            "zh_variant={}\nproof_group={}\nstat_mask={}\nuser_name={}\nspotlight={}\nautosave={}\nautorecover={}\nautorecover_secs={}\ntheme={}\nui_scale_pct={}\nwin_x={}\nwin_y={}\nwin_w={}\nwin_h={}\nwin_maximized={}\nsmooth_scroll={}\nautocomplete={}\ngpu_backend={}\ngpu_backend_env={}\n",
             self.zh_variant,
             self.proof_group as u8,
             self.stat_mask,
@@ -570,8 +559,6 @@ impl UiPrefs {
             fmt_opt(self.win_w),
             fmt_opt(self.win_h),
             self.win_maximized as u8,
-            sanitize_ini_value(&self.update_snoozed_version),
-            self.update_snoozed_until,
             self.smooth_scroll as u8,
             self.autocomplete as u8,
             normalize_gpu_backend(&self.gpu_backend).unwrap_or(""),
@@ -670,6 +657,28 @@ mod tests {
         assert_eq!(got.gpu_backend, "wgpu");
         assert_eq!(got.gpu_backend_env, "windows-x86_64|DEVBOX|console");
         assert_eq!(got.lang, crate::i18n::AppLang::EnUs as u8);
+    }
+
+    #[test]
+    fn legacy_update_snooze_is_ignored_and_dropped_on_save() {
+        let dir = crate::test_env::scratch("ui-prefs-legacy-update");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ui.ini");
+        std::fs::write(
+            &file,
+            "win_maximized=1\nupdate_snoozed_version=9.99\nupdate_snoozed_until=4294967295\nsmooth_scroll=0\n",
+        )
+        .unwrap();
+
+        let prefs = UiPrefs::load_from(&file);
+        assert!(prefs.win_maximized);
+        assert!(!prefs.smooth_scroll);
+        prefs.save_to(&file);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!saved.contains("update_snoozed_"));
+        assert!(saved.lines().any(|line| line == "win_maximized=1"));
+        assert!(saved.lines().any(|line| line == "smooth_scroll=0"));
     }
 
     #[test]

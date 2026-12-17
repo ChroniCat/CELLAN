@@ -202,6 +202,7 @@ mod templates;
 mod cmdusage;
 mod fnrecent;
 mod update;
+mod mandatory_update;
 mod error_opts;
 mod ui_prefs;
 mod command;
@@ -236,7 +237,6 @@ pub(crate) enum NoticeAction {
     OpenLoadDiag,
     ReconnectCollab,
     OpenRecovery,
-    RestartForUpdate,
     CheckUpdate,
     OpenAudit,
     TrustExternalLinks,
@@ -1289,7 +1289,9 @@ pub(crate) struct UpdateUiState {
     installed_ready_version: Option<String>,
     error: Option<String>,
     dialog_open: bool,
-    dismissed_version: Option<String>,
+    next_check: Option<std::time::Instant>,
+    peer_doc_uid: Option<u64>,
+    peer_transfer: Option<(u64, std::time::Instant)>,
 }
 
 /// `CentralPanel` 前后用于同帧同步顶部编辑栏/功能区/浮窗/对话框状态的紧凑快照键（避免超过 12 元组限制）。
@@ -4479,17 +4481,6 @@ impl SheetApp {
                 }
                 NoticeAction::OpenRecovery => {
                     self.open_backup_center(Some(backup_center::types::BackupCenterTab::CrashRecovery));
-                }
-                NoticeAction::RestartForUpdate => {
-                    if doc_io::tabs::can_manual_restart_after_update(self) {
-                        self.doc.load.dismiss_notice();
-                        self.restart_for_update_now(ctx);
-                    } else {
-                        self.status = "请先保存未保存的工作簿后再重启更新".into();
-                        if let Some(cur) = self.doc.load.notice.as_mut() {
-                            cur.detail = "检测到未保存的修改，请先保存所有工作簿后再点击重启".into();
-                        }
-                    }
                 }
                 NoticeAction::CheckUpdate => {
                     self.check_update();
@@ -12970,7 +12961,7 @@ impl SheetApp {
             .map(|(mr1, mc1, _, _)| (mr1, mc1))
             .unwrap_or((r, c));
         let key = sheetcore::model::CellRef::new(r, c);
-        let has_nav = self.sheet_has_other_comment(target_sheet, r, c);
+        let has_nav = !self.app.update_ui.required() && self.sheet_has_other_comment(target_sheet, r, c);
         self.comments_panel.ensure_phrases_loaded();
         let default_author_for_stamp = self.comment_author_default();
         let target = note_editor_dialog::NoteDialogTarget {
@@ -14780,10 +14771,11 @@ impl HostHeartbeat {
 
                 // 1) 双宿主脑裂检测：绝不因跨机时钟偏差（!is_fresh）忽视存活的 TCP 可达宿主，
                 //    也绝不向已离线/不可达的旧锁降级；按房间人数优先 + 确定性时间/会话号裁决。
-                let observed = session_lock::read(&worker_path);
+                let mut probe_cache = session_lock::ProbeCache::new();
+                let observed = session_lock::read_for_coordination(&worker_path, &mut probe_cache);
                 let rival = observed.as_ref().filter(|existing| {
                     !session_lock::is_owned_by_session(existing, Some(&worker_session))
-                        && session_lock::probe_host_for_file(&worker_path, existing)
+                        && probe_cache.probe_host_for_file(&worker_path, existing)
                             == session_lock::HostLiveness::Reachable
                 });
                 if let Some(existing) = rival {
@@ -14850,6 +14842,7 @@ impl HostHeartbeat {
                         observed: observed.as_ref(),
                         won_tiebreak: rival.is_some(),
                     },
+                    &mut probe_cache,
                 );
                 session_lock::invalidate_read_cache(&worker_path);
                 if is_stopped(&worker_shared, &net_alive) {
@@ -15108,7 +15101,8 @@ impl SessionMonitor {
                         let send_event = |event| evt_tx.send((cfg.clone(), event));
                         let (last_auto_check, fast_retry) =
                             timing.get(&cfg.doc_uid).copied().unwrap_or((None, false));
-                        let info = session_lock::read(path);
+                        let mut probe_cache = session_lock::ProbeCache::new();
+                        let info = session_lock::read_for_coordination(path, &mut probe_cache);
                         let foreign_info = info.as_ref().filter(|i| {
                             !session_lock::is_owned_by_session(i, cfg.my_session.as_deref())
                         });
@@ -15129,7 +15123,6 @@ impl SessionMonitor {
                             let can_auto = cfg.auto_share
                                 && (cfg.auto_share_forced || session_lock::is_network_path(path));
                             if cfg.room_lost && cfg.connected {
-                                let mut probe_cache = session_lock::ProbeCache::new();
                                 let (ev_opt, want_fast_retry) =
                                     evaluate_failover_probe(path, &cfg, can_auto, &mut probe_cache);
                                 next_fast_retry |= want_fast_retry;
@@ -15141,11 +15134,11 @@ impl SessionMonitor {
                                 }
                             } else if !cfg.connected {
                                 if let Some(i) = foreign_info {
-                                    let liveness = session_lock::probe_host_for_file(path, i);
+                                    let liveness = probe_cache.probe_host_for_file(path, i);
                                     probed_liveness = Some(liveness);
                                     match liveness {
                                         session_lock::HostLiveness::Reachable => {
-                                            let join_target = match session_lock::read(path) {
+                                            let join_target = match session_lock::read_for_coordination(path, &mut probe_cache) {
                                                 Some(i2)
                                                     if !session_lock::is_owned_by_session(
                                                         &i2,
@@ -15159,7 +15152,7 @@ impl SessionMonitor {
                                                     if !session_lock::is_owned_by_session(
                                                         &i2,
                                                         cfg.my_session.as_deref(),
-                                                    ) && session_lock::probe_host_for_file(
+                                                    ) && probe_cache.probe_host_for_file(
                                                         path, &i2,
                                                     ) == session_lock::HostLiveness::Reachable =>
                                                 {
@@ -15237,7 +15230,7 @@ impl SessionMonitor {
                                     None => {
                                         session_lock::is_fresh(i)
                                             || (auto_due
-                                                && session_lock::probe_host_for_file(path, i)
+                                                && probe_cache.probe_host_for_file(path, i)
                                                     != session_lock::HostLiveness::Dead)
                                     }
                                 };
@@ -15869,7 +15862,15 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.poll_silent_recalc();
         times.calc += t.elapsed();
         self.refresh_diagnostics(ctx);
-        self.commit_edit_before_close(ctx);
+        if self.app.update_ui.required()
+            && (self.app.update_ui.downloading || self.dialogs.note.note_edit.is_some())
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            // 原地替换期间不能让窗口关闭中断安装线程。
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else {
+            self.commit_edit_before_close(ctx);
+        }
         let t = std::time::Instant::now();
         self.poll_net_frame(ctx);
         times.sync = t.elapsed();
@@ -15894,6 +15895,73 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         times.calc += t.elapsed();
     }
 
+    fn run_mandatory_update(&mut self, ctx: &egui::Context) -> bool {
+        self.update_probe(ctx);
+        if !self.app.update_ui.required() {
+            return false;
+        }
+        self.renew_lock_if_needed();
+        self.tick_session_monitor(ctx);
+        let _ = self.drain_collab_outbox_frame();
+        self.poll_bg_panic();
+        self.poll_async_ui_jobs();
+        if self.ai.busy && self.ai.pending_approval.is_some() {
+            self.stop_ai_generation();
+        }
+        self.poll_ai(ctx);
+        self.poll_pivot_model_bg();
+        self.poll_parked_pivot_refreshes(ctx);
+        self.tick_recovery(ctx);
+        self.advance_save_and_exit(ctx);
+        mandatory_update::expire_unconfirmed_saves(
+            self.doc_uid, &mut self.doc.collab, &mut self.workspace.tabs, &mut self.status,
+        );
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+
+        egui::CentralPanel::default().show(ctx, |_| {});
+        if self.editor.dv_alert.is_some() {
+            self.dv_alert_window(ctx);
+        } else if let Some(edit) = &mut self.editing {
+            match mandatory_update::finish_edit(ctx, edit, &self.status) {
+                mandatory_update::EditDecision::Confirm => { self.finish_pending_edit(); }
+                mandatory_update::EditDecision::Discard => self.cancel_edit(),
+                mandatory_update::EditDecision::Wait => {}
+            }
+        } else if self.dialogs.note.note_edit.is_some() {
+            self.note_dialog(ctx);
+        } else if self.workbook_draft_window(None).is_some() {
+            self.show_workbook_windows(ctx);
+            if let Some(id) = self.workbook_draft_window(None) {
+                mandatory_update::show_draft_prompt(ctx, id);
+            }
+        } else if self.dialogs.security.modify_password_prompt.is_some()
+            || self.dialogs.security.pw_prompt.is_some()
+        {
+            self.password_prompt_ui(ctx);
+        } else if self.dialogs.security.resign_dialog.is_some() {
+            self.draw_resign_dialog(ctx);
+        } else if self.workspace.tab_close_confirm.is_some() {
+            self.tab_close_confirm_dialog(ctx);
+        } else if let Some(idx) =
+            (0..self.workspace.tabs.len()).find(|&i| self.tab_has_queued_edits(i))
+        {
+            if self.workspace.active_tab != idx {
+                self.switch_tab(idx);
+            }
+            mandatory_update::show_queued_edits(ctx, &self.tab_title(idx), |ui| self.show_queued_paste(ui));
+        } else {
+            // Pending writes that need the owning tab must continue to make progress.
+            if !mandatory_update::needs_active_tab(&self.tasks, &self.doc)
+                && let Some(idx) = self.workspace.tabs.iter().position(|tab| {
+                    matches!(tab, crate::TabSlot::Parked(d) if mandatory_update::needs_active_tab(&d.core.tasks, &d.state))
+                })
+            {
+                self.switch_tab(idx);
+            }
+            self.update_dialog(ctx);
+        }
+        true
+    }
     fn run_phase2_pre_probe_dialogs(&mut self, ctx: &egui::Context) {
         self.dv_dialog(ctx);
         self.xlink_dialog(ctx);
@@ -15908,8 +15976,6 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.macro_run_dialog(ctx);
         self.tick_session_monitor(ctx);
         self.poll_open_requests(ctx);
-        self.update_probe(ctx);
-        self.update_dialog(ctx);
         self.update_window_title(ctx);
         self.filter_dialog(ctx);
         self.dedup_dialog(ctx);
@@ -18291,6 +18357,10 @@ impl doc_io::DocIoHost for SheetApp {
         }
     }
     fn ai_is_busy(&self) -> bool { self.ai.busy }
+    fn has_pending_update_writes(&self) -> bool {
+        self.clipboard.bg_paste.as_ref().is_some_and(|p| p.is_pending())
+            || self.dialogs.security.modify_password_prompt.is_some()
+    }
     fn ai_sync_sandbox_mounts(&mut self, doc_uid: u64) { self.ai.sync_sandbox_mounts_for_doc(doc_uid); }
     fn ai_recalculated(&mut self, previous_gen: u64) { SheetApp::ai_recalculated(self, previous_gen); }
     fn try_drop_on_ai_panel(

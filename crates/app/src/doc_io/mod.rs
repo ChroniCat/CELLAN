@@ -118,6 +118,7 @@ pub(crate) trait DocIoHost {
     fn editing_is_formula(&self) -> bool;
     fn focus_editing_for_cross_book_ref(&mut self, move_to_fx: bool);
     fn ai_is_busy(&self) -> bool;
+    fn has_pending_update_writes(&self) -> bool { false }
     fn ai_sync_sandbox_mounts(&mut self, doc_uid: u64);
     fn ai_recalculated(&mut self, _previous_gen: u64) {}
     fn try_drop_on_ai_panel(
@@ -1264,18 +1265,15 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
-    fn update_probe_opens_popup_dialog_for_auto_discovery_ready_and_failure() {
+    fn mandatory_update_probe_locks_until_restart_and_keeps_retry_available() {
+        let env = crate::test_env::TestEnv::new("mandatory-update-probe");
+        let key = crate::update::cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &key.pubkey_hex);
         let ctx = egui::Context::default();
         let make_avail = |ver: &str| crate::update::AvailableUpdate {
-            manifest: crate::update::SignedManifest {
-                version: ver.into(),
-                exe: "CELLAN.exe".into(),
-                size: 1024,
-                sha256: "a".repeat(64),
-                sig: "b".repeat(128),
-                notes: "测试更新说明".into(),
-            },
+            manifest: crate::update::make_test_signed_release(&key, ver, b"MZ", "测试更新说明").0,
             source: crate::update::UpdateSource::Http {
                 base_url: "http://127.0.0.1:48768".into(),
             },
@@ -1301,22 +1299,25 @@ mod tests {
             "自动检测到新版本时不应只落到顶部横条"
         );
 
-        // 2) 用户点击「稍后提醒」后同一版本不再重复自动弹窗
-        let mut snoozed_host = MockDocIoHost::new();
-        snoozed_host.update_done = true;
-        snoozed_host.update_ui.dismissed_version = Some("9.99".into());
-        let (tx, rx) = std::sync::mpsc::channel();
-        snoozed_host.update_ui.rx = Some(rx);
-        tx.send(crate::UpdateWorkerMsg::CheckDone {
-            manual: false,
-            result: Ok(Some(make_avail("9.99"))),
-        })
-        .unwrap();
-        tabs::update_probe(&mut snoozed_host, &ctx);
-        assert!(
-            !snoozed_host.update_ui.dialog_open,
-            "已选择稍后提醒的版本不应自动重复弹窗"
-        );
+        // 2) 迟到的旧版本、检查失败或窗口标记变化都不能恢复旧版编辑。
+        host.update_ui.dialog_open = false;
+        for result in [Ok(Some(make_avail("9.98"))), Ok(None), Err("offline".into())] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            host.update_ui.rx = Some(rx);
+            tx.send(crate::UpdateWorkerMsg::CheckDone { manual: false, result }).unwrap();
+            tabs::update_probe(&mut host, &ctx);
+            assert!(host.update_ui.required());
+            assert_eq!(host.update_ui.available.as_ref().unwrap().manifest.version, "9.99");
+            assert!(!host.update_ui.downloading);
+        }
+
+        let mut restarted = MockDocIoHost::new();
+        restarted.update_done = true;
+        restarted.update_ui.restore_required_update();
+        assert!(restarted.update_ui.required());
+        assert!(!restarted.update_ui.available.as_ref().unwrap().can_auto_install());
+        assert!(restarted.update_ui.offer(make_avail("9.99"), None));
+        assert!(restarted.update_ui.available.as_ref().unwrap().can_auto_install());
 
         // 3) 就地安装完成但存在未保存改动（不可自动重启）：弹出重启就绪对话框
         let mut ready_host = MockDocIoHost::new();
@@ -1352,5 +1353,14 @@ mod tests {
             "更新失败时应弹出软件更新对话框展示错误"
         );
         assert_eq!(fail_host.update_ui.error.as_deref(), Some("网络中断"));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        fail_host.update_ui.rx = Some(rx);
+        fail_host.update_ui.downloading = true;
+        tx.send(crate::UpdateWorkerMsg::Progress { received: 1, total: 2 }).unwrap();
+        drop(tx);
+        tabs::update_probe(&mut fail_host, &ctx);
+        assert!(fail_host.update_ui.required() && !fail_host.update_ui.downloading);
+        assert!(fail_host.update_ui.progress.is_none() && fail_host.update_ui.error.is_some());
     }
 }

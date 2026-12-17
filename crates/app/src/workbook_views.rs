@@ -155,7 +155,11 @@ impl SheetApp {
 
     pub(super) fn show_workbook_windows(&mut self, ctx: &egui::Context) {
         let mut windows = std::mem::take(&mut self.workspace.workbook_windows);
+        let finish_only = self.app.update_ui.required();
         windows.retain_mut(|w| {
+            if finish_only && !w.draft.as_ref().is_some_and(|(old, edit)| old.display != edit.buf) {
+                return true;
+            }
             let Some(slot) = self.find_tab_by_uid(w.doc) else {
                 return w.show_unavailable_draft(ctx);
             };
@@ -297,7 +301,7 @@ impl SheetApp {
                                     .color(crate::theme::palette().warn_fg),
                             );
                         }
-                        if w.sheet == sheet.identity {
+                        if !finish_only && w.sheet == sheet.identity {
                             let canvas = w.canvas.get_or_insert_with(|| {
                                 Box::new(SheetApp::new_with_prefs(
                                     ctx,

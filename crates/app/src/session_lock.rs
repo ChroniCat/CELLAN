@@ -1,11 +1,15 @@
-//! 会话发现：在文件旁边放一张"占用卡"，同事打开同一个文件时自动找到我。
+//! 会话发现：同目录的工作簿共用隐藏目录 .~CELLAN，旧版放在工作簿旁的卡片仍可发现。
 //!
 //! 为什么用文件而不是广播：用户的实际场景是 Z: 盘上的共享工作簿，
 //! 两个人在不同网段、甚至广播被交换机拦掉，UDP 都到不了；但两个人都能
 //! 读写同一个目录，所以把"谁在编辑、地址是多少"写进目录里最可靠。
 //!
-//! 卡片名 `.~sheetflow-<文件名>.lock`，内容是 key=value 行，每 5 秒刷新一次
-//! 心跳；超过 20 秒没刷新就认为对方已经退出（崩溃也不会留下永久占位）。
+//! 目录内卡片名 `.~sheetflow-<文件名>.lock`，内容是 key=value 行，每 5 秒刷新一次
+//! 心跳。超时后结合服务器文件时间和 TCP 探活判断能否接任。
+
+mod sidecars;
+use sidecars::*;
+pub(crate) use sidecars::ensure_sidecar_dir;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,6 +19,8 @@ pub const STALE_SECS: u64 = 20;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LockInfo {
+    /// 由实际读取位置决定，不接受卡片正文指定的路径。
+    pub(crate) legacy_path: bool,
     pub file: String,
     pub host: String,
     /// 宿主机器全部候选局域网地址（`ip:port`），兼容多网卡/虚拟网卡环境自动寻址
@@ -279,14 +285,9 @@ pub enum HostLiveness {
     Dead,
 }
 
-/// 占用卡路径：和文件放在同一个目录（网络盘上也能写）
+/// 纯路径计算，供后台写队列和读缓存统一识别同一工作簿。
 pub fn lock_path(file: &Path) -> PathBuf {
-    let name = file
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "workbook".into());
-    let dir = file.parent().unwrap_or_else(|| Path::new("."));
-    dir.join(format!(".~sheetflow-{name}.lock"))
+    sidecar_path(file, "lock")
 }
 
 pub fn now_secs() -> u64 {
@@ -404,24 +405,6 @@ fn create_new_hidden(path: &Path) -> std::io::Result<std::fs::File> {
         opts.attributes(0x02).share_mode(0x01 | 0x02 | 0x04); // FILE_ATTRIBUTE_HIDDEN
     }
     opts.open(path)
-}
-
-fn cleanup_stale_aux_files(file: &Path) {
-    let _ = remove_file_retry(&fw_hint_path(file));
-    let Some(dir) = file.parent() else { return };
-    let name = file
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "workbook".into());
-    let dead_prefix = format!(".~sheetflow-{name}.dead-");
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let fname = e.file_name().to_string_lossy().to_string();
-            if fname.starts_with(&dead_prefix) {
-                let _ = remove_file_retry(&e.path());
-            }
-        }
-    }
 }
 
 fn atomic_write_text(target: &Path, content: &str) -> std::io::Result<()> {
@@ -606,7 +589,7 @@ fn read_bounded_text(path: &Path) -> Option<String> {
     }
 }
 
-/// 通过在同目录创建并删除极小探针文件，测量目标文件在**同一文件系统 / SMB 服务器时钟**下的真实年龄（秒）。
+/// 通过在协作目录创建并删除极小探针文件，测量目标文件在**同一文件系统 / SMB 服务器时钟**下的真实年龄（秒）。
 /// 仅用于心跳/选主看似过期或不可读的慢路径，彻底消除跨机墙钟偏差及本机与 NAS 时钟差。
 fn fs_file_age_secs(path: &Path) -> Option<u64> {
     let target_mtime = std::fs::metadata(path).ok()?.modified().ok()?;
@@ -614,6 +597,13 @@ fn fs_file_age_secs(path: &Path) -> Option<u64> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    // 检查旧卡也不能把时钟探针散落在工作簿旁。仅在确实需要采样时暂建目录。
+    let legacy = dir.file_name().is_none_or(|n| n != SIDECAR_DIR);
+    let temporary_dir = legacy && !has_sidecar_dir(path).ok()?;
+    if temporary_dir {
+        ensure_sidecar_dir(path).ok()?;
+    }
+    let dir = if legacy { sidecar_dir(path) } else { dir.to_path_buf() };
     let nonce = getrandom::u64().unwrap_or_else(|_| now_ms());
     let probe = dir.join(format!(".~sf-clk-{}-{nonce:016x}.tmp", std::process::id()));
     let probe_mtime = (|| -> std::io::Result<std::time::SystemTime> {
@@ -624,6 +614,9 @@ fn fs_file_age_secs(path: &Path) -> Option<u64> {
         std::fs::metadata(&probe)?.modified()
     })();
     let _ = remove_file_retry(&probe);
+    if temporary_dir {
+        prune_empty_dir(path);
+    }
     let fs_now = probe_mtime.ok()?;
     Some(
         fs_now
@@ -685,6 +678,7 @@ pub fn write_session_full(
 ) -> std::io::Result<()> {
     publish_session_card(
         file, host, hosts, user, session, started_ms, secret, peer_count, DiscoveryWrite::Publish,
+        &mut ProbeCache::new(),
     )
 }
 
@@ -704,9 +698,25 @@ pub(crate) fn publish_session_card(
     secret: &str,
     peer_count: Option<u32>,
     intent: DiscoveryWrite<'_>,
+    probe_cache: &mut ProbeCache,
 ) -> std::io::Result<()> {
-    let _guard = discovery_guard(file)?;
     let busy = || std::io::Error::from(std::io::ErrorKind::WouldBlock);
+    // 不在占用卡守卫内等待 TCP。复用本轮已经实测的旧卡，获取守卫后复核它没有变化。
+    let old = read_card(file, true);
+    if let Some(info) = &old
+        && probe_cache.probe_host_for_file(file, info) != HostLiveness::Dead
+    {
+        return Err(busy());
+    }
+    ensure_sidecar_dir(file)?;
+    // 另一个工作簿可能在本次建目录和创建守卫之间退出并删掉了空目录。
+    let _guard = match discovery_guard(file) {
+        Err(_) if !has_sidecar_dir(file)? => {
+            ensure_sidecar_dir(file)?;
+            discovery_guard(file)?
+        }
+        result => result?,
+    };
     let observed = match intent {
         DiscoveryWrite::Publish => None,
         DiscoveryWrite::Heartbeat { observed: expected, won_tiebreak } => {
@@ -718,6 +728,14 @@ pub(crate) fn publish_session_card(
             expected.filter(|_| won_tiebreak)
         }
     };
+    if !absent_or_expired(&legacy_path(file, "elect"))
+        || match old {
+            Some(info) => read_card(file, true).as_ref() != Some(&info),
+            None => !absent_or_expired(&legacy_path(file, "lock")),
+        }
+    {
+        return Err(busy());
+    }
     let elect = read_election_with_retry(file);
     if let Some(owner) = elect {
         // A deliberate, observed tiebreak may replace the incumbent's card.
@@ -777,6 +795,9 @@ pub(crate) fn publish_session_card(
 }
 
 pub fn remove(file: &Path) {
+    if !has_sidecar_dir(file).unwrap_or(false) {
+        return;
+    }
     let Ok(_guard) = discovery_guard(file) else { return };
     let _ = remove_file_retry(&lock_path(file));
     cleanup_stale_aux_files(file);
@@ -784,12 +805,17 @@ pub fn remove(file: &Path) {
 
 /// 仅当占用卡确实归属当前宿主会话时才删除，绝不误删其他宿主的活跃占用卡
 pub fn remove_for_session(file: &Path, session: &str) {
-    let Ok(_guard) = discovery_guard_retry(file) else { return };
-    if let Some(info) = read(file) {
-        if is_owned_by_session(&info, Some(session)) {
-            let _ = remove_file_retry(&lock_path(file));
-            cleanup_stale_aux_files(file);
-        }
+    if !has_sidecar_dir(file).unwrap_or(false) {
+        return;
+    }
+    let Ok(guard) = discovery_guard_retry(file) else { return };
+    if let Some(info) = read_card(file, false)
+        && is_owned_by_session(&info, Some(session))
+        && remove_file_retry(&lock_path(file)).is_ok()
+    {
+        cleanup_stale_aux_files(file);
+        drop(guard);
+        prune_empty_dir(file);
     }
 }
 
@@ -804,19 +830,39 @@ pub fn withdraw_host_session(file: &Path, session: &str) {
 // Called only after parsing the discovery card returned None. A sharing
 // violation does not establish that the host disappeared or its lease expired.
 fn discovery_absent_or_expired(file: &Path) -> bool {
-    let card = lock_path(file);
+    match has_sidecar_dir(file) {
+        Ok(false) => (),
+        Ok(true) if absent_or_expired(&lock_path(file)) => (),
+        _ => return false,
+    }
+    absent_or_expired(&legacy_path(file, "lock"))
+}
+
+fn absent_or_expired(card: &Path) -> bool {
     match card.try_exists() {
         Ok(false) => true,
-        Ok(true) => std::fs::File::open(&card).is_ok()
-            && fs_file_age_secs(&card).is_some_and(|age| age > STALE_SECS),
+        Ok(true) => std::fs::File::open(card).is_ok()
+            && fs_file_age_secs(card).is_some_and(|age| age > STALE_SECS),
         Err(_) => false,
     }
 }
 
 pub fn read(file: &Path) -> Option<LockInfo> {
     flush_pending_writes_for_non_worker_read(file);
-    let text = read_bounded_text(&lock_path(file))?;
+    read_card(file, false).or_else(|| read_card(file, true))
+}
+
+fn card_path(file: &Path, legacy: bool) -> PathBuf {
+    if legacy { legacy_path(file, "lock") } else { lock_path(file) }
+}
+
+fn read_card(file: &Path, legacy_path: bool) -> Option<LockInfo> {
+    if !legacy_path && !has_sidecar_dir(file).ok()? {
+        return None;
+    }
+    let text = read_bounded_text(&card_path(file, legacy_path))?;
     let mut info = LockInfo {
+        legacy_path,
         file: String::new(),
         host: String::new(),
         hosts: Vec::new(),
@@ -891,6 +937,58 @@ pub fn read(file: &Path) -> Option<LockInfo> {
     Some(info)
 }
 
+/// 只在本来就需要探活的协作路径判定两处卡片的优先级。普通 UI 读取不发 TCP。
+pub(crate) fn read_for_coordination(file: &Path, cache: &mut ProbeCache) -> Option<LockInfo> {
+    flush_pending_writes_for_non_worker_read(file);
+    let current = read_card(file, false);
+    if let Some(old) = read_card(file, true)
+        && (current.is_none() || cache.probe_host_for_file(file, &old) != HostLiveness::Dead)
+    {
+        return Some(old);
+    }
+    current
+}
+
+/// 旧版只认识原目录。只读探测旧位置，绝不覆盖、移动或撤除旧客户端的卡片。
+/// 看见旧版正在选主、卡片暂不可读或主机尚未确认退出时，禁止独立建房。
+fn legacy_allows_hosting(file: &Path, cache: &mut ProbeCache) -> bool {
+    if !absent_or_expired(&legacy_path(file, "elect")) {
+        return false;
+    }
+    match read_card(file, true) {
+        Some(old) => cache.probe_host_for_file(file, &old) == HostLiveness::Dead,
+        None => absent_or_expired(&legacy_path(file, "lock")),
+    }
+}
+
+/// 保存前必须同时核对两处。自己的卡片不能掩盖另一处的活跃宿主。
+pub(crate) fn foreign_save_host(
+    file: &Path,
+    my_session: Option<&str>,
+) -> Result<Option<LockInfo>, String> {
+    flush_pending_writes_for_non_worker_read(file);
+    let busy = || "无法确认工作簿的协作状态，已阻止覆盖原文件，请稍后重试或另存为副本".to_owned();
+    let current_dir = has_sidecar_dir(file).map_err(|_| busy())?;
+    for legacy in [true, false] {
+        if !legacy && !current_dir {
+            continue;
+        }
+        if let Some(info) = read_card(file, legacy) {
+            if !is_owned_by_session(&info, my_session)
+                && probe_host_for_save_check(file, &info) != HostLiveness::Dead
+            {
+                return Ok(Some(info));
+            }
+        } else if !absent_or_expired(&card_path(file, legacy)) {
+            return Err(busy());
+        }
+    }
+    if !absent_or_expired(&legacy_path(file, "elect")) {
+        return Err(busy());
+    }
+    Ok(None)
+}
+
 /// 心跳还新鲜吗（对方是不是还活着）
 pub fn is_fresh(info: &LockInfo) -> bool {
     let now = now_secs();
@@ -906,6 +1004,9 @@ pub fn is_mine(info: &LockInfo) -> bool {
 /// - 调用方提供非空 `my_session` 时，仅当卡片 `info.session == ms` 才视为己有（同 PID 的其他标签或无 `session` 旧卡均不误判）；
 /// - 调用方未提供 `my_session`（`None` 或空串）时，仅兼容匹配同进程写下的无 `session` 旧卡。
 pub fn is_owned_by_session(info: &LockInfo, my_session: Option<&str>) -> bool {
+    if info.legacy_path {
+        return false;
+    }
     match my_session.filter(|s| !s.is_empty()) {
         Some(ms) => !info.session.is_empty() && info.session == ms,
         None => info.session.is_empty() && is_mine(info),
@@ -1091,7 +1192,7 @@ pub fn probe_host_for_file(file: &Path, info: &LockInfo) -> HostLiveness {
         ParallelProbeOutcome::Reachable => HostLiveness::Reachable,
         ParallelProbeOutcome::Refused => HostLiveness::Dead,
         ParallelProbeOutcome::TimedOutOrOther | ParallelProbeOutcome::NoAddrs => {
-            let fresh = match fs_file_age_secs(&lock_path(file)) {
+            let fresh = match fs_file_age_secs(&card_path(file, info.legacy_path)) {
                 Some(age) => age <= STALE_SECS,
                 None => is_fresh(info),
             };
@@ -1172,7 +1273,7 @@ fn lock_card_is_stale_for_dead_cache(card: &Path, info: &LockInfo) -> bool {
 pub(crate) fn probe_host_for_save_check(file: &Path, info: &LockInfo) -> HostLiveness {
     const DEAD_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
     const DEAD_CACHE_MAX_ENTRIES: usize = 64;
-    let card = lock_path(file);
+    let card = card_path(file, info.legacy_path);
     let mtime_ns = lock_file_mtime_ns(&card);
     // Pure read-only lookup key (zero temp-file writes on cache hit or clock-skewed live host).
     let cache_key = (mtime_ns != 0 && !is_fresh(info)).then(|| DeadSaveProbeKey {
@@ -1218,6 +1319,7 @@ pub(crate) fn probe_host_for_save_check(file: &Path, info: &LockInfo) -> HostLiv
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ProbeCacheKey {
+    legacy_path: bool,
     session: String,
     join_spec: String,
     beat: u64,
@@ -1227,6 +1329,7 @@ struct ProbeCacheKey {
 impl ProbeCacheKey {
     fn from_lock(info: &LockInfo) -> Self {
         Self {
+            legacy_path: info.legacy_path,
             session: info.session.clone(),
             join_spec: info.join_spec(),
             beat: info.beat,
@@ -1248,6 +1351,19 @@ pub struct ProbeCache {
 impl ProbeCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 旧版卡片可能在崩溃后留下。避免本机重用其中的端口，让旧卡的 TCP 探活误连自己。
+    pub(crate) fn legacy_ports(&self) -> Vec<u16> {
+        let mut ports = Vec::new();
+        for key in self.entries.keys().filter(|k| k.legacy_path) {
+            for addr in key.join_spec.split(',').filter_map(parse_probe_sock) {
+                if !ports.contains(&addr.port()) {
+                    ports.push(addr.port());
+                }
+            }
+        }
+        ports
     }
 
     pub fn probe_host_for_file(&mut self, file: &Path, info: &LockInfo) -> HostLiveness {
@@ -1517,6 +1633,10 @@ pub fn wins_tiebreak_with_peers(
     my_peer_count: Option<u32>,
     other: &LockInfo,
 ) -> bool {
+    // 旧版无法看到新目录中的占用卡，不能期望它主动让位。
+    if other.legacy_path {
+        return false;
+    }
     let mine = my_peer_count.filter(|&n| n > 0);
     let theirs = other.peer_count.filter(|&n| n > 0);
     if let (Some(m), Some(o)) = (mine, theirs) {
@@ -1529,12 +1649,7 @@ pub fn wins_tiebreak_with_peers(
 
 /// 选主文件：谁先创建成功谁当宿主，避免两个人同时打开或同时接任时开出两个房间
 pub fn elect_path(file: &Path) -> PathBuf {
-    let name = file
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "workbook".into());
-    let dir = file.parent().unwrap_or_else(|| Path::new("."));
-    dir.join(format!(".~sheetflow-{name}.elect"))
+    sidecar_path(file, "elect")
 }
 
 fn format_election(session: &str) -> String {
@@ -1554,6 +1669,9 @@ fn format_election(session: &str) -> String {
 type ElectionRecord = (String, String, u32, u64);
 
 fn read_election(file: &Path) -> Option<ElectionRecord> {
+    if !has_sidecar_dir(file).ok()? {
+        return None;
+    }
     let text = read_bounded_text(&elect_path(file))?;
     let mut session = String::new();
     let mut machine = String::new();
@@ -1606,6 +1724,9 @@ fn election_is_stale_inner(
     my_session: Option<&str>,
     probe_cache: &mut ProbeCache,
 ) -> bool {
+    if !has_sidecar_dir(file).unwrap_or(false) {
+        return false;
+    }
     let p = elect_path(file);
     let elect = read_election_with_retry(file);
     let fs_age = fs_file_age_secs(&p);
@@ -1618,7 +1739,7 @@ fn election_is_stale_inner(
     }
 
     // 2. 只要存在其他活宿主的占用卡（TCP 可达），无论 .elect 的 beat / mtime 多旧都绝不判过期
-    let lock = read(file);
+    let lock = read_for_coordination(file, probe_cache);
     if let Some(ref li) = lock {
         let is_self = match my_session {
             Some(ms) => is_owned_by_session(li, Some(ms)),
@@ -1665,12 +1786,7 @@ fn dead_claim_path(file: &Path, dead_session: &str) -> Option<PathBuf> {
     if !is_valid_session_id(dead_session) {
         return None;
     }
-    let name = file
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "workbook".into());
-    let dir = file.parent().unwrap_or_else(|| Path::new("."));
-    Some(dir.join(format!(".~sheetflow-{name}.dead-{dead_session}")))
+    Some(sidecar_path(file, &format!("dead-{dead_session}")))
 }
 
 struct ReclaimGuard {
@@ -1688,6 +1804,9 @@ impl Drop for ReclaimGuard {
 }
 
 fn try_claim_dead_session(file: &Path, dead_session: &str) -> Option<ReclaimGuard> {
+    if !has_sidecar_dir(file).ok()? {
+        return None;
+    }
     claim_marker(dead_claim_path(file, dead_session)?)
 }
 
@@ -1766,9 +1885,12 @@ fn owns_election(record: &ElectionRecord, session: &str) -> bool {
     }
 }
 
-/// 判断文件旁是否已存在尚未过期的选主文件（供 `SessionMonitor` 在同事刚赢得 `.elect`、
+/// 判断是否已存在尚未过期的选主文件（供 `SessionMonitor` 在同事刚赢得 `.elect`、
 /// 尚未写出 `.lock` 的窗口内退避等待，避免在 UI 线程反复触发无效选主与 SMB I/O）。
 pub fn has_fresh_election(file: &Path) -> bool {
+    if !absent_or_expired(&legacy_path(file, "elect")) {
+        return true;
+    }
     let p = elect_path(file);
     if !p.exists() {
         return false;
@@ -1801,10 +1923,34 @@ pub fn claim_election_takeover_with_cache(
     expected_dead: Option<&str>,
     probe_cache: &mut ProbeCache,
 ) -> bool {
+    if !legacy_allows_hosting(file, probe_cache) || ensure_sidecar_dir(file).is_err() {
+        return false;
+    }
+    let won = claim_current_election(file, session, expected_dead, probe_cache);
+    // 旧客户端可能在新目录选主期间开始建房。只撤回自己尚未发布的选主卡。
+    if won && !legacy_allows_hosting(file, probe_cache) {
+        release_election_for(file, session);
+        return false;
+    }
+    won
+}
+
+fn claim_current_election(
+    file: &Path,
+    session: &str,
+    expected_dead: Option<&str>,
+    probe_cache: &mut ProbeCache,
+) -> bool {
     let p = elect_path(file);
     let body = format_election(session);
     let create = || {
-        create_new_hidden(&p).and_then(|mut f| {
+        let opened = match create_new_hidden(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ensure_sidecar_dir(file).and_then(|_| create_new_hidden(&p))
+            }
+            result => result,
+        };
+        opened.and_then(|mut f| {
             f.write_all(body.as_bytes())?;
             f.flush()?;
             Ok(())
@@ -1826,8 +1972,9 @@ pub fn claim_election_takeover_with_cache(
     let my_sess = (!session.is_empty()).then_some(session);
     // Legacy hosts and a host between heartbeats can have a discovery card
     // without an election file. Check it before the first create_new as well.
-    let lock = read(file);
-    if lock.is_none() && !discovery_absent_or_expired(file) {
+    flush_pending_writes_for_non_worker_read(file);
+    let lock = read_card(file, false);
+    if lock.is_none() && !absent_or_expired(&lock_path(file)) {
         return false;
     }
     let foreign_lock = lock.filter(|li| !is_owned_by_session(li, my_sess));
@@ -1932,6 +2079,7 @@ pub fn release_election_for(file: &Path, session: &str) {
         if change_election_if_current(file, Some(&record), || {
             remove_file_retry(&elect_path(file)).is_ok()
         }) {
+            prune_empty_dir(file);
             return;
         }
         if attempt < DELAYS_MS.len() {
@@ -1965,6 +2113,9 @@ fn other_peer_holds_fresh_election(
     dead_lock_session: &str,
     probe_cache: &mut ProbeCache,
 ) -> bool {
+    if !absent_or_expired(&legacy_path(file, "elect")) {
+        return true;
+    }
     let ep = elect_path(file);
     if !ep.exists() {
         return false;
@@ -2015,7 +2166,7 @@ pub fn probe_failover_with_cache(
 ) -> FailoverProbe {
     let prev_sess = prev_host_session.map(str::trim).filter(|s| !s.is_empty());
     let my_sess = my_session.map(str::trim).filter(|s| !s.is_empty());
-    let lock = read(file);
+    let lock = read_for_coordination(file, probe_cache);
     if let Some(ref info) = lock {
         if is_owned_by_session(info, my_sess) {
             return FailoverProbe::OldHostAlive(info.clone());
@@ -2023,7 +2174,7 @@ pub fn probe_failover_with_cache(
     }
     match lock {
         None => {
-            if !discovery_absent_or_expired(file) {
+            if !discovery_absent_or_expired(file) || !absent_or_expired(&legacy_path(file, "elect")) {
                 return FailoverProbe::WaitElection;
             }
             let ep = elect_path(file);
@@ -2550,12 +2701,7 @@ pub fn file_base_hash(file: &Path) -> String {
 }
 
 fn fw_hint_path(file: &Path) -> PathBuf {
-    let name = file
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "workbook".into());
-    let dir = file.parent().unwrap_or_else(|| Path::new("."));
-    dir.join(format!(".~sheetflow-{name}.fw"))
+    sidecar_path(file, "fw")
 }
 
 /// 客户端发现新鲜占用卡却因 TCP 超时连不进去时，向共享目录写入一条轻量受阻提示，
@@ -2566,10 +2712,15 @@ pub fn write_join_blocked_hint(file: &Path, client_user: &str) {
         sanitize_single_line(client_user.trim()),
         now_secs()
     );
-    let _ = atomic_write_text(&fw_hint_path(file), &body);
+    if ensure_sidecar_dir(file).is_ok() {
+        let _ = atomic_write_text(&fw_hint_path(file), &body);
+    }
 }
 
 pub fn read_join_blocked_hint(file: &Path) -> Option<String> {
+    if !has_sidecar_dir(file).ok()? {
+        return None;
+    }
     let p = fw_hint_path(file);
     let text = read_bounded_text(&p)?;
     let mut user = String::new();
@@ -2599,7 +2750,9 @@ pub fn read_join_blocked_hint(file: &Path) -> Option<String> {
 }
 
 pub fn clear_join_blocked_hint(file: &Path) {
-    let _ = remove_file_retry(&fw_hint_path(file));
+    if has_sidecar_dir(file).unwrap_or(false) {
+        let _ = remove_file_retry(&fw_hint_path(file));
+    }
 }
 
 // ============================================================================
@@ -3203,6 +3356,9 @@ pub(crate) fn clear_read_cache_for_test(file: &Path) {
 mod election_state_machine;
 
 #[cfg(test)]
+mod sidecar_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3216,7 +3372,7 @@ mod tests {
     fn lock_path_sits_next_to_workbook() {
         let p = lock_path(Path::new("Z:/共享/月度.xlsx"));
         assert_eq!(p.file_name().unwrap().to_string_lossy(), ".~sheetflow-月度.xlsx.lock");
-        assert!(p.parent().unwrap().ends_with("共享"), "占用卡要落在文件所在目录");
+        assert_eq!(p.parent().unwrap(), Path::new("Z:/共享/.~CELLAN"));
     }
 
     #[test]
@@ -3238,6 +3394,7 @@ mod tests {
     fn stale_beat_is_not_fresh() {
         let f = tmp("old.xlsx");
         std::fs::write(&f, b"x").unwrap();
+        ensure_sidecar_dir(&f).unwrap();
         let text = format!(
             "version=1
 file=old.xlsx
@@ -3295,6 +3452,7 @@ beat={}
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("doc.xlsx");
         std::fs::write(&f, b"x").unwrap();
+        ensure_sidecar_dir(&f).unwrap();
 
         // Malicious session id with path traversal in lock file must be rejected
         let evil = format!(
@@ -3470,6 +3628,7 @@ beat={}
         let dir = crate::test_env::scratch("lock-live-protect");
         let f = dir.join("shared.xlsx");
         std::fs::write(&f, b"x").unwrap();
+        ensure_sidecar_dir(&f).unwrap();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -3543,6 +3702,7 @@ beat={}
         let dir = crate::test_env::scratch("lock-clock-skew");
         let f = dir.join("race.xlsx");
         std::fs::write(&f, b"x").unwrap();
+        ensure_sidecar_dir(&f).unwrap();
 
         // 1. 宿主 A 时钟慢 60 秒刚创建 .elect（尚未写出 .lock）：文件系统年龄为 0s，绝不可被抢占
         let slow_beat = now_secs().saturating_sub(60);
@@ -3613,6 +3773,7 @@ beat={}
         let live_addr = listener.local_addr().unwrap().to_string();
         // 前面放 2 个 RFC1918 不可达黑洞地址（绕开本机代理 TUN，顺序探测将等待 2400ms），末尾放可达地址
         let info = LockInfo {
+            legacy_path: false,
             file: "book.xlsx".into(),
             host: "10.255.255.1:7878".into(),
             hosts: vec![
@@ -3704,6 +3865,7 @@ beat={}
     #[test]
     fn tiebreak_with_peers_prefers_larger_room_and_stays_antisymmetric_with_v195() {
         let make_lock = |started_ms: u64, session: &str, peer_count: Option<u32>| LockInfo {
+            legacy_path: false,
             file: "book.xlsx".into(),
             host: "127.0.0.1:7878".into(),
             hosts: vec!["127.0.0.1:7878".into()],
@@ -3751,6 +3913,7 @@ beat={}
         let dir = crate::test_env::scratch("lock-v195-compat");
         let f = dir.join("compat.xlsx");
         std::fs::write(&f, b"x").unwrap();
+        ensure_sidecar_dir(&f).unwrap();
 
         // 1. 解析纯 v1.95 卡片（无 peers= 键）
         let v195_text = format!(
@@ -3842,6 +4005,7 @@ beat={}
         assert_eq!(info.peer_count, Some(3));
         let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
+            .chain(std::fs::read_dir(sidecar_dir(&f)).unwrap())
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
@@ -3892,6 +4056,7 @@ beat={}
         let dir = crate::test_env::scratch("lock-fw-skew");
         let f = dir.join("fw.xlsx");
         std::fs::write(&f, b"x").unwrap();
+        ensure_sidecar_dir(&f).unwrap();
         std::fs::write(
             fw_hint_path(&f),
             format!("user=王五\nbeat={}\n", now_secs().saturating_sub(60)),
@@ -3934,6 +4099,7 @@ beat={}
         let dir = crate::test_env::scratch("lock-probe-for-file");
         let f = dir.join("fw_host.xlsx");
         std::fs::write(&f, b"x").unwrap();
+        ensure_sidecar_dir(&f).unwrap();
 
         let skewed_behind = now_secs().saturating_sub(60);
         std::fs::write(
@@ -4114,6 +4280,7 @@ beat={}
         let dir = crate::test_env::scratch("lock-probe-cache-dedup");
         let f = dir.join("dedup.xlsx");
         std::fs::write(&f, b"x").unwrap();
+        ensure_sidecar_dir(&f).unwrap();
 
         let stale_beat = now_secs().saturating_sub(STALE_SECS + 30);
         let dead_lock = format!(
@@ -4572,11 +4739,7 @@ beat={}
 
         // Ensure an async write registered under a normal path is flushed when `read()` is called
         // using forward-slash or `\\?\` verbatim spelling of the same file.
-        let dir = std::env::temp_dir().join(format!(
-            "cellan_lock_norm_key_{}_{}",
-            std::process::id(),
-            now_ms()
-        ));
+        let dir = crate::test_env::scratch("lock-norm-key");
         let _ = std::fs::create_dir_all(&dir);
         let f = dir.join("NormKey.xlsx");
         std::fs::write(&f, b"x").unwrap();

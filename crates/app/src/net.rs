@@ -254,14 +254,15 @@ pub enum NetEvent {
         manifest: crate::update::SignedManifest,
     },
     /// 正在从协作成员拉取新版进度
-    PeerUpdateProgress { received: u64, total: u64 },
+    PeerUpdateProgress { attempt: u64, received: u64, total: u64 },
     /// 协作成员传来的新版安装包已完成 SHA-256 与官方签名双重核验
     PeerUpdateReady {
+        attempt: u64,
         version: String,
         verified_exe: std::path::PathBuf,
     },
     /// 协作接力更新中断或校验未通过
-    PeerUpdateFailed(String),
+    PeerUpdateFailed(u64, String),
     /// 成员已通过 ECDSA P-256 签名的防篡改审计身份
     PeerAuditIdentity {
         site: u32,
@@ -1948,7 +1949,11 @@ impl RoomRoster {
     }
 }
 
+// 仅在本进程内标识一次拉取，隔离重试、跨房间同站点下载和异步验签结果。
+static NEXT_PEER_UPDATE_ATTEMPT: AtomicU64 = AtomicU64::new(1);
+
 struct ActivePeerDownload {
+    attempt: u64,
     peer_site: u32,
     manifest: crate::update::SignedManifest,
     file: std::fs::File,
@@ -1956,6 +1961,19 @@ struct ActivePeerDownload {
     prefix_hash: crate::update::PrefixSha256,
     written: u64,
     last_pct: u64,
+}
+
+impl ActivePeerDownload {
+    fn discard(self) {
+        drop(self.file);
+        let _ = std::fs::remove_file(self.part_path);
+    }
+
+    fn fail(self, evt_tx: &EvtTx, reason: &str) {
+        let attempt = self.attempt;
+        self.discard();
+        let _ = evt_tx.send(NetEvent::PeerUpdateFailed(attempt, reason.into()));
+    }
 }
 
 fn accept_incoming_update_slice(
@@ -1969,33 +1987,30 @@ fn accept_incoming_update_slice(
     raw_data: &[u8],
     done: bool,
 ) {
-    if total == 0 && done {
-        let mut g = dl_slot.lock().unwrap_or_else(|e| e.into_inner());
-        if g.as_ref()
-            .is_some_and(|dl| dl.peer_site == from_site && dl.manifest.version == version)
-            && let Some(dl) = g.take()
-        {
-            drop(dl.file);
-            let _ = std::fs::remove_file(&dl.part_path);
-            let _ = evt_tx.send(NetEvent::PeerUpdateFailed(
-                "供种节点当前繁忙，请稍后重试".into(),
-            ));
+    let attempt = {
+        let mut g = lock_unpoison(dl_slot);
+        let Some(dl) = g.as_ref() else { return };
+        if dl.peer_site != from_site || dl.manifest.version != version {
+            return;
         }
-        return;
-    }
+        if total == 0 && done {
+            g.take().unwrap().fail(evt_tx, "供种节点当前繁忙，请稍后重试");
+            return;
+        }
+        // 协议不含请求编号。同一来源重试时，首块之前的非零偏移只能是旧尾块。
+        if dl.written == 0 && offset != 0 {
+            return;
+        }
+        dl.attempt
+    };
     let decoded_b64;
     let chunk: &[u8] = if !raw_data.is_empty() || data_b64.is_empty() {
         raw_data
     } else {
         let Some(bytes) = sheetcore::wire::b64_decode(data_b64) else {
-            let mut g = lock_unpoison(dl_slot);
-            if g.as_ref()
-                .is_some_and(|dl| dl.peer_site == from_site && dl.manifest.version == version)
-                && let Some(dl) = g.take()
-            {
-                drop(dl.file);
-                let _ = std::fs::remove_file(&dl.part_path);
-                let _ = evt_tx.send(NetEvent::PeerUpdateFailed("更新分片解码失败".into()));
+            let failed = lock_unpoison(dl_slot).take_if(|dl| dl.attempt == attempt);
+            if let Some(dl) = failed {
+                dl.fail(evt_tx, "更新分片解码失败");
             }
             return;
         };
@@ -2008,7 +2023,8 @@ fn accept_incoming_update_slice(
         let Some(dl) = g.as_mut() else {
             return;
         };
-        if dl.peer_site != from_site || dl.manifest.version != version {
+        // 解码期间可能已取消并开始了另一次拉取。
+        if dl.attempt != attempt {
             return;
         }
         if offset != dl.written
@@ -2016,17 +2032,11 @@ fn accept_incoming_update_slice(
             || total > 256 * 1024 * 1024 + 16_384
             || dl.written.saturating_add(chunk.len() as u64) > total
         {
-            let bad = g.take().unwrap();
-            drop(bad.file);
-            let _ = std::fs::remove_file(&bad.part_path);
-            let _ = evt_tx.send(NetEvent::PeerUpdateFailed("更新数据偏移或大小异常".into()));
+            g.take().unwrap().fail(evt_tx, "更新数据偏移或大小异常");
             return;
         }
         if dl.file.write_all(&chunk).is_err() {
-            let bad = g.take().unwrap();
-            drop(bad.file);
-            let _ = std::fs::remove_file(&bad.part_path);
-            let _ = evt_tx.send(NetEvent::PeerUpdateFailed("写入本地更新缓存失败".into()));
+            g.take().unwrap().fail(evt_tx, "写入本地更新缓存失败");
             return;
         }
         dl.prefix_hash.update(&chunk);
@@ -2035,16 +2045,14 @@ fn accept_incoming_update_slice(
         if done || pct >= dl.last_pct.saturating_add(2) {
             dl.last_pct = pct;
             let _ = evt_tx.send(NetEvent::PeerUpdateProgress {
+                attempt,
                 received: dl.written,
                 total,
             });
         }
         if done {
             if dl.written != total {
-                let bad = g.take().unwrap();
-                drop(bad.file);
-                let _ = std::fs::remove_file(&bad.part_path);
-                let _ = evt_tx.send(NetEvent::PeerUpdateFailed("更新包未完整接收".into()));
+                g.take().unwrap().fail(evt_tx, "更新包未完整接收");
                 return;
             }
             g.take()
@@ -2069,14 +2077,17 @@ fn accept_incoming_update_slice(
                     let _ = std::fs::remove_file(&verified_path);
                     match std::fs::rename(&completed.part_path, &verified_path) {
                         Ok(()) => {
-                            let _ = evt_tx.send(NetEvent::PeerUpdateReady {
+                            if evt_tx.send(NetEvent::PeerUpdateReady {
+                                attempt,
                                 version: completed.manifest.version,
-                                verified_exe: verified_path,
-                            });
+                                verified_exe: verified_path.clone(),
+                            }).is_err() {
+                                let _ = std::fs::remove_file(verified_path);
+                            }
                         }
                         Err(e) => {
                             let _ = std::fs::remove_file(&completed.part_path);
-                            let _ = evt_tx.send(NetEvent::PeerUpdateFailed(format!(
+                            let _ = evt_tx.send(NetEvent::PeerUpdateFailed(attempt, format!(
                                 "保存已验证更新包失败：{e}"
                             )));
                         }
@@ -2084,7 +2095,7 @@ fn accept_incoming_update_slice(
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&completed.part_path);
-                    let _ = evt_tx.send(NetEvent::PeerUpdateFailed(e));
+                    let _ = evt_tx.send(NetEvent::PeerUpdateFailed(attempt, e));
                 }
             }
         });
@@ -11649,7 +11660,7 @@ impl Net {
         &self,
         peer_site: u32,
         manifest: &crate::update::SignedManifest,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         if peer_site == 0 || peer_site == self.site {
             return Err("无效的协作更新节点".into());
         }
@@ -11663,38 +11674,65 @@ impl Net {
         if !crate::update::verify_manifest_sig(manifest) {
             return Err("更新清单签名无效，已拒绝请求".into());
         }
-        let part_name = format!("peer-{}.part", self.site);
-        let part_path = crate::update::staging_file_path(&manifest.version, &part_name)
-            .map_err(|e| format!("无法创建更新缓存目录：{e}"))?;
-        let _ = std::fs::remove_file(&part_path);
-        let file = std::fs::File::create(&part_path)
-            .map_err(|e| format!("无法创建临时更新文件：{e}"))?;
-        {
-            let mut g = self.peer_update_dl.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = g.take() {
-                drop(prev.file);
-                let _ = std::fs::remove_file(&prev.part_path);
-            }
-            let expected_size = manifest.size;
-            *g = Some(ActivePeerDownload {
-                peer_site,
-                manifest: manifest.clone(),
-                file,
-                part_path,
-                prefix_hash: crate::update::PrefixSha256::new(expected_size),
-                written: 0,
-                last_pct: 0,
-            });
-        }
         let req = Msg::UpdatePull {
             from_site: self.site,
             to_site: peer_site,
             version: manifest.version.clone(),
         };
         let s = serde_json::to_string(&req).map_err(|e| format!("序列化更新请求失败：{e}"))?;
-        self.cmd
-            .send(Cmd::SendTo(peer_site, s))
-            .map_err(|_| "协作连接已关闭".to_string())
+        let attempt = NEXT_PEER_UPDATE_ATTEMPT.fetch_add(1, Ordering::Relaxed);
+        let part_name = format!("peer-{}-{attempt}.part", self.site);
+        let part_path = crate::update::staging_file_path(&manifest.version, &part_name)
+            .map_err(|e| format!("无法创建更新缓存目录：{e}"))?;
+        let _ = std::fs::remove_file(&part_path);
+        let file = std::fs::File::create(&part_path)
+            .map_err(|e| format!("无法创建临时更新文件：{e}"))?;
+        let next = ActivePeerDownload {
+            attempt,
+            peer_site,
+            manifest: manifest.clone(),
+            file,
+            part_path,
+            prefix_hash: crate::update::PrefixSha256::new(manifest.size),
+            written: 0,
+            last_pct: 0,
+        };
+        let previous = match self.peer_update_dl.try_lock() {
+            Ok(mut slot) => slot.replace(next),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().replace(next),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                next.discard();
+                return Err("上一次更新仍在写入缓存，请稍后重试".into());
+            }
+        };
+        if let Some(prev) = previous {
+            prev.discard();
+        }
+        if self.cmd.send(Cmd::SendTo(peer_site, s)).is_err() {
+            self.cancel_peer_update(attempt);
+            return Err("协作连接已关闭".into());
+        }
+        Ok(attempt)
+    }
+
+    /// 只取消指定的本地拉取。分片仍在写入时，后台清理，避免界面等待文件 I/O。
+    pub fn cancel_peer_update(&self, attempt: u64) {
+        let cancelled = match self.peer_update_dl.try_lock() {
+            Ok(mut slot) => slot.take_if(|dl| dl.attempt == attempt),
+            Err(_) => {
+                let slot = self.peer_update_dl.clone();
+                spawn_collecting_thread(move || {
+                    let cancelled = lock_unpoison(&slot).take_if(|dl| dl.attempt == attempt);
+                    if let Some(dl) = cancelled {
+                        dl.discard();
+                    }
+                });
+                return;
+            }
+        };
+        if let Some(dl) = cancelled {
+            dl.discard();
+        }
     }
 
     #[cfg(test)]
@@ -12006,6 +12044,14 @@ pub fn host_auto_initialized(
     site: u32, name: String, doc: String, password: String, session_id: String, started_ms: u64,
     initialize: impl FnOnce(&Net),
 ) -> std::io::Result<Net> {
+    host_auto_avoiding_ports(&[], site, name, doc, password, session_id, started_ms, initialize)
+}
+
+pub(crate) fn host_auto_avoiding_ports(
+    legacy_ports: &[u16],
+    site: u32, name: String, doc: String, password: String, session_id: String, started_ms: u64,
+    initialize: impl FnOnce(&Net),
+) -> std::io::Result<Net> {
     let listener = if let Some(port) = std::env::var("SC_NET_PORT").ok()
         .and_then(|v| v.trim().parse::<u16>().ok())
     {
@@ -12014,6 +12060,9 @@ pub fn host_auto_initialized(
         let mut candidate = None;
         let mut last_error = None;
         for port in DEFAULT_PORT..=DEFAULT_PORT.saturating_add(20) {
+            if legacy_ports.contains(&port) {
+                continue;
+            }
             match TcpListener::bind(("0.0.0.0", port)) {
                 Ok(listener) => { candidate = Some(listener); break; }
                 Err(error) => last_error = Some(error),
@@ -12024,6 +12073,9 @@ pub fn host_auto_initialized(
             None => TcpListener::bind(("0.0.0.0", 0)).map_err(|e| last_error.unwrap_or(e))?,
         }
     };
+    if legacy_ports.contains(&listener.local_addr()?.port()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "端口仍被旧版协作记录引用"));
+    }
     host_initialized(listener, site, name, doc, password, session_id, started_ms, initialize)
 }
 
@@ -17253,13 +17305,15 @@ fn join_session(
                                 break;
                             }
                             // 断线自动重连时同样核实会话身份：
-                            // 同会话直接放行；若会话号已变，仅当共享原文件旁占用卡确认了新宿主（合法房主接任）时才允许覆盖。
+                            // 同会话直接放行；若会话号已变，仅当共享工作簿的占用卡确认了新宿主（合法房主接任）时才允许覆盖。
                             // 注意：此处已完成加密握手拿到已认证 Welcome，不再受跨机本地时钟偏差的 `is_fresh` 限制。
                             if (synced_once || !prev_room_id.is_empty())
                                 && room_id != prev_room_id
                             {
                                 let verified_failover = lock_path.as_deref().is_some_and(|p| {
-                                    crate::session_lock::read(p).is_some_and(|info| {
+                                    crate::session_lock::read_for_coordination(
+                                        p, &mut crate::session_lock::ProbeCache::new(),
+                                    ).is_some_and(|info| {
                                         !info.session.is_empty() && info.session == room_id
                                     })
                                 });
@@ -19586,6 +19640,67 @@ mod integrity_tests {
 
     #[cfg(windows)]
     #[test]
+    fn peer_update_retry_isolates_staging_and_ignores_stale_cancellation() {
+        let env = crate::test_env::TestEnv::new("peer-update-retry");
+        let key = crate::update::cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &key.pubkey_hex);
+        let (manifest, exe) =
+            crate::update::make_test_signed_release(&key, "99.6", b"update", "重试");
+        let (mut net, _) = host_for_test(1, "Host", "retry.xlsx", "pw");
+        let (tx, rx) = channel();
+        let (events, _) = EvtTx::new(tx, false);
+        let path = || lock_unpoison(&net.peer_update_dl).as_ref().unwrap().part_path.clone();
+        let deliver = |offset: u64, data: &[u8], done: bool| {
+            accept_incoming_update_slice(
+                &net.peer_update_dl, &events, 2, &manifest.version, offset, exe.len() as u64,
+                "", data, done,
+            );
+        };
+
+        let first = net.request_peer_update(2, &manifest).unwrap();
+        let old_path = path();
+        let half = exe.len() / 2;
+        deliver(0, &exe[..half], false);
+        net.cancel_peer_update(first);
+        assert!(!old_path.exists());
+
+        let retry = net.request_peer_update(2, &manifest).unwrap();
+        let retry_path = path();
+        assert_ne!(first, retry);
+        assert_ne!(old_path, retry_path);
+        // 旧进度已入队，旧尾块和旧取消请求晚于重试到达。
+        assert!(matches!(rx.try_recv(), Ok(NetEvent::PeerUpdateProgress { attempt, .. }) if attempt == first));
+        deliver(half as u64, &exe[half..], true);
+        net.cancel_peer_update(first);
+        assert_eq!(path(), retry_path);
+        assert!(retry_path.exists());
+        assert!(rx.try_recv().is_err());
+
+        deliver(0, &exe, true);
+        assert!(matches!(rx.try_recv(), Ok(NetEvent::PeerUpdateProgress { attempt, .. }) if attempt == retry));
+        let NetEvent::PeerUpdateReady { attempt, verified_exe, .. } =
+            rx.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("更新包校验失败") };
+        assert_eq!(attempt, retry);
+        assert_eq!(verified_exe, retry_path.with_extension("verified.exe"));
+        assert_eq!(std::fs::read(&verified_exe).unwrap(), exe);
+
+        let failed = net.request_peer_update(2, &manifest).unwrap();
+        let failed_path = path();
+        deliver(0, &exe[..half], true);
+        assert!(matches!(rx.try_recv(), Ok(NetEvent::PeerUpdateProgress { attempt, .. }) if attempt == failed));
+        assert!(matches!(rx.try_recv(), Ok(NetEvent::PeerUpdateFailed(id, _)) if id == failed));
+        assert!(!failed_path.exists());
+        assert!(verified_exe.exists());
+
+        // 命令通道已关闭时不能留下占用临时文件的下载。
+        let original = std::mem::replace(&mut net.cmd, channel().0);
+        let result = net.request_peer_update(2, &manifest);
+        net.cmd = original;
+        assert!(result.is_err());
+        assert!(lock_unpoison(&net.peer_update_dl).is_none());
+    }
+
+    #[test]
     fn collab_peer_relay_transfers_signed_update_across_multiple_slices_and_blocks_forged_sig() {
         let env = crate::test_env::TestEnv::new("collab-peer-update");
         let official_kp = crate::update::cng::TestKeyPair::generate();
@@ -19653,16 +19768,18 @@ mod integrity_tests {
         assert!(peer_offer.is_some(), "同房间的旧版客户端也应经宿主转发收到 99.2 更新通告");
 
         // 客户端 3 经宿主路由从客户端 2 拉取完整签名包并完成双重校验
-        client_old.request_peer_update(2, &manifest).unwrap();
+        let expected_attempt = client_old.request_peer_update(2, &manifest).unwrap();
         let ready = wait_event(&client_old, 8000, |e| {
-            matches!(e, NetEvent::PeerUpdateReady { .. } | NetEvent::PeerUpdateFailed(_))
+            matches!(e, NetEvent::PeerUpdateReady { .. } | NetEvent::PeerUpdateFailed(..))
         })
         .expect("应在时限内收到更新完成事件");
         match ready {
             NetEvent::PeerUpdateReady {
+                attempt,
                 version,
                 verified_exe,
             } => {
+                assert_eq!(attempt, expected_attempt);
                 assert_eq!(version, "99.2");
                 assert_eq!(std::fs::read(&verified_exe).unwrap(), full_exe);
                 assert!(crate::update::inspect_signed_exe(&verified_exe).is_some());
@@ -20562,8 +20679,9 @@ mod integrity_tests {
         seeder.set_update_bundle_for_test(seed_exe, manifest.clone());
 
         // 两个旧版成员几乎同时向同一供种成员发起拉取（旧实现第二个请求会被 AtomicBool 静默丢弃卡在 0%）
-        peer_b.request_peer_update(2, &manifest).unwrap();
-        peer_c.request_peer_update(2, &manifest).unwrap();
+        let attempt_b = peer_b.request_peer_update(2, &manifest).unwrap();
+        let attempt_c = peer_c.request_peer_update(2, &manifest).unwrap();
+        assert_ne!(attempt_b, attempt_c);
 
         // 供种期间宿主并发广播实时单元格操作，验证低优更新队列不饿死高优实时帧
         host.broadcast_op(Op {
@@ -20576,7 +20694,7 @@ mod integrity_tests {
             site: 1,
         });
 
-        for (idx, receiver) in [(3, &peer_b), (4, &peer_c)] {
+        for (idx, receiver, expected) in [(3, &peer_b, attempt_b), (4, &peer_c, attempt_c)] {
             let mut got_live_op = false;
             let mut got_update_ready = false;
             let deadline = std::time::Instant::now() + Duration::from_secs(12);
@@ -20590,12 +20708,13 @@ mod integrity_tests {
                     NetEvent::Ops(ops) if ops.iter().any(|o| o.row == 12 && o.col == 3) => {
                         got_live_op = true;
                     }
-                    NetEvent::PeerUpdateReady { version, verified_exe } => {
+                    NetEvent::PeerUpdateReady { attempt, version, verified_exe } => {
+                        assert_eq!(attempt, expected);
                         assert_eq!(version, "99.5");
                         assert_eq!(std::fs::read(&verified_exe).unwrap(), full_exe);
                         got_update_ready = true;
                     }
-                    NetEvent::PeerUpdateFailed(err) => {
+                    NetEvent::PeerUpdateFailed(_, err) => {
                         panic!("peer {idx} update unexpectedly failed: {err}");
                     }
                     _ => {}
@@ -21656,6 +21775,7 @@ mod integrity_tests {
         let part_path = env.path("dl.part");
         let file = std::fs::File::create(&part_path).unwrap();
         let dl_slot = Arc::new(Mutex::new(Some(ActivePeerDownload {
+            attempt: 1,
             peer_site: 2,
             manifest: crate::update::SignedManifest {
                 version: "99.1".into(),

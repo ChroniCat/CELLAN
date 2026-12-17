@@ -410,6 +410,7 @@ pub(crate) trait FramePipelineHost {
     ) -> bool;
     fn autofit_col(&mut self, ctx: &egui::Context, col: u32);
     fn autofit_row(&mut self, ctx: &egui::Context, row: u32);
+    fn run_mandatory_update(&mut self, ctx: &egui::Context) -> bool;
     fn run_phase1_async_polls(&mut self, ctx: &egui::Context, times: &mut crate::slow_frame::Timings);
 
     // Phase 2 grouped stage hooks
@@ -539,6 +540,12 @@ pub(crate) fn run_frame(
     let mut trace = crate::slow_frame::Frame::begin();
     let frame_start = update_phase1_frame_init_and_async_polls(host, ctx);
     poll_background_tasks(host, ctx, &mut trace.phases);
+    // 同一帧先接收后台探测和协作通告，再决定是否分发任何工作簿输入。
+    if host.run_mandatory_update(ctx) {
+        sanitize_dangling_accesskit_focus(ctx);
+        return;
+    }
+    host.open_dropped_workbooks(ctx);
     let chrome_key_before_ui = host.center_chrome_key();
     let focused_before_ui = ctx.memory(|m| m.focused());
     // 阶段 2：浮动对话框、工具窗与模态阻塞状态登记
@@ -1261,7 +1268,6 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
             ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
-    host.open_dropped_workbooks(ctx);
     let frame_start = Instant::now();
     {
         let st = host.ctx_mut();

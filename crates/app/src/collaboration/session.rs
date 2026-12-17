@@ -35,7 +35,7 @@ fn run_file_election_preflight(
     }
     let session_id = session_lock::new_session_id();
     let started_ms = session_lock::now_ms();
-    if let Some(info) = session_lock::read(path) {
+    if let Some(info) = session_lock::read_for_coordination(path, probe_cache) {
         if !session_lock::is_owned_by_session(&info, my_host_session) {
             let expected_dead = takeover_from
                 .filter(|s| !s.is_empty())
@@ -75,7 +75,7 @@ fn run_file_election_preflight(
         if cancelled.load(Ordering::Acquire) {
             return HostStartPreflightOutcome::Cancelled;
         }
-        if let Some(info) = session_lock::read(path) {
+        if let Some(info) = session_lock::read_for_coordination(path, probe_cache) {
             let superseded = takeover_from
                 .filter(|s| !s.is_empty())
                 .map_or(true, |prev| info.session != prev);
@@ -102,12 +102,12 @@ fn run_file_election_preflight(
         };
     }
 
-    let election = ElectedGuard::new(path.to_path_buf(), session_id.clone());
+    let mut election = ElectedGuard::new(path.to_path_buf(), session_id.clone());
     if cancelled.load(Ordering::Acquire) {
         election.release_now();
         return HostStartPreflightOutcome::Cancelled;
     }
-    if let Some(info) = session_lock::read(path) {
+    if let Some(info) = session_lock::read_for_coordination(path, probe_cache) {
         let superseded = takeover_from
             .filter(|s| !s.is_empty())
             .map_or(true, |prev| info.session != prev);
@@ -131,6 +131,7 @@ fn run_file_election_preflight(
             }
         }
     }
+    election.legacy_ports = probe_cache.legacy_ports();
     let is_remote_share = session_lock::is_remote_network_share(path);
     let _ = session_lock::local_lan_ips();
     if cancelled.load(Ordering::Acquire) {
@@ -192,7 +193,7 @@ fn run_host_start_preflight(
         (Some(path), HostStartKind::AutoJoin) => {
             // 即使当前路径是本地盘符，只要目录里已有其他用户的在线占用卡（含跨机时钟偏差导致心跳看似过期但 TCP 可达或文件时钟仍新鲜的情况），
             // 优先加入或提示防火墙受阻，绝不误开第二个宿主。
-            if let Some(info) = session_lock::read(path) {
+            if let Some(info) = session_lock::read_for_coordination(path, &mut probe_cache) {
                 if !session_lock::is_owned_by_session(&info, req.my_host_session.as_deref()) {
                     if session_lock::is_fresh(&info) {
                         return HostStartPreflightOutcome::DeferToHost {
@@ -739,7 +740,7 @@ impl SheetApp {
         }
         if let Some(p) = doc.core.wb.path.as_deref() {
             if !my_session.is_empty() {
-                session_lock::enqueue_release_election_for(p.to_path_buf(), my_session);
+                session_lock::enqueue_withdraw_host_session(p.to_path_buf(), my_session);
                 if doc.state.collab.host_start_wake_ctx.is_none() {
                     session_lock::flush_io_queue();
                 }
@@ -1023,8 +1024,10 @@ impl SheetApp {
             n.shutdown();
         }
         self.doc.collab.media.clear();
-        if let Some(p) = self.wb.path.clone() {
-            session_lock::enqueue_release_election_for(p, my_session);
+        if let Some(p) = self.wb.path.clone()
+            && !my_session.is_empty()
+        {
+            session_lock::enqueue_withdraw_host_session(p, my_session);
             if self.async_host_start_wake_ctx().is_none() {
                 session_lock::flush_io_queue();
             }
@@ -1837,7 +1840,8 @@ impl SheetApp {
             }
         }
         let mut peer = Peer::new(site);
-        match net::host_auto_initialized(
+        match net::host_auto_avoiding_ports(
+            election.as_ref().map_or(&[], |e| e.legacy_ports.as_slice()),
             site,
             self.app.my_name.clone(),
             self.wb.title(),
@@ -1914,7 +1918,7 @@ impl SheetApp {
                 self.undo.begin_host_history(site);
                 let ips = session_lock::local_lan_ips();
                 let primary_addr = format!("{}:{port}", ips[0]);
-                // 在文件旁边放占用卡并拉起独立后台宿主心跳线程：
+                // 在隐藏协作目录放占用卡并拉起独立后台宿主心跳线程：
                 // - 本地盘同步落盘首卡后由后台心跳线程每 5 秒续期；
                 // - UNC 或 Windows 映射网络驱动器（DRIVE_REMOTE）由可取消的后台心跳线程立即执行首轮落盘（避免阻塞 UI，且退出时同步回收绝不复活死卡）。
                 if let Some(p) = self.wb.path.clone() {
@@ -2240,11 +2244,12 @@ impl SheetApp {
         if !due {
             return;
         }
-        let observed = session_lock::read(&path);
+        let mut probe_cache = session_lock::ProbeCache::new();
+        let observed = session_lock::read_for_coordination(&path, &mut probe_cache);
         let mut won_tiebreak = false;
         if let Some(existing) = observed.as_ref() {
             if !session_lock::is_owned_by_session(existing, Some(&my_session))
-                && session_lock::probe_host_for_file(&path, existing)
+                && probe_cache.probe_host_for_file(&path, existing)
                     == session_lock::HostLiveness::Reachable
             {
                 if !session_lock::wins_tiebreak_with_peers(
@@ -2272,6 +2277,7 @@ impl SheetApp {
             &lock_secret,
             Some(my_peers),
             session_lock::DiscoveryWrite::Heartbeat { observed: observed.as_ref(), won_tiebreak },
+            &mut probe_cache,
         );
         session_lock::refresh_election(&path, &my_session);
         self.doc.collab.lock_beat = Some(std::time::Instant::now());
@@ -3931,6 +3937,7 @@ mod collab_outbox_session_tests {
             sheetcore::xlsx::save_atomic(&file, &wb).unwrap();
 
             let stale_beat = session_lock::now_secs().saturating_sub(session_lock::STALE_SECS + 30);
+            session_lock::ensure_sidecar_dir(&file).unwrap();
             std::fs::write(
                 session_lock::lock_path(&file),
                 format!(

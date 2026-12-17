@@ -1665,24 +1665,14 @@ pub(crate) fn show_options_dialog(
                             do_register_file_assoc = true;
                         }
                     });
-                    if !opts.prefs.update_snoozed_version.is_empty() {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}v{}",
-                                    pick("已暂缓提醒版本 ", "Snoozed update reminder for "),
-                                    opts.prefs.update_snoozed_version
-                                ))
-                                .size(11.0)
-                                .color(pal.text_weak),
-                            );
-                            if ui_kit::small_action(ui, pick("恢复提醒", "Resume Reminders")).clicked() {
-                                opts.prefs.update_snoozed_version.clear();
-                                opts.prefs.update_snoozed_until = 0;
-                                prefs_dirty = true;
-                            }
-                        });
-                    }
+                    ui.label(
+                        egui::RichText::new(pick(
+                            "发现签名验证通过的新版本时，必须点击「立即更新」。请在重启前保存所有修改。",
+                            "When a signed update is verified, you must click Update Now. Save your changes before restarting.",
+                        ))
+                        .size(11.0)
+                        .color(pal.text_weak),
+                    );
                 }
             });
             ui.add_space(8.0);

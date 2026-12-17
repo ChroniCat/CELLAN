@@ -4801,6 +4801,7 @@ fn m3c_protocol_rejection_preserves_unsaved_edits_outbox_failover_autoupdate_and
         .unwrap(),
     );
     let incompatible_lock = crate::session_lock::LockInfo {
+        legacy_path: false,
         file: "shared-budget.xlsx".into(),
         host: "127.0.0.1:19999".into(),
         hosts: vec!["127.0.0.1:19999".into()],

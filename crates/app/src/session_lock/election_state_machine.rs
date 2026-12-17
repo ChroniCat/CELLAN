@@ -41,6 +41,7 @@ fn temporarily_unreadable_discovery_card_defers_promotion() {
 fn host_can_publish_after_reclaiming_an_incomplete_expired_discovery_card() {
     let env = crate::test_env::TestEnv::new("expired-discovery");
     let file = env.path("ledger.xlsx");
+    ensure_sidecar_dir(&file).unwrap();
     std::fs::write(lock_path(&file), b"version=2").unwrap();
     assert!(!claim_election_for(&file, "new"));
     set_age(&lock_path(&file), true);
@@ -58,6 +59,7 @@ fn host_can_publish_after_reclaiming_an_incomplete_expired_discovery_card() {
             observed: None,
             won_tiebreak: false,
         },
+        &mut ProbeCache::new(),
     )
     .unwrap();
     assert_eq!(read(&file).unwrap().session, "new");
@@ -142,6 +144,7 @@ fn delayed_heartbeat_and_cleanup_preserve_the_successors_discovery_card() {
                 observed: Some(&old_view),
                 won_tiebreak: false,
             },
+            &mut ProbeCache::new(),
         )
     };
     assert_eq!(
@@ -177,6 +180,7 @@ fn delayed_heartbeat_and_cleanup_preserve_the_successors_discovery_card() {
             observed: Some(&successor),
             won_tiebreak: true,
         },
+        &mut ProbeCache::new(),
     )
     .unwrap();
     assert_eq!(read(&file).unwrap().session, "old");
