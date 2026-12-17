@@ -42,22 +42,6 @@ impl CellRenderCtx<'_> {
     }
 }
 
-/// 判断单元格是否应使用财务等宽数字字族：
-/// 仅在偏好开启、非公式显示模式、单元格使用默认系统无衬线字体（无显式自定义字体覆写），
-/// 且格式化显示文本属于纯数值/货币/百分比/纯数字日期时间时启用。
-#[inline]
-pub(super) fn should_use_tabular_font(
-    tabular_nums: bool,
-    font_name: &str,
-    showing_formula: bool,
-    txt: &str,
-) -> bool {
-    tabular_nums
-        && !showing_formula
-        && font_name.trim().is_empty()
-        && system_fonts::is_tabular_numeric_display(txt)
-}
-
 pub(super) struct PreviewOverlay {
     pub(super) style: sheetcore::style::CellStyle,
     pub(super) table_header: Option<bool>,
@@ -1458,15 +1442,9 @@ impl SheetApp {
                     || pivot_vis.is_some_and(|pv| pv.bold);
                 let italic = st.italic || cf_italic;
                 let fs = (st.size * 4.0 / 3.0 * rc.paint_scale * rc.font_zoom).max(5.0);
-                let (mut family, fs_bold, _) = if bold {
-                    bold_font(font_name, fs)
-                } else {
-                    (cell_family(font_name), fs, false)
-                };
-                if should_use_tabular_font(rc.tabular_nums, font_name, showing_formula, &txt) {
-                    family = system_fonts::tabular_family_in(rc.painter.ctx(), bold, family);
-                }
-                let font = FontId::new(fs_bold, family);
+                let font = cell_display_font(
+                    rc.painter.ctx(), font_name, fs, bold, rc.tabular_nums, showing_formula, &txt,
+                );
                 let is_link = has_link;
                 let is_cf_fill_only = ov.and_then(|o| o.fill).is_some() && ov.and_then(|o| o.color).is_none();
                 let mut color = resolve_cell_text_color(
@@ -1498,10 +1476,13 @@ impl SheetApp {
                     Align2::RIGHT_CENTER => egui::Align::Max,
                     _ => egui::Align::Min,
                 };
-                let icon_shift = if ov.and_then(|o| o.icon.as_ref()).is_some() { 18.0 } else { 0.0 };
-                let right_pad = if has_filter_button_at(sh, &caches.merges, r, c) { 20.0 } else { 6.0 };
-                let indent_px = st.indent as f32 * st.size * (4.0 / 3.0) * 2.0;
-                let usable_left = 6.0 + icon_shift;
+                let insets = CellTextInsets::new(
+                    &st,
+                    has_filter_button_at(sh, &caches.merges, r, c),
+                    ov.and_then(|o| o.icon.as_ref()).is_some(),
+                );
+                let CellTextInsets { icon_shift, right_pad, indent_px } = insets;
+                let usable_left = insets.left();
                 let usable_right = (w_rect - right_pad).max(usable_left);
                 let center_anchor = if icon_shift > 0.0 || right_pad > 6.0 {
                     (usable_left + usable_right) * 0.5
@@ -1539,7 +1520,7 @@ impl SheetApp {
                 };
 
                 if let Some(runs) = rich_runs {
-                    let max_w = (w_rect - 6.0 - right_pad - icon_shift - indent_px).max(8.0);
+                    let max_w = (w_rect - insets.horizontal()).max(8.0);
                     let mut job = egui::text::LayoutJob::default();
                     job.halign = job_halign;
                     job.wrap.max_width = if multiline { max_w } else { f32::INFINITY };
@@ -1643,7 +1624,7 @@ impl SheetApp {
                 } else if let Some((left_txt, rep_ch, right_txt)) = acct_split {
                     let mut eff_font = font.clone();
                     let left_x = usable_left + indent_px;
-                    let available = (w_rect - left_x - right_pad).max(0.0);
+                    let available = (w_rect - insets.horizontal()).max(0.0);
                     let mut left_g = (!left_txt.is_empty()).then(|| {
                         caches.cell_galley(rc.painter, &left_txt, &eff_font, color, italic, st.vert_align)
                     });
@@ -1766,7 +1747,7 @@ impl SheetApp {
                         strikethrough: st.strikethrough,
                     }
                 } else if multiline && !st.vertical_text {
-                    let max_w = (w_rect - 6.0 - right_pad - icon_shift - indent_px).max(8.0);
+                    let max_w = (w_rect - insets.horizontal()).max(8.0);
                     let galley = Self::layout_cell_galley(
                         rc.painter,
                         txt,
@@ -1817,7 +1798,7 @@ impl SheetApp {
                     );
                     if st.shrink_to_fit && !st.vertical_text && st.rotation == 0 && w_rect > 8.0 {
                         let avail_w = if icon_shift > 0.0 || right_pad > 6.0 {
-                            (w_rect - 6.0 - right_pad - icon_shift - indent_px).max(4.0)
+                            (w_rect - insets.horizontal()).max(4.0)
                         } else {
                             (w_rect - 8.0).max(4.0)
                         };
@@ -1834,7 +1815,7 @@ impl SheetApp {
                         }
                     }
                     if is_num_display && !st.vertical_text && st.rotation == 0 && st.halign != 4 {
-                        let available = (w_rect - right_pad - icon_shift - indent_px).max(0.0);
+                        let available = insets.numeric_available(w_rect);
                         if g.size().x > available {
                             Self::fit_general_number_galley_cached(
                                 caches,

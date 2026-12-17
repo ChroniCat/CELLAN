@@ -1,5 +1,6 @@
 //! 按内容测量行高与列宽，供编辑、选区命令和表头双击使用。
 
+use crate::grid::CellTextInsets;
 use crate::{SheetApp, bold_font, cell_family};
 use eframe::egui;
 use sheetcore::{Value, cell_name};
@@ -413,33 +414,14 @@ impl SheetApp {
         let shared_style_bounds = &shared_style_bounds;
         let multi_col_merges = &multi_col_merges;
 
-        type NumCand = (u16, f32, f64, f32); // (sid, score_px, val, extra_pad)
-        let record_num_cand = |cands: &mut Vec<NumCand>, sid: u16, score: f32, n: f64, extra_pad: f32| {
-            if let Some(slot) = cands.iter_mut().find(|c| c.0 == sid) {
-                if score > slot.1 {
-                    *slot = (sid, score, n, extra_pad);
-                }
-                return;
-            }
-            if cands.len() < 4 {
-                cands.push((sid, score, n, extra_pad));
-            } else if let Some(min_slot) = cands
-                .iter_mut()
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                && score > min_slot.1
-            {
-                *min_slot = (sid, score, n, extra_pad);
-            }
-        };
-
         let scan_ranges = |band_r1: u32,
                            band_r2: u32,
                            col_ranges: &[(u32, u32, usize)],
                            n_cols: usize|
-         -> (Vec<f32>, Vec<bool>, Vec<Vec<NumCand>>) {
+         -> (Vec<f32>, Vec<bool>, Vec<NumericSamples>) {
             let mut widths = vec![17.0f32; n_cols];
             let mut saw_text = vec![false; n_cols];
-            let mut num_cands: Vec<Vec<NumCand>> = (0..n_cols).map(|_| Vec::new()).collect();
+            let mut num_cands: Vec<_> = (0..n_cols).map(|_| NumericSamples::default()).collect();
             let mut overflow_style_bounds: HashMap<u16, Box<AutofitStyleBound>> = HashMap::new();
             let mut unwrap_unit_px_cache: HashMap<(u16, bool, usize), f32> = HashMap::new();
             let mut wrap_text_px_cache: HashMap<(usize, u16), f32> = HashMap::new();
@@ -466,13 +448,10 @@ impl SheetApp {
                     let sid = sh.style_of(r, col);
                     let sid_idx = sid as usize;
                     let val = cell.value();
-                    let filter_extra = if max_filter_header_row.is_some_and(|max_r| r <= max_r)
-                        && crate::grid::has_filter_button_at(sh, merges, r, col)
-                    {
-                        14.0f32
-                    } else {
-                        0.0f32
-                    };
+                    let has_filter = max_filter_header_row.is_some_and(|max_r| r <= max_r)
+                        && crate::grid::has_filter_button_at(sh, merges, r, col);
+                    let filter_extra = CellTextInsets::filter_extra(has_filter);
+                    let mut numeric_group = None;
                     if !sc_log {
                         let meta: &AutofitStyleBound =
                             if let Some(slot) = shared_style_bounds.get(sid_idx) {
@@ -570,26 +549,20 @@ impl SheetApp {
                                 continue;
                             }
                             Value::Number(n) if n.is_finite() => {
-                                let extra_pad = 6.0
-                                    + filter_extra
-                                    + meta.indent as f32 * meta.font_size * (4.0 / 3.0) * 2.0
-                                    + if meta.accounting { 6.0 } else { 0.0 }
-                                    + 4.0;
                                 if let Some(max_chars) = meta.fmt.max_ascii_chars(*n)
                                     && max_chars < AUTOFIT_ASCII_LEN_CAP
+                                    && let Some(sign) = n.partial_cmp(&0.0)
                                 {
-                                    saw_text[idx] = true;
-                                    let ub_px = meta.ascii_px[max_chars] + filter_extra;
-                                    record_num_cand(
-                                        &mut num_cands[idx],
+                                    // 有可靠上界的格式不含条件表达式，正数、负数和零可能使用不同段。
+                                    let group = NumericGroup {
                                         sid,
-                                        ub_px + extra_pad,
-                                        *n,
-                                        extra_pad,
-                                    );
-                                    if ub_px <= widths[idx] {
+                                        has_filter,
+                                        section: NumericSection::BySign(sign),
+                                    };
+                                    if num_cands[idx].covers(group, meta.ascii_px[max_chars]) {
                                         continue;
                                     }
+                                    numeric_group = Some(group);
                                 }
                             }
                             Value::Bool(b) if meta.empty_format => {
@@ -617,16 +590,19 @@ impl SheetApp {
                     let chars = sheetcore::display::excel_autofit_chars_wrapped_at_size_font(
                         &txt, st.bold, st.indent, st.wrap, font_size, font,
                     );
-                    let w = chars * 8.0 + 5.0 + filter_extra;
+                    let excel_px = chars * 8.0 + 5.0;
                     if let Value::Number(n) = val.as_ref()
                         && n.is_finite()
                     {
-                        let extra_pad = 6.0
-                            + filter_extra
-                            + st.indent as f32 * font_size * (4.0 / 3.0) * 2.0
-                            + if st.format.contains('*') { 6.0 } else { 0.0 }
-                            + 4.0;
-                        record_num_cand(&mut num_cands[idx], sid, w + extra_pad, *n, extra_pad);
+                        let group = numeric_group.unwrap_or_else(|| {
+                            let section = if crate::system_fonts::is_tabular_numeric_display(&txt) {
+                                NumericSection::NumericDisplay
+                            } else {
+                                NumericSection::TextDisplay
+                            };
+                            NumericGroup { sid, has_filter, section }
+                        });
+                        num_cands[idx].record(group, NumericSample { value: *n, excel_px });
                     }
                     if sc_log {
                         let size = font_size * 4.0 / 3.0;
@@ -640,7 +616,7 @@ impl SheetApp {
                             st.indent
                         );
                     }
-                    widths[idx] = widths[idx].max(w);
+                    widths[idx] = widths[idx].max(excel_px + filter_extra);
                 }
             }
             (widths, saw_text, num_cands)
@@ -650,87 +626,25 @@ impl SheetApp {
             ctx.cumulative_pass_nr() > 0 || ctx.input(|i| i.raw.screen_rect.is_some());
         let finish = |col_ranges: &[(u32, u32, usize)],
                       mut widths: Vec<f32>,
-                      mut saw_text: Vec<bool>,
-                      num_cands: Vec<Vec<NumCand>>|
+                      saw_text: Vec<bool>,
+                      num_cands: Vec<NumericSamples>|
          -> Vec<(u32, f32)> {
             if fonts_ready {
-                let measure = |text: String,
-                               font_id: egui::FontId,
-                               italic: bool,
-                               vert_align: u8|
-                 -> f32 {
-                    let mut job = egui::text::LayoutJob::default();
-                    job.append(
-                        &text,
-                        0.0,
-                        egui::TextFormat {
-                            font_id,
-                            color: egui::Color32::BLACK,
-                            italics: italic,
-                            valign: match vert_align {
-                                1 => egui::Align::TOP,
-                                2 => egui::Align::BOTTOM,
-                                _ => egui::Align::Center,
-                            },
-                            ..Default::default()
-                        },
-                    );
-                    ctx.fonts(|f| f.layout_job(job).size().x)
-                };
-                for (i, cands) in num_cands.into_iter().enumerate() {
-                    for (sid, _score, n, extra_pad) in cands {
-                        let st = styles.get(sid);
-                        if st.vertical_text || st.rotation != 0 {
-                            continue;
+                let zoom = self.doc.view.zoom.clamp(0.1, 4.0);
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                for (i, samples) in num_cands.into_iter().enumerate() {
+                    for (group, sample) in samples.0 {
+                        if let Some(required) = numeric_column_width(
+                            &painter,
+                            styles.get(group.sid),
+                            date_system,
+                            sample.value,
+                            group.has_filter,
+                            self.app.prefs.tabular_nums,
+                            zoom,
+                        ) {
+                            widths[i] = widths[i].max(required);
                         }
-                        let font_size = if st.size > 0.0 { st.size } else { 11.0 };
-                        let base_fs = (font_size * 4.0 / 3.0).max(5.0);
-                        let eff_fs = if st.vert_align != 0 {
-                            (base_fs * 0.70).max(5.0)
-                        } else {
-                            base_fs
-                        };
-                        let fname = if st.font.trim().is_empty() {
-                            ""
-                        } else {
-                            st.font.as_str()
-                        };
-                        let (family, fs_bold, _) = if st.bold {
-                            bold_font(fname, eff_fs)
-                        } else {
-                            (cell_family(fname), eff_fs, false)
-                        };
-                        let font_id = egui::FontId::new(fs_bold, family);
-                        let val = Value::Number(n);
-                        let measured_w = if st.format.contains('*')
-                            && let Some((left_txt, _rep, right_txt)) =
-                                sheetcore::style::format_accounting_split(
-                                    date_system,
-                                    &val,
-                                    &st.format,
-                                )
-                        {
-                            let lw = if left_txt.is_empty() {
-                                0.0
-                            } else {
-                                measure(left_txt, font_id.clone(), st.italic, st.vert_align)
-                            };
-                            let rw = if right_txt.is_empty() {
-                                0.0
-                            } else {
-                                measure(right_txt, font_id, st.italic, st.vert_align)
-                            };
-                            lw + rw + 6.0
-                        } else {
-                            let txt =
-                                sheetcore::style::format_value_in(date_system, &val, &st.format);
-                            if txt.is_empty() || txt == "###" {
-                                continue;
-                            }
-                            measure(txt, font_id, st.italic, st.vert_align)
-                        };
-                        saw_text[i] = true;
-                        widths[i] = widths[i].max((measured_w + extra_pad).ceil());
                     }
                 }
             }
@@ -761,7 +675,7 @@ impl SheetApp {
             let pages_per = (total_pages as usize).div_ceil(workers) as u32;
             let mut widths = vec![17.0f32; count];
             let mut saw_text = vec![false; count];
-            let mut num_cands: Vec<Vec<NumCand>> = (0..count).map(|_| Vec::new()).collect();
+            let mut num_cands: Vec<_> = (0..count).map(|_| NumericSamples::default()).collect();
             let norm_ref = norm_ranges.as_slice();
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(workers);
@@ -774,11 +688,11 @@ impl SheetApp {
                 }
                 for h in handles {
                     if let Ok((pw, psaw, pcands)) = h.join() {
-                        for i in 0..count {
+                        for (i, samples) in pcands.into_iter().enumerate() {
                             widths[i] = widths[i].max(pw[i]);
                             saw_text[i] |= psaw[i];
-                            for (sid, score, n, extra_pad) in &pcands[i] {
-                                record_num_cand(&mut num_cands[i], *sid, *score, *n, *extra_pad);
+                            for (group, sample) in samples.0 {
+                                num_cands[i].record(group, sample);
                             }
                         }
                     }
@@ -790,7 +704,7 @@ impl SheetApp {
             let (c1, c2, _) = norm_ranges[0];
             let workers = max_workers.min(count);
             let chunk = count.div_ceil(workers) as u32;
-            let mut raw_parts: Vec<(u32, u32, Vec<f32>, Vec<bool>, Vec<Vec<NumCand>>)> =
+            let mut raw_parts: Vec<(u32, u32, Vec<f32>, Vec<bool>, Vec<NumericSamples>)> =
                 Vec::with_capacity(workers);
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(workers);
@@ -1289,6 +1203,97 @@ fn autofit_text_units(s: &str) -> (usize, bool) {
 
 const AUTOFIT_ASCII_LEN_CAP: usize = 40;
 
+/// 同列按样式和筛选按钮分组。多段格式可在数字、带单位文本之间切换，分别保留代表值。
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct NumericGroup {
+    sid: u16,
+    has_filter: bool,
+    section: NumericSection,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum NumericSection {
+    BySign(std::cmp::Ordering),
+    NumericDisplay,
+    TextDisplay,
+}
+
+#[derive(Clone, Copy)]
+struct NumericSample {
+    value: f64,
+    // 仅记录真实格式化文本的 Excel 宽度。估算上界只能用于跳过已覆盖的值。
+    excel_px: f32,
+}
+
+#[derive(Default)]
+struct NumericSamples(HashMap<NumericGroup, NumericSample>);
+
+impl NumericSamples {
+    fn record(&mut self, group: NumericGroup, sample: NumericSample) {
+        let current = self.0.entry(group).or_insert(sample);
+        if sample.excel_px > current.excel_px {
+            *current = sample;
+        }
+    }
+
+    fn covers(&self, group: NumericGroup, upper_px: f32) -> bool {
+        self.0.get(&group).is_some_and(|sample| sample.excel_px >= upper_px)
+    }
+}
+
+/// 在 UI 线程按网格的实际排版校准列宽。打印比例不改变工作表列宽。
+fn numeric_column_width(
+    painter: &egui::Painter,
+    st: &sheetcore::style::CellStyle,
+    date_system: sheetcore::model::DateSystem,
+    n: f64,
+    has_filter: bool,
+    tabular_nums: bool,
+    zoom: f32,
+) -> Option<f32> {
+    if st.vertical_text || st.rotation != 0 {
+        return None;
+    }
+    let val = Value::Number(n);
+    let txt = sheetcore::style::format_value_in(date_system, &val, &st.format);
+    if txt.is_empty() || txt == "###" {
+        return None;
+    }
+    let font_size = if st.size > 0.0 { st.size } else { 11.0 };
+    let font = crate::grid::cell_display_font(
+        painter.ctx(), &st.font, font_size * 4.0 / 3.0, st.bold, tabular_nums, false, &txt,
+    );
+    let insets = CellTextInsets::new(st, has_filter, false);
+    let accounting = sheetcore::style::format_accounting_split(date_system, &val, &st.format);
+    // 字形会按像素取整，边距不随缩放变化。兼顾当前视图和恢复 100% 后的可读性。
+    let width_at = |scale: f32| {
+        let measure = |text: &str| {
+            if text.is_empty() {
+                return 0.0;
+            }
+            let mut scaled = font.clone();
+            scaled.size = (font.size * scale).max(5.0);
+            crate::grid_render_cache::layout_cell_galley_direct(
+                painter, text.to_owned(), scaled, egui::Color32::BLACK,
+                st.italic, st.vert_align, None, egui::Align::Min,
+            )
+            .size()
+            .x
+        };
+        let glyphs = if let Some((left, _, right)) = &accounting {
+            measure(left) + measure(right)
+        } else {
+            measure(&txt)
+        };
+        (glyphs + insets.horizontal()) / scale
+    };
+    let mut required = width_at(1.0);
+    if zoom != 1.0 {
+        required = required.max(width_at(zoom));
+    }
+    Some(required.ceil())
+}
+
 #[derive(Clone, Copy)]
 enum AutofitNumericFmt {
     None,
@@ -1381,7 +1386,6 @@ struct AutofitStyleBound {
     ascii_px: [f32; AUTOFIT_ASCII_LEN_CAP],
     text_passthrough: bool,
     empty_format: bool,
-    accounting: bool,
     wrap: bool,
     bold: bool,
     indent: u8,
@@ -1657,7 +1661,6 @@ fn build_one_autofit_style_bound(st: &sheetcore::style::CellStyle) -> AutofitSty
         ascii_px,
         text_passthrough,
         empty_format: st.format.is_empty(),
-        accounting: st.format.contains('*'),
         wrap: st.wrap,
         bold: st.bold,
         indent: st.indent,
@@ -1729,6 +1732,59 @@ mod tests {
             assert_eq!(units, expected_units, "units mismatch for {s:?}");
             assert_eq!(pure_cjk, expected_pure_cjk, "pure_cjk mismatch for {s:?}");
         }
+    }
+
+    #[test]
+    fn autofit_mixed_numeric_styles_match_across_parallel_scan_threshold() {
+        let _env = TestEnv::new("autofit-numeric-styles");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.prefs.tabular_nums = true;
+        let amount = sheetcore::style::CellStyle {
+            format: "#,##0.00".into(),
+            size: 11.0,
+            ..Default::default()
+        };
+        let tabular = app.wb.styles.intern(amount.clone());
+        let proportional = [0, 1, 2, 3].map(|shade| {
+            app.wb.styles.intern(sheetcore::style::CellStyle {
+                font: "Arial".into(),
+                color: [shade, 0, 0],
+                ..amount.clone()
+            })
+        });
+        // 首行带的四种样式与末行带的等宽金额有相同字符数。
+        let sh = app.wb.sheet_mut(0);
+        for row in 0..32_767 {
+            let sid = if row == 32_766 { tabular } else { proportional[row as usize % 4] };
+            sh.set(row, 0, Cell { value: Value::Number(15_509.38), formula: None });
+            sh.set_style(row, 0, sid);
+        }
+        let _ = ctx.run(Default::default(), |_| {});
+        let text_width = ctx.fonts(|fonts| {
+            fonts
+                .layout_no_wrap(
+                    "15,509.38".into(),
+                    egui::FontId::new(11.0 * 4.0 / 3.0, crate::system_fonts::tabular_family()),
+                    egui::Color32::BLACK,
+                )
+                .size()
+                .x
+        });
+        let widths = [32_767, 32_768, 32_769].map(|count| {
+            if count > 32_767 {
+                app.wb.sheet_mut(0).set(count - 1, 0, Cell {
+                    value: Value::Number(1.0),
+                    formula: None,
+                });
+            }
+            assert_eq!(app.wb.sheet(0).len(), count as usize);
+            let width = app.compute_autofit_cols(&ctx, 0, 0)[0].1;
+            assert!(width - 6.0 >= text_width, "count={count} width={width}");
+            width
+        });
+        assert_eq!(widths, [widths[0]; 3]);
     }
 
     #[test]

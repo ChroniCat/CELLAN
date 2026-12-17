@@ -1599,6 +1599,76 @@ fn interaction_contract_dirty_sheet_zoom_divider_autofit_and_general_display() {
 }
 
 #[test]
+fn interaction_contract_column_divider_autofit_fits_tabular_formula_amounts() {
+    let mut fx = DirtyFinanceSheetFixture::new("contract-tabular-autofit", 1.0);
+    fx.app.app.prefs.tabular_nums = true;
+    let si = fx.app.wb.sheets.len();
+    let mut sh = Sheet::new("金额汇总");
+    sh.set(0, 0, cell_text("A"));
+    sh.set(1, 0, cell_text("A"));
+    sh.set(0, 1, cell_num(8371.92));
+    sh.set(1, 1, cell_num(7137.46));
+    // 这笔金额的位数上界与 C3 同分，实际显示少一位。
+    sh.set(1, 2, cell_num(9999.90));
+    sh.set(2, 2, cell_formula("=SUMIFS(B1:B2,A1:A2,\"A\")"));
+    sh.set(2, 3, cell_formula("=C3+331236.10"));
+    for col in [2, 3] {
+        let sid = fx.app.wb.styles.intern(CellStyle {
+            format: "#,##0.00".into(),
+            size: 11.0,
+            bold: col == 3,
+            ..Default::default()
+        });
+        sh.set_style(2, col, sid);
+        if col == 2 {
+            sh.set_style(1, col, sid);
+        }
+        sh.cols.set(col, 52.0);
+    }
+    fx.app.wb.sheets.push(sh);
+    sheetcore::formula::recalc_all(&mut fx.app.wb);
+    assert!(fx.app.switch_sheet_view(si));
+    let rendered_amounts = |fx: &mut DirtyFinanceSheetFixture| {
+        let texts = collect_text_rects(&fx.settle(2).shapes);
+        let (cols, rows) = fx.app.view_axes();
+        [2, 3].map(|col| {
+            let rect = Rect::from_center_size(
+                fx.cell_center(2, col),
+                Vec2::new(cols.size(col), rows.size(2)),
+            );
+            texts
+                .iter()
+                .find(|(_, bounds)| rect.contains(bounds.center()))
+                .expect("expected text in the amount cell")
+                .0
+                .clone()
+        })
+    };
+    let expected = ["15,509.38", "346,745.48"];
+    for zoom in [1.0, 0.75, 1.25, 1.5] {
+        fx.app.set_zoom(zoom);
+        let before = rendered_amounts(&mut fx);
+        assert!(before.iter().all(|s| s.starts_with("##")), "{before:?}");
+        let _ = fx.click_pos(fx.col_header_center(2), Modifiers::NONE);
+        let _ = fx.click_pos(fx.col_header_center(3), Modifiers::SHIFT);
+        let _ = fx.double_click_pos(fx.col_header_divider_pt(2, 0.0), Modifiers::NONE);
+        let after = rendered_amounts(&mut fx);
+        let cols = &fx.app.wb.sheet(si).cols;
+        assert_eq!(
+            after, expected,
+            "zoom={zoom} C={} D={}",
+            cols.size(2),
+            cols.size(3)
+        );
+        fx.app.set_zoom(1.0);
+        assert_eq!(rendered_amounts(&mut fx), expected, "reset from zoom={zoom}");
+        assert!(fx.app.apply_undo(false));
+        assert_eq!(fx.app.wb.sheet(si).cols.size(2), 52.0);
+        assert_eq!(fx.app.wb.sheet(si).cols.size(3), 52.0);
+    }
+}
+
+#[test]
 fn interaction_contract_row_divider_double_click_autofits_squeezed_wrapped_and_multiselect() {
     let mut fx = DirtyFinanceSheetFixture::new("contract-row-divider-autofit", 1.0);
     let si = fx.app.wb.sheets.len();
