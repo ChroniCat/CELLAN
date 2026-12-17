@@ -734,6 +734,36 @@ impl SourceCells {
             if base_ncx.is_empty() || sheet.cleared.is_empty() {
                 return Arc::clone(base_ncx);
             }
+            if !sheet.cleared.rects().is_empty() || base_ncx.len() < sheet.cleared.len() {
+                if sheet.is_empty()
+                    && sheet.styles.is_empty()
+                    && sheet.cleared.rects().iter().any(|&(r1, c1, r2, c2)| {
+                        r1 == 0
+                            && c1 == 0
+                            && r2 >= crate::sync::MAX_ROWS - 1
+                            && c2 >= crate::sync::MAX_COLS - 1
+                    })
+                {
+                    return Arc::new(CellStyles::default());
+                }
+                let mut to_remove: Vec<crate::model::CellRef> = Vec::new();
+                for (key, _) in base_ncx.iter() {
+                    if sheet.cleared.contains(&key)
+                        && !sheet.contains(key.row, key.col)
+                        && sheet.explicit_style_of(key.row, key.col).is_none()
+                    {
+                        to_remove.push(key);
+                    }
+                }
+                if to_remove.is_empty() {
+                    return Arc::clone(base_ncx);
+                }
+                let mut cloned = (**base_ncx).clone();
+                for key in to_remove {
+                    cloned.remove(&key);
+                }
+                return Arc::new(cloned);
+            }
             let mut next_ncx: Option<CellStyles> = None;
             for key in sheet.cleared.iter() {
                 if !sheet.contains(key.row, key.col)
@@ -794,11 +824,38 @@ impl SourceCells {
                 }
             }
             if !next_ncx.is_empty() && !sheet.cleared.is_empty() {
-                for key in sheet.cleared.iter() {
-                    if !sheet.contains(key.row, key.col)
-                        && sheet.explicit_style_of(key.row, key.col).is_none()
+                if !sheet.cleared.rects().is_empty() || next_ncx.len() < sheet.cleared.len() {
+                    if sheet.is_empty()
+                        && sheet.styles.is_empty()
+                        && sheet.cleared.rects().iter().any(|&(r1, c1, r2, c2)| {
+                            r1 == 0
+                                && c1 == 0
+                                && r2 >= crate::sync::MAX_ROWS - 1
+                                && c2 >= crate::sync::MAX_COLS - 1
+                        })
                     {
-                        next_ncx.remove(&key);
+                        next_ncx = CellStyles::default();
+                    } else {
+                        let to_remove: Vec<crate::model::CellRef> = next_ncx
+                            .iter()
+                            .map(|(key, _)| key)
+                            .filter(|key| {
+                                sheet.cleared.contains(key)
+                                    && !sheet.contains(key.row, key.col)
+                                    && sheet.explicit_style_of(key.row, key.col).is_none()
+                            })
+                            .collect();
+                        for key in to_remove {
+                            next_ncx.remove(&key);
+                        }
+                    }
+                } else {
+                    for key in sheet.cleared.iter() {
+                        if !sheet.contains(key.row, key.col)
+                            && sheet.explicit_style_of(key.row, key.col).is_none()
+                        {
+                            next_ncx.remove(&key);
+                        }
                     }
                 }
             }

@@ -266,26 +266,7 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
             // 重映射全部单元格、行、列样式到目标工作簿样式表，避免跨簿样式号错乱。
             // 沿压缩区间与均匀列页运行重映射，避免百万行/整列样式在 UI 线程逐格展开。
             if !sheet.styles.is_empty() {
-                let mut cell_runs: Vec<(u32, u32, u32, u16)> = Vec::new();
-                sheet.styles.visit_rect_style_runs(
-                    (
-                        0,
-                        0,
-                        sheetcore::sync::MAX_ROWS - 1,
-                        sheetcore::sync::MAX_COLS - 1,
-                    ),
-                    |col, r1, r2, sid| {
-                        let new_sid = map_sid(&mut c.wb.styles, sid);
-                        if new_sid != 0 {
-                            cell_runs.push((col, r1, r2, new_sid));
-                        }
-                        std::ops::ControlFlow::Continue(())
-                    },
-                );
-                sheet.styles = sheetcore::store::CellStyles::default();
-                for (col, r1, r2, new_sid) in cell_runs {
-                    sheet.set_style_rect(r1, col, r2, col, new_sid);
-                }
+                sheet.styles.remap_ids(|sid| map_sid(&mut c.wb.styles, sid));
             }
             if !sheet.row_styles.is_empty() {
                 let row_ranges: Vec<(u32, u32, u16)> = sheet

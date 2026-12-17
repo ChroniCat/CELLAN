@@ -2713,16 +2713,24 @@ impl SaveReceipt {
                     );
                     if !committed.style_edits.is_empty() {
                         if styles_same == Some(true) {
-                            sh.style_edits
-                                .retain(|key| !committed.style_edits.contains(key));
-                        } else {
-                            let saved_styles = committed.styles.as_ref();
-                            let live_styles = &sh.styles;
-                            sh.style_edits.retain(|key| {
-                                !committed.style_edits.contains(key)
-                                    || saved_styles
-                                        .is_none_or(|saved| saved.get(key) != live_styles.get(key))
-                            });
+                            sh.style_edits.subtract(&committed.style_edits);
+                        } else if let Some(saved_styles) = committed.styles.as_ref() {
+                            let mut keep_concurrent: Vec<crate::model::CellRef> = Vec::new();
+                            for key in sh
+                                .styles
+                                .changed_keys(saved_styles)
+                                .chain(saved_styles.changed_keys(&sh.styles))
+                            {
+                                if sh.style_edits.contains(&key)
+                                    && committed.style_edits.contains(&key)
+                                {
+                                    keep_concurrent.push(key);
+                                }
+                            }
+                            sh.style_edits.subtract(&committed.style_edits);
+                            for key in keep_concurrent {
+                                sh.style_edits.insert(key);
+                            }
                         }
                     }
                     if !sh.style_edits.is_empty() {
@@ -3170,7 +3178,7 @@ impl SaveReceipt {
                         for key in keep_concurrent {
                             sheet.style_edits.insert(key);
                         }
-                    } else {
+                    } else if sheet.style_edits.rects().is_empty() {
                         let saved_styles = &src.styles;
                         let live_styles = &sheet.styles;
                         sheet.style_edits.retain(|key| {
@@ -3194,6 +3202,91 @@ impl SaveReceipt {
                             }
                             false
                         });
+                    } else {
+                        let saved_styles = &src.styles;
+                        let live_styles = &sheet.styles;
+                        let mut keep_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+                        let mut keep_keys: Vec<crate::model::CellRef> = Vec::new();
+                        for key in live_styles
+                            .changed_keys(saved_styles)
+                            .chain(saved_styles.changed_keys(live_styles))
+                        {
+                            if sheet.style_edits.contains(&key)
+                                && dirty.style_edits.contains(&key)
+                            {
+                                keep_keys.push(key);
+                            }
+                        }
+                        live_styles.visit_rect_style_runs(
+                            (0, 0, crate::sync::MAX_ROWS - 1, crate::sync::MAX_COLS - 1),
+                            |col, r1, r2, sid| {
+                                if !style_table_id_unchanged(
+                                    saved_table,
+                                    wb_styles,
+                                    unchanged_prefix,
+                                    sid,
+                                ) {
+                                    for &(sr1, sc1, sr2, sc2) in sheet.style_edits.rects() {
+                                        if col >= sc1 && col <= sc2 {
+                                            let lo = r1.max(sr1);
+                                            let hi = r2.min(sr2);
+                                            if lo <= hi {
+                                                for &(dr1, dc1, dr2, dc2) in
+                                                    dirty.style_edits.rects()
+                                                {
+                                                    if col >= dc1 && col <= dc2 {
+                                                        let ilo = lo.max(dr1);
+                                                        let ihi = hi.min(dr2);
+                                                        if ilo <= ihi {
+                                                            keep_rects.push((ilo, col, ihi, col));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !sheet.style_edits.page_masks().is_empty()
+                                        || !dirty.style_edits.page_masks().is_empty()
+                                    {
+                                        let mut p = r1 / crate::store::PAGE_ROWS;
+                                        let p_end = r2 / crate::store::PAGE_ROWS;
+                                        while p <= p_end {
+                                            if sheet
+                                                .style_edits
+                                                .page_masks()
+                                                .contains_key(&(p, col))
+                                                || dirty
+                                                    .style_edits
+                                                    .page_masks()
+                                                    .contains_key(&(p, col))
+                                            {
+                                                let pr1 = (p * crate::store::PAGE_ROWS).max(r1);
+                                                let pr2 =
+                                                    ((p + 1) * crate::store::PAGE_ROWS - 1).min(r2);
+                                                for row in pr1..=pr2 {
+                                                    let key =
+                                                        crate::model::CellRef::new(row, col);
+                                                    if sheet.style_edits.contains(&key)
+                                                        && dirty.style_edits.contains(&key)
+                                                    {
+                                                        keep_keys.push(key);
+                                                    }
+                                                }
+                                            }
+                                            p += 1;
+                                        }
+                                    }
+                                }
+                                std::ops::ControlFlow::Continue(())
+                            },
+                        );
+                        sheet.style_edits.subtract(&dirty.style_edits);
+                        for (r1, c1, r2, c2) in keep_rects {
+                            sheet.style_edits.insert_rect(r1, c1, r2, c2);
+                        }
+                        for key in keep_keys {
+                            sheet.style_edits.insert(key);
+                        }
                     }
                 }
                 if dirty.styles_dirty
