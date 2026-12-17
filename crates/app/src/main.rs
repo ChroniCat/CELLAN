@@ -191,6 +191,7 @@ mod perf_wave_bench;
 mod perf_app_probe_tests;
 #[cfg(test)] mod m4_e2e_invariant_tests;
 #[cfg(test)] mod interaction_contract_tests;
+#[cfg(test)] mod cell_shift_band_tests;
 #[cfg(test)] mod perf_stateful_workflow_tests;
 #[cfg(test)] mod perf_vlookup_e2e_tests;
 mod net;

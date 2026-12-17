@@ -1724,6 +1724,43 @@ impl<'a> Iterator for StyleColumnIter<'a> {
     }
 }
 
+/// `(source offsets, destination page, destination offset)` of one run of rows that stay adjacent.
+type BandRowSpan = (std::ops::Range<usize>, u32, u32);
+
+/// Row map of a single band insert or delete at `at`; `None` = deleted or pushed off the grid.
+fn band_shift_row_map(at: u32, n: u32, delete: bool) -> impl Fn(u32) -> Option<u32> {
+    move |r| {
+        if r < at {
+            Some(r)
+        } else if delete {
+            (r >= at.saturating_add(n)).then(|| r - n)
+        } else {
+            r.checked_add(n).filter(|&nr| nr < crate::sync::MAX_ROWS)
+        }
+    }
+}
+
+fn band_row_spans(pi: u32, at: u32, map_row: &impl Fn(u32) -> Option<u32>) -> Vec<BandRowSpan> {
+    let base = pi * PAGE_ROWS;
+    let mut spans: Vec<BandRowSpan> = Vec::new();
+    for r in at.saturating_sub(base)..PAGE_ROWS {
+        let Some(target) = map_row(base + r) else {
+            continue;
+        };
+        let (dest, offset) = (target / PAGE_ROWS, target % PAGE_ROWS);
+        if let Some((source, pid, start)) = spans.last_mut()
+            && *pid == dest
+            && source.end == r as usize
+            && *start + source.len() as u32 == offset
+        {
+            source.end += 1;
+        } else {
+            spans.push((r as usize..r as usize + 1, dest, offset));
+        }
+    }
+    spans
+}
+
 impl CellStyles {
     #[inline]
     pub fn version(&self) -> &CellVersion {
@@ -2911,7 +2948,22 @@ impl CellStyles {
         delete: bool,
         style_edits: &mut CellJournal,
     ) {
-        if n == 0 || c1 > c2 || self.len == 0 {
+        if n == 0 {
+            return;
+        }
+        self.remap_col_band_rows(c1, c2, at, band_shift_row_map(at, n, delete), style_edits);
+    }
+
+    /// Style counterpart of [`Store::remap_col_band_rows`].
+    pub(crate) fn remap_col_band_rows(
+        &mut self,
+        c1: u32,
+        c2: u32,
+        at: u32,
+        map_row: impl Fn(u32) -> Option<u32>,
+        style_edits: &mut CellJournal,
+    ) {
+        if c1 > c2 || self.len == 0 {
             return;
         }
         let first_p = at / PAGE_ROWS;
@@ -2960,21 +3012,7 @@ impl CellStyles {
                 self.remove_page(pi);
             }
         }
-        let map_row = |r: u32| -> Option<u32> {
-            if delete {
-                if r < at {
-                    Some(r)
-                } else if r < at.saturating_add(n) {
-                    None
-                } else {
-                    Some(r - n)
-                }
-            } else if r >= at {
-                r.checked_add(n).filter(|&nr| nr < crate::sync::MAX_ROWS)
-            } else {
-                Some(r)
-            }
-        };
+        let mut page_spans: (u32, Vec<BandRowSpan>) = (u32::MAX, Vec::new());
         for (pi, col, sc) in extracted {
             let base = pi * PAGE_ROWS;
             if base >= at
@@ -2988,20 +3026,24 @@ impl CellStyles {
                 self.len = self.len - prev + sc.len();
                 continue;
             }
-            let lo = at.saturating_sub(base);
+            if page_spans.0 != pi {
+                page_spans = (pi, band_row_spans(pi, at, &map_row));
+            }
             if let StyleColumn::Uniform(sid) = sc.as_ref() {
                 let mut run: Option<(u32, u32)> = None;
-                for off in lo..PAGE_ROWS {
-                    if let Some(target) = map_row(base + off) {
-                        match &mut run {
-                            Some((_, end)) if target == *end + 1 => *end = target,
-                            Some((start, end)) => {
-                                self.insert_rect(*start, col, *end, col, *sid);
-                                style_edits.insert_rect(*start, col, *end, col);
-                                run = Some((target, target));
-                            }
-                            None => run = Some((target, target)),
+                let targets = page_spans.1.iter().map(|(source, dest, offset)| {
+                    let start = dest * PAGE_ROWS + offset;
+                    (start, start + source.len() as u32 - 1)
+                });
+                for (start, end) in targets {
+                    match &mut run {
+                        Some((_, last)) if start == *last + 1 => *last = end,
+                        Some((first, last)) => {
+                            self.insert_rect(*first, col, *last, col, *sid);
+                            style_edits.insert_rect(*first, col, *last, col);
+                            run = Some((start, end));
                         }
+                        None => run = Some((start, end)),
                     }
                 }
                 if let Some((start, end)) = run {
@@ -3009,9 +3051,11 @@ impl CellStyles {
                     style_edits.insert_rect(start, col, end, col);
                 }
             } else {
-                for (cref, &id) in sc.iter_entries_in(pi, col, lo, PAGE_ROWS - 1) {
-                    if let Some(target) = map_row(cref.row) {
-                        let dst = CellRef::new(target, col);
+                for (source, dest, offset) in &page_spans.1 {
+                    let (first, last) = (source.start as u32, source.end as u32 - 1);
+                    let start = dest * PAGE_ROWS + offset;
+                    for (cref, &id) in sc.iter_entries_in(pi, col, first, last) {
+                        let dst = CellRef::new(start + (cref.row - base - first), col);
                         self.insert(dst, id);
                         style_edits.insert(dst);
                     }
@@ -8940,6 +8984,7 @@ impl MixedSlab {
         target_sheet: &str,
         intervals: &[(u32, u32)],
         prefix_deleted: &[u32],
+        col_band: Option<(u32, u32)>,
         biff8: bool,
         cache: &mut crate::refs::TemplateRewriteCache,
         matches_foreign: &(impl Fn(&str) -> bool + ?Sized + Sync),
@@ -8970,6 +9015,7 @@ impl MixedSlab {
                         target_sheet,
                         intervals,
                         prefix_deleted,
+                        col_band,
                         biff8,
                         cache,
                     ) {
@@ -14931,8 +14977,26 @@ impl Store {
         delete: bool,
         cleared: &mut CellJournal,
     ) {
+        if n == 0 {
+            self.finish_cell_edit();
+            return;
+        }
+        self.remap_col_band_rows(c1, c2, at, band_shift_row_map(at, n, delete), cleared);
+    }
+
+    /// Move rows `>= at` of columns `[c1..=c2]` through a strictly increasing `map_row`
+    /// (`None` = the row is deleted) in one pass over the affected pages, however many
+    /// separate row runs the map removes.
+    pub(crate) fn remap_col_band_rows(
+        &mut self,
+        c1: u32,
+        c2: u32,
+        at: u32,
+        map_row: impl Fn(u32) -> Option<u32>,
+        cleared: &mut CellJournal,
+    ) {
         self.finish_cell_edit();
-        if n == 0 || c1 > c2 || self.len == 0 {
+        if c1 > c2 || self.len == 0 {
             return;
         }
         let first_pi = at / PAGE_ROWS;
@@ -14948,22 +15012,6 @@ impl Store {
         self.bounds.take();
         self.invalidate_nonzero_formula_count();
         self.bump_input_and_version();
-
-        let map_row = |r: u32| -> Option<u32> {
-            if delete {
-                if r < at {
-                    Some(r)
-                } else if r < at.saturating_add(n) {
-                    None
-                } else {
-                    Some(r - n)
-                }
-            } else if r >= at {
-                r.checked_add(n).filter(|&nr| nr < crate::sync::MAX_ROWS)
-            } else {
-                Some(r)
-            }
-        };
 
         let mut extracted: Vec<(u32, u32, Arc<ColSlab>, bool, bool)> = Vec::new();
         let mut occupied: Vec<(u32, u32, [u64; 4])> = Vec::new();
@@ -15006,6 +15054,8 @@ impl Store {
             }
         }
 
+        // Every column of a page moves by the same row runs, so derive them once per page.
+        let mut page_spans: (u32, Vec<BandRowSpan>) = (u32::MAX, Vec::new());
         for (pi, col, slab, page_formula, page_qual) in extracted {
             let base = pi * PAGE_ROWS;
             // Whole-slab fast path when shifting by exact multiple of PAGE_ROWS:
@@ -15022,26 +15072,11 @@ impl Store {
                 dirty_pages.push(dest);
                 continue;
             }
-            let lo = at.saturating_sub(base);
-            let mut spans: Vec<(std::ops::Range<usize>, u32, u32)> = Vec::new();
-            let slab_len = slab.len() as u32;
-            for r in lo..slab_len {
-                let Some(target) = map_row(base + r) else {
-                    continue;
-                };
-                let (dest, offset) = Self::split(target);
-                if let Some((source, pid, start)) = spans.last_mut()
-                    && *pid == dest
-                    && source.end == r as usize
-                    && *start + source.len() as u32 == offset
-                {
-                    source.end += 1;
-                } else {
-                    spans.push((r as usize..r as usize + 1, dest, offset));
-                }
+            if page_spans.0 != pi {
+                page_spans = (pi, band_row_spans(pi, at, &map_row));
             }
             let mut src_slab = Arc::unwrap_or_clone(slab);
-            for (source, dest, offset) in &spans {
+            for (source, dest, offset) in &page_spans.1 {
                 let end = source.end.min(src_slab.len());
                 if source.start >= end {
                     break;
@@ -15200,7 +15235,8 @@ impl Store {
         )
     }
 
-    /// Template-level parallel formula rewrite for multi-interval row deletions.
+    /// Template-level parallel formula rewrite for multi-interval row deletions
+    /// (`col_band` = only those columns move up, `None` = whole rows).
     pub(crate) fn rewrite_formulas_delete_intervals(
         &mut self,
         foreign_sheet: Option<&str>,
@@ -15208,6 +15244,7 @@ impl Store {
         target_sheet: &str,
         intervals: &[(u32, u32)],
         prefix_deleted: &[u32],
+        col_band: Option<(u32, u32)>,
         biff8: bool,
         rewrite_cell_fallback: impl Fn(&str) -> Option<Arc<str>> + Sync,
     ) -> bool {
@@ -15221,6 +15258,7 @@ impl Store {
                     target_sheet,
                     intervals,
                     prefix_deleted,
+                    col_band,
                     biff8,
                     cache,
                     matches_foreign,
