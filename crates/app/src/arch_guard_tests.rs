@@ -2158,7 +2158,6 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
 const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/ai_agent.rs", 2),
     ("crates/app/src/ai_sandbox/host_ops.rs", 2), // 仅计在线 app.wb；working_wb 沙箱工作副本已豁免
-    ("crates/app/src/app_dialogs/data.rs", 1),
     ("crates/app/src/autofit.rs", 2),
     ("crates/app/src/canvas_objects.rs", 12),
     ("crates/app/src/cell_edit.rs", 12), // 仅计在线 self.wb；preview_wb/cloned 预演副本已豁免
@@ -2171,7 +2170,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/clipboard/paste.rs", 11),
     ("crates/app/src/clipboard/rules.rs", 2),
     ("crates/app/src/clipboard/run_history.rs", 1),
-    ("crates/app/src/clipboard/sparse.rs", 25),
+    ("crates/app/src/clipboard/sparse.rs", 20),
     ("crates/app/src/clipboard/special.rs", 5),
     ("crates/app/src/collaboration/events.rs", 10),
     ("crates/app/src/collaboration/rejoin.rs", 2),
