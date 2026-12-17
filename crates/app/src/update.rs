@@ -77,6 +77,8 @@ pub enum UpdateSource {
     SharedDir { dir: PathBuf },
     /// 旧式无签名共享盘（仅提示，拒绝自动执行替换）
     LegacyNoticeOnly { exe_path: PathBuf },
+    /// 已知的签名版本，重启后需重新发现当前可用的下载来源。
+    PendingSource,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +95,7 @@ impl AvailableUpdate {
                 format!("局域网协作成员「{peer_name}」接力同步")
             }
             UpdateSource::SharedDir { dir } => format!("共享发版目录（{}）", dir.display()),
+            UpdateSource::PendingSource => "等待连接更新源".into(),
             UpdateSource::LegacyNoticeOnly { exe_path } => {
                 format!("共享目录未签名包（{}）", exe_path.display())
             }
@@ -100,7 +103,7 @@ impl AvailableUpdate {
     }
 
     pub fn can_auto_install(&self) -> bool {
-        !matches!(self.source, UpdateSource::LegacyNoticeOnly { .. })
+        !matches!(self.source, UpdateSource::LegacyNoticeOnly { .. } | UpdateSource::PendingSource)
     }
 }
 
@@ -229,7 +232,7 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 /// 按优先级汇总候选 HTTP 更新地址（去重）：
-/// 1. `SC_UPDATE_URL` 环境变量（测试或临时指定；设为空串或 `off` 时禁用所有默认 HTTP 源）
+/// 1. `SC_UPDATE_URL` 环境变量（正式版仅追加候选地址，测试和调试构建可覆盖默认源）
 /// 2. 编译期自动打入的发版机地址 `CELLAN_DEFAULT_UPDATE_URL`
 /// 3. `%LOCALAPPDATA%\CELLAN\update.txt` 中记录的 `url=`
 pub fn candidate_http_urls() -> Vec<String> {
@@ -243,15 +246,15 @@ pub fn candidate_http_urls() -> Vec<String> {
             urls.push(clean);
         }
     };
+    // 正式客户端始终检查编译时配置的发版服务。
     if let Ok(env_url) = std::env::var("SC_UPDATE_URL") {
         let t = env_url.trim();
-        if t.is_empty() || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
-            return Vec::new();
-        }
         for part in t.split(',') {
             push_unique(part);
         }
-        return urls;
+        if cfg!(any(test, debug_assertions)) {
+            return urls;
+        }
     }
     if let Some(compiled) = COMPILED_UPDATE_URL {
         push_unique(compiled);
@@ -350,6 +353,25 @@ impl SignedManifest {
             self.sig.trim().to_ascii_lowercase(),
             clean_notes
         )
+    }
+}
+
+/// Only the signed release metadata survives a restart. Never trust a cached
+/// download URL, peer identity, or executable path as an installation source.
+pub(crate) fn required_manifest() -> Option<SignedManifest> {
+    let path = app_dir().join("required-update.txt");
+    if std::fs::metadata(&path).ok()?.len() > MAX_MANIFEST_BYTES as u64 {
+        return None;
+    }
+    let manifest = parse_signed_manifest(&std::fs::read_to_string(path).ok()?)?;
+    (is_newer(&manifest.version, VERSION) && verify_manifest_sig(&manifest)).then_some(manifest)
+}
+
+pub(crate) fn remember_required_manifest(manifest: &SignedManifest) {
+    let path = app_dir().join("required-update.txt");
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, manifest.to_manifest_text()).and_then(|_| std::fs::rename(&tmp, path)).is_err() {
+        let _ = std::fs::remove_file(tmp);
     }
 }
 
@@ -1441,6 +1463,7 @@ pub fn download_and_verify(
         UpdateSource::CollabPeer { .. } => {
             Err("协作节点更新通过实时协作连接直接传输".into())
         }
+        UpdateSource::PendingSource => Err("请先连接更新源".into()),
         UpdateSource::LegacyNoticeOnly { .. } => {
             Err("未签名的共享目录包不支持自动安装".into())
         }
@@ -2188,6 +2211,23 @@ mod tests {
             "user_name=王五\n"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mandatory_update_cache_rechecks_signature_and_ignores_installed_versions() {
+        let env = crate::test_env::TestEnv::new("mandatory-update-cache");
+        let kp = cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &kp.pubkey_hex);
+        let (manifest, _) = make_test_signed_release(&kp, "99.1", b"MZ", "Update");
+        remember_required_manifest(&manifest);
+        assert_eq!(required_manifest(), Some(manifest.clone()));
+        let path = app_dir().join("required-update.txt");
+        std::fs::write(&path, manifest.to_manifest_text().replace("99.1", "99.2")).unwrap();
+        assert!(required_manifest().is_none());
+        let (installed, _) = make_test_signed_release(&kp, VERSION, b"MZ", "Installed");
+        std::fs::write(path, installed.to_manifest_text()).unwrap();
+        assert!(required_manifest().is_none());
     }
 
     #[cfg(windows)]

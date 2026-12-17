@@ -4675,6 +4675,7 @@ pub struct Dlg {
     scrollable: bool,
     /// 插入函数向导「拾取」期间要临时放行背景点击，否则模态层会把拖选吃掉
     block_background: bool,
+    dismissible: bool,
 }
 
 /// UI-13.3：窗口宽度不超过可用屏幕（左右各留 8px），避免小窗口下对话框被裁掉。
@@ -4715,6 +4716,7 @@ pub fn window(_ctx: &egui::Context, title: impl Into<String>, width: f32) -> Dlg
         fade_in: true,
         scrollable: true,
         block_background: true,
+        dismissible: true,
     }
 }
 
@@ -4779,6 +4781,11 @@ impl Dlg {
     }
     pub fn anchor(mut self, a: egui::Align2, offset: [f32; 2]) -> Self {
         self.anchor = Some((a, offset));
+        self
+    }
+    /// 仅允许通过内容区显式操作完成的对话框，隐藏关闭按钮并忽略 Esc。
+    pub fn dismissible(mut self, v: bool) -> Self {
+        self.dismissible = v;
         self
     }
     /// 拾取区域时放行背景点击（对话框仍置顶，只是不再吞掉表格拖选）
@@ -4975,23 +4982,25 @@ impl Dlg {
                         }
                         ui.painter().galley(title_pos, title, pal.text);
                         // 内嵌圆角关闭按钮（替代老式铺满顶栏右角的红块）
-                        let crect = egui::Rect::from_center_size(
-                            egui::pos2(trect.right() - 24.0, trect.center().y),
-                            egui::vec2(28.0, 28.0),
-                        );
-                        let cresp = ui.interact(
-                            crect,
-                            id.with("close"),
-                            egui::Sense::click(),
-                        );
-                        let cresp = paint_close_button(
-                            ui,
-                            crect,
-                            cresp,
-                            crate::i18n::pick("关闭", "Close"),
-                        );
-                        if cresp.clicked() {
-                            closed = true;
+                        if self.dismissible {
+                            let crect = egui::Rect::from_center_size(
+                                egui::pos2(trect.right() - 24.0, trect.center().y),
+                                egui::vec2(28.0, 28.0),
+                            );
+                            let cresp = ui.interact(
+                                crect,
+                                id.with("close"),
+                                egui::Sense::click(),
+                            );
+                            let cresp = paint_close_button(
+                                ui,
+                                crect,
+                                cresp,
+                                crate::i18n::pick("关闭", "Close"),
+                            );
+                            if cresp.clicked() {
+                                closed = true;
+                            }
                         }
                         if tresp.dragged() {
                             pos += tresp.drag_delta();
@@ -5076,7 +5085,7 @@ impl Dlg {
                     .and_then(|fid| ui.ctx().read_response(fid))
                     .is_some_and(|r| r.layer_id == layer);
                 let any_popup_open = ctx.memory(|m| m.any_popup_open());
-                let esc_close = !any_popup_open
+                let esc_close = self.dismissible && !any_popup_open
                     && ctx.input(|i| i.key_pressed(egui::Key::Escape))
                     && (self.block_background || focus_in_self);
                 let caller_closed = self.open.is_some_and(|p| unsafe { !*p });

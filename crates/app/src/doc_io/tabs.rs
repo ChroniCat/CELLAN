@@ -1,6 +1,7 @@
 //! 多标签文档停放/激活/切换/重排/关闭、重启会话恢复、窗口标题与单实例状态同步（M2-4b）。
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use sheetcore::Workbook;
@@ -361,8 +362,11 @@ pub(crate) fn spawn_update_check(
     wake: Option<egui::Context>,
 ) {
     let (_, a) = host.io_mut();
+    if a.update_ui.checking || a.update_ui.downloading || a.update_ui.installed_ready_version.is_some() {
+        return;
+    }
     a.update_ui.checking = true;
-    a.update_ui.error = None;
+    a.update_ui.next_check = Some(Instant::now() + Duration::from_secs(300));
     let (tx, rx) = std::sync::mpsc::channel();
     a.update_ui.rx = Some(rx);
     std::thread::spawn(move || {
@@ -377,32 +381,47 @@ pub(crate) fn spawn_update_check(
     });
 }
 
+fn update_peer<'a>(c: &'a super::DocIoCore<'_>, owner: Option<u64>) -> Option<&'a crate::net::Net> {
+    if owner == Some(*c.doc_uid) {
+        c.net.as_ref()
+    } else {
+        c.workspace.tabs.iter().find_map(|tab| match tab {
+            TabSlot::Parked(doc) if Some(doc.core.doc_uid) == owner => doc.core.net.as_ref(),
+            _ => None,
+        })
+    }
+}
+
 pub(crate) fn start_update_install(host: &mut impl DocIoHost, ctx: &egui::Context) {
     let (c, a) = host.io_mut();
-    if a.update_ui.downloading {
+    if a.update_ui.downloading || a.update_ui.installed_ready_version.is_some() {
         return;
     }
     let Some(avail) = a.update_ui.available.clone() else {
         return;
     };
-    if !avail.can_auto_install() {
+    if !avail.can_auto_install() || !update::is_newer(&avail.manifest.version, update::VERSION) {
         return;
     }
+    // The user accepted this exact offer. Ignore any outstanding check result.
+    a.update_ui.rx = None;
+    a.update_ui.checking = false;
     a.update_ui.error = None;
     a.update_ui.downloading = true;
     a.update_ui.progress = Some((0, avail.manifest.size.max(1)));
 
     if let update::UpdateSource::CollabPeer { peer_site, .. } = &avail.source {
-        let Some(net) = &*c.net else {
-            a.update_ui.downloading = false;
-            a.update_ui.error = Some("当前已离开协作会话，无法从协作成员拉取更新".into());
+        let net = update_peer(&c, a.update_ui.peer_doc_uid);
+        let Some(net) = net else {
+            a.update_ui.fail_download("协作会话已断开，请重新检查更新源。".into());
             return;
         };
-        if let Err(e) = net.request_peer_update(*peer_site, &avail.manifest) {
-            a.update_ui.downloading = false;
-            a.update_ui.error = Some(e);
-        } else {
-            *c.status = format!("正在从协作成员同步 v{} 更新包…", avail.manifest.version);
+        match net.request_peer_update(*peer_site, &avail.manifest) {
+            Err(e) => a.update_ui.fail_download(e),
+            Ok(attempt) => {
+                a.update_ui.peer_transfer = Some((attempt, Instant::now()));
+                *c.status = format!("正在从协作成员同步 v{} 更新包…", avail.manifest.version);
+            }
         }
         return;
     }
@@ -446,45 +465,37 @@ pub(crate) fn start_update_install(host: &mut impl DocIoHost, ctx: &egui::Contex
 
 pub(crate) fn safe_to_restart_after_update(host: &impl DocIoHost) -> bool {
     let (c, _) = host.io_ref();
-    !host.is_editing()
-        && c.doc.collab.pending_edit.is_none()
-        && c.doc.collab.delegated_save_pending.is_none()
-        && !host.editor_has_dv_alert()
-        && !save::has_pending_save(host)
-        && c.net.is_none()
-        && c.workspace.tabs.len() <= 1
-        && !host.ai_is_busy()
-        && (!c.workspace.has_open_workbook
-            || (!c.wb.dirty
-                && !c.workspace.tabs.iter().any(|t| {
-                    matches!(
-                        t,
-                        TabSlot::Parked(d)
-                            if d.core.wb.dirty
-                                || d.state.collab.delegated_save_pending.is_some()
-                                || d.state.collab.pending_edit.is_some()
-                    )
-                })))
+    c.net.is_none() && c.workspace.tabs.len() <= 1 && can_manual_restart_after_update(host)
 }
 
 pub(crate) fn can_manual_restart_after_update(host: &impl DocIoHost) -> bool {
     let (c, _) = host.io_ref();
     !host.is_editing()
+        && !host.is_note_editing()
+        && !host.editor_has_dv_alert()
+        && host.workbook_draft_window(None).is_none()
+        && !host.has_resign_dialog()
+        && !host.ai_is_busy()
+        && !host.backup_busy()
+        && !host.has_pending_update_writes()
+        && !host.pivot_bg_running()
+        && !save::has_pending_save(host)
+        && c.workspace.tab_close_confirm.is_none()
+        && !c.workspace.save_all_before_exit
+        && c.tasks.open_rx.is_none()
+        && !crate::mandatory_update::needs_active_tab(c.tasks, c.doc)
         && c.doc.collab.pending_edit.is_none()
         && c.doc.collab.delegated_save_pending.is_none()
-        && !host.editor_has_dv_alert()
-        && !save::has_pending_save(host)
-        && (!c.workspace.has_open_workbook
-            || (!c.wb.dirty
-                && !c.workspace.tabs.iter().any(|t| {
-                    matches!(
-                        t,
-                        TabSlot::Parked(d)
-                            if d.core.wb.dirty
-                                || d.state.collab.delegated_save_pending.is_some()
-                                || d.state.collab.pending_edit.is_some()
-                    )
-                })))
+        && (!c.workspace.has_open_workbook || !c.wb.dirty)
+        && !c.workspace.tabs.iter().enumerate().any(|(i, tab)| {
+            host.tab_has_queued_edits(i) || matches!(tab, TabSlot::Parked(d)
+                if d.core.wb.dirty
+                    || d.core.tasks.open_rx.is_some()
+                    || crate::mandatory_update::needs_active_tab(&d.core.tasks, &d.state)
+                    || d.state.calc.parked_pivot.is_some()
+                    || d.state.collab.delegated_save_pending.is_some()
+                    || d.state.collab.pending_edit.is_some())
+        })
 }
 
 /// 读取并删除一次性更新重启会话清单，恢复全部标签页与活动标签状态。
@@ -628,20 +639,23 @@ pub(crate) fn cleanup_stale_macro_temp_files() {
     }
 }
 
-/// 启动后后台静默检查一次更新（绝不阻塞首帧、离线静默不报错）并轮询更新任务结果。
+/// 启动时及运行期间异步检查。离线或未签名的结果不会触发强制更新。
 pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
+    let auto_probe = !cfg!(test) && (!cfg!(debug_assertions) || !is_headless_probe_env());
     let need_spawn_force = {
         let (_, a) = host.io_mut();
         if !*a.update_done {
             let force_probe = debug_flags::is_set("SC_UPDATE_CHECK");
-            if force_probe || (!is_headless_probe_env() && !cfg!(test)) {
+            if force_probe || auto_probe {
                 *a.update_done = true;
                 std::thread::spawn(|| {
                     update::cleanup_old_exe();
                     sheetcore::xlsx::cleanup_stale_workbook_temp_dirs();
                     cleanup_stale_macro_temp_files();
                 });
+                a.update_ui.restore_required_update();
                 if force_probe
+                    || a.update_ui.required()
                     || !update::candidate_http_urls().is_empty()
                     || update::dir().is_some()
                 {
@@ -657,8 +671,29 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
             None
         }
     };
-    if let Some(force_probe) = need_spawn_force {
-        spawn_update_check(host, force_probe, Some(ctx.clone()));
+    let (c, a) = host.io_mut();
+    let ui = a.update_ui;
+    if let Some(attempt) = ui.check_peer_timeout(Instant::now())
+        && let Some(net) = update_peer(&c, ui.peer_doc_uid)
+    {
+        net.cancel_peer_update(attempt);
+    }
+    if ui.checking {
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+    let pending_source = ui.available.as_ref()
+        .is_some_and(|a| matches!(a.source, update::UpdateSource::PendingSource));
+    if (!ui.required() || pending_source) && !ui.checking {
+        if let Some(force_probe) = need_spawn_force {
+            spawn_update_check(host, force_probe, Some(ctx.clone()));
+        } else if let Some(next) = ui.next_check {
+            let delay = next.saturating_duration_since(Instant::now());
+            if delay.is_zero() && auto_probe {
+                spawn_update_check(host, false, Some(ctx.clone()));
+            } else {
+                ctx.request_repaint_after(delay);
+            }
+        }
     }
 
     let msgs = {
@@ -679,16 +714,18 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
         }
         if update_rx_disconnected {
             a.update_ui.rx = None;
-            if msgs.is_empty() && (a.update_ui.checking || a.update_ui.downloading) {
-                a.update_ui.checking = false;
-                a.update_ui.downloading = false;
-                a.update_ui.progress = None;
-                a.update_ui.error = Some("检查或下载更新意外中断，请重试".into());
+            if (a.update_ui.checking || a.update_ui.downloading)
+                && msgs.iter().all(|m| matches!(m, UpdateWorkerMsg::Progress { .. }))
+            {
+                msgs.push(UpdateWorkerMsg::Failed("检查或下载更新意外中断，请重试".into()));
             }
         }
         msgs
     };
 
+    if !msgs.is_empty() {
+        ctx.request_repaint();
+    }
     for msg in msgs {
         match msg {
             UpdateWorkerMsg::CheckDone { manual, result } => {
@@ -697,6 +734,17 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 {
                     let (c, a) = host.io_mut();
                     a.update_ui.checking = false;
+                    a.update_ui.rx = None;
+                    if a.update_ui.required() {
+                        if let Ok(Some(offer)) = result
+                            && a.update_ui.offer(offer, None)
+                        {
+                            *c.status = "已找到可用的新版，请点击「立即更新」。".into();
+                        } else if manual || pending_source {
+                            a.update_ui.error = Some("请连接公司内网后重试，或联系管理员获取新版安装包。".into());
+                        }
+                        continue;
+                    }
                     match result {
                         Ok(None) => {
                             if manual {
@@ -732,22 +780,9 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                                 }
                             }
                             _ => {
-                                let now_secs = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_secs())
-                                    .unwrap_or(0);
-                                let snoozed = a.prefs.update_snoozed_version == avail.manifest.version
-                                    && now_secs < a.prefs.update_snoozed_until;
-                                let dismissed = snoozed
-                                    || a.update_ui.dismissed_version.as_deref()
-                                        == Some(avail.manifest.version.as_str());
                                 let ver = avail.manifest.version.clone();
-                                *c.status = format!(
-                                    "发现新版本 v{ver}，可在「检查更新」中一键升级"
-                                );
-                                a.update_ui.available = Some(avail);
-                                if manual || !dismissed {
-                                    a.update_ui.dialog_open = true;
+                                if a.update_ui.offer(avail, None) {
+                                    *c.status = format!("发现新版本 v{ver}，请先更新再继续使用。");
                                     clear_old_update_notices = true;
                                 }
                             }
@@ -783,39 +818,27 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                     let (_, a) = host.io_mut();
                     a.update_ui.downloading = false;
                     a.update_ui.progress = None;
+                    a.update_ui.rx = None;
+                    a.update_ui.error = None;
+                    a.update_ui.available = None;
                     a.update_ui.installed_ready_version = Some(version.clone());
+                    a.update_ui.dialog_open = true;
                     *a.update_ready_restart = true;
                 }
                 host.clear_notice_tag("update_downloading");
                 host.clear_notice_tag("update_available");
-                if safe_to_restart_after_update(host) && !is_headless_probe_env() {
+                if !cfg!(test) && safe_to_restart_after_update(host) && !is_headless_probe_env() {
                     *host.io_mut().0.status = format!("v{version} 更新已完成，正在自动重启…");
                     trigger_restart_into_updated_exe(host, ctx);
-                } else {
-                    host.set_notice(NoticeBanner {
-                        level: NoticeLevel::Info,
-                        title: format!("新版本 v{version} 已就地安装完成"),
-                        detail: "检测到多个标签页、未保存改动或协作会话，不会强制打断。准备好后点击立即重启生效（自动恢复所有标签页）。".into(),
-                        actions: vec![
-                            ("立即重启生效".into(), NoticeAction::RestartForUpdate),
-                            ("查看更新".into(), NoticeAction::CheckUpdate),
-                        ],
-                        tag: Some("update_ready"),
-                        target_doc_uid: None,
-                    });
-                    if !is_headless_probe_env() {
-                        host.io_mut().1.update_ui.dialog_open = true;
-                    }
                 }
             }
             UpdateWorkerMsg::Failed(err) => {
                 {
                     let (c, a) = host.io_mut();
-                    a.update_ui.downloading = false;
-                    a.update_ui.progress = None;
+                    a.update_ui.rx = None;
+                    a.update_ui.checking = false;
                     *c.status = format!("更新失败：{err}");
-                    a.update_ui.error = Some(err);
-                    a.update_ui.dialog_open = true;
+                    a.update_ui.fail_download(err);
                 }
                 host.clear_notice_tag("update_downloading");
                 host.clear_notice_tag("update_failed");

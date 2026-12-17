@@ -3832,73 +3832,47 @@ impl SheetApp {
                     peer_name,
                     manifest,
                 } => {
-                    if !self.app.update_ui.downloading
-                        && self.app.update_ui.installed_ready_version.is_none()
-                    {
-                        let should_adopt = self
-                            .app.update_ui
-                            .available
-                            .as_ref()
-                            .is_none_or(|cur| update::is_newer(&manifest.version, &cur.manifest.version));
-                        if should_adopt {
-                            let resolved_name = if !peer_name.is_empty() {
-                                peer_name
-                            } else {
-                                self.doc.collab.peers_list
-                                    .iter()
-                                    .find(|(s, _, _)| *s == peer_site)
-                                    .map(|(_, n, _)| n.clone())
-                                    .unwrap_or_else(|| format!("成员#{peer_site}"))
-                            };
-                            let dismissed = self.app.update_ui.dismissed_version.as_deref()
-                                == Some(manifest.version.as_str());
-                            self.status = format!(
-                                "协作成员「{resolved_name}」正在使用新版本 v{}，可一键同步升级",
-                                manifest.version
-                            );
-                            self.app.update_ui.available = Some(update::AvailableUpdate {
-                                manifest,
-                                source: update::UpdateSource::CollabPeer {
-                                    peer_site,
-                                    peer_name: resolved_name,
-                                },
-                            });
-                            if !dismissed
-                                && !is_headless_probe_env()
-                                && !self.workspace.polling_parked_collab
-                            {
-                                self.app.update_ui.dialog_open = true;
-                            }
-                        }
+                    let peer_name = if peer_name.is_empty() {
+                        self.doc.collab.peers_list.iter()
+                            .find(|(s, _, _)| *s == peer_site)
+                            .map(|(_, n, _)| n.clone())
+                            .unwrap_or_else(|| format!("成员#{peer_site}"))
+                    } else {
+                        peer_name
+                    };
+                    let offer = update::AvailableUpdate {
+                        manifest,
+                        source: update::UpdateSource::CollabPeer { peer_site, peer_name },
+                    };
+                    if self.app.update_ui.offer(offer, Some(self.doc_uid)) {
+                        self.status = "协作成员提供了新版，请更新后再继续使用。".into();
                     }
                 }
-                net::NetEvent::PeerUpdateProgress { received, total } => {
-                    self.app.update_ui.progress = Some((received, total));
+                net::NetEvent::PeerUpdateProgress { attempt, received, total } => {
+                    if self.app.update_ui.receiving_from(self.doc_uid, attempt) {
+                        self.app.update_ui.peer_transfer = Some((attempt, std::time::Instant::now()));
+                        self.app.update_ui.progress = Some((received, total));
+                    }
                 }
-                net::NetEvent::PeerUpdateReady {
-                    version,
-                    verified_exe,
-                } => {
+                net::NetEvent::PeerUpdateReady { attempt, version, verified_exe } => {
+                    if !self.app.update_ui.begin_peer_install(self.doc_uid, attempt, &version) {
+                        let _ = std::fs::remove_file(verified_exe);
+                        continue;
+                    }
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.app.update_ui.rx = Some(rx);
                     std::thread::spawn(move || {
-                        match update::install_in_place(&verified_exe) {
-                            Ok(_) => {
-                                let _ = tx.send(UpdateWorkerMsg::InstalledInPlace { version });
-                            }
-                            Err(e) => {
-                                let _ = tx.send(UpdateWorkerMsg::Failed(e));
-                            }
-                        }
+                        let result = match update::install_in_place(&verified_exe) {
+                            Ok(_) => UpdateWorkerMsg::InstalledInPlace { version },
+                            Err(e) => UpdateWorkerMsg::Failed(e),
+                        };
+                        let _ = tx.send(result);
                     });
                 }
-                net::NetEvent::PeerUpdateFailed(err) => {
-                    self.app.update_ui.downloading = false;
-                    self.app.update_ui.progress = None;
-                    self.status = format!("协作同步更新失败：{err}");
-                    self.app.update_ui.error = Some(err);
-                    if !self.workspace.polling_parked_collab {
-                        self.app.update_ui.dialog_open = true;
+                net::NetEvent::PeerUpdateFailed(attempt, err) => {
+                    if self.app.update_ui.receiving_from(self.doc_uid, attempt) {
+                        self.status = format!("协作同步更新失败：{err}");
+                        self.app.update_ui.fail_download(err);
                     }
                 }
                 net::NetEvent::Error(msg) => self.status = msg,

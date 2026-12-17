@@ -9,7 +9,6 @@ use crate::recovery;
 use crate::theme;
 use crate::ui_kit;
 use crate::update;
-use crate::{NoticeAction, NoticeBanner, NoticeLevel};
 
 use super::{DocIoHost, open, save, tabs};
 
@@ -1091,51 +1090,70 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
 /// 软件更新弹窗。
 pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     let can_restart = tabs::can_manual_restart_after_update(host);
-    let (dialog_open, downloading, ready_version, available, progress, error) = {
-        let (_, a) = host.io_mut();
-        (
-            a.update_ui.dialog_open,
-            a.update_ui.downloading,
-            a.update_ui.installed_ready_version.clone(),
-            a.update_ui.available.clone(),
-            a.update_ui.progress,
-            a.update_ui.error.clone(),
-        )
-    };
-    if !dialog_open {
+    let (c, a) = host.io_mut();
+    let state = &*a.update_ui;
+    if !state.required() {
         return;
     }
-    let mut open_win = true;
+    let downloading = state.downloading;
+    let dirty = c.workspace.tabs.iter().position(|tab| match tab {
+        TabSlot::Active => c.workspace.has_open_workbook && c.wb.dirty,
+        TabSlot::Parked(d) => d.core.wb.dirty,
+    });
+    let mut save_copy = None;
     let mut do_install = false;
     let mut do_restart = false;
-    let mut do_dismiss = false;
-    let mut do_background = false;
-    let mut do_snooze: Option<String> = None;
-
+    let mut do_save = false;
+    let mut do_recheck = false;
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     ui_kit::window(ctx, tr("软件更新", "Software Update"), 456.0)
-        .open(&mut open_win)
-        .block_background(!downloading)
+        .dismissible(false)
         .resizable(false)
         .show(ctx, |ui| {
             let pal = theme::palette();
-            if let Some(ready_ver) = ready_version.as_deref() {
+            if let Some(idx) = dirty {
+                ui_kit::state_banner(
+                    ui, ui_kit::StateKind::Warn,
+                    tr("工作簿有未保存的更改", "Unsaved changes"),
+                    tr("重启前请保存所有工作簿。需要另存或确认的工作簿可逐个处理。",
+                       "Save all workbooks before restarting. Some may need individual confirmation."),
+                );
+                ui.add_space(6.0);
+                let wb = match &c.workspace.tabs[idx] {
+                    TabSlot::Active => &*c.wb,
+                    TabSlot::Parked(d) => &d.core.wb,
+                };
+                if let Some(name) = wb.path.as_ref().and_then(|p| p.file_name()) {
+                    ui.label(name.to_string_lossy());
+                }
+                ui.add_enabled_ui(!c.workspace.save_all_before_exit, |ui| {
+                    ui.horizontal(|ui| {
+                        do_save = ui_kit::secondary_button(ui, tr("保存更改", "Save changes")).clicked();
+                        if ui_kit::secondary_button(ui, tr("另存为副本", "Save a copy")).clicked() {
+                            save_copy = Some(idx);
+                        }
+                    });
+                });
+                ui.label(c.status.as_str());
+                ui.add_space(10.0);
+            }
+            if let Some(ready_ver) = state.installed_ready_version.as_deref() {
                 let ready_title = if en {
-                    format!("{} v{ready_ver} is ready to install", update::APP_NAME)
+                    format!("{} v{ready_ver} is installed", update::APP_NAME)
                 } else {
-                    format!("{} v{ready_ver} 已安装就绪", update::APP_NAME)
+                    format!("{} v{ready_ver} 已安装", update::APP_NAME)
                 };
                 ui_kit::state_banner(
                     ui,
                     ui_kit::StateKind::Info,
                     &ready_title,
                     tr(
-                        "完成编辑并保存所有工作簿后，即可点击「立即重启生效」（重启后自动恢复所有已打开的标签页）。",
-                        "Save all open workbooks, then click Restart Now to apply the update (open tabs will be restored).",
+                        "请重启后继续使用。保存和协作同步完成后，重启按钮将可用。",
+                        "Restart to continue. The button will be available after saving and syncing finish.",
                     ),
                 );
-                if let Some(err) = error.as_deref() {
+                if let Some(err) = state.error.as_deref() {
                     ui.add_space(8.0);
                     ui_kit::state_banner(
                         ui,
@@ -1145,11 +1163,8 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                     );
                 }
                 ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, tr("稍后手动重启", "Restart Later")).clicked() {
-                        do_dismiss = true;
-                    }
                     let restart_btn = ui.add_enabled_ui(can_restart, |ui| {
-                        ui_kit::primary_button(ui, tr("立即重启生效", "Restart Now"))
+                        ui_kit::compact_primary_button(ui, tr("立即重启生效", "Restart Now"))
                     });
                     restart_btn.response.on_disabled_hover_text(tr(
                         "请先保存所有已修改的工作簿后再重启应用",
@@ -1162,8 +1177,7 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 return;
             }
 
-            let Some(avail) = available.as_ref() else {
-                do_dismiss = true;
+            let Some(avail) = state.available.as_ref() else {
                 return;
             };
 
@@ -1183,9 +1197,9 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 )
             };
             let found_title = if en {
-                format!("Update Available: v{}", avail.manifest.version)
+                format!("Update required to continue · v{}", avail.manifest.version)
             } else {
-                format!("发现新版本 v{}", avail.manifest.version)
+                format!("需要更新到 v{} 才能继续使用", avail.manifest.version)
             };
             ui_kit::state_banner(ui, ui_kit::StateKind::Info, &found_title, &detail);
 
@@ -1224,7 +1238,7 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
 
             if downloading {
                 ui.add_space(10.0);
-                let (done, total) = progress.unwrap_or((0, avail.manifest.size.max(1)));
+                let (done, total) = state.progress.unwrap_or((0, avail.manifest.size.max(1)));
                 let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
                 let mb_done = done as f64 / (1024.0 * 1024.0);
                 let mb_total = total as f64 / (1024.0 * 1024.0);
@@ -1246,7 +1260,7 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 ui_kit::progress_bar(ui, frac, &prog_txt);
             }
 
-            if let Some(err) = error.as_deref() {
+            if let Some(err) = state.error.as_deref() {
                 ui.add_space(8.0);
                 ui_kit::state_banner(
                     ui,
@@ -1256,105 +1270,48 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 );
             }
 
-            if !downloading {
-                let (ok, snooze) = ui_kit::footer_ok_cancel(
-                    ui,
-                    tr("立即更新", "Update Now"),
-                    avail.can_auto_install(),
-                    tr("稍后提醒", "Remind Later"),
-                );
-                if ok {
-                    do_install = true;
-                }
-                if snooze {
-                    do_snooze = Some(avail.manifest.version.clone());
-                    do_dismiss = true;
-                }
-            } else {
-                ui_kit::footer_split(
-                    ui,
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(tr(
-                                    "可转入后台下载，继续编辑当前表格",
-                                    "Continue editing while downloading in the background",
-                                ))
-                                .size(11.0)
-                                .color(pal.text_weak),
-                            )
-                            .truncate(),
-                        );
-                    },
-                    |ui| {
-                        if ui_kit::secondary_button(ui, tr("转入后台下载", "Background"))
-                            .clicked()
-                        {
-                            do_background = true;
-                        }
-                    },
-                );
+            if state.checking && (state.error.is_some() || !avail.can_auto_install()) {
+                ui.label(tr("正在检查更新源…", "Checking sources…"));
+            } else if !avail.can_auto_install() {
+                ui_kit::footer(ui, |ui| {
+                    do_recheck = ui_kit::compact_primary_button(ui, tr("重新检查更新源", "Check sources")).clicked();
+                });
+            } else if !downloading {
+                ui_kit::footer(ui, |ui| {
+                    if state.error.is_some()
+                        && ui_kit::secondary_button(ui, tr("重新检查更新源", "Check sources")).clicked()
+                    {
+                        do_recheck = true;
+                    }
+                    // No implicit Enter shortcut. A keystroke meant for a cell must not install software.
+                    let label = if state.error.is_some() {
+                        tr("重试更新", "Retry update")
+                    } else {
+                        tr("立即更新", "Update now")
+                    };
+                    if ui_kit::compact_primary_button(ui, label).clicked() {
+                        do_install = true;
+                    }
+                });
             }
         });
 
-    if let Some(ver) = do_snooze {
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        {
-            let (_, a) = host.io_mut();
-            a.update_ui.dismissed_version = Some(ver.clone());
-            a.prefs.update_snoozed_version = ver;
-            a.prefs.update_snoozed_until = now_secs + 24 * 3600;
-            a.prefs.save();
+    if let Some(idx) = save_copy {
+        let uid = tabs::tab_uid(host, idx);
+        if idx != host.io_ref().0.workspace.active_tab {
+            tabs::switch_tab(host, idx);
         }
-        host.clear_notice_tag("update_available");
-    }
-
-    if do_install {
-        host.clear_notice_tag("update_available");
-        host.clear_notice_tag("update_check_result");
+        if uid == Some(host.io_ref().0.doc_uid) {
+            save::save(host, true);
+        }
+    } else if do_save {
+        save::save_all_open_tabs(host);
+    } else if do_install {
         tabs::start_update_install(host, ctx);
     } else if do_restart {
-        host.clear_notice_tag("update_ready");
-        host.io_mut().1.update_ui.dialog_open = false;
         tabs::restart_for_update_now(host, ctx);
-    } else if do_background || (downloading && (do_dismiss || !open_win)) {
-        let ver_hint = {
-            let (c, a) = host.io_mut();
-            a.update_ui.dialog_open = false;
-            let ver_hint = a
-                .update_ui
-                .available
-                .as_ref()
-                .map(|av| format!(" v{}", av.manifest.version))
-                .unwrap_or_default();
-            *c.status = if en {
-                format!("Downloading update{ver_hint} in background…")
-            } else {
-                format!("正在后台下载更新{ver_hint}…")
-            };
-            ver_hint
-        };
-        host.set_notice(NoticeBanner {
-            level: NoticeLevel::Info,
-            title: if en {
-                format!("Downloading update{ver_hint} in background…")
-            } else {
-                format!("正在后台下载更新{ver_hint}…")
-            },
-            detail: tr(
-                "下载并校验完成后将提醒应用更新，期间可正常编辑和保存当前表格。",
-                "You will be notified once verified. You can keep editing and saving normally.",
-            )
-            .into(),
-            actions: vec![(tr("查看进度", "View Progress").into(), NoticeAction::CheckUpdate)],
-            tag: Some("update_downloading"),
-            target_doc_uid: None,
-        });
-    } else if do_dismiss || !open_win {
-        host.io_mut().1.update_ui.dialog_open = false;
+    } else if do_recheck {
+        tabs::spawn_update_check(host, true, Some(ctx.clone()));
     }
 }
 
