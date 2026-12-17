@@ -268,7 +268,7 @@ const FUNC_SPEC_TABLE: &[(&str, u16, u8)] = &[
     ("ZTEST", 324, 0),
 ];
 
-fn func_spec(name: &str) -> Option<(u16, u8)> {
+pub(crate) fn func_spec(name: &str) -> Option<(u16, u8)> {
     FUNC_SPEC_TABLE
         .binary_search_by(|(n, _, _)| (*n).cmp(name))
         .ok()

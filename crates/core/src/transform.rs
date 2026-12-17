@@ -47,6 +47,8 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
         // ---- CoordFree: identity, view settings & non-coordinate flags ----
         name,
         identity,
+        biff8_origin,
+        biff8_imports,
         audit_sheet_idx,
         source_part,
         source_needs_dom_repair,
@@ -146,6 +148,8 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
     // CoordFree
     assert_field_policy(name, FieldCoordPolicy::CoordFree);
     assert_field_policy(identity, FieldCoordPolicy::CoordFree);
+    assert_field_policy(biff8_origin, FieldCoordPolicy::CoordFree);
+    assert_field_policy(biff8_imports, FieldCoordPolicy::CoordFree);
     assert_field_policy(audit_sheet_idx, FieldCoordPolicy::CoordFree);
     assert_field_policy(source_part, FieldCoordPolicy::CoordFree);
     assert_field_policy(source_needs_dom_repair, FieldCoordPolicy::CoordFree);

@@ -827,6 +827,18 @@ fn biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again(
     check_reports(&saved, 65.0);
     assert_eq!(saved.sheet(1).threads[&key], thread);
     assert_eq!(saved.sheet(0).notes, original_notes);
+
+    // Mixed workbook: a BIFF8 report plus a CELLAN-only calculation.
+    let model = &mut reopened.wb.pivots[0];
+    model.options.calc_items = vec![("差额".into(), "=东-西".into())];
+    let id = model.id;
+    assert!(reopened.recompute_pivot_by_id_checked(id, "添加计算项", true));
+    save_original(&mut reopened);
+    assert_eq!(reopened.doc.load.notice.as_ref().and_then(|n| n.tag), Some("biff8_report_compat"));
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    check_reports(&saved, 65.0);
+    assert_eq!(saved.pivots[0].options.calc_items[0].0,"差额");
+    assert_eq!(saved.sheet(1).threads[&key], thread);
 }
 
 #[test]

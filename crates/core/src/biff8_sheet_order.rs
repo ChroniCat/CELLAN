@@ -4,34 +4,99 @@
 
 use super::*;
 
+#[path = "biff8_sheet_order/directory.rs"]
+mod directory;
+
 pub(super) struct SheetOrder {
     // Physical serialization order -> requested tab order.
     pub slots: Vec<usize>,
     pub original: usize,
+    // Source BoundSheet ordinal -> requested tab, or None after deletion.
+    source: Vec<Option<usize>>,
+    renamed: HashMap<usize, (String, String)>,
 }
 
 impl SheetOrder {
+    pub fn changed(wb: &Workbook, layout: &WorkbookLayout) -> bool {
+        let bound = wb.sheets.iter().any(|s| s.biff8_origin.is_some());
+        wb.sheets.len() != layout.sheet_by_name.len()
+            || wb.sheets.iter().enumerate().any(|(i, s)| {
+                (bound && s.biff8_origin.is_none())
+                    || s.biff8_origin.is_some_and(|(_, old)| old != i)
+            })
+            || !layout
+                .bof_sheet_names
+                .iter()
+                .eq(wb.sheets.iter().map(|s| &s.name))
+    }
+
     pub fn plan(wb: &Workbook, base: &Workbook) -> Result<Self> {
-        let mut slots = Vec::new();
+        let mut source = vec![None; base.sheets.len()];
         let mut added = Vec::new();
         let mut seen = HashSet::new();
-        let mut old = base.sheets.iter().peekable();
+        let mut renamed = HashMap::new();
+        let mut identities = HashSet::new();
+        let bound = wb.sheets.iter().any(|s| s.biff8_origin.is_some());
+        let mut legacy = base.sheets.iter().enumerate().peekable();
         for (i, sheet) in wb.sheets.iter().enumerate() {
             ensure!(seen.insert(sheet.name.to_lowercase()), "工作表重名");
-            if old.peek().is_some_and(|s| s.name == sheet.name) {
-                old.next();
-                slots.push(i);
+            ensure!(identities.insert(sheet.identity), "工作表身份重复");
+            let old = if bound {
+                if let Some((digest, slot)) = sheet.biff8_origin {
+                    ensure!(
+                        Some(digest) == wb.biff8_source,
+                        "工作表来源版本不匹配，请重新打开 .xls"
+                    );
+                    Some(slot)
+                } else {
+                    None
+                }
+            } else {
+                // Synthetic/older snapshots without origin tickets keep the former
+                // append-only contract. Never infer a rename, move or deletion.
+                legacy
+                    .next_if(|(_, s)| s.name == sheet.name)
+                    .map(|(n, _)| n)
+            };
+            if let Some(old) = old {
+                let slot = source.get_mut(old).context("原工作表序号无效")?;
+                ensure!(slot.replace(i).is_none(), "原工作表身份重复");
+                if base.sheets[old].name != sheet.name {
+                    renamed.insert(old, (base.sheets[old].name.clone(), sheet.name.clone()));
+                }
             } else {
                 added.push(i);
             }
         }
         ensure!(
-            old.next().is_none(),
-            "此 .xls 暂不支持同时删除、改名或移动原工作表，请另存为 .xlsx"
+            bound || legacy.next().is_none(),
+            "无法核验原工作表身份，请重新打开 .xls"
         );
+        ensure!(
+            wb.sheets.iter().any(|s| !s.is_hidden()),
+            "请至少保留一张可见工作表"
+        );
+        let mut slots: Vec<_> = source.iter().copied().flatten().collect();
         let original = slots.len();
+        ensure!(original > 0, "无法同时移除全部原工作表");
+        if base.has_vba || wb.has_vba {
+            ensure!(
+                base.sheets.len() == wb.sheets.len()
+                    && source
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &target)| target == Some(i)
+                            && base.sheets[i].name == wb.sheets[i].name),
+                "带有 VBA 的 .xls 不能安全变更工作表目录"
+            );
+        }
         slots.extend(added);
-        Ok(Self { slots, original })
+        Ok(Self {
+            slots,
+            original,
+            source,
+            renamed,
+        })
     }
 
     pub fn physical_copy(&self, wb: &Workbook) -> Result<Workbook> {
@@ -61,6 +126,35 @@ impl SheetOrder {
                 .get(p.target_sheet)
                 .context("透视表目标工作表不存在")?;
         }
+        // The row journal uses ordinals. Check the independent named log
+        // before translating them: an insert/move may have followed the shift.
+        if !copy.biff8_row_ops.is_empty() {
+            ensure!(
+                wb.biff8_row_ops
+                    .iter()
+                    .all(|op| op.is_valid_for_sheets(wb.sheets.len())),
+                "整行操作工作表序号无效"
+            );
+            let shifts = crate::model::biff8_row_ops_to_pivot_shifts(&wb.sheets, &wb.biff8_row_ops);
+            ensure!(
+                shifts
+                    .iter()
+                    .eq(wb.pivot_shifts.iter().filter(|s| s.1 == 0)),
+                "整行操作后的工作表位置发生变化，无法核验操作目标，请另存为 .xlsx"
+            );
+            copy.biff8_row_ops.retain_mut(|op| {
+                let (BiffRowOp::InsertRows { sheet_idx, .. }
+                | BiffRowOp::DeleteRows { sheet_idx, .. }) = op;
+                *sheet_idx = to_disk[*sheet_idx];
+                *sheet_idx < self.original
+            });
+        }
+        let new_names: HashSet<_> = copy.sheets[self.original..]
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        copy.pivot_shifts
+            .retain(|(name, ..)| !new_names.contains(name.as_str()));
         Ok(copy)
     }
 
@@ -70,6 +164,92 @@ impl SheetOrder {
             out[target] = slot;
         }
         out
+    }
+
+    pub fn sync_paper<F: Read + Seek + Write>(&self, cf: &mut cfb::CompoundFile<F>) -> Result<()> {
+        if !cf.is_stream("/ETExtData")
+            || (self.renamed.is_empty()
+                && self.source.len() == self.slots.len()
+                && self
+                    .source
+                    .iter()
+                    .copied()
+                    .eq((0..self.slots.len()).map(Some)))
+        {
+            return Ok(());
+        }
+        let mut stream = cf.open_stream("/ETExtData")?;
+        let data = crate::biff8_cfb::read_bounded_stream(
+            &mut stream,
+            crate::biff8_cfb::MAX_ETEXTDATA_BYTES,
+            "ETExtData",
+        )?;
+        let info = crate::biff8_cfb::validate_wps_etextdata(&data, None, Some(self.source.len()))?;
+        let mut out = Vec::new();
+        let mut p = 0;
+        let mut papers = vec![Vec::new(); self.slots.len()];
+        while p < data.len() {
+            let start = p;
+            let (tag, r) = record(&data, &mut p)?;
+            match tag {
+                0xff7 => {
+                    let i = usize::from(word(&data[r], 0)?);
+                    if let Some(target) = self.source[i] {
+                        papers[target] = data[start..p].to_vec();
+                    }
+                    if i + 1 == info.sheet_count {
+                        let default = papers[self.slots[0]].clone();
+                        for (n, paper) in papers.iter_mut().enumerate() {
+                            if paper.is_empty() {
+                                paper.clone_from(&default);
+                            }
+                            paper[4..6].copy_from_slice(&u16::try_from(n)?.to_le_bytes());
+                            out.extend_from_slice(paper);
+                        }
+                    }
+                }
+                0xff6 => {
+                    // WPS 12 places an opaque prefix before the sheet index.
+                    let b = &data[r];
+                    let i = usize::from(word(b, 2)?);
+                    if let Some(target) = self.source[i] {
+                        let mut entry = data[start..p].to_vec();
+                        entry[6..8].copy_from_slice(&u16::try_from(target)?.to_le_bytes());
+                        if let Some((old, new)) = self.renamed.get(&i) {
+                            let text = &b[7..b.len() - 6];
+                            let same = if b[6] == 1 {
+                                text.iter()
+                                    .copied()
+                                    .eq(old.encode_utf16().flat_map(u16::to_le_bytes))
+                            } else {
+                                text.iter().map(|&v| u16::from(v)).eq(old.encode_utf16())
+                            };
+                            if same {
+                                entry.truncate(8);
+                                entry.extend_from_slice(
+                                    &u16::try_from(new.encode_utf16().count())?.to_le_bytes(),
+                                );
+                                entry.push(1);
+                                entry.extend(new.encode_utf16().flat_map(u16::to_le_bytes));
+                                entry.extend_from_slice(&[0; 6]);
+                                let size = u16::try_from(entry.len() - 4)?;
+                                entry[2..4].copy_from_slice(&size.to_le_bytes());
+                            }
+                        }
+                        out.extend_from_slice(&entry);
+                    }
+                }
+                _ => out.extend_from_slice(&data[start..p]),
+            }
+        }
+        crate::biff8_cfb::validate_wps_etextdata(&out, None, Some(self.slots.len()))?;
+        if out == data {
+            return Ok(());
+        }
+        drop(stream);
+        // A removed or shortened tab name must not survive in an orphaned
+        // mini-sector. Use the same wipe-before-resize path as /Workbook.
+        replace_workbook_stream_in_cf(cf, "/ETExtData", &out)
     }
 
     pub fn remap(&self, data: &mut [u8]) -> Result<()> {
@@ -150,3 +330,7 @@ impl SheetOrder {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "biff8_sheet_order/tests.rs"]
+mod tests;

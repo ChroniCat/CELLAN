@@ -171,6 +171,22 @@ pub(in crate::xlsx) fn restore(
 ) -> Result<()> {
     if let Some(catalog) = read_catalog(path, raw, data)? {
         catalog.restore(wb, data)?;
+    } else {
+        let reports = match raw {
+            Some(bytes) => crate::biff8_pivot_read::read(
+                &mut cfb::CompoundFile::open(Cursor::new(bytes))?,
+                data,
+                wb,
+            )?,
+            None => crate::biff8_pivot_read::read(&mut cfb::open(path)?, data, wb)?,
+        };
+        if !reports.is_empty() {
+            let streams: std::sync::Arc<[u16]> = reports.iter().map(|r| r.stream).collect();
+            for s in &mut wb.sheets {
+                s.biff8_imports = Some(streams.clone());
+            }
+            wb.pivots = reports.into_iter().map(|r| r.model).collect();
+        }
     }
     Ok(())
 }
@@ -180,68 +196,150 @@ pub(super) fn needs_extension(
     layout: &WorkbookLayout,
     base: Option<&Workbook>,
 ) -> bool {
-    wb.sheets.len() > layout.sheet_by_name.len()
+    SheetOrder::changed(wb, layout)
+        || wb.sheets.iter().any(|s| s.biff8_imports.is_some())
         || !wb.pivots.is_empty()
         || wb.sheets.iter().any(|s| !s.threads.is_empty())
-        || (wb.biff8_row_ops.is_empty()
-            && base.is_some_and(|base| {
-                base.sheets.iter().zip(&wb.sheets).any(|(a, b)| {
-                    a.notes != b.notes
-                        && (a.notes.len() != b.notes.len()
-                            || b.notes
-                                .iter()
-                                .any(|(k, n)| a.notes.get(k).is_none_or(|o| o.author != n.author)))
-                })
-            }))
+        || base.is_some_and(|base| {
+            base.sheets
+                .iter()
+                .zip(&wb.sheets)
+                .enumerate()
+                .any(|(i, (a, b))| notes_need_object_writer(a, b, i, &wb.biff8_row_ops))
+        })
 }
 
-fn sync_paper<F: Read + Seek + Write>(
-    cf: &mut cfb::CompoundFile<F>,
-    order: &SheetOrder,
-) -> Result<()> {
-    if order.original == order.slots.len() || !cf.is_stream("/ETExtData") {
-        return Ok(());
+// An automatic anchor shift can set notes_dirty too. Keep the original
+// single-pass structural path for that case, including sheets without INDEX
+// records and references pinned to the last row of a BIFF8 sheet.
+fn notes_need_object_writer(
+    before: &Sheet,
+    after: &Sheet,
+    sheet: usize,
+    ops: &[BiffRowOp],
+) -> bool {
+    if before.notes == after.notes {
+        return false;
     }
-    let mut stream = cf.open_stream("/ETExtData")?;
-    let data = crate::biff8_cfb::read_bounded_stream(
-        &mut stream,
-        crate::biff8_cfb::MAX_ETEXTDATA_BYTES,
-        "ETExtData",
-    )?;
-    let info = crate::biff8_cfb::validate_wps_etextdata(&data, None, Some(order.original))?;
-    let mut out = Vec::new();
-    let mut p = 0;
-    let mut papers = vec![Vec::new(); order.slots.len()];
-    while p < data.len() {
-        let start = p;
-        let (tag, r) = record(&data, &mut p)?;
-        if tag == 0xff7 {
-            let i = usize::from(word(&data[r], 0)?);
-            papers[order.slots[i]] = data[start..p].to_vec();
-            if i + 1 == info.sheet_count {
-                let default = papers[order.slots[0]].clone();
-                for (n, paper) in papers.iter_mut().enumerate() {
-                    if paper.is_empty() {
-                        paper.clone_from(&default);
+    if before.notes.len() != after.notes.len() {
+        return true;
+    }
+    if ops.is_empty() {
+        return after
+            .notes
+            .iter()
+            .any(|(k, n)| before.notes.get(k).is_none_or(|o| o.author != n.author));
+    }
+    before.notes.iter().any(|(pos, old)| {
+        let mut row = pos.row;
+        for &op in ops {
+            match op {
+                BiffRowOp::InsertRows {
+                    sheet_idx,
+                    at,
+                    count,
+                } if sheet_idx == sheet && row >= at => {
+                    row = row.saturating_add(count);
+                }
+                BiffRowOp::DeleteRows {
+                    sheet_idx,
+                    at,
+                    count,
+                } if sheet_idx == sheet && row >= at => {
+                    if row - at < count {
+                        return true;
                     }
-                    paper[4..6].copy_from_slice(&u16::try_from(n)?.to_le_bytes());
-                    out.extend_from_slice(paper);
+                    row -= count;
+                }
+                _ => (),
+            }
+        }
+        after
+            .notes
+            .get(&CellRef::new(row, pos.col))
+            .is_none_or(|note| {
+                note.author != old.author
+                    || note.text != old.text
+                    || note.r != row
+                    || note.c != pos.col
+            })
+    })
+}
+
+/// Apply the same structural replay used by the grid writer, after removing
+/// managed SXVIEWs. The records for unmanaged pivot areas stay protected.
+/// Never infer an insertion from a changed cell count.
+fn shift_original_rows(
+    data: &[u8],
+    layout: &WorkbookLayout,
+    base: &Workbook,
+    live: &Workbook,
+    pin_bottom: bool,
+) -> Result<(Vec<u8>, Workbook)> {
+    let (mut expected, inserted, origins) = replay_row_ops(base, live, pin_bottom)?;
+    ensure!(
+        live.pivot_shifts == expected.pivot_shifts,
+        "整行操作和透视表移位记录不一致"
+    );
+    let links = reconcile_restored_links(base, &mut expected, live);
+    let mut edits = Vec::with_capacity(expected.sheets.len());
+    let mut any_formula = false;
+    let mut auto = !live.calc_manual;
+    for (si, sh) in expected.sheets.iter().enumerate() {
+        let idx = layout
+            .sheet_by_name
+            .get(&sh.name)
+            .context("整行操作缺少原表")?;
+        worksheet_records(data, layout.substreams[*idx].range.start, |id, r| {
+            if id == 0xd {
+                auto &= word(&data[r], 0)? == 1;
+            }
+            any_formula |= id == 6;
+            Ok(())
+        })?;
+        let mut synth = HashMap::new();
+        if !inserted[si].is_empty() {
+            for (pos, c) in sh.iter_views() {
+                if inserted[si].contains(&pos.row) {
+                    if let Some(expr) = c.formula() {
+                        any_formula = true;
+                        synth.insert(
+                            (pos.row, pos.col),
+                            StructuralCellEdit::Formula {
+                                formula: expr.to_owned(),
+                                cached: c.value().into_owned(),
+                            },
+                        );
+                    } else if !matches!(c.value().as_ref(), Value::Empty) {
+                        synth.insert(
+                            (pos.row, pos.col),
+                            StructuralCellEdit::Constant(c.value().into_owned()),
+                        );
+                    }
                 }
             }
-        } else if tag == 0xff6 {
-            let mut entry = data[start..p].to_vec();
-            let i = usize::from(word(&data[r], 0)?);
-            entry[4..6].copy_from_slice(&u16::try_from(order.slots[i])?.to_le_bytes());
-            out.extend_from_slice(&entry);
-        } else {
-            out.extend_from_slice(&data[start..p]);
         }
+        edits.push(synth);
     }
-    crate::biff8_cfb::validate_wps_etextdata(&out, None, Some(order.slots.len()))?;
-    stream.rewind()?;
-    stream.write_all(&out)?;
-    stream.flush()?;
-    Ok(())
+    if any_formula {
+        ensure!(auto, "手动计算工作簿不能保证缓存更新");
+        ensure!(layout.recalc_field.is_some(), "缺少可验证的自动重算记录");
+    }
+    let names = live
+        .sheets
+        .iter()
+        .map(|s| s.name.clone())
+        .collect::<Vec<_>>();
+    let new_data = crate::biff8_structural::apply_row_ops_to_stream_with_style_origins(
+        data,
+        &live.biff8_row_ops,
+        &names,
+        &edits,
+        &origins,
+        any_formula,
+        pin_bottom,
+    )?;
+    Ok((patch_restored_links(new_data, links)?, expected))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -264,16 +362,97 @@ pub(super) fn stage(
         Some(old_xfs),
         Some(layout.substreams.len()),
     )?;
-    ensure!(
-        wb.biff8_row_ops.is_empty(),
-        "同时增删整行和编辑透视表或批注时，请另存为 .xlsx"
-    );
+    let mut cf = cfb::CompoundFile::open(Cursor::new(match raw {
+        Some(b) => b,
+        None => std::fs::read(staged)?,
+    }))?;
+    let mut keep_external = false;
+    if catalog.is_none()
+        && let Some(ids) = wb.sheets.iter().find_map(|s| s.biff8_imports.as_deref())
+    {
+        // Re-identify each native record on the actual verified input bytes.
+        // Never use saved byte offsets, worksheet labels, or a live model to
+        // authorize the removal of a foreign stream.
+        let reports = crate::biff8_pivot_read::read(&mut cf, &data, &base)?;
+        ensure!(
+            reports.iter().map(|v| v.stream).eq(ids.iter().copied()),
+            "原文件中的透视表缓存已变化，不能安全重写"
+        );
+        let same_reports = wb.biff8_row_ops.is_empty()
+            && !SheetOrder::changed(wb, &layout)
+            && reports.len() == wb.pivots.len()
+            && reports.iter().zip(&wb.pivots).all(|(old, current)| {
+                let mut model =
+                    crate::pivot_sync::PortablePivotModel::from_model(&old.model, &base);
+                model.id = current.id;
+                model == crate::pivot_sync::PortablePivotModel::from_model(current, wb)
+            });
+        if same_reports {
+            // A failed second recognition cannot grant permission to overwrite
+            // cells in a foreign report. Source edits can stale a cached view,
+            // but direct writes to the view itself must still be refused.
+            let consistent =
+                crate::biff8_pivot_read::read(&mut cf, &data, wb)?.len() == reports.len();
+            if !consistent {
+                for r in &reports {
+                    let old = &base.sheets[r.model.target_sheet];
+                    let live = &wb.sheets[r.model.target_sheet];
+                    let (top, left, bottom, right) = r.model.rect;
+                    for row in top..=bottom {
+                        for col in left..=right {
+                            ensure!(
+                                old.get(row, col) == live.get(row, col),
+                                "原透视表区域内的单元格已被独立修改，请撤销后通过透视表刷新"
+                            );
+                        }
+                    }
+                }
+            }
+            keep_external = consistent && !wb.sheets.iter().any(|s| !s.threads.is_empty());
+        }
+        if !keep_external {
+            let mut edits = Vec::new();
+            for r in reports {
+                check_object_protection(&base, r.model.target_sheet)?;
+                edits.push((r.globals, Vec::new()));
+                edits.push((r.records, Vec::new()));
+                pivot_storage::retire_cache(&mut cf, r.stream)?;
+            }
+            data = crate::biff8_added_sheets::relocate(&data, &layout, edits)?;
+            layout = WorkbookLayout::parse(&data)?;
+        }
+    }
+    if let Some(previous) = &catalog {
+        for i in previous.affected_sheets() {
+            check_object_protection(&base, i)?;
+        }
+        data = previous.remove_views(data, &layout, &base)?;
+        layout = WorkbookLayout::parse(&data)?;
+    }
     let order = SheetOrder::plan(wb, &base)?;
+    let (mut data, mut layout, mut base) = order.prepare(data, layout, base, wb)?;
     let mut physical = order.physical_copy(wb)?;
     pivot_storage::project_notes(&mut physical)?;
     let mut original = physical.clone();
     original.sheets.truncate(order.original);
     original.pivots.clear();
+    let structural = !original.biff8_row_ops.is_empty();
+    if structural {
+        let shifted = shift_original_rows(&data, &layout, &base, &original, false);
+        (data, base) = match shifted {
+            Err(err)
+                if original
+                    .biff8_row_ops
+                    .iter()
+                    .any(|op| matches!(op, BiffRowOp::DeleteRows { .. })) =>
+            {
+                shift_original_rows(&data, &layout, &base, &original, true).map_err(|_| err)?
+            }
+            other => other?,
+        };
+        original.pivot_shifts.clear();
+        layout = WorkbookLayout::parse(&data)?;
+    }
     // Only properties handled independently below are separated from the
     // original-grid comparison. Never mask changes to permissions or names.
     check_original(&original, &base, &diag)?;
@@ -293,14 +472,7 @@ pub(super) fn stage(
             check_object_protection(&physical, i)?;
         }
     }
-    if let Some(previous) = &catalog {
-        for i in previous.affected_sheets() {
-            check_object_protection(&base, i)?;
-        }
-        data = previous.remove_views(data, &layout, &base)?;
-        layout = WorkbookLayout::parse(&data)?;
-    }
-    for p in &physical.pivots {
+    for p in physical.pivots.iter().filter(|_| !keep_external) {
         check_object_protection(&physical, p.target_sheet)?;
     }
     let styles = StyleEquiv::new(&base.styles, &original.styles);
@@ -333,11 +505,11 @@ pub(super) fn stage(
     order.remap(&mut data)?;
     drop(original);
     drop(base);
-    let mut cf = cfb::CompoundFile::open(Cursor::new(match raw {
-        Some(b) => b,
-        None => std::fs::read(staged)?,
-    }))?;
-    let (data, expected) = pivot_storage::store(&mut cf, data, wb, catalog.as_ref())?;
+    let (data, expected) = if keep_external {
+        (data, None)
+    } else {
+        pivot_storage::store(&mut cf, data, wb, catalog.as_ref())?
+    };
     let final_layout = WorkbookLayout::parse(&data)?;
     final_layout.ensure_relocatable()?;
     ensure!(
@@ -349,7 +521,7 @@ pub(super) fn stage(
     );
     replace_workbook_stream_in_cf(&mut cf, part, &data)?;
     sync_wps_etextdata_xfs_in_cf(&mut cf, &data, old_xfs, final_layout.xf_locked.len())?;
-    sync_paper(&mut cf, &order)?;
+    order.sync_paper(&mut cf)?;
     cf.flush()?;
     let bytes = cf.into_inner().into_inner();
     let mut verify = cfb::CompoundFile::open(Cursor::new(&bytes))?;
@@ -395,7 +567,7 @@ pub(super) fn stage(
         &logical_styles,
         true,
         64 * 1024 * 1024,
-        false,
+        structural,
         Some((&bytes, digest)),
         false,
     )

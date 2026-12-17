@@ -5,6 +5,7 @@ mod ods_formula;
 mod binary;
 #[path = "biff8_native.rs"]
 mod biff8;
+pub use crate::biff8_pivot_extra::biff8_grid_report_count;
 #[path = "biff8_reloc.rs"]
 pub(crate) mod biff8_reloc;
 #[path = "biff8_rowblock.rs"]
@@ -943,6 +944,9 @@ fn load_document_contents(
                 match biff8::check_source_bytes(raw_arc.as_deref().map(Vec::as_slice), &pf.wb_stream, path) {
                     Ok(()) => {
                         wb.biff8_source = Some(pf.digest);
+                        for (ordinal, sheet) in wb.sheets.iter_mut().enumerate() {
+                            sheet.biff8_origin = Some((pf.digest, ordinal));
+                        }
                         diag.push(
                             None,
                             "Workbook",
@@ -1026,6 +1030,9 @@ fn load_document_contents(
             match biff8::check_source(path) {
                 Ok(()) => {
                     wb.biff8_source = Some(digest);
+                    for (ordinal, sheet) in wb.sheets.iter_mut().enumerate() {
+                        sheet.biff8_origin = Some((digest, ordinal));
+                    }
                     diag.biff8_relocatable = cfb::open(path).ok().is_some_and(|mut cf| {
                         crate::biff8_cfb::check_relocatable_cfb(&mut cf, None, None).is_ok()
                     });
@@ -2314,6 +2321,7 @@ impl Biff8LayoutSnapshot {
 /// workbook's current state for that subsystem still matches what was actually committed to disk.
 #[derive(Clone, Debug, Default)]
 struct Biff8SheetDirtySnapshot {
+    name: String,
     styles: Option<crate::store::CellStyles>,
     styles_dirty: bool,
     row_styles: Option<crate::model::AxisStyles>,
@@ -2351,6 +2359,7 @@ struct Biff8SheetDirtySnapshot {
 impl Biff8SheetDirtySnapshot {
     fn capture(sh: &Sheet) -> Self {
         Self {
+            name: sh.name.clone(),
             styles: (sh.styles_dirty || !sh.style_edits.is_empty()).then(|| sh.styles.clone()),
             styles_dirty: sh.styles_dirty,
             row_styles: sh.row_styles_dirty.then(|| sh.row_styles.clone()),
@@ -2676,16 +2685,41 @@ impl SaveReceipt {
         let displaced_xlsb_baseline =
             std::mem::replace(&mut wb.xlsb_baseline, self.xlsb_baseline.clone());
         wb.biff8_source = self.biff8_source;
-        if self.biff8_source.is_some() {
-            let row_ops_prefix_matched = crate::model::rebase_biff8_row_ops(
-                &mut wb.biff8_row_ops,
-                &self.biff8_committed_row_ops,
-            );
-
-            let pivot_prefix_matched = crate::model::rebase_pivot_shifts(
-                &mut wb.pivot_shifts,
-                &self.biff8_committed_pivot_shifts,
-            );
+        if let Some(digest) = self.biff8_source {
+            // The acknowledged tab order belongs to the captured generation,
+            // even if the user moved or renamed sheets while saving.
+            let mut tabs_changed = self.biff8_committed_sheet_dirty.len() != wb.sheets.len();
+            for (ordinal, (id, snapshot)) in self.biff8_committed_sheet_dirty.iter().enumerate() {
+                if let Some((current, sh)) = wb.sheets.iter_mut().enumerate().find(|(_, sh)| sh.identity == *id) {
+                    sh.biff8_origin = Some((digest, ordinal));
+                    if self.biff8_committed_pivots.is_empty() { sh.biff8_imports = None; }
+                    tabs_changed |= ordinal != current || sh.name != snapshot.name;
+                } else {
+                    tabs_changed = true;
+                }
+            }
+            // The live journals follow tab moves and renames. Match the
+            // captured generation by identity before draining its prefix.
+            let mut rows = self.biff8_committed_row_ops.clone();
+            let mut shifts = self.biff8_committed_pivot_shifts.clone();
+            if tabs_changed {
+                rows.retain_mut(|op| {
+                    let i = op.sheet_index_mut();
+                    let Some((id, _)) = self.biff8_committed_sheet_dirty.get(*i) else { return true; };
+                    let Some(current) = wb.sheets.iter().position(|sh| sh.identity == *id) else { return false; };
+                    *i = current;
+                    true
+                });
+                shifts.retain_mut(|(name, ..)| {
+                    let Some((id, _)) = self.biff8_committed_sheet_dirty.iter()
+                        .find(|(_, snap)| snap.name == *name) else { return true; };
+                    let Some(sh) = wb.sheets.iter().find(|sh| sh.identity == *id) else { return false; };
+                    name.clone_from(&sh.name);
+                    true
+                });
+            }
+            let row_ops_prefix_matched = crate::model::rebase_biff8_row_ops(&mut wb.biff8_row_ops, &rows);
+            let pivot_prefix_matched = crate::model::rebase_pivot_shifts(&mut wb.pivot_shifts, &shifts);
 
             if row_ops_prefix_matched
                 && pivot_prefix_matched
@@ -2693,7 +2727,7 @@ impl SaveReceipt {
                 && wb.pivot_shifts.is_empty()
             {
                 let mut any_post_snapshot_dirty = wb.protection_dirty
-                    || wb.sheets.len() != self.biff8_committed_sheet_dirty.len()
+                    || tabs_changed
                     || !wb.pivots.iter()
                         .map(|p| crate::pivot_sync::PortablePivotModel::from_model(p, wb))
                         .eq(self.biff8_committed_pivots.iter().cloned());

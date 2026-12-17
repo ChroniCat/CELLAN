@@ -3454,6 +3454,11 @@ pub(crate) fn cache_baseline(digest: [u8; 32], wb: &Workbook, diag: &LoadDiag, c
     snap.chart_edits.clear();
     snap.pivot_calc_fields.clear();
     snap.pivots_removed_parts.clear();
+    // The incremental baseline models the on-disk grid, before adopting
+    // validated SXVIEWs. The object writer separately verifies their ranges.
+    if snap.sheets.iter().any(|s| s.biff8_imports.is_some()) {
+        snap.pivots.clear();
+    }
     snap.protection_dirty = false;
     snap.links_removed = false;
     snap.names_dirty = false;

@@ -58,6 +58,7 @@ pub(crate) fn receive_host_save_with_receipts(
     biff8_receipt: Option<sheetcore::sync::Biff8SaveReceipt>,
     ooxml_charts: Option<sheetcore::sync::OoxmlChartSaveReceipt>,
 ) {
+    let mut confirmed_digest = None;
     // Phase A: Keep shared-file BIFF8 peers aligned with the host's updated on-disk `.xls`
     // digest and rebase committed `biff8_row_ops` even when concurrent post-save edits keep
     // `wb.dirty == true` or `wm_ok == false`.
@@ -92,6 +93,7 @@ pub(crate) fn receive_host_save_with_receipts(
                     }
                     c.doc.collab.shift_intro.last_known_pivots_digest = Some(new_pd);
                 }
+                if c.wb.dirty { confirmed_digest = Some(biff8.new_source); }
                 c.wb.biff8_source = Some(biff8.new_source);
                 c.doc.collab.wb_base_hash = hex::encode(biff8.new_source);
                 c.tasks.autosave_paused_for_format = None;
@@ -104,6 +106,10 @@ pub(crate) fn receive_host_save_with_receipts(
     }
     if host.io_ref().0.doc.collab.outbox.batch_ack_satisfied(acked_op_ts) {
         receive_host_save_with_watermark(host, clock, watermark_seq);
+        if let Some(digest) = confirmed_digest {
+            // The watermark handler clears dirty only for a covered snapshot.
+            host.io_mut().0.wb.confirm_biff8_saved_tabs(digest);
+        }
     }
     // Phase B: After host receipt coverage has been checked and dirty flags cleared,
     // stamp persisted OOXML chart `(part, drawing)` and purge `deleted_charts` on guests
@@ -1144,6 +1150,26 @@ fn poll_csv_export(
     tasks.csv_export = None;
 }
 
+fn biff8_report_notice(wb: &Workbook, uid: u64) -> Option<NoticeBanner> {
+    if wb.biff8_source.is_none() || wb.dirty { return None; }
+    let count = sheetcore::xlsx::biff8_grid_report_count(wb);
+    let detail = if count > 0 {
+        format!("其中 {count} 张透视表在 Excel 和 WPS 中只显示计算结果。请使用 CELLAN 编辑和刷新，在其他软件中重新保存可能丢失这些透视表的设置。")
+    } else if wb.pivots.iter().any(|m| !m.options.slicers.is_empty()
+        || !m.options.slicer_filters.is_empty()
+        || m.options.row_ext.iter().chain(&m.options.col_ext).any(|e|
+            e.label_filter.is_some() || e.date_filter.is_some() || e.value_filter.is_some())) {
+        "Excel 和 WPS 可读取当前筛选结果。切片器和动态条件请在 CELLAN 中使用，其他软件重新保存时可能移除这些设置。".into()
+    } else {
+        return None;
+    };
+    Some(NoticeBanner {
+        level: NoticeLevel::Warn,
+        title: "已保存 .xls，部分透视表功能需要 CELLAN".into(),
+        detail, actions: Vec::new(), tag: Some("biff8_report_compat"), target_doc_uid: Some(uid),
+    })
+}
+
 /// Poll each save against the workbook that owns its channel, even off-screen.
 pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     host.poll_history_warnings();
@@ -1284,6 +1310,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             c.doc.audit.audit_state.verification.as_ref(),
                             *c.doc_uid,
                         );
+                    }
+                    if !xls_dropped_audit && !quiet && let Some(notice) = biff8_report_notice(c.wb, *c.doc_uid) {
+                        notices_to_set.push(notice);
                     }
                     if !quiet {
                         *c.status = if let Some(note) = audit_note {
@@ -1458,6 +1487,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                 doc.state.audit.audit_state.verification.as_ref(),
                                 doc.core.doc_uid,
                             );
+                            if doc.state.load.notice.is_none() {
+                                doc.state.load.notice = biff8_report_notice(&doc.core.wb, doc.core.doc_uid);
+                            }
                         }
                     }
                     Err(error) => {

@@ -85,6 +85,7 @@ try {
         '--test', 'biff8_cfb_wps_compat',
         '--test', 'biff8_cf12_structural',
         '--test', 'biff8_incremental_patch',
+        '--test', 'biff8_advanced',
         '--test', 'm41_integrity',
         '--test', 'm4_cross_invariants',
         '--test', 'm5_input_semantics',
@@ -100,6 +101,19 @@ try {
         "biff8_pivot::tests::empty_wizard_preserves_placeholder_and_cache_identity",
         "biff8_pivot::tests::large_axis_switches_index_width_and_fills_continue_records",
         "biff8_pivot::tests::grouped_dates_keep_source_indices_and_calendar_rules",
+        "biff8_pivot::tests::page_fields_keep_selection_and_report_bounds",
+        "biff8_pivot::tests::manual_order_collapse_and_show_as_reference_view_slots",
+        "biff8_pivot::tests::numeric_groups_keep_raw_items_and_reject_excessive_intervals",
+        "biff8_pivot::tests::compact_layout_and_filters_preserve_native_member_visibility",
+        "biff8_pivot_read::tests::recovers_cached_report_without_cellan_stream",
+        "biff8_pivot_read::tests::classic_header_alignment_is_idempotent_and_preserves_the_report_footprint",
+        "biff8_pivot_read::tests::ambiguous_native_reports_stay_opaque",
+        "xlsx::biff8::sheet_order::tests::rename_move_and_delete_preserve_formulas_notes_and_rebind_on_receipt",
+        "xlsx::biff8::sheet_order::tests::wps_rename_and_move_keep_native_pivot_and_chart_records",
+        "xlsx::biff8::sheet_order::tests::local_names_and_wps_tab_metadata_follow_the_bound_sheet",
+        "xlsx::biff8::sheet_order::tests::reject_unverified_identity_ambiguous_row_replay_and_referenced_deletion",
+        "xlsx::biff8::sheet_order::tests::structural_undo_keeps_receipt_generation_for_primary_and_extra_sheet",
+        "xlsx::biff8::sheet_order::tests::changing_sheet_span_invalidates_3d_cache_and_rejects_manual_calculation",
         "biff8_note_add::tests::stale_cluster_counter_cannot_reuse_a_live_note_shape",
         "biff8_note_add::tests::removing_first_note_keeps_chart_and_first_shape_in_the_drawing_record",
         "biff8_note_add::tests::new_note_drawings_cross_clusters_and_survive_delete_then_add",
@@ -520,6 +534,15 @@ try {
         "cf12_and_condfmt12_with_continue_records_relocate_cleanly",
         "cf12_fail_closed_guards_reject_malformed_overflow_and_continue_frt",
         "features_xls_cf12_colorscale_insert_and_delete_rows_end_to_end")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "biff8_advanced") @(
+        "native_calculated_measures_survive_source_insert_rename_move_and_delete_rows",
+        "native_page_filter_and_slicer_retain_selected_items",
+        "checked_grid_keeps_non_native_calculations_and_rejects_changed_cells",
+        "external_cached_pivot_preserves_original_stream_until_edited_then_removes_cleanly",
+        "save_receipt_follows_tab_identity_across_inflight_rename_and_reorder",
+        "catalog_cannot_expand_page_rows_or_remove_a_partial_view",
+        "row_replay_allows_new_note_without_managed_reports"
+    )
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "biff8_incremental_patch") @(
         "biff8_wps_foreign_cache_survives_report_insert_refresh_and_removal",
         "biff8_native_fresh_reports_and_comments_survive_second_save",

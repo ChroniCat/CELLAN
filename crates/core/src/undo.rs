@@ -9123,6 +9123,8 @@ fn restore_structure(
     }
     target.audit_sheet_idx = current.audit_sheet_idx;
     target.source_part = current.source_part.clone();
+    target.biff8_origin = current.biff8_origin;
+    target.biff8_imports.clone_from(&current.biff8_imports);
     target.source_needs_dom_repair = current.source_needs_dom_repair;
     target.saved_cells.clone_from(&current.saved_cells);
     target.source_cells.clone_from(&current.source_cells);
@@ -9384,6 +9386,8 @@ fn restore_structure(
         restored.identity = live_extra.identity;
         restored.audit_sheet_idx = live_extra.audit_sheet_idx;
         restored.source_part = live_extra.source_part.clone();
+        restored.biff8_origin = live_extra.biff8_origin;
+        restored.biff8_imports.clone_from(&live_extra.biff8_imports);
         restored.source_needs_dom_repair = live_extra.source_needs_dom_repair;
         restored.saved_cells.clone_from(&live_extra.saved_cells);
         restored.source_cells.clone_from(&live_extra.source_cells);

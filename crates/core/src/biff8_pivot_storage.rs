@@ -3,12 +3,14 @@
 //! a versioned stream. Never apply stale metadata to a changed Workbook stream.
 use super::*;
 use crate::biff8_pivot::{self, EncodedPivot};
+use crate::biff8_pivot_extra as extra;
 use crate::notes::ThreadedComment;
 use crate::pivot_sync::PortablePivotModel;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const STREAM: &str = "/CELLAN.BIFF8";
 const MAGIC: &[u8] = b"CELLAN-BIFF8-1\n";
+const MAGIC_GRID: &[u8] = b"CELLAN-BIFF8-2\n";
 const MAX_CATALOG: usize = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -25,6 +27,8 @@ struct View {
 pub(super) struct Catalog {
     workbook: [u8; 32],
     views: Vec<View>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    grids: Vec<(usize, PortablePivotModel)>,
     // Whether the in-memory sheet also owns a traditional fallback.
     threads: Vec<(usize, ThreadedComment, bool)>,
 }
@@ -86,10 +90,9 @@ fn valid_model(p: &PortablePivotModel, wb: &Workbook) -> bool {
             p.anchor.0.checked_add(row).is_some_and(|r| r <= p.rect.2)
                 && p.anchor.1.checked_add(col).is_some_and(|c| c <= p.rect.3)
         })
-        && p.spec.filters.is_empty()
-        && p.options.slicers.is_empty()
-        && p.options.calc_fields.is_empty()
-        && p.options.calc_items.is_empty()
+        && p.slicer_display_sheets.iter().flatten().all(|n| wb.sheets.iter().any(|s| s.name == *n))
+        && p.options.slicer_filters.keys().all(|col| (c1..=c2).contains(col))
+        && p.options.slicers.iter().all(|s| (c1..=c2).contains(&s.col))
         && r1 < r2
         && r2 <= 65535
         && c1 <= c2
@@ -115,6 +118,7 @@ impl Catalog {
         self.views
             .iter()
             .map(|v| v.model.target_sheet)
+            .chain(self.grids.iter().map(|(_, p)| p.target_sheet))
             .chain(self.threads.iter().map(|t| t.0))
     }
 
@@ -129,13 +133,16 @@ impl Catalog {
             crate::biff8_cfb::read_bounded_stream(cf.open_stream(STREAM)?, MAX_CATALOG, "CELLAN")?;
         let payload = bytes
             .strip_prefix(MAGIC)
+            .or_else(|| bytes.strip_prefix(MAGIC_GRID))
             .context("无法识别此文件的 CELLAN 扩展版本")?;
         let (checksum, payload) = payload.split_at_checked(32).context(".xls 扩展被截断")?;
         ensure!(sha(payload) == checksum, ".xls 透视表或对话扩展校验不通过");
         let catalog: Self =
             serde_json::from_slice(payload).context("无法解析 .xls 透视表和批注信息")?;
         ensure!(
-            catalog.workbook == sha(data) && catalog.views.len() <= 1024,
+            catalog.workbook == sha(data)
+                && catalog.views.len() + catalog.grids.len() <= 1024
+                && (bytes.starts_with(MAGIC_GRID) == !catalog.grids.is_empty()),
             "原文件的透视表或批注扩展与工作簿不一致"
         );
         let mut streams = HashSet::new();
@@ -181,7 +188,46 @@ impl Catalog {
                 "批注摘要与对话不一致"
             );
         }
-        wb.pivots = self.views.iter().map(|v| v.model.to_model(wb)).collect();
+        let mut models = Vec::with_capacity(self.views.len() + self.grids.len());
+        for view in &self.views {
+            extra::check_work(&view.model, wb, 65536 * 256)?;
+            let mut model = view.model.to_model(wb);
+            // A larger source might now yield new merges outside the
+            // saved report. Only the original merges belong to this view.
+            model
+                .last_meta
+                .label_merges
+                .clone_from(&view.model.label_merges);
+            crate::biff8_pivot_read::align_imported_header(&mut model, wb);
+            models.push(model);
+        }
+        if !self.grids.is_empty() {
+            let layout = WorkbookLayout::parse(data)?;
+            let mut last = None;
+            for (slot, p) in &self.grids {
+                ensure!(
+                    *slot <= models.len()
+                        && last.is_none_or(|i| i < *slot)
+                        && valid_model(p, wb)
+                        && ids.insert(p.id),
+                    "透视表扩展位置或标识无效"
+                );
+                let sh = &wb.sheets[p.target_sheet];
+                let sub = &layout.substreams
+                    [*layout.sheet_by_name.get(&sh.name).context("找不到工作表")?];
+                ensure!(
+                    worksheet_pivot_rects(data, sub.range.start)?
+                        .into_iter()
+                        .all(|r| !extra::intersects(r, p.rect))
+                        && models.iter().all(|m| m.target_sheet != p.target_sheet
+                            || !extra::intersects(m.rect, p.rect)),
+                    "透视表输出区域重叠"
+                );
+                models.insert(*slot, extra::verified(p, wb)?);
+                last = Some(*slot);
+            }
+        }
+        wb.pivots = models;
         for (i, thread, keep) in &self.threads {
             let key = CellRef::new(thread.r, thread.c);
             let sh = &mut wb.sheets[*i];
@@ -212,12 +258,18 @@ impl Catalog {
     // Only native source, target and cache records establish ownership.
     fn view_edits(&self, data: &[u8], layout: &WorkbookLayout, wb: &Workbook) -> Result<Vec<Edit>> {
         let mut globals = Vec::new();
+        let mut seen_streams = HashSet::new();
         let mut pos = 0;
         while pos < layout.globals_end {
             let start = pos;
             let (id, b) = record(&data, &mut pos)?;
             if id == 0xd5 {
-                globals.push((start, word(&data[b], 0)?));
+                let stream = word(&data[b], 0)?;
+                ensure!(
+                    seen_streams.insert(stream),
+                    "透视表共享或重复声明了同一缓存流"
+                );
+                globals.push((start, stream));
             }
         }
         let first = globals
@@ -268,20 +320,17 @@ impl Catalog {
                     .context("透视表记录越界")?;
                 ensure!(
                     view.model.target_sheet == si
-                        && view.model.rect == view_rect(&data[b])?
+                        && view.model.rect
+                            == biff8_pivot::report_rect(
+                                view_rect(&data[b])?,
+                                &view.model.spec,
+                                &view.model.options
+                            )?
                         && found.insert(cache)
                         && sha(&data[start..end]) == view.records,
                     "原有透视表已被更改，无法安全写回"
                 );
-                let mut p = start;
-                while p < end {
-                    let (kind, _) = record(&data, &mut p)?;
-                    ensure!(
-                        matches!(kind,0xb0..=0xb2|0xb4..=0xb6|0x100|0xc5|0xf1|0x3c|0x802|0x810),
-                        "透视表区间含未知记录"
-                    );
-                }
-                ensure!(p == end, "透视表记录截断");
+                check_view_block(data, start, end, &view.model)?;
                 edits.push((start..end, Vec::new()));
                 Ok(())
             })?;
@@ -289,6 +338,89 @@ impl Catalog {
         ensure!(found.len() == self.views.len(), "原透视表记录缺失");
         Ok(edits)
     }
+}
+
+// Derive the ownership boundary from the BIFF records, not just from
+// editable JSON. In particular, page fields extend above the native body.
+fn check_view_block(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    model: &PortablePivotModel,
+) -> Result<()> {
+    let mut pos = start;
+    let (tag, head) = record(data, &mut pos)?;
+    let count = model.spec.filters.len();
+    ensure!(
+        tag == 0xb0 && word(&data[head], 28)? as usize == count,
+        "页筛选数量与原生透视表不符"
+    );
+    let mut pages = false;
+    let mut finished = false;
+    let mut caption = false;
+    let mut extras = false;
+    while pos < end {
+        let (kind, r) = record(data, &mut pos)?;
+        let body = &data[r];
+        match kind {
+            0xb1 | 0xb2 | 0xb4 | 0xb5 | 0x100 | 0xc5 | 0x3c if !finished => (),
+            0xb6 if !finished && !pages && count > 0 => {
+                ensure!(body.len() == count * 6, "页筛选记录长度异常");
+                for (filter, item) in model.spec.filters.iter().zip(body.chunks_exact(6)) {
+                    ensure!(
+                        model.spec.source.1.checked_add(u32::from(word(item, 0)?))
+                            == Some(filter.col),
+                        "页筛选字段已变化"
+                    );
+                }
+                pages = true;
+            }
+            0xf1 if !finished => {
+                if count > 0 {
+                    let (rows, cols) = biff8_pivot::page_size(&model.spec, &model.options)?;
+                    let flags = word(body, 14)?;
+                    ensure!(
+                        pages
+                            && word(body, 10)? as u32 == rows
+                            && word(body, 12)? as u32 == cols
+                            && (flags & 1 != 0) == model.options.page_over_then_down
+                            && u32::from((flags >> 1) & 255) == model.options.page_wrap,
+                        "页筛选范围与原生记录不符"
+                    );
+                }
+                finished = true;
+            }
+            0x802 if finished && !caption && !extras => {
+                ensure!(record(data, &mut pos)?.0 == 0x810, "透视表标题记录不完整");
+                caption = true;
+            }
+            0x864 if finished && !extras => {
+                ensure!(
+                    word(body, 0)? == 0x864 && word(body, 4)? == 0,
+                    "透视表布局记录异常"
+                );
+                loop {
+                    ensure!(pos < end, "透视表布局记录截断");
+                    let (kind, r) = record(data, &mut pos)?;
+                    let block = &data[r];
+                    ensure!(
+                        kind == 0x864 && word(block, 0)? == 0x864,
+                        "透视表布局记录不连续"
+                    );
+                    if word(block, 4)? == 0xff00 {
+                        break;
+                    }
+                }
+                extras = true;
+            }
+            _ => bail!("透视表区间含未知或重复记录"),
+        }
+    }
+    ensure!(
+        pos == end && finished && matches!(word(data, end)?, 0xb0 | 0x23e),
+        "透视表记录边界不完整"
+    );
+    Ok(())
 }
 
 fn view_rect(body: &[u8]) -> Result<(u32, u32, u32, u32)> {
@@ -339,6 +471,7 @@ fn add_views<F: Read + Seek>(
     let anchor = anchor.context("缺少工作表目录")?;
     let mut edits = Vec::new();
     let mut positions = HashMap::new();
+    let mut foreign_views = HashMap::new();
     for (p, m) in encoded.iter().zip(&wb.pivots) {
         ensure!(
             p.sheet == m.target_sheet
@@ -349,7 +482,9 @@ fn add_views<F: Read + Seek>(
         let mut pos = 0;
         let (tag, body) = record(&p.records, &mut pos)?;
         ensure!(
-            tag == 0xb0 && view_rect(&p.records[body])? == m.rect,
+            tag == 0xb0
+                && biff8_pivot::report_rect(view_rect(&p.records[body])?, &m.spec, &m.options)?
+                    == m.rect,
             "透视表范围变化，请刷新后再保存"
         );
         let source = wb
@@ -367,6 +502,15 @@ fn add_views<F: Read + Seek>(
             .get(&sh.name)
             .context("缺少透视表工作表目录")?;
         let sub = &layout.substreams[target];
+        if let std::collections::hash_map::Entry::Vacant(slot) = foreign_views.entry(target) {
+            slot.insert(worksheet_pivot_rects(&data, sub.range.start)?);
+        }
+        ensure!(
+            foreign_views[&target]
+                .iter()
+                .all(|&r| !extra::intersects(r, m.rect)),
+            "目标区域与原工作簿的透视表重叠"
+        );
         // Historical CELLAN sheets wrote zero for verLowestBiff. Excel's
         // file validation requires BIFF8 for worksheets containing SXVIEW.
         if !positions.contains_key(&target)
@@ -410,6 +554,13 @@ fn retire<F: Read + Write + Seek>(cf: &mut cfb::CompoundFile<F>, path: &str) -> 
     Ok(())
 }
 
+pub(super) fn retire_cache<F: Read + Write + Seek>(
+    cf: &mut cfb::CompoundFile<F>,
+    id: u16,
+) -> Result<()> {
+    retire(cf, &cache_path(id))
+}
+
 pub(super) fn store<F: Read + Write + Seek>(
     cf: &mut cfb::CompoundFile<F>,
     data: Vec<u8>,
@@ -435,21 +586,52 @@ pub(super) fn store<F: Read + Write + Seek>(
                 .all(|p| valid_model(p, wb) && ids.insert(p.id)),
         "透视表范围或对象不支持 .xls 原包写回，请另存为 .xlsx"
     );
-    let (data, encoded) = add_views(cf, data, wb, old)?;
+    let mut names = HashSet::new();
+    ensure!(
+        models.iter().all(|m| names.insert(m.name.to_lowercase())),
+        "透视表名称重复"
+    );
+    for (index, p) in models.iter().enumerate() {
+        ensure!(
+            models[..index]
+                .iter()
+                .all(|prev| p.target_sheet != prev.target_sheet
+                    || !extra::intersects(p.rect, prev.rect)),
+            "透视表区域重叠"
+        );
+    }
+    let mut grids = Vec::new();
+    let mut native = Vec::new();
+    let mut filtered = None;
+    for (i, model) in models.into_iter().enumerate() {
+        if extra::needs_grid(&wb.pivots[i]) {
+            extra::verified(&model, wb)?;
+            grids.push((i, model));
+        } else {
+            extra::check_work(&model, wb, 65536 * 256)?;
+            native.push(model);
+        }
+    }
+    if !grids.is_empty() {
+        let mut copy = wb.clone();
+        copy.pivots.retain(|p| !extra::needs_grid(p));
+        filtered = Some(copy);
+    }
+    let (data, encoded) = add_views(cf, data, filtered.as_ref().unwrap_or(wb), old)?;
     if let Some(old) = old {
         for v in &old.views {
             retire(cf, &cache_path(v.stream))?;
         }
         retire(cf, STREAM)?;
     }
-    if encoded.is_empty() && threads.is_empty() {
+    if encoded.is_empty() && threads.is_empty() && grids.is_empty() {
         return Ok((data, None));
     }
     let mut views = Vec::new();
     if !encoded.is_empty() {
         cf.create_storage_all("/_SX_DB_CUR")?;
     }
-    for (model, p) in models.into_iter().zip(encoded) {
+    for (model, p) in native.into_iter().zip(encoded) {
         let mut stream = cf.create_new_stream(cache_path(p.stream_id))?;
         stream.write_all(&p.cache)?;
         stream.flush()?;
@@ -465,9 +647,15 @@ pub(super) fn store<F: Read + Write + Seek>(
     let catalog = Catalog {
         workbook: sha(&data),
         views,
+        grids,
         threads,
     };
-    let mut serialized = MAGIC.to_vec();
+    let mut serialized = if catalog.grids.is_empty() {
+        MAGIC
+    } else {
+        MAGIC_GRID
+    }
+    .to_vec();
     let body = serde_json::to_vec(&catalog)?;
     serialized.extend_from_slice(&sha(&body));
     serialized.extend_from_slice(&body);
@@ -475,6 +663,10 @@ pub(super) fn store<F: Read + Write + Seek>(
         serialized.len() <= MAX_CATALOG,
         "透视表和批注信息超出安全上限，请另存为 .xlsx"
     );
+    if !catalog.grids.is_empty() {
+        // Check ownership against the final native reports too.
+        catalog.restore(&mut wb.clone(), &data)?;
+    }
     let mut stream = cf.create_new_stream(STREAM)?;
     stream.write_all(&serialized)?;
     stream.flush()?;

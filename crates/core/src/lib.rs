@@ -121,6 +121,8 @@ pub(crate) mod biff8_cfb;
 pub(crate) mod biff8_added_sheets;
 pub(crate) mod biff8_note_add;
 pub(crate) mod biff8_pivot;
+pub(crate) mod biff8_pivot_read;
+pub(crate) mod biff8_pivot_extra;
 pub(crate) mod biff8_structural;
 pub mod office_compat;
 pub mod document_sign;

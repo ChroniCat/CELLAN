@@ -4,12 +4,15 @@
 use crate::model::{Sheet, Value, Workbook};
 use crate::pivot::{Agg, GroupBy};
 use crate::pivot_engine::{
-    self, AxisFieldExt, FieldSortMode, PivotGridMeta, PivotRowKind, PivotTableModel, SubtotalMode,
-    SubtotalPos, TopNKind, TopNMode, ValuesAxis,
+    self, AxisFieldExt, FieldSortMode, PivotGridMeta, PivotRowKind, PivotTableModel,
+    PivotTableOptions, ReportLayout, SubtotalMode, SubtotalPos, TopNKind, TopNMode, ValuesAxis,
 };
-use crate::pivot_multi::ShowAs;
+use crate::pivot_multi::{PivotSpec2, ShowAs};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{HashMap, HashSet};
+
+#[path = "biff8_pivot_calc.rs"]
+mod calc;
 
 pub(crate) struct EncodedPivot {
     pub(crate) sheet: usize,
@@ -88,13 +91,105 @@ struct Field<'a> {
     ext: Option<&'a AxisFieldExt>,
     parent: Option<u16>,
     calendar: Option<(usize, u16)>,
-    subtotal: bool,
+    numeric_group: Option<&'a GroupBy>,
+    hidden_indices: HashSet<u16>,
+    subtotal: u16,
+    outline: bool,
+    subtotal_at_top: bool,
+    closed_keys: HashSet<&'a str>,
+    folded: HashSet<u16>,
+    // SXDBB addresses cache items. SXLI and SXDI use the view's ordering.
+    view_slots: Vec<u16>,
     // Only axes need a dictionary. Numeric measures and unused columns
     // are streamed directly, including when there are >32,500 distinct values.
     members: HashMap<String, u16>,
     indices: Vec<u16>,
     flags: u16,
     flags_at: usize,
+}
+
+// Unlike calendar groups, numeric ranges share a field with their source.
+// SXDBB indexes the original numbers, while SXVI indexes the range labels.
+fn numeric_group(field: &mut Field, group: &GroupBy) -> Result<Vec<u8>> {
+    ensure!(
+        field.parent.is_none(),
+        ".xls 不支持同一字段同时按日期和数字分组"
+    );
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for key in field.members.keys() {
+        let n = crate::pivot::member_number(key).context(".xls 数值分组要求源列均为数字")?;
+        lo = lo.min(n);
+        hi = hi.max(n);
+    }
+    let (start, end, step, auto_start, auto_end) = match *group {
+        GroupBy::Bucket(step) => ((lo / step).floor() * step, hi, step, false, true),
+        GroupBy::BoundedBucket {
+            start,
+            end,
+            step,
+            auto_start,
+            auto_end,
+        } => (
+            if auto_start {
+                start + ((lo - start) / step).floor() * step
+            } else {
+                start
+            },
+            if auto_end { hi } else { end },
+            step,
+            auto_start,
+            auto_end,
+        ),
+        _ => bail!(".xls 透视表数值分组错误"),
+    };
+    ensure!(
+        start.is_finite()
+            && end.is_finite()
+            && step.is_finite()
+            && step > 0.
+            && start <= end
+            && (!auto_start || start == lo),
+        ".xls 透视表数值区间边界无效或与首项不一致"
+    );
+    let intervals = (end - start) / step;
+    let count = if auto_end {
+        intervals.floor() + 1.
+    } else {
+        intervals.ceil()
+    };
+    ensure!(
+        (1.0..=32498.0).contains(&count),
+        ".xls 透视表数值区间数量超限"
+    );
+    let upper = if auto_end { start + count * step } else { end };
+    ensure!(upper.is_finite() && upper > start, ".xls 数值分组上限无效");
+    let mut out = Vec::new();
+    field.flags |= 0x10;
+    field.members.clear();
+    let mut add = |label: String| -> Result<()> {
+        let i = field.members.len() as u16;
+        let mut text = Vec::new();
+        name(&mut text, &label)?;
+        rec(&mut out, 0xcd, &text);
+        ensure!(
+            field.members.insert(label, i).is_none(),
+            ".xls 数值区间重叠"
+        );
+        Ok(())
+    };
+    add(format!("<{start}"))?;
+    for i in 0..count as usize {
+        let a = start + i as f64 * step;
+        add(format!("{a}~{}", a + step))?;
+    }
+    add(format!(">{upper}"))?;
+    let flags = u16::from(auto_start) | (u16::from(auto_end) << 1);
+    words(&mut out, &[0xd8, 2, flags]); // SxRng, iByType = numeric
+    for bound in [start, upper, step] {
+        rec(&mut out, 0xc9, &bound.to_le_bytes());
+    }
+    Ok(out)
 }
 
 // A calendar group is a derived cache field. The base field keeps every
@@ -158,7 +253,7 @@ fn calendar_field(
     Ok(())
 }
 
-fn member_slot(field: &Field, key: &str) -> Result<u16> {
+fn cache_slot(field: &Field, key: &str) -> Result<u16> {
     // CELLAN keys for a month or quarter under a year include the year.
     // Excel stores separate slots for the two levels of the hierarchy.
     if let Some((_, unit @ (5 | 6))) = field.calendar
@@ -173,6 +268,11 @@ fn member_slot(field: &Field, key: &str) -> Result<u16> {
         .get(key)
         .copied()
         .context(".xls 透视表数据源已变更，请先刷新透视表")
+}
+
+fn member_slot(field: &Field, key: &str) -> Result<u16> {
+    let i = cache_slot(field, key)?;
+    Ok(field.view_slots.get(i as usize).copied().unwrap_or(i))
 }
 
 fn encode_item(out: &mut Vec<u8>, value: &Value, date: bool, flags: &mut u16) -> Result<()> {
@@ -249,7 +349,7 @@ fn build_cache(
             0,
             (c1 - c0 + 1) as u16,
             n,
-            if model.spec.values.is_empty() {
+            if model.spec.values.is_empty() && model.options.calc_fields.is_empty() {
                 0
             } else {
                 meta.matched_row_count.min(count as usize) as u16
@@ -273,7 +373,7 @@ fn build_cache(
             ".xls 透视表源数据的第 {} 列缺少字段名",
             col + 1
         );
-        if field.axis & 3 != 0 || field.parent.is_some() {
+        if field.axis & 7 != 0 || field.parent.is_some() {
             indexed.push(i);
             field.flags |= 1;
             for row in r0 + 1..=r1 {
@@ -308,6 +408,11 @@ fn build_cache(
         } else {
             direct.push(i);
         }
+        let raw_count = field.members.len() as u16;
+        let grouping = field
+            .numeric_group
+            .map(|g| numeric_group(field, g))
+            .transpose()?;
         let members = field.members.len() as u16;
         let mut data = Vec::new();
         if field.parent.is_some() {
@@ -320,21 +425,25 @@ fn build_cache(
                 field.parent.unwrap_or(0xffff),
                 0xffff,
                 members,
+                if grouping.is_some() { members } else { 0 },
                 0,
-                0,
-                members,
+                raw_count,
             ],
         );
         name(&mut data, &names[i])?;
         field.flags_at = out.len() + 4;
         rec(&mut out, 0xc7, &data); // SXFDB
         rec(&mut out, 0x1bb, &[0, 0]); // SXFDBType
+        if let Some(group) = grouping {
+            out.extend_from_slice(&group);
+        }
         out.append(&mut items);
     }
     for field in derived {
         let (base, unit) = field.calendar.context(".xls 透视表分组字段缺失")?;
         calendar_field(&mut out, field, &fields[base], base, unit, &names[base])?;
     }
+    calc::append_fields(&mut out, model, source, n, count)?;
 
     if save {
         let mut row_ids = Vec::with_capacity(2 * indexed.len());
@@ -373,35 +482,92 @@ fn build_cache(
     Ok(out)
 }
 
-fn data_field(out: &mut Vec<u8>, model: &PivotTableModel, source: &Sheet) -> Result<()> {
-    for (v, caption) in model.spec.values.iter().zip(model.value_captions(source)) {
-        let agg = match v.agg {
-            Agg::Sum => 0,
-            Agg::Count => 1,
-            Agg::Avg => 2,
-            Agg::Max => 3,
-            Agg::Min => 4,
-            Agg::Product => 5,
-            Agg::CountNums => 6,
-            Agg::StdDev => 7,
-            Agg::StdDevP => 8,
-            Agg::Var => 9,
-            Agg::VarP => 10,
-            _ => bail!(".xls 透视表不支持「{}」汇总", v.agg.label()),
-        };
+fn aggregate(agg: Agg) -> Result<u16> {
+    Ok(match agg {
+        Agg::Sum => 0,
+        Agg::Count => 1,
+        Agg::Avg => 2,
+        Agg::Max => 3,
+        Agg::Min => 4,
+        Agg::Product => 5,
+        Agg::CountNums => 6,
+        Agg::StdDev => 7,
+        Agg::StdDevP => 8,
+        Agg::Var => 9,
+        Agg::VarP => 10,
+        _ => bail!(".xls 透视表不支持「{}」汇总", agg.label()),
+    })
+}
+
+fn data_field(
+    out: &mut Vec<u8>,
+    model: &PivotTableModel,
+    source: &Sheet,
+    fields: &[Field],
+) -> Result<()> {
+    let spec = &model.spec;
+    for (v, caption) in spec.values.iter().zip(model.value_captions(source)) {
+        let agg = aggregate(v.agg)?;
         let show = match v.show_as {
             ShowAs::Normal => 0,
+            ShowAs::DifferencePrev => 1,
+            ShowAs::PercentOfItem => 2,
+            ShowAs::PercentDifferencePrev => 3,
+            ShowAs::RunningTotal => 4,
             ShowAs::PercentOfRow => 5,
             ShowAs::PercentOfColumn => 6,
             ShowAs::PercentOfTotal => 7,
             ShowAs::Index => 8,
             _ => bail!(".xls 透视表暂不支持此值显示方式"),
         };
+        let (base, item) = if (1..=4).contains(&show) {
+            use crate::pivot_multi::{NEXT_ITEM, PREVIOUS_ITEM};
+            let default = if show == 4 {
+                spec.rows.last().or_else(|| spec.cols.last())
+            } else {
+                spec.cols.last().or_else(|| spec.rows.last())
+            };
+            let col = v
+                .base
+                .as_ref()
+                .map(|b| b.0)
+                .or_else(|| default.map(|d| d.col))
+                .context(".xls 透视表值显示方式需要基准行列字段")?;
+            let mut matches = fields.iter().enumerate().filter(|(i, f)| {
+                f.axis & 3 != 0 && f.calendar.map_or(*i, |x| x.0) as u32 + spec.source.1 == col
+            });
+            let (base, field) = matches
+                .next()
+                .context(".xls 透视表值显示基准不在行列轴上")?;
+            ensure!(
+                matches.next().is_none(),
+                ".xls 透视表同一列分组后无法确定显示基准"
+            );
+            let item = if show == 4 {
+                0
+            } else {
+                match v.base.as_ref().map_or(PREVIOUS_ITEM, |b| b.1.as_str()) {
+                    PREVIOUS_ITEM => 0x7ffb,
+                    NEXT_ITEM => 0x7ffc,
+                    s => member_slot(field, s)?,
+                }
+            };
+            (base as u16, item)
+        } else {
+            (0, 0)
+        };
         let mut data = Vec::new();
         let fmt = if v.show_as.percent_format() { 10 } else { 0 };
         words(
             &mut data,
-            &[(v.col - model.spec.source.1) as u16, agg, show, 0, 0, fmt],
+            &[
+                (v.col - model.spec.source.1) as u16,
+                agg,
+                show,
+                base,
+                item,
+                fmt,
+            ],
         );
         name(&mut data, &caption)?;
         rec(out, 0xc5, &data); // SXDI
@@ -411,11 +577,14 @@ fn data_field(out: &mut Vec<u8>, model: &PivotTableModel, source: &Sheet) -> Res
 
 const DATA_FIELD: u16 = 0xfffe;
 
-fn view_field(out: &mut Vec<u8>, field: &Field, n_values: usize) -> Result<()> {
-    let subtotal = u16::from(field.subtotal);
+fn view_field(out: &mut Vec<u8>, field: &mut Field, n_values: usize) -> Result<()> {
+    let subtotal = field.subtotal.count_ones() as u16;
     let n = field.members.len() as u16;
     let mut data = Vec::new();
-    words(&mut data, &[field.axis, subtotal, subtotal, n + subtotal]);
+    words(
+        &mut data,
+        &[field.axis, subtotal, field.subtotal, n + subtotal],
+    );
     if let Some(caption) = field.ext.and_then(|e| e.custom_caption.as_deref()) {
         name(&mut data, caption)?;
     } else {
@@ -427,16 +596,40 @@ fn view_field(out: &mut Vec<u8>, field: &Field, n_values: usize) -> Result<()> {
         .into_iter()
         .flat_map(|e| e.hidden_items.iter().map(String::as_str))
         .collect();
-    // SXLI references slots in the view. Keep SXVI slots in cache order, even
-    // for hidden items, so that a filter cannot renumber subsequent items.
+    // Hidden items still own a view slot. Sort the slots independently of
+    // the source dictionary so manual order survives refresh and drill-down.
     let mut keys = vec![""; n as usize];
     for (key, &index) in &field.members {
         keys[index as usize] = key;
     }
+    if let Some(ext) = field.ext.filter(|e| e.sort == FieldSortMode::Manual) {
+        let mut rank = HashMap::new();
+        for (i, key) in ext.manual_order.iter().enumerate() {
+            rank.entry(key.as_str()).or_insert(i);
+        }
+        keys.sort_by_key(|key| rank.get(key).copied().unwrap_or(usize::MAX));
+        field.view_slots.resize(keys.len(), 0);
+    }
+    let mut visible = 0;
     for (i, key) in keys.into_iter().enumerate() {
-        let hide = !hidden.is_empty() && crate::pivot::member_is_selected(key, &hidden);
+        let source_index = field.members[key];
+        if !field.view_slots.is_empty() {
+            field.view_slots[source_index as usize] = i as u16;
+        }
+        let hide = field.hidden_indices.contains(&source_index)
+            || crate::pivot::member_is_selected(key, &hidden);
+        if !hide {
+            visible += 1;
+        }
+        let folded = crate::pivot::member_is_selected(key, &field.closed_keys);
+        if folded {
+            field.folded.insert(i as u16);
+        }
         data.clear();
-        words(&mut data, &[0, u16::from(hide), i as u16]);
+        words(
+            &mut data,
+            &[0, u16::from(hide) | (u16::from(folded) << 1), source_index],
+        );
         if let Some(caption) = field.ext.and_then(|e| e.item_captions.get(key)) {
             name(&mut data, caption)?;
         } else {
@@ -444,8 +637,11 @@ fn view_field(out: &mut Vec<u8>, field: &Field, n_values: usize) -> Result<()> {
         }
         rec(out, 0xb2, &data); // SXVI
     }
-    if field.subtotal {
-        words(out, &[0xb2, 8, 1, 0, 0xffff, 0xffff]);
+    ensure!(n == 0 || visible > 0, ".xls 透视表字段不能隐藏所有项目");
+    for bit in 0..12 {
+        if field.subtotal & (1 << bit) != 0 {
+            words(out, &[0xb2, 8, bit + 1, 0, 0xffff, 0xffff]);
+        }
     }
     let mut flags = 0x141e;
     let mut count = 10;
@@ -454,11 +650,11 @@ fn view_field(out: &mut Vec<u8>, field: &Field, n_values: usize) -> Result<()> {
     if let Some(ext) = field.ext {
         flags |= u16::from(ext.show_all_items);
         match ext.sort {
-            FieldSortMode::Source => {}
+            FieldSortMode::Source | FieldSortMode::Manual => {}
             // SxRng items are already chronological. Excel would otherwise
             // compare localized captions as text (e.g. 12月 before 2月).
-            FieldSortMode::PinyinAsc if field.calendar.is_some() => {}
-            FieldSortMode::Manual => bail!(".xls 透视表暂不支持手工排序"),
+            FieldSortMode::PinyinAsc
+                if field.calendar.is_some() || field.numeric_group.is_some() => {}
             mode => {
                 flags |= 0x0200;
                 if matches!(
@@ -473,13 +669,10 @@ fn view_field(out: &mut Vec<u8>, field: &Field, n_values: usize) -> Result<()> {
                 }
             }
         }
-        if let Some(filter) = &ext.top_n {
+        if let Some(filter) = ext.top_n.as_ref().filter(|f| native_top_n(f)) {
             ensure!(
-                filter.mode == TopNMode::Items
-                    && filter.threshold.fract() == 0.0
-                    && (1.0..=255.0).contains(&filter.threshold)
-                    && filter.value_idx < n_values,
-                ".xls 透视表仅支持按值筛选前或后 1 到 255 项"
+                filter.value_idx < n_values,
+                ".xls 透视表前后项筛选值字段不存在"
             );
             flags |= 0x0800;
             if filter.kind != TopNKind::Top {
@@ -495,7 +688,10 @@ fn view_field(out: &mut Vec<u8>, field: &Field, n_values: usize) -> Result<()> {
             0x100,
             20,
             flags,
-            (count << 8) | 0x80,
+            (count << 8)
+                | (u16::from(field.subtotal_at_top || !field.outline) << 7)
+                | (u16::from(field.ext.is_some_and(|e| e.blank_line)) << 6)
+                | (u16::from(field.outline) << 5),
             sort,
             show,
             0,
@@ -551,7 +747,19 @@ fn lines(
             .get(line)
             .and_then(Option::as_ref)
             .into_iter()
-            .flatten();
+            .flatten()
+            .peekable();
+        let row_kind = rows.then(|| meta.row_kinds[line]);
+        let blank = row_kind == Some(PivotRowKind::Blank);
+        let header = matches!(row_kind, Some(PivotRowKind::GroupHeader(_)));
+        let custom = if rows {
+            &meta.row_subtotal_agg
+        } else {
+            &meta.col_subtotal_agg
+        };
+        let custom = custom.get(line).copied().flatten();
+        let mut folded = false;
+        let mut outline = header;
         let mut flags = (val << 1) | if multi { 0x1000 } else { 0 };
         let mut displayed = 0;
         indices.fill(0);
@@ -564,17 +772,46 @@ fn lines(
                 indices[position] = if id == DATA_FIELD {
                     val
                 } else if let Some(key) = path.next() {
-                    member_slot(&fields[id as usize], key)?
-                } else if subtotal {
+                    let field = &fields[id as usize];
+                    let slot = member_slot(field, key)?;
+                    if field.folded.contains(&slot) {
+                        ensure!(
+                            path.peek().is_none(),
+                            ".xls 无法单独折叠某个父项下的同名子项目"
+                        );
+                        folded = true;
+                    }
+                    if subtotal
+                        && path.peek().is_none()
+                        && field.subtotal_at_top
+                        && custom.is_none()
+                    {
+                        outline = true;
+                    }
+                    slot
+                } else if subtotal || blank || header || folded {
+                    if folded || outline {
+                        indices[position..].fill(0x7fff);
+                    }
                     break;
                 } else {
                     bail!(".xls 透视表项目不完整，请先刷新透视表");
                 };
                 displayed += 1;
             }
-            if subtotal {
+            if blank {
+                flags |= 0x2000;
+                14
+            } else if folded {
+                flags |= 0x4000;
+                0
+            } else if subtotal && !outline {
                 flags |= 0x0200 | u16::from(multi);
-                1
+                if let Some(agg) = custom {
+                    aggregate(agg)? + 2
+                } else {
+                    1
+                }
             } else {
                 0
             }
@@ -603,10 +840,41 @@ fn lines(
     Ok(())
 }
 
+fn page_items(model: &PivotTableModel, fields: &mut [Field]) -> Result<Vec<u8>> {
+    let mut items = Vec::new();
+    for filter in &model.spec.filters {
+        let id = (filter.col - model.spec.source.1) as u16;
+        let field = &mut fields[id as usize];
+        let keep: HashSet<_> = filter.keep.iter().map(String::as_str).collect();
+        let mut item = 0x7ffd; // (All) or a selection stored in SXVI.fHidden
+        if !keep.is_empty() {
+            let mut visible = 0;
+            let mut last = 0;
+            for (key, &slot) in &field.members {
+                if crate::pivot::member_is_selected(key, &keep) {
+                    visible += 1;
+                    last = slot;
+                } else {
+                    field.hidden_indices.insert(slot);
+                }
+            }
+            ensure!(visible > 0, ".xls 页筛选项目已不存在，请先刷新透视表");
+            if visible == 1 && !model.options.page_multiple.contains(&filter.col) {
+                item = last;
+                field.hidden_indices.clear();
+            }
+        }
+        // A zero object id leaves this field independent of the sheet's
+        // drawing ids. Excel creates its own drop-down object when saving.
+        words(&mut items, &[id, item, 0]);
+    }
+    Ok(items)
+}
+
 fn view(
     model: &PivotTableModel,
     source: &Sheet,
-    fields: &[Field],
+    fields: &mut [Field],
     meta: &PivotGridMeta,
     cache_index: u16,
     [mut rows, mut cols]: [Vec<u16>; 2],
@@ -614,7 +882,13 @@ fn view(
     let mut out = Vec::new();
     let spec = &model.spec;
     let options = &model.options;
-    let n_values = spec.values.len();
+    let n_values = spec.values.len() + options.calc_fields.len();
+    ensure!(
+        fields.len() + options.calc_fields.len() <= 32767 && n_values <= 256,
+        ".xls 透视表字段数量超限"
+    );
+    let pages = page_items(model, fields)?;
+    let (page_rows, page_cols) = page_size(spec, options)?;
     let values_on_rows = options.values_axis == ValuesAxis::Row && n_values > 1;
     if n_values > 1 {
         let axis = if values_on_rows { &mut rows } else { &mut cols };
@@ -626,9 +900,22 @@ fn view(
     }
     // The wizard reserves a placeholder for an empty view. Its persisted
     // rectangle survives a reopen, while freshly computed metadata is 1x1.
-    let blank = rows.is_empty() && cols.is_empty() && n_values == 0;
-    let (top, left, bottom, right) = if blank { model.rect } else { meta.rect };
-    let row_start = meta.header_rows as usize;
+    let blank = rows.is_empty() && cols.is_empty() && n_values == 0 && pages.is_empty();
+    let (mut top, left, bottom, mut right) = if blank { model.rect } else { meta.rect };
+    if !pages.is_empty() {
+        top = top
+            .checked_add(page_rows + 1)
+            .context(".xls 透视表页筛选位置无效")?;
+        right = left
+            .checked_add(meta.body_cols.saturating_sub(1))
+            .context(".xls 透视表列数溢出")?;
+        ensure!(
+            meta.page_filter_rows == page_rows + 1
+                && report_rect((top, left, bottom, right), spec, options)? == meta.rect,
+            ".xls 透视表页筛选范围已变化，请刷新后重试"
+        );
+    }
+    let row_start = (meta.page_filter_rows + meta.header_rows) as usize;
     let col_start = meta.row_label_cols as usize;
     ensure!(
         top <= bottom
@@ -673,10 +960,10 @@ fn view(
             0,
             if values_on_rows { 1 } else { 2 },
             0xffff,
-            fields.len() as u16,
+            (fields.len() + options.calc_fields.len()) as u16,
             rows.len() as u16,
             cols.len() as u16,
-            0,
+            spec.filters.len() as u16,
             n_values as u16,
             n_rows as u16,
             n_cols as u16,
@@ -692,17 +979,22 @@ fn view(
     string_body(&mut data, &options.data_caption);
     rec(&mut out, 0xb0, &data); // SxView
 
-    for field in fields {
+    for field in fields.iter_mut() {
         view_field(&mut out, field, n_values)?;
     }
+    calc::view_fields(&mut out, model)?;
     for axis in [&rows, &cols] {
         if !axis.is_empty() {
             words(&mut out, &[0xb4, (axis.len() * 2) as u16]); // SxIvd
             words(&mut out, axis);
         }
     }
+    if !pages.is_empty() {
+        rec(&mut out, 0xb6, &pages); // SXPI
+    }
     if n_values > 0 {
-        data_field(&mut out, model, source)?;
+        data_field(&mut out, model, source, fields)?;
+        calc::data_fields(&mut out, model, fields.len())?;
         lines(
             &mut out,
             fields,
@@ -741,9 +1033,21 @@ fn view(
         | (u16::from(options.preserve_formatting) << 3)
         | (u16::from(options.merge_labels) << 4)
         | (u16::from(options.error_cell_text.is_some()) << 5);
+    let page_flags =
+        0x0200 | u16::from(options.page_over_then_down) | ((options.page_wrap as u16 & 0xff) << 1);
     words(
         &mut data,
-        &[0xffff, 0, 0, 0, 0x0200, flags, 0xffff, 0xffff, 0xffff],
+        &[
+            0xffff,
+            0,
+            page_rows as u16,
+            page_cols as u16,
+            page_flags,
+            flags,
+            0xffff,
+            0xffff,
+            0xffff,
+        ],
     );
     for s in strings {
         if !s.is_empty() {
@@ -751,10 +1055,208 @@ fn view(
         }
     }
     rec(&mut out, 0xf1, &data);
+    if let Some(caption) = options
+        .grand_total_caption
+        .as_deref()
+        .filter(|c| !c.is_empty())
+    {
+        // Excel skips SXViewEx9 unless the preceding QsiSXTag identifies
+        // this view. Keep the name identical to the enclosing SxView.
+        data.clear();
+        words(&mut data, &[0x802, 0, 1, 1, 1, 0, 8, 16]);
+        name(&mut data, &model.name)?;
+        word(&mut data, 0);
+        rec(&mut out, 0x802, &data);
+        data.clear();
+        words(&mut data, &[0x810, 0, 0, 0, 0x20, 0, 1]);
+        name(&mut data, caption)?;
+        rec(&mut out, 0x810, &data); // SXViewEx9
+    }
+    if options.report_layout == ReportLayout::Compact {
+        compact_layout(&mut out, model, source, fields)?;
+    }
     Ok(out)
 }
 
-fn encode_one(
+// SXVDEx encodes outline layout. Excel additionally needs SXAddl view and
+// field properties to keep all row labels in a single column on refresh.
+fn compact_layout(
+    out: &mut Vec<u8>,
+    model: &PivotTableModel,
+    source: &Sheet,
+    fields: &[Field],
+) -> Result<()> {
+    fn add(out: &mut Vec<u8>, header: u16, value: u16, extra: &[u8]) {
+        words(
+            out,
+            &[
+                0x864,
+                12 + extra.len() as u16,
+                0x864,
+                0,
+                header,
+                value,
+                0,
+                0,
+            ],
+        );
+        out.extend_from_slice(extra);
+    }
+    fn open(out: &mut Vec<u8>, class: u16, id: &str, flags: u16) -> Result<()> {
+        let mut text = Vec::new();
+        name(&mut text, id)?;
+        add(out, class, string_len(id)?, &text);
+        add(out, 0x1900 | class, flags, &[]);
+        Ok(())
+    }
+    fn close(out: &mut Vec<u8>, class: u16) {
+        add(out, 0x100 | class, 2, &[]);
+        add(out, 0x100 | class, 255, &[]);
+        add(out, 0xff00 | class, 0, &[]);
+    }
+    let mut names = pivot_engine::source_field_names(source, model.spec.source);
+    for field in fields.iter().skip(names.len()) {
+        let (base, unit) = field.calendar.context(".xls 缺少紧凑布局字段")?;
+        let title = match unit {
+            7 => "年",
+            6 => "季度",
+            _ => "月",
+        };
+        names.push(format!("{title}({})", names[base]));
+    }
+    open(out, 0, &model.name, 15)?;
+    for id in names
+        .iter()
+        .chain(model.options.calc_fields.iter().map(|f| &f.0))
+    {
+        open(out, 0x17, id, 8)?;
+        close(out, 0x17);
+    }
+    add(out, 0x1e00, 0, &0x33u32.to_le_bytes());
+    close(out, 0);
+    Ok(())
+}
+
+fn native_top_n(filter: &pivot_engine::TopNFilter) -> bool {
+    filter.mode == TopNMode::Items
+        && filter.threshold.fract() == 0.0
+        && (1.0..=255.0).contains(&filter.threshold)
+}
+
+// BIFF8 cannot recompute all modern predicates. Preserve the selected items
+// in the native view and the predicate itself in the CELLAN model.
+fn project_filters(
+    model: &PivotTableModel,
+    meta: &PivotGridMeta,
+    fields: &mut [Field],
+    axes: &[Vec<u16>; 2],
+) -> Result<()> {
+    for (&col, keep) in &model.options.slicer_filters {
+        if keep.is_empty() || model.spec.filters.iter().any(|f| f.col == col) {
+            continue;
+        }
+        let i = col
+            .checked_sub(model.spec.source.1)
+            .filter(|_| col <= model.spec.source.3)
+            .context(".xls 切片器筛选列超出源数据")? as usize;
+        let field = &mut fields[i];
+        ensure!(
+            field.axis & 3 != 0 && field.numeric_group.is_none() && field.parent.is_none(),
+            ".xls 切片筛选需要未分组的行列字段"
+        );
+        let keep: HashSet<_> = keep.iter().map(String::as_str).collect();
+        for (key, &index) in &field.members {
+            if !crate::pivot::member_is_selected(key, &keep) {
+                field.hidden_indices.insert(index);
+            }
+        }
+        ensure!(
+            field.hidden_indices.len() < field.members.len(),
+            ".xls 切片器筛选无可见项"
+        );
+    }
+    for (axis, paths) in [
+        (&axes[0], &meta.row_paths_by_grid_row),
+        (&axes[1], &meta.col_paths_by_grid_col),
+    ] {
+        let mut parent_folded = false;
+        for (depth, &id) in axis.iter().enumerate() {
+            let field = &mut fields[id as usize];
+            if field.ext.is_some_and(|e| {
+                e.date_filter.is_some()
+                    || e.label_filter.is_some()
+                    || e.value_filter.is_some()
+                    || e.top_n.as_ref().is_some_and(|f| !native_top_n(f))
+            }) {
+                ensure!(
+                    !parent_folded && field.calendar.is_none(),
+                    ".xls 暂不支持折叠或日期分组下的条件筛选"
+                );
+                let mut visible = HashSet::new();
+                for key in paths.iter().flatten().filter_map(|p| p.get(depth)) {
+                    visible.insert(cache_slot(field, key)?);
+                }
+                ensure!(!visible.is_empty(), ".xls 条件筛选无可见项目");
+                field.hidden_indices.extend(
+                    field
+                        .members
+                        .values()
+                        .filter(|i| !visible.contains(i))
+                        .copied(),
+                );
+            }
+            parent_folded |= !field.closed_keys.is_empty();
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn page_size(spec: &PivotSpec2, options: &PivotTableOptions) -> Result<(u32, u32)> {
+    let count = u32::try_from(spec.filters.len())?;
+    if count == 0 {
+        return Ok((0, 0));
+    }
+    ensure!(
+        count <= 256 && options.page_wrap <= 255,
+        ".xls 页筛选字段数或换行数量超出限制"
+    );
+    let primary = if options.page_wrap == 0 {
+        count
+    } else {
+        count.min(options.page_wrap)
+    };
+    let secondary = count.div_ceil(primary);
+    Ok(if options.page_over_then_down {
+        (secondary, primary)
+    } else {
+        (primary, secondary)
+    })
+}
+
+/// SxView covers the body only. CELLAN includes the page labels and the
+/// intervening blank row when reserving the report's worksheet rectangle.
+pub(crate) fn report_rect(
+    (top, left, bottom, right): (u32, u32, u32, u32),
+    spec: &PivotSpec2,
+    options: &PivotTableOptions,
+) -> Result<(u32, u32, u32, u32)> {
+    let (rows, cols) = page_size(spec, options)?;
+    ensure!(
+        top <= bottom && bottom < 65536 && left <= right && right < 256,
+        ".xls 透视表主体范围无效"
+    );
+    if rows == 0 {
+        return Ok((top, left, bottom, right));
+    }
+    let origin = top
+        .checked_sub(rows + 1)
+        .context(".xls 透视表页筛选行不足")?;
+    let last = right.max(left + (cols - 1) * 3 + 1);
+    ensure!(last < 256, ".xls 透视表页筛选超出第 256 列");
+    Ok((origin, left, bottom, last))
+}
+
+pub(crate) fn encode_one(
     wb: &Workbook,
     model: &PivotTableModel,
     id: u16,
@@ -779,15 +1281,8 @@ fn encode_one(
         .context(".xls 透视表源工作表不存在")?;
     ensure!(spec.values.len() <= 256, ".xls 透视表值字段超过 256 个");
     ensure!(
-        spec.filters.is_empty()
-            && options.calc_fields.is_empty()
-            && options.calc_items.is_empty()
-            && options.slicers.is_empty()
-            && options.slicer_filters.is_empty()
-            && options.collapsed_cols.is_empty()
-            && options.collapsed_rows.is_empty()
-            && model.source_name.is_none(),
-        ".xls 透视表暂不支持页筛选、计算字段、计算项、切片器、折叠或命名数据源"
+        options.calc_items.is_empty() && model.source_name.is_none(),
+        ".xls 透视表暂不支持计算项或命名数据源"
     );
     let mut fields: Vec<Field> = (c0..=c1).map(|_| Field::default()).collect();
     let index = |col: u32| -> Result<usize> {
@@ -804,6 +1299,10 @@ fn encode_one(
             let base = index(dim.col)?;
             let unit = match dim.group {
                 GroupBy::None => 0,
+                GroupBy::Bucket(_) | GroupBy::BoundedBucket { .. } => {
+                    fields[base].numeric_group = Some(&dim.group);
+                    0
+                }
                 GroupBy::Year => 7,
                 GroupBy::Quarter | GroupBy::QuarterOfYear => 6,
                 GroupBy::Month | GroupBy::MonthOfYear => 5,
@@ -833,25 +1332,50 @@ fn encode_one(
             let field = &mut fields[id];
             ensure!(field.axis == 0, ".xls 透视表暂不支持重复轴");
             field.axis = axis;
-            field.subtotal = options.subtotal_pos != SubtotalPos::Off;
+            let closed = if axis == 1 {
+                &options.collapsed_rows
+            } else {
+                &options.collapsed_cols
+            };
+            field.closed_keys.extend(
+                closed
+                    .iter()
+                    .filter(|p| p.len() == j + 1)
+                    .map(|p| p[j].as_str()),
+            );
+            field.outline =
+                axis == 1 && options.report_layout != ReportLayout::Tabular && j + 1 < dims.len();
+            field.subtotal_at_top = field.outline && options.subtotal_pos == SubtotalPos::Top;
+            field.subtotal = u16::from(options.subtotal_pos != SubtotalPos::Off);
             if let Some(ext) = exts.get(j) {
                 ensure!(
                     !options.subtotal_hidden_items || !ext.is_filtered(),
                     ".xls 透视表暂不支持计算筛选后隐藏项目的分类汇总"
                 );
-                ensure!(
-                    ext.date_filter.is_none()
-                        && ext.label_filter.is_none()
-                        && ext.value_filter.is_none()
-                        && ext.collapsed_items.is_empty()
-                        && !ext.blank_line
-                        && !matches!(ext.effective_subtotal_mode(), SubtotalMode::Custom(_)),
-                    ".xls 透视表暂不支持条件筛选、折叠、空行或自定义分类汇总"
-                );
                 field.ext = Some(ext);
-                field.subtotal &= ext.effective_subtotal_mode() == SubtotalMode::Auto;
+                field
+                    .closed_keys
+                    .extend(ext.collapsed_items.iter().map(String::as_str));
+                if field.subtotal != 0 {
+                    match ext.effective_subtotal_mode() {
+                        SubtotalMode::Auto => (),
+                        SubtotalMode::None => field.subtotal = 0,
+                        SubtotalMode::Custom(funcs) => {
+                            field.subtotal = 0;
+                            for func in funcs {
+                                field.subtotal |= 1 << (aggregate(func)? + 1);
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+    for filter in &spec.filters {
+        let field = &mut fields[index(filter.col)?];
+        ensure!(field.axis == 0, ".xls 页筛选不能重复使用行列轴上的字段");
+        field.axis = 4;
+        field.subtotal = 1;
     }
     for v in &spec.values {
         fields[index(v.col)?].axis |= 8;
@@ -865,10 +1389,11 @@ fn encode_one(
         .as_ref()
         .map_or(&model.last_meta, |grid| &grid.meta);
     let cache = build_cache(wb, model, source, &mut fields, meta, id)?;
+    project_filters(model, meta, &mut fields, &axes)?;
     Ok(EncodedPivot {
         sheet: model.target_sheet,
         globals: globals(id, source, model.spec.source)?,
-        records: view(model, source, &fields, meta, cache_index, axes)?,
+        records: view(model, source, &mut fields, meta, cache_index, axes)?,
         stream_id: id,
         cache,
     })
@@ -1039,5 +1564,178 @@ mod tests {
                 .filter(|(tag, _)| *tag == 0xc8)
                 .all(|(_, row)| row.len() == 2)
         );
+    }
+
+    #[test]
+    fn page_fields_keep_selection_and_report_bounds() {
+        use crate::pivot_multi::FilterField;
+        let mut wb = sample(3);
+        let model = &mut wb.pivots[0];
+        model.spec.rows.clear();
+        model.spec.filters.push(FilterField {
+            col: 0,
+            keep: vec![],
+        });
+        for (keep, selection, hidden) in [
+            (vec![], 0x7ffd, 0),
+            (vec!["44002"], 1, 0),
+            (vec!["44001", "44003"], 0x7ffd, 1),
+        ] {
+            wb.pivots[0].spec.filters[0].keep = keep.into_iter().map(str::to_string).collect();
+            let view = encode(&wb, 1, 0).unwrap().remove(0);
+            let model = &wb.pivots[0];
+            let (_, body) = records(&view.records).next().unwrap();
+            let body = (
+                word_at(body, 0) as u32,
+                word_at(body, 4) as u32,
+                word_at(body, 2) as u32,
+                word_at(body, 6) as u32,
+            );
+            assert_eq!(body.0, 4);
+            let expected =
+                pivot_engine::compute_table_with_styles(&wb.sheets[0], &wb.styles, model);
+            assert_eq!(
+                report_rect(body, &model.spec, &model.options).unwrap(),
+                expected.meta.rect
+            );
+            let (_, pi) = records(&view.records)
+                .find(|(tag, _)| *tag == 0xb6)
+                .unwrap();
+            assert_eq!(word_at(pi, 2), selection);
+            assert_eq!(
+                records(&view.records)
+                    .filter(|(tag, b)| *tag == 0xb2 && word_at(b, 2) & 1 != 0)
+                    .count(),
+                hidden
+            );
+        }
+        let model = &mut wb.pivots[0];
+        model.spec.filters.push(FilterField {
+            col: 1,
+            keep: vec![],
+        });
+        model.options.page_over_then_down = true;
+        assert_eq!(
+            report_rect((4, 1, 5, 2), &model.spec, &model.options).unwrap(),
+            (2, 1, 5, 5)
+        );
+        assert!(report_rect((1, 1, 5, 2), &model.spec, &model.options).is_err());
+        assert!(report_rect((4, 252, 5, 253), &model.spec, &model.options).is_err());
+    }
+
+    #[test]
+    fn manual_order_collapse_and_show_as_reference_view_slots() {
+        let mut wb = sample(4);
+        for (i, key) in ["A", "A", "B", "B"].into_iter().enumerate() {
+            wb.sheets[0].set(
+                i as u32 + 1,
+                0,
+                Cell {
+                    value: Value::text(key),
+                    formula: None,
+                },
+            );
+        }
+        let model = &mut wb.pivots[0];
+        model.spec.rows.push(AxisField::plain(1));
+        model.ensure_ext_synced();
+        model.options.row_ext[0].sort = FieldSortMode::Manual;
+        model.options.row_ext[0].manual_order = vec!["B".into(), "A".into()];
+        model.options.collapsed_rows = vec![vec!["A".into()]];
+        model.spec.values[0].show_as = ShowAs::PercentOfItem;
+        model.spec.values[0].base = Some((0, "A".into()));
+        let view = encode(&wb, 1, 0).unwrap().remove(0);
+        let items: Vec<_> = records(&view.records)
+            .filter(|(tag, _)| *tag == 0xb2)
+            .map(|(_, body)| (word_at(body, 4), word_at(body, 2)))
+            .take(2)
+            .collect();
+        assert_eq!(items, [(1, 0), (0, 2)]);
+        let (_, data) = records(&view.records)
+            .find(|(tag, _)| *tag == 0xc5)
+            .unwrap();
+        assert_eq!(
+            (word_at(data, 4), word_at(data, 6), word_at(data, 8)),
+            (2, 0, 1)
+        );
+        let (_, lines) = records(&view.records)
+            .find(|(tag, _)| *tag == 0xb5)
+            .unwrap();
+        assert!(
+            lines
+                .chunks_exact(12)
+                .any(|b| word_at(b, 6) & 0x4000 != 0 && word_at(b, 8) == 1)
+        );
+    }
+
+    #[test]
+    fn numeric_groups_keep_raw_items_and_reject_excessive_intervals() {
+        let mut wb = sample(100);
+        wb.pivots[0].spec.rows[0].group = GroupBy::Bucket(10.);
+        let view = encode(&wb, 1, 0).unwrap().remove(0);
+        let (_, db) = records(&view.cache).find(|(tag, _)| *tag == 0xc7).unwrap();
+        assert_eq!(
+            (word_at(db, 6), word_at(db, 8), word_at(db, 12)),
+            (13, 13, 100)
+        );
+        let (_, range) = records(&view.cache).find(|(tag, _)| *tag == 0xd8).unwrap();
+        assert_eq!(word_at(range, 0), 2);
+        wb.pivots[0].spec.rows[0].group = GroupBy::Bucket(0.001);
+        assert!(encode(&wb, 1, 0).is_err());
+    }
+
+    #[test]
+    fn compact_layout_and_filters_preserve_native_member_visibility() {
+        use crate::{pivot_field_filter::PivotPredicate, sort_filter::CmpOp};
+        let mut wb = sample(4);
+        for (i, key) in ["A", "A", "B", "B"].into_iter().enumerate() {
+            wb.sheets[0].set(
+                i as u32 + 1,
+                0,
+                Cell {
+                    value: Value::text(key),
+                    formula: None,
+                },
+            );
+        }
+        let model = &mut wb.pivots[0];
+        model.spec.rows.push(AxisField::plain(1));
+        model.ensure_ext_synced();
+        model.options.report_layout = ReportLayout::Compact;
+        model.options.grand_total_caption = Some("全部金额".into());
+        model.options.row_ext[0].label_filter = Some(PivotPredicate::new(CmpOp::Begins, "B"));
+        for slicer in [false, true] {
+            if slicer {
+                wb.pivots[0].options.row_ext[0].label_filter = None;
+                wb.pivots[0]
+                    .options
+                    .slicer_filters
+                    .insert(0, vec!["B".into()]);
+            }
+            let view = encode(&wb, 1, 0).unwrap().remove(0);
+            let native = records(&view.records).collect::<Vec<_>>();
+            let visible: Vec<_> = native
+                .iter()
+                .filter(|(t, _)| *t == 0xb2)
+                .take(2)
+                .map(|(_, b)| word_at(b, 2) & 1 == 0)
+                .collect();
+            assert_eq!(visible, [false, true]);
+            assert!(
+                native
+                    .windows(2)
+                    .any(|p| p[0].0 == 0x802 && p[1].0 == 0x810)
+            );
+            assert!(
+                native
+                    .iter()
+                    .any(|(t, b)| *t == 0x864 && word_at(b, 4) == 0x1917 && word_at(b, 6) & 8 != 0)
+            );
+        }
+        wb.pivots[0]
+            .options
+            .slicer_filters
+            .insert(0, vec!["不存在".into()]);
+        assert!(encode(&wb, 1, 0).is_err());
     }
 }

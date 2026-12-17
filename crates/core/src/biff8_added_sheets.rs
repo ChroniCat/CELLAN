@@ -24,7 +24,7 @@ pub(crate) fn relocate(data: &[u8], layout: &WorkbookLayout, edits: Vec<Edit>) -
     Ok(splice_checked(data, layout, edits)?.0)
 }
 
-fn splice_checked(
+pub(crate) fn splice_checked(
     data: &[u8],
     layout: &WorkbookLayout,
     mut edits: Vec<Edit>,
@@ -36,6 +36,7 @@ fn splice_checked(
     let mut cursor = 0;
     let mut len = data.len();
     let sst_block = layout.sst_and_extsst_range();
+    let mut removed = HashSet::new();
     for (span, bytes) in &edits {
         ensure!(
             cursor <= span.start && span.start <= span.end && span.end <= layout.trailing_start,
@@ -51,6 +52,9 @@ fn splice_checked(
             .checked_sub(span.len())
             .and_then(|n| n.checked_add(bytes.len()))
             .context("工作簿流长度溢出")?;
+        if bytes.is_empty() && !span.is_empty() {
+            removed.insert(span.clone());
+        }
         offsets.push((span.clone(), len as i64 - data.len() as i64));
         cursor = span.end;
     }
@@ -86,6 +90,15 @@ fn splice_checked(
     };
     for sub in &layout.substreams {
         let bof = sub.range.start;
+        if removed.contains(&sub.range) {
+            let header = sub.boundsheet_pos_field - 4;
+            let size = u16::from_le_bytes(data[header + 2..header + 4].try_into()?);
+            ensure!(
+                removed.contains(&(header..header + 4 + usize::from(size))),
+                "删除的工作表与目录记录不匹配"
+            );
+            continue;
+        }
         point(sub.boundsheet_pos_field, bof)?;
         if let Some(index) = &sub.index {
             let index_body = bof + index.record_rel + 4;
