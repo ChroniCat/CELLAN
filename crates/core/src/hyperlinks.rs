@@ -337,9 +337,21 @@ pub(crate) fn remove_range_links(xml: &mut String) -> bool {
             ranges.push(start..end);
         }
     });
-    let changed = !ranges.is_empty();
-    for range in ranges.into_iter().rev() { xml.replace_range(range, ""); }
-    changed
+    if ranges.is_empty() {
+        return false;
+    }
+    let removed_len: usize = ranges.iter().map(|r| r.len()).sum();
+    let mut out = String::with_capacity(xml.len().saturating_sub(removed_len));
+    let mut pos = 0usize;
+    for range in ranges {
+        if range.start > pos {
+            out.push_str(&xml[pos..range.start]);
+        }
+        pos = pos.max(range.end);
+    }
+    out.push_str(&xml[pos..]);
+    *xml = out;
+    true
 }
 
 fn parse_a1(s: &str) -> Option<(u32, u32)> {
@@ -462,21 +474,23 @@ pub(crate) fn apply_after_save(
         let Some(part) = targets.get(&sheet.name) else {
             continue;
         };
-        let bytes = crate::fixups::read_part(path, part).ok_or_else(|| anyhow::anyhow!("缺少工作表 {part}"))?;
-        let xml = crate::xlsx::patch_xml_text(&bytes, part)?;
-        if !sheet.hyperlinks_dirty && load_sheet(path, part, &xml) == *sheet.hyperlinks {
-            continue;
+        let bytes = crate::patch::stage_read_part(path, part)
+            .ok_or_else(|| anyhow::anyhow!("缺少工作表 {part}"))?;
+        if !sheet.hyperlinks_dirty {
+            let xml = crate::xlsx::patch_xml_text(&bytes, part)?;
+            if load_sheet(path, part, &xml) == *sheet.hyperlinks {
+                continue;
+            }
         }
         let rels_name = rels_part(part);
-        let rels_xml = crate::fixups::read_part(path, &rels_name)
+        let rels_xml = crate::patch::stage_read_part(path, &rels_name)
             .map(|b| crate::xlsx::patch_xml_text(&b,&rels_name).map(|s| s.into_owned())).transpose()?
             .unwrap_or_else(|| "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>".into());
-        // 去掉旧的 hyperlink 关系，保留根元素、图片/图表等
+        // 去掉旧的 hyperlink 关系，保留根元素、图片/图表等（O(N) 单遍复制，避免 O(H^2) replace_range）
         let doc = roxmltree::Document::parse(&rels_xml)?;
         let root = doc.root_element();
-        let mut kept = rels_xml.clone();
         let mut taken_ids = std::collections::HashSet::new();
-        let mut remove = Vec::new();
+        let mut remove: Vec<std::ops::Range<usize>> = Vec::new();
         for rel in root.children().filter(|rel| rel.tag_name().name() == "Relationship") {
             if rel.attribute("Type").is_some_and(|ty| ty.ends_with("/hyperlink")) {
                 remove.push(rel.range());
@@ -484,16 +498,11 @@ pub(crate) fn apply_after_save(
                 taken_ids.insert(id);
             }
         }
-        for range in remove.into_iter().rev() { kept.replace_range(range, ""); }
         let root_name = root.tag_name().name();
         let root_qname = root.tag_name().namespace().and_then(|uri| root.lookup_prefix(uri))
             .map_or_else(|| root_name.to_owned(), |prefix| format!("{prefix}:{root_name}"));
         let rel_qname = root_qname.rsplit_once(':')
             .map_or_else(|| "Relationship".to_owned(), |(prefix, _)| format!("{prefix}:Relationship"));
-        if !kept.contains(&format!("</{root_qname}>")) {
-            let pos = kept.rfind("/>").ok_or_else(|| anyhow::anyhow!("超链接关系缺少根元素"))?;
-            kept.replace_range(pos..pos + 2, &format!("></{root_qname}>"));
-        }
         let mut links_xml = String::new();
         let mut rels_add = String::new();
         let mut items: Vec<((u32, u32), &Hyperlink)> = sheet
@@ -533,20 +542,24 @@ pub(crate) fn apply_after_save(
             }
             links_xml.push_str("/>");
         }
-        let mut new_xml = strip_links(&xml);
-        if !links_xml.is_empty() {
+        let block = if !links_xml.is_empty() {
             let ns = if !rels_add.is_empty() {
                 " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
             } else { "" };
-            let block = format!("<hyperlinks{ns}>{links_xml}</hyperlinks>");
-            let at = find_insert(&new_xml);
-            new_xml.insert_str(at, &block);
+            Some(format!("<hyperlinks{ns}>{links_xml}</hyperlinks>"))
+        } else {
+            None
+        };
+        if let Some(updated_sheet) = crate::patch::transform_worksheet(part, &bytes, true, |shell| {
+            Ok(splice_links(shell, block.as_deref()))
+        })? {
+            pending.push((part.clone(), updated_sheet));
         }
-        pending.push((part.clone(), new_xml.into_bytes()));
-        if !rels_add.is_empty() || rels_xml != kept {
-            let end_tag = format!("</{root_qname}>");
-            let new_rels = kept.replace(&end_tag, &format!("{rels_add}{end_tag}"));
-            pending.push((rels_name, new_rels.into_bytes()));
+        if !rels_add.is_empty() || !remove.is_empty() {
+            let new_rels = rewrite_rels_single_pass(&rels_xml, &remove, &root_qname, &rels_add)?;
+            if new_rels != rels_xml {
+                pending.push((rels_name, new_rels.into_bytes()));
+            }
         }
     }
     if !pending.is_empty() {
@@ -555,32 +568,110 @@ pub(crate) fn apply_after_save(
     Ok(())
 }
 
-/// 删掉旧的 `<hyperlinks>…</hyperlinks>`（直接从 `</sheetData>` 之后扫描，避免 30MB 正文扫描）
-fn strip_links(xml: &str) -> String {
-    let mut start = xml
+/// Single O(N) forward copy skipping `remove` byte ranges and splicing `rels_add`
+/// right before `</{root_qname}>` (expanding a self-closing `<Relationships .../>` if needed).
+fn rewrite_rels_single_pass(
+    rels_xml: &str,
+    remove: &[std::ops::Range<usize>],
+    root_qname: &str,
+    rels_add: &str,
+) -> anyhow::Result<String> {
+    let end_tag = format!("</{root_qname}>");
+    let removed_len: usize = remove.iter().map(|r| r.len()).sum();
+    let mut out = String::with_capacity(
+        rels_xml
+            .len()
+            .saturating_sub(removed_len)
+            .saturating_add(rels_add.len())
+            .saturating_add(end_tag.len() + 2),
+    );
+    if let Some(close_pos) = rels_xml.rfind(&end_tag) {
+        let mut pos = 0usize;
+        for range in remove {
+            if range.start > pos {
+                out.push_str(&rels_xml[pos..range.start.min(close_pos)]);
+            }
+            pos = pos.max(range.end);
+        }
+        if pos < close_pos {
+            out.push_str(&rels_xml[pos..close_pos]);
+        }
+        out.push_str(rels_add);
+        out.push_str(&rels_xml[close_pos..]);
+        Ok(out)
+    } else {
+        let self_close = rels_xml
+            .rfind("/>")
+            .ok_or_else(|| anyhow::anyhow!("超链接关系缺少根元素"))?;
+        out.push_str(&rels_xml[..self_close]);
+        out.push('>');
+        out.push_str(rels_add);
+        out.push_str(&end_tag);
+        out.push_str(&rels_xml[self_close + 2..]);
+        Ok(out)
+    }
+}
+
+/// 单遍剥离旧 `<hyperlinks>…</hyperlinks>` 并按 schema 位置插入新块，避免双倍克隆整个工作表 XML。
+fn splice_links(xml: &str, new_block: Option<&str>) -> String {
+    let tail_start = xml
         .rfind("</sheetData>")
         .map_or(0, |p| p + "</sheetData>".len());
-    if !xml[start..].contains("<hyperlinks") {
-        return xml.to_string();
-    }
-    let mut x = xml.to_string();
-    while let Some(rel) = x[start..].find("<hyperlinks") {
-        let i = start + rel;
-        let Some(gt) = x[i..].find('>').map(|e| i + e) else {
+    let mut remove: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut scan = tail_start;
+    while let Some(rel) = xml[scan..].find("<hyperlinks") {
+        let i = scan + rel;
+        let Some(gt) = xml[i..].find('>').map(|e| i + e) else {
             break;
         };
-        if x[i..=gt].ends_with("/>") {
-            x.replace_range(i..=gt, "");
-            start = i;
+        if xml[i..=gt].ends_with("/>") {
+            remove.push(i..gt + 1);
+            scan = gt + 1;
             continue;
         }
-        let Some(end) = x[gt..].find("</hyperlinks>").map(|e| gt + e + "</hyperlinks>".len()) else {
+        let Some(end) = xml[gt..].find("</hyperlinks>").map(|e| gt + e + "</hyperlinks>".len()) else {
             break;
         };
-        x.replace_range(i..end, "");
-        start = i;
+        remove.push(i..end);
+        scan = end;
     }
-    x
+    if remove.is_empty() && new_block.is_none() {
+        return xml.to_string();
+    }
+    let insert_at = if let Some(first) = remove.first() {
+        first.start
+    } else {
+        find_insert(xml)
+    };
+    let removed_len: usize = remove.iter().map(|r| r.len()).sum();
+    let add_len = new_block.map_or(0, str::len);
+    let mut out = String::with_capacity(xml.len().saturating_sub(removed_len).saturating_add(add_len));
+    let mut pos = 0usize;
+    let mut inserted = false;
+    for range in remove {
+        if !inserted && insert_at >= pos && insert_at <= range.start {
+            out.push_str(&xml[pos..insert_at]);
+            if let Some(b) = new_block {
+                out.push_str(b);
+            }
+            inserted = true;
+            out.push_str(&xml[insert_at..range.start]);
+        } else if range.start > pos {
+            out.push_str(&xml[pos..range.start]);
+        }
+        pos = pos.max(range.end);
+    }
+    if !inserted {
+        let split = insert_at.max(pos).min(xml.len());
+        out.push_str(&xml[pos..split]);
+        if let Some(b) = new_block {
+            out.push_str(b);
+        }
+        out.push_str(&xml[split..]);
+    } else {
+        out.push_str(&xml[pos..]);
+    }
+    out
 }
 
 /// schema 位置：在 dataValidations 之后，printOptions/pageMargins/pageSetup 之前
@@ -632,5 +723,33 @@ mod tests {
     #[test]
     fn rels_part_path() {
         assert_eq!(rels_part("xl/worksheets/sheet1.xml"), "xl/worksheets/_rels/sheet1.xml.rels");
+    }
+
+    #[test]
+    fn rewrite_rels_single_pass_and_splice_links_handle_removals_and_self_closing_root() {
+        let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://example/a" Target="a"/><Relationship Id="rId2" Type="http://example/b" Target="b"/><Relationship Id="rId3" Type="http://example/c" Target="c"/></Relationships>"#;
+        let mut removed = Vec::new();
+        for needle in [
+            r#"<Relationship Id="rId1" Type="http://example/a" Target="a"/>"#,
+            r#"<Relationship Id="rId3" Type="http://example/c" Target="c"/>"#,
+        ] {
+            let s = rels.find(needle).unwrap();
+            removed.push(s..s + needle.len());
+        }
+        let add = r#"<Relationship Id="rId4" Type="http://example/d" Target="d"/>"#;
+        let out = rewrite_rels_single_pass(rels, &removed, "Relationships", add).unwrap();
+        assert!(!out.contains("rId1") && !out.contains("rId3"));
+        assert!(out.contains("rId2") && out.contains("rId4"));
+        assert!(out.ends_with("</Relationships>"));
+
+        let empty_root = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+        let out_empty = rewrite_rels_single_pass(empty_root, &[], "Relationships", add).unwrap();
+        assert!(out_empty.contains(add) && out_empty.ends_with("</Relationships>"));
+
+        let sheet_with = r#"<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><hyperlinks><hyperlink ref="A1" r:id="rId1"/></hyperlinks><pageMargins/></worksheet>"#;
+        let replaced = splice_links(sheet_with, Some(r#"<hyperlinks><hyperlink ref="B2" r:id="rId2"/></hyperlinks>"#));
+        assert!(!replaced.contains("rId1") && replaced.contains("rId2") && replaced.contains("<sheetData>"));
+        let cleared = splice_links(sheet_with, None);
+        assert!(!cleared.contains("<hyperlinks") && cleared.contains("<pageMargins/>"));
     }
 }

@@ -2132,9 +2132,22 @@ pub fn remove_filter_database(path: &Path, sheet_name: &str) -> Result<()> {
 
 /// 给 <row r="N">（或 `<x:row r="N">`）加/去 hidden 属性
 pub fn set_hidden_rows(xml: &str, hidden: &std::collections::HashSet<u32>) -> String {
+    set_hidden_rows_with(xml, |r| hidden.contains(&r))
+}
+
+/// 给 <row r="N">（或 `<x:row r="N">`）加/去 hidden 属性，直接查询压缩区间集合（免 1M 行 HashSet 分配）
+pub fn set_hidden_rows_indices(
+    xml: &str,
+    hidden: &crate::layout::HiddenIndices,
+    user_hidden: &crate::layout::HiddenIndices,
+) -> String {
+    set_hidden_rows_with(xml, |r| hidden.contains(&r) || user_hidden.contains(&r))
+}
+
+fn set_hidden_rows_with(xml: &str, is_hidden: impl Fn(u32) -> bool) -> String {
     let pfx = worksheet_root_prefix(xml);
     let row_open = format!("<{pfx}row ");
-    let mut out = String::with_capacity(xml.len() + hidden.len() * 12);
+    let mut out = String::with_capacity(xml.len() + 256);
     let mut rest = xml;
     while let Some(i) = rest.find(&row_open) {
         out.push_str(&rest[..i]);
@@ -2152,7 +2165,7 @@ pub fn set_hidden_rows(xml: &str, hidden: &std::collections::HashSet<u32>) -> St
                 row_no = after[..endq].parse().unwrap_or(0);
             }
         }
-        let want_hidden = row_no > 0 && hidden.contains(&(row_no - 1));
+        let want_hidden = row_no > 0 && is_hidden(row_no - 1);
         let mut new_tag = String::from(tag);
         // 先去掉已有的 hidden 属性
         while let Some(hp) = new_tag.find(" hidden=\"") {
@@ -3702,129 +3715,124 @@ pub fn shift_pivot_caches(
     path: &Path,
     shifts: &[(String, u8, u32, u32, bool)],
 ) -> Result<()> {
-    let mut targets: Vec<String> = Vec::new();
-    {
-        let zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-        for i in 0..zip.len() {
-            let n = zip.name_for_index(i).unwrap_or("").to_string();
-            if n.starts_with("xl/pivotCache/pivotCacheDefinition") && n.ends_with(".xml") {
-                targets.push(n);
-            }
-        }
-    }
+    let targets: Vec<String> = stage_entries(path)
+        .into_iter()
+        .filter(|n| n.starts_with("xl/pivotCache/pivotCacheDefinition") && n.ends_with(".xml"))
+        .collect();
     if targets.is_empty() {
         return Ok(());
     }
-    let mut bodies: Vec<(String, String)> = Vec::new();
-    {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-        for t in targets.iter() {
-            let s = zip
-                .by_name(t)
-                .ok()
-                .and_then(|mut f| {
-                    crate::fixups::read_zip_entry_string_limited(&mut f, crate::fixups::MAX_META_PART_BYTES).ok()
-                })
-                .unwrap_or_default();
-            if s.is_empty() {
-                continue;
-            }
-            // <worksheetSource ref="A1:C6" sheet="表格"/>
-            let mut xml = s;
-            for (sheet, axis, at, n, delete) in shifts {
-                if let Some(pos) = xml.find("<worksheetSource") {
-                    let end = xml[pos..].find("/>").map(|e| pos + e).unwrap_or(xml.len());
-                    let block = xml[pos..end].to_string();
-                    let sheet_ok = block
-                        .split("sheet=\"")
-                        .nth(1)
-                        .and_then(|s| s.split('"').next())
-                        .map(|s| s.eq_ignore_ascii_case(sheet))
-                        .unwrap_or(false);
-                    if !sheet_ok {
-                        continue;
-                    }
-                    let Some(rtext) = block.split("ref=\"").nth(1).and_then(|s| s.split('"').next()) else {
+    let mut bodies: Vec<(String, Vec<u8>)> = Vec::new();
+    for t in &targets {
+        let Some(raw) = stage_read_part(path, t) else {
+            continue;
+        };
+        if (raw.len() as u64) > crate::fixups::MAX_META_PART_BYTES {
+            continue;
+        }
+        let Ok(s) = String::from_utf8(raw) else {
+            continue;
+        };
+        if s.is_empty() {
+            continue;
+        }
+        // <worksheetSource ref="A1:C6" sheet="表格"/>
+        let mut xml = s.clone();
+        for (sheet, axis, at, n, delete) in shifts {
+            if let Some(pos) = xml.find("<worksheetSource") {
+                let end = xml[pos..].find("/>").map(|e| pos + e).unwrap_or(xml.len());
+                let block = xml[pos..end].to_string();
+                let sheet_ok = block
+                    .split("sheet=\"")
+                    .nth(1)
+                    .and_then(|s| s.split('"').next())
+                    .map(|s| s.eq_ignore_ascii_case(sheet))
+                    .unwrap_or(false);
+                if !sheet_ok {
+                    continue;
+                }
+                let Some(rtext) = block.split("ref=\"").nth(1).and_then(|s| s.split('"').next()) else {
+                    continue;
+                };
+                if let Some((a, b)) = rtext.split_once(':') {
+                    let parse = |s: &str| -> Option<(u32, u32)> {
+                        let mut col = 0u32;
+                        let mut i = 0usize;
+                        let bs = s.as_bytes();
+                        while i < bs.len() && bs[i].is_ascii_alphabetic() {
+                            col = col * 26 + (bs[i].to_ascii_uppercase() - b'A') as u32 + 1;
+                            i += 1;
+                        }
+                        let row: u32 = s[i..].parse().ok()?;
+                        if col == 0 || row == 0 {
+                            return None;
+                        }
+                        Some((row - 1, col - 1))
+                    };
+                    let (Some((r1, c1)), Some((r2, c2))) = (parse(a), parse(b)) else {
                         continue;
                     };
-                    if let Some((a, b)) = rtext.split_once(':') {
-                        let parse = |s: &str| -> Option<(u32, u32)> {
-                            let mut col = 0u32;
-                            let mut i = 0usize;
-                            let bs = s.as_bytes();
-                            while i < bs.len() && bs[i].is_ascii_alphabetic() {
-                                col = col * 26 + (bs[i].to_ascii_uppercase() - b'A') as u32 + 1;
-                                i += 1;
-                            }
-                            let row: u32 = s[i..].parse().ok()?;
-                            if col == 0 || row == 0 {
-                                return None;
-                            }
-                            Some((row - 1, col - 1))
-                        };
-                        let (Some((r1, c1)), Some((r2, c2))) = (parse(a), parse(b)) else {
-                            continue;
-                        };
-                        let sh = crate::refs::Shift {
-                            axis: if *axis == 0 {
-                                crate::refs::Axis::Row
-                            } else {
-                                crate::refs::Axis::Col
-                            },
-                            at: *at,
-                            n: *n,
-                            delete: *delete,
-                            target_sheet: sheet.clone(),
-                            own_sheet: sheet.clone(),
-                            translate: None,
-                            row_filter: None,
-                            col_filter: None,
-                        };
-                        let max_idx = if *axis == 0 {
-                            crate::sync::MAX_ROWS - 1
+                    let sh = crate::refs::Shift {
+                        axis: if *axis == 0 {
+                            crate::refs::Axis::Row
                         } else {
-                            crate::sync::MAX_COLS - 1
-                        };
-                        let map_axis = |lo: u32, hi: u32| -> Option<(u32, u32)> {
-                            let (lo, hi) = (lo.min(hi), lo.max(hi));
-                            if lo == 0 && hi == max_idx {
-                                return Some((0, max_idx));
-                            }
-                            if !*delete && hi == max_idx {
-                                let mapped_lo = sh.map_bounded(lo)?;
-                                return Some((mapped_lo, max_idx));
-                            }
-                            let (x, y) = sh.map_range(lo, hi)?;
-                            (x <= max_idx).then_some((x, y.min(max_idx)))
-                        };
-                        let (nr1, nc1, nr2, nc2) = if *axis == 0 {
-                            match map_axis(r1, r2) {
-                                Some((x, y)) => (x, c1, y, c2),
-                                None => continue,
-                            }
-                        } else {
-                            match map_axis(c1, c2) {
-                                Some((x, y)) => (r1, x, r2, y),
-                                None => continue,
-                            }
-                        };
-                        let newr = format!(
-                            "{}{}:{}{}",
-                            crate::model::col_label(nc1),
-                            nr1 + 1,
-                            crate::model::col_label(nc2),
-                            nr2 + 1
-                        );
-                        let nb = block.replace(&format!("ref=\"{rtext}\""), &format!("ref=\"{newr}\""));
-                        xml.replace_range(pos..end, &nb);
-                    }
+                            crate::refs::Axis::Col
+                        },
+                        at: *at,
+                        n: *n,
+                        delete: *delete,
+                        target_sheet: sheet.clone(),
+                        own_sheet: sheet.clone(),
+                        translate: None,
+                        row_filter: None,
+                        col_filter: None,
+                    };
+                    let max_idx = if *axis == 0 {
+                        crate::sync::MAX_ROWS - 1
+                    } else {
+                        crate::sync::MAX_COLS - 1
+                    };
+                    let map_axis = |lo: u32, hi: u32| -> Option<(u32, u32)> {
+                        let (lo, hi) = (lo.min(hi), lo.max(hi));
+                        if lo == 0 && hi == max_idx {
+                            return Some((0, max_idx));
+                        }
+                        if !*delete && hi == max_idx {
+                            let mapped_lo = sh.map_bounded(lo)?;
+                            return Some((mapped_lo, max_idx));
+                        }
+                        let (x, y) = sh.map_range(lo, hi)?;
+                        (x <= max_idx).then_some((x, y.min(max_idx)))
+                    };
+                    let (nr1, nc1, nr2, nc2) = if *axis == 0 {
+                        match map_axis(r1, r2) {
+                            Some((x, y)) => (x, c1, y, c2),
+                            None => continue,
+                        }
+                    } else {
+                        match map_axis(c1, c2) {
+                            Some((x, y)) => (r1, x, r2, y),
+                            None => continue,
+                        }
+                    };
+                    let newr = format!(
+                        "{}{}:{}{}",
+                        crate::model::col_label(nc1),
+                        nr1 + 1,
+                        crate::model::col_label(nc2),
+                        nr2 + 1
+                    );
+                    let nb = block.replace(&format!("ref=\"{rtext}\""), &format!("ref=\"{newr}\""));
+                    xml.replace_range(pos..end, &nb);
                 }
             }
-            bodies.push((t.clone(), xml));
+        }
+        if xml != s {
+            bodies.push((t.clone(), xml.into_bytes()));
         }
     }
-    for (name, body) in bodies {
-        append_entry(path, &name, body.as_bytes())?;
+    if !bodies.is_empty() {
+        append_entries(path, &bodies)?;
     }
     Ok(())
 }
@@ -4299,6 +4307,32 @@ pub(crate) fn rewrite_zip_skip_where(
     pred: impl Fn(&str) -> bool,
     mut f: impl FnMut(&str, Vec<u8>) -> Vec<u8>,
 ) -> Result<()> {
+    if stage_active_for(path) {
+        let names = stage_entries(path);
+        for name in names {
+            if skip.contains(&name) {
+                stage_del(&name);
+                continue;
+            }
+            if !pred(&name) {
+                continue;
+            }
+            let original = match staged_shared_at(path, &name) {
+                Some(Some(body)) => body,
+                Some(None) => continue,
+                None => {
+                    let buf = stage_read_disk_part(path, &name)
+                        .with_context(|| format!("无法读取待更新的 ZIP 部件 {name}"))?;
+                    std::rc::Rc::new(buf)
+                }
+            };
+            let updated = f(&name, original.as_ref().clone());
+            if updated != original.as_slice() {
+                stage_put(&name, updated);
+            }
+        }
+        return Ok(());
+    }
     let file = std::fs::File::open(path).with_context(|| format!("打开 {}", path.display()))?;
     let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
     let tmp = path.with_extension("patchtmp");

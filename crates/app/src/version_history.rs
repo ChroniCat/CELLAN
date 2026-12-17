@@ -122,6 +122,33 @@ impl HistoryPanel {
         self.previewing_stamp = Some(version.stamp.clone());
         self.background(ctx, move || {
             version.preview(&original, |path| {
+                match sheetcore::backup::vault::preview_ooxml_file(path, password.as_deref(), 6, 5) {
+                    Ok(Some(streamed)) => {
+                        let sheets = streamed
+                            .into_iter()
+                            .map(|sh| SheetPreview {
+                                name: sh.name,
+                                sample: sh
+                                    .rows
+                                    .into_iter()
+                                    .map(|r| {
+                                        r.into_iter()
+                                            .map(|c| c.chars().take(100).collect())
+                                            .collect()
+                                    })
+                                    .collect(),
+                            })
+                            .collect();
+                        return Ok(Response::Preview(sheets));
+                    }
+                    Err(sheetcore::backup::vault::VaultError::NeedsPassword) => {
+                        return Ok(Response::Password(version.clone()));
+                    }
+                    Err(sheetcore::backup::vault::VaultError::WrongPassword) => {
+                        anyhow::bail!("打开密码不正确");
+                    }
+                    Ok(None) | Err(_) => {}
+                }
                 let book = if sheetcore::crypto::needs_password(path) {
                     let Some(pw) = password else {
                         return Ok(Response::Password(version.clone()));

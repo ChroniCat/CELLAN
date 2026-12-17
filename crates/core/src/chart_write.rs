@@ -1068,22 +1068,6 @@ fn drawing_xml(ch: &Chart, rid: &str) -> String {
     )
 }
 
-fn next_index<R: std::io::Read + std::io::Seek>(zip: &zip::ZipArchive<R>, prefix: &str) -> u32 {
-    let mut max = 0;
-    for i in 0..zip.len() {
-        if let Some(n) = zip.name_for_index(i) {
-            if let Some(rest) = n.strip_prefix(prefix) {
-                if let Some(num) = rest.strip_suffix(".xml") {
-                    if let Ok(v) = num.parse::<u32>() {
-                        max = max.max(v);
-                    }
-                }
-            }
-        }
-    }
-    max + 1
-}
-
 pub(crate) fn rewrite_with_additions_pub<F>(
     path: &Path,
     additions: Vec<(String, Vec<u8>)>,
@@ -1151,73 +1135,86 @@ pub(crate) fn rewrite_with_additions_checked(
     crate::patch::append_entries(path, &pending)
 }
 
+fn next_index_from_names<'a>(names: impl IntoIterator<Item = &'a str>, prefix: &str) -> u32 {
+    let mut max_n = 0u32;
+    for name in names {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if let Some(num) = rest.strip_suffix(".xml") {
+                if let Ok(v) = num.parse::<u32>() {
+                    max_n = max_n.max(v);
+                }
+            }
+        }
+    }
+    max_n + 1
+}
+
+fn read_part_utf8(path: &Path, part: &str) -> Result<String> {
+    let bytes = crate::patch::stage_read_part(path, part)
+        .with_context(|| format!("缺少部件 {part}"))?;
+    String::from_utf8(bytes).with_context(|| format!("部件 {part} 不是有效 UTF-8"))
+}
+
 /// 把图表写进文件（新增 chart/drawing 部件，并挂到工作表上）
 pub fn insert_chart(path: &Path, sheet_name: &str, ch: &Chart) -> Result<()> {
+    insert_chart_returning(path, sheet_name, ch).map(|_| ())
+}
+
+/// 阶段感知版 `insert_chart`：直接返回新写入的 `(chart_part, drawing_part)`，
+/// 让批量保存无需为每张新图重开 ZIP 调用 `charts::load_charts`。
+pub(crate) fn insert_chart_returning(
+    path: &Path,
+    sheet_name: &str,
+    ch: &Chart,
+) -> Result<(String, String)> {
     let targets = crate::patch::sheet_targets(path)?;
     let Some(sheet_path) = targets.get(sheet_name).cloned() else {
         return Err(anyhow::anyhow!("找不到工作表 {sheet_name}"));
     };
-
-    let (chart_no, drawing_no, next_rid, has_sheet_rels) = {
-        let file = std::fs::File::open(path)?;
-        let mut zip = zip::ZipArchive::new(file)?;
-        let chart_no = next_index(&mut zip, "xl/charts/chart");
-        let drawing_no = next_index(&mut zip, "xl/drawings/drawing");
-        let rels_path = match sheet_path.rsplit_once('/') {
-            Some((d, b)) => format!("{d}/_rels/{b}.rels"),
-            None => String::new(),
-        };
-        let mut max_rid = 0u32;
-        let mut has_rels = false;
-        if let Ok(mut f) = zip.by_name(&rels_path) {
-            has_rels = true;
-            let mut xml = String::new();
-            let _ = f.read_to_string(&mut xml);
-            for chunk in xml.split("Id=\"rId").skip(1) {
-                if let Some(end) = chunk.find('"') {
-                    if let Ok(v) = chunk[..end].parse::<u32>() {
-                        max_rid = max_rid.max(v);
-                    }
-                }
-            }
-        }
-        (chart_no, drawing_no, max_rid + 1, has_rels)
-    };
-
-    let chart_part = format!("xl/charts/chart{chart_no}.xml");
-    let drawing_part = format!("xl/drawings/drawing{drawing_no}.xml");
-    let drawing_rels_part = format!("xl/drawings/_rels/drawing{drawing_no}.xml.rels");
     let sheet_rels_part = match sheet_path.rsplit_once('/') {
         Some((d, b)) => format!("{d}/_rels/{b}.rels"),
         None => return Err(anyhow::anyhow!("工作表路径异常")),
     };
 
-    let existing_drawing = {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-        let mut rels = String::new();
-        if let Ok(mut f) = zip.by_name(&sheet_rels_part) {
-            f.read_to_string(&mut rels)?;
+    let entries = crate::patch::stage_entries(path);
+    let chart_no = next_index_from_names(entries.iter().map(String::as_str), "xl/charts/chart");
+    let drawing_no =
+        next_index_from_names(entries.iter().map(String::as_str), "xl/drawings/drawing");
+    let sheet_rels_xml = crate::patch::stage_read_part(path, &sheet_rels_part)
+        .and_then(|b| String::from_utf8(b).ok());
+    let has_sheet_rels = sheet_rels_xml.is_some();
+    let mut max_rid = 0u32;
+    if let Some(xml) = &sheet_rels_xml {
+        for chunk in xml.split("Id=\"rId").skip(1) {
+            if let Some(end) = chunk.find('"') {
+                if let Ok(v) = chunk[..end].parse::<u32>() {
+                    max_rid = max_rid.max(v);
+                }
+            }
         }
-        if rels.is_empty() {
+    }
+    let next_rid = max_rid + 1;
+
+    let chart_part = format!("xl/charts/chart{chart_no}.xml");
+    let drawing_part = format!("xl/drawings/drawing{drawing_no}.xml");
+    let drawing_rels_part = format!("xl/drawings/_rels/drawing{drawing_no}.xml.rels");
+
+    let existing_drawing = if let Some(rels) = sheet_rels_xml.as_deref().filter(|s| !s.is_empty()) {
+        let doc = roxmltree::Document::parse(rels)?;
+        let rel_targets: std::collections::HashMap<_, _> = doc
+            .root_element()
+            .children()
+            .filter(|n| {
+                n.attribute("Type")
+                    .is_some_and(|t| t.ends_with("/drawing"))
+                    && n.attribute("TargetMode") != Some("External")
+            })
+            .filter_map(|n| Some((n.attribute("Id")?, n.attribute("Target")?)))
+            .collect();
+        if rel_targets.is_empty() {
             None
         } else {
-            let doc = roxmltree::Document::parse(&rels)?;
-            let targets: std::collections::HashMap<_, _> = doc
-                .root_element()
-                .children()
-                .filter(|n| {
-                    n.attribute("Type")
-                        .is_some_and(|t| t.ends_with("/drawing"))
-                        && n.attribute("TargetMode") != Some("External")
-                })
-                .filter_map(|n| Some((n.attribute("Id")?, n.attribute("Target")?)))
-                .collect();
-            if targets.is_empty() {
-                None
-            } else {
-                let mut reader = quick_xml::NsReader::from_reader(std::io::BufReader::new(
-                    zip.by_name(&sheet_path)?,
-                ));
+            let find_drawing_in_reader = |mut reader: quick_xml::NsReader<&mut dyn std::io::BufRead>| -> Result<Option<String>> {
                 let mut buf = Vec::new();
                 let mut skip = Vec::new();
                 let mut root = false;
@@ -1244,43 +1241,48 @@ pub fn insert_chart(path: &Path, sheet_name: &str, ch: &Chart) -> Result<()> {
                                 .find(|a| a.key.local_name().as_ref() == "id")
                                 .map(|a| a.value.into_owned())
                                 .ok_or_else(|| anyhow::anyhow!("绘图缺少关系标识"))?;
-                            let target = targets
+                            let target = rel_targets
                                 .get(id.as_str())
                                 .ok_or_else(|| anyhow::anyhow!("找不到工作表绘图关系"))?;
-                            break Some(crate::fixups::resolve_target(&sheet_rels_part, target));
+                            return Ok(Some(crate::fixups::resolve_target(&sheet_rels_part, target)));
                         }
                         quick_xml::events::Event::Start(e) if root => {
                             skip.clear();
                             reader.read_to_end_into(e.name(), &mut skip)?;
                         }
-                        quick_xml::events::Event::Eof => break None,
+                        quick_xml::events::Event::Eof => return Ok(None),
                         _ => {}
                     }
                 }
+            };
+            if let Some(Some(staged_sheet)) = crate::patch::staged_at(path, &sheet_path) {
+                let mut cur = std::io::Cursor::new(staged_sheet);
+                find_drawing_in_reader(quick_xml::NsReader::from_reader(&mut cur))?
+            } else {
+                let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+                let mut br = std::io::BufReader::new(zip.by_name(&sheet_path)?);
+                find_drawing_in_reader(quick_xml::NsReader::from_reader(&mut br))?
             }
         }
+    } else {
+        None
     };
 
     if let Some(dpart) = existing_drawing {
-        let mut dxml = String::new();
-        let mut drels = String::new();
-        let drels_part;
-        let has_rels;
+        let dxml = read_part_utf8(path, &dpart)?;
+        let drels_part = match dpart.rsplit_once('/') {
+            Some((d, b)) => format!("{d}/_rels/{b}.rels"),
+            None => String::new(),
+        };
+        let (drels, has_rels) = match crate::patch::stage_read_part(path, &drels_part)
+            .and_then(|b| String::from_utf8(b).ok())
         {
-            let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-            zip.by_name(&dpart)?.read_to_string(&mut dxml)?;
-            drels_part = match dpart.rsplit_once('/') {
-                Some((d, b)) => format!("{d}/_rels/{b}.rels"),
-                None => String::new(),
-            };
-            if let Ok(mut f) = zip.by_name(&drels_part) {
-                f.read_to_string(&mut drels)?;
-                has_rels = true;
-            } else {
-                drels = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>".into();
-                has_rels = false;
-            }
-        }
+            Some(s) => (s, true),
+            None => (
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>".into(),
+                false,
+            ),
+        };
         let max_rel = drels
             .split("Id=\"rId")
             .skip(1)
@@ -1314,7 +1316,7 @@ pub fn insert_chart(path: &Path, sheet_name: &str, ch: &Chart) -> Result<()> {
         anyhow::ensure!(new_rels != drels, "无法向绘图关系清单追加图表");
         let chart_name = format!("chart{chart_no}.xml");
         let mut additions = vec![(
-            format!("xl/charts/chart{chart_no}.xml"),
+            chart_part.clone(),
             chart_xml(ch).into_bytes(),
         )];
         let dpart_c = dpart.clone();
@@ -1351,7 +1353,7 @@ pub fn insert_chart(path: &Path, sheet_name: &str, ch: &Chart) -> Result<()> {
                 buf
             },
         )?;
-        return Ok(());
+        return Ok((chart_part, dpart));
     }
 
     let chart_body = chart_xml(ch);
@@ -1419,7 +1421,7 @@ pub fn insert_chart(path: &Path, sheet_name: &str, ch: &Chart) -> Result<()> {
             Ok(buf)
         },
     )?;
-    Ok(())
+    Ok((chart_part, drawing_part))
 }
 
 /// 按系列引用重新读取缓存值（支持纵向列与横向行、气泡 size_ref、散点 X/Y 成对校验）。
@@ -1571,8 +1573,7 @@ pub(crate) fn write_series_refs(path: &Path, chart: &Chart) -> Result<()> {
 fn patch_series_refs<'a>(path: &Path, part: &str,
     target: impl Fn(usize, &str, &str) -> Option<&'a str>,
 ) -> Result<()> {
-    let mut xml = String::new();
-    zip::ZipArchive::new(std::fs::File::open(path)?)?.by_name(part)?.read_to_string(&mut xml)?;
+    let xml = read_part_utf8(path, part)?;
     if let Some(updated) = series_refs_xml(&xml, target)? {
         crate::patch::append_entry(path, part, updated.as_bytes())?;
     }
@@ -1661,21 +1662,37 @@ pub fn replace_chart(path: &Path, chart_part: &str, ch: &Chart) -> Result<()> {
 
 /// 删除一个图表：摘掉 drawing 里的锚点、drawing rels 的条目、chart 部件本身及 Content_Types
 pub fn delete_chart(path: &Path, drawing_part: &str, chart_part: &str) -> Result<()> {
-    let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file)?;
-    let mut drawing = String::new();
-    {
-        let mut f = zip.by_name(drawing_part).context("drawing 部件不存在")?;
-        f.read_to_string(&mut drawing)?;
+    let owns_stage = !crate::patch::stage_active_for(path);
+    if owns_stage {
+        crate::patch::begin_stage_for(path);
     }
+    let res = delete_chart_inner(path, drawing_part, chart_part);
+    if owns_stage {
+        match res {
+            Ok(()) => {
+                crate::patch::commit_stage(path)?;
+                return Ok(());
+            }
+            Err(e) => {
+                crate::patch::clear_stage();
+                return Err(e);
+            }
+        }
+    }
+    res
+}
+
+fn delete_chart_inner(path: &Path, drawing_part: &str, chart_part: &str) -> Result<()> {
+    let drawing = crate::patch::stage_read_part(path, drawing_part)
+        .context("drawing 部件不存在")
+        .and_then(|b| String::from_utf8(b).context("drawing 部件编码无效"))?;
     let rels_part = match drawing_part.rsplit_once('/') {
         Some((d, b)) => format!("{d}/_rels/{b}.rels"),
         None => return Err(anyhow::anyhow!("drawing 路径异常")),
     };
-    let mut rels = String::new();
-    if let Ok(mut f) = zip.by_name(&rels_part) {
-        let _ = f.read_to_string(&mut rels);
-    }
+    let rels = crate::patch::stage_read_part(path, &rels_part)
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
     let file_name = chart_part.rsplit('/').next().unwrap_or(chart_part);
     let mut rid = String::new();
     for chunk in rels.split("<Relationship ").skip(1) {
@@ -1868,9 +1885,9 @@ pub(crate) fn write_chart_layout(
     path: &Path, drawing: &str, original: &[&crate::charts::Chart], wanted: &[(&str, (u32,u32,u32,u32), i32,usize)],
 ) -> Result<()> {
     anyhow::ensure!(original.len() == wanted.len(), "图表关系数量已改变");
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    let xml = crate::xlsx::read_zip_text(&mut zip, drawing)?;
-    drop(zip);
+    let raw = crate::patch::stage_read_part(path, drawing)
+        .with_context(|| format!("缺少绘图部件 {drawing}"))?;
+    let xml = crate::xlsx::patch_xml_text(&raw, drawing)?.into_owned();
     let spans = drawing_spans(&xml);
     let chart_spans: Vec<_> = spans.iter().filter_map(|&(a,b,ch)| ch.then_some((a,b))).collect();
     anyhow::ensure!(chart_spans.len() == original.len(), "图表锚点数量与关系不一致");
@@ -1907,13 +1924,7 @@ pub fn write_anchor(
     ordinal: usize,
     anchor: (u32, u32, u32, u32),
 ) -> Result<()> {
-    let mut xml = String::new();
-    {
-        let file = std::fs::File::open(path)?;
-        let mut zip = zip::ZipArchive::new(file)?;
-        let mut f = zip.by_name(drawing_part)?;
-        f.read_to_string(&mut xml)?;
-    }
+    let xml = read_part_utf8(path, drawing_part)?;
     let edited = rewrite_anchor_xml(&xml, ordinal, anchor);
     if edited != xml {
         crate::patch::append_entry(path, drawing_part, edited.as_bytes())?;
