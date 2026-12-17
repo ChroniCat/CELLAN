@@ -6175,8 +6175,8 @@ impl SheetApp {
     }
 
     pub(crate) fn add_cf_with_dxf(&mut self, want: sheetcore::cf::Dxf, kind: CfKind) {
-        let rect = self.sel_rect();
-        self.add_cf_with_dxf_opts(vec![rect], want, kind, false);
+        let ranges = crate::data_dialogs_ui::coalesce_cf_ranges(&self.sel_rects());
+        self.add_cf_with_dxf_opts(ranges, want, kind, false);
     }
 
     pub(crate) fn add_cf_with_dxf_opts(

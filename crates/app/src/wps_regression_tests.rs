@@ -8245,3 +8245,202 @@ fn cf_manager_union_display_merges_split_top_bottom_into_two_rows_with_edit_goto
         "A8:A12"
     );
 }
+
+#[test]
+fn highlight_duplicates_whole_column_empty_multi_sel_case_insensitive_and_roundtrip() {
+    use sheetcore::cf::CfKind;
+
+    let env = crate::test_env::TestEnv::new("highlight-duplicates-whole-col");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let max_row = sheetcore::sync::MAX_ROWS - 1;
+
+    let try_enter = |app: &mut SheetApp, r: u32, c: u32, text: &str| -> bool {
+        app.sel = (r, c);
+        app.sel_end = (r, c);
+        app.doc.view.extra_sel.clear();
+        app.begin_edit(Some(text.to_string()));
+        app.commit_edit(Some((1, 0)))
+    };
+
+    // 1) Empty sheet + whole column A via ribbon "HighlightDuplicates": must NOT refuse or clamp!
+    app.sel = (0, 0);
+    app.sel_end = (max_row, 0);
+    app.ribbon_action("HighlightDuplicates", &ctx);
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 1);
+    assert_eq!(app.wb.sheet(0).cf.blocks[0].ranges, vec![(0, 0, max_row, 0)]);
+    assert_eq!(app.status, "已高亮 A:A 中的重复值");
+    assert!(app.apply_undo(false), "undo should remove whole-column duplicate rule");
+    assert!(app.wb.sheet(0).cf.blocks.is_empty());
+
+    // 2) Exact user repro: column A has 1 row, column B has 10 rows (old used_bounds = row 10);
+    // select whole column A and click "CfDuplicate", then type far below at row 501 with different case.
+    assert!(try_enter(&mut app, 0, 0, "Order-ABC"));
+    for r in 0..10u32 {
+        assert!(try_enter(&mut app, r, 1, &(r + 1).to_string()));
+    }
+    app.sel = (0, 0);
+    app.sel_end = (max_row, 0);
+    app.ribbon_action("CfDuplicate", &ctx);
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 1);
+    assert_eq!(
+        app.wb.sheet(0).cf.blocks[0].ranges,
+        vec![(0, 0, max_row, 0)],
+        "whole-column highlight_duplicates must NOT clamp to current used_bounds"
+    );
+    assert_eq!(app.status, "已高亮 A:A 中的重复值");
+
+    // Drive headless frames: first render BEFORE typing row 501 (so viewport metrics & initial
+    // non-duplicate cf_stats settle just like a real interactive session).
+    let run_frame = |app: &mut SheetApp| {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 500.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.grid_scrollbars(ui);
+                app.draw_grid_pane(ui, ctx, false);
+            });
+        });
+    };
+    let init_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        run_frame(&mut app);
+        if app.caches.cf_stats.dup_text_count(0, "order-abc") == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < init_deadline,
+            "initial whole-column dup stats did not settle"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        app.caches.cf_cache.as_ref().and_then(|c| c.1.get(&(0, 0))).and_then(|o| o.fill),
+        None,
+        "A1 should not highlight while unique"
+    );
+
+    // Enter a duplicate far below old used_bounds (row 500 = A501) in lowercase.
+    assert!(try_enter(&mut app, 500, 0, "order-abc"));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        run_frame(&mut app);
+        if app.caches.cf_stats.dup_text_count(0, "order-abc") == 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "whole-column dup stats did not settle after entering row 501"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let sh0 = app.wb.sheet(0);
+    let ov_top = sheetcore::cf::overlay_at(&sh0.cf, &app.caches.cf_stats, sh0, 0, 0, |_, _, _| false);
+    let ov_bot = sheetcore::cf::overlay_at(&sh0.cf, &app.caches.cf_stats, sh0, 500, 0, |_, _, _| false);
+    assert_eq!(ov_top.fill, Some([255, 199, 206]), "A1 must highlight once A501 enters case-insensitive duplicate");
+    assert_eq!(ov_bot.fill, Some([255, 199, 206]), "A501 far below initial used_bounds must highlight");
+    assert_eq!(
+        app.caches.cf_cache.as_ref().and_then(|c| c.1.get(&(500, 0))).and_then(|o| o.fill),
+        Some([255, 199, 206]),
+        "live viewport cf_cache at row 501 must reflect A501 highlight (scroll={:?}, keys={:?})",
+        app.doc.view.scroll,
+        app.caches.cf_cache.as_ref().map(|c| c.1.keys().copied().collect::<Vec<_>>())
+    );
+    // Scroll back to top (row 0) and confirm A1 is highlighted in the live viewport cf_cache too.
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.doc.view.scroll = egui::Vec2::ZERO;
+    run_frame(&mut app);
+    assert_eq!(
+        app.caches.cf_cache.as_ref().and_then(|c| c.1.get(&(0, 0))).and_then(|o| o.fill),
+        Some([255, 199, 206]),
+        "live viewport cf_cache after scrolling to top must reflect A1 highlight"
+    );
+
+    // 3) Ctrl multi-selection of non-adjacent whole columns C:C and E:E.
+    app.sel = (0, 2);
+    app.sel_end = (max_row, 2);
+    app.doc.view.extra_sel = vec![(0, 4, max_row, 4)];
+    app.highlight_duplicates();
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 2);
+    assert_eq!(
+        app.wb.sheet(0).cf.blocks[1].ranges,
+        vec![(0, 2, max_row, 2), (0, 4, max_row, 4)]
+    );
+    assert_eq!(app.status, "已高亮 C:C ∪ E:E 中的重复值");
+    assert!(try_enter(&mut app, 3, 2, "SKU-01"));
+    assert!(try_enter(&mut app, 400, 4, "sku-01"));
+    let mut multi_stats = sheetcore::cf::CfStats::default();
+    sheetcore::cf::refresh_stats(app.wb.sheet(0), &mut multi_stats);
+    assert_eq!(
+        sheetcore::cf::overlay_at(&app.wb.sheet(0).cf, &multi_stats, app.wb.sheet(0), 3, 2, |_, _, _| false).fill,
+        Some([255, 199, 206])
+    );
+    assert_eq!(
+        sheetcore::cf::overlay_at(&app.wb.sheet(0).cf, &multi_stats, app.wb.sheet(0), 400, 4, |_, _, _| false).fill,
+        Some([255, 199, 206])
+    );
+
+    // 4) AI data_operation(highlight_duplicates, range="G:G") preserves whole column too.
+    let ai_call = crate::ai_agent::ToolCallSpec {
+        name: "data_operation".into(),
+        arguments: serde_json::json!({
+            "op": "highlight_duplicates",
+            "range": "G:G"
+        }),
+    };
+    let crate::ai_agent::AiToolOutput::Ready(_, ai_res) = app.execute_ai_tool(&ai_call, &ctx) else {
+        panic!("highlight_duplicates AI tool must finish synchronously");
+    };
+    assert_eq!(ai_res["ok"], true, "AI highlight_duplicates failed: {ai_res}");
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 3);
+    assert_eq!(app.wb.sheet(0).cf.blocks[2].ranges, vec![(0, 6, max_row, 6)]);
+
+    // 5) Undo / Redo roundtrip on the whole-column rule.
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 2);
+    assert!(app.apply_undo(true));
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 3);
+    assert_eq!(app.wb.sheet(0).cf.blocks[2].ranges, vec![(0, 6, max_row, 6)]);
+
+    // 6) XLSX save & reopen roundtrip keeps whole-column ranges and highlights new lower rows.
+    let xlsx_path = env.path("highlight-dup-whole-col.xlsx");
+    sheetcore::xlsx::save(&xlsx_path, &app.wb).expect("save xlsx");
+    let mut reopened = sheetcore::xlsx::load(&xlsx_path).expect("reopen xlsx");
+    assert_eq!(reopened.sheet(0).cf.blocks.len(), 3);
+    assert_eq!(reopened.sheet(0).cf.blocks[0].ranges, vec![(0, 0, max_row, 0)]);
+    assert_eq!(
+        reopened.sheet(0).cf.blocks[1].ranges,
+        vec![(0, 2, max_row, 2), (0, 4, max_row, 4)]
+    );
+    assert_eq!(reopened.sheet(0).cf.blocks[2].ranges, vec![(0, 6, max_row, 6)]);
+    assert!(matches!(
+        reopened.sheet(0).cf.blocks[0].rules[0].kind,
+        CfKind::Dup { unique: false, .. }
+    ));
+    reopened.sheet_mut(0).set(1200, 6, Cell { value: Value::Text("TagX".into()), formula: None });
+    reopened.sheet_mut(0).set(2400, 6, Cell { value: Value::Text("tagx".into()), formula: None });
+    let mut reopen_stats = sheetcore::cf::CfStats::default();
+    sheetcore::cf::refresh_stats(reopened.sheet(0), &mut reopen_stats);
+    assert_eq!(
+        sheetcore::cf::overlay_at(&reopened.sheet(0).cf, &reopen_stats, reopened.sheet(0), 2400, 6, |_, _, _| false).fill,
+        Some([255, 199, 206])
+    );
+
+    // 7) Sheet protection (without FormatCells) rejects highlight_duplicates with zero side effects.
+    let blocks_before = app.wb.sheet(0).cf.blocks.len();
+    let undo_before = app.undo.depth();
+    app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+    app.sel = (0, 8);
+    app.sel_end = (max_row, 8);
+    app.doc.view.extra_sel.clear();
+    app.highlight_duplicates();
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), blocks_before, "protected sheet must not add CF rule");
+    assert_eq!(app.undo.depth(), undo_before, "rejected highlight_duplicates must not record undo");
+}

@@ -12826,8 +12826,8 @@ impl SheetApp {
 
     /// 给选区加一条条件格式规则（支持完整 Undo/Redo 与权限保护）
     fn add_cf(&mut self, kind: sheetcore::cf::CfKind) {
-        let rect = self.sel_rect();
-        self.add_cf_with_opts(vec![rect], kind, false);
+        let ranges = crate::data_dialogs_ui::coalesce_cf_ranges(&self.sel_rects());
+        self.add_cf_with_opts(ranges, kind, false);
     }
 
     pub(crate) fn add_cf_with_opts(

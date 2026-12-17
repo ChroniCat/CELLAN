@@ -833,6 +833,33 @@ fn canonical_num_bits(n: f64) -> Option<u64> {
     }
 }
 
+/// 重复值/唯一值规则的文本规范化键（与 Excel/WPS 一致，不区分大小写；
+/// 纯 ASCII 小写/数字/汉字零分配，短 ASCII 混合大小写走栈缓冲零堆分配）。
+#[inline]
+fn with_dup_text_key<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    if s.is_ascii() {
+        if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+            return f(s);
+        }
+        if s.len() <= 128 {
+            let mut buf = [0u8; 128];
+            for (dst, &b) in buf[..s.len()].iter_mut().zip(s.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            if let Ok(lower) = std::str::from_utf8(&buf[..s.len()]) {
+                return f(lower);
+            }
+        }
+        let owned = s.to_ascii_lowercase();
+        return f(&owned);
+    }
+    if s.chars().all(|c| !c.is_uppercase() && c.to_lowercase().eq(std::iter::once(c))) {
+        return f(s);
+    }
+    let owned = s.to_lowercase();
+    f(&owned)
+}
+
 #[derive(Clone, Debug, Default)]
 struct DupSliceCounts {
     nums: Vec<(u64, usize)>,
@@ -858,11 +885,13 @@ fn dup_slice_counts(slice: &PageSlice) -> std::sync::Arc<DupSliceCounts> {
         }
         v.with_display_str(|s| {
             if !s.is_empty() {
-                if let Some(cnt) = text_map.get_mut(s) {
-                    *cnt += 1;
-                } else {
-                    text_map.insert(std::sync::Arc::from(s), 1);
-                }
+                with_dup_text_key(s, |k| {
+                    if let Some(cnt) = text_map.get_mut(k) {
+                        *cnt += 1;
+                    } else {
+                        text_map.insert(std::sync::Arc::from(k), 1);
+                    }
+                });
             }
         });
     };
@@ -871,10 +900,10 @@ fn dup_slice_counts(slice: &PageSlice) -> std::sync::Arc<DupSliceCounts> {
             ns.for_each_occupied_in(slice.start, end, |_, n| {
                 if let Some(nb) = canonical_num_bits(n) {
                     *num_map.entry(nb).or_insert(0) += 1;
-                } else if let Some(cnt) = text_map.get_mut("#NUM!") {
+                } else if let Some(cnt) = text_map.get_mut("#num!") {
                     *cnt += 1;
                 } else {
-                    text_map.insert(std::sync::Arc::from("#NUM!"), 1);
+                    text_map.insert(std::sync::Arc::from("#num!"), 1);
                 }
             });
         }
@@ -889,11 +918,13 @@ fn dup_slice_counts(slice: &PageSlice) -> std::sync::Arc<DupSliceCounts> {
                         && let Value::Text(s) = &dict[code]
                         && !s.is_empty()
                     {
-                        if let Some(cur) = text_map.get_mut(s.as_ref()) {
-                            *cur += cnt as usize;
-                        } else {
-                            text_map.insert(std::sync::Arc::from(s.as_ref()), cnt as usize);
-                        }
+                        with_dup_text_key(s.as_ref(), |k| {
+                            if let Some(cur) = text_map.get_mut(k) {
+                                *cur += cnt as usize;
+                            } else {
+                                text_map.insert(std::sync::Arc::from(k), cnt as usize);
+                            }
+                        });
                     }
                 }
             } else {
@@ -998,7 +1029,7 @@ pub struct CfStats {
     pub percentiles: HashMap<(usize, u64), f64>,
     /// 前/后 N 项规则通过 `select_nth_unstable_by` 预计算的精确阈值 `(block_idx, rule_idx) -> threshold`
     pub top_thresholds: HashMap<(usize, usize), f64>,
-    /// 重复值/唯一值规则预聚合频次表（block 序号 → 非数值显示文本 → 频次），避免逐格整列扫描
+    /// 重复值/唯一值规则预聚合频次表（block 序号 → 小写规范化非数值显示文本 → 频次），避免逐格整列扫描
     pub dup_counts: HashMap<usize, HashMap<String, usize>>,
     /// 重复值/唯一值规则预聚合规范化数值频次表（block 序号 → canonical `f64` bits → 频次），避免逐数堆格式化
     pub(crate) dup_num_counts: HashMap<usize, crate::sort_filter::FxHashMap<u64, usize>>,
@@ -1014,6 +1045,20 @@ impl CfStats {
         canonical_num_bits(n)
             .and_then(|bits| self.dup_num_counts.get(&block)?.get(&bits).copied())
             .unwrap_or(0)
+    }
+
+    /// 查询某个条件格式块内非数值文本（不区分大小写）的频次。
+    pub fn dup_text_count(&self, block: usize, text: &str) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        with_dup_text_key(text, |k| {
+            self.dup_counts
+                .get(&block)
+                .and_then(|m| m.get(k))
+                .copied()
+                .unwrap_or(0)
+        })
     }
 
     /// 块级预求值所有非易失、位置无关的 `CfvoKind::Formula` 阈值（每个规则块仅求值 1 次），
@@ -1661,11 +1706,13 @@ fn compute_stats_with_slices(
                     } else {
                         val.with_display_str(|s| {
                             if !s.is_empty() {
-                                if let Some(c) = dups.get_mut(s) {
-                                    *c += 1;
-                                } else {
-                                    dups.insert(s.to_string(), 1);
-                                }
+                                with_dup_text_key(s, |k| {
+                                    if let Some(c) = dups.get_mut(k) {
+                                        *c += 1;
+                                    } else {
+                                        dups.insert(k.to_string(), 1);
+                                    }
+                                });
                             }
                         });
                     }
@@ -2553,9 +2600,11 @@ impl<'a> RowRules<'a> {
                                     && !text_dups.is_empty()
                                 {
                                     raw.with_display_str(|s| {
-                                        if let Some(&c) = text_dups.get(s) {
-                                            n += c;
-                                        }
+                                        with_dup_text_key(s, |k| {
+                                            if let Some(&c) = text_dups.get(k) {
+                                                n += c;
+                                            }
+                                        });
                                     });
                                 }
                                 if *unique { n == 1 } else { n > 1 }
@@ -2564,18 +2613,22 @@ impl<'a> RowRules<'a> {
                                 if key.is_empty() {
                                     return false;
                                 }
-                                let mut n = stats
-                                    .dup_counts
-                                    .get(&bi)
-                                    .and_then(|m| m.get(key))
-                                    .copied()
-                                    .unwrap_or(0);
+                                let mut n = with_dup_text_key(key, |k| {
+                                    stats
+                                        .dup_counts
+                                        .get(&bi)
+                                        .and_then(|m| m.get(k))
+                                        .copied()
+                                        .unwrap_or(0)
+                                });
                                 if matches!(raw, Value::Text(_))
                                     && let Some(num_dups) = stats.dup_num_counts.get(&bi)
                                     && !num_dups.is_empty()
                                     && let Ok(nv) = key.trim().parse::<f64>()
                                     && let Some(bits) = canonical_num_bits(nv)
-                                    && crate::model::with_formatted_number(nv, |fmt| fmt == key)
+                                    && crate::model::with_formatted_number(nv, |fmt| {
+                                        fmt.eq_ignore_ascii_case(key)
+                                    })
                                 {
                                     n += num_dups.get(&bits).copied().unwrap_or(0);
                                 }
@@ -2587,24 +2640,28 @@ impl<'a> RowRules<'a> {
                             if key.is_empty() {
                                 return false;
                             }
-                            let mut cnt = 0usize;
-                            for (ri_idx, &rect) in block.ranges.iter().enumerate() {
-                                for (cref, cell) in sheet.iter_rect_views(rect) {
-                                    let dup_rect =
-                                        block.ranges[..ri_idx].iter().any(|&(r1, c1, r2, c2)| {
-                                            cref.row >= r1
-                                                && cref.row <= r2
-                                                && cref.col >= c1
-                                                && cref.col <= c2
-                                        });
-                                    if !dup_rect
-                                        && cell.value().with_display_str(|s| s == key)
-                                    {
-                                        cnt += 1;
+                            with_dup_text_key(key, |norm_key| {
+                                let mut cnt = 0usize;
+                                for (ri_idx, &rect) in block.ranges.iter().enumerate() {
+                                    for (cref, cell) in sheet.iter_rect_views(rect) {
+                                        let dup_rect =
+                                            block.ranges[..ri_idx].iter().any(|&(r1, c1, r2, c2)| {
+                                                cref.row >= r1
+                                                    && cref.row <= r2
+                                                    && cref.col >= c1
+                                                    && cref.col <= c2
+                                            });
+                                        if !dup_rect
+                                            && cell.value().with_display_str(|s| {
+                                                with_dup_text_key(s, |ns| ns == norm_key)
+                                            })
+                                        {
+                                            cnt += 1;
+                                        }
                                     }
                                 }
-                            }
-                            if *unique { cnt == 1 } else { cnt > 1 }
+                                if *unique { cnt == 1 } else { cnt > 1 }
+                            })
                         })
                     };
                     if matched {
@@ -4264,13 +4321,18 @@ mod wave5_cf_incremental_tests {
         assert!((got_p50 - expected_p50).abs() < 1e-9);
         assert!(overlay_at(&sh.cf, &st, &sh, 900, 1, |_, _, _| false).fill.is_none());
 
-        // Edit 1 cell in Block 1 (turn UNIQUE_ONE into duplicate by writing UNIQUE_ONE at row 10):
-        // Block 0 stays untouched and Block 1 updates incrementally via PageSlice delta!
-        sh.set(10, 1, Cell { value: Value::Text("UNIQUE_ONE".into()), formula: None });
+        // Edit 1 cell in Block 1 (turn UNIQUE_ONE into duplicate by writing unique_one at row 10):
+        // Block 0 stays untouched and Block 1 updates incrementally via PageSlice delta (case-insensitive)!
+        sh.set(10, 1, Cell { value: Value::Text("unique_one".into()), formula: None });
         assert!(refresh_stats(&sh, &mut st));
-        assert_eq!(st.dup_counts[&1].get("UNIQUE_ONE"), Some(&2));
+        assert_eq!(st.dup_text_count(1, "UNIQUE_ONE"), 2);
+        assert_eq!(st.dup_counts[&1].get("unique_one"), Some(&2));
         assert_eq!(
             overlay_at(&sh.cf, &st, &sh, 900, 1, |_, _, _| false).fill,
+            Some([255, 199, 206])
+        );
+        assert_eq!(
+            overlay_at(&sh.cf, &st, &sh, 10, 1, |_, _, _| false).fill,
             Some([255, 199, 206])
         );
     }
@@ -4675,5 +4737,89 @@ mod wave5_cf_incremental_tests {
         assert_eq!(IconMark::from_set("3Symbols2"), Some((IconStyle::Symbols, 3)));
         assert_eq!(IconMark::from_set("4TrafficLights"), Some((IconStyle::TrafficLights, 4)));
         assert_eq!(IconMark::from_set("5Boxes"), Some((IconStyle::Boxes, 5)));
+    }
+
+    #[test]
+    fn dup_case_insensitive_and_whole_column_dynamic_growth() {
+        let mut sh = Sheet::new("DupWholeCol");
+        sh.cf.dxfs.push(Dxf { fill: Some([255, 199, 206]), ..Default::default() });
+        sh.cf.dxfs.push(Dxf { fill: Some([198, 239, 206]), ..Default::default() });
+        // Block 0: whole column A (`A:A`), Dup + Unique rules on an initially empty sheet.
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 1_048_575, 0)],
+            rules: vec![
+                CfRule { kind: CfKind::Dup { unique: false, dxf: 0 }, stop: false, priority: 1 },
+                CfRule { kind: CfKind::Dup { unique: true, dxf: 1 }, stop: false, priority: 2 },
+            ],
+            pivot: false,
+        });
+        // Block 1: overlapping ranges on column C (`C1:C11` + `C6:C16`) to exercise non-disjoint fallback.
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 2, 10, 2), (5, 2, 15, 2)],
+            rules: vec![CfRule {
+                kind: CfKind::Dup { unique: false, dxf: 0 },
+                stop: false,
+                priority: 3,
+            }],
+            pivot: false,
+        });
+
+        // 1) Initially empty sheet: stats initialize cleanly without error.
+        let mut st = CfStats::default();
+        assert!(refresh_stats(&sh, &mut st));
+        assert!(st.dup_counts[&0].is_empty());
+
+        // 2) Add unique values on page 0 -> only Unique rule hits.
+        sh.set(0, 0, Cell { value: Value::Text("Alice".into()), formula: None });
+        sh.set(1, 0, Cell { value: Value::Text("Bob".into()), formula: None });
+        sh.set(2, 0, Cell { value: Value::Text("ÉCOLE".into()), formula: None });
+        assert!(refresh_stats(&sh, &mut st));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 0, 0, |_, _, _| false).fill, Some([198, 239, 206]));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 1, 0, |_, _, _| false).fill, Some([198, 239, 206]));
+
+        // 3) Type case-differing duplicates far below (page 2, row 500 & 600): incremental PageSlice
+        // delta must pick up the new pages and match case-insensitively (ASCII + Unicode).
+        sh.set(500, 0, Cell { value: Value::Text("alice".into()), formula: None });
+        sh.set(600, 0, Cell { value: Value::Text("école".into()), formula: None });
+        assert!(refresh_stats(&sh, &mut st));
+        assert_eq!(st.dup_text_count(0, "ALICE"), 2);
+        assert_eq!(st.dup_text_count(0, "École"), 2);
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 0, 0, |_, _, _| false).fill, Some([255, 199, 206]));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 500, 0, |_, _, _| false).fill, Some([255, 199, 206]));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 2, 0, |_, _, _| false).fill, Some([255, 199, 206]));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 600, 0, |_, _, _| false).fill, Some([255, 199, 206]));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 1, 0, |_, _, _| false).fill, Some([198, 239, 206]));
+
+        // 4) Unpopulated CfStats fallback (`!has_stats`) must match the exact same case-insensitive result.
+        let empty_stats = CfStats::default();
+        assert_eq!(
+            overlay_at(&sh.cf, &empty_stats, &sh, 0, 0, |_, _, _| false).fill,
+            Some([255, 199, 206])
+        );
+        assert_eq!(
+            overlay_at(&sh.cf, &empty_stats, &sh, 500, 0, |_, _, _| false).fill,
+            Some([255, 199, 206])
+        );
+        assert_eq!(
+            overlay_at(&sh.cf, &empty_stats, &sh, 1, 0, |_, _, _| false).fill,
+            Some([198, 239, 206])
+        );
+
+        // 5) Overlapping-range block: "Mix" + "mix" match case-insensitively, while "Only" inside the
+        // overlap (row 7) is NOT double-counted as a duplicate.
+        sh.set(2, 2, Cell { value: Value::Text("Mix".into()), formula: None });
+        sh.set(7, 2, Cell { value: Value::Text("Only".into()), formula: None });
+        sh.set(12, 2, Cell { value: Value::Text("mix".into()), formula: None });
+        assert!(refresh_stats(&sh, &mut st));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 2, 2, |_, _, _| false).fill, Some([255, 199, 206]));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 12, 2, |_, _, _| false).fill, Some([255, 199, 206]));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 7, 2, |_, _, _| false).fill, None);
+
+        // 6) Editing row 500 back to a unique value clears duplicate highlight on both row 0 and row 500.
+        sh.set(500, 0, Cell { value: Value::Text("Charlie".into()), formula: None });
+        assert!(refresh_stats(&sh, &mut st));
+        assert_eq!(st.dup_text_count(0, "alice"), 1);
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 0, 0, |_, _, _| false).fill, Some([198, 239, 206]));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 500, 0, |_, _, _| false).fill, Some([198, 239, 206]));
     }
 }

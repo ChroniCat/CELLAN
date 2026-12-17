@@ -381,16 +381,14 @@ impl SheetApp {
         if self.edit_blocked() {
             return;
         }
-        let (r1, c1, mut r2, mut c2) = self.sel_rect();
-        if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
-            if let Some((_, _, ur2, uc2)) = self.wb.sheet(self.sheet_idx).used_bounds() {
-                r2 = r2.min(ur2.max(r1));
-                c2 = c2.min(uc2.max(c1));
-            } else {
-                self.status = "选区内暂无数据可高亮重复项".into();
-                return;
-            }
+        if !self.finish_pending_edit() {
+            return;
         }
+        let ranges = crate::data_dialogs_ui::coalesce_cf_ranges(&self.sel_rects());
+        if ranges.is_empty() {
+            return;
+        }
+        let range_label = crate::data_dialogs_ui::format_cf_union_ranges(&ranges);
         let want = sheetcore::cf::Dxf {
             bold: false,
             italic: false,
@@ -410,7 +408,7 @@ impl SheetApp {
                 .unwrap_or(0)
                 + 1;
             cf.blocks.push(sheetcore::cf::CfBlock {
-                ranges: vec![(r1, c1, r2, c2)],
+                ranges: ranges.clone(),
                 rules: vec![sheetcore::cf::CfRule {
                     kind: sheetcore::cf::CfKind::Dup {
                         unique: false,
@@ -424,7 +422,7 @@ impl SheetApp {
             true
         }) && self.net.is_none()
         {
-            self.status = format!("已高亮 {}:{} 中的重复值", cell_name(r1, c1), cell_name(r2, c2));
+            self.status = format!("已高亮 {range_label} 中的重复值");
         }
     }
 
