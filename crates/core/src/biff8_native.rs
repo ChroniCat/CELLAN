@@ -1554,6 +1554,32 @@ fn ensure_staged_on_disk(
     Ok(())
 }
 
+/// Put the stage back to the unmodified source before retrying a failed write.
+fn restore_pristine_stage(
+    source: &Path,
+    staged: &Path,
+    src_digest: [u8; 32],
+    in_memory: bool,
+    in_mem_cfb: &mut Option<Vec<u8>>,
+    staged_on_disk: &mut bool,
+) -> Result<()> {
+    if in_memory {
+        let bytes = std::fs::read(source)?;
+        let actual: [u8; 32] = Sha256::digest(&bytes).into();
+        ensure!(actual == src_digest, "来源已被其他进程修改");
+        if *staged_on_disk {
+            std::fs::write(staged, &bytes)?;
+        }
+        *in_mem_cfb = Some(bytes);
+    } else {
+        std::fs::copy(source, staged)?;
+        ensure!(digest(staged)? == src_digest, "来源已被其他进程修改");
+        *in_mem_cfb = None;
+        *staged_on_disk = true;
+    }
+    Ok(())
+}
+
 fn write_staged_bytes_and_digest(staged: &Path, cfb_bytes: &[u8]) -> Result<[u8; 32]> {
     if cfb_bytes.len() >= 1024 * 1024 {
         let mut write_res: Result<()> = Ok(());
@@ -3699,6 +3725,16 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
                 ) {
                     Ok(out) => return Ok(out),
                     Err(err) if cached_hit => {
+                        // The failed attempt may already have committed its stream and grown
+                        // the WPS XF table. Retry from the untouched source.
+                        restore_pristine_stage(
+                            source,
+                            staged,
+                            src_digest,
+                            src_len <= IN_MEMORY_LIMIT,
+                            &mut in_mem_cfb,
+                            &mut staged_on_disk,
+                        )?;
                         if let Some((re_base, re_diag, re_complete)) =
                             load_biff_fast_for_stage(staged, &data, has_vba)?
                         {
