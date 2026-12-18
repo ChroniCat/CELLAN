@@ -3911,6 +3911,13 @@ impl SheetApp {
     }
 
     pub(crate) fn open_goto_dlg(&mut self, tab: u8) {
+        if self.find_jobs.find_scan.is_some() {
+            return;
+        }
+        self.find_jobs.find_navigation = None;
+        self.find.find_all_open = false;
+        self.find.scroll_to_hit = None;
+        self.find.replace_formula_results = false;
         // 优先预填最近一次跳转前位置（goto_history 栈顶），使 F5 / Ctrl+G 直接回车可返回原位
         let default_ref = self
             .doc.analysis.goto_history
@@ -4582,6 +4589,7 @@ impl SheetApp {
         };
         if !ime_or_menu_busy && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             release_dlg_focus(ctx, cached_ref_id);
+            self.find.open = false;
             return;
         }
         let enter_pressed = !ime_or_menu_busy
@@ -4634,15 +4642,14 @@ impl SheetApp {
 
         let pal = crate::theme::palette();
         let mut active_ref_id = cached_ref_id;
-        ui_kit::window(
-            ctx,
-            tr("定位", "Go To"),
-            if en { 540.0_f32 } else { 480.0_f32 },
-        )
+        let mut page = crate::find_replace::GOTO_TAB;
+        crate::find_replace::navigation_window(ctx, true)
         .open(&mut open)
-        .resizable(false)
-        .collapsible(false)
         .show(ctx, |ui| {
+            crate::find_replace::navigation_tabs(ui, &mut page, true);
+            if page != crate::find_replace::GOTO_TAB {
+                return;
+            }
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
 
@@ -4910,6 +4917,21 @@ impl SheetApp {
             }
         });
 
+        if page != crate::find_replace::GOTO_TAB {
+            release_dlg_focus(ctx, active_ref_id);
+            crate::find_replace::set_compact_find_bar(ctx, false);
+            self.find.tab = page;
+            if self.find.open {
+                self.find.dialog_kb_active = true;
+                self.find.focus_select_query = true;
+                self.find.results_dirty = self.find.has_query();
+            } else {
+                self.find_open_new_session();
+            }
+            ctx.request_repaint();
+            return;
+        }
+
         if enter_pressed && !exec_ref && exec_special.is_none() {
             if st.tab == 0 {
                 exec_ref = true;
@@ -4943,6 +4965,7 @@ impl SheetApp {
         if open && !close {
             self.dialogs.cell_sheet.goto_dlg = Some(st);
         } else {
+            self.find.open = false;
             release_dlg_focus(ctx, active_ref_id);
         }
     }

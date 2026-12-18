@@ -232,6 +232,9 @@ fn find_results_show_last_match_beyond_five_hundred_and_only_report_current_coun
     assert_eq!(app.current_find_count(), Some(525));
     app.find.find = "其他".into();
     assert_eq!(app.current_find_count(), None);
+    app.find.find = "同名".into();
+    app.sel = (200, 0);
+    app.sel_end = app.sel;
     let frame = |app: &mut SheetApp, events| ctx.run(egui::RawInput {
         screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 700.0))),
         events, ..Default::default()
@@ -244,6 +247,21 @@ fn find_results_show_last_match_beyond_five_hundred_and_only_report_current_coun
         }
         _ => None,
     });
+    let click = |app: &mut SheetApp, pos| {
+        for pressed in [true, false] {
+            let _ = frame(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        frame(app, vec![])
+    };
+    let prev = locate(&initial, "上一个").expect("结果窗口应提供上一个按钮");
+    let last = click(&mut app, prev);
+    assert_eq!(app.sel, (524, 0));
+    assert!(locate(&last, "A525").is_some(), "首次上一个应滚动到最后一条");
+    let next = locate(&last, "下一个").expect("结果窗口应提供下一个按钮");
+    let initial = click(&mut app, next);
+    assert_eq!(app.sel, (0, 0));
     let first = locate(&initial, "A1").expect("首条匹配应可见");
     let mut after = frame(&mut app, vec![egui::Event::PointerMoved(first), egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -30_000.0), modifiers: egui::Modifiers::NONE,
@@ -253,6 +271,12 @@ fn find_results_show_last_match_beyond_five_hundred_and_only_report_current_coun
         after = frame(&mut app, vec![]);
     }
     assert!(locate(&after, "A525").is_some(), "最后一条结果必须能滚进视口");
+
+    app.find.find = "其他".into();
+    let prev = locate(&after, "上一个").unwrap();
+    let _ = click(&mut app, prev);
+    assert_eq!(app.sel, (0, 0), "查询变化后不能跳到旧列表的末项");
+    assert_eq!(app.current_find_count(), Some(0));
 }
 
 #[test]
@@ -4385,7 +4409,8 @@ fn long_comment_editor_scrolls_stays_in_viewport_and_supports_find_and_jump() {
     app.sel = (10, 5);
     app.sel_end = (10, 5);
     app.open_note_editor_at(Some(&ctx), Some(egui::pos2(540.0, 620.0)));
-    let win_id = egui::Id::new(("note_sticky_editor", 0usize, 10u32, 5u32));
+    let window_salt = crate::note_editor_dialog::note_editor_window_id(0, 10, 5);
+    let win_id = egui::Id::new(("dlgwin_id", window_salt)).with("area");
 
     let mut widths = Vec::new();
     let mut last_out = None;
@@ -4831,6 +4856,61 @@ fn wps_ctrl_e_edit_commit_formatted_dates_numeric_and_refinement() {
     app.flash_fill_from_shortcut();
     assert!(app.dialogs.data.ff_dlg.is_none());
     assert!(!app.status.is_empty());
+}
+
+#[test]
+fn find_replace_goto_tabs_share_one_window_and_keep_the_search() {
+    let _env = crate::test_env::TestEnv::new("find-replace-goto-tabs");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    app.ribbon_action("ReplaceOpen", &ctx);
+    app.find.find = "货款".into();
+    app.find.replace = "应收货款".into();
+    let frame = |app: &mut SheetApp, events| ctx.run(egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1100.0, 900.0))),
+        events, ..Default::default()
+    }, |ctx| app.find_dialog(ctx));
+    let click_tab = |app: &mut SheetApp, name: &str| {
+        let _ = frame(app, vec![]);
+        let out = frame(app, vec![]);
+        let pos = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == name
+                && s.clip_rect.contains(t.visual_bounding_rect().center()) =>
+                Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).expect("visible dialog tab");
+        for pressed in [true, false] {
+            let _ = frame(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    };
+    click_tab(&mut app, "定位");
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_some());
+    click_tab(&mut app, "查找");
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_none());
+    assert!(app.find.open && app.find.tab == 0);
+    click_tab(&mut app, "替换");
+    assert_eq!(app.find.tab, 1);
+    assert_eq!(app.find.find, "货款");
+    assert_eq!(app.find.replace, "应收货款");
+
+    app.ribbon_action("GotoSpecialOpen", &ctx);
+    assert_eq!(app.dialogs.cell_sheet.goto_dlg.as_ref().unwrap().tab, 1);
+    click_tab(&mut app, "替换");
+    assert!(app.find.open && app.find.tab == 1);
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_none());
+
+    let shortcut = |key| egui::Event::Key {
+        key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND,
+    };
+    let _ = frame(&mut app, vec![]);
+    let _ = frame(&mut app, vec![shortcut(Key::G)]);
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_some());
+    let _ = frame(&mut app, vec![]);
+    let _ = frame(&mut app, vec![shortcut(Key::F)]);
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_none());
+    assert!(app.find.open && app.find.tab == 0);
 }
 
 #[test]
