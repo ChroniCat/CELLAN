@@ -400,8 +400,8 @@ impl SheetApp {
                 p.x >= origin.x + head_w
                     && p.y >= origin.y + hh
                     && (self.interaction.grid_press.is_some()
-                        || !(self.editing.is_none()
-                            && (hit_zones.hit_selection_border(p) || hit_zones.hit_fill_handle(p))))
+                        || (self.clipboard.format_painter.is_none() && !(self.editing.is_none()
+                            && (hit_zones.hit_selection_border(p) || hit_zones.hit_fill_handle(p)))))
                     && !self.pointer_over_canvas_object(view, tb_rects, p)
                     && !self.interaction.ctx_rects.iter().any(|r| r.contains(p))
                     && !self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
@@ -502,6 +502,7 @@ impl SheetApp {
 
         // 悬停在选区边框：给四向移动光标（与按下锁定移动的 SelectionHitZones 完全一致，所见即所得）
         if grid_input_enabled
+            && self.clipboard.format_painter.is_none()
             && self.editing.is_none()
             && self.interaction.grid_press.is_none()
             && self.interaction.cell_move.is_none()
@@ -1137,10 +1138,11 @@ impl SheetApp {
             resp.rect.max,
         )
         .intersect(painter.clip_rect());
-        let dv_btn_rect = (self.editing.is_none() && self.clipboard.format_painter.is_none())
+        let painting = self.clipboard.format_painter.is_some();
+        let dv_btn_rect = (self.editing.is_none() && !painting)
             .then(|| self.dv_arrow_rect(sel_box, grid_clip))
             .flatten();
-        let totals_btn_rect = (!readonly && self.editing.is_none() && self.clipboard.format_painter.is_none())
+        let totals_btn_rect = (!readonly && self.editing.is_none() && !painting)
             .then(|| self.table_totals_arrow_rect(sel_box, grid_clip))
             .flatten();
         // 按下即落锚点（Excel 的行为）。egui 的 clicked() 要等松开、drag_started() 要等超过阈值，
@@ -1154,7 +1156,11 @@ impl SheetApp {
                 && ui.input(|i| i.pointer.primary_pressed());
             if pressed {
                 self.interaction.cell_move_armed = None;
-                if let Some(p) = ui.ctx().input(|i| i.pointer.press_origin()) {
+                // egui clears press_origin when press and release arrive in the same frame.
+                let press_pos = ui.input(|i| i.pointer.press_origin()).or_else(|| {
+                    (painting && resp.clicked()).then(|| resp.interact_pointer_pos()).flatten()
+                });
+                if let Some(p) = press_pos {
                     let over_overlay = self.interaction.ctx_rects.iter().any(|r| r.contains(p))
                         || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
                         || ui_kit::pointer_over_floating_window(ctx, p)
@@ -1179,11 +1185,12 @@ impl SheetApp {
                     let in_outer_fringe = (press_shift || press_ctrl) && !sel_box.contains(p);
                     let on_dropdown_btn = dv_btn_rect.is_some_and(|r| r.contains(p))
                         || totals_btn_rect.is_some_and(|r| r.contains(p));
-                    let on_border = self.editing.is_none()
+                    let selection_handles_enabled = self.editing.is_none() && !painting;
+                    let on_border = selection_handles_enabled
                         && !on_dropdown_btn
                         && !in_outer_fringe
                         && hit_zones.hit_selection_border(p);
-                    let on_handle = self.editing.is_none()
+                    let on_handle = selection_handles_enabled
                         && !on_dropdown_btn
                         && !in_outer_fringe
                         && hit_zones.hit_fill_handle(p);
@@ -1310,6 +1317,7 @@ impl SheetApp {
                             None => (r, c),
                         };
                         let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
+                        let ctrl = ctrl && !painting;
                         if let Some(mode) = self.apply_cell_selection_press(hit, ctrl, shift) {
                             if matches!(mode, GridPressMode::Hyperlink) {
                                 self.interaction.grid_press = None;
@@ -1329,6 +1337,10 @@ impl SheetApp {
                 }
             }
         }
+        let painter_anchor = match self.interaction.grid_press_mode {
+            GridPressMode::Replace { anchor } | GridPressMode::ShiftExtend { anchor } => Some(anchor),
+            _ => None,
+        };
         let was_press_hyperlink = matches!(self.interaction.grid_press_mode, GridPressMode::Hyperlink);
         let was_press_none = matches!(self.interaction.grid_press_mode, GridPressMode::None);
         let was_press_modifier = matches!(
@@ -1499,12 +1511,28 @@ impl SheetApp {
                         Some((mr1, mc1, _, _)) => (mr1, mc1),
                         None => (r, c),
                     };
-                    // Ctrl+点击：打开超链接（含静态超链接与 `=HYPERLINK(...)` 公式链接，不移动选区）
+                    if let Some(source) = self.clipboard.format_painter.as_ref() {
+                        ctx.data_mut(|d| d.remove::<(u64, usize, (u32, u32))>(last_body_click_id));
+                        if let Some(anchor) = painter_anchor {
+                            let target = if was_press_modifier {
+                                hit
+                            } else if self.caches.cf_inputs.merges.at(anchor.0, anchor.1).is_some() {
+                                anchor
+                            } else {
+                                let (r1, c1, r2, c2) = source.rect;
+                                (
+                                    (anchor.0 + (r2 - r1)).min(sheetcore::sync::MAX_ROWS - 1),
+                                    (anchor.1 + (c2 - c1)).min(sheetcore::sync::MAX_COLS - 1),
+                                )
+                            };
+                            self.finish_painter_gesture(anchor, target, was_press_modifier);
+                        }
+                        return;
+                    }
+                    // Ctrl+点击打开超链接，不移动选区。
                     let ctrl_click = ui.input(|i| i.modifiers.command || i.modifiers.ctrl) || armed_ctrl_copy;
-                    let painter_was_active = self.clipboard.format_painter.is_some();
-                    let hit_dropdown_btn = !painter_was_active
-                        && (dv_btn_rect.is_some_and(|btn| btn.contains(pos))
-                            || totals_btn_rect.is_some_and(|btn| btn.contains(pos)));
+                    let hit_dropdown_btn = dv_btn_rect.is_some_and(|btn| btn.contains(pos))
+                        || totals_btn_rect.is_some_and(|btn| btn.contains(pos));
                     let shift = ui.input(|i| i.modifiers.shift);
                     if hit_dropdown_btn {
                         // 点击外部数据验证或表格汇总下拉按钮时保留当前选区，由对应下拉组件响应
@@ -1534,9 +1562,6 @@ impl SheetApp {
                             }
                             ctx.request_repaint();
                         }
-                    }
-                    if self.clipboard.format_painter.is_some() {
-                        self.apply_format_painter();
                     }
                     // 双击单元格：透视表可折叠行/列标签先切换展开/折叠，数据格下钻明细，其余可重命名标题进入原地编辑。
                     // egui 的 double_clicked 仅按时间窗口判定而不校验两次点击坐标，这里校验两次点击落在同一格且非刚提交编辑，
@@ -1583,12 +1608,11 @@ impl SheetApp {
             }
         }
         // 拖选目标区域后松手再套格式（按下时选区还没长完）
-        if grid_input_enabled && self.clipboard.format_painter.is_some() && resp.drag_stopped() {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                if pos.x > origin.x + head_w && pos.y > origin.y + hh {
-                    self.apply_format_painter();
-                }
-            }
+        if grid_input_enabled && self.clipboard.format_painter.is_some() && resp.drag_stopped()
+            && let Some(anchor) = painter_anchor
+            && let Some(pos) = resp.interact_pointer_pos().filter(|p| grid_clip.contains(*p))
+        {
+            self.finish_painter_gesture(anchor, (view.y.index_at(pos.y), view.x.index_at(pos.x)), was_press_modifier);
         }
 
         if grid_input_enabled && !readonly && self.editing.is_none()
@@ -1623,6 +1647,18 @@ impl SheetApp {
                     });
                 }
             }
+        }
+    }
+
+    fn finish_painter_gesture(&mut self, anchor: (u32, u32), target: (u32, u32), shift: bool) {
+        if self.apply_selection_span(anchor, target, shift) {
+            // 普通选区将一个完整合并块压缩为锚点，格式提交需要使用该块的实际范围。
+            let rect = self.sel_rect();
+            let expanded = self.expand_single_merge_rect(rect);
+            if expanded != rect {
+                self.interaction.nav_rect = Some(expanded);
+            }
+            self.apply_format_painter();
         }
     }
 

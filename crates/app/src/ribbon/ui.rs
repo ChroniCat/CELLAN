@@ -4720,6 +4720,28 @@ mod compact_tests {
     }
 
     #[test]
+    fn format_painter_toggle_handles_real_ribbon_double_click() {
+        let _env = crate::test_env::TestEnv::new("ribbon-format-painter-double-click");
+        let mut probe = RibbonProbe::new(1440.0, false);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        probe.app.workspace.has_open_workbook = true;
+        probe.click("格式刷");
+        assert!(!probe.app.clipboard.format_painter.as_ref().unwrap().continuous);
+        probe.click("格式刷");
+        assert!(probe.app.clipboard.format_painter.as_ref().unwrap().continuous);
+        let output = probe.settled();
+        let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+        let (_, button) = nodes.iter().find(|(_, node)| node.label() == Some("格式刷")).unwrap();
+        assert_eq!(button.toggled(), Some(egui::accesskit::Toggled::True));
+        // 让下一次点击发生在双击间隔之外。
+        for _ in 0..36 {
+            probe.frame(vec![]);
+        }
+        probe.click("格式刷");
+        assert!(probe.app.clipboard.format_painter.is_none());
+    }
+
+    #[test]
     fn ribbon_display_menu_respects_preference_and_short_window() {
         use egui::{Event, Key, Modifiers};
         let _env = crate::test_env::TestEnv::new("ribbon-display-choice");

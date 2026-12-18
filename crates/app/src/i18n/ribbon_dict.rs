@@ -133,7 +133,7 @@ pub(super) const RIBBON_TEXT_EN: &[(&str, &str)] = &[
     ("仅复制数值（纯文本）", "Copy Values Only (Plain Text)"),
     ("复制为图片", "Copy as Picture"),
     ("格式刷", "Format Painter"),
-    ("将当前单元格的格式应用到其他位置", "Copy formatting from the current selection and apply it elsewhere"),
+    ("单击刷一次，双击连续刷。点选目标起点，或拖选目标区域。Esc 结束", "Click to paint once or double-click to keep painting. Click the starting cell or drag over the target range. Press Esc to finish."),
     ("字体", "Font"),
     ("设置字体格式（Ctrl+1）", "Font Settings (Ctrl+1)"),
     ("字体名，回车应用", "Font family (press Enter to apply)"),

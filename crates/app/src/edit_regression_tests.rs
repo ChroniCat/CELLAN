@@ -19271,6 +19271,173 @@ fn excel_border_drag_blocks_fast_micro_slip_and_allows_deliberate_move() {
 }
 
 #[test]
+fn format_painter_edge_and_fill_handle_drags_paint_styles_without_moving_inputs() {
+    let _env = crate::test_env::TestEnv::new("format-painter-drag");
+    for handle in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let mut style = app.wb.styles.get(0).clone();
+        style.border[3] = sheetcore::style::Border { style: 2, color: [12, 34, 56] };
+        let sid = app.wb.styles.intern(style);
+        app.wb.sheet_mut(0).set_style(1, 1, sid);
+        for r in 1..=4 {
+            app.wb.sheet_mut(0).set(r, 1, number(10. + f64::from(r)));
+        }
+        app.sel = (1, 1);
+        app.sel_end = app.sel;
+        app.ribbon_action("BorderDrawGrid", &ctx);
+        app.clipboard.painter_double = handle;
+        app.ribbon_action("FormatPainter", &ctx);
+        assert!(app.clipboard.border_brush.is_none());
+        let (cols, rows) = app.view_axes();
+        let x = HEAD_W + if handle { cols.pos(2) - 0.5 } else { cols.pos(1) + 15. };
+        let start = egui::pos2(x, HEAD_H + rows.pos(2) - 0.5);
+        let end = egui::pos2(x, HEAD_H + rows.pos(4) + 10.);
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(start)]);
+        drag_grid(&mut app, &ctx, start, end);
+        assert_eq!(app.undo.depth(), (1, 0), "handle={handle}, {}", app.status);
+        assert_eq!(app.clipboard.format_painter.is_some(), handle);
+        for r in 1..=4 {
+            assert_eq!(app.wb.sheet(0).style_of(r, 1), sid);
+            assert_eq!(app.wb.sheet(0).value(r, 1), Value::Number(10. + f64::from(r)));
+        }
+        app.do_undo(false);
+        for r in 2..=4 {
+            assert_eq!(app.wb.sheet(0).style_of(r, 1), 0);
+        }
+    }
+}
+
+#[test]
+fn format_painter_ribbon_preserves_merged_and_empty_styled_sources_and_toggles_mode() {
+    let _env = crate::test_env::TestEnv::new("format-painter-ribbon-sources");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let mut style = app.wb.styles.get(0).clone();
+    style.border[1] = sheetcore::style::Border { style: 4, color: [62, 33, 77] };
+    let sid = app.wb.styles.intern(style);
+    app.wb.sheet_mut(0).merge_range(1, 1, 2, 2);
+    app.wb.sheet_mut(0).set_style(2, 2, sid);
+    app.wb.sheet_mut(0).set_style(19, 8, sid);
+    let (cols, rows) = app.view_axes();
+    let corner = egui::pos2(HEAD_W + cols.pos(2) + 12., HEAD_H + rows.pos(2) + 8.);
+    click_grid(&mut app, &ctx, corner);
+    assert_eq!((app.sel, app.sel_end), ((1, 1), (1, 1)));
+    app.ribbon_action("FormatPainter", &ctx);
+    let p = app.clipboard.format_painter.as_ref().unwrap();
+    assert_eq!(p.rect, (1, 1, 2, 2));
+    assert_eq!(p.merges, [(0, 0, 1, 1)]);
+    assert_eq!(p.styles[1][1], sid);
+    assert!(!p.continuous);
+    assert!(app.ctl_state("FormatPainter").checked);
+    app.clipboard.painter_double = true;
+    app.ribbon_action("FormatPainter", &ctx);
+    assert!(app.clipboard.format_painter.as_ref().unwrap().continuous);
+    app.ribbon_action("FormatPainter", &ctx);
+    assert!(app.clipboard.format_painter.is_none());
+    assert!(!app.ctl_state("FormatPainter").checked);
+
+    app.sel = (0, 0);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, sheetcore::sync::MAX_COLS - 1);
+    app.ribbon_action("FormatPainter", &ctx);
+    let p = app.clipboard.format_painter.as_ref().unwrap();
+    assert_eq!(p.rect, (0, 0, 19, 8));
+    assert_eq!(p.styles[19][8], sid);
+}
+
+#[test]
+fn format_painter_click_checks_remote_lock_across_expanded_target() {
+    let _env = crate::test_env::TestEnv::new("format-painter-expanded-lock");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let mut style = app.wb.styles.get(0).clone();
+    style.bold = true;
+    let sid = app.wb.styles.intern(style);
+    for c in 0..2 {
+        app.wb.sheet_mut(0).set_style(0, c, sid);
+    }
+    app.net = Some(crate::net::host_for_test(95, "我", "painter", "t").0);
+    app.doc.collab.locks.request(0, 2, 3, 96, "丁", 0);
+    app.sel = (0, 0);
+    app.sel_end = (0, 1);
+    app.ribbon_action("FormatPainter", &ctx);
+    app.wb.dirty = false;
+    let (cols, rows) = app.view_axes();
+    let target = egui::pos2(HEAD_W + cols.pos(2) + 12., HEAD_H + rows.pos(2) + 7.);
+    click_grid(&mut app, &ctx, target);
+    assert!(app.status.contains("丁"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).style_of(2, 2), 0);
+    assert_eq!(app.wb.sheet(0).style_of(2, 3), 0);
+    assert_eq!(app.undo.depth(), (0, 0));
+    assert!(!app.wb.dirty);
+}
+
+#[test]
+fn format_painter_click_copies_source_rectangle_and_drag_respects_smaller_target() {
+    let env = crate::test_env::TestEnv::new("format-painter-source-rectangle");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let border = sheetcore::style::Border { style: 3, color: [7, 40, 99] };
+    for r in 0..2 {
+        for c in 0..2 {
+            let mut style = app.wb.styles.get(0).clone();
+            style.bold = true;
+            if r == 1 { style.border[3] = border; }
+            if c == 1 { style.border[1] = border; }
+            let sid = app.wb.styles.intern(style);
+            app.wb.sheet_mut(0).set_style(r, c, sid);
+            app.wb.sheet_mut(0).set(3 + r, 3 + c, number(40. + f64::from(r + c)));
+        }
+    }
+    app.sel = (0, 0);
+    app.sel_end = (1, 1);
+    app.clipboard.painter_double = true;
+    app.ribbon_action("FormatPainter", &ctx);
+    let (cols, rows) = app.view_axes();
+    let target = egui::pos2(HEAD_W + cols.pos(3) + 12., HEAD_H + rows.pos(3) + 7.);
+    let start = egui::pos2(target.x, HEAD_H + rows.pos(7) + 7.);
+    let end = egui::pos2(HEAD_W + cols.pos(4) + 12., start.y);
+    click_grid(&mut app, &ctx, target);
+    assert_eq!(app.undo.depth(), (1, 0), "{}", app.status);
+    for r in 0..2 {
+        for c in 0..2 {
+            assert_eq!(app.wb.sheet(0).style_of(3 + r, 3 + c), app.wb.sheet(0).style_of(r, c));
+            assert_eq!(app.wb.sheet(0).value(3 + r, 3 + c), Value::Number(40. + f64::from(r + c)));
+        }
+    }
+    let path = env.path("painted.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    for r in 0..2 {
+        for c in 0..2 {
+            let sheet = reopened.sheet(0);
+            let style = reopened.styles.get(sheet.style_of(3 + r, 3 + c));
+            assert_eq!(style.border[1], if c == 1 { border } else { Default::default() });
+            assert_eq!(style.border[3], if r == 1 { border } else { Default::default() });
+            assert_eq!(sheet.value(3 + r, 3 + c), Value::Number(40. + f64::from(r + c)));
+        }
+    }
+    drag_grid(&mut app, &ctx, start, end);
+    for c in 0..2 {
+        assert_eq!(app.wb.sheet(0).style_of(7, 3 + c), app.wb.sheet(0).style_of(0, c));
+        assert_eq!(app.wb.sheet(0).style_of(8, 3 + c), 0);
+    }
+    assert_eq!(app.undo.depth(), (2, 0));
+    let outside = egui::pos2(840., start.y);
+    drag_grid(&mut app, &ctx, start, outside);
+    assert_eq!(app.undo.depth(), (2, 0), "拖出网格后松开应放弃本次刷格式");
+    assert!(app.clipboard.format_painter.is_some());
+    app.do_undo(false);
+    app.do_undo(false);
+    for r in 3..=4 {
+        for c in 3..=4 {
+            assert_eq!(app.wb.sheet(0).style_of(r, c), 0);
+        }
+    }
+}
+
+
+#[test]
 fn excel_border_drag_and_fill_drag_cancel_cleanly_on_escape() {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
