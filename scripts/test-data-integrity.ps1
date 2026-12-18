@@ -1089,6 +1089,7 @@ try {
         "ai_agent::model_eval::model_eval_business_cases_verify_delivery_and_usage",
         "ai_agent::model_eval::model_eval_reads_only_the_selected_profile_without_migrating_it",
         "ai_agent::model_eval::model_eval_rejects_unsafe_scripts_and_partial_usage",
+        "ai_sandbox::tests::scrub_variants_preserve_unicode_drive_and_unc_paths",
         "ai_sandbox::host_ops::job_rules::tests::business_evaluation_checks_concrete_host_calls_before_execution",
         "ai_sandbox::host_ops::job_rules::tests::business_rules_only_retain_uniform_bounded_column_selectors",
         "ai_sandbox::host_ops::job_rules::tests::business_rules_preview_prevents_other_export_routes",

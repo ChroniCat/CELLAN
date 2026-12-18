@@ -2887,6 +2887,22 @@ from pathlib import Path
     assert_eq!(snippet, "ModuleNotFoundError: No module named 'PIL'");
 }
 
+#[test]
+fn scrub_variants_preserve_unicode_drive_and_unc_paths() {
+    use super::fs_guard::collect_scrub_variants;
+    use std::collections::BTreeSet;
+
+    let mut drive = BTreeSet::new();
+    collect_scrub_variants(Path::new(r"\\?\D:\颜色\报表.xlsx"), &mut drive);
+    assert!(drive.contains(r"D:\颜色\报表.xlsx"));
+    assert!(drive.contains("D:/颜色/报表.xlsx"));
+
+    let mut unc = BTreeSet::new();
+    collect_scrub_variants(Path::new(r"\\?\uNc\server\颜色"), &mut unc);
+    assert!(unc.contains(r"\\server\颜色"));
+    assert!(unc.contains("//server/颜色"));
+}
+
 /// Verifies `AiExecutionMode` (`Confirm` / `Auto` / `Turbo`) persistence in `ai.ini`
 /// and exact per-tool confirmation policy matrix.
 #[test]

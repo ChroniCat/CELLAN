@@ -3009,13 +3009,13 @@ pub(crate) fn collect_scrub_variants(path: &Path, out: &mut BTreeSet<String>) {
                 out.insert(stripped.replace('\\', "/"));
             }
             // Handle verbatim UNC paths (`\\?\UNC\server\share\...` -> `\\server\share\...`).
-            if stripped.len() > 4 && stripped[..4].eq_ignore_ascii_case(r"UNC\") {
-                let unc_tail = &stripped[4..];
-                if unc_tail.len() >= 3 {
-                    let unc = format!(r"\\{unc_tail}");
-                    out.insert(unc.clone());
-                    out.insert(unc.replace('\\', "/"));
-                }
+            if let Some((prefix, unc_tail)) = stripped.split_at_checked(4)
+                && prefix.eq_ignore_ascii_case(r"UNC\")
+                && unc_tail.len() >= 3
+            {
+                let unc = format!(r"\\{unc_tail}");
+                out.insert(unc.clone());
+                out.insert(unc.replace('\\', "/"));
             }
         }
     }
