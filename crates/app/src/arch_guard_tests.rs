@@ -2131,7 +2131,7 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/app_dialogs/data.rs", 1),
     ("crates/app/src/app_dialogs/formulas.rs", 1),
     ("crates/app/src/cell_edit.rs", 2),
-    ("crates/app/src/cell_edit_ops.rs", 4),
+    ("crates/app/src/cell_edit_ops.rs", 3),
     ("crates/app/src/chart_ui.rs", 1),
     ("crates/app/src/collaboration/events.rs", 6),
     ("crates/app/src/collaboration/pivot_sync.rs", 1),

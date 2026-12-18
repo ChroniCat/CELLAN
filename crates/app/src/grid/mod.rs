@@ -2607,7 +2607,7 @@ impl SheetApp {
                 && handle_clip.height() >= 1.0
                 && handle_clip.expand(3.0).contains(sel_box.right_bottom());
         let mut fill_handle_clicked_pos: Option<egui::Pos2> = None;
-        if !readonly && self.editing.is_none() {
+        if !readonly && self.editing.is_none() && self.clipboard.format_painter.is_none() {
             let hx = sx + sw;
             let hy = sy + sh;
             if let Some(handle) = hit_zones.fill_handle_visual.filter(|_| handle_corner_visible) {
@@ -3696,12 +3696,17 @@ impl SheetApp {
         {
             return;
         }
+        let body_cursor = if self.clipboard.format_painter.is_some() {
+            egui::CursorIcon::Crosshair
+        } else {
+            egui::CursorIcon::Cell
+        };
         // 正在网格正文拖选时（即使指针暂移出网格触发边缘自动滚动）保持单元格十字光标
         if self.interaction.grid_press.is_some()
             && !self.interaction.drag_cancelled_until_release
             && ui.input(|i| i.pointer.primary_down())
         {
-            ctx.set_cursor_icon(egui::CursorIcon::Cell);
+            ctx.set_cursor_icon(body_cursor);
             return;
         }
         if !surface.response.hovered() {
@@ -3727,7 +3732,8 @@ impl SheetApp {
             return;
         }
         // Ctrl 悬停在超链接单元格上时给出手型指针提示可直接点击跳转
-        if !surface.readonly
+        if self.clipboard.format_painter.is_none()
+            && !surface.readonly
             && self.editing.is_none()
             && ui.input(|i| i.modifiers.command || i.modifiers.ctrl)
         {
@@ -3750,7 +3756,7 @@ impl SheetApp {
                 return;
             }
         }
-        ctx.set_cursor_icon(egui::CursorIcon::Cell);
+        ctx.set_cursor_icon(body_cursor);
     }
 }
 

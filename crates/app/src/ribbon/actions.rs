@@ -53,6 +53,41 @@ fn size_text(v: f32) -> String {
     }
 }
 
+/// Bound whole-row/column captures before allocating the dense source pattern.
+fn painter_source_rect(sheet: &sheetcore::Sheet, rect: crate::grid::CellRect) -> Option<crate::grid::CellRect> {
+    const MAX_SOURCE_CELLS: u64 = 200_000;
+    let (r1, c1, r2, c2) = rect;
+    let fits = |r: u32, c: u32| u64::from(r - r1 + 1) * u64::from(c - c1 + 1) <= MAX_SOURCE_CELLS;
+    if fits(r2, c2) {
+        return Some(rect);
+    }
+
+    let mut bottom = sheet.row_styles.spans_in_range(r1, r2).last().map_or(r1, |s| s.end);
+    let mut right = sheet.col_styles.spans_in_range(c1, c2).last().map_or(c1, |s| s.end);
+    for (t, l, b, r) in sheet.used_bounds().into_iter()
+        .chain(sheet.merges.iter().copied())
+        .chain(sheet.cf.blocks.iter().flat_map(|block| block.ranges.iter().copied()))
+    {
+        if t <= r2 && l <= c2 && b >= r1 && r >= c1 {
+            bottom = bottom.max(b.min(r2));
+            right = right.max(r.min(c2));
+        }
+    }
+    if !fits(bottom, right) {
+        return None;
+    }
+    sheet.styles.visit_rect_style_runs(rect, |col, _, row, _| {
+        bottom = bottom.max(row);
+        right = right.max(col);
+        if fits(bottom, right) {
+            std::ops::ControlFlow::Continue(())
+        } else {
+            std::ops::ControlFlow::Break(())
+        }
+    });
+    fits(bottom, right).then_some((r1, c1, bottom, right))
+}
+
 impl SheetApp {
     /// 控件状态：等价于 MS-CUSTOMUI 的 get* 回调（对外入口，借用当前格样式零克隆）。
     pub fn ctl_state(&self, id: &str) -> CtlState {
@@ -81,6 +116,7 @@ impl SheetApp {
                     st.tip = Some("剪贴板里没有可粘贴的内容".into());
                 }
             }
+            "FormatPainter" => st.checked = self.clipboard.format_painter.is_some(),
             "FmtLockCells" => st.checked = cur.locked,
             "PivotShowFilterPages" => st.enabled = self.can_show_pivot_filter_pages(),
             "Undo" => st.enabled = self.command_enabled("Undo"),
@@ -898,20 +934,22 @@ impl SheetApp {
             "CopyValuesText" => self.copy_values_text_only(ctx),
             "CopyAsPicture" => self.copy_selection_as_picture(ctx),
             "FormatPainter" => {
-                let (r1, c1, mut r2, mut c2) = self.sel_rect();
-                if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
-                    if let Some((_, _, ur2, uc2)) = self.wb.sheet(self.sheet_idx).used_bounds() {
-                        r2 = r2.min(ur2.max(r1));
-                        c2 = c2.min(uc2.max(c1));
+                let continuous = std::mem::take(&mut self.clipboard.painter_double);
+                if let Some(painter) = &mut self.clipboard.format_painter {
+                    if continuous {
+                        painter.continuous = true;
+                        self.status = "格式刷（连续）：点选或拖选目标区域，Esc 结束".into();
                     } else {
-                        r2 = r1;
-                        c2 = c1;
+                        self.clipboard.format_painter = None;
+                        self.status = "格式刷已取消".into();
                     }
-                }
-                if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
-                    self.status = "源区域太大（超过 20 万格），请缩小选区后再用格式刷".into();
                     return;
                 }
+                let source = self.expand_single_merge_rect(self.sel_rect());
+                let Some((r1, c1, r2, c2)) = painter_source_rect(self.wb.sheet(self.sheet_idx), source) else {
+                    self.status = "源区域太大（超过 20 万格），请缩小选区后再用格式刷".into();
+                    return;
+                };
                 let mut styles = Vec::with_capacity((r2 - r1 + 1) as usize);
                 let mut merges = Vec::new();
                 let mut cf_blocks = Vec::new();
@@ -969,8 +1007,10 @@ impl SheetApp {
                         cf_dxfs = sheet.cf.dxfs.clone();
                     }
                 }
-                let continuous = self.clipboard.painter_double;
-                self.clipboard.painter_double = false;
+                self.clipboard.border_brush = None;
+                self.clipboard.border_brush_start = None;
+                self.clear_grid_press();
+                self.interaction.cell_move_armed = None;
                 self.clipboard.format_painter = Some(FormatPainter {
                     rect: (r1, c1, r2, c2),
                     styles,
@@ -984,7 +1024,7 @@ impl SheetApp {
                 self.status = if continuous {
                     "格式刷（连续）：选择目标区域，Esc 结束".into()
                 } else {
-                    "格式刷：选择目标区域".into()
+                    "格式刷：点选目标起点，或拖选要套用的区域，Esc 取消".into()
                 };
             }
             "GrowFont" | "FontGrow" => {

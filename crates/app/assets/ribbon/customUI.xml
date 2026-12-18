@@ -92,7 +92,7 @@
                 <button id="CopyAsPicItem" label="复制为图片" imageMso="PastePic" onAction="CopyAsPicture"/>
               </menu>
             </splitButton>
-            <button id="FormatPainter" label="格式刷" imageMso="Brush" screentip="将当前单元格的格式应用到其他位置" onAction="FormatPainter" sizeString="69" keytip="FP"/>
+            <toggleButton id="FormatPainter" label="格式刷" imageMso="Brush" screentip="单击刷一次，双击连续刷。点选目标起点，或拖选目标区域。Esc 结束" onAction="FormatPainter" sizeString="69" keytip="FP"/>
           </box>
         </group>
 

@@ -3082,20 +3082,19 @@ pub(crate) fn translate_cf_rules(
     }
 }
 
-/// 将格式刷捕获的相对合并单元格与条件格式块高效平铺到目标区域（同时服务常规路径与 >16,384 格 CoW 批处理路径）。
-pub(crate) fn apply_painter_merges_and_cf(
+/// 将格式刷捕获的相对合并单元格平铺到目标区域。
+fn apply_painter_merges(
     sheet: &mut sheetcore::model::Sheet,
-    p: &FormatPainter,
+    merges: &[(u32, u32, u32, u32)],
     target: (u32, u32, u32, u32),
     sh: u32,
     sw: u32,
 ) {
     const MAX_PAINTER_TILED_MERGES: usize = 100_000;
-    const MAX_PAINTER_TILED_CF_RANGES: usize = 65_536;
     let (tr1, tc1, tr2, tc2) = target;
 
-    // 1. 平铺源区域内的相对合并格：用空间索引 `merges.any_overlapping_rect` 判冲突，避免 O(N×M) 线性扫描
-    if !p.merges.is_empty() {
+    // 平铺源区域内的相对合并格：用空间索引 `merges.any_overlapping_rect` 判冲突，避免 O(N×M) 线性扫描
+    if !merges.is_empty() {
         const MAX_PAINTER_MERGE_CHECKS: usize = 200_000;
         let mut to_add: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut checks = 0usize;
@@ -3103,7 +3102,7 @@ pub(crate) fn apply_painter_merges_and_cf(
         'merges_outer: while tr1.saturating_add(tr_off) <= tr2 {
             let mut tc_off = 0u32;
             while tc1.saturating_add(tc_off) <= tc2 {
-                for &(dr1, dc1, dr2, dc2) in &p.merges {
+                for &(dr1, dc1, dr2, dc2) in merges {
                     checks += 1;
                     if checks > MAX_PAINTER_MERGE_CHECKS {
                         break 'merges_outer;
@@ -3136,109 +3135,6 @@ pub(crate) fn apply_painter_merges_and_cf(
             sheet.merge_ranges(to_add);
         }
     }
-
-    // 2. 平铺命中源区域的条件格式块（整块/整高/整宽自动折叠为紧凑矩形，避免大选区产生百万碎片范围）
-    if !p.cf_blocks.is_empty() {
-        let mut dxf_map = Vec::with_capacity(p.cf_dxfs.len());
-        for dxf in &p.cf_dxfs {
-            if let Some(pos) = sheet.cf.dxfs.iter().position(|x| x == dxf) {
-                dxf_map.push(pos);
-            } else {
-                dxf_map.push(sheet.cf.dxfs.len());
-                sheet.cf.dxfs.push(dxf.clone());
-            }
-        }
-        for blk in &p.cf_blocks {
-            let mut tiled_ranges: Vec<(u32, u32, u32, u32)> = Vec::new();
-            if blk.ranges.len() == 1 && blk.ranges[0] == (0, 0, sh - 1, sw - 1) {
-                tiled_ranges.push((tr1, tc1, tr2, tc2));
-            } else {
-                for &(dr1, dc1, dr2, dc2) in &blk.ranges {
-                    let full_h = dr1 == 0 && dr2 + 1 >= sh;
-                    let full_w = dc1 == 0 && dc2 + 1 >= sw;
-                    if full_h && full_w {
-                        tiled_ranges.push((tr1, tc1, tr2, tc2));
-                    } else if full_h {
-                        let mut tc_off = 0u32;
-                        while tc1.saturating_add(tc_off) <= tc2
-                            && tiled_ranges.len() < MAX_PAINTER_TILED_CF_RANGES
-                        {
-                            let nc1 = tc1 + tc_off + dc1;
-                            let nc2 = (tc1 + tc_off + dc2).min(tc2);
-                            if nc1 <= nc2 {
-                                tiled_ranges.push((tr1, nc1, tr2, nc2));
-                            }
-                            let Some(next_c) = tc_off.checked_add(sw) else {
-                                break;
-                            };
-                            tc_off = next_c;
-                        }
-                    } else if full_w {
-                        let mut tr_off = 0u32;
-                        while tr1.saturating_add(tr_off) <= tr2
-                            && tiled_ranges.len() < MAX_PAINTER_TILED_CF_RANGES
-                        {
-                            let nr1 = tr1 + tr_off + dr1;
-                            let nr2 = (tr1 + tr_off + dr2).min(tr2);
-                            if nr1 <= nr2 {
-                                tiled_ranges.push((nr1, tc1, nr2, tc2));
-                            }
-                            let Some(next_r) = tr_off.checked_add(sh) else {
-                                break;
-                            };
-                            tr_off = next_r;
-                        }
-                    } else {
-                        let mut tr_off = 0u32;
-                        'cf_tile_outer: while tr1.saturating_add(tr_off) <= tr2 {
-                            let mut tc_off = 0u32;
-                            while tc1.saturating_add(tc_off) <= tc2 {
-                                let nr1 = tr1 + tr_off + dr1;
-                                let nc1 = tc1 + tc_off + dc1;
-                                let nr2 = (tr1 + tr_off + dr2).min(tr2);
-                                let nc2 = (tc1 + tc_off + dc2).min(tc2);
-                                if nr1 <= nr2 && nc1 <= nc2 {
-                                    tiled_ranges.push((nr1, nc1, nr2, nc2));
-                                    if tiled_ranges.len() >= MAX_PAINTER_TILED_CF_RANGES {
-                                        break 'cf_tile_outer;
-                                    }
-                                }
-                                let Some(next_c) = tc_off.checked_add(sw) else {
-                                    break;
-                                };
-                                tc_off = next_c;
-                            }
-                            let Some(next_r) = tr_off.checked_add(sh) else {
-                                break;
-                            };
-                            tr_off = next_r;
-                        }
-                    }
-                }
-            }
-            if !tiled_ranges.is_empty() {
-                let mut rules = blk.rules.clone();
-                for r_item in &mut rules {
-                    r_item.kind.remap_dxf(&dxf_map);
-                }
-                if let (Some(&(rel_r1, rel_c1, _, _)), Some(&(dst_r1, dst_c1, _, _))) =
-                    (blk.ranges.first(), tiled_ranges.first())
-                {
-                    let src_ar = p.rect.0.saturating_add(rel_r1);
-                    let src_ac = p.rect.1.saturating_add(rel_c1);
-                    let dr = i64::from(dst_r1) - i64::from(src_ar);
-                    let dc = i64::from(dst_c1) - i64::from(src_ac);
-                    translate_cf_rules(&mut rules, dr, dc, &sheet.name);
-                }
-                sheet.cf.blocks.push(sheetcore::cf::CfBlock {
-                    ranges: tiled_ranges,
-                    rules,
-                    pivot: false,
-                });
-                sheet.cf_dirty = true;
-            }
-        }
-    }
 }
 
 /// 仅向 `CfSheet` 平铺格式刷携带的条件格式块，便于经由统一条件格式事务路径（`mutate_cf`）提交并协作同步。
@@ -3255,7 +3151,7 @@ fn apply_painter_cf_to_sheet(
         return false;
     }
     let (tr1, tc1, tr2, tc2) = target;
-    let before = cf.clone();
+    let previous_sizes = (cf.dxfs.len(), cf.blocks.len());
     let mut dxf_map = Vec::with_capacity(p.cf_dxfs.len());
     for dxf in &p.cf_dxfs {
         if let Some(pos) = cf.dxfs.iter().position(|x| x == dxf) {
@@ -3354,7 +3250,7 @@ fn apply_painter_cf_to_sheet(
             });
         }
     }
-    *cf != before
+    previous_sizes != (cf.dxfs.len(), cf.blocks.len())
 }
 
 /// 格式刷：把源区域样式（含同簿跨表、合并格与条件格式）按行列重复铺到当前选区，支持撤销。
@@ -3390,13 +3286,7 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
     }
     let si = host.ctx_mut().sheet_idx;
     let allow_painter_merges = !host.rect_overlaps_any_pivot(si, (tr1, tc1, tr2, tc2));
-    let p_eff = if allow_painter_merges || p.merges.is_empty() {
-        p.clone()
-    } else {
-        let mut stripped = p.clone();
-        stripped.merges.clear();
-        stripped
-    };
+    let merges = if allow_painter_merges { p.merges.as_slice() } else { &[] };
     if !host.has_net() && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
         if !host.check_sparse_rect_preflight(si, (tr1, tc1, tr2, tc2), &[], "格式刷") {
             return;
@@ -3543,7 +3433,10 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
                         }
                     }
                 }
-                apply_painter_merges_and_cf(sheet, &p_eff, eff_target, sh, sw);
+                apply_painter_merges(sheet, merges, eff_target, sh, sw);
+                if apply_painter_cf_to_sheet(&mut sheet.cf, &sheet.name, &p, eff_target, sh, sw) {
+                    sheet.cf_dirty = true;
+                }
             }
             let focus = (si, ctx.sel.0, ctx.sel.1);
             (before_sheet, focus, clamped_note)
@@ -3583,28 +3476,27 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
         let mut wire = Vec::new();
         let before_merges = ctx.wb.sheet(si).merges.to_vec();
         let sheet_name = ctx.wb.sheet(si).name.clone();
-        let mut p_merges_only = p_eff.clone();
-        p_merges_only.cf_blocks.clear();
         {
             let sheet = &mut ctx.wb.sheets[si];
             for (row, col) in keys {
                 let sid = p.styles[((row - tr1) % sh) as usize][((col - tc1) % sw) as usize];
                 let before_style = sheet.style_of(row, col);
-                if before_style != sid {
-                    let value = sheet.get(row, col).map(|c| c.into_owned()).unwrap_or_default();
-                    changes.push(sheetcore::undo::CellDelta {
-                        dynamic: None,
-                        sheet: si,
-                        row,
-                        col,
-                        before: value.clone(),
-                        after: value,
-                        before_style,
-                        after_style: sid,
-                    });
+                if before_style == sid {
+                    continue;
                 }
+                let value = sheet.get(row, col).map(|c| c.into_owned()).unwrap_or_default();
+                changes.push(sheetcore::undo::CellDelta {
+                    dynamic: None,
+                    sheet: si,
+                    row,
+                    col,
+                    before: value.clone(),
+                    after: value,
+                    before_style,
+                    after_style: sid,
+                });
                 sheet.set_style(row, col, sid);
-                if in_collab && before_style != sid {
+                if in_collab {
                     wire.push((
                         row,
                         col,
@@ -3613,7 +3505,7 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
                     ));
                 }
             }
-            apply_painter_merges_and_cf(sheet, &p_merges_only, (tr1, tc1, tr2, tc2), sh, sw);
+            apply_painter_merges(sheet, merges, (tr1, tc1, tr2, tc2), sh, sw);
         }
         let after_merges = ctx.wb.sheet(si).merges.to_vec();
         let focus = (si, ctx.sel.0, ctx.sel.1);
@@ -3662,18 +3554,17 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
         );
     }
     let ctx = host.ctx_mut();
-    ctx.wb.dirty = true;
     if p.continuous {
         *ctx.status = "格式刷（连续）：继续选择目标区域，Esc 结束".into();
     } else {
         *ctx.format_painter = None;
         *ctx.status = "已套用格式".into();
     }
-    if !p_eff.cf_blocks.is_empty() {
+    if !p.cf_blocks.is_empty() {
         host.commit_cf_edits(
             "格式刷（条件格式）",
             Box::new(move |cf| {
-                apply_painter_cf_to_sheet(cf, &sheet_name, &p_eff, (tr1, tc1, tr2, tc2), sh, sw)
+                apply_painter_cf_to_sheet(cf, &sheet_name, &p, (tr1, tc1, tr2, tc2), sh, sw)
             }),
         );
     }
@@ -4184,6 +4075,37 @@ mod tests {
         host.sel_end = (2, 1);
         merge_across(&mut host);
         assert_eq!(host.wb.sheet(0).merges, vec![(1, 0, 1, 1), (2, 0, 2, 1)]);
+    }
+
+    #[test]
+    fn format_painter_matching_inherited_border_preserves_inheritance_and_clean_history() {
+        let mut host = MockCellStyleHost::new();
+        let mut style = host.wb.styles.get(0).clone();
+        style.border[3].style = 2;
+        let sid = host.wb.styles.intern(style);
+        host.wb.sheet_mut(0).set_row_style_range(1, 1, sid);
+        host.sel = (1, 1);
+        host.sel_end = (1, 3);
+        host.wb.dirty = false;
+        host.format_painter = Some(FormatPainter {
+            rect: (0, 0, 0, 0),
+            styles: vec![vec![sid]],
+            merges: Vec::new(),
+            cf_blocks: Vec::new(),
+            cf_dxfs: Vec::new(),
+            continuous: false,
+            wb_epoch: host.wb_epoch,
+            sheet: 0,
+        });
+
+        apply_format_painter(&mut host);
+        assert!(host.format_painter.is_none());
+        assert!(host.undo.top_undo_id().is_none());
+        assert!(!host.wb.dirty);
+        for col in 1..=3 {
+            assert_eq!(host.wb.sheet(0).style_of(1, col), sid);
+            assert_eq!(host.wb.sheet(0).explicit_style_of(1, col), None);
+        }
     }
 
     #[test]
