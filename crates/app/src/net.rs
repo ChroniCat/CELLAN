@@ -19738,6 +19738,7 @@ mod integrity_tests {
         assert!(lock_unpoison(&net.peer_update_dl).is_none());
     }
 
+    #[cfg(windows)]
     #[test]
     fn collab_peer_relay_transfers_signed_update_across_multiple_slices_and_blocks_forged_sig() {
         let env = crate::test_env::TestEnv::new("collab-peer-update");

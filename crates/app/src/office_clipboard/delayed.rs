@@ -1,13 +1,21 @@
 //! A message-only window owns the delayed formats independently of the grid's event loop.
-use super::{alloc_global, cf_html, wide};
+#[cfg(any(windows, test))]
+use super::cf_html;
+#[cfg(windows)]
+use super::{alloc_global, wide};
+#[cfg(windows)]
 use std::cell::RefCell;
+#[cfg(windows)]
 use std::ptr::null_mut;
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    atomic::{AtomicU8, AtomicU32, Ordering},
-};
+use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+#[cfg(windows)]
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{DataExchange::*, LibraryLoader::GetModuleHandleW},
@@ -24,7 +32,9 @@ pub fn is_full_columns((first_row, _, last_row, _): (u32, u32, u32, u32)) -> boo
 /// (well below `update.rs`'s 5,000 ms `WaitForSingleObject` restart timeout).
 pub(crate) const EXIT_PERSIST_BUDGET: Duration = Duration::from_millis(1_200);
 /// Maximum time to retry `OpenClipboard` on GUI exit when another process holds the clipboard lock.
+#[cfg(windows)]
 const EXIT_OPEN_RETRY_BUDGET: Duration = Duration::from_millis(450);
+#[cfg(windows)]
 const EXIT_RETRY_INTERVAL_MS: u32 = 30;
 /// Skip heavy XMLSS/TSV serialization on GUI exit when the copied range exceeds these bounds.
 pub(crate) const MAX_EXIT_PERSIST_OCCUPIED_CELLS: usize = 50_000;
@@ -923,13 +933,16 @@ impl Range {
     }
 }
 
+#[cfg(any(windows, test))]
 struct Selection {
     range: std::sync::Arc<Range>,
     xml: u32,
     html: u32,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pending: Vec<u32>,
 }
 
+#[cfg(any(windows, test))]
 impl Selection {
     fn bytes(&self, format: u32) -> Vec<u8> {
         if format == self.xml {
@@ -957,6 +970,7 @@ impl Selection {
         }
     }
 
+    #[cfg(windows)]
     fn render(&mut self, format: u32) {
         let Some(i) = self.pending.iter().position(|f| *f == format) else {
             return;
@@ -980,6 +994,7 @@ impl Selection {
         }
     }
 
+    #[cfg(windows)]
     fn render_for_exit(&mut self, format: u32, deadline: Instant) {
         let Some(i) = self.pending.iter().position(|f| *f == format) else {
             return;
@@ -996,14 +1011,19 @@ impl Selection {
     }
 }
 
+#[cfg(windows)]
 thread_local! { static SELECTION: RefCell<Option<Selection>> = const { RefCell::new(None) }; }
 
 // The owner thread can be asked to retire after egui publishes a replacement,
 // or to persist pending formats after the application window has gone away.
+#[cfg(windows)]
 const PUBLISHED: u8 = 0;
+#[cfg(windows)]
 const AFTER_REPLACEMENT: u8 = 1;
+#[cfg(windows)]
 const FINISH: u8 = 2;
 
+#[cfg(windows)]
 unsafe fn persist_formats_with_deadline(hwnd: HWND, deadline: Instant) -> bool {
     unsafe {
         if GetClipboardOwner() != hwnd {
@@ -1031,6 +1051,7 @@ unsafe fn persist_formats_with_deadline(hwnd: HWND, deadline: Instant) -> bool {
     }
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn messages(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -1053,6 +1074,7 @@ unsafe extern "system" fn messages(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
+#[cfg(windows)]
 struct Worker {
     window: usize,
     request: Arc<AtomicU8>,
@@ -1060,6 +1082,7 @@ struct Worker {
     thread: JoinHandle<()>,
 }
 
+#[cfg(windows)]
 impl Worker {
     fn request(&self, mode: u8) {
         self.request.store(mode, Ordering::Release);
@@ -1070,6 +1093,7 @@ impl Worker {
     }
 }
 
+#[cfg(windows)]
 static RETIRING: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
 
 /// Called after run_native returns and has destroyed the GUI and dropped its
@@ -1080,6 +1104,7 @@ pub fn finish_after_gui_exit() {
     finish_after_gui_exit_with_budget(EXIT_PERSIST_BUDGET);
 }
 
+#[cfg(windows)]
 pub(crate) fn finish_after_gui_exit_with_budget(budget: Duration) {
     let retiring = std::mem::take(&mut *RETIRING.lock().unwrap_or_else(|e| e.into_inner()));
     let budget_ms = budget.as_millis().min(u32::MAX as u128) as u32;
@@ -1092,11 +1117,16 @@ pub(crate) fn finish_after_gui_exit_with_budget(budget: Duration) {
     }
 }
 
+#[cfg(not(windows))]
+pub(crate) fn finish_after_gui_exit_with_budget(_budget: Duration) {}
+
+#[cfg(windows)]
 pub struct Owner {
     window: usize,
     worker: Option<Worker>,
 }
 
+#[cfg(windows)]
 impl Owner {
     pub fn is_current(&self) -> bool {
         #[cfg(test)]
@@ -1271,10 +1301,84 @@ impl Owner {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Owner {
     fn drop(&mut self) {
         self.retire(FINISH);
     }
+}
+
+#[cfg(not(windows))]
+pub struct Owner {
+    seq: usize,
+    #[cfg_attr(test, allow(dead_code))]
+    stamp: Option<String>,
+}
+
+#[cfg(not(windows))]
+impl Owner {
+    pub fn is_current(&self) -> bool {
+        #[cfg(test)]
+        {
+            crate::TEST_CLIP_GEN.with(|seq| seq.get() == self.seq)
+        }
+        #[cfg(not(test))]
+        {
+            if super::clipboard_sequence_number() as usize != self.seq {
+                return false;
+            }
+            match &self.stamp {
+                Some(expected) => super::read_non_win_clipboard_text()
+                    .is_some_and(|actual| actual == *expected),
+                None => true,
+            }
+        }
+    }
+
+    pub fn publish(range: std::sync::Arc<Range>) -> Option<Self> {
+        #[cfg(test)]
+        {
+            let _ = range;
+            crate::clear_test_clipboard();
+            Some(Self {
+                seq: crate::TEST_CLIP_GEN.with(|seq| seq.get()),
+                stamp: None,
+            })
+        }
+        #[cfg(not(test))]
+        {
+            Self::publish_non_win(range)
+        }
+    }
+
+    #[cfg(not(test))]
+    fn publish_non_win(range: std::sync::Arc<Range>) -> Option<Self> {
+        let allow_html = range.allows_html();
+        let persist_text = range.should_persist_format_on_exit(13, 100, 101);
+        let (html, text) = if allow_html {
+            (range.html(), range.clipboard_text())
+        } else if persist_text {
+            (String::new(), range.clipboard_text())
+        } else {
+            // 超大选区或百万行整列：不在 UI 线程同步展开文本，仅向系统剪贴板写入轻量占位符，
+            // 同进程粘贴直接走 CoW `Range` 快照，外部程序改写剪贴板后占位符失配即可感知。
+            (String::new(), "\n".to_string())
+        };
+        if !super::write_office_clipboard(&"", &html, &text) {
+            return None;
+        }
+        let seq = super::clipboard_sequence_number() as usize;
+        let crop_range = range.clone();
+        std::thread::spawn(move || {
+            crop_range.ensure_cropped();
+        });
+        Some(Self {
+            seq,
+            stamp: Some(text),
+        })
+    }
+
+    pub fn after_replacement(self) {}
 }
 
 #[cfg(test)]
@@ -1284,6 +1388,7 @@ mod tests {
 
     /// A fresh process gets its own window station and therefore its own clipboard.
     /// Exercise the Win32 render messages without ever opening the desktop user's clipboard.
+    #[cfg(windows)]
     #[test]
     fn native_clipboard_renders_and_keeps_formats_after_owner_exit() {
         const CHILD_FLAG: &str = "CELLAN_PRIVATE_CLIPBOARD_TEST";
@@ -2037,79 +2142,90 @@ mod tests {
                 "sparse XMLSS with only 2 populated cells remains cheap to persist on exit"
             );
 
-            // 4) Run native Win32 locked-clipboard bounded exit + oversized HTML skip in a private window station.
-            let _env = crate::test_env::TestEnv::new("locked-exit-clipboard");
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD_FLAG, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            #[cfg(windows)]
+            {
+                // 4) Run native Win32 locked-clipboard bounded exit + oversized HTML skip in a private window station.
+                let _env = crate::test_env::TestEnv::new("locked-exit-clipboard");
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(CHILD_FLAG, "1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (CHILD_FLAG, TEST);
+                finish_after_gui_exit_with_budget(Duration::from_millis(50));
+            }
             return;
         }
 
-        use std::ptr::null;
-        use windows_sys::Win32::System::StationsAndDesktops::*;
-        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
-        let name = wide(&format!("CellanLockExit{}", std::process::id()));
-        unsafe {
-            let station = CreateWindowStationW(name.as_ptr(), 0, MAXIMUM_ALLOWED, null());
-            assert!(!station.is_null(), "{}", std::io::Error::last_os_error());
-            assert_ne!(SetProcessWindowStation(station), 0);
-            let desktop = CreateDesktopW(
-                wide("Default").as_ptr(),
-                null(),
-                null(),
+        #[cfg(windows)]
+        {
+            use std::ptr::null;
+            use windows_sys::Win32::System::StationsAndDesktops::*;
+            const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+            let name = wide(&format!("CellanLockExit{}", std::process::id()));
+            unsafe {
+                let station = CreateWindowStationW(name.as_ptr(), 0, MAXIMUM_ALLOWED, null());
+                assert!(!station.is_null(), "{}", std::io::Error::last_os_error());
+                assert_ne!(SetProcessWindowStation(station), 0);
+                let desktop = CreateDesktopW(
+                    wide("Default").as_ptr(),
+                    null(),
+                    null(),
+                    0,
+                    MAXIMUM_ALLOWED,
+                    null(),
+                );
+                assert!(!desktop.is_null(), "{}", std::io::Error::last_os_error());
+                assert_ne!(SetThreadDesktop(desktop), 0);
+            }
+
+            let xml_format = unsafe { RegisterClipboardFormatW(wide("XML Spreadsheet").as_ptr()) };
+            let html_format = unsafe { RegisterClipboardFormatW(wide("HTML Format").as_ptr()) };
+
+            // Oversized >20k selection must NOT register HTML Format on the OS clipboard.
+            let mut big_wb = Workbook::new_blank();
+            big_wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+            big_wb.sheets[0].set(25_000, 0, Cell { value: Value::Number(2.0), formula: None });
+            let big_range = Arc::new(Range::new(&big_wb, 0, (0, 0, 25_000, 0)));
+            let big_owner = Owner::publish_native(big_range).expect("publish oversized delayed range");
+            assert_ne!(unsafe { IsClipboardFormatAvailable(xml_format) }, 0);
+            assert_ne!(unsafe { IsClipboardFormatAvailable(13) }, 0);
+            assert_eq!(
+                unsafe { IsClipboardFormatAvailable(html_format) },
                 0,
-                MAXIMUM_ALLOWED,
-                null(),
+                "oversized selection must omit HTML Format registration"
             );
-            assert!(!desktop.is_null(), "{}", std::io::Error::last_os_error());
-            assert_ne!(SetThreadDesktop(desktop), 0);
+            drop(big_owner);
+            finish_after_gui_exit();
+
+            // Permanently locked clipboard must NEVER hang finish_after_gui_exit_with_budget.
+            let mut small_wb = Workbook::new_blank();
+            small_wb.sheets[0].set(0, 0, Cell { value: Value::Text("lock-test".into()), formula: None });
+            let range = Arc::new(Range::new(&small_wb, 0, (0, 0, 20, 10)));
+            let owner = Owner::publish_native(range).expect("publish normal delayed range");
+            assert_ne!(unsafe { OpenClipboard(null_mut()) }, 0);
+            let t0 = Instant::now();
+            let exit_thread = std::thread::spawn(move || {
+                drop(owner);
+                finish_after_gui_exit_with_budget(Duration::from_millis(250));
+            });
+            exit_thread.join().unwrap();
+            let elapsed = t0.elapsed();
+            unsafe {
+                CloseClipboard();
+            }
+            assert!(
+                elapsed < Duration::from_millis(2_000),
+                "locked-clipboard exit must return within budget, took {elapsed:?}"
+            );
         }
-
-        let xml_format = unsafe { RegisterClipboardFormatW(wide("XML Spreadsheet").as_ptr()) };
-        let html_format = unsafe { RegisterClipboardFormatW(wide("HTML Format").as_ptr()) };
-
-        // Oversized >20k selection must NOT register HTML Format on the OS clipboard.
-        let mut big_wb = Workbook::new_blank();
-        big_wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
-        big_wb.sheets[0].set(25_000, 0, Cell { value: Value::Number(2.0), formula: None });
-        let big_range = Arc::new(Range::new(&big_wb, 0, (0, 0, 25_000, 0)));
-        let big_owner = Owner::publish_native(big_range).expect("publish oversized delayed range");
-        assert_ne!(unsafe { IsClipboardFormatAvailable(xml_format) }, 0);
-        assert_ne!(unsafe { IsClipboardFormatAvailable(13) }, 0);
-        assert_eq!(
-            unsafe { IsClipboardFormatAvailable(html_format) },
-            0,
-            "oversized selection must omit HTML Format registration"
-        );
-        drop(big_owner);
-        finish_after_gui_exit();
-
-        // Permanently locked clipboard must NEVER hang finish_after_gui_exit_with_budget.
-        let mut small_wb = Workbook::new_blank();
-        small_wb.sheets[0].set(0, 0, Cell { value: Value::Text("lock-test".into()), formula: None });
-        let range = Arc::new(Range::new(&small_wb, 0, (0, 0, 20, 10)));
-        let owner = Owner::publish_native(range).expect("publish normal delayed range");
-        assert_ne!(unsafe { OpenClipboard(null_mut()) }, 0);
-        let t0 = Instant::now();
-        let exit_thread = std::thread::spawn(move || {
-            drop(owner);
-            finish_after_gui_exit_with_budget(Duration::from_millis(250));
-        });
-        exit_thread.join().unwrap();
-        let elapsed = t0.elapsed();
-        unsafe {
-            CloseClipboard();
-        }
-        assert!(
-            elapsed < Duration::from_millis(2_000),
-            "locked-clipboard exit must return within budget, took {elapsed:?}"
-        );
     }
 }

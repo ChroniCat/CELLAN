@@ -11,8 +11,10 @@ pub mod delayed;
 pub mod shortcut;
 
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::ffi::c_void;
 
+#[cfg(windows)]
 #[link(name = "user32")]
 unsafe extern "system" {
     fn OpenClipboard(hwnd: *mut c_void) -> i32;
@@ -27,6 +29,23 @@ unsafe extern "system" {
 static LAST_INTERNAL_CLIP_SEQ: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
+#[cfg(all(not(windows), not(test)))]
+static NON_WIN_CLIP_SEQ: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1);
+
+#[cfg(all(not(windows), not(test)))]
+fn with_non_win_clipboard<R>(f: impl FnOnce(&mut arboard::Clipboard) -> Option<R>) -> Option<R> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cb = arboard::Clipboard::new().ok()?;
+    f(&mut cb)
+}
+
+#[cfg(all(not(windows), not(test)))]
+pub(crate) fn read_non_win_clipboard_text() -> Option<String> {
+    with_non_win_clipboard(|cb| cb.get().text().ok())
+}
+
 /// O(1) Win32 clipboard sequence counter (`GetClipboardSequenceNumber`), zero `OpenClipboard` lock.
 #[inline]
 pub fn clipboard_sequence_number() -> u32 {
@@ -34,19 +53,27 @@ pub fn clipboard_sequence_number() -> u32 {
     {
         crate::TEST_CLIP_GEN.with(|seq| seq.get() as u32)
     }
-    #[cfg(not(test))]
+    #[cfg(all(windows, not(test)))]
     unsafe {
         GetClipboardSequenceNumber()
     }
+    #[cfg(all(not(windows), not(test)))]
+    {
+        NON_WIN_CLIP_SEQ.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
-/// Record the current Win32 clipboard sequence number as owned by CELLAN's internal copy.
+/// Record the current clipboard sequence number as owned by CELLAN's internal copy.
 #[inline]
 pub fn record_internal_clipboard_seq() {
-    LAST_INTERNAL_CLIP_SEQ.store(
-        clipboard_sequence_number(),
-        std::sync::atomic::Ordering::Release,
-    );
+    #[cfg(all(not(windows), not(test)))]
+    let seq = NON_WIN_CLIP_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        .wrapping_add(1)
+        .max(1);
+    #[cfg(any(windows, test))]
+    let seq = clipboard_sequence_number();
+    LAST_INTERNAL_CLIP_SEQ.store(seq, std::sync::atomic::Ordering::Release);
 }
 
 /// Returns `true` in O(1) when another process modified the system clipboard after CELLAN's last copy.
@@ -57,12 +84,14 @@ pub fn is_external_clipboard() -> bool {
     cur != 0 && cur != last
 }
 
+#[cfg(windows)]
 #[link(name = "user32")]
 unsafe extern "system" {
     fn EmptyClipboard() -> i32;
     fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GlobalLock(mem: *mut c_void) -> *mut c_void;
@@ -72,6 +101,7 @@ unsafe extern "system" {
     fn GlobalFree(mem: *mut c_void) -> *mut c_void;
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -80,9 +110,10 @@ fn wide(s: &str) -> Vec<u16> {
 pub const MAX_CLIPBOARD_HTML_EXPORT_CELLS: usize = 20_000;
 pub const MAX_CLIPBOARD_HTML_EXPORT_BYTES: usize = 4 * 1024 * 1024;
 /// CF_HTML 外层头/样式包装的额外探测余量，用于提前拦截超限剪贴板而不整块拷贝
+#[cfg_attr(test, allow(dead_code))]
 const CF_HTML_WRAPPER_ALLOWANCE: usize = 1024 * 1024;
 
-#[cfg(not(test))]
+#[cfg(all(windows, not(test)))]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
@@ -90,7 +121,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-#[cfg(not(test))]
+#[cfg(all(windows, not(test)))]
 fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(haystack.len());
@@ -123,7 +154,8 @@ pub enum RawTextRead {
 }
 
 /// 读某个已注册格式的原始字节
-#[cfg(test)]
+#[cfg(all(windows, test))]
+#[allow(dead_code)]
 fn read_format(fmt: u32) -> Option<Vec<u8>> {
     if fmt == 0 {
         return None;
@@ -153,7 +185,7 @@ fn read_format(fmt: u32) -> Option<Vec<u8>> {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(windows, not(test)))]
 fn read_html_format_checked(fmt: u32, max_bytes: usize) -> Option<RawHtmlRead> {
     if fmt == 0 {
         return None;
@@ -278,31 +310,45 @@ pub fn has_pasteable() -> bool {
                 return v;
             }
         }
-        const CF_UNICODETEXT: u32 = 13;
-        let mut ok = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 };
-        if !ok {
-            unsafe {
-                let name = wide("XML Spreadsheet");
-                let fmt = RegisterClipboardFormatW(name.as_ptr());
-                ok = fmt != 0 && IsClipboardFormatAvailable(fmt) != 0;
+        #[cfg(windows)]
+        let ok = {
+            const CF_UNICODETEXT: u32 = 13;
+            let mut ok = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 };
+            if !ok {
+                unsafe {
+                    let name = wide("XML Spreadsheet");
+                    let fmt = RegisterClipboardFormatW(name.as_ptr());
+                    ok = fmt != 0 && IsClipboardFormatAvailable(fmt) != 0;
+                }
             }
-        }
-        if !ok {
-            unsafe {
-                let name = wide("HTML Format");
-                let fmt = RegisterClipboardFormatW(name.as_ptr());
-                ok = fmt != 0 && IsClipboardFormatAvailable(fmt) != 0;
+            if !ok {
+                unsafe {
+                    let name = wide("HTML Format");
+                    let fmt = RegisterClipboardFormatW(name.as_ptr());
+                    ok = fmt != 0 && IsClipboardFormatAvailable(fmt) != 0;
+                }
             }
-        }
+            ok
+        };
+        #[cfg(not(windows))]
+        let ok = with_non_win_clipboard(|cb| {
+            Some(
+                cb.get().text().is_ok_and(|t| !t.is_empty())
+                    || cb.get().html().is_ok_and(|h| !h.is_empty()),
+            )
+        })
+        .unwrap_or(false);
         *g = Some((Instant::now(), ok));
         ok
     }
 }
 
 pub fn has_xml_spreadsheet() -> bool {
-    #[cfg(test)]
-    { false }
-    #[cfg(not(test))]
+    #[cfg(any(test, not(windows)))]
+    {
+        false
+    }
+    #[cfg(all(windows, not(test)))]
     unsafe {
         let format = RegisterClipboardFormatW(wide("XML Spreadsheet").as_ptr());
         format != 0 && IsClipboardFormatAvailable(format) != 0
@@ -314,10 +360,15 @@ pub fn has_html_format() -> bool {
     {
         false
     }
-    #[cfg(not(test))]
+    #[cfg(all(windows, not(test)))]
     unsafe {
         let format = RegisterClipboardFormatW(wide("HTML Format").as_ptr());
         format != 0 && IsClipboardFormatAvailable(format) != 0
+    }
+    #[cfg(all(not(windows), not(test)))]
+    {
+        with_non_win_clipboard(|cb| Some(cb.get().html().is_ok_and(|h| !h.trim().is_empty())))
+            .unwrap_or(false)
     }
 }
 
@@ -326,7 +377,7 @@ pub fn has_rich_table_format() -> bool {
     {
         false
     }
-    #[cfg(not(test))]
+    #[cfg(all(windows, not(test)))]
     unsafe {
         let xml = RegisterClipboardFormatW(wide("XML Spreadsheet").as_ptr());
         if xml != 0 && IsClipboardFormatAvailable(xml) != 0 {
@@ -334,6 +385,10 @@ pub fn has_rich_table_format() -> bool {
         }
         let html = RegisterClipboardFormatW(wide("HTML Format").as_ptr());
         html != 0 && IsClipboardFormatAvailable(html) != 0
+    }
+    #[cfg(all(not(windows), not(test)))]
+    {
+        has_html_format()
     }
 }
 
@@ -408,7 +463,7 @@ pub fn read_rich_table_ext(values_only: bool) -> Option<RichClipboard> {
         let _ = values_only;
         return None;
     }
-    #[cfg(not(test))]
+    #[cfg(all(windows, not(test)))]
     unsafe {
         let xml_fmt = RegisterClipboardFormatW(wide("XML Spreadsheet").as_ptr());
         if xml_fmt != 0 && IsClipboardFormatAvailable(xml_fmt) != 0 {
@@ -426,16 +481,24 @@ pub fn read_rich_table_ext(values_only: bool) -> Option<RichClipboard> {
             Err(limit) => RichClipboard::HtmlTruncated(limit),
         })
     }
+    #[cfg(all(not(windows), not(test)))]
+    {
+        let _ = values_only;
+        read_html_table().map(|res| match res {
+            Ok(block) => RichClipboard::Block(block),
+            Err(limit) => RichClipboard::HtmlTruncated(limit),
+        })
+    }
 }
 
 /// Read raw `"XML Spreadsheet"` bytes once from the system clipboard so callers can invoke
 /// zero-copy `sheetcore::clipboard_xmlss::parse_sparse_borrowed` / `apply_sparse_xmlss_to_sheet`.
 pub fn read_raw_xmlss() -> Option<Vec<u8>> {
-    #[cfg(test)]
+    #[cfg(any(test, not(windows)))]
     {
         None
     }
-    #[cfg(not(test))]
+    #[cfg(all(windows, not(test)))]
     unsafe {
         let fmt = RegisterClipboardFormatW(wide("XML Spreadsheet").as_ptr());
         if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 {
@@ -453,7 +516,7 @@ pub fn read_raw_unicode_text_checked(max_utf8_bytes: usize) -> Option<RawTextRea
         let _ = max_utf8_bytes;
         None
     }
-    #[cfg(not(test))]
+    #[cfg(all(windows, not(test)))]
     unsafe {
         const CF_UNICODETEXT: u32 = 13;
         if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
@@ -513,6 +576,20 @@ pub fn read_raw_unicode_text_checked(max_utf8_bytes: usize) -> Option<RawTextRea
         CloseClipboard();
         (!out.is_empty()).then_some(RawTextRead::Utf16(out))
     }
+    #[cfg(all(not(windows), not(test)))]
+    {
+        let text = read_non_win_clipboard_text()?;
+        if text.is_empty() {
+            return None;
+        }
+        if text.len() > max_utf8_bytes {
+            return Some(RawTextRead::TooLarge {
+                actual_bytes: text.len(),
+                limit_bytes: max_utf8_bytes,
+            });
+        }
+        Some(RawTextRead::Utf16(text.encode_utf16().collect()))
+    }
 }
 
 /// Read raw `"HTML Format"` fragment bytes with early `GlobalSize` / byte-limit rejection
@@ -522,13 +599,35 @@ pub fn read_raw_html_checked() -> Option<RawHtmlRead> {
     {
         None
     }
-    #[cfg(not(test))]
+    #[cfg(all(windows, not(test)))]
     unsafe {
         let fmt = RegisterClipboardFormatW(wide("HTML Format").as_ptr());
         if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 {
             return None;
         }
         read_html_format_checked(fmt, MAX_HTML_INPUT_BYTES)
+    }
+    #[cfg(all(not(windows), not(test)))]
+    {
+        let html = with_non_win_clipboard(|cb| cb.get().html().ok())?;
+        if html.is_empty() {
+            return None;
+        }
+        let probe_limit = MAX_HTML_INPUT_BYTES.saturating_add(CF_HTML_WRAPPER_ALLOWANCE);
+        if html.len() > probe_limit {
+            return Some(RawHtmlRead::TooLarge(HtmlLimitKind::InputBytes {
+                actual: html.len(),
+                limit: MAX_HTML_INPUT_BYTES,
+            }));
+        }
+        let frag = extract_html_fragment_bytes(html.as_bytes());
+        if frag.len() > MAX_HTML_INPUT_BYTES {
+            return Some(RawHtmlRead::TooLarge(HtmlLimitKind::InputBytes {
+                actual: frag.len(),
+                limit: MAX_HTML_INPUT_BYTES,
+            }));
+        }
+        Some(RawHtmlRead::Bytes(frag.to_vec()))
     }
 }
 
@@ -558,7 +657,7 @@ pub fn parse_raw_html_checked(raw: &[u8]) -> Option<Result<OfficeBlock, HtmlLimi
 }
 
 #[cfg(not(test))]
-unsafe fn read_html_table() -> Option<Result<OfficeBlock, HtmlLimitKind>> {
+fn read_html_table() -> Option<Result<OfficeBlock, HtmlLimitKind>> {
     match read_raw_html_checked()? {
         RawHtmlRead::TooLarge(limit) => Some(Err(limit)),
         RawHtmlRead::Bytes(raw) => parse_raw_html_checked(&raw),
@@ -567,11 +666,11 @@ unsafe fn read_html_table() -> Option<Result<OfficeBlock, HtmlLimitKind>> {
 
 /// 读取超 50 万格或外部 Excel 整列（`ExpandedRowCount="1048576"`）的稀疏 XML Spreadsheet。
 pub fn read_sparse_xmlss() -> Option<sheetcore::clipboard_xmlss::SparseBlock> {
-    #[cfg(test)]
+    #[cfg(any(test, not(windows)))]
     {
         return None;
     }
-    #[cfg(not(test))]
+    #[cfg(all(windows, not(test)))]
     unsafe {
         let name = wide("XML Spreadsheet");
         let fmt = RegisterClipboardFormatW(name.as_ptr());
@@ -597,12 +696,13 @@ pub fn read_table() -> Option<OfficeBlock> {
     }
     #[cfg(not(test))]
     {
+        #[cfg(windows)]
         if let Some(b) = read_xmlss() {
             if !b.is_empty() {
                 return Some(b);
             }
         }
-        unsafe { read_html_table().and_then(Result::ok) }
+        read_html_table().and_then(Result::ok)
     }
 }
 
@@ -1150,6 +1250,7 @@ mod tests {
 }
 
 /// 读 "XML Spreadsheet"（Excel 复制时总会放一份），解析成我们的块
+#[cfg(all(windows, not(test)))]
 fn read_xmlss() -> Option<OfficeBlock> {
     unsafe {
         let name = wide("XML Spreadsheet");
@@ -1213,6 +1314,7 @@ pub(crate) fn convert_block(b: sheetcore::clipboard_xmlss::Block) -> OfficeBlock
 }
 
 /// 读整块内存（二进制格式不能按 NUL 截断）
+#[cfg(all(windows, not(test)))]
 fn read_format_raw(fmt: u32) -> Option<Vec<u8>> {
     if fmt == 0 {
         return None;
@@ -1253,6 +1355,7 @@ fn write_u64_010(dst: &mut [u8; 10], mut v: usize) {
 
 /// `CF_HTML` 头：Excel/WPS 都按这四个偏移切片段，偏移是**字节**数（UTF-8）。
 /// 单缓冲一次性预分配构造，消除中间 `String` 与 `format!` 二次整块拷贝。
+#[cfg_attr(all(not(windows), not(test)), allow(dead_code))]
 fn cf_html(fragment: &str) -> Vec<u8> {
     const HEAD_TPL: &[u8] = b"Version:1.0\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n";
     const DOC_HEAD: &[u8] = b"<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body>";
@@ -1279,6 +1382,7 @@ fn cf_html(fragment: &str) -> Vec<u8> {
     debug_assert_eq!(out.len(), end, "CF_HTML 偏移算错");
     out
 }
+#[cfg(windows)]
 fn alloc_global(bytes: &[u8]) -> *mut c_void {
     const GMEM_MOVEABLE: u32 = 0x0002;
     unsafe {
@@ -1299,13 +1403,40 @@ fn alloc_global(bytes: &[u8]) -> *mut c_void {
 
 /// 一次写入三种格式：XML Spreadsheet（公式/类型/格式）、HTML（底色/合并）、纯文本。
 ///
-/// arboard 只能写 HTML/文本，没有 XMLSS flavor；Excel 粘 HTML 时公式会退化成值，
-/// 所以这里直接走 Win32，三种格式同一时刻落到剪贴板上。
+/// Windows 直接走 Win32 三种格式同一时刻落到剪贴板上；非 Windows 平台通过 arboard
+/// 将 HTML 表格与纯文本（TSV）原子写入系统剪贴板（如 macOS `NSPasteboard`）。
 pub fn write_office_clipboard(xmlss: &str, html: &str, text: &str) -> bool {
     if cfg!(test) { return false; }
     write_office_clipboard_native(xmlss, html, text)
 }
 
+#[cfg(not(windows))]
+#[cfg_attr(test, allow(dead_code))]
+fn write_office_clipboard_native(_xmlss: &str, html: &str, text: &str) -> bool {
+    #[cfg(test)]
+    {
+        let _ = (html, text);
+        false
+    }
+    #[cfg(not(test))]
+    {
+        let ok = with_non_win_clipboard(|cb| {
+            let res = if !html.is_empty() {
+                cb.set_html(html, Some(text))
+            } else {
+                cb.set_text(text)
+            };
+            res.ok()
+        })
+        .is_some();
+        if ok {
+            record_internal_clipboard_seq();
+        }
+        ok
+    }
+}
+
+#[cfg(windows)]
 fn with_empty_clipboard(write: impl FnOnce() -> bool) -> bool {
     use windows_sys::Win32::UI::{Input::KeyboardAndMouse::GetActiveWindow, WindowsAndMessaging::*};
     // EmptyClipboard with a null opener leaves no owner for SetClipboardData.
@@ -1352,6 +1483,7 @@ fn with_empty_clipboard(write: impl FnOnce() -> bool) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn put_clipboard_format(fmt: u32, bytes: &[u8]) -> bool {
     let h = alloc_global(bytes);
     if h.is_null() {
@@ -1366,11 +1498,38 @@ fn put_clipboard_format(fmt: u32, bytes: &[u8]) -> bool {
     true // 成功时系统接管 h。
 }
 
-/// 为资源管理器复制一条文件引用。仅处理路径，不打开文件或查询共享盘。
+/// 为资源管理器/Finder 复制一条文件引用。仅处理路径，不打开文件或查询共享盘。
 pub(crate) fn copy_file_reference(path: &std::path::Path) -> bool {
     !cfg!(test) && copy_file_reference_native(path)
 }
 
+#[cfg(not(windows))]
+#[cfg_attr(test, allow(dead_code))]
+fn copy_file_reference_native(path: &std::path::Path) -> bool {
+    #[cfg(test)]
+    {
+        let _ = path;
+        false
+    }
+    #[cfg(not(test))]
+    {
+        let Some(raw) = path.to_str() else {
+            return false;
+        };
+        if !path.is_absolute()
+            || path.file_name().is_none()
+            || raw.contains('\0')
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir))
+        {
+            return false;
+        }
+        with_non_win_clipboard(|cb| cb.set().file_list(&[path]).ok()).is_some()
+    }
+}
+
+#[cfg(windows)]
 fn file_drop_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
     path.to_str()?;
     let clean = crate::recent::display_path(path);
@@ -1401,6 +1560,7 @@ fn file_drop_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
     Some(data)
 }
 
+#[cfg(windows)]
 fn copy_file_reference_native(path: &std::path::Path) -> bool {
     const CF_HDROP: u32 = 15;
     const DROPEFFECT_COPY: u32 = 1;
@@ -1412,7 +1572,7 @@ fn copy_file_reference_native(path: &std::path::Path) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(windows, test))]
 #[test]
 fn file_reference_hdrop_encodes_one_absolute_path_and_copy_only() {
     use std::path::Path;
@@ -1472,6 +1632,7 @@ fn file_reference_hdrop_encodes_one_absolute_path_and_copy_only() {
     assert_eq!(reader.get().file_list().unwrap(), [Path::new(r"\\server\share\年度 合计.xlsx").to_owned()]);
 }
 
+#[cfg(windows)]
 fn write_office_clipboard_native(xmlss: &str, html: &str, text: &str) -> bool {
     let mut xmlss_bytes = xmlss.as_bytes().to_vec();
     xmlss_bytes.push(0);
