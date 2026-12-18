@@ -5057,7 +5057,7 @@ fn goto_dialog_data_row_picks_constants_and_formulas_together() {
     app.ribbon_action("GotoSpecialOpen", &ctx);
     goto_dialog_click(&mut app, &ctx, "数据（常量 / 公式）", false);
     let st = app.dialogs.cell_sheet.goto_dlg.as_ref().expect("go-to dialog stays open");
-    assert_eq!(st.special, crate::wps_menus::SpecialTarget::Data);
+    assert_eq!(st.picked, vec![crate::wps_menus::SpecialTarget::Data], "打开时的默认项被第一次勾选替换");
     assert!(st.data_constants && st.data_formulas, "默认常量与公式都勾选");
     // Both category boxes and the type boxes are shown for the Data row.
     goto_dialog_click(&mut app, &ctx, "文本", false);
@@ -5087,6 +5087,149 @@ const GOTO_PNG_1X1: &[u8] = &[
     0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC, 0x33, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
     0x42, 0x60, 0x82,
 ];
+
+fn goto_reset_sel(app: &mut SheetApp) {
+    app.sel = (6, 2);
+    app.sel_end = (6, 2);
+    app.doc.view.extra_sel.clear();
+    app.doc.view.bump_extra_sel_rev();
+}
+
+/// `goto_data_sheet` plus error values and comments that overlap other conditions:
+/// B1 is an error constant (also a Data hit), C3 is a blank cell with a comment.
+fn goto_conditions_sheet(app: &mut SheetApp) {
+    use sheetcore::formula::ErrKind;
+    goto_data_sheet(app);
+    let sh = app.wb.sheet_mut(0);
+    let cell = |value, formula: Option<&str>| sheetcore::model::Cell { value, formula: formula.map(Into::into) };
+    sh.set(0, 1, cell(Value::Error(ErrKind::Na), None));
+    sh.set(1, 1, cell(Value::Error(ErrKind::Div0), Some("=1/0")));
+    sh.set(0, 2, cell(Value::Number(9.0), None));
+    for (r, c) in [(2u32, 2u32), (0, 0)] {
+        sh.notes.insert(
+            sheetcore::model::CellRef::new(r, c),
+            sheetcore::notes::Note { r, c, text: "备注".into(), author: "测试".into() },
+        );
+    }
+}
+
+fn goto_single_cells(app: &mut SheetApp, t: crate::wps_menus::SpecialTarget) -> Vec<(u32, u32)> {
+    goto_reset_sel(app);
+    app.select_special_with_options(t, crate::wps_menus::SpecialOptions::default());
+    let cells = goto_selected_cells(app);
+    goto_reset_sel(app);
+    cells
+}
+
+#[test]
+fn goto_multi_conditions_select_the_union_once_without_double_counting() {
+    use crate::wps_menus::{SpecialOptions, SpecialTarget as T};
+    let _env = crate::test_env::TestEnv::new("goto-multi-union");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    goto_conditions_sheet(&mut app);
+
+    for combo in [
+        vec![T::Blanks, T::Errors, T::Comments],
+        vec![T::Data, T::Errors],
+        vec![T::Blanks, T::Comments],
+        vec![T::Data, T::Blanks, T::Errors, T::Comments],
+    ] {
+        let mut expected: Vec<(u32, u32)> = combo.iter().flat_map(|&t| goto_single_cells(&mut app, t)).collect();
+        expected.sort_unstable();
+        expected.dedup();
+        app.doc.analysis.goto_history.clear();
+        app.select_special_many(&combo, SpecialOptions::default());
+        let cells = goto_selected_cells(&app);
+        assert_eq!(cells, expected, "{combo:?} 应选中各条件结果的并集");
+        let mut unique = cells.clone();
+        unique.dedup();
+        assert_eq!(unique.len(), cells.len(), "{combo:?} 的选区矩形不得重叠");
+        assert_eq!(app.doc.analysis.goto_history, vec![(0, 6, 2)], "多条件定位只记一次返回位置");
+        assert!(app.status.contains(&format!("已选中 {} 个单元格", expected.len())), "{}", app.status);
+        for t in &combo {
+            assert!(app.status.contains(t.label()), "状态栏列出每个条件的命中数: {}", app.status);
+        }
+        goto_reset_sel(&mut app);
+    }
+    // Data and Errors both hit the B1 error constant; it is counted once.
+    let errors = goto_single_cells(&mut app, T::Errors);
+    let data = goto_single_cells(&mut app, T::Data);
+    assert!(errors.contains(&(0, 1)) && data.contains(&(0, 1)));
+
+    // A single condition keeps the single-condition path and message; duplicates collapse.
+    app.select_special_many(&[T::Errors, T::Errors], SpecialOptions::default());
+    assert_eq!(goto_selected_cells(&app), errors);
+    assert!(app.status.contains("个「错误值」单元格"), "{}", app.status);
+
+    // Every rejection leaves the selection and the return stack untouched.
+    let rejections: [(Vec<T>, SpecialOptions, &str); 4] = [
+        (
+            vec![T::Data, T::Errors],
+            SpecialOptions { constants: false, formulas: false, ..SpecialOptions::default() },
+            "常量",
+        ),
+        (vec![T::Errors, T::CurrentRegion], SpecialOptions::default(), "只能单独定位"),
+        (vec![T::CondFormats, T::DataValidation], SpecialOptions::default(), "未找到任何「条件格式」「数据验证」单元格"),
+        (vec![], SpecialOptions::default(), "至少选择一个"),
+    ];
+    for (combo, opts, msg) in rejections {
+        goto_reset_sel(&mut app);
+        app.doc.analysis.goto_history.clear();
+        app.select_special_many(&combo, opts);
+        assert_eq!(goto_selected_cells(&app), vec![(6, 2)], "{combo:?} 失败时不得改动选区");
+        assert!(app.doc.analysis.goto_history.is_empty(), "{combo:?} 失败时不得写入返回栈");
+        assert!(app.status.contains(msg), "{combo:?}: {}", app.status);
+    }
+}
+
+#[test]
+fn goto_dialog_ticks_several_conditions_and_keeps_data_options_visible() {
+    use crate::wps_menus::SpecialTarget as T;
+    let _env = crate::test_env::TestEnv::new("goto-dialog-multi");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    goto_conditions_sheet(&mut app);
+    let errors = goto_single_cells(&mut app, T::Errors);
+    let comments = goto_single_cells(&mut app, T::Comments);
+    let mut union: Vec<(u32, u32)> = errors.iter().chain(&comments).copied().collect();
+    union.sort_unstable();
+    union.dedup();
+    let picked = |app: &SheetApp| app.dialogs.cell_sheet.goto_dlg.as_ref().expect("dialog open").picked.clone();
+
+    app.ribbon_action("GotoSpecialOpen", &ctx);
+    assert_eq!(picked(&app), vec![T::Blanks]);
+    goto_dialog_click(&mut app, &ctx, "错误值", false);
+    assert_eq!(picked(&app), vec![T::Errors], "打开时的默认项被第一次勾选替换，不叠加");
+    goto_dialog_click(&mut app, &ctx, "批注", false);
+    assert_eq!(picked(&app), vec![T::Errors, T::Comments]);
+    // The Data options stay on screen while 数据 is unticked; touching one ticks 数据.
+    goto_dialog_click(&mut app, &ctx, "文本", false);
+    let st = app.dialogs.cell_sheet.goto_dlg.as_ref().unwrap();
+    assert!(!st.sub_text);
+    assert_eq!(st.picked, vec![T::Data, T::Errors, T::Comments]);
+    goto_dialog_click(&mut app, &ctx, "数据（常量 / 公式）", false);
+    assert_eq!(picked(&app), vec![T::Errors, T::Comments], "再点一次取消勾选");
+    // A stand-alone condition replaces the ticks, and ticking again starts from scratch.
+    goto_dialog_click(&mut app, &ctx, "当前区域", false);
+    assert_eq!(picked(&app), vec![T::CurrentRegion]);
+    goto_dialog_click(&mut app, &ctx, "错误值", false);
+    goto_dialog_click(&mut app, &ctx, "批注", false);
+    assert_eq!(picked(&app), vec![T::Errors, T::Comments]);
+    let _ = goto_dialog_frame(&mut app, &ctx, vec![goto_key(Key::Enter)]);
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_none(), "回车定位后关闭");
+    assert_eq!(goto_selected_cells(&app), union, "回车选中勾选条件的并集");
+    assert!(app.status.contains("错误值") && app.status.contains("批注"), "{}", app.status);
+
+    // Double-click still runs just that one condition, even with several ticked.
+    goto_reset_sel(&mut app);
+    app.ribbon_action("GotoSpecialOpen", &ctx);
+    goto_dialog_click(&mut app, &ctx, "错误值", false);
+    goto_dialog_click(&mut app, &ctx, "批注", false);
+    goto_dialog_click(&mut app, &ctx, "批注", true);
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_none());
+    assert_eq!(goto_selected_cells(&app), comments, "双击只定位该条件");
+}
 
 #[test]
 fn goto_objects_selects_every_kind_and_delete_removes_them_in_one_undo_step() {

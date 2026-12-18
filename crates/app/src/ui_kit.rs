@@ -5792,6 +5792,39 @@ pub fn dialog_nav_row(ui: &mut egui::Ui, width: f32, height: f32, selected: bool
     resp
 }
 
+/// 可勾选的单列对话框行：与 `dialog_nav_row` 同高、同字号、同选中样式，左侧绘制统一的勾选标记
+/// （`paint_tristate_check`），整行点击由调用方切换勾选。用于「定位条件」等可多选列表。
+pub fn dialog_check_row(ui: &mut egui::Ui, width: f32, height: f32, checked: bool, label: &str) -> Response {
+    let pal = crate::theme::palette();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(40.0), height), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    paint_dialog_row_bg(ui, rect, &resp, checked, pal);
+    let box_rect = Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(13.0));
+    paint_tristate_check(ui.painter(), box_rect, pal, checked, false);
+    let font = if checked {
+        medium_in(ui.ctx(), T_BODY)
+    } else {
+        FontId::proportional(T_BODY)
+    };
+    let ink = if checked && !pal.theme.is_dark() {
+        pal.accent_hover
+    } else {
+        pal.text
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let text_pos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(rect.left() + 31.0, rect.center().y), galley.size())
+        .min;
+    ui.painter()
+        .with_clip_rect(rect.shrink2(Vec2::new(2.0, 0.0)))
+        .galley_with_override_text_color(text_pos, galley, ink);
+    focus_ring(ui, &resp, rect, 5.0);
+    a11y_name(&resp, label, ui.is_enabled(), Some(checked));
+    resp
+}
+
 /// 全宽双栏可选项行：整行统一高亮与点击，左右独立绘制 galley（不重叠省略 + 溢出提示）。
 #[allow(clippy::too_many_arguments)]
 pub fn dialog_option_row(
