@@ -166,3 +166,49 @@ fn table_filter_disconnected_undo_and_cloned_closed_filter_are_preserved() {
     assert!(copy.filter_at(0, 2).is_none());
     assert!(copy.filter_at(0, 0).unwrap().has_any_active());
 }
+
+#[test]
+fn ribbon_filter_main_button_on_selected_header_row_removes_only_the_target_filter() {
+    let _env = test_env::TestEnv::new("ribbon-filter-header-row");
+    let ctx = egui::Context::default();
+    let mut app = two_tables();
+    let action = app.chrome.ribbon.tabs.iter()
+        .flat_map(|tab| &tab.groups)
+        .flat_map(|group| &group.children)
+        .find_map(|node| match node {
+            ribbon::Node::Split { ctl, menu } if ctl.id == "SortFilter" => {
+                assert_eq!(menu.ctl.id, "SortFilterMenu");
+                Some(ctl.action().to_owned())
+            }
+            _ => None,
+        }).expect("Home Sort & Filter must have a clickable primary action");
+    assert_eq!(action, "Filter");
+    let right = app.wb.sheet(0).filter_at(0, 2).unwrap().clone();
+    app.sel = (0, 0);
+    app.sel_end = (0, sheetcore::sync::MAX_COLS - 1);
+    app.ribbon_action(&action, &ctx);
+    assert_eq!(app.wb.sheet(0).filters().count(), 2, "ambiguous row must keep both filters");
+    app.sel_end = app.sel;
+    app.ribbon_action(&action, &ctx);
+    assert!(app.wb.sheet(0).filter_at(0, 0).is_none());
+    app.wb.sheet_mut(0).hidden_rows_user.insert(4);
+    app.recalc_filter_hidden();
+    assert!(app.wb.sheet(0).hidden_rows.contains(&3));
+    app.sel_end = (0, sheetcore::sync::MAX_COLS - 1);
+    assert!(app.ctl_state("DataFilter").checked);
+    let mut protection = sheetcore::protection::SheetProtection::default();
+    protection.perms.auto_filter = false;
+    app.wb.sheet_mut(0).protection = Some(protection);
+    app.ribbon_action(&action, &ctx);
+    assert_eq!(app.wb.sheet(0).filter_at(0, 2), Some(&right));
+    app.wb.sheet_mut(0).protection = None;
+    app.ribbon_action(&action, &ctx);
+    assert_eq!(app.wb.sheet(0).filters().count(), 0, "dropdown arrows must be removed");
+    assert!(!app.wb.sheet(0).hidden_rows.contains(&3), "filter-hidden row becomes visible");
+    assert!(app.wb.sheet(0).hidden_rows_user.contains(&4), "manually hidden row stays hidden");
+    assert!(!app.ctl_state("SortFilter").checked);
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).filter_at(0, 2), Some(&right));
+    assert!(app.apply_undo(true));
+    assert!(app.wb.sheet(0).filter_at(0, 2).is_none());
+}

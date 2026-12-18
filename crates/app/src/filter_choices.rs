@@ -117,7 +117,7 @@ pub(super) struct Choices {
     /// 点击「(全选)」时的 O(1) 全局基线覆盖，配合稀疏 `toggled` 反转下标集合实现零字符串克隆。
     default_override: Option<bool>,
     toggled: HashSet<usize>,
-    bulk_draft: Option<bool>,
+    bulk_draft: Option<BulkDraft>,
     checked: usize,
     pub(super) checked_total: usize,
     query: String,
@@ -157,6 +157,20 @@ fn draft_choice(changes: &HashMap<String, bool>, raw: &str) -> Option<bool> {
 
 impl Choices {
     pub(super) fn preserve_ui_state(&mut self, prev: &Self) {
+        if prev.search_active && !prev.search_unchecked.is_empty() {
+            // A refreshed list may reorder groups and choose a different representative spelling.
+            self.sync_search(&prev.query);
+            let exclusions: HashSet<_> = prev.search_unchecked.iter()
+                .map(|&idx| prev.items[idx].0.to_lowercase())
+                .collect();
+            for &idx in &self.shown {
+                let key = &self.items[idx].0;
+                if exclusions.contains(key) || exclusions.contains(&key.to_lowercase()) {
+                    self.search_unchecked.insert(idx);
+                    self.search_unchecked_rows += u64::from(self.item_count(idx));
+                }
+            }
+        }
         self.add_search_to_selection = prev.add_search_to_selection;
         self.date_include_blanks = prev.date_include_blanks;
         self.date_search_query = prev.date_search_query.clone();
@@ -417,7 +431,7 @@ impl Choices {
         column: FilterColumn,
         allows: Option<&HashSet<String>>,
         changes: &HashMap<String, bool>,
-        bulk_draft: Option<bool>,
+        bulk_draft: Option<BulkDraft>,
         cancel: &AtomicBool,
     ) -> Option<Self> {
         let (values, numeric) = column.choices_with_counts_while(|| !cancel.load(Ordering::Relaxed))?;
@@ -435,9 +449,10 @@ impl Choices {
             if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let checked = draft_choice(changes, &value)
-                .or(bulk_draft)
-                .unwrap_or_else(|| allows_matcher.as_ref().is_none_or(|m| m.matches_str(&value)));
+            let initial = || allows_matcher.as_ref().is_none_or(|m| m.matches_str(&value));
+            let checked = draft_choice(changes, &value).unwrap_or_else(||
+                bulk_draft.map_or_else(initial, |draft| draft.checked(cnt, initial))
+            );
             list.checked += usize::from(checked);
             let cnt64 = u64::from(cnt);
             list.total_rows += cnt64;
@@ -524,6 +539,80 @@ impl Choices {
         }
     }
 
+    fn apply_choice_action(
+        &mut self,
+        action: ChoiceAction,
+        changes: &mut Arc<HashMap<String, bool>>,
+    ) {
+        if self.search_active {
+            if action == ChoiceAction::SelectAll {
+                if self.search_checked_count() == self.shown_len() {
+                    self.search_unchecked.extend(self.shown.iter().copied());
+                    self.search_unchecked_rows = self.shown_rows;
+                } else {
+                    self.search_unchecked.clear();
+                    self.search_unchecked_rows = 0;
+                }
+                return;
+            }
+            self.search_unchecked_rows = 0;
+            for &idx in &self.shown {
+                let selected = action.selected(!self.search_unchecked.contains(&idx), self.item_count(idx));
+                if selected {
+                    self.search_unchecked.remove(&idx);
+                } else {
+                    self.search_unchecked.insert(idx);
+                    self.search_unchecked_rows += u64::from(self.item_count(idx));
+                }
+            }
+            return;
+        }
+
+        if action == ChoiceAction::SelectAll {
+            let target = self.checked_total != self.items.len();
+            self.default_override = Some(target);
+            self.toggled.clear();
+            self.bulk_draft = Some(BulkDraft::All(target));
+            Arc::make_mut(changes).clear();
+            self.checked_total = if target { self.items.len() } else { 0 };
+            self.checked_rows_total = if target { self.total_rows } else { 0 };
+        } else {
+            if action == ChoiceAction::Invert {
+                for checked in Arc::make_mut(changes).values_mut() {
+                    *checked = !*checked;
+                }
+                self.bulk_draft = match self.bulk_draft {
+                    None => Some(BulkDraft::InvertInitial),
+                    Some(BulkDraft::InvertInitial) => None,
+                    Some(BulkDraft::All(value)) => Some(BulkDraft::All(!value)),
+                    Some(BulkDraft::Frequency { duplicates }) => {
+                        Some(BulkDraft::Frequency { duplicates: !duplicates })
+                    }
+                };
+            } else {
+                Arc::make_mut(changes).clear();
+                self.bulk_draft = Some(BulkDraft::Frequency {
+                    duplicates: action == ChoiceAction::Duplicates,
+                });
+            }
+            self.checked_total = 0;
+            self.checked_rows_total = 0;
+            for idx in 0..self.items.len() {
+                let count = self.item_count(idx);
+                let selected = action.selected(self.item_checked(idx), count);
+                self.items[idx].1 = selected;
+                if selected {
+                    self.checked_total += 1;
+                    self.checked_rows_total += u64::from(count);
+                }
+            }
+            self.default_override = None;
+            self.toggled.clear();
+        }
+        self.checked = self.checked_total;
+        self.checked_rows_in_shown = self.checked_rows_total;
+    }
+
     pub(super) fn draw(
         &mut self,
         ui: &mut egui::Ui,
@@ -543,90 +632,34 @@ impl Choices {
             ),
         };
         let mut only_clicked_idx = None;
+        let count = ui_kit::format_count(self.shown_rows);
+        let selected = self.search_checked_count();
+        let all = visible_len > 0 && selected == visible_len;
+        let label = if search_active {
+            crate::i18n::pick("(全选搜索结果)", "(Select All Matches)")
+        } else {
+            crate::i18n::pick("(全选)", "(Select All)")
+        };
+        let top = ui.next_widget_position().y;
+        if let Some(action) = choice_header(ui, label, Some(&count), all, selected > 0 && !all) {
+            self.apply_choice_action(action, changes);
+        }
+        let body_height = (height - (ui.next_widget_position().y - top)).max(0.0);
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()
             .id_salt("filter_list")
-            .max_height(height)
+            .max_height(body_height)
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-            .show_rows(ui, 20.0, 1 + visible_len + usize::from(show_empty_hint), |ui, rows| {
+            .show_rows(ui, 20.0, visible_len + usize::from(show_empty_hint), |ui, rows| {
                 for row in rows {
-                    if row == 0 {
-                        let all_count = ui_kit::format_count(self.shown_rows);
-                        if search_active {
-                            let sel = self.search_checked_count();
-                            let all = visible_len > 0 && sel == visible_len;
-                            if checkbox_with_count(
-                                ui,
-                                "(全选搜索结果)",
-                                Some(all_count.as_str()),
-                                all,
-                                sel > 0 && !all,
-                            ) {
-                                if all {
-                                    self.search_unchecked.extend(self.shown.iter().copied());
-                                    self.search_unchecked_rows = self.shown_rows;
-                                } else {
-                                    self.search_unchecked.clear();
-                                    self.search_unchecked_rows = 0;
-                                }
-                            }
-                        } else {
-                            let all = visible_len > 0 && self.checked == visible_len;
-                            if checkbox_with_count(
-                                ui,
-                                "(全选)",
-                                Some(all_count.as_str()),
-                                all,
-                                self.checked > 0 && !all,
-                            ) {
-                                let target = !all;
-                                if self.all_shown {
-                                    // O(1) 全选/取消全选：零循环、零 String 克隆！
-                                    self.default_override = Some(target);
-                                    self.toggled.clear();
-                                    self.bulk_draft = Some(target);
-                                    Arc::make_mut(changes).clear();
-                                    self.checked = if target { visible_len } else { 0 };
-                                    self.checked_total = self.checked;
-                                    self.checked_rows_total =
-                                        if target { self.total_rows } else { 0 };
-                                    self.checked_rows_in_shown = self.checked_rows_total;
-                                } else {
-                                    for pos in 0..visible_len {
-                                        let i = self.shown[pos];
-                                        if self.item_checked(i) != target {
-                                            if !self.toggled.insert(i) {
-                                                self.toggled.remove(&i);
-                                            }
-                                            let c = u64::from(self.item_count(i));
-                                            if target {
-                                                self.checked_rows_total += c;
-                                            } else {
-                                                self.checked_rows_total =
-                                                    self.checked_rows_total.saturating_sub(c);
-                                            }
-                                        }
-                                        if visible_len <= 4_096 {
-                                            Arc::make_mut(changes)
-                                                .insert(self.items[i].0.to_lowercase(), target);
-                                        }
-                                    }
-                                    self.checked_total -= self.checked;
-                                    self.checked = if target { visible_len } else { 0 };
-                                    self.checked_total += self.checked;
-                                    self.checked_rows_in_shown =
-                                        if target { self.shown_rows } else { 0 };
-                                }
-                            }
-                        }
-                    } else if show_empty_hint && row == 1 {
+                    if show_empty_hint {
                         ui.horizontal(|ui| {
                             ui.add_space(8.0);
                             ui.label(egui::RichText::new("无匹配项").size(12.0).weak());
                         });
                     } else {
-                        let i = self.shown_index(row - 1);
+                        let i = self.shown_index(row);
                         let on = if search_active {
                             !self.search_unchecked.contains(&i)
                         } else {
@@ -1109,7 +1142,6 @@ pub(crate) struct AutoFilterDateYearNode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AutoFilterDateRow {
-    SelectAll,
     Year { yi: usize },
     Month { yi: usize, mi: usize },
     Day { yi: usize, mi: usize, day_idx: usize },
@@ -1145,7 +1177,6 @@ pub(crate) struct AutoFilterDateTreeCache {
 
     pub(crate) total_days: usize,
     pub(crate) total_date_rows: u64,
-    pub(crate) total_count_label: Option<String>,
     pub(crate) blank_visible: bool,
     pub(crate) blank_rows: u64,
     pub(crate) blank_count_label: Option<String>,
@@ -1166,6 +1197,39 @@ pub(crate) struct AutoFilterDateTreeCache {
     pub(crate) tree_rebuilds: usize,
     pub(crate) flat_rebuilds: usize,
     pub(crate) count_rebuilds: usize,
+}
+
+impl Choices {
+    pub(super) fn apply_date_header_action(
+        &mut self,
+        action: ChoiceAction,
+        searching: bool,
+        all_checked: bool,
+        date_selected: &mut HashSet<(i32, u32, u32)>,
+    ) {
+        let selected = |old, count| match action {
+            ChoiceAction::SelectAll => !all_checked,
+            _ => action.selected(old, count),
+        };
+        // Search stores exclusions. The regular date draft stores inclusions.
+        let (dates, blank) = if searching {
+            (&mut self.date_search_unchecked, &mut self.date_search_blank_unchecked)
+        } else {
+            (date_selected, &mut self.date_include_blanks)
+        };
+        for &(day, count) in &self.date_tree.visible_days {
+            let was_checked = dates.contains(&day) != searching;
+            if selected(was_checked, count) != searching {
+                dates.insert(day);
+            } else {
+                dates.remove(&day);
+            }
+        }
+        if self.date_tree.blank_visible {
+            *blank = selected(*blank != searching, self.date_tree.blank_rows as u32) != searching;
+        }
+        self.date_tree.mark_selection_changed();
+    }
 }
 
 impl AutoFilterDateTreeCache {
@@ -1273,8 +1337,6 @@ impl AutoFilterDateTreeCache {
             self.blank_visible = blank_visible;
             self.blank_count_label = (blank_rows > 0).then(|| ui_kit::format_count(blank_rows));
             self.total_date_rows = all_date_rows + blank_rows;
-            self.total_count_label =
-                (self.total_date_rows > 0).then(|| ui_kit::format_count(self.total_date_rows));
             self.vis_rows = vis_date_rows + if blank_visible { blank_rows } else { 0 };
             self.vis_count_label =
                 (self.vis_rows > 0).then(|| ui_kit::format_count(self.vis_rows));
@@ -1305,7 +1367,6 @@ impl AutoFilterDateTreeCache {
 
         if !self.flat_valid || !exp_years_same || !exp_months_same {
             self.flat_rows.clear();
-            self.flat_rows.push(AutoFilterDateRow::SelectAll);
             for (yi, ynode) in self.years.iter().enumerate() {
                 self.flat_rows.push(AutoFilterDateRow::Year { yi });
                 let y_exp = searching || expanded_years.contains(&ynode.year);
@@ -1470,14 +1531,84 @@ pub(crate) fn date_day_matches_query(year: i32, month: u32, day: u32, raw_query:
     date_day_matches_substring_zero_alloc(year, month, day, q)
 }
 
-fn checkbox_with_count(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChoiceAction {
+    SelectAll,
+    Duplicates,
+    Unique,
+    Invert,
+}
+
+impl ChoiceAction {
+    pub(super) fn selected(self, previous: bool, count: u32) -> bool {
+        match self {
+            Self::Duplicates => count > 1,
+            Self::Unique => count == 1,
+            Self::Invert => !previous,
+            Self::SelectAll => true,
+        }
+    }
+}
+
+pub(super) fn choice_header(
     ui: &mut egui::Ui,
     label: &str,
-    count_text: Option<&str>,
+    count: Option<&str>,
     checked: bool,
     mixed: bool,
-) -> bool {
-    ui_kit::checklist_row_with_count(ui, label, count_text, checked, mixed, 20.0)
+) -> Option<ChoiceAction> {
+    let tr = crate::i18n::pick;
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), crate::tokens::size::BTN_H),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 1.0;
+            let mut clicked = None;
+            for (action, name, tip) in [
+                (
+                    ChoiceAction::Invert,
+                    tr("反选", "Invert"),
+                    tr("反转当前列表的勾选", "Invert the choices in this list"),
+                ),
+                (
+                    ChoiceAction::Unique,
+                    tr("唯一项", "Unique"),
+                    tr("选中只出现一次的值", "Select values occurring once"),
+                ),
+                (
+                    ChoiceAction::Duplicates,
+                    tr("重复项", "Duplicates"),
+                    tr("选中出现多次的值", "Select values occurring more than once"),
+                ),
+            ] {
+                if ui_kit::pill(ui, name, tip).clicked() {
+                    clicked = Some(action);
+                }
+            }
+            if ui_kit::checklist_row_with_count(ui, label, count, checked, mixed, 20.0) {
+                clicked = Some(ChoiceAction::SelectAll);
+            }
+            clicked
+        },
+    ).inner
+}
+
+/// Reapply a bulk draft after a source refresh without retaining one string per value.
+#[derive(Clone, Copy)]
+enum BulkDraft {
+    All(bool),
+    Frequency { duplicates: bool },
+    InvertInitial,
+}
+
+impl BulkDraft {
+    fn checked(self, count: u32, initial: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::All(value) => value,
+            Self::Frequency { duplicates } => (count > 1) == duplicates,
+            Self::InvertInitial => !initial(),
+        }
+    }
 }
 
 /// 同一批元数据的日期按 date_counts 的有序键保存初始勾选状态。
@@ -1675,8 +1806,10 @@ impl FilterPopup {
                     if i % 512 == 0 && cancel.load(Ordering::Relaxed) {
                         return None;
                     }
-                    let checked = draft_choice(&changes, &raw).or(bulk_draft)
-                        .unwrap_or_else(|| allows_matcher.as_ref().is_none_or(|m| m.matches_str(&raw)));
+                    let initial = || allows_matcher.as_ref().is_none_or(|m| m.matches_str(&raw));
+                    let checked = draft_choice(&changes, &raw).unwrap_or_else(||
+                        bulk_draft.map_or_else(initial, |draft| draft.checked(cnt, initial))
+                    );
                     list.checked += usize::from(checked);
                     let cnt64 = u64::from(cnt);
                     list.total_rows += cnt64;
@@ -2873,6 +3006,47 @@ mod tests {
     }
 
     #[test]
+    fn filter_value_header_actions_match_counts_search_and_refreshed_source() {
+        let mut sheet = Sheet::new("Choices");
+        for (row, key) in [(1, "East"), (2, "east"), (3, "Eel"), (4, "West")] {
+            sheet.set(row, 0, Cell { value: Value::Text(key.into()), formula: None });
+        }
+        let cancel = AtomicBool::new(false);
+        let mut changes = Arc::new(HashMap::new());
+        let column = FilterColumn::new(&sheet, (0, 0, 6, 0), 0);
+        let mut list = Choices::prepare(column, None, &changes, None, &cancel).unwrap();
+        list.apply_choice_action(ChoiceAction::Duplicates, &mut changes);
+        assert_eq!((list.preview_apply_count(), list.preview_apply_rows()), (2, 4));
+        list.apply_choice_action(ChoiceAction::Invert, &mut changes);
+        assert_eq!((list.preview_apply_count(), list.preview_apply_rows()), (2, 2));
+        assert!(changes.is_empty(), "bulk selection should not clone every value");
+
+        sheet.set(5, 0, Cell { value: Value::Text("West".into()), formula: None });
+        let column = FilterColumn::new(&sheet, (0, 0, 6, 0), 0);
+        let mut list = Choices::prepare(column, None, &changes, list.bulk_draft, &cancel).unwrap();
+        // West now repeats and only one blank remains.
+        assert_eq!((list.preview_apply_count(), list.preview_apply_rows()), (2, 2));
+        assert!(list.item_checked(list.items.iter().position(|(v, _)| v.is_empty()).unwrap()));
+        list.sync_search("e");
+        list.apply_choice_action(ChoiceAction::Unique, &mut changes);
+        assert_eq!((list.preview_apply_count(), list.preview_apply_rows()), (1, 1));
+        list.add_search_to_selection = true;
+        list.apply_choice_action(ChoiceAction::Invert, &mut changes);
+        assert_eq!((list.preview_apply_count(), list.preview_apply_rows()), (3, 5));
+        sheet.set(1, 0, Cell { value: Value::Text("EAST".into()), formula: None });
+        sheet.set(3, 0, Cell { value: Value::Text("eel".into()), formula: None });
+        let column = FilterColumn::new(&sheet, (0, 0, 6, 0), 0);
+        let mut refreshed = Choices::prepare(column, None, &changes, list.bulk_draft, &cancel).unwrap();
+        refreshed.preserve_ui_state(&list);
+        assert_eq!((refreshed.preview_apply_count(), refreshed.preview_apply_rows()), (3, 5));
+        let (allowed, all, count) = refreshed.into_allowed_set_for_apply("e");
+        assert!(!all);
+        assert_eq!(count, 3);
+        assert_eq!(allowed.iter().map(|s| s.to_lowercase()).collect::<HashSet<_>>(),
+                   ["", "east", "west"].into_iter().map(str::to_owned).collect());
+    }
+
+    #[test]
     fn select_all_uses_inversion_set_and_fast_filter_matches_reference() {
         let mut sheet = Sheet::new("MillionFast");
         for r in 1..=200u32 {
@@ -3970,6 +4144,33 @@ mod tests {
     }
 
     #[test]
+    fn autofilter_date_header_actions_count_days_blanks_and_limit_search_to_matches() {
+        let repeated = (2026, 6, 1);
+        let unique = (2026, 6, 2);
+        let mut choices = Choices::default();
+        choices.date_tree.visible_days = vec![(repeated, 3), (unique, 1)];
+        choices.date_tree.blank_visible = true;
+        choices.date_tree.blank_rows = 2;
+        let mut dates = HashSet::new();
+
+        choices.apply_date_header_action(ChoiceAction::Duplicates, false, false, &mut dates);
+        assert_eq!(dates, HashSet::from([repeated]));
+        assert!(choices.date_include_blanks);
+        choices.apply_date_header_action(ChoiceAction::Invert, false, false, &mut dates);
+        assert_eq!(dates, HashSet::from([unique]));
+        assert!(!choices.date_include_blanks);
+
+        choices.date_tree.visible_days.truncate(1);
+        choices.date_tree.blank_visible = false;
+        choices.apply_date_header_action(ChoiceAction::Unique, true, true, &mut dates);
+        assert_eq!(choices.date_search_unchecked, HashSet::from([repeated]));
+        choices.apply_date_header_action(ChoiceAction::Invert, true, false, &mut dates);
+        assert!(choices.date_search_unchecked.is_empty());
+        assert!(!choices.date_search_blank_unchecked);
+        assert_eq!(dates, HashSet::from([unique]));
+    }
+
+    #[test]
     fn autofilter_date_tree_cache_virtualizes_and_skips_rebuilds_on_steady_frames() {
         let mut meta = sheetcore::sort_filter::ColumnFilterMeta::default();
         let mut all_dates = HashSet::new();
@@ -3999,8 +4200,8 @@ mod tests {
         assert_eq!(cache.total_days, 5 * 12 * 28);
         assert_eq!(cache.total_date_rows, (5 * 12 * 28 * 2 + 5) as u64);
         assert_eq!(cache.all_selected_rows, cache.total_date_rows);
-        // Collapsed: SelectAll + 5 years + Blanks = 7 flat rows.
-        assert_eq!(cache.flat_rows.len(), 7);
+        // The pinned header sits above the five years and the blank row.
+        assert_eq!(cache.flat_rows.len(), 6);
 
         // Steady frames (idle / scroll) perform ZERO rebuilds.
         for _ in 0..10 {
@@ -4017,7 +4218,7 @@ mod tests {
         assert_eq!(cache.tree_rebuilds, 1);
         assert_eq!(cache.flat_rebuilds, 2);
         assert_eq!(cache.count_rebuilds, 1);
-        assert_eq!(cache.flat_rows.len(), 7 + 12 + 28);
+        assert_eq!(cache.flat_rows.len(), 6 + 12 + 28);
 
         // Toggling a day rebuilds ONLY counts.
         selected.remove(&(2026, 7, 12));
@@ -4052,7 +4253,7 @@ mod tests {
         cache.sync(&meta, "zzz-no-match", true, &exp_years, &exp_months, &selected, true, &search_unchecked, false);
         assert_eq!(
             cache.flat_rows,
-            vec![AutoFilterDateRow::SelectAll, AutoFilterDateRow::NoMatches]
+            vec![AutoFilterDateRow::NoMatches]
         );
     }
 

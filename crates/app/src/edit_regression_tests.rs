@@ -13982,7 +13982,7 @@ fn a11y_split_menu_items_appear_when_popup_forced_open() {
     let ctx = egui::Context::default();
     install_fonts(&ctx);
     let cases: [(&str, &[&str]); 3] = [
-        ("SortFilter", &["升序", "降序", "自定义排序…", "筛选"]),
+        ("SortFilterMenu", &["升序", "降序", "自定义排序…", "筛选"]),
         ("FindSelect", &["查找…", "替换…", "转到…"]),
         ("FormatAsTable", &["插入表格"]),
     ];

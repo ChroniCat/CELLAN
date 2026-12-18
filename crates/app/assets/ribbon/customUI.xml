@@ -499,16 +499,19 @@
               <button id="ClearCfDvItem" label="清除条件格式与验证" imageMso="Cf" onAction="ClearCfAndDv"/>
             </menu>
           </box>
-          <menu id="SortFilter" label="排序和筛选" size="large" sizeString="65" imageMso="Filter" keytip="S">
-            <button id="SortFilterAsc" label="升序" imageMso="SortAsc" onAction="SortAscending"/>
-            <button id="SortFilterDesc" label="降序" imageMso="SortDesc" onAction="SortDescending"/>
-            <button id="SortFilterCustom" label="自定义排序…" imageMso="SortDialog" onAction="MultiSort"/>
-            <menuSeparator id="SortFilterSep"/>
-            <button id="SortFilterToggle" label="筛选" imageMso="Filter" onAction="Filter"/>
-            <button id="SortFilterByVal" label="按所选单元格的值筛选" imageMso="Filter" onAction="FilterByCell"/>
-            <button id="SortFilterClear" label="清除筛选" imageMso="Eraser" onAction="FilterClear"/>
-            <button id="SortFilterReapply" label="重新应用筛选" imageMso="FilterReapply" onAction="FilterReapply"/>
-          </menu>
+          <splitButton id="HomeSortFilterSplit" label="排序和筛选" size="large" sizeString="65" imageMso="Filter" keytip="S">
+            <button id="SortFilter" onAction="Filter" screentip="切换所选区域的筛选器"/>
+            <menu id="SortFilterMenu">
+              <button id="SortFilterAsc" label="升序" imageMso="SortAsc" onAction="SortAscending"/>
+              <button id="SortFilterDesc" label="降序" imageMso="SortDesc" onAction="SortDescending"/>
+              <button id="SortFilterCustom" label="自定义排序…" imageMso="SortDialog" onAction="MultiSort"/>
+              <menuSeparator id="SortFilterSep"/>
+              <button id="SortFilterToggle" label="筛选" imageMso="Filter" onAction="Filter"/>
+              <button id="SortFilterByVal" label="按所选单元格的值筛选" imageMso="Filter" onAction="FilterByCell"/>
+              <button id="SortFilterClear" label="清除筛选" imageMso="Eraser" onAction="FilterClear"/>
+              <button id="SortFilterReapply" label="重新应用筛选" imageMso="FilterReapply" onAction="FilterReapply"/>
+            </menu>
+          </splitButton>
           <menu id="FindSelect" label="查找和选择" size="large" sizeString="65" imageMso="Find" keytip="FD">
             <button id="FindItem" label="查找…" imageMso="Find" onAction="FindOpen"/>
             <button id="ReplaceItem" label="替换…" onAction="ReplaceOpen"/>

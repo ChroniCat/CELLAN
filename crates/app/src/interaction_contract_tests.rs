@@ -117,6 +117,72 @@ fn copied_texts(out: &egui::FullOutput) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn filter_popup_scrolling_keeps_bulk_actions_clickable_until_confirmed() {
+    let _env = crate::test_env::TestEnv::new("filter-pinned-header");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let sh = app.wb.sheet_mut(0);
+    sh.set(0, 0, cell_text("编号"));
+    for row in 1..=100 {
+        sh.set(row, 0, cell_text(&format!("ID-{row:03}")));
+    }
+    sh.set(101, 0, cell_text("ID-001"));
+    let filter = Filter::new(0, 0, 101, 0);
+    let range = filter.range;
+    sh.filter = Some(filter);
+    app.dialogs.data.filter_popup = FilterPopup::open_for_range(
+        app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen, range, 0,
+        egui::pos2(40.0, 40.0), Some(ctx.clone()),
+    );
+    let frame = |app: &mut SheetApp, events| ctx.run(egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1024.0, 768.0))),
+        events, ..Default::default()
+    }, |ctx| app.filter_dialog(ctx));
+    frame(&mut app, vec![]);
+    let before = frame(&mut app, vec![]);
+    let text = |out: &egui::FullOutput, label| find_text_rect(&out.shapes, label, true)
+        .unwrap_or_else(|| panic!("missing visible control {label}")).center();
+    let pointer = text(&before, "ID-001");
+    frame(&mut app, vec![egui::Event::PointerMoved(pointer)]);
+    frame(&mut app, vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -780.0),
+        modifiers: Modifiers::NONE,
+    }]);
+    for _ in 0..15 {
+        frame(&mut app, vec![]);
+    }
+    let scrolled = frame(&mut app, vec![]);
+    assert!(find_text_rect(&scrolled.shapes, "ID-001", true).is_none());
+    for label in ["(全选)", "重复项", "唯一项", "反选"] {
+        assert_eq!(text(&before, label), text(&scrolled, label), "{label}");
+    }
+    let click = |app: &mut SheetApp, pos| {
+        frame(app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(app, vec![egui::Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }]);
+        }
+    };
+    let history = app.undo.depth();
+    for (action, rows) in [("重复项", 2), ("唯一项", 99), ("反选", 2)] {
+        click(&mut app, text(&scrolled, action));
+        let popup = app.dialogs.data.filter_popup.as_ref().unwrap();
+        assert_eq!(popup.list.preview_apply_rows(), rows, "{action}");
+        assert!(app.wb.sheet(0).hidden_rows.is_empty());
+        assert_eq!(app.undo.depth(), history);
+    }
+    let out = frame(&mut app, vec![]);
+    click(&mut app, text(&out, "确定"));
+    assert!(app.dialogs.data.filter_popup.is_none());
+    assert_eq!(app.wb.sheet(0).hidden_rows.len(), 99);
+    assert!(!app.wb.sheet(0).hidden_rows.contains(&1));
+    assert!(!app.wb.sheet(0).hidden_rows.contains(&101));
+    assert!(app.apply_undo(false));
+    assert!(app.wb.sheet(0).hidden_rows.is_empty());
+}
+
 /// Collect `(clip_rect, shape_rect, fill, stroke)` for all rectangular/mesh primitives.
 fn collect_clipped_rects(
     shapes: &[egui::epaint::ClippedShape],
