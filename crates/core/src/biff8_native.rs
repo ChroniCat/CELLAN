@@ -1528,7 +1528,7 @@ fn sync_wps_etextdata_xfs_in_cf<R: Read + Write + Seek>(
         old_xf_count,
         new_xf_count,
         Some(new_crc),
-    )?;
+    ).context("无法在保留 WPS 扩展样式的同时追加新样式，请另存为 .xlsx")?;
 
     {
         let mut stream = cf.open_stream(&et_path)?;
@@ -2512,15 +2512,17 @@ fn commit_cfb_inplace_edits(
 fn check_relocatable_cfb_source(
     staged: &Path,
     in_mem_cfb: Option<&[u8]>,
-    xf_count: Option<usize>,
-    substream_count: Option<usize>,
+    data: &[u8],
+    layout: &WorkbookLayout,
 ) -> Result<()> {
+    let xfs = Some(layout.xf_locked.len());
+    let sheets = Some(layout.substreams.len());
     if let Some(bytes) = in_mem_cfb {
         let mut cf = cfb::CompoundFile::open(Cursor::new(bytes))?;
-        check_relocatable_cfb(&mut cf, xf_count, substream_count)
+        check_relocatable_cfb(&mut cf, xfs, sheets, Some(data))
     } else {
         let mut cf = cfb::open(staged)?;
-        check_relocatable_cfb(&mut cf, xf_count, substream_count)
+        check_relocatable_cfb(&mut cf, xfs, sheets, Some(data))
     }
 }
 
@@ -3019,12 +3021,7 @@ fn apply_phase2_incremental(
     layout.ensure_relocatable().map_err(|e| {
         anyhow::anyhow!("原包写回只接受常量单元格的原位更改（工作簿流不可重定位：{e:#}）")
     })?;
-    check_relocatable_cfb_source(
-        staged,
-        in_mem_cfb.as_deref(),
-        Some(layout.xf_locked.len()),
-        Some(layout.substreams.len()),
-    )
+    check_relocatable_cfb_source(staged, in_mem_cfb.as_deref(), data, layout)
     .map_err(|e| {
         anyhow::anyhow!("原包写回只接受常量单元格的原位更改（容器不可重定位：{e:#}）")
     })?;
@@ -3071,12 +3068,7 @@ fn stage_structural_row_ops(
     staged_on_disk: &mut bool,
 ) -> Result<([u8; 32], u64)> {
     layout.ensure_relocatable()?;
-    check_relocatable_cfb_source(
-        staged,
-        in_mem_cfb.as_deref(),
-        Some(layout.xf_locked.len()),
-        Some(layout.substreams.len()),
-    )?;
+    check_relocatable_cfb_source(staged, in_mem_cfb.as_deref(), data, layout)?;
 
     let check_wb_struct_invariants = |expected_base: &Workbook, candidate_diag: &LoadDiag| -> Result<()> {
         ensure!(known_diagnostics(candidate_diag), "工作表数据读取不完整");
@@ -3884,12 +3876,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8;
         if reloc_checked.is_none() {
             let res = (|| -> Result<()> {
                 layout.ensure_relocatable()?;
-                check_relocatable_cfb_source(
-                    staged,
-                    in_mem_cfb.as_deref(),
-                    Some(layout.xf_locked.len()),
-                    Some(layout.substreams.len()),
-                )?;
+                check_relocatable_cfb_source(staged, in_mem_cfb.as_deref(), &data, &layout)?;
                 Ok(())
             })();
             reloc_checked = Some(res.map_err(|e| format!("{e:#}")));

@@ -3711,6 +3711,7 @@ mod tests {
             &mut cf,
             Some(layout.xf_locked.len()),
             Some(layout.substreams.len()),
+            Some(&buf),
         )
         .unwrap_or_else(|e| panic!("relocatable CFB check failed for {fixture_rel}: {e:#}"));
         buf

@@ -110,7 +110,7 @@ pub mod biff8_cfb_inspect {
         expected_sheet_count: Option<usize>,
     ) -> Result<()> {
         let mut cf = cfb::open(path)?;
-        crate::biff8_cfb::check_relocatable_cfb(&mut cf, expected_xf_count, expected_sheet_count)
+        crate::biff8_cfb::check_relocatable_cfb(&mut cf, expected_xf_count, expected_sheet_count, None)
     }
 }
 
@@ -1416,8 +1416,9 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
         let biff8_relocatable = is_biff8
             && !is_password_encrypted
             && !uses_default_password
-            && crate::biff8_cfb::check_relocatable_cfb(cf, Some(xf_count), Some(sheet_count))
-                .is_ok();
+            && crate::biff8_cfb::check_relocatable_cfb(
+                cf, Some(xf_count), Some(sheet_count), Some(&wb_stream),
+            ).is_ok();
 
         let preserved_references_only = has_preservable_reference
             && is_biff8

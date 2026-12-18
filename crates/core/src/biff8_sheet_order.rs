@@ -166,7 +166,11 @@ impl SheetOrder {
         out
     }
 
-    pub fn sync_paper<F: Read + Seek + Write>(&self, cf: &mut cfb::CompoundFile<F>) -> Result<()> {
+    pub fn sync_paper<F: Read + Seek + Write>(
+        &self,
+        cf: &mut cfb::CompoundFile<F>,
+        xf_count: usize,
+    ) -> Result<()> {
         if !cf.is_stream("/ETExtData")
             || (self.renamed.is_empty()
                 && self.source.len() == self.slots.len()
@@ -184,7 +188,11 @@ impl SheetOrder {
             crate::biff8_cfb::MAX_ETEXTDATA_BYTES,
             "ETExtData",
         )?;
-        let info = crate::biff8_cfb::validate_wps_etextdata(&data, None, Some(self.source.len()))?;
+        // A surplus XF table can travel with an unchanged worksheet directory. Rebuilding
+        // this private stream for a sheet change still requires synchronized style tables.
+        let info = crate::biff8_cfb::validate_wps_etextdata(
+            &data, Some(xf_count), Some(self.source.len()),
+        ).context("无法在保留 WPS 扩展样式的同时修改工作表目录，请另存为 .xlsx")?;
         let mut out = Vec::new();
         let mut p = 0;
         let mut papers = vec![Vec::new(); self.slots.len()];
