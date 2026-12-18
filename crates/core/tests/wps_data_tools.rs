@@ -24,6 +24,7 @@ fn split_by_column(sheet: &Sheet, col: u32, styles: &sheetcore::style::StyleTabl
         visible_only: false,
         keep_titles: true,
         keep_formulas: false,
+        keep_footer: true,
     };
     let plan = plan_split(sheet, styles, Default::default(), &request, &ctl).unwrap();
     let all: Vec<usize> = (0..plan.groups.len()).collect();

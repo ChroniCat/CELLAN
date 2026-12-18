@@ -118,6 +118,8 @@ struct Source {
     titles: u32,
     hidden_rows: bool,
     formulas: bool,
+    /// 数据下方有合计、落款等表尾
+    footer: bool,
     left_behind: Vec<&'static str>,
 }
 
@@ -154,6 +156,7 @@ pub(super) struct SplitPanel {
     pub visible_only: bool,
     pub keep_titles: bool,
     pub keep_formulas: bool,
+    pub keep_footer: bool,
     pub target: SplitTarget,
     pub folder: Option<PathBuf>,
     pub template: String,
@@ -184,6 +187,7 @@ impl SplitPanel {
             visible_only: false,
             keep_titles: true,
             keep_formulas: false,
+            keep_footer: true,
             target: SplitTarget::Sheets,
             folder,
             template: "{组名}".into(),
@@ -232,6 +236,7 @@ impl SplitPanel {
                 titles: sheet_split::title_rows(sh, &layout),
                 hidden_rows: !sh.hidden_rows.is_empty() || !sh.hidden_rows_user.is_empty(),
                 formulas: sh.has_formulas(),
+                footer: sheet_split::detect_footer(sh, &layout).is_some(),
                 left_behind: sheet_split::left_behind(sh),
             }
         });
@@ -271,6 +276,7 @@ impl SplitPanel {
                 visible_only: self.visible_only && source.hidden_rows,
                 keep_titles: self.keep_titles,
                 keep_formulas: self.keep_formulas && source.formulas,
+                keep_footer: self.keep_footer && source.footer,
             },
         })
     }
@@ -643,14 +649,24 @@ impl SplitPanel {
         } else {
             self.key_rows(ui);
         }
-        let Some((titles, hidden_rows, formulas)) =
-            self.source_info().map(|s| (s.titles, s.hidden_rows, s.formulas))
+        let Some((titles, hidden_rows, formulas, footer)) =
+            self.source_info().map(|s| (s.titles, s.hidden_rows, s.formulas, s.footer))
         else {
             return;
         };
         ui_kit::field(ui, pick("选项", "Options"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.skip_totals, pick("跳过合计、小计行", "Skip total rows"));
+                if footer {
+                    ui.checkbox(
+                        &mut self.keep_footer,
+                        pick("每份带上表尾，合计按本组重算", "Add the footer to every part"),
+                    )
+                    .on_hover_text(pick(
+                        "表尾指数据下方的合计行，以及制表人、审核人等落款。合计公式改为只算本组，手填的合计数改为本组求和。",
+                        "The total row and sign-off lines below the data. Totals are recalculated for each part.",
+                    ));
+                }
                 if titles > 0 {
                     ui.checkbox(
                         &mut self.keep_titles,
@@ -966,6 +982,10 @@ fn summary(plan: &SplitPlan) -> String {
     let (groups, rows) = (plan.groups.len(), plan.data_rows);
     let skipped = [
         (plan.skipped_totals, pick("合计行", "total")),
+        (
+            if plan.carries_footer() { 0 } else { plan.footer_rows },
+            pick("表尾行", "footer"),
+        ),
         (plan.skipped_hidden, pick("隐藏行", "hidden")),
         (plan.skipped_blank, pick("空白行", "blank")),
     ];
@@ -979,6 +999,13 @@ fn summary(plan: &SplitPlan) -> String {
     } else {
         format!("共 {groups} 组，{rows} 行")
     };
+    if plan.carries_footer() {
+        text.push_str(&if is_en() {
+            format!("; each part ends with the {}-row footer", plan.footer_rows)
+        } else {
+            format!("；每份末尾带上表尾 {} 行，合计按本组重算", plan.footer_rows)
+        });
+    }
     if !skipped.is_empty() {
         text.push_str(pick("；跳过 ", "; skipped "));
         text.push_str(&skipped.join(pick("、", ", ")));

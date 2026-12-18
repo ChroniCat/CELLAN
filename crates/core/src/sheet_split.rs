@@ -16,6 +16,7 @@ use crate::sort_filter::{FxHashMap, data_pool, skip_super_header_rows};
 use crate::store::{
     CellView, LoadedPage, LoadedPagesBuilder, LoadedStylePage, LoadedStylesBuilder, PAGE_ROWS,
 };
+use crate::structural::RowDeleteMap;
 use crate::style::StyleTable;
 use anyhow::{Result, bail, ensure};
 use std::collections::HashSet;
@@ -41,6 +42,8 @@ const SCAN_ROWS: u32 = PAGE_ROWS * 32;
 /// 单个建表任务覆盖的结果行数，保证一个超大组也能用上多个核心。
 const BUILD_ROWS: u32 = PAGE_ROWS * 8;
 const NONE: u32 = u32::MAX;
+/// 表尾只在数据区最后这么多行里找
+const FOOTER_SCAN: u32 = 64;
 
 /// 后台任务的进度与取消开关，界面线程和工作线程共享。
 #[derive(Debug, Default)]
@@ -149,6 +152,8 @@ pub struct SplitRequest {
     pub keep_titles: bool,
     /// 只引用本行的公式（如 `=B2*C2`）保留为公式，其余仍转为结果
     pub keep_formulas: bool,
+    /// 表尾（末尾的合计行和下方的制表、审核等落款）带进每张结果表，合计按本组重算
+    pub keep_footer: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,9 +179,21 @@ pub struct SplitPlan {
     pub skipped_totals: usize,
     pub skipped_blank: usize,
     pub skipped_hidden: usize,
+    /// 识别到的表尾里有内容的行数，没带进结果时也计入
+    pub footer_rows: usize,
     rows: Vec<u32>,
     /// 每张结果表顶部都要保留的源行（闭区间）
     kept: Option<(u32, u32)>,
+    /// 每张结果表末尾都要带上的表尾
+    footer: Option<Footer>,
+}
+
+/// 数据下方的表尾：最后的合计行，以及其下的落款行。
+#[derive(Clone, Debug)]
+struct Footer {
+    rows: (u32, u32),
+    /// 其中的合计行。手填的合计数改为本组求和
+    totals: Vec<u32>,
 }
 
 impl SplitPlan {
@@ -186,6 +203,13 @@ impl SplitPlan {
     }
     fn kept_len(&self) -> u32 {
         self.kept.map_or(0, |(a, b)| b - a + 1)
+    }
+    fn footer_len(&self) -> u32 {
+        self.footer.as_ref().map_or(0, |f| f.rows.1 - f.rows.0 + 1)
+    }
+    /// 结果表末尾带着表尾。
+    pub fn carries_footer(&self) -> bool {
+        self.footer.is_some()
     }
 }
 
@@ -538,6 +562,96 @@ fn fits_total_row(view: &CellView<'_>) -> bool {
     })
 }
 
+/// 没写「合计」二字的汇总行：第一格就是对上方同一列求和、计数之类的公式。
+/// 只读本行的 `=SUM(B5:D5)` 和含本行的累计 `=SUM($E$4:E9)` 不算。
+fn is_column_total(view: &CellView<'_>, row: u32) -> bool {
+    let Some(f) = view.formula_cow() else { return false };
+    let Ok(Node::Func(name, args)) = crate::formula::parse(f.trim_start_matches('=')) else {
+        return false;
+    };
+    matches!(
+        name.as_str(),
+        "SUM" | "SUBTOTAL" | "AGGREGATE" | "AVERAGE" | "COUNT" | "COUNTA" | "MAX" | "MIN"
+    ) && args.iter().any(|a| {
+        matches!(a, Node::Range(top, end)
+            if top.book.is_none() && top.sheet.is_none() && top.col == end.col
+                && end.row > top.row && end.row < i64::from(row))
+    })
+}
+
+/// 「本月小计」「Subtotal」：分组内的小计，不算表尾。
+fn is_subtotal_label(text: &str) -> bool {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.trim_end_matches(['：', ':']).ends_with("小计")
+        || compact.to_ascii_lowercase().starts_with("sub")
+}
+
+/// 合计行下方的落款：「制表人：张三」「审核」「备注：」之类。
+fn is_note_label(text: &str) -> bool {
+    const WORDS: [&str; 13] = [
+        "制表", "审核", "复核", "审批", "经办", "负责人", "主管", "会计", "出纳", "记账", "签字",
+        "签名", "盖章",
+    ];
+    let text = text.trim();
+    text.len() <= 300 && (text.contains(['：', ':']) || WORDS.iter().any(|w| text.starts_with(w)))
+}
+
+/// 只看数据区最后几十行：从最后一个合计行起，连同下方的落款行算作表尾。
+/// 小计行和普通记录会让识别停下，碰巧叫「合计」的普通记录也不会被当成表尾。
+fn find_footer(sh: &Sheet, layout: &SplitLayout) -> Option<Footer> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Data,
+        Total,
+        Subtotal,
+        Note,
+    }
+    let (first, last) = (layout.first_data_row(), layout.rows.1);
+    if first >= last {
+        return None;
+    }
+    let (c1, c2) = layout.cols;
+    let lo = last.saturating_sub(FOOTER_SCAN - 1).max(first + 1);
+    let mut rows: Vec<(u32, Kind)> = Vec::new();
+    for (p, view) in sh.iter_rect_views((lo, c1, last, c2)) {
+        if view_is_blank(&view) {
+            continue;
+        }
+        match rows.last_mut() {
+            Some((row, kind)) if *row == p.row => {
+                if matches!(kind, Kind::Total | Kind::Subtotal) && !fits_total_row(&view) {
+                    *kind = Kind::Data;
+                }
+            }
+            _ => {
+                let kind = match view.as_str() {
+                    Some(t) if is_total_label(t) && is_subtotal_label(t) => Kind::Subtotal,
+                    Some(t) if is_total_label(t) => Kind::Total,
+                    Some(t) if is_note_label(t) => Kind::Note,
+                    None if is_column_total(&view, p.row) => Kind::Total,
+                    _ => Kind::Data,
+                };
+                rows.push((p.row, kind));
+            }
+        }
+    }
+    let mut totals = Vec::new();
+    for &(row, kind) in rows.iter().rev() {
+        match kind {
+            Kind::Note => {}
+            Kind::Total => totals.push(row),
+            Kind::Data | Kind::Subtotal => break,
+        }
+    }
+    totals.reverse();
+    Some(Footer { rows: (*totals.first()?, last), totals })
+}
+
+/// 表尾所在的源行（闭区间），供界面提示。
+pub fn detect_footer(sh: &Sheet, layout: &SplitLayout) -> Option<(u32, u32)> {
+    find_footer(sh, layout).map(|f| f.rows)
+}
+
 struct ScanChunk {
     rows: Vec<u32>,
     totals: usize,
@@ -663,7 +777,18 @@ pub fn plan_split(
             &[]
         }
     };
-    let (first, last) = (layout.first_data_row(), layout.rows.1);
+    let found = (req.skip_totals || req.keep_footer).then(|| find_footer(sh, layout)).flatten();
+    let footer_rows = found.as_ref().map_or(0, |f| {
+        let mut rows: Vec<u32> = sh
+            .iter_rect_views((f.rows.0, layout.cols.0, f.rows.1, layout.cols.1))
+            .filter(|(_, v)| !view_is_blank(v))
+            .map(|(p, _)| p.row)
+            .collect();
+        rows.dedup();
+        rows.len()
+    });
+    let (first, last) =
+        (layout.first_data_row(), found.as_ref().map_or(layout.rows.1, |f| f.rows.0 - 1));
     ensure!(first <= last, "表头下方没有数据，请检查表头行");
 
     // 块边界对齐存储页，避免两个线程重复展开同一页。
@@ -828,8 +953,10 @@ pub fn plan_split(
         skipped_totals: totals,
         skipped_blank,
         skipped_hidden: hidden,
+        footer_rows,
         rows: grouped,
         kept,
+        footer: found.filter(|_| req.keep_footer),
     })
 }
 
@@ -950,6 +1077,9 @@ impl<'a> PartBuilder<'a> {
         let (c1, c2) = self.cols;
         let (first, last) =
             (self.plan.request.layout.first_data_row(), self.plan.request.layout.rows.1);
+        let footer = self.plan.footer.as_ref().map(|f| f.rows);
+        let bases: Vec<u32> = (0..self.parts.len()).map(|i| self.footer_base(i)).collect();
+        let in_footer = |row: u32| footer.filter(|&(a, b)| (a..=b).contains(&row)).map(|(a, _)| row - a);
         // 源行 → (第几张结果表, 结果行)
         let mut place = vec![(NONE, 0u32); (last - first + 1) as usize];
         for (i, part) in self.parts.iter().enumerate() {
@@ -982,6 +1112,16 @@ impl<'a> PartBuilder<'a> {
                 }
                 continue;
             }
+            if let Some((f0, f1)) = footer
+                && mr1 >= f0
+            {
+                if mr1 <= f1 {
+                    for (extra, &base) in self.extras.iter_mut().zip(&bases) {
+                        extra.merges.push((base + mr1 - f0, mc1, base + mr2.min(f1) - f0, mc2));
+                    }
+                }
+                continue;
+            }
             for row in mr1..=mr2.min(last) {
                 let Some((part, dst)) = locate(row) else { continue };
                 let i = slot[part as usize];
@@ -1009,6 +1149,10 @@ impl<'a> PartBuilder<'a> {
             }
             if let Some(dst) = in_kept(row) {
                 self.extras.iter_mut().for_each(|e| put(e, dst));
+            } else if let Some(off) = in_footer(row) {
+                for (e, &base) in self.extras.iter_mut().zip(&bases) {
+                    put(e, base + off);
+                }
             } else if let Some((part, dst)) = locate(row) {
                 put(&mut self.extras[part as usize], dst);
             }
@@ -1025,14 +1169,123 @@ impl<'a> PartBuilder<'a> {
     }
 
     fn len(&self, part: usize) -> u32 {
+        self.footer_base(part) + self.plan.footer_len()
+    }
+
+    /// 表尾在这张结果表里的起始行。
+    fn footer_base(&self, part: usize) -> u32 {
         self.plan.kept_len() + self.plan.groups[self.parts[part].group].len as u32
     }
 
     fn source_row(&self, rows: &[u32], dst: u32) -> u32 {
         match self.plan.kept {
             Some((top, bottom)) if dst <= bottom - top => top + dst,
-            _ => rows[(dst - self.plan.kept_len()) as usize],
+            _ => {
+                let i = (dst - self.plan.kept_len()) as usize;
+                match rows.get(i) {
+                    Some(&row) => row,
+                    None => self.plan.footer.as_ref().map_or(0, |f| f.rows.0) + (i - rows.len()) as u32,
+                }
+            }
         }
+    }
+
+    /// 从源表到这张结果表，相当于删掉不属于本组的行。合计公式按这个对应关系改写，
+    /// `SUM(E4:E603)` 会像在 Excel 里删行一样收缩到本组的行。
+    fn delete_map(&self, part: usize) -> Option<RowDeleteMap> {
+        let footer = self.plan.footer.as_ref()?.rows;
+        let rows = self.plan.group_rows(self.parts[part].group);
+        let mut gone = Vec::new();
+        let mut next = match self.plan.kept {
+            Some((top, bottom)) => {
+                if top > 0 {
+                    gone.push((0, top - 1));
+                }
+                bottom + 1
+            }
+            None => 0,
+        };
+        for &row in rows.iter().chain([&footer.0]) {
+            if row > next {
+                gone.push((next, row - 1));
+            }
+            next = row + 1;
+        }
+        if footer.1 + 1 < crate::sync::MAX_ROWS {
+            gone.push((footer.1 + 1, crate::sync::MAX_ROWS - 1));
+        }
+        RowDeleteMap::from_intervals(&gone)
+    }
+
+    /// 表尾的一格。公式只算本组；手填在合计行里的数字改为本组求和。
+    fn footer_cell(
+        &self,
+        part: usize,
+        row: u32,
+        col: u32,
+        view: &CellView<'_>,
+        map: Option<&RowDeleteMap>,
+    ) -> Option<Cell> {
+        let value = view.value_owned();
+        if let Some(f) = view.formula_cow() {
+            if is_image_formula(&f) {
+                return Some(Cell { value, formula: Some((*f).into()) });
+            }
+            return match self.rebind(&f, map) {
+                Rebind::Live(text) => Some(Cell { value, formula: Some(text.into()) }),
+                Rebind::Fixed => Some(Cell { value, formula: None }),
+                Rebind::Lost => None,
+            };
+        }
+        let footer = self.plan.footer.as_ref()?;
+        if matches!(value, Value::Number(_)) && footer.totals.binary_search(&row).is_ok() {
+            let top = self.plan.kept_len() + 1;
+            let bottom = top + self.plan.groups[self.parts[part].group].len as u32 - 1;
+            let c = crate::model::col_label(col);
+            return Some(Cell { value, formula: Some(format!("=SUM({c}{top}:{c}{bottom})").into()) });
+        }
+        (!matches!(value, Value::Empty)).then_some(Cell { value, formula: None })
+    }
+
+    fn rebind(&self, formula: &str, map: Option<&RowDeleteMap>) -> Rebind {
+        let name = &self.src.name;
+        match ref_scope(formula, name) {
+            // 只引用其他表的常量（如汇率），保留结果即可。
+            Some(Scope { local: false, foreign: true, opaque: false }) => Rebind::Fixed,
+            Some(Scope { foreign: false, opaque: false, .. }) => {
+                let text = map.map_or_else(|| formula.to_owned(), |m| m.rewrite_formula(formula, name, name));
+                if text.contains("#REF!") { Rebind::Lost } else { Rebind::Live(text) }
+            }
+            // 名称、间接引用、本表与外表混用：无法确定本组的值，宁可留空也不填错数。
+            _ => Rebind::Lost,
+        }
+    }
+
+    /// 改写后的合计公式现算一遍，结果直接写进单元格，导出的文件打开就是对的。
+    fn settle_footer(&self, part: usize, sh: Sheet) -> Sheet {
+        let len = self.plan.footer_len();
+        if len == 0 {
+            return sh;
+        }
+        let base = self.footer_base(part);
+        let (c1, c2) = self.cols;
+        let live: Vec<(u32, u32)> = sh
+            .iter_rect_views((base, c1, base + len - 1, c2))
+            .filter(|(_, v)| v.formula_cow().is_some_and(|f| !is_image_formula(&f)))
+            .map(|(p, _)| (p.row, p.col))
+            .collect();
+        if live.is_empty() {
+            return sh;
+        }
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0] = sh;
+        for (r, c) in live {
+            let value = fvalue_to_value(crate::formula::eval_cell(&wb, 0, r, c));
+            let sheet = &mut wb.sheets[0];
+            let formula = sheet.get_view(r, c).and_then(|v| v.formula_cow().map(|f| (*f).into()));
+            sheet.set(r, c, Cell { value, formula });
+        }
+        wb.sheets.swap_remove(0)
     }
 
     /// 生成结果行 `[lo, hi)` 的存储页。源行连续的一段一次读完。
@@ -1046,6 +1299,8 @@ impl<'a> PartBuilder<'a> {
         let mut styles = LoadedStylesBuilder::new(hint);
         let styled = !src.styles.is_empty();
         let mut local: FxHashMap<usize, bool> = Default::default();
+        let footer_top = self.plan.footer.as_ref().map(|f| f.rows.0);
+        let mut deletes: Option<Option<RowDeleteMap>> = None;
         let mut dst = lo;
         while dst < hi {
             let from = self.source_row(rows, dst);
@@ -1057,6 +1312,13 @@ impl<'a> PartBuilder<'a> {
             let place = |row: u32| (i64::from(row) + shift) as u32;
             for (p, view) in src.iter_rect_views((from, c1, to, c2)) {
                 let row = place(p.row);
+                if footer_top.is_some_and(|top| p.row >= top) {
+                    let map = deletes.get_or_insert_with(|| self.delete_map(part));
+                    if let Some(cell) = self.footer_cell(part, p.row, p.col, &view, map.as_ref()) {
+                        cells.set(row, p.col, cell);
+                    }
+                    continue;
+                }
                 let value = match view {
                     CellView::Number(n) => Value::Number(n),
                     CellView::Value(v) => v.clone(),
@@ -1185,7 +1447,7 @@ impl<'a> PartBuilder<'a> {
             sh.notes_dirty = true;
         }
         self.finish_view(&mut sh, rows, len);
-        sh
+        self.settle_footer(part, sh)
     }
 
     /// 冻结、筛选、打印、条件格式和数据验证：按结果行重新定位。
@@ -1195,6 +1457,7 @@ impl<'a> PartBuilder<'a> {
         let kept_len = self.plan.kept_len();
         let top = self.plan.kept.map_or(0, |k| k.0);
         let last = len.saturating_sub(1);
+        let data_last = len.saturating_sub(1 + self.plan.footer_len());
         if let Some((fr, fc)) = src.freeze {
             let fr = if fr == 0 { 0 } else { fr.saturating_sub(top).min(kept_len) };
             if fr > 0 || fc > 0 {
@@ -1204,10 +1467,10 @@ impl<'a> PartBuilder<'a> {
         }
         if let (Some(f), Some(header)) = (&src.filter, self.plan.request.layout.header)
             && f.range.0 == header
-            && last >= kept_len
+            && data_last >= kept_len
         {
             sh.filter = Some(crate::sort_filter::Filter {
-                range: (kept_len - 1, f.range.1.max(c1), last, f.range.3.min(c2)),
+                range: (kept_len - 1, f.range.1.max(c1), data_last, f.range.3.min(c2)),
                 ..Default::default()
             });
             sh.filter_dirty = true;
@@ -1302,6 +1565,82 @@ impl<'a> PartBuilder<'a> {
     /// 单线程生成一张结果表（每组一个文件时，由文件级并行负责提速）。
     fn build(&self, part: usize) -> Sheet {
         self.finish(part, [self.pages(part, 0, self.len(part))])
+    }
+}
+
+enum Rebind {
+    /// 改写成只算本组的公式
+    Live(String),
+    /// 不依赖本表数据，保留原结果
+    Fixed,
+    /// 算不出本组的值，留空
+    Lost,
+}
+
+#[derive(Default)]
+struct Scope {
+    local: bool,
+    foreign: bool,
+    opaque: bool,
+}
+
+/// 公式引用了哪些地方：本表、其他表或外部工作簿、名称和间接引用等无法跟着改写的东西。
+fn ref_scope(src: &str, own: &str) -> Option<Scope> {
+    fn mark(r: &RefExpr, own: &str, seen: &mut Scope) {
+        match (&r.book, &r.sheet) {
+            (None, None) => seen.local = true,
+            (None, Some(s)) if r.sheet2.is_none() && !s.eq_ignore_ascii_case(own) => {
+                seen.foreign = true
+            }
+            _ => seen.opaque = true,
+        }
+    }
+    fn walk(node: &Node, own: &str, seen: &mut Scope) {
+        match node {
+            Node::Ref(r) => mark(r, own, seen),
+            Node::Range(a, b) => {
+                mark(a, own, seen);
+                mark(b, own, seen);
+            }
+            Node::Func(name, args) => {
+                if matches!(name.as_str(), "INDIRECT" | "OFFSET" | "GETPIVOTDATA" | "CELL") {
+                    seen.opaque = true;
+                }
+                args.iter().for_each(|a| walk(a, own, seen));
+            }
+            Node::Union(args) => args.iter().for_each(|a| walk(a, own, seen)),
+            Node::Unary(_, x) | Node::Percent(x) | Node::Implicit(x) => walk(x, own, seen),
+            Node::Binary(_, l, r) | Node::Intersect(l, r) => {
+                walk(l, own, seen);
+                walk(r, own, seen);
+            }
+            Node::Name(_) | Node::ScopedName { .. } | Node::Spill(_) | Node::DynRange(..) => {
+                seen.opaque = true
+            }
+            Node::Empty
+            | Node::Number(_)
+            | Node::Text(_)
+            | Node::Bool(_)
+            | Node::Err(_)
+            | Node::Array(..) => {}
+        }
+    }
+    let node = crate::formula::parse(src.trim_start_matches('=')).ok()?;
+    let mut seen = Scope::default();
+    walk(&node, own, &mut seen);
+    Some(seen)
+}
+
+fn fvalue_to_value(v: crate::formula::FValue) -> Value {
+    use crate::formula::FValue;
+    match v {
+        FValue::Empty => Value::Empty,
+        FValue::Number(n) => Value::Number(n),
+        FValue::Text(t) => Value::Text(t),
+        FValue::Bool(b) => Value::Bool(b),
+        FValue::Error(e) => Value::Error(e),
+        FValue::Array(a) => a.data.first().cloned().map(fvalue_to_value).unwrap_or(Value::Empty),
+        FValue::Lambda(_) => Value::Error(crate::formula::ErrKind::Value),
     }
 }
 

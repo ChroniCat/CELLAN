@@ -7776,6 +7776,7 @@ mod store_edit_perf_regression_tests {
             visible_only: false,
             keep_titles: true,
             keep_formulas: false,
+            keep_footer: true,
         };
         let err = crate::sheet_split::plan_split(
             &sh,

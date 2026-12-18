@@ -25,6 +25,7 @@ fn request(layout: SplitLayout, by: SplitBy) -> SplitRequest {
         visible_only: false,
         keep_titles: true,
         keep_formulas: false,
+        keep_footer: true,
     }
 }
 fn by(cols: &[u32]) -> SplitBy {
@@ -355,6 +356,137 @@ fn parts_keep_layout_styles_notes_links_print_and_conditional_formats() {
 }
 
 #[test]
+fn every_part_ends_with_the_footer_and_totals_count_only_its_group() {
+    let mut wb = Workbook::new_blank();
+    let bold = wb.styles.intern(CellStyle { bold: true, ..Default::default() });
+    let sh = &mut wb.sheets[0];
+    put(sh, 0, &["报销明细"]);
+    put(sh, 1, &["部门", "姓名", "金额", "数量", "小计", "首行", "汇率"]);
+    for (r, dept, amount) in [(2, "市场", 10), (3, "技术", 20), (4, "市场", 30), (5, "技术", 40), (6, "市场", 50)] {
+        put(sh, r, &["", "员工"]);
+        sh.set(r, 0, text(dept));
+        sh.set(r, 2, num(f64::from(amount)));
+        sh.set(r, 3, num(f64::from(amount / 10)));
+    }
+    let f = |value: f64, formula: &str| Cell { value: Value::Number(value), formula: Some(formula.into()) };
+    sh.set(7, 0, text("合计"));
+    sh.set(7, 2, f(150.0, "=SUM(C3:C7)"));
+    sh.set(7, 3, num(15.0));
+    sh.set(7, 4, f(150.0, "=SUBTOTAL(9,$C$3:$C$7)"));
+    sh.set(7, 5, f(10.0, "=C3"));
+    sh.set(7, 6, f(7.0, "=汇率!A1"));
+    sh.merges.merge_ranges([(7, 0, 7, 1)]);
+    for c in 0..7 {
+        sh.set_style(7, c, bold);
+    }
+    sh.set(9, 0, text("制表人：小王"));
+    sh.set(9, 2, text("审核：老李"));
+    let layout = detect_layout(&wb.sheets[0], (2, 0)).unwrap();
+    assert_eq!(detect_footer(&wb.sheets[0], &layout), Some((7, 9)));
+
+    let mut req = request(layout, by(&[0]));
+    let p = plan(&wb, &req);
+    assert_eq!(labels(&p), [("市场", 3), ("技术", 2)], "合计、落款不成组");
+    assert!(p.carries_footer());
+    assert_eq!((p.footer_rows, p.skipped_totals), (2, 0));
+    let parts = build(&wb, &p);
+    let (market, tech) = (&parts[0], &parts[1]);
+    let formula = |sh: &Sheet, r, c| sh.get(r, c).and_then(|c| c.formula.as_deref().map(str::to_owned));
+    // 市场：标题、表头、3 行数据，合计在第 6 行，落款隔一行。
+    assert_eq!((shown(market, 5, 0), market.merges.at(5, 0)), ("合计".into(), Some((5, 0, 5, 1))));
+    assert_eq!((formula(market, 5, 2).as_deref(), shown(market, 5, 2)), (Some("=SUM(C3:C5)"), "90".into()));
+    assert_eq!((formula(market, 5, 3).as_deref(), shown(market, 5, 3)), (Some("=SUM(D3:D5)"), "9".into()));
+    assert_eq!(
+        (formula(market, 5, 4).as_deref(), shown(market, 5, 4)),
+        (Some("=SUBTOTAL(9,$C$3:$C$5)"), "90".into())
+    );
+    assert_eq!((formula(market, 5, 5).as_deref(), shown(market, 5, 5)), (Some("=C3"), "10".into()));
+    assert_eq!((formula(market, 5, 6), shown(market, 5, 6)), (None, "7".into()), "外表常量保留结果");
+    assert_eq!((shown(market, 7, 0), shown(market, 7, 2)), ("制表人：小王".into(), "审核：老李".into()));
+    assert_eq!(market.style_of(5, 3), bold);
+    // 技术：只有 2 行，合计跟着上移；引用的首行不在本组，留空而不是填错数。
+    assert_eq!((formula(tech, 4, 2).as_deref(), shown(tech, 4, 2)), (Some("=SUM(C3:C4)"), "60".into()));
+    assert_eq!(shown(tech, 4, 3), "6");
+    assert!(tech.get(4, 5).is_none());
+    assert_eq!(tech.style_of(4, 5), bold);
+    assert_eq!(shown(tech, 6, 0), "制表人：小王");
+
+    // 按行数拆，最后一份只有 1 行也带合计。
+    req.by = SplitBy::Rows(2);
+    let chunks = build(&wb, &plan(&wb, &req));
+    assert_eq!(chunks.len(), 3);
+    assert_eq!((formula(&chunks[2], 3, 2).as_deref(), shown(&chunks[2], 3, 2)), (Some("=SUM(C3:C3)"), "50".into()));
+
+    // 导出的文件打开就是本组合计。
+    let dir = tempfile::tempdir().unwrap();
+    let p = plan(&wb, &request(layout, by(&[0])));
+    let all: Vec<usize> = (0..p.groups.len()).collect();
+    let parts = name_parts(&p, &all, "", "表", &mut HashSet::new());
+    let stems = name_files(&p, &all, "", "表");
+    export_files(&wb, &wb.sheets[0], &p, &parts, &stems, dir.path(), &SplitControl::default()).unwrap();
+    let book = crate::xlsx::load(&dir.path().join("技术.xlsx")).unwrap();
+    assert_eq!(shown(&book.sheets[0], 4, 2), "60");
+    assert_eq!(formula(&book.sheets[0], 4, 2).as_deref(), Some("=SUM(C3:C4)"));
+
+    // 不带表尾时，表尾既不成组也不出现在结果里。
+    req.by = by(&[0]);
+    req.keep_footer = false;
+    let p = plan(&wb, &req);
+    assert_eq!((labels(&p), p.footer_rows, p.carries_footer()), (vec![("市场", 3), ("技术", 2)], 2, false));
+    let bare = build(&wb, &p);
+    assert_eq!(bare[0].used_bounds().map(|b| b.2), Some(4));
+}
+
+#[test]
+fn footer_needs_a_grand_total_and_stops_at_subtotals_and_records() {
+    let mut wb = Workbook::new_blank();
+    let sh = &mut wb.sheets[0];
+    put(sh, 0, &["部门", "金额"]);
+    put(sh, 1, &["市场", "1"]);
+    put(sh, 2, &["技术", "2"]);
+    put(sh, 3, &["技术小计", "2"]);
+    put(sh, 4, &["合计", "3"]);
+    let layout = detect_layout(&wb.sheets[0], (0, 0)).unwrap();
+    // 只有最后的合计算表尾，小计仍按原规则跳过。
+    assert_eq!(detect_footer(&wb.sheets[0], &layout), Some((4, 4)));
+    let p = plan(&wb, &request(layout, by(&[0])));
+    assert_eq!((labels(&p), p.skipped_totals, p.footer_rows), (vec![("市场", 1), ("技术", 1)], 1, 1));
+    // 末尾是小计、普通记录或只有落款时，不认作表尾。
+    put(&mut wb.sheets[0], 5, &["市场小计", "1"]);
+    let layout = detect_layout(&wb.sheets[0], (0, 0)).unwrap();
+    assert_eq!(detect_footer(&wb.sheets[0], &layout), None);
+    let mut wb = Workbook::new_blank();
+    put(&mut wb.sheets[0], 0, &["部门", "金额"]);
+    put(&mut wb.sheets[0], 1, &["市场", "1"]);
+    put(&mut wb.sheets[0], 2, &["制表人：小王"]);
+    let layout = detect_layout(&wb.sheets[0], (0, 0)).unwrap();
+    assert_eq!(detect_footer(&wb.sheets[0], &layout), None);
+
+    // 没写「合计」、只有求和公式的末行也是表尾；按行求和、含本行的累计不是。
+    let formula = |f: &str| Cell { value: Value::Number(0.0), formula: Some(f.into()) };
+    let mut wb = Workbook::new_blank();
+    let sh = &mut wb.sheets[0];
+    put(sh, 0, &["部门", "金额", "税", "累计"]);
+    put(sh, 1, &["市场", "1", "2"]);
+    put(sh, 2, &["技术", "2", "3"]);
+    sh.set(1, 3, formula("=SUM($B$2:B2)"));
+    sh.set(2, 3, formula("=SUM($B$2:B3)"));
+    sh.set(3, 1, formula("=SUM(B2:B3)"));
+    sh.set(3, 2, formula("=SUBTOTAL(9,C2:C3)"));
+    let layout = detect_layout(&wb.sheets[0], (0, 0)).unwrap();
+    assert_eq!(detect_footer(&wb.sheets[0], &layout), Some((3, 3)));
+    let parts = build(&wb, &plan(&wb, &request(layout, by(&[0]))));
+    assert_eq!(parts.len(), 2, "求和行不单独成组");
+    assert_eq!(parts[1].get(2, 1).unwrap().formula.as_deref(), Some("=SUM(B2:B2)"));
+    assert_eq!(shown(&parts[1], 2, 1), "2");
+    let sh = &mut wb.sheets[0];
+    sh.set(3, 1, formula("=SUM(B3:C3)"));
+    sh.set(3, 2, Cell::default());
+    let layout = detect_layout(&wb.sheets[0], (0, 0)).unwrap();
+    assert_eq!(detect_footer(&wb.sheets[0], &layout), None);
+}
+
+#[test]
 fn formulas_become_values_unless_they_only_read_their_own_row() {
     let mut wb = Workbook::new_blank();
     let sh = &mut wb.sheets[0];
@@ -531,6 +663,13 @@ fn split_throughput() {
             sh.set_style(r, c, styles[(c % 6) as usize]);
         }
     }
+    // 末尾一行合计，每份都要带上并按本组重算。
+    sh.set(rows + 1, 0, text("合计"));
+    for c in [2u32, 3, 4] {
+        let col = crate::model::col_label(c);
+        let formula = format!("=SUM({col}2:{col}{})", rows + 1);
+        sh.set(rows + 1, c, Cell { value: Value::Number(0.0), formula: Some(formula.into()) });
+    }
     let t = Instant::now();
     let layout = detect_layout(&wb.sheets[0], (0, 0)).unwrap();
     let cols = columns(&wb.sheets[0], &wb.styles, wb.date_system, &layout);
@@ -538,6 +677,12 @@ fn split_throughput() {
     let t = Instant::now();
     let p = plan(&wb, &request(layout, by(&[1])));
     println!("plan {} groups: {:?}", p.groups.len(), t.elapsed());
+    let mut bare = request(layout, by(&[1]));
+    bare.keep_footer = false;
+    let bare = plan(&wb, &bare);
+    let t = Instant::now();
+    drop(build(&wb, &bare));
+    println!("build without footer: {:?}", t.elapsed());
     let t = Instant::now();
     let sheets = build(&wb, &p);
     println!("build: {:?}", t.elapsed());

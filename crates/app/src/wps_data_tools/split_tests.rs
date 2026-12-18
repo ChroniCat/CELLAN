@@ -197,6 +197,41 @@ fn split_dialog_shows_the_real_headers_when_the_first_rows_are_blank() {
 }
 
 #[test]
+fn split_dialog_offers_the_footer_and_every_part_gets_its_own_total() {
+    let _env = TestEnv::new("split-footer");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    fill(
+        &mut app.wb.sheets[0],
+        2,
+        &[&["部门", "金额"], &["市场", "25"], &["研发", "12"], &["市场", "8"]],
+    );
+    let sh = &mut app.wb.sheets[0];
+    sh.set(6, 0, wps_data::text_cell("合计"));
+    sh.set(6, 1, Cell { value: Value::Number(45.0), formula: Some("=SUM(B4:B6)".into()) });
+    sh.set(8, 0, wps_data::text_cell("制表人：小王"));
+    app.sel = (3, 0);
+    app.sel_end = app.sel;
+    app.ribbon_action("SplitTable", &ctx);
+    frames_until(&mut app, &ctx, |a| panel(a).group_keys().len() == 2);
+    let texts = draw(&mut app, &ctx);
+    assert!(texts.iter().any(|t| t == "每份带上表尾，合计按本组重算"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("每份末尾带上表尾 2 行")), "{texts:?}");
+    assert_eq!(panel(&app).group_keys(), ["市场", "研发"], "合计、落款不单独成组");
+
+    click(&mut app, &ctx, "拆成 2 张表");
+    frames_until(&mut app, &ctx, |a| a.dialogs.data.wps_data_dialog.is_none());
+    assert_eq!(names(&app.wb)[1..], ["市场", "研发"]);
+    let market = &app.wb.sheets[1];
+    assert_eq!(market.value(3, 0).display(), "合计");
+    assert_eq!(market.get(3, 1).unwrap().formula.as_deref(), Some("=SUM(B2:B3)"));
+    assert_eq!(market.value(3, 1), Value::Number(33.0));
+    assert_eq!(market.value(5, 0).display(), "制表人：小王");
+    assert_eq!(app.wb.sheets[2].value(2, 1), Value::Number(12.0));
+    assert_eq!(app.wb.sheets[0].value(6, 1), Value::Number(45.0), "源表合计不变");
+}
+
+#[test]
 fn split_preview_keeps_unchecked_groups_and_only_outputs_the_checked_ones() {
     let _env = TestEnv::new("split-preview-selection");
     let ctx = egui::Context::default();
