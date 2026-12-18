@@ -608,6 +608,7 @@ pub(super) const RIBBON_TEXT_EN: &[(&str, &str)] = &[
     ("刷新导入", "Refresh Import"),
     ("刷新全部透视表", "Refresh All Pivots"),
     ("刷新工作簿内的所有数据透视表 (Ctrl+Alt+F5)", "Refresh all PivotTables in the workbook (Ctrl+Alt+F5)"),
+    ("切换所选区域的筛选器", "Toggle the filter for the selected range"),
     ("按当前区域启用筛选", "Enable AutoFilter for the current range"),
     ("排序...", "Sort…"),
     ("重新应用", "Reapply"),

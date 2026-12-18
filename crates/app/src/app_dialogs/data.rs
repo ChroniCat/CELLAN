@@ -1397,7 +1397,7 @@ impl SheetApp {
         let bounds = ctx.screen_rect().shrink(4.0);
         let pal = theme::palette();
         let max_w = (bounds.width() - 2.0).max(1.0);
-        let min_w = 220.0_f32.min(max_w);
+        let min_w = (if en { 280.0_f32 } else { 240.0 }).min(max_w);
         let default_w = if en { 300.0_f32 } else { 280.0_f32 };
         let raw_w = if st.list.popup_width > 0.0 {
             st.list.popup_width
@@ -1972,8 +1972,7 @@ impl SheetApp {
                             }
 
                             enum DateTreeUiAction {
-                                SelectAllSearch(bool),
-                                SelectAllDates(bool),
+                                Header(filter_choices::ChoiceAction, bool),
                                 ToggleYearExpand(i32),
                                 YearToggle(usize, bool),
                                 YearOnly(usize),
@@ -1994,11 +1993,31 @@ impl SheetApp {
                                 ),
                             };
 
+                            let cache = &st.list.date_tree;
+                            let blank_checked = if searching {
+                                !st.list.date_search_blank_unchecked
+                            } else {
+                                st.list.date_include_blanks
+                            };
+                            let slots = cache.visible_days.len() + usize::from(cache.blank_visible);
+                            let checked = cache.vis_checked_days + usize::from(cache.blank_visible && blank_checked);
+                            let all_checked = slots > 0 && checked == slots;
+                            let header_label = if searching {
+                                tr("(全选搜索结果)", "(Select All Search Results)")
+                            } else {
+                                tr("(全选日期)", "(Select All Dates)")
+                            };
+                            if let Some(action) = filter_choices::choice_header(
+                                &mut child, header_label, cache.vis_count_label.as_deref(),
+                                all_checked, checked > 0 && !all_checked,
+                            ) {
+                                pending_action = Some(DateTreeUiAction::Header(action, all_checked));
+                            }
                             ui_kit::style_list_scrollbar(&mut child);
                             let flat_len = st.list.date_tree.flat_rows.len();
                             egui::ScrollArea::vertical()
                                 .id_salt("filter_date_tree")
-                                .max_height(list_h - 4.0)
+                                .max_height(child.available_height())
                                 .auto_shrink([false, false])
                                 .scroll_bar_visibility(
                                     egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
@@ -2007,55 +2026,6 @@ impl SheetApp {
                                     let cache = &st.list.date_tree;
                                     for row_i in row_range {
                                         match cache.flat_rows[row_i] {
-                                            filter_choices::AutoFilterDateRow::SelectAll => {
-                                                if searching {
-                                                    let vis_total = cache.visible_days.len()
-                                                        + usize::from(cache.blank_visible);
-                                                    let vis_checked = cache.vis_checked_days
-                                                        + usize::from(
-                                                            cache.blank_visible
-                                                                && !st.list.date_search_blank_unchecked,
-                                                        );
-                                                    let all_checked =
-                                                        vis_total > 0 && vis_checked == vis_total;
-                                                    let all_mixed = vis_checked > 0 && !all_checked;
-                                                    if ui_kit::checklist_row_with_count(
-                                                        ui,
-                                                        tr("(全选搜索结果)", "(Select All Search Results)"),
-                                                        cache.vis_count_label.as_deref(),
-                                                        all_checked,
-                                                        all_mixed,
-                                                        20.0,
-                                                    ) {
-                                                        pending_action = Some(
-                                                            DateTreeUiAction::SelectAllSearch(all_checked),
-                                                        );
-                                                    }
-                                                } else {
-                                                    let total_slots = cache.total_days
-                                                        + usize::from(date_has_blanks);
-                                                    let sel_slots = st.date_selected.len()
-                                                        + usize::from(
-                                                            date_has_blanks
-                                                                && st.list.date_include_blanks,
-                                                        );
-                                                    let all_checked =
-                                                        total_slots > 0 && sel_slots == total_slots;
-                                                    let all_mixed = sel_slots > 0 && !all_checked;
-                                                    if ui_kit::checklist_row_with_count(
-                                                        ui,
-                                                        tr("(全选日期)", "(Select All Dates)"),
-                                                        cache.total_count_label.as_deref(),
-                                                        all_checked,
-                                                        all_mixed,
-                                                        20.0,
-                                                    ) {
-                                                        pending_action = Some(
-                                                            DateTreeUiAction::SelectAllDates(all_checked),
-                                                        );
-                                                    }
-                                                }
-                                            }
                                             filter_choices::AutoFilterDateRow::Year { yi } => {
                                                 let ynode = &cache.years[yi];
                                                 let year = ynode.year;
@@ -2270,33 +2240,10 @@ impl SheetApp {
 
                             if let Some(action) = pending_action {
                                 match action {
-                                    DateTreeUiAction::SelectAllSearch(all_checked) => {
-                                        if all_checked {
-                                            st.list.date_search_unchecked.extend(
-                                                st.list.date_tree.visible_days.iter().map(|&(k, _)| k),
-                                            );
-                                            if st.list.date_tree.blank_visible {
-                                                st.list.date_search_blank_unchecked = true;
-                                            }
-                                        } else {
-                                            st.list.date_search_unchecked.clear();
-                                            st.list.date_search_blank_unchecked = false;
-                                        }
-                                        st.list.date_tree.mark_selection_changed();
-                                    }
-                                    DateTreeUiAction::SelectAllDates(all_checked) => {
-                                        if !all_checked {
-                                            st.date_selected.extend(
-                                                st.list.date_tree.visible_days.iter().map(|&(k, _)| k),
-                                            );
-                                            if date_has_blanks {
-                                                st.list.date_include_blanks = true;
-                                            }
-                                        } else {
-                                            st.date_selected.clear();
-                                            st.list.date_include_blanks = false;
-                                        }
-                                        st.list.date_tree.mark_selection_changed();
+                                    DateTreeUiAction::Header(action, all_checked) => {
+                                        st.list.apply_date_header_action(
+                                            action, searching, all_checked, &mut st.date_selected,
+                                        );
                                     }
                                     DateTreeUiAction::ToggleYearExpand(year) => {
                                         if !self.dialogs.data.filter_expanded_years.remove(&year) {
@@ -3857,6 +3804,17 @@ mod selection_edit_ui_tests {
                 }],
             )
         };
+
+        // Header clicks change only the draft. Even a collapsed year consists of distinct days.
+        let mut frame = open_date_popup(&mut app);
+        for (label, expected) in [("重复项", 0), ("唯一项", 4), ("反选", 0)] {
+            let button = locate(&frame, label).expect("date bulk selection button");
+            frame = click_at(&mut app, button.center());
+            let pop = app.dialogs.data.filter_popup.as_ref().unwrap();
+            assert_eq!(pop.date_selected.len(), expected);
+            assert_eq!(pop.list.date_include_blanks, expected != 0);
+            assert!(app.wb.sheet(0).hidden_rows.is_empty());
+        }
 
         // 1. Not hovered -> hidden; hovering "(全选日期)" must NOT show 「仅筛选此项」.
         let out = open_date_popup(&mut app);

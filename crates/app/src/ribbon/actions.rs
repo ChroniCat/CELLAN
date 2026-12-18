@@ -315,8 +315,11 @@ impl SheetApp {
                     st.tip = Some("当前工作簿没有批注可导出".into());
                 }
             }
-            "DataFilter" | "SortFilterToggle" => {
-                st.checked = self.selected_filter().is_some();
+            "DataFilter" | "SortFilter" | "SortFilterToggle" => {
+                st.checked = matches!(
+                    crate::structural_ops::filter_toggle_target(self.wb.sheet(self.sheet_idx), self.sel, self.sel_rect()),
+                    crate::structural_ops::FilterToggleTarget::Disable(_)
+                );
                 if st.checked {
                     st.tip = Some("筛选已启用：再点一次取消".into());
                 }

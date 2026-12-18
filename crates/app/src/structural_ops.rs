@@ -4390,7 +4390,10 @@ pub(crate) fn disable_filter(host: &mut impl StructuralOpsHost) -> bool {
         *host.ctx_mut().status = "已清除高级筛选".into();
         return true;
     }
-    let range = target_range.expect("checked above");
+    disable_filter_range(host, si, target_range.expect("checked above"))
+}
+
+fn disable_filter_range(host: &mut impl StructuralOpsHost, si: usize, range: grid::CellRect) -> bool {
     if block_unsynced_filter_edit(host, range, "关闭筛选") {
         return false;
     }
@@ -4458,51 +4461,73 @@ pub(crate) fn reapply_filter(host: &mut impl StructuralOpsHost) -> bool {
     true
 }
 
+pub(crate) enum FilterToggleTarget {
+    Disable(grid::CellRect),
+    EnableTable(usize, grid::CellRect),
+    EnableSheet,
+    Ambiguous,
+}
+
+pub(crate) fn filter_toggle_target(
+    sheet: &Sheet,
+    anchor: (u32, u32),
+    (top, left, bottom, right): grid::CellRect,
+) -> FilterToggleTarget {
+    // Clicking a row number anchors in column A. When several headers share
+    // that row, the anchor alone must not silently pick the left-hand filter.
+    if top == bottom && left < right {
+        let mut headers = sheet.filters().filter(|f| {
+            let (header, first, _, last) = f.range;
+            header == top && left <= last && first <= right
+        });
+        if let Some(first) = headers.next() {
+            return if headers.next().is_some() {
+                FilterToggleTarget::Ambiguous
+            } else {
+                FilterToggleTarget::Disable(first.range)
+            };
+        }
+    }
+    if let Some(filter) = sheet.filter_at(anchor.0, anchor.1) {
+        return FilterToggleTarget::Disable(filter.range);
+    }
+    if let Some((index, table)) = sheet.tables.iter().enumerate().find(|(_, t)| grid::rect_contains_cell(t.range, anchor)) {
+        if let Some(range) = table.filter_range() {
+            return if sheet.filter_for_range(range).is_some() {
+                FilterToggleTarget::Disable(range)
+            } else {
+                FilterToggleTarget::EnableTable(index, range)
+            };
+        }
+    }
+    if let Some(filter) = sheet.ordinary_filter() {
+        let (r1, c1, r2, c2) = filter.range;
+        if top <= r2 && r1 <= bottom && left <= c2 && c1 <= right {
+            return FilterToggleTarget::Disable(filter.range);
+        }
+    }
+    FilterToggleTarget::EnableSheet
+}
+
 pub(crate) fn start_filter(host: &mut impl StructuralOpsHost) {
     if host.prot_denied(ProtOp::AutoFilter, "使用自动筛选") {
         return;
     }
-    let (sr1, sc1, sr2, sc2) = host.sel_rect();
-    enum StartKind {
-        Disable,
-        EnableTable(String, grid::CellRect),
-        EnableSheet(usize, (u32, u32), (u32, u32)),
-    }
-    let kind = {
+    let selection = host.sel_rect();
+    let (si, sel, sel_end, target) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
-        let (r, c) = *ctx.sel;
-        let sh = ctx.wb.sheet(si);
-        if sh.filter_at(r, c).is_some()
-            || sh.tables.iter().any(|t| {
-                grid::rect_contains_cell(t.range, (r, c))
-                    && t.filter_range()
-                        .is_some_and(|range| sh.filter_for_range(range).is_some())
-            })
-        {
-            StartKind::Disable
-        } else if let Some((name, range)) = sh
-            .tables
-            .iter()
-            .find(|t| grid::rect_contains_cell(t.range, (r, c)))
-            .and_then(|t| Some((t.name.clone(), t.filter_range()?)))
-        {
-            StartKind::EnableTable(name, range)
-        } else if selected_filter(ctx.wb, si, (r, c)).is_some_and(|f| {
-            let (fr1, fc1, fr2, fc2) = f.range;
-            sr2 >= fr1 && sr1 <= fr2 && sc2 >= fc1 && sc1 <= fc2
-        }) {
-            StartKind::Disable
-        } else {
-            StartKind::EnableSheet(si, *ctx.sel, *ctx.sel_end)
-        }
+        (si, *ctx.sel, *ctx.sel_end, filter_toggle_target(ctx.wb.sheet(si), *ctx.sel, selection))
     };
-
-    match kind {
-        StartKind::Disable => {
-            disable_filter(host);
+    match target {
+        FilterToggleTarget::Ambiguous => {
+            *host.ctx_mut().status = crate::i18n::pick("选区包含多个筛选器，请选择其中一个表头", "Select a single filter header").into();
         }
-        StartKind::EnableTable(name, range) => {
+        FilterToggleTarget::Disable(range) => {
+            disable_filter_range(host, si, range);
+        }
+        FilterToggleTarget::EnableTable(index, range) => {
+            let name = host.ctx_mut().wb.sheet(si).tables[index].name.clone();
             if block_unsynced_filter_edit(host, range, "启用表格筛选") {
                 return;
             }
@@ -4528,7 +4553,7 @@ pub(crate) fn start_filter(host: &mut impl StructuralOpsHost) {
             }
             *host.ctx_mut().status = format!("已启用表格 {name} 的筛选");
         }
-        StartKind::EnableSheet(si, sel, sel_end) => {
+        FilterToggleTarget::EnableSheet => {
             if sheet_filter_sync_unavailable(host) {
                 return;
             }
