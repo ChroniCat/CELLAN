@@ -768,6 +768,7 @@ pub(crate) struct OptionsCtx<'a> {
 pub(crate) enum OptionsAction {
     SavePrefs,
     SaveErrorCheck,
+    ResetIgnoredErrors,
     CalcSettingsChanged,
     RecalcAll,
     CheckUpdate,
@@ -789,6 +790,7 @@ pub(crate) fn show_options_dialog(
     let mut open = true;
     let mut prefs_dirty = false;
     let mut ec_dirty = false;
+    let mut reset_errors = false;
     let mut calc_dirty = false;
     let mut do_recalc = false;
     let mut do_check_update = false;
@@ -807,8 +809,9 @@ pub(crate) fn show_options_dialog(
             let tab_labels = [
                 pick("常规与主题", "General & Theme"),
                 pick("保存与恢复", "Save & Recovery"),
-                pick("公式与检查", "Formulas & Errors"),
+                pick("公式", "Formulas"),
                 pick("更新与协作", "Updates & Collab"),
+                pick("错误检查", "Error Checking"),
             ];
             ui_kit::dialog_tabs(ui, opts.tab, &tab_labels);
             ui.add_space(6.0);
@@ -1606,38 +1609,18 @@ pub(crate) fn show_options_dialog(
                         .size(11.0)
                         .color(pal.text_weak),
                     );
+                }
+                4 => {
+                    dlg_section(ui, pick("后台错误检查", "Background Error Checking"));
+                    ec_dirty |= opts.ec.background_controls(ui);
                     ui.add_space(8.0);
-                    dlg_section(ui, pick("错误检查", "Error Checking"));
-                    if ui
-                        .checkbox(
-                            &mut opts.ec.background,
-                            pick("启用后台错误检查", "Enable background error checking"),
-                        )
-                        .changed()
-                    {
-                        ec_dirty = true;
-                    }
-                    if ui
-                        .checkbox(
-                            &mut opts.ec.check_errors,
-                            pick(
-                                "检查公式错误值（#DIV/0!、#REF! 等）",
-                                "Flag formula errors (#DIV/0!, #REF!, etc.)",
-                            ),
-                        )
-                        .changed()
-                    {
-                        ec_dirty = true;
-                    }
-                    if ui
-                        .checkbox(
-                            &mut opts.ec.check_text,
-                            pick("检查以文本形式存储的数字", "Flag numbers formatted as text"),
-                        )
-                        .changed()
-                    {
-                        ec_dirty = true;
-                    }
+                    dlg_section(ui, pick("检查规则", "Error Checking Rules"));
+                    ec_dirty |= opts.ec.rule_checkboxes(ui);
+                    ui.add_space(8.0);
+                    reset_errors = ui_kit::secondary_button(
+                        ui,
+                        pick("重置本表忽略的错误", "Reset ignored errors on this sheet"),
+                    ).clicked();
                 }
                 _ => {
                     dlg_section(ui, pick("协作显示名", "Collaboration Display Name"));
@@ -1689,6 +1672,9 @@ pub(crate) fn show_options_dialog(
     }
     if ec_dirty {
         actions.push(OptionsAction::SaveErrorCheck);
+    }
+    if reset_errors {
+        actions.push(OptionsAction::ResetIgnoredErrors);
     }
     if calc_dirty {
         actions.push(OptionsAction::CalcSettingsChanged);
@@ -1842,6 +1828,60 @@ mod tests {
         }
         let _ = ctx;
         texts
+    }
+
+    #[test]
+    fn options_error_checking_tab_toggles_whitespace_and_resets_ignored_errors() {
+        let _env = crate::test_env::TestEnv::new("options-error-checking");
+        let egui_ctx = egui::Context::default();
+        egui_ctx.enable_accesskit();
+        i18n::set_current_lang(i18n::AppLang::ZhCn);
+        let mut opts = OptionsCtx {
+            open: &mut true, tab: &mut 0,
+            prefs: &mut ui_prefs::UiPrefs::default(), ec: &mut ErrorCheckOptions::default(),
+            autosave: &mut false, manual_calc: &mut false, wb_calc_manual: &mut false,
+            calc_iterate: &mut false, calc_max_iterations: &mut 100, calc_max_change: &mut 0.001,
+            my_name: "", wheel_scroll_lines: 3, has_wb_path: false,
+        };
+        let render = |opts: &mut OptionsCtx<'_>, click: Option<egui::Pos2>| {
+            let mut actions = Vec::new();
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200., 1000.))),
+                ..Default::default()
+            };
+            if let Some(pos) = click {
+                input.events.push(egui::Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+            let out = egui_ctx.run(input, |ctx| actions.extend(show_options_dialog(ctx, opts)));
+            (out, actions)
+        };
+        let position = |out: &egui::FullOutput, label: &str| {
+            let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+            let node = tree.nodes.iter().map(|(_, node)| node)
+                .find(|node| node.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing control {label}"));
+            let b = node.bounds().unwrap();
+            egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+        render(&mut opts, None);
+        let (general, _) = render(&mut opts, None);
+        render(&mut opts, Some(position(&general, "错误检查")));
+        assert_eq!(*opts.tab, 4);
+        let (settings, _) = render(&mut opts, None);
+        let pos = position(&settings, "单元格内容前后有空字符串（空格等空白字符）");
+        let (_, actions) = render(&mut opts, Some(pos));
+        assert!(matches!(actions.as_slice(), [OptionsAction::SaveErrorCheck]));
+        assert!(!opts.ec.rules.whitespace);
+        assert!(opts.ec.rules.number_as_text);
+        let (settings, _) = render(&mut opts, None);
+        let (_, actions) = render(&mut opts, Some(position(&settings, "重置本表忽略的错误")));
+        assert!(matches!(actions.as_slice(), [OptionsAction::ResetIgnoredErrors]));
     }
 
     #[test]

@@ -10264,7 +10264,7 @@ impl SheetApp {
         small_dialogs::what_if_formula::parse_addr(s)
     }
 
-    /// 按当前规则扫一遍：公式错误 / 数字存为文本 各自可以关掉
+    /// 以当前错误检查规则读取活动工作表的问题清单。
     #[cfg(test)]
     fn scan_issues(&self) -> Vec<sheetcore::errors::Issue> {
         small_dialogs::review_security::scan_issues(&self.wb, self.sheet_idx, &self.app.ec)
@@ -10337,7 +10337,7 @@ impl SheetApp {
         small_dialogs::what_if_formula::draw_cross_trace_popup(self, ctx);
     }
 
-    /// 错误检查选项：背景检查开关、标记颜色、两条规则的开关（Excel「错误检查选项」那一页）
+    /// 从网格感叹号或公式检查窗口打开错误检查设置。
     fn ec_options_window(&mut self, ctx: &egui::Context) {
         small_dialogs::review_security::ec_options_window(self, ctx);
     }
@@ -12620,12 +12620,13 @@ impl SheetApp {
                 }
                 backstage_ui::OptionsAction::SaveErrorCheck => {
                     self.app.ec.save();
-                    crate::collab_session::bump_doc_gen_preserving_shared(
-                        self.doc_uid,
-                        &mut self.doc_gen,
-                        &self.wb,
-                        &mut self.doc.collab,
-                    );
+                    self.caches.diagnostics.reset_marks();
+                    if self.dialogs.formula.error_dlg {
+                        self.open_error_check();
+                    }
+                }
+                backstage_ui::OptionsAction::ResetIgnoredErrors => {
+                    small_dialogs::review_security::reset_ignored_errors(self);
                 }
                 backstage_ui::OptionsAction::CalcSettingsChanged => {
                     let after_calc = self.wb.capture_calc_settings();
@@ -17078,6 +17079,16 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
     }
     fn visible_rects_for_filter(&self, rects: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)> {
         SheetApp::visible_rects_for_filter(self, rects)
+    }
+    fn focus_error_cell(&mut self, row: u32, col: u32) {
+        let target = (row, col);
+        if self.apply_selection_span(target, target, false) {
+            self.doc.view.extra_sel.clear();
+            self.ensure_visible();
+        }
+    }
+    fn trim_error_whitespace(&mut self) -> bool {
+        self.trim_selected_error_whitespace()
     }
     fn edit_blocked(&mut self) -> bool {
         SheetApp::edit_blocked(self)

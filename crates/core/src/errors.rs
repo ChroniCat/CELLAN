@@ -1,8 +1,77 @@
-//! 错误检查：扫描表里的错误值（公式算出来的 #DIV/0! 之类）和「数字存为文本」。
-//!
-//! 单元格里的错误在模型层就是一段文本（`Value::Text("#DIV/0!")`），所以这里按文本识别。
+//! Rules shared by the background error markers, the active cell and the sheet inspector.
 
 use crate::model::{Sheet, Value};
+use std::collections::HashSet;
+
+/// The independently selectable checks for workbook cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ErrorCheckRules {
+    pub formula_errors: bool,
+    pub number_as_text: bool,
+    pub inconsistent_formula: bool,
+    pub whitespace: bool,
+}
+
+impl Default for ErrorCheckRules {
+    fn default() -> Self {
+        Self {
+            formula_errors: true,
+            number_as_text: true,
+            inconsistent_formula: true,
+            whitespace: true,
+        }
+    }
+}
+
+impl ErrorCheckRules {
+    pub const NONE: Self = Self {
+        formula_errors: false,
+        number_as_text: false,
+        inconsistent_formula: false,
+        whitespace: false,
+    };
+
+    pub fn any(self) -> bool {
+        self != Self::NONE
+    }
+
+    /// A formula may deliberately return text (e.g. =IF(A1,""," ")).
+    /// Whitespace and numeric-text diagnostics describe only a directly authored literal.
+    fn text_issue(self, text: &str, is_formula: bool) -> Option<IssueKind> {
+        if self.whitespace && !is_formula {
+            let trimmed = text.trim();
+            if trimmed.len() < text.len() {
+                return Some(if trimmed.is_empty() {
+                    IssueKind::WhitespaceOnly
+                } else {
+                    IssueKind::SurroundingWhitespace
+                });
+            }
+        }
+        if self.formula_errors
+            && let Some(kind) = error_kind(text)
+        {
+            return Some(kind);
+        }
+        (self.number_as_text && !is_formula && looks_numeric(text)).then_some(IssueKind::NumberAsText)
+    }
+
+    fn value_issue(
+        self,
+        value: &Value,
+        is_formula: bool,
+        text_format: impl FnOnce() -> bool,
+    ) -> Option<IssueKind> {
+        match value {
+            Value::Error(error) if self.formula_errors => error_kind(error.text()),
+            Value::Text(text) => self.text_issue(text, is_formula),
+            Value::Number(_) if self.number_as_text && !is_formula && text_format() => {
+                Some(IssueKind::NumberAsText)
+            }
+            _ => None,
+        }
+    }
+}
 
 /// 错误类型
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,10 +85,20 @@ pub enum IssueKind {
     Null,
     Spill,
     NumberAsText,
+    WhitespaceOnly,
+    SurroundingWhitespace,
     InconsistentFormula,
 }
 
 impl IssueKind {
+    fn requires_authored_input(self) -> bool {
+        self.is_whitespace() || self == IssueKind::NumberAsText
+    }
+
+    pub fn is_whitespace(self) -> bool {
+        matches!(self, IssueKind::WhitespaceOnly | IssueKind::SurroundingWhitespace)
+    }
+
     /// 单元格里显示的文本（NumberAsText 没有错误文本，返回空）
     pub fn error_text(&self) -> &'static str {
         match self {
@@ -31,7 +110,8 @@ impl IssueKind {
             IssueKind::Na => "#N/A",
             IssueKind::Null => "#NULL!",
             IssueKind::Spill => "#SPILL!",
-            IssueKind::NumberAsText | IssueKind::InconsistentFormula => "",
+            IssueKind::NumberAsText | IssueKind::WhitespaceOnly | IssueKind::SurroundingWhitespace
+                | IssueKind::InconsistentFormula => "",
         }
     }
 
@@ -47,6 +127,8 @@ impl IssueKind {
             IssueKind::Null => "空交集：两个区域没有公共单元格",
             IssueKind::Spill => "溢出区域被占用",
             IssueKind::InconsistentFormula => "同列公式不一致：上下相邻公式使用相同的相对引用模式，此格公式不同",
+            IssueKind::WhitespaceOnly => "单元格只包含空白字符，清除后将成为空单元格",
+            IssueKind::SurroundingWhitespace => "前后空字符串：这个单元格的文本开头或结尾含有空白字符",
             IssueKind::NumberAsText => "数字存为文本：这个单元格里是文本，但看起来像数字",
         }
     }
@@ -137,27 +219,29 @@ pub fn looks_numeric(s: &str) -> bool {
 
 /// 扫一张表：返回按行列排好序的问题清单
 pub fn scan(sheet: &Sheet) -> Vec<Issue> {
+    scan_sheet_with_rules(sheet, ErrorCheckRules::default())
+}
+
+fn scan_sheet_with_rules(sheet: &Sheet, rules: ErrorCheckRules) -> Vec<Issue> {
     let mut out = Vec::new();
     for (cref, cell) in sheet.iter() {
         if sheet.ignored_errors.contains(&(cref.row, cref.col)) {
             continue;
         }
-        let Value::Text(t) = &cell.value else {
-            continue;
-        };
-        if let Some(kind) = error_kind(t) {
+        if let Some(kind) = rules.value_issue(&cell.value, cell.formula.is_some(), || false) {
+            if kind.requires_authored_input() && sheet.spilled.contains(&cref) {
+                continue;
+            }
+            let text = match kind.error_text() {
+                "" => cell.value.as_str().unwrap_or_default(),
+                error => error,
+            }
+            .to_owned();
             out.push(Issue {
                 row: cref.row,
                 col: cref.col,
                 kind,
-                text: kind.error_text().to_string(),
-            });
-        } else if looks_numeric(t) {
-            out.push(Issue {
-                row: cref.row,
-                col: cref.col,
-                kind: IssueKind::NumberAsText,
-                text: t.to_string(),
+                text,
             });
         }
     }
@@ -168,17 +252,18 @@ pub fn scan(sheet: &Sheet) -> Vec<Issue> {
 /// 带工作簿的扫描：除了错误值，还能认出「单元格格式是文本(@)、值是数字」的格子
 /// （我们的加载器会把看起来像数字的文本直接转成数字，所以只能靠格式判断）。
 pub fn scan_wb(wb: &crate::model::Workbook, si: usize) -> Vec<Issue> {
+    scan_wb_with_rules(wb, si, ErrorCheckRules::default())
+}
+
+pub fn scan_wb_with_rules(wb: &crate::Workbook, si: usize, rules: ErrorCheckRules) -> Vec<Issue> {
     let stop = std::sync::atomic::AtomicBool::new(false);
-    let hits = collect_issues_filtered(wb, si, true, true, &stop);
-    let sheet = wb.sheet(si);
+    let hits = collect_issues_filtered(wb, si, rules, &stop);
     let mut out = Vec::with_capacity(hits.len());
     for (row, col, kind) in hits {
-        let text = match kind {
-            IssueKind::NumberAsText | IssueKind::InconsistentFormula => sheet
-                .get_view(row, col)
-                .map(|v| v.value().display())
-                .unwrap_or_default(),
-            _ => kind.error_text().into(),
+        let text = if kind.error_text().is_empty() {
+            wb.display_cell(si, row, col)
+        } else {
+            kind.error_text().into()
         };
         out.push(Issue { row, col, kind, text });
     }
@@ -193,16 +278,24 @@ pub fn mark_positions(
     check_text: bool,
     check_errors: bool,
     stop: &std::sync::atomic::AtomicBool,
-) -> std::collections::HashSet<(u32, u32)> {
-    if !check_text && !check_errors {
-        return std::collections::HashSet::new();
-    }
-    let hits = collect_issues_filtered(wb, si, check_text, check_errors, stop);
-    let mut out = std::collections::HashSet::with_capacity(hits.len());
-    for (row, col, _) in hits {
-        out.insert((row, col));
-    }
-    out
+) -> HashSet<(u32, u32)> {
+    let rules = ErrorCheckRules {
+        formula_errors: check_errors,
+        number_as_text: check_text,
+        inconsistent_formula: check_errors,
+        whitespace: false,
+    };
+    mark_positions_with_rules(wb, si, rules, stop)
+}
+
+pub fn mark_positions_with_rules(
+    wb: &crate::Workbook,
+    si: usize,
+    rules: ErrorCheckRules,
+    stop: &std::sync::atomic::AtomicBool,
+) -> HashSet<(u32, u32)> {
+    collect_issues_filtered(wb, si, rules, stop)
+        .into_iter().map(|(row, col, _)| (row, col)).collect()
 }
 
 fn scan_page_issues(
@@ -212,8 +305,7 @@ fn scan_page_issues(
     text_fmt_styles: &[bool],
     any_text_fmt: bool,
     has_ignored: bool,
-    check_text: bool,
-    check_errors: bool,
+    rules: ErrorCheckRules,
     stop: &std::sync::atomic::AtomicBool,
     out: &mut Vec<(u32, u32, IssueKind)>,
 ) {
@@ -241,7 +333,7 @@ fn scan_page_issues(
         }
         match slab.as_ref() {
             ColSlab::Numbers(ns) => {
-                if !check_text || !any_text_fmt {
+                if !rules.number_as_text || !any_text_fmt {
                     continue;
                 }
                 // Check whether any style on this page/col/row can possibly be "@".
@@ -275,20 +367,7 @@ fn scan_page_issues(
                     dict_kinds.clear();
                     let mut any_hit = false;
                     for val in dict.iter() {
-                        let k = match val {
-                            Value::Error(e) if check_errors => error_kind(e.text()),
-                            Value::Text(t) => {
-                                let ek = if check_errors { error_kind(t) } else { None };
-                                ek.or_else(|| {
-                                    (check_text && looks_numeric(t))
-                                        .then_some(IssueKind::NumberAsText)
-                                })
-                            }
-                            Value::Number(_) if check_text && any_text_fmt => {
-                                Some(IssueKind::NumberAsText)
-                            }
-                            _ => None,
-                        };
+                        let k = rules.value_issue(val, false, || any_text_fmt);
                         if k.is_some() {
                             any_hit = true;
                         }
@@ -329,22 +408,7 @@ fn scan_page_issues(
                             let row = base_row + (w as u32) * 64 + tz;
                             let val = &items[idx];
                             idx += 1;
-                            let kind = match val {
-                                Value::Error(e) if check_errors => error_kind(e.text()),
-                                Value::Text(t) => {
-                                    let ek = if check_errors { error_kind(t) } else { None };
-                                    ek.or_else(|| {
-                                        (check_text && looks_numeric(t))
-                                            .then_some(IssueKind::NumberAsText)
-                                    })
-                                }
-                                Value::Number(_)
-                                    if check_text && any_text_fmt && is_text_style(row, col) =>
-                                {
-                                    Some(IssueKind::NumberAsText)
-                                }
-                                _ => None,
-                            };
+                            let kind = rules.value_issue(val, false, || any_text_fmt && is_text_style(row, col));
                             if let Some(kind) = kind && !is_ignored(row, col) {
                                 out.push((row, col, kind));
                             }
@@ -360,22 +424,7 @@ fn scan_page_issues(
                             let ro = w * 64 + tz;
                             let row = base_row + ro as u32;
                             let val = &vals[ro];
-                            let kind = match val {
-                                Value::Error(e) if check_errors => error_kind(e.text()),
-                                Value::Text(t) => {
-                                    let ek = if check_errors { error_kind(t) } else { None };
-                                    ek.or_else(|| {
-                                        (check_text && looks_numeric(t))
-                                            .then_some(IssueKind::NumberAsText)
-                                    })
-                                }
-                                Value::Number(_)
-                                    if check_text && any_text_fmt && is_text_style(row, col) =>
-                                {
-                                    Some(IssueKind::NumberAsText)
-                                }
-                                _ => None,
-                            };
+                            let kind = rules.value_issue(val, false, || any_text_fmt && is_text_style(row, col));
                             if let Some(kind) = kind && !is_ignored(row, col) {
                                 out.push((row, col, kind));
                             }
@@ -383,7 +432,7 @@ fn scan_page_issues(
                     }
                 }
                 ValueSlabRepr::NumericWithExceptions(ex) => {
-                    if check_text && any_text_fmt {
+                    if rules.number_as_text && any_text_fmt {
                         for w in 0..4 {
                             let mut bits = ex.nums.present[w];
                             while bits != 0 {
@@ -398,22 +447,7 @@ fn scan_page_issues(
                     }
                     for &(ro, ref val) in &ex.exceptions {
                         let row = base_row + u32::from(ro);
-                        let kind = match val {
-                            Value::Error(e) if check_errors => error_kind(e.text()),
-                            Value::Text(t) => {
-                                let ek = if check_errors { error_kind(t) } else { None };
-                                ek.or_else(|| {
-                                    (check_text && looks_numeric(t))
-                                        .then_some(IssueKind::NumberAsText)
-                                })
-                            }
-                            Value::Number(_)
-                                if check_text && any_text_fmt && is_text_style(row, col) =>
-                            {
-                                Some(IssueKind::NumberAsText)
-                            }
-                            _ => None,
-                        };
+                        let kind = rules.value_issue(val, false, || any_text_fmt && is_text_style(row, col));
                         if let Some(kind) = kind && !is_ignored(row, col) {
                             out.push((row, col, kind));
                         }
@@ -431,31 +465,15 @@ fn scan_page_issues(
                             prev_encoded_row = None;
                             return;
                         }
-                        let kind = match val {
-                            Value::Error(e) if check_errors => error_kind(e.text()),
-                            Value::Text(t) => {
-                                let ek = if check_errors { error_kind(t) } else { None };
-                                ek.or_else(|| {
-                                    (check_text && formula_opt.is_none() && looks_numeric(t))
-                                        .then_some(IssueKind::NumberAsText)
-                                })
-                            }
-                            Value::Number(_)
-                                if check_text
-                                    && any_text_fmt
-                                    && formula_opt.is_none()
-                                    && is_text_style(row, col) =>
-                            {
-                                Some(IssueKind::NumberAsText)
-                            }
-                            _ => None,
-                        };
+                        let kind = rules.value_issue(val, formula_opt.is_some(), || {
+                            any_text_fmt && is_text_style(row, col)
+                        });
                         if let Some(kind) = kind {
                             out.push((row, col, kind));
                             prev_encoded_row = None;
                             return;
                         }
-                        if !check_errors {
+                        if !rules.inconsistent_formula {
                             return;
                         }
                         let Some(formula) = formula_opt else {
@@ -561,13 +579,31 @@ fn scan_page_issues(
 fn collect_issues_filtered(
     wb: &crate::Workbook,
     si: usize,
-    check_text: bool,
-    check_errors: bool,
+    rules: ErrorCheckRules,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Vec<(u32, u32, IssueKind)> {
+    let mut hits = collect_page_issues(wb, si, rules, stop);
+    let spill_tails = &wb.sheet(si).spilled;
+    if !spill_tails.is_empty() {
+        hits.retain(|&(r, c, kind)| {
+            !kind.requires_authored_input() || !spill_tails.contains(&crate::CellRef::new(r, c))
+        });
+    }
+    hits
+}
+
+fn collect_page_issues(
+    wb: &crate::Workbook,
+    si: usize,
+    rules: ErrorCheckRules,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Vec<(u32, u32, IssueKind)> {
     use std::sync::atomic::Ordering;
+    if !rules.any() || stop.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     let sheet = wb.sheet(si);
-    let text_fmt_styles: Vec<bool> = if check_text {
+    let text_fmt_styles: Vec<bool> = if rules.number_as_text {
         (0..wb.styles.len())
             .map(|id| wb.styles.get(id as u16).format.trim() == "@")
             .collect()
@@ -605,8 +641,7 @@ fn collect_issues_filtered(
                 &text_fmt_styles,
                 any_text_fmt,
                 has_ignored,
-                check_text,
-                check_errors,
+                rules,
                 stop,
                 &mut out,
             );
@@ -634,8 +669,7 @@ fn collect_issues_filtered(
                 &text_fmt_styles,
                 any_text_fmt,
                 has_ignored,
-                check_text,
-                check_errors,
+                rules,
                 stop,
                 dst,
             );
@@ -654,8 +688,25 @@ fn collect_issues_filtered(
 
 /// The badge and background scan use the same single-cell classification.
 pub fn issue_at(wb: &crate::Workbook, si: usize, row: u32, col: u32) -> Option<IssueKind> {
-    let cell = wb.sheet(si).get_view(row, col)?;
-    classify(wb, si, crate::CellRef { row, col }, &cell)
+    issue_at_with_rules(wb, si, row, col, ErrorCheckRules::default())
+}
+
+pub fn issue_at_with_rules(
+    wb: &crate::Workbook,
+    si: usize,
+    row: u32,
+    col: u32,
+    rules: ErrorCheckRules,
+) -> Option<IssueKind> {
+    let sh = wb.sheet(si);
+    let cell = sh.get_view(row, col)?;
+    if sh.ignored_errors.contains(&(row, col)) {
+        return None;
+    }
+    classify(wb, si, crate::CellRef { row, col }, &cell, rules)
+        .filter(|kind| {
+            !kind.requires_authored_input() || !sh.spilled.contains(&crate::CellRef::new(row, col))
+        })
 }
 
 fn classify(
@@ -663,25 +714,13 @@ fn classify(
     si: usize,
     key: crate::CellRef,
     cell: &crate::store::CellView<'_>,
+    rules: ErrorCheckRules,
 ) -> Option<IssueKind> {
     let sh = wb.sheet(si);
-    if !sh.ignored_errors.is_empty() && sh.ignored_errors.contains(&(key.row, key.col)) {
-        return None;
-    }
-    let kind = match cell.value().as_ref() {
-        Value::Error(e) => error_kind(e.text()),
-        Value::Text(t) => error_kind(t).or_else(|| {
-            (cell.formula().is_none() && looks_numeric(t)).then_some(IssueKind::NumberAsText)
-        }),
-        Value::Number(_)
-            if cell.formula().is_none()
-                && wb.styles.get(sh.style_of(key.row, key.col)).format.trim() == "@" =>
-        {
-            Some(IssueKind::NumberAsText)
-        }
-        _ => None,
-    };
-    if kind.is_some() {
+    let kind = rules.value_issue(cell.value().as_ref(), cell.has_formula(), || {
+        wb.styles.get(sh.style_of(key.row, key.col)).format.trim() == "@"
+    });
+    if kind.is_some() || !rules.inconsistent_formula {
         return kind;
     }
     let formula = cell.formula()?;
@@ -1131,10 +1170,7 @@ pub fn find_cycles_cancellable(
 
 /// 只扫错误值（不含「数字存为文本」）——画绿色小三角时用
 pub fn scan_errors(sheet: &Sheet) -> Vec<Issue> {
-    scan(sheet)
-        .into_iter()
-        .filter(|i| i.kind != IssueKind::NumberAsText)
-        .collect()
+    scan_sheet_with_rules(sheet, ErrorCheckRules { formula_errors: true, ..ErrorCheckRules::NONE })
 }
 
 #[cfg(test)]
@@ -1163,6 +1199,7 @@ mod tests {
         let mut wb = crate::Workbook::new_blank();
         let mut numbers = std::collections::HashSet::new();
         let mut errors = std::collections::HashSet::new();
+        let mut spaces = std::collections::HashSet::new();
         for row in 0..33_017 {
             let value = match row % 257 {
                 0 => {
@@ -1173,6 +1210,10 @@ mod tests {
                     errors.insert((row, 0));
                     Value::Text("#REF!".into())
                 }
+                2 => {
+                    spaces.insert((row, 0));
+                    Value::text(" 南")
+                }
                 _ => Value::Number(1.0),
             };
             wb.sheets[0].set(row, 0, Cell { value, formula: None });
@@ -1181,10 +1222,171 @@ mod tests {
         let stop = AtomicBool::new(false);
         assert_eq!(mark_positions(&wb, 0, true, false, &stop), numbers);
         assert_eq!(mark_positions(&wb, 0, false, true, &stop), errors);
+        let whitespace_only = ErrorCheckRules { whitespace: true, ..ErrorCheckRules::NONE };
+        assert_eq!(mark_positions_with_rules(&wb, 0, whitespace_only, &stop), spaces);
         numbers.extend(errors);
         assert_eq!(mark_positions(&wb, 0, true, true, &stop), numbers);
         stop.store(true, Ordering::Relaxed);
         assert!(mark_positions(&wb, 0, true, true, &stop).is_empty());
+    }
+
+    #[test]
+    fn enabled_rules_agree_for_marks_scan_and_active_cell() {
+        use IssueKind::{
+            Div0, InconsistentFormula, NumberAsText, SurroundingWhitespace, WhitespaceOnly,
+        };
+        use std::collections::HashSet;
+        use std::sync::atomic::AtomicBool;
+        let mut wb = crate::Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        for (r, text) in [
+            " ",
+            " 南 区",
+            "12\u{a0}",
+            "北\u{3000}",
+            "区 内",
+            "001",
+            "ignored ",
+        ]
+        .iter()
+        .enumerate()
+        {
+            sh.set(
+                r as u32,
+                0,
+                Cell {
+                    value: Value::text(*text),
+                    formula: None,
+                },
+            );
+        }
+        sh.ignored_errors.insert((6, 0));
+        sh.set(
+            7,
+            0,
+            Cell {
+                value: Value::text(" 123"),
+                formula: None,
+            },
+        );
+        sh.spilled.insert(crate::CellRef::new(7, 0));
+        for (r, text) in ["", " ", " 1"].iter().enumerate() {
+            sh.set(
+                r as u32,
+                1,
+                Cell {
+                    value: Value::text(*text),
+                    formula: Some(format!("=\"{text}\"").into()),
+                },
+            );
+        }
+        for (r, f) in ["=A1+1", "=A2*9", "=A3+1"].iter().enumerate() {
+            sh.set(
+                r as u32,
+                2,
+                Cell {
+                    value: Value::Number(1.0),
+                    formula: Some((*f).into()),
+                },
+            );
+        }
+        sh.set(0, 3, Cell {
+            value: Value::Error(crate::formula::ErrKind::Div0),
+            formula: Some("=1/0".into()),
+        });
+
+        for mask in 0..16 {
+            let rules = ErrorCheckRules {
+                formula_errors: mask & 1 != 0,
+                number_as_text: mask & 2 != 0,
+                inconsistent_formula: mask & 4 != 0,
+                whitespace: mask & 8 != 0,
+            };
+            let mut expected = Vec::new();
+            if rules.whitespace {
+                expected.extend([
+                    (0, 0, WhitespaceOnly),
+                    (1, 0, SurroundingWhitespace),
+                    (2, 0, SurroundingWhitespace),
+                    (3, 0, SurroundingWhitespace),
+                ]);
+            } else if rules.number_as_text {
+                expected.push((2, 0, NumberAsText));
+            }
+            if rules.number_as_text {
+                expected.push((5, 0, NumberAsText));
+            }
+            if rules.inconsistent_formula {
+                expected.push((1, 2, InconsistentFormula));
+            }
+            if rules.formula_errors {
+                expected.push((0, 3, Div0));
+            }
+            expected.sort_by_key(|&(r, c, _)| (r, c));
+            let scanned: Vec<_> = scan_wb_with_rules(&wb, 0, rules)
+                .into_iter()
+                .map(|i| (i.row, i.col, i.kind))
+                .collect();
+            assert_eq!(scanned, expected, "{rules:?}");
+            let marked = mark_positions_with_rules(&wb, 0, rules, &AtomicBool::new(false));
+            assert_eq!(
+                marked,
+                expected.iter().map(|&(r, c, _)| (r, c)).collect::<HashSet<_>>(),
+                "{rules:?}"
+            );
+            for row in 0..8 {
+                for col in 0..4 {
+                    assert_eq!(
+                        issue_at_with_rules(&wb, 0, row, col, rules),
+                        expected
+                            .iter()
+                            .find(|&&(r, c, _)| (r, c) == (row, col))
+                            .map(|hit| hit.2),
+                        "row={row}, col={col}, {rules:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn authored_whitespace_and_diagnostics_survive_xlsx_reopen() {
+        let mut wb = crate::Workbook::new_blank();
+        let inputs = [
+            " ",
+            "\u{3000}",
+            " 00123",
+            "TRUE ",
+            "\u{a0}12%",
+            " =1+1",
+            "8/12 ",
+            "北 区",
+        ];
+        for (row, input) in inputs.iter().enumerate() {
+            let value = Value::parse_input(input);
+            assert_eq!(value, Value::text(*input));
+            assert!(crate::input_parse::normalize_formula_input(input).is_none());
+            wb.sheets[0].set(row as u32, 0, Cell { value, formula: None });
+        }
+        assert_eq!(Value::parse_input(""), Value::Empty);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spaces.xlsx");
+        crate::xlsx::save(&path, &wb).unwrap();
+        let reopened = crate::xlsx::load(&path).unwrap();
+        for (row, input) in inputs.iter().enumerate() {
+            let row = row as u32;
+            assert_eq!(
+                reopened.sheets[0].authored_input(row, 0).unwrap().value,
+                Value::text(*input)
+            );
+            let expected = match row {
+                0 | 1 => Some(IssueKind::WhitespaceOnly),
+                7 => None,
+                _ => Some(IssueKind::SurroundingWhitespace),
+            };
+            assert_eq!(issue_at(&reopened, 0, row, 0), expected);
+        }
+        assert!(reopened.sheets[0].input_state(8, 0).is_empty());
     }
 
     #[test]

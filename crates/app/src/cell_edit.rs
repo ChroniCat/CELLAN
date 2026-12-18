@@ -27,7 +27,7 @@ fn cse_broadcast_keys(
 
 impl SheetApp {
     fn formula_input_at(&self, row: u32, col: u32, draft: &str) -> Option<String> {
-        let trimmed = draft.trim();
+        let trimmed = draft.trim_end();
         let input = if trimmed.starts_with('=') {
             auto_close_formula_parens(trimmed)
         } else {
@@ -537,7 +537,7 @@ impl SheetApp {
             let old_sid_for_fmt = self.wb.sheet(self.sheet_idx).style_of(r, c);
             let is_text_fmt = self.wb.styles.get(old_sid_for_fmt).format.trim() == "@";
             let balanced_buf;
-            let effective_buf: &str = if !is_text_fmt && ed.buf.trim_start().starts_with('=') {
+            let effective_buf: &str = if !is_text_fmt && ed.buf.starts_with('=') {
                 balanced_buf = auto_close_formula_parens(&ed.buf);
                 &balanced_buf
             } else {
@@ -1358,7 +1358,7 @@ impl SheetApp {
             .trim()
             == "@";
         let balanced_buf;
-        let effective_buf: &str = if !anchor_is_text && ed.buf.trim_start().starts_with('=') {
+        let effective_buf: &str = if !anchor_is_text && ed.buf.starts_with('=') {
             balanced_buf = auto_close_formula_parens(&ed.buf);
             &balanced_buf
         } else {

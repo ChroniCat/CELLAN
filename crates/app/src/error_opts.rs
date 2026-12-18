@@ -1,16 +1,15 @@
-//! 错误检查选项的持久化：写在 `%LOCALAPPDATA%\CELLAN\errorcheck.ini`。
-//!
-//! 和 Excel 一样是「应用级」设置（不是跟文件走）：背景检查开关、标记颜色、规则开关。
+//! Application preferences for cell error checking, stored in errorcheck.ini.
+
+use std::fmt::Write;
+
+use crate::{i18n::pick, ui_kit};
+use eframe::egui;
+use sheetcore::errors::ErrorCheckRules;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ErrorCheckOptions {
-    /// 背景错误检查（绿三角）
     pub background: bool,
-    /// 检查公式错误（#DIV/0! 这类）
-    pub check_errors: bool,
-    /// 检查「数字以文本形式存储」
-    pub check_text: bool,
-    /// 标记颜色
+    pub rules: ErrorCheckRules,
     pub color: [u8; 3],
 }
 
@@ -18,8 +17,7 @@ impl Default for ErrorCheckOptions {
     fn default() -> Self {
         Self {
             background: true,
-            check_errors: true,
-            check_text: true,
+            rules: ErrorCheckRules::default(),
             color: [40, 160, 40],
         }
     }
@@ -29,24 +27,100 @@ fn path() -> Option<std::path::PathBuf> {
     Some(crate::update::app_dir_opt()?.join("errorcheck.ini"))
 }
 
+struct RuleOption {
+    key: &'static str,
+    zh: &'static str,
+    en: &'static str,
+    value: fn(&mut ErrorCheckRules) -> &mut bool,
+}
+
+impl RuleOption {
+    const fn new(
+        key: &'static str,
+        zh: &'static str,
+        en: &'static str,
+        value: fn(&mut ErrorCheckRules) -> &mut bool,
+    ) -> Self {
+        Self { key, zh, en, value }
+    }
+}
+
+const RULE_OPTIONS: &[RuleOption] = &[
+    RuleOption::new(
+        "check_errors",
+        "公式计算出错误值",
+        "Formulas that return an error",
+        |r| &mut r.formula_errors,
+    ),
+    RuleOption::new(
+        "check_text",
+        "数字以文本形式存储",
+        "Numbers stored as text",
+        |r| &mut r.number_as_text,
+    ),
+    RuleOption::new(
+        "inconsistent_formula",
+        "与相邻公式不一致的公式",
+        "Formulas inconsistent with neighboring formulas",
+        |r| &mut r.inconsistent_formula,
+    ),
+    RuleOption::new(
+        "whitespace",
+        "单元格内容前后有空字符串（空格等空白字符）",
+        "Text with leading or trailing whitespace",
+        |r| &mut r.whitespace,
+    ),
+];
+
 impl ErrorCheckOptions {
+    pub fn rules(&self) -> ErrorCheckRules {
+        self.rules
+    }
+
+    pub fn rule_checkboxes(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        for option in RULE_OPTIONS {
+            let enabled = (option.value)(&mut self.rules);
+            changed |= ui.checkbox(enabled, pick(option.zh, option.en)).changed();
+        }
+        changed
+    }
+
+    pub fn background_controls(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = ui
+            .checkbox(
+                &mut self.background,
+                pick("启用后台错误检查", "Enable background error checking"),
+            )
+            .changed();
+        ui.horizontal(|ui| {
+            ui.label(pick("错误标记颜色", "Indicator color"));
+            changed |= ui_kit::color_swatch_picker(
+                ui,
+                "error_check_indicator",
+                &mut self.color,
+                pick("选择错误标记颜色", "Choose an indicator color"),
+            );
+        });
+        changed
+    }
+
     pub fn load() -> Self {
         let mut me = Self::default();
         let Some(p) = path() else { return me };
         let Ok(text) = std::fs::read_to_string(&p) else {
             return me;
         };
+        let mut has_inconsistent_formula = false;
         for line in text.lines() {
-            let Some((k, v)) = line.split_once('=') else {
+            let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            let v = v.trim();
-            match k.trim() {
-                "background" => me.background = v == "1",
-                "check_errors" => me.check_errors = v == "1",
-                "check_text" => me.check_text = v == "1",
+            let value = value.trim();
+            match key.trim() {
+                "background" => me.background = value == "1",
                 "color" => {
-                    let parts: Vec<u8> = v
+                    let parts: Vec<u8> = value
                         .split(',')
                         .filter_map(|x| x.trim().parse::<u8>().ok())
                         .collect();
@@ -54,8 +128,17 @@ impl ErrorCheckOptions {
                         me.color = [parts[0], parts[1], parts[2]];
                     }
                 }
-                _ => {}
+                key => {
+                    if let Some(option) = RULE_OPTIONS.iter().find(|o| o.key == key) {
+                        *(option.value)(&mut me.rules) = value == "1";
+                        has_inconsistent_formula |= key == "inconsistent_formula";
+                    }
+                }
             }
+        }
+        // Older profiles controlled inconsistent formulas with the formula-error switch.
+        if !has_inconsistent_formula {
+            me.rules.inconsistent_formula = me.rules.formula_errors;
         }
         me
     }
@@ -65,15 +148,15 @@ impl ErrorCheckOptions {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let text = format!(
-            "background={}\ncheck_errors={}\ncheck_text={}\ncolor={},{},{}\n",
-            self.background as u8,
-            self.check_errors as u8,
-            self.check_text as u8,
-            self.color[0],
-            self.color[1],
-            self.color[2]
+        let mut text = format!(
+            "background={}\ncolor={},{},{}\n",
+            self.background as u8, self.color[0], self.color[1], self.color[2]
         );
+        let mut rules = self.rules;
+        for option in RULE_OPTIONS {
+            let value = *(option.value)(&mut rules);
+            let _ = writeln!(text, "{}={}", option.key, value as u8);
+        }
         let _ = std::fs::write(&p, text);
     }
 }
@@ -85,19 +168,35 @@ mod tests {
 
     #[test]
     fn roundtrip_through_file() {
-        // QA-03.1：环境目录和恢复交给 TestEnv，不再手写 set_var + 手工还原。
         let env = TestEnv::new("error-opts");
-        let mut opts = ErrorCheckOptions::default();
-        opts.background = false;
-        opts.check_text = false;
-        opts.color = [200, 0, 0];
-        opts.save();
-        let back = ErrorCheckOptions::load();
-        assert!(!back.background);
-        assert!(back.check_errors);
-        assert!(!back.check_text);
-        assert_eq!(back.color, [200, 0, 0]);
         let file = env.profile().join("CELLAN").join("errorcheck.ini");
-        assert!(file.is_file(), "选项必须写在隔离 profile 下：{}", file.display());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            "background=0\ncheck_text=0\ncheck_errors=0\ncolor=200,0,0\n",
+        )
+        .unwrap();
+        let mut opts = ErrorCheckOptions::load();
+        assert!(!opts.background);
+        assert_eq!(opts.color, [200, 0, 0]);
+        assert_eq!(
+            opts.rules(),
+            ErrorCheckRules {
+                formula_errors: false,
+                number_as_text: false,
+                inconsistent_formula: false,
+                ..Default::default()
+            }
+        );
+
+        assert_eq!(RULE_OPTIONS.len(), 4);
+        assert!(opts.rules.whitespace);
+        for option in RULE_OPTIONS {
+            let enabled = (option.value)(&mut opts.rules);
+            *enabled = !*enabled;
+        }
+        opts.rules.inconsistent_formula = false;
+        opts.save();
+        assert_eq!(ErrorCheckOptions::load(), opts);
     }
 }

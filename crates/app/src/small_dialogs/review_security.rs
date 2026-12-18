@@ -9,7 +9,7 @@
 use crate::app_state::{FormulaDialogsState, RenderCacheState, ReviewDialogsState, SecurityDialogsState};
 use crate::error_opts::ErrorCheckOptions;
 use crate::{debug_flags, style_visual_eq, theme, ui_kit, ui_prefs};
-use eframe::egui::{self, Align2, Color32, Key, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align2, Key, Sense, Stroke, Vec2};
 use sheetcore::model::{cell_name, Cell, Value, Workbook};
 use std::time::Instant;
 
@@ -40,6 +40,8 @@ pub(crate) trait ReviewSecurityHost {
     fn sel_rect(&self) -> (u32, u32, u32, u32);
     fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)>;
     fn visible_rects_for_filter(&self, rects: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)>;
+    fn trim_error_whitespace(&mut self) -> bool;
+    fn focus_error_cell(&mut self, row: u32, col: u32);
     fn edit_blocked(&mut self) -> bool;
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool;
     fn keys_overlap_any_pivot(&self, sheet: usize, keys: &[(u32, u32)]) -> bool;
@@ -1092,19 +1094,13 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
 // 3. 错误检查、文本型数字转换、网格浮标与错误检查选项
 // ============================================================================
 
-/// 按当前规则扫一遍：公式错误 / 数字存为文本 各自可以关掉。
+/// 手动检查和后台标记共享同一套规则，关闭后台标记仍可手动检查。
 pub(crate) fn scan_issues(
     wb: &Workbook,
     sheet_idx: usize,
     ec: &ErrorCheckOptions,
 ) -> Vec<sheetcore::errors::Issue> {
-    sheetcore::errors::scan_wb(wb, sheet_idx)
-        .into_iter()
-        .filter(|i| match i.kind {
-            sheetcore::errors::IssueKind::NumberAsText => ec.check_text,
-            _ => ec.check_errors,
-        })
-        .collect()
+    sheetcore::errors::scan_wb_with_rules(wb, sheet_idx, ec.rules())
 }
 
 /// O(1) 检查单个单元格的错误检查类型（供网格「!」浮标使用，不扫描整表）。
@@ -1115,10 +1111,17 @@ pub(crate) fn issue_at_cell(
     r: u32,
     c: u32,
 ) -> Option<sheetcore::errors::IssueKind> {
-    sheetcore::errors::issue_at(wb, sheet_idx, r, c).filter(|kind| match kind {
-        sheetcore::errors::IssueKind::NumberAsText => ec.check_text,
-        _ => ec.check_errors,
-    })
+    sheetcore::errors::issue_at_with_rules(wb, sheet_idx, r, c, ec.rules())
+}
+
+fn can_trim_active_text(ctx: &ReviewSecurityCtx<'_>) -> bool {
+    let sheet = ctx.wb.sheet(*ctx.sheet_idx);
+    let (row, col) = *ctx.sel;
+    !sheet.rich.contains_key(&(row, col)) && !sheet.has_source_character_data(row, col)
+}
+
+fn rich_text_trim_hint() -> &'static str {
+    crate::i18n::pick("请在编辑栏中清理带字符格式的文本", "Edit formatted text in the formula bar")
 }
 
 fn issue_kind_detail(kind: sheetcore::errors::IssueKind) -> &'static str {
@@ -1135,6 +1138,8 @@ fn issue_kind_detail(kind: sheetcore::errors::IssueKind) -> &'static str {
         IssueKind::Na => "Value Not Available Error: lookup found no match",
         IssueKind::Null => "Null Error: specified ranges do not intersect",
         IssueKind::Spill => "Spill Error: spill range is blocked",
+        IssueKind::WhitespaceOnly => "This cell contains only whitespace",
+        IssueKind::SurroundingWhitespace => "This text has leading or trailing whitespace",
         IssueKind::InconsistentFormula => {
             "Inconsistent Formula: differs from adjacent formulas in this column"
         }
@@ -1164,6 +1169,9 @@ pub(crate) fn open_error_check<H: ReviewSecurityHost>(host: &mut H) {
 pub(crate) fn convert_selection_text_to_numbers<H: ReviewSecurityHost>(host: &mut H) -> usize {
     let sel_rects = host.sel_rects();
     let rects = host.visible_rects_for_filter(&sel_rects);
+    let number_rule = sheetcore::errors::ErrorCheckRules {
+        number_as_text: true, ..sheetcore::errors::ErrorCheckRules::NONE
+    };
     let targets = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
@@ -1171,7 +1179,7 @@ pub(crate) fn convert_selection_text_to_numbers<H: ReviewSecurityHost>(host: &mu
         let sh = ctx.wb.sheet(si);
         for rect in rects {
             for (cr, _) in sh.iter_rect(rect) {
-                if sheetcore::errors::issue_at(ctx.wb, si, cr.row, cr.col)
+                if sheetcore::errors::issue_at_with_rules(ctx.wb, si, cr.row, cr.col, number_rule)
                     == Some(sheetcore::errors::IssueKind::NumberAsText)
                 {
                     targets.push((cr.row, cr.col));
@@ -1223,7 +1231,7 @@ pub(crate) fn convert_text_cells_to_numbers<H: ReviewSecurityHost>(
                 },
                 _ => continue,
             };
-            let parsed = sheetcore::input_parse::parse_cell_input(&raw, "", sys);
+            let parsed = sheetcore::input_parse::parse_cell_input(raw.trim(), "", sys);
             let (num_val, suggest_fmt) = match parsed.value {
                 Value::Number(n) if n.is_finite() => (n, parsed.auto_format),
                 _ => {
@@ -1300,7 +1308,7 @@ pub(crate) fn convert_text_cells_to_numbers<H: ReviewSecurityHost>(
 pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    let (open, jump, ignore_sel, ignore_all, reset_ignored, convert_nums, options_clicked) = {
+    let (open, jump, ignore_sel, ignore_all, reset_ignored, convert_nums, trim_spaces, options_clicked) = {
         let ctx = host.ctx_mut();
         if !ctx.formula_dlg.error_dlg {
             return;
@@ -1311,6 +1319,7 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
         let mut ignore_all = false;
         let mut reset_ignored = false;
         let mut convert_nums = false;
+        let mut trim_spaces = false;
         let mut options_clicked = false;
         ui_kit::window(
             egui_ctx,
@@ -1411,6 +1420,14 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        if issue_at_cell(ctx.wb, *ctx.sheet_idx, ctx.ec, ctx.sel.0, ctx.sel.1)
+                            .is_some_and(|kind| kind.is_whitespace())
+                            && ui.add_enabled_ui(can_trim_active_text(&ctx), |ui| {
+                                ui_kit::compact_button(ui, tr("清除所选区域前后空格", "Trim Selected Whitespace"))
+                            }).inner.on_disabled_hover_text(rich_text_trim_hint()).clicked()
+                        {
+                            trim_spaces = true;
+                        }
                         if has_num_as_text
                             && ui_kit::compact_button(ui, tr("转换为数字", "Convert to Number"))
                                 .clicked()
@@ -1454,16 +1471,17 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
             ignore_all,
             reset_ignored,
             convert_nums,
+            trim_spaces,
             options_clicked,
         )
     };
     if let Some((r, c)) = jump {
-        {
-            let ctx = host.ctx_mut();
-            *ctx.sel = (r, c);
-            *ctx.sel_end = (r, c);
-        }
-        host.ensure_visible();
+        host.focus_error_cell(r, c);
+    }
+    if trim_spaces {
+        host.trim_error_whitespace();
+        let ctx = host.ctx_mut();
+        ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
     }
     if convert_nums {
         let targets: Vec<(u32, u32)> = host
@@ -1555,32 +1573,7 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
         host.ctx_mut().formula_dlg.ec_options = true;
     }
     if reset_ignored {
-        let (si, prev) = {
-            let ctx = host.ctx_mut();
-            let si = *ctx.sheet_idx;
-            let prev: Vec<(u32, u32, bool)> = ctx
-                .wb
-                .sheet(si)
-                .ignored_errors
-                .iter()
-                .map(|&(r, c)| (r, c, false))
-                .collect();
-            (si, prev)
-        };
-        if !prev.is_empty()
-            && host
-                .commit_peer_eq_meta(
-                    si,
-                    tr("重置忽略错误", "Reset ignored errors"),
-                    sheetcore::sync::SheetMetaKind::IgnoredErrors(prev),
-                )
-                .is_err()
-        {
-            return;
-        }
-        let ctx = host.ctx_mut();
-        ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
-        *ctx.status = tr("已重置忽略的错误", "Ignored errors reset").into();
+        reset_ignored_errors(host);
     }
     if !open {
         host.ctx_mut().formula_dlg.error_dlg = false;
@@ -1595,13 +1588,13 @@ pub(crate) fn draw_error_badge<H: ReviewSecurityHost>(
 ) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    let (kind, is_open) = {
+    let (kind, is_open, can_trim) = {
         let ctx = host.ctx_mut();
         let Some(kind) = issue_at_cell(ctx.wb, *ctx.sheet_idx, ctx.ec, ctx.sel.0, ctx.sel.1) else {
             *ctx.error_badge_open = false;
             return;
         };
-        (kind, *ctx.error_badge_open)
+        (kind, *ctx.error_badge_open, can_trim_active_text(&ctx))
     };
     let screen = egui_ctx.screen_rect();
     let btn_pos = egui::pos2(
@@ -1665,6 +1658,17 @@ pub(crate) fn draw_error_badge<H: ReviewSecurityHost>(
                         .color(theme::palette().text_weak),
                 );
                 ui.separator();
+                if kind.is_whitespace()
+                    && ui_kit::popup_item(ui, tr("清除前后空字符串", "Trim Whitespace"), can_trim, item_w)
+                        .on_hover_text(if can_trim {
+                            tr("清除所选文本两端的空白，保留编号和前导零", "Trim the selected text and preserve leading zeros")
+                        } else {
+                            rich_text_trim_hint()
+                        })
+                        .clicked()
+                {
+                    act = 4;
+                }
                 if kind == sheetcore::errors::IssueKind::NumberAsText
                     && ui_kit::popup_item(ui, tr("转换为数字", "Convert to Number"), true, item_w)
                         .clicked()
@@ -1687,6 +1691,10 @@ pub(crate) fn draw_error_badge<H: ReviewSecurityHost>(
             });
         });
     match act {
+        4 => {
+            host.trim_error_whitespace();
+            *host.ctx_mut().error_badge_open = false;
+        }
         1 => {
             convert_selection_text_to_numbers(host);
             *host.ctx_mut().error_badge_open = false;
@@ -1761,7 +1769,27 @@ pub(crate) fn draw_error_badge<H: ReviewSecurityHost>(
     }
 }
 
-/// 错误检查选项：背景检查开关、标记颜色、两条规则的开关（Excel「错误检查选项」那一页）。
+pub(crate) fn reset_ignored_errors<H: ReviewSecurityHost>(host: &mut H) {
+    let ctx = host.ctx_mut();
+    let si = *ctx.sheet_idx;
+    let items: Vec<_> = ctx.wb.sheet(si).ignored_errors.iter()
+        .map(|&(r, c)| (r, c, false))
+        .collect();
+    if !items.is_empty() && host.commit_peer_eq_meta(
+        si, crate::i18n::pick("重置忽略错误", "Reset Ignored Errors"),
+        sheetcore::sync::SheetMetaKind::IgnoredErrors(items),
+    ).is_err() {
+        return;
+    }
+    let ctx = host.ctx_mut();
+    ctx.caches.diagnostics.reset_marks();
+    if ctx.formula_dlg.error_dlg {
+        ctx.formula_dlg.error_list = scan_issues(ctx.wb, si, ctx.ec);
+    }
+    *ctx.status = crate::i18n::pick("已重置本表忽略的错误", "Ignored errors reset for this sheet").into();
+}
+
+/// 从单元格或公式选项卡打开应用级错误检查设置。
 pub(crate) fn ec_options_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
@@ -1785,78 +1813,13 @@ pub(crate) fn ec_options_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
             ui_kit::dialog_section_title(ui, tr("后台错误检查", "Background Error Checking"));
-            if ui
-                .checkbox(
-                    &mut ctx.ec.background,
-                    tr(
-                        "启用后台错误检查（在单元格左上角显示标记）",
-                        "Enable background error checking (mark top-left corner of cell)",
-                    ),
-                )
-                .changed()
-            {
-                changed = true;
-            }
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [if en { 104.0_f32 } else { 80.0_f32 }, 20.0_f32],
-                    egui::Label::new(
-                        egui::RichText::new(tr("标记颜色:", "Indicator color:"))
-                            .color(pal.text_weak),
-                    ),
-                );
-                for (zh_name, en_name, rgb) in [
-                    ("绿", "Green", [40u8, 160, 40]),
-                    ("红", "Red", [200, 40, 40]),
-                    ("蓝", "Blue", [40, 80, 200]),
-                    ("橙", "Orange", [210, 120, 20]),
-                ] {
-                    let on = ctx.ec.color == rgb;
-                    if ui_kit::dialog_chip(ui, on, tr(zh_name, en_name), false, 22.0, "").clicked()
-                    {
-                        ctx.ec.color = rgb;
-                        changed = true;
-                    }
-                    let (r, _) =
-                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                    ui.painter().rect(
-                        r,
-                        3.0,
-                        Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-                        Stroke::new(1.0_f32, pal.card_border),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-            });
+            changed |= ctx.ec.background_controls(ui);
         });
         ui_kit::dialog_card_frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
             ui_kit::dialog_section_title(ui, tr("检查规则", "Error Checking Rules"));
-            if ui
-                .checkbox(
-                    &mut ctx.ec.check_errors,
-                    tr(
-                        "公式错误（#DIV/0!、#N/A、#NAME? 等）",
-                        "Cells containing formula errors (#DIV/0!, #N/A, #NAME?, etc.)",
-                    ),
-                )
-                .changed()
-            {
-                changed = true;
-            }
-            if ui
-                .checkbox(
-                    &mut ctx.ec.check_text,
-                    tr(
-                        "数字以文本形式存储",
-                        "Numbers formatted as text or preceded by an apostrophe",
-                    ),
-                )
-                .changed()
-            {
-                changed = true;
-            }
+            changed |= ctx.ec.rule_checkboxes(ui);
         });
         ui_kit::footer_split(
             ui,
@@ -1878,41 +1841,9 @@ pub(crate) fn ec_options_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
         );
     });
     if reset_all {
-        let si = *ctx.sheet_idx;
-        let items: Vec<(u32, u32, bool)> = ctx
-            .wb
-            .sheet(si)
-            .ignored_errors
-            .iter()
-            .map(|&(r, c)| (r, c, false))
-            .collect();
-        drop(ctx);
-        if !items.is_empty()
-            && host
-                .commit_peer_eq_meta(
-                    si,
-                    tr("重置忽略错误", "Reset ignored errors"),
-                    sheetcore::sync::SheetMetaKind::IgnoredErrors(items),
-                )
-                .is_err()
-        {
-            return;
-        }
-        let ctx = host.ctx_mut();
-        changed = true;
-        *ctx.status = tr("已重置本表忽略的错误", "Ignored errors reset for this sheet").into();
-        if changed {
-            ctx.ec.save();
-            ctx.caches.diagnostics.reset_marks();
-            if ctx.formula_dlg.error_dlg {
-                ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
-            }
-        }
-        if !open {
-            ctx.formula_dlg.ec_options = false;
-        }
-        return;
+        reset_ignored_errors(host);
     }
+    let ctx = host.ctx_mut();
     if changed {
         ctx.ec.save();
         ctx.caches.diagnostics.reset_marks();
@@ -2963,6 +2894,11 @@ mod tests {
             rects: &[(u32, u32, u32, u32)],
         ) -> Vec<(u32, u32, u32, u32)> {
             rects.to_vec()
+        }
+        fn trim_error_whitespace(&mut self) -> bool { unreachable!() }
+        fn focus_error_cell(&mut self, row: u32, col: u32) {
+            self.sel = (row, col);
+            self.sel_end = self.sel;
         }
         fn edit_blocked(&mut self) -> bool {
             false

@@ -37,6 +37,104 @@ fn has_rendered_text(out: &egui::FullOutput, want: &str) -> bool {
 }
 
 #[test]
+fn typed_space_number_shows_badge_and_one_click_repairs_selection() {
+    use sheetcore::errors::IssueKind;
+    let _env = crate::test_env::TestEnv::new("typed-space-number-badge");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    for _ in 0..3 {
+        run_app_frame(&mut app, &ctx, vec![]);
+    }
+    run_app_frame(&mut app, &ctx, vec![key_event(Key::Space, true), egui::Event::Text(" ".into())]);
+    for (key, digit) in [(Key::Num1, "1"), (Key::Num2, "2"), (Key::Num3, "3")] {
+        run_app_frame(&mut app, &ctx, vec![key_event(key, true), egui::Event::Text(digit.into())]);
+    }
+    run_app_frame(&mut app, &ctx, vec![key_event(Key::Enter, true)]);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::text(" 123"));
+    run_app_frame(&mut app, &ctx, vec![key_event(Key::ArrowUp, true)]);
+    assert_eq!(app.sel, (0, 0));
+    assert_eq!(app.issue_at_cell(0, 0), Some(IssueKind::SurroundingWhitespace));
+    let output = run_app_frame(&mut app, &ctx, vec![]);
+    assert!(app.caches.error_marks.contains(&(0, 0)));
+
+    fn locate(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        fn center(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label =>
+                    Some(t.pos + t.galley.size() * 0.5),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| center(s, label)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|s| center(&s.shape, label))
+            .unwrap_or_else(|| panic!("missing visible action {label}"))
+    }
+    let click = |app: &mut SheetApp, pos| {
+        run_app_frame(app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            run_app_frame(app, &ctx, vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        run_app_frame(app, &ctx, vec![]);
+        run_app_frame(app, &ctx, vec![])
+    };
+
+    let menu = click(&mut app, locate(&output, "!"));
+    assert!(app.chrome.error_badge_open);
+    let action = crate::i18n::pick("清除前后空字符串", "Trim Whitespace");
+    click(&mut app, locate(&menu, action));
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::text("123"));
+    assert_eq!(app.issue_at_cell(0, 0), Some(IssueKind::NumberAsText));
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::text(" 123"));
+    assert_eq!(app.issue_at_cell(0, 0), Some(IssueKind::SurroundingWhitespace));
+}
+
+#[test]
+fn grid_formula_bar_and_ctrl_enter_preserve_authored_edge_spaces() {
+    let _env = crate::test_env::TestEnv::new("edge-spaces-edit-commit");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    for _ in 0..3 {
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+    }
+    let _ = run_app_frame(&mut app, &ctx, vec![
+        key_event(Key::Space, true), egui::Event::Text(" ".into()),
+    ]);
+    let _ = run_app_frame(&mut app, &ctx, vec![key_event(Key::Enter, true)]);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text(" ".into()));
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).value(0, 0).is_empty());
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text(" ".into()));
+
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    app.begin_edit_at(Some(" =SUM(1".into()), EditSpot::FormulaBar);
+    assert!(app.commit_edit(None));
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text(" =SUM(1".into()));
+    assert!(app.wb.sheet(0).formula_of(1, 0).is_none());
+
+    app.sel = (1, 1);
+    app.sel_end = (2, 1);
+    app.begin_edit(Some(" 42 ".into()));
+    assert!(app.commit_edit_fill_selection());
+    for row in 1..=2 {
+        assert_eq!(app.wb.sheet(0).value(row, 1), Value::Text(" 42 ".into()));
+    }
+    app.sel = (3, 1);
+    app.sel_end = app.sel;
+    app.begin_edit(Some("=SUM(1".into()));
+    assert!(app.commit_edit(None));
+    assert_eq!(app.wb.sheet(0).formula_of(3, 1), Some("=SUM(1)"));
+}
+
+#[test]
 fn perf_typing_no_redundant_vsync_repaints_on_keydown_keyup_and_zero_frame_commit() {
     let _env = crate::test_env::TestEnv::new("perf-typing-vsync-and-commit");
     let ctx = egui::Context::default();

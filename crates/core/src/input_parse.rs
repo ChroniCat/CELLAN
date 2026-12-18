@@ -60,10 +60,14 @@ pub fn parse_cell_input_with_year(
         };
     }
 
-    let t = raw.trim();
-    if t.is_empty() {
+    if raw.is_empty() {
         return ParsedInput::plain(Value::Empty);
     }
+    // Spaces typed around a constant are part of its text, including a run of spaces alone.
+    if raw.starts_with(char::is_whitespace) || raw.ends_with(char::is_whitespace) {
+        return ParsedInput::plain(Value::text(intern_short_str(raw)));
+    }
+    let t = raw;
 
     // 1) 布尔值
     if t.len() <= 5 {
@@ -247,7 +251,7 @@ fn parse_mixed_fraction(t: &str) -> Option<ParsedInput> {
 /// - `+` / `-` 开头且主体为单元格引用、函数调用或算术表达式（而非纯有符号数字/货币/百分比/千分位/分数）时，
 ///   按 Excel / Lotus 习惯转为标准 `=` 公式并补全缺失右括号。
 pub fn normalize_formula_input(raw: &str) -> Option<String> {
-    let t = raw.trim();
+    let t = raw.trim_end();
     if t.is_empty() {
         return None;
     }

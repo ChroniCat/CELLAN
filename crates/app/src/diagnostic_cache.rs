@@ -1,5 +1,6 @@
 use super::SheetApp;
 use eframe::egui;
+use sheetcore::errors::ErrorCheckRules;
 use sheetcore::{Sheet, Workbook, store::CellVersion, table::Table};
 use std::{
     collections::HashSet,
@@ -43,6 +44,39 @@ mod tests {
     }
 
     #[test]
+    fn background_whitespace_marks_follow_rules_and_spill_ownership() {
+        let _env = crate::test_env::TestEnv::new("background-whitespace-rules");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.ec.background = true;
+        app.app.ec.rules = ErrorCheckRules { whitespace: true, ..ErrorCheckRules::NONE };
+        for r in 0..500 {
+            let value = if r < 2 { Value::text(" 123") } else { Value::Number(1.0) };
+            app.wb.sheets[0].set(r, 0, Cell { value, formula: None });
+        }
+        app.wb.sheets[0].spilled.insert(sheetcore::CellRef::new(0, 0));
+        settle(&mut app, &ctx);
+        assert_eq!(app.caches.error_marks, HashSet::from([(1, 0)]));
+
+        // Replace the spill owner at the same set size, with no value or style change.
+        let tails = &mut app.wb.sheets[0].spilled;
+        tails.remove(&sheetcore::CellRef::new(0, 0));
+        tails.insert(sheetcore::CellRef::new(1, 0));
+        settle(&mut app, &ctx);
+        assert_eq!(app.caches.error_marks, HashSet::from([(0, 0)]));
+
+        app.app.ec.rules.whitespace = false;
+        app.refresh_diagnostics(&ctx);
+        assert!(app.caches.error_marks.is_empty());
+        settle(&mut app, &ctx);
+        assert!(app.caches.error_marks.is_empty());
+
+        app.app.ec.rules.number_as_text = true;
+        settle(&mut app, &ctx);
+        assert_eq!(app.caches.error_marks, HashSet::from([(0, 0)]));
+    }
+
+    #[test]
     fn prepared_open_workers_stay_idle_then_serve_the_first_document() {
         let env = crate::test_env::TestEnv::new("glow-open-workers");
         env.sc("SC_AUTO_SHARE", "0");
@@ -72,7 +106,7 @@ mod tests {
             app.wb.sheets[0].set(row, 0, Cell { value, formula: None });
         }
         app.app.ec.background = true;
-        app.app.ec.check_text = true;
+        app.app.ec.rules.number_as_text = true;
         settle(&mut app, &ctx);
         assert!(app.caches.error_marks.contains(&(3, 0)));
     }
@@ -104,7 +138,7 @@ mod tests {
         let id = app.wb.styles.intern(style);
         app.wb.sheets[0].set_style(2, 0, id);
         app.app.ec.background = true;
-        app.app.ec.check_text = true;
+        app.app.ec.rules.number_as_text = true;
         for switch_sheet in [false, true] {
             app.refresh_diagnostics(&ctx);
             let worker = app.caches.diagnostics.worker.as_mut().unwrap();
@@ -182,7 +216,7 @@ mod tests {
         );
         app.wb.names.push(("Target".into(), None, "A1".into()));
         app.app.ec.background = true;
-        app.app.ec.check_text = true;
+        app.app.ec.rules.number_as_text = true;
         settle(&mut app, &ctx);
         assert_eq!(app.caches.cycles, [(0, 0)]);
         app.wb.sheets[1].set(
@@ -251,7 +285,7 @@ mod tests {
         let text_sid = app.wb.styles.intern(style);
         app.wb.sheets[0].set_style(2, 0, text_sid);
         app.app.ec.background = true;
-        app.app.ec.check_text = true;
+        app.app.ec.rules.number_as_text = true;
 
         settle(&mut app, &ctx);
         assert_eq!(app.caches.cycles, [(0, 0)]);
@@ -326,7 +360,7 @@ mod tests {
             },
         );
         app.app.ec.background = true;
-        app.app.ec.check_text = true;
+        app.app.ec.rules.number_as_text = true;
 
         app.refresh_diagnostics(&ctx);
         assert!(
@@ -370,7 +404,7 @@ mod tests {
         app.workspace.show_start = false;
         app.workspace.has_open_workbook = true;
         app.app.ec.background = true;
-        app.app.ec.check_text = true;
+        app.app.ec.rules.number_as_text = true;
 
         // Tab 0: >1,000 cells + formula cycle + text-formatted number mark.
         for r in 0..1_200u32 {
@@ -505,20 +539,38 @@ mod tests {
     }
 }
 
+#[derive(Clone)]
+struct MarkExclusions {
+    ignored: sheetcore::model::CellSet<(u32, u32)>,
+    spilled: sheetcore::model::CellSet<sheetcore::CellRef>,
+}
+
+impl MarkExclusions {
+    fn capture(sheet: &Sheet) -> Self {
+        Self { ignored: sheet.ignored_errors.clone(), spilled: sheet.spilled.clone() }
+    }
+}
+
+impl PartialEq for MarkExclusions {
+    fn eq(&self, other: &Self) -> bool {
+        self.ignored.ptr_eq(&other.ignored) && self.spilled.ptr_eq(&other.spilled)
+    }
+}
+
 #[derive(PartialEq)]
 struct Observed {
     source: SheetCells,
     document_generation: (u64, u64),
     styles: u64,
-    mark_options: (bool, bool, bool),
-    ignored_count: usize,
+    mark_options: Option<ErrorCheckRules>,
+    exclusions: MarkExclusions,
 }
 
 struct Marks {
     source: SheetCells,
     styles: u64,
-    options: (bool, bool),
-    ignored: sheetcore::model::CellSet<(u32, u32)>,
+    options: ErrorCheckRules,
+    exclusions: MarkExclusions,
 }
 
 struct Cycles {
@@ -547,11 +599,11 @@ impl Cycles {
 }
 
 impl Marks {
-    fn matches(&self, observed: &Observed, sheet: &Sheet) -> bool {
+    fn matches(&self, observed: &Observed) -> bool {
         self.source == observed.source
             && self.styles == observed.styles
-            && observed.mark_options == (true, self.options.0, self.options.1)
-            && self.ignored == sheet.ignored_errors
+            && observed.mark_options == Some(self.options)
+            && self.exclusions == observed.exclusions
     }
 }
 
@@ -579,7 +631,7 @@ struct Scan {
     sheet: usize,
     source: SheetCells,
     styles: u64,
-    marks: Option<(bool, bool)>,
+    marks: Option<ErrorCheckRules>,
     cycles: bool,
     stop: Arc<AtomicBool>,
     wake: egui::Context,
@@ -589,14 +641,14 @@ impl Scan {
     fn run(&mut self) -> Results {
         let mut result = Results::default();
         if let Some(options) = self.marks {
-            result.marks = sheetcore::errors::mark_positions(
-                &self.book, self.sheet, options.0, options.1, &self.stop,
+            result.marks = sheetcore::errors::mark_positions_with_rules(
+                &self.book, self.sheet, options, &self.stop,
             );
             result.mark_key = Some(Marks {
                 source: self.source.clone(),
                 styles: self.styles,
                 options,
-                ignored: std::mem::take(&mut self.book.sheets[self.sheet].ignored_errors),
+                exclusions: MarkExclusions::capture(self.book.sheet(self.sheet)),
             });
         }
         if self.cycles && !self.stop.load(Ordering::Relaxed) {
@@ -701,7 +753,7 @@ impl Diagnostics {
             || old
                 .mark_key
                 .as_ref()
-                .is_some_and(|m| m.ignored.len() > SYNC_LIMIT)
+                .is_some_and(|m| m.exclusions.ignored.len() > SYNC_LIMIT || m.exclusions.spilled.len() > SYNC_LIMIT)
             || old
                 .cycle_key
                 .as_ref()
@@ -803,13 +855,13 @@ impl SheetApp {
             cells: sheet.cell_version().clone(),
         };
         let styles = sheet.display_style_revision();
-        let options = (self.app.ec.check_text, self.app.ec.check_errors);
+        let options = self.app.ec.rules();
         let observed = Observed {
             source: source.clone(),
             document_generation: (self.doc_gen, self.workspace.wb_epoch),
             styles,
-            mark_options: (self.app.ec.background, options.0, options.1),
-            ignored_count: sheet.ignored_errors.len(),
+            mark_options: self.app.ec.background.then_some(options),
+            exclusions: MarkExclusions::capture(sheet),
         };
         self.poll_diagnostic_worker(&observed);
         if self.caches.diagnostics.seen.as_ref() == Some(&observed) {
@@ -852,6 +904,15 @@ impl SheetApp {
             || self.wb.names.len() > SYNC_LIMIT;
         // Completion wakes the UI. Its result is checked against live metadata,
         // so idle frames need no repeated name/format comparisons while it runs.
+        if self.caches.diagnostics.marks.as_ref().is_some_and(|marks| marks.options != options) {
+            let old = Results {
+                marks: std::mem::take(&mut self.caches.error_marks),
+                mark_key: self.caches.diagnostics.marks.take(),
+                ..Default::default()
+            };
+            self.caches.error_marks_rev = self.caches.diagnostics.alloc_marks_rev(self.caches.error_marks_rev);
+            self.dispose_large_diagnostics(old);
+        }
         if async_scan && self.caches.diagnostics.worker.as_ref().is_some_and(|w| w.active.is_some()) {
             return;
         }
@@ -860,7 +921,7 @@ impl SheetApp {
                 .caches.diagnostics
                 .marks
                 .as_ref()
-                .is_none_or(|m| !m.matches(&observed, sheet));
+                .is_none_or(|m| !m.matches(&observed));
         let mut need_cycles = self
             .caches.diagnostics
             .cycles
@@ -933,6 +994,7 @@ impl SheetApp {
             if need_marks {
                 book.styles = self.wb.styles.clone();
                 book.sheets[si].ignored_errors = sheet.ignored_errors.clone();
+                book.sheets[si].spilled = sheet.spilled.clone();
             }
             let stop = Arc::new(AtomicBool::new(false));
             let scan = Scan {
@@ -956,11 +1018,10 @@ impl SheetApp {
         }
         let mut old = Results::default();
         if need_marks {
-            let positions = sheetcore::errors::mark_positions(
+            let positions = sheetcore::errors::mark_positions_with_rules(
                 &self.wb,
                 self.sheet_idx,
-                options.0,
-                options.1,
+                options,
                 &AtomicBool::new(false),
             );
             old.marks = std::mem::replace(&mut self.caches.error_marks, positions);
@@ -972,7 +1033,7 @@ impl SheetApp {
                 source: source.clone(),
                 styles,
                 options,
-                ignored: sheet.ignored_errors.clone(),
+                exclusions: observed.exclusions.clone(),
             });
         }
         if need_cycles {
@@ -1020,7 +1081,7 @@ impl SheetApp {
         if !cancelled {
             if out.mark_key.as_ref().is_some_and(|m| {
                 !m.source.gate.is_stale(self.doc_uid, &self.wb)
-                    && m.matches(observed, self.wb.sheet(self.sheet_idx))
+                    && m.matches(observed)
             }) {
                 std::mem::swap(&mut out.marks, &mut self.caches.error_marks);
                 let next_rev = self
@@ -1114,12 +1175,11 @@ impl SheetApp {
                 .as_ref()
                 .is_some_and(|c| c.source.gate.is_stale(self.doc_uid, &self.wb));
         if !entry_stale {
-            let sheet = self.wb.sheet(self.sheet_idx);
             if self.app.ec.background
                 && cached
                     .mark_key
                     .as_ref()
-                    .is_some_and(|m| m.matches(observed, sheet))
+                    .is_some_and(|m| m.matches(observed))
             {
                 let will_have = !cached.marks.is_empty() || !self.caches.error_marks.is_empty();
                 std::mem::swap(&mut cached.marks, &mut self.caches.error_marks);

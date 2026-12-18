@@ -6942,7 +6942,7 @@ mod tests {
     #[test]
     fn parse() {
         assert_eq!(Value::parse_input("42"), Value::Number(42.0));
-        assert_eq!(Value::parse_input(" 3.5 "), Value::Number(3.5));
+        assert_eq!(Value::parse_input(" 3.5 "), Value::text(" 3.5 "));
         assert_eq!(Value::parse_input("abc"), Value::Text("abc".into()));
         assert_eq!(Value::parse_input(""), Value::Empty);
         assert_eq!(Value::parse_input("TRUE"), Value::Bool(true));

@@ -26,6 +26,13 @@ struct EditContract {
 
 const CASES: &[EditContract] = &[
     EditContract {
+        name: "error-whitespace",
+        run: SheetApp::trim_selected_error_whitespace,
+        before: || Value::text("　华 东  "),
+        after: || Value::text("华 东"),
+        format: None,
+    },
+    EditContract {
         name: "upper",
         run: |app| app.apply_selection_edit(SelectionEdit::Uppercase),
         before: || Value::text("  aBc 账目  "),
@@ -197,6 +204,47 @@ fn assert_unchanged(app: &mut SheetApp, run: impl FnOnce(&mut SheetApp) -> bool,
         assert_eq!(new.value(r, c), old.value(r, c));
         assert_eq!(new.explicit_style_of(r, c), old.explicit_style_of(r, c));
     }
+}
+
+#[test]
+fn whitespace_repair_preserves_ids_and_only_cleans_eligible_cells() {
+    use crate::small_dialogs::review_security::ReviewSecurityHost;
+    let env = TestEnv::new("whitespace-repair-selection");
+    let mut app = app();
+    let sh = app.wb.sheet_mut(0);
+    for (row, text) in [" 00123", "　 ", " =1+1", "  ignored ", "  rich "].into_iter().enumerate() {
+        sh.set(row as u32, 0, literal(Value::text(text)));
+    }
+    sh.ignored_errors.insert((3, 0));
+    sh.rich.insert((4, 0), vec![RichRun { bold: true, ..RichRun::plain("  rich ") }]);
+    app.sel = (0, 0);
+    app.sel_end = (4, 0);
+    app.interaction.nav_rect = Some((0, 0, 4, 0));
+    app.doc.view.extra_sel = vec![(1, 0, 4, 0)];
+    app.focus_error_cell(0, 0);
+    assert_eq!(app.sel_rects(), vec![(0, 0, 0, 0)]);
+    assert!(app.trim_error_whitespace());
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::text("00123"));
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::text("　 "));
+    app.sel_end = (4, 0);
+    assert!(app.trim_error_whitespace());
+    let verify = |wb: &Workbook| {
+        let sh = wb.sheet(0);
+        assert_eq!(sh.value(0, 0), Value::text("00123"));
+        assert!(sh.value(1, 0).is_empty());
+        assert_eq!(sh.value(2, 0), Value::text("=1+1"));
+        assert!(sh.formula_of(2, 0).is_none());
+        assert_eq!(sh.value(3, 0), Value::text("  ignored "));
+        assert_eq!(sh.value(4, 0), Value::text("  rich "));
+        assert!(sh.rich[&(4, 0)][0].bold);
+    };
+    verify(&app.wb);
+    let path = env.path("cleaned.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+    verify(&sheetcore::xlsx::load(&path).unwrap());
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::text("　 "));
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::text(" =1+1"));
 }
 
 #[test]

@@ -258,12 +258,17 @@ pub(crate) enum ValuesBatchOutcome {
 
 impl SheetApp {
     pub(crate) fn apply_selection_edit(&mut self, edit: SelectionEdit) -> bool {
-        match edit.apply(self) {
+        let result = edit.apply(self);
+        self.report_selection_edit(edit.label(), result)
+    }
+
+    fn report_selection_edit(&mut self, label: &str, result: EditResult) -> bool {
+        match result {
             Ok(count) => {
                 self.status = if count == 0 {
                     "所选区域没有需要更改的单元格".into()
                 } else {
-                    format!("{}完成，已更改 {count} 个单元格", edit.label())
+                    format!("{label}完成，已更改 {count} 个单元格")
                 };
                 true
             }
@@ -308,11 +313,13 @@ impl SheetApp {
     fn transform_selection_literals(
         &mut self,
         label: &str,
+        skip_ignored: bool,
         change: impl Fn(&sheetcore::Value) -> Result<Option<sheetcore::Value>, EditError>,
     ) -> EditResult {
         let writes = self.selection_writes(|sh, r, c, _| {
             let Some(input) = sh.authored_input(r, c) else { return Ok(None) };
-            if input.formula.is_some() || sh.rich.contains_key(&(r, c))
+            if (skip_ignored && sh.ignored_errors.contains(&(r, c)))
+                || input.formula.is_some() || sh.rich.contains_key(&(r, c))
                 || sh.has_source_character_data(r, c)
             {
                 return Ok(None);
@@ -325,6 +332,23 @@ impl SheetApp {
         let count = writes.len();
         let outcome = self.execute_cell_batch_edit(CellBatchIntent::new(self.sheet_idx, writes), label, focus)?;
         Ok(if outcome.entry_id == 0 { 0 } else { count })
+    }
+
+    pub(crate) fn trim_selected_error_whitespace(&mut self) -> bool {
+        let label = crate::i18n::pick("清除前后空字符串", "Trim Whitespace");
+        let result = self.transform_selection_literals(label, true, |value| {
+            let sheetcore::Value::Text(text) = value else { return Ok(None) };
+            let trimmed = text.trim();
+            if trimmed.len() == text.len() {
+                return Ok(None);
+            }
+            Ok(Some(if trimmed.is_empty() {
+                sheetcore::Value::Empty
+            } else {
+                sheetcore::Value::text(trimmed)
+            }))
+        });
+        self.report_selection_edit(label, result)
     }
 
     /// Structural and room operations bypass the frame-budgeted queue. Put all
@@ -3518,7 +3542,7 @@ impl SheetApp {
 
 impl SelectionEditHost for SheetApp {
     fn transform_plain_text(&mut self, label: &str, f: fn(&str) -> String) -> EditResult {
-        self.transform_selection_literals(label, |value| match value {
+        self.transform_selection_literals(label, false, |value| match value {
             sheetcore::Value::Text(text) => {
                 let next = f(text);
                 if next.encode_utf16().count() > 32_767 {
@@ -3531,7 +3555,7 @@ impl SelectionEditHost for SheetApp {
     }
 
     fn transform_numbers(&mut self, label: &str, f: impl Fn(f64) -> f64) -> EditResult {
-        self.transform_selection_literals(label, |value| {
+        self.transform_selection_literals(label, false, |value| {
             let sheetcore::Value::Number(n) = value else { return Ok(None) };
             let next = f(*n);
             if !next.is_finite() {
