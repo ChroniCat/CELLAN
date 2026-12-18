@@ -126,6 +126,7 @@ pub(crate) mod biff8_pivot_extra;
 pub(crate) mod biff8_structural;
 pub mod office_compat;
 pub mod document_sign;
+pub mod write_guard;
 
 pub use model::*;
 

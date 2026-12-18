@@ -137,6 +137,23 @@ pub(crate) fn status_bar_load_tag(
     )
 }
 
+/// 同事先用 WPS/Excel 打开了原文件时，提示条上的文字。WPS 不记录名字，`editor` 为空串。
+pub(crate) fn office_editor_message(editor: &str) -> String {
+    let editor = editor.trim();
+    match (crate::i18n::is_en(), editor.is_empty()) {
+        (false, false) => format!(
+            "「{editor}」正在用 WPS 或 Excel 编辑此文件。对方关闭前，你的修改无法保存到原文件"
+        ),
+        (false, true) => {
+            "有同事正在用 WPS 或 Excel 编辑此文件。对方关闭前，你的修改无法保存到原文件".into()
+        }
+        (true, false) => format!(
+            "{editor} is editing this file in WPS or Excel. Your changes can't be saved to it until they close it."
+        ),
+        (true, true) => "Someone is editing this file in WPS or Excel. Your changes can't be saved to it until they close it.".into(),
+    }
+}
+
 /// 判定中央网格渲染后是否需要同帧 discard 或下一帧 repaint。
 pub(crate) fn decide_chrome_sync(
     pre: &CenterChromeKey,
@@ -3224,6 +3241,38 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     egui::RichText::new(&msg)
                                         .size(12.0)
                                         .color(fw_pal.warn_fg),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&msg);
+                        });
+                    });
+                });
+        }
+        // 主持人没能占住原文件：同事先用 WPS/Excel 打开了它。对方关闭后心跳自动占住并清除提示。
+        if let Some(editor) = host.ctx().doc.collab.office_editor.clone() {
+            let pal = theme::palette();
+            egui::TopBottomPanel::top("office_editor_bar")
+                .show_separator_line(false)
+                .exact_height(36.0)
+                .frame(egui::Frame::NONE.fill(pal.warn_bg))
+                .show(ctx, |ui| {
+                    let r = ui.max_rect();
+                    ui.painter().line_segment(
+                        [r.left_bottom(), r.right_bottom()],
+                        Stroke::new(1.0_f32, pal.warn_border()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(10.0);
+                        if ui_kit::compact_button(ui, crate::i18n::pick("知道了", "Got it")).clicked() {
+                            host.ctx_mut().doc.collab.office_editor = None;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add_space(12.0);
+                            let msg = office_editor_message(&editor);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&msg).size(12.0).color(pal.warn_fg),
                                 )
                                 .truncate(),
                             )

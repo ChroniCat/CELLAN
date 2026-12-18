@@ -2575,3 +2575,136 @@ fn guest_delegated_save_m10_negative_guards_unsynced_local_and_stale_receipts() 
     guest2.leave_session();
     host2.leave_session();
 }
+
+/// Opens the workbook the way WPS or Excel opens it for editing.
+#[cfg(windows)]
+fn office_writer(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .share_mode(0x1 | 0x2 | 0x4)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn wait_for_write_guard(path: &std::path::Path, held: bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sheetcore::write_guard::is_held(path) != held {
+        assert!(Instant::now() < deadline, "write guard on {} never became held={held}", path.display());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The host keeps WPS/Excel out of the shared original for as long as it hosts,
+/// while its own saves and a guest's delegated save still reach the file.
+#[cfg(windows)]
+#[test]
+fn host_write_guard_keeps_office_out_through_own_and_delegated_saves() {
+    let env = crate::test_env::TestEnv::new("host-write-guard-saves");
+    let (path, mut host, mut guest) = connect_shared_drive_delegated_pair(&env, "台账.xlsx", book(1.0));
+    wait_for_write_guard(&path, true);
+    let refused = office_writer(&path).expect_err("WPS/Excel must not get write access while hosted");
+    assert_eq!(refused.raw_os_error(), Some(32), "{refused:?}");
+    assert!(sheetcore::xlsx::load(&path).is_ok(), "colleagues must still read it to join");
+
+    host.sel = (0, 0);
+    host.sel_end = host.sel;
+    host.begin_edit(Some("2".into()));
+    assert!(host.commit_edit(None), "{}", host.status);
+    host.save(false);
+    wait_for_background_saves(&mut host);
+    assert!(!host.wb.dirty, "{}", host.status);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(2.0));
+    assert!(sheetcore::write_guard::is_held(&path), "the replaced file must be guarded again");
+    assert!(office_writer(&path).is_err());
+
+    review_183_poll_until(&mut [&mut host, &mut guest], 8000, "guest sees host edit", |p| {
+        p[1].wb.sheet(0).value(0, 0) == Value::Number(2.0)
+    });
+    guest.sel = (0, 0);
+    guest.sel_end = guest.sel;
+    guest.begin_edit(Some("3".into()));
+    assert!(guest.commit_edit(None), "{}", guest.status);
+    drive_guest_delegated_save(&mut host, &mut guest, "delegated save over the guard");
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(3.0));
+    assert!(sheetcore::write_guard::is_held(&path));
+    assert!(office_writer(&path).is_err());
+
+    guest.leave_session();
+    host.leave_session();
+    assert!(!sheetcore::write_guard::is_held(&path));
+    office_writer(&path).expect("WPS/Excel may edit again once nobody hosts the file");
+}
+
+/// Every hosting round owns exactly one handle and gives it back when it ends.
+#[cfg(windows)]
+#[test]
+fn host_write_guard_is_released_after_each_hosting_round() {
+    let env = crate::test_env::TestEnv::new("host-write-guard-rounds");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("rounds.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(1.0)).unwrap();
+    for round in 0..3 {
+        let mut host = app();
+        host.wb = sheetcore::xlsx::load(&path).unwrap();
+        host.start_host();
+        assert!(host.net.as_ref().is_some_and(|n| n.hosting), "round {round}: {}", host.status);
+        wait_for_write_guard(&path, true);
+        assert!(office_writer(&path).is_err(), "round {round}");
+        host.leave_session();
+        assert!(!sheetcore::write_guard::is_held(&path), "round {round}");
+        office_writer(&path).unwrap_or_else(|e| panic!("round {round}: handle leaked: {e}"));
+    }
+}
+
+/// A colleague opened the file in WPS/Excel first: the host is told who, and takes
+/// the file over as soon as they close it.
+#[cfg(windows)]
+#[test]
+fn host_reports_office_editor_and_takes_over_after_it_closes() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let env = crate::test_env::TestEnv::new("host-write-guard-office-first");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("月报.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(1.0)).unwrap();
+    let office = std::fs::File::options().read(true).write(true).share_mode(0x1).open(&path).unwrap();
+    let owner = env.path("~$月报.xlsx");
+    let mut lock_file = vec![0x20u8; 165];
+    lock_file[0] = 0;
+    let name: Vec<u16> = "张三".encode_utf16().collect();
+    lock_file[55..57].copy_from_slice(&(name.len() as u16).to_le_bytes());
+    for (i, unit) in name.iter().enumerate() {
+        lock_file[57 + 2 * i..59 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(&owner, lock_file).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut host = app();
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    host.start_host();
+    assert!(host.net.as_ref().is_some_and(|n| n.hosting), "{}", host.status);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.doc.collab.office_editor.is_none() {
+        assert!(Instant::now() < deadline, "the host was never told about the WPS/Excel editor");
+        host.poll_host_heartbeats(&ctx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.doc.collab.office_editor.as_deref(), Some("张三"));
+    assert!(!sheetcore::write_guard::is_held(&path));
+    assert!(crate::frame_pipeline::office_editor_message("张三").contains("张三"));
+
+    drop(office);
+    std::fs::remove_file(&owner).unwrap();
+    host.doc.collab.host_heartbeat.as_ref().unwrap().trigger_now();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.doc.collab.office_editor.is_some() || !sheetcore::write_guard::is_held(&path) {
+        assert!(Instant::now() < deadline, "the host never took the file over");
+        host.poll_host_heartbeats(&ctx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(office_writer(&path).is_err());
+    host.leave_session();
+    assert!(host.doc.collab.office_editor.is_none());
+    office_writer(&path).unwrap();
+}

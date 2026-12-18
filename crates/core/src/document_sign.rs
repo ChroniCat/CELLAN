@@ -338,7 +338,12 @@ fn replace_verified_using(
         )
         .path()
         .join("previous");
-    let operation = replace(original, pending, &previous);
+    // `locked` keeps refusing writers while the host's write guard steps aside for the
+    // replacement; the guard then holds the new file before anything else can open it.
+    let operation = {
+        let _paused = crate::write_guard::pause(original);
+        replace(original, pending, &previous)
+    };
     // While `locked` remains open without FILE_SHARE_WRITE, neither its contents nor its NTFS
     // file index can change or be recycled. Matching `previous`'s kernel file identity against
     // `locked` (and `original`'s identity against `pending`) via FILE_READ_ATTRIBUTES avoids two
@@ -396,7 +401,10 @@ fn replace_verified_using(
         });
         let displaced = recovery.as_ref().unwrap().path().join("during-restore");
         if orig_matches_new
-            && replace(original, &previous, &displaced).is_ok()
+            && {
+                let _paused = crate::write_guard::pause(original);
+                replace(original, &previous, &displaced).is_ok()
+            }
             && digest(&displaced).ok() == Some(replacement_digest)
         {
             anyhow::bail!("保存期间原件已变化，已复原外部修改");
