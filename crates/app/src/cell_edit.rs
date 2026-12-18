@@ -52,6 +52,9 @@ impl SheetApp {
     /// （在编辑栏点一下不能把刚打的字清掉）。
     pub(crate) fn focus_edit(&mut self, spot: EditSpot) {
         if let Some(ed) = self.editing.as_mut() {
+            if ed.spot != spot {
+                ed.clear_prediction();
+            }
             ed.spot = spot;
             ed.focus_requested = true;
             return;
@@ -166,7 +169,6 @@ impl SheetApp {
             focus_requested: true,
             mode,
             autocomplete_suffix: None,
-            autocomplete_full: None,
             ime_composing: false,
             ..Default::default()
         });
@@ -535,7 +537,20 @@ impl SheetApp {
                 return true;
             }
             let old_sid_for_fmt = self.wb.sheet(self.sheet_idx).style_of(r, c);
-            let is_text_fmt = self.wb.styles.get(old_sid_for_fmt).format.trim() == "@";
+            let target_format = &self.wb.styles.get(old_sid_for_fmt).format;
+            let is_text_fmt = target_format.trim() == "@";
+            let predicted = ed.preserve_prediction_text(target_format, self.wb.date_system);
+            if predicted {
+                let target = crate::tx_exec::AccessRequirements::for_sheet(self.sheet_idx)
+                    .with_content_rect((r, c, r, c));
+                if self.preflight_access(&target, "预判输入").is_err() {
+                    ed.dv_error = Some(self.status.clone());
+                    ed.focus_requested = true;
+                    self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
+                    return false;
+                }
+            }
             let balanced_buf;
             let effective_buf: &str = if !is_text_fmt && ed.buf.trim_start().starts_with('=') {
                 balanced_buf = auto_close_formula_parens(&ed.buf);
@@ -694,6 +709,14 @@ impl SheetApp {
                 )
             } else { None };
             let table_grew = growth.is_some();
+            if predicted && !is_cse && extra_sheets.is_empty() && !table_grew && !rich_edit
+                && self.wb.sheet(self.sheet_idx).authored_input(r, c).as_deref() == Some(&cell)
+            {
+                self.editor.edit_picked_books.clear();
+                self.release_lock();
+                if let Some((dr, dc)) = advance { self.advance_active(dr, dc); }
+                return true;
+            }
             // Leaving an unchanged formula must not compare its calculated value with the
             // temporary formula text and record a spurious edit. Explicit confirmation still recalculates.
             if skip_unchanged_formula

@@ -1,4 +1,5 @@
 use super::*;
+use crate::cell_prediction::popup as prediction_popup;
 
 #[derive(Clone, Copy)]
 struct GridEditorRectCache {
@@ -253,6 +254,35 @@ impl SheetApp {
             let menu_was_open = ui_kit::text_edit_context_menu_open(ctx, gid);
             let chrome_owns_keys = self.inline_chrome_owns_keyboard(ctx) || self.chrome.dialog_modal;
             let editor_keys = !ime_active && !menu_was_open && !chrome_owns_keys;
+            let on_origin = self.is_on_edit_origin();
+            let editor_cell = self.editor.edit_sel.filter(|_| on_origin).unwrap_or(self.sel);
+            let prediction_has_focus = self.editing.as_ref().is_some_and(|ed| ed.focus_requested)
+                || ctx.memory(|m| m.has_focus(gid))
+                || ctx.input(|i| {
+                    (i.pointer.any_down() || i.pointer.any_released())
+                        .then(|| i.pointer.interact_pos()).flatten()
+                }).is_some_and(|pos| prediction_popup::pointer_over(ctx, pos));
+            let prediction_enabled = self.app.prefs.autocomplete && on_origin && prediction_has_focus
+                && !menu_was_open && !chrome_owns_keys && !self.chrome.palette_open
+                && !self.chrome.keytips && !self.chrome.file_menu_open && self.chrome.ribbon_popup.is_none()
+                && self.interaction.ctx_menu.is_none() && !ctx.memory(|m| m.any_popup_open())
+                && ctx.input(|i| i.focused);
+            let painted_choice = if prediction_enabled && editor_keys && ctx.input(|i|
+                [Key::Enter, Key::Tab, Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight]
+                    .into_iter().any(|key| i.key_pressed(key)))
+            {
+                self.editing.as_ref().and_then(prediction_popup::current_choice).cloned()
+            } else {
+                None
+            };
+            // Revalidate the previous frame's visible choices before routing a key to them.
+            if let Some(ed) = self.editing.as_mut().filter(|e| !e.prediction.items.is_empty()) {
+                if prediction_popup::can_suggest(ed, prediction_enabled) {
+                    ed.refresh_prediction(self.wb.sheet(self.sheet_idx), editor_cell);
+                } else {
+                    ed.clear_prediction();
+                }
+            }
             let (alt_enter, shift, ctrl, f2_pressed) = ctx.input(|i| (
                 editor_keys && i.modifiers.alt && i.key_pressed(Key::Enter),
                 i.modifiers.shift, i.modifiers.command, editor_keys && i.key_pressed(Key::F2),
@@ -309,9 +339,11 @@ impl SheetApp {
             // - 公式处于 Point 模式，或处于 Enter（新输入）模式且光标在 `=` / 运算符 / `(` / `,` 后：方向键移动/扩选引用
             // - Edit（编辑已有内容）模式：方向键始终在公式/文本内移动光标，不误插引用
             // - Enter（输入）模式：方向键直接提交当前单元格并朝该方向移动
+            let prediction_navigated = prediction_enabled && editor_keys && self.editing.as_mut()
+                .is_some_and(|ed| prediction_popup::navigate(ctx, ed));
             let mut arrow_point: Option<(i32, i32)> = None;
             let mut arrow_commit: Option<(i32, i32)> = None;
-            if !show_suggestions0 && editor_keys {
+            if !show_suggestions0 && !prediction_navigated && editor_keys {
                 let arrow = ctx.input(|i| {
                     if i.key_pressed(Key::ArrowDown) {
                         Some((1i32, 0i32))
@@ -355,13 +387,9 @@ impl SheetApp {
             }
             if let Some((dr, dc)) = arrow_commit {
                 if let Some(ed) = self.editing.as_mut() {
-                    if let Some(full) = ed.autocomplete_full.take() {
-                        ed.buf = full;
-                        ed.autocomplete_suffix = None;
-                    } else if let Some(sfx) = ed.autocomplete_suffix.take() {
-                        ed.buf.push_str(&sfx);
-                    }
+                    prediction_popup::accept_on_commit(ed, false, painted_choice.as_ref());
                 }
+                prediction_popup::clear_rect(ctx);
                 self.commit_edit(Some((dr, dc)));
                 if self.editing.is_none() {
                     clear_formula_help_rect(ctx);
@@ -398,7 +426,6 @@ impl SheetApp {
             }
             EditState::strip_ime_enabled_on_first_focus(ctx, gid);
             // 公式智能输入预处理：自动配对 `(` / `"`、覆盖跳过 `)` / `"`、成对退格删除 `(|)` / `"|"`
-            let mut clear_ac = false;
             let mut clear_pick = picked;
             let mut clear_pick_interaction = false;
             let smart = if !picked && editor_keys {
@@ -416,7 +443,6 @@ impl SheetApp {
             };
             if smart.handled {
                 clear_pick = true;
-                clear_ac = true;
                 if let Some(ed) = self.editing.as_mut() {
                     if ed.mode == EditMode::Point {
                         ed.mode = EditMode::Enter;
@@ -444,19 +470,12 @@ impl SheetApp {
                     alt_enter,
                 )
             };
-            let prev_len = self.editing.as_ref().map(|e| e.buf.chars().count()).unwrap_or(0);
             let prev_formula_refs = self.editing.as_ref().and_then(|e| {
                 e.buf.starts_with('=').then(|| ref_byte_spans(&e.buf))
             });
             let max_avail_w = (origin.x + avail.x - sx - 2.0).max(sw);
             let mut act = EditAct::Keep;
-            let ac_enabled = self.app.prefs.autocomplete;
-            let ac_sel = self.sel;
             let ac_sheet_idx = self.sheet_idx;
-            let editor_cell = self
-                .editor.edit_sel
-                .filter(|_| self.is_on_edit_origin())
-                .unwrap_or(self.sel);
             let editor_doc_uid = self.doc_uid;
             let editor_scroll = self.doc.view.scroll;
             let (cell_st, cell_halign, cell_valign, cell_is_num, cell_is_bool) = {
@@ -705,8 +724,6 @@ impl SheetApp {
                 }
                 ed.sync_help_dismissed();
                 // 用户输入新运算符或非方向字符时退出旧 pick_span，以便后续再次按方向键选取新引用
-                let cur_len = ed.buf.chars().count();
-                let mut ac_prefix: Option<String> = None;
                 if out.response.changed() {
                     clear_pick = true;
                     ed.help_dismissed_at = None;
@@ -742,38 +759,18 @@ impl SheetApp {
                     } else if prev_formula_refs.is_some() {
                         ctx.request_discard("formula_refs_clear");
                     }
-                    // 仅在真正处于拼音组字中（ime_composing）才暂缓 AutoComplete；
-                    // 中文候选词 Commit 后 ime_composing=false，立即触发同列记忆式键入！
-                    if cur_len > prev_len && !ed.ime_composing {
-                        ac_prefix = Some(ed.buf.clone());
-                    } else {
-                        clear_ac = true;
-                    }
                 }
-                if ctx.input(|i| i.key_pressed(Key::Backspace) || i.key_pressed(Key::Delete)) {
-                    clear_ac = true;
-                }
-                // 在绘制虚显后缀之前先同步求值 AutoComplete，使补全后缀在第 N 帧即时可见（零一帧滞后）
-                if clear_ac {
-                    ed.autocomplete_full = None;
-                    ed.autocomplete_suffix = None;
-                } else if let Some(prefix) = ac_prefix.as_deref() {
-                    match Self::autocomplete_column_match_in(
-                        ac_enabled,
-                        self.wb.sheet(ac_sheet_idx),
-                        ac_sel.0,
-                        ac_sel.1,
-                        prefix,
-                    ) {
-                        Some((full, sfx)) => {
-                            ed.autocomplete_full = Some(full);
-                            ed.autocomplete_suffix = Some(sfx);
-                        }
-                        None => {
-                            ed.autocomplete_full = None;
+                // Direct typing seeds the buffer before TextEdit sees it. F2 on an existing
+                // value stays quiet until the user changes that value.
+                if prediction_popup::can_suggest(ed, prediction_enabled) {
+                    if ed.mode == EditMode::Enter || ed.prediction.active() || out.response.changed() {
+                        ed.refresh_prediction(self.wb.sheet(ac_sheet_idx), editor_cell);
+                        if ctx.input(|i| i.key_pressed(Key::Backspace) || i.key_pressed(Key::Delete)) {
                             ed.autocomplete_suffix = None;
                         }
                     }
+                } else {
+                    ed.clear_prediction();
                 }
                 // 绘制记忆式键入的虚显后缀
                 if let Some(sfx) = ed.autocomplete_suffix.as_deref() {
@@ -805,11 +802,8 @@ impl SheetApp {
                         ctx.request_discard("grid_edit_alt_enter");
                     }
                 } else if editor_keys && !picked && ctx.input(|i| i.key_pressed(Key::Enter)) {
-                    if let Some(full) = ed.autocomplete_full.take() {
-                        ed.buf = full;
-                        ed.autocomplete_suffix = None;
-                    } else if let Some(sfx) = ed.autocomplete_suffix.take() {
-                        ed.buf.push_str(&sfx);
+                    if !ctrl && !out.response.changed() {
+                        prediction_popup::accept_on_commit(ed, !shift, painted_choice.as_ref());
                     }
                     if ctrl && shift {
                         // Ctrl+Shift+Enter：实时登记数组公式
@@ -824,14 +818,24 @@ impl SheetApp {
                 } else if editor_keys && !help_dismissed_now && ctx.input(|i| i.key_pressed(Key::Escape)) {
                     act = EditAct::Cancel;
                 } else if editor_keys && !picked && !ctrl && ctx.input(|i| i.key_pressed(Key::Tab)) {
-                    if let Some(full) = ed.autocomplete_full.take() {
-                        ed.buf = full;
-                        ed.autocomplete_suffix = None;
-                    } else if let Some(sfx) = ed.autocomplete_suffix.take() {
-                        ed.buf.push_str(&sfx);
+                    if !out.response.changed() {
+                        prediction_popup::accept_on_commit(ed, !shift, painted_choice.as_ref());
                     }
                     act = EditAct::Commit(Some((0, if shift { -1 } else { 1 })));
                 }
+            }
+            if matches!(act, EditAct::Keep)
+                && let Some(ed) = self.editing.as_mut().filter(|e| !e.prediction.items.is_empty())
+            {
+                if let Some(index) = prediction_popup::show(ctx, rendered_editor_rect, ed, prediction_navigated)
+                    && editor_keys
+                {
+                    ed.accept_prediction(index);
+                    prediction_popup::clear_rect(ctx);
+                    act = EditAct::Commit(None);
+                }
+            } else {
+                prediction_popup::clear_rect(ctx);
             }
             if clear_pick {
                 self.clear_formula_pick_state();
@@ -982,6 +986,9 @@ impl SheetApp {
                 ensure_editor_focus_locked(ctx, gid);
             }
         } else {
+            if !readonly {
+                prediction_popup::clear_rect(ctx);
+            }
             clear_grid_editor_rect(ctx);
             if self.editing.is_none() {
                 clear_formula_help_rect(ctx);
