@@ -84,6 +84,7 @@ use formula_edit::{
 };
 mod grid;
 mod cell_edit;
+mod cell_prediction;
 mod cell_edit_ops;
 mod canvas_objects;
 mod shape_geometry;
@@ -599,8 +600,8 @@ pub(crate) struct EditState {
     mode: EditMode,
     /// 记忆式键入的候选后缀（在光标处虚显，按 Enter/Tab 接受，按 Backspace 放弃）
     autocomplete_suffix: Option<String>,
-    /// 记忆式键入匹配的完整原文（保留列中原有大小写，接受补全时整串替换）
-    autocomplete_full: Option<String>,
+    prediction: cell_prediction::Prediction,
+    prediction_literal: Option<String>,
     /// 当前是否处于输入法组合态（收到非空 Preedit 置 true，Commit/空 Preedit/Disabled 清 false），
     /// 防止中文 IME 按 ↑↓ 选候选词的中间帧误触发方向键提交拼音。
     ime_composing: bool,
@@ -658,7 +659,8 @@ impl EditState {
             focus_requested: true,
             mode: EditMode::Edit,
             autocomplete_suffix: None,
-            autocomplete_full: None,
+            prediction: Default::default(),
+            prediction_literal: None,
             ime_composing: false,
             dv_error: None,
             cached_galley: std::rc::Rc::new(std::cell::RefCell::new(None)),
@@ -5623,124 +5625,6 @@ impl SheetApp {
         seen.into_iter().take(256).collect()
     }
 
-    /// 零分配大小写不敏感前缀匹配：要求 `text` 严格长于 `prefix` 且忽略大小写以 `prefix` 开头。
-    #[inline]
-    fn text_starts_with_ignore_case_longer(text: &str, prefix: &str, pref_low: Option<&str>) -> bool {
-        if prefix.is_ascii() {
-            // UTF-8 保证任意 ASCII 字节 (< 0x80) 绝不会匹配多字节字符的首字节或续字节，
-            // 故此快路径对纯 ASCII 及「ASCII 前缀 + 中文/Unicode 后缀」（如 "2026" 匹配 "2026年预算"）均严格正确且零分配。
-            return text.len() > prefix.len()
-                && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes());
-        }
-        let Some(pref_low) = pref_low else {
-            return false;
-        };
-        let mut t_iter = text.chars().flat_map(char::to_lowercase);
-        for pc in pref_low.chars() {
-            if t_iter.next() != Some(pc) {
-                return false;
-            }
-        }
-        t_iter.next().is_some()
-    }
-
-    /// 零分配大小写不敏感相等比较。
-    #[inline]
-    fn text_eq_ignore_case(a: &str, b: &str) -> bool {
-        if a.is_ascii() && b.is_ascii() {
-            return a.eq_ignore_ascii_case(b);
-        }
-        a.chars()
-            .flat_map(char::to_lowercase)
-            .eq(b.chars().flat_map(char::to_lowercase))
-    }
-
-    /// 记忆式键入（AutoComplete）核心逻辑（与 `self.editing` 借用解耦，便于在 `draw_cell_editor` 绘制虚显后缀前当帧求值）：
-    /// 扫描同列连续非空区域，存在唯一前缀匹配时返回 `(完整原文, 待虚显后缀)`，遇第二个不同候选立刻提前退出。
-    pub(crate) fn autocomplete_column_match_in(
-        enabled: bool,
-        sh: &sheetcore::model::Sheet,
-        r: u32,
-        c: u32,
-        prefix: &str,
-    ) -> Option<(String, String)> {
-        if !enabled || prefix.is_empty() || prefix.starts_with('=') || prefix.contains('\n') {
-            return None;
-        }
-        let pref_low_owned = (!prefix.is_ascii()).then(|| prefix.to_lowercase());
-        let pref_low = pref_low_owned.as_deref();
-        let mut found: Option<&str> = None;
-        enum ScanStep {
-            Continue,
-            BlankStop,
-            Ambiguous,
-        }
-        let mut scan_cell = |rr: u32| -> ScanStep {
-            let Some(view) = sh.get_view(rr, c) else {
-                return ScanStep::BlankStop;
-            };
-            let is_blank = match view {
-                sheetcore::store::CellView::Number(_) => false,
-                sheetcore::store::CellView::Value(v) => v.is_empty(),
-                sheetcore::store::CellView::Cell(cell) => cell.is_blank(),
-                sheetcore::store::CellView::Shared { .. } => false,
-            };
-            if is_blank {
-                return ScanStep::BlankStop;
-            }
-            if let Some(t) = view.as_str() {
-                if Self::text_starts_with_ignore_case_longer(t, prefix, pref_low) {
-                    if let Some(prev) = found {
-                        if !Self::text_eq_ignore_case(prev, t) {
-                            // 存在多个不同候选时立刻提前中止扫描（与 Excel 行为一致，杜绝继续扫满 4096 行）
-                            return ScanStep::Ambiguous;
-                        }
-                    } else {
-                        found = Some(t);
-                    }
-                }
-            }
-            ScanStep::Continue
-        };
-        let mut up = r;
-        let mut steps = 0usize;
-        while up > 0 && steps < 2048 {
-            up -= 1;
-            steps += 1;
-            match scan_cell(up) {
-                ScanStep::Continue => {}
-                ScanStep::BlankStop => break,
-                ScanStep::Ambiguous => return None,
-            }
-        }
-        let mut dn = r;
-        steps = 0;
-        while dn + 1 < 1_048_576 && steps < 2048 {
-            dn += 1;
-            steps += 1;
-            match scan_cell(dn) {
-                ScanStep::Continue => {}
-                ScanStep::BlankStop => break,
-                ScanStep::Ambiguous => return None,
-            }
-        }
-        let full = found?;
-        let prefix_chars = prefix.chars().count();
-        let suffix: String = full.chars().skip(prefix_chars).collect();
-        (!suffix.is_empty()).then_some((full.to_string(), suffix))
-    }
-
-    /// 记忆式键入（AutoComplete）：扫描同列连续文本区域，若存在唯一前缀匹配则返回 `(完整原文, 待虚显后缀)`。
-    fn autocomplete_column_match(&self, r: u32, c: u32, prefix: &str) -> Option<(String, String)> {
-        Self::autocomplete_column_match_in(
-            self.app.prefs.autocomplete,
-            self.wb.sheet(self.sheet_idx),
-            r,
-            c,
-            prefix,
-        )
-    }
-
     /// Alt+↓ / 点击箭头：打开序列下拉，并把高亮放在当前值上（Excel 的行为）。
     fn dv_open_for_selection(&mut self) {
         let (r, c) = self.sel;
@@ -7951,6 +7835,7 @@ impl SheetApp {
         let move_to_fx = self.app.show_formula_bar && !self.is_on_edit_origin();
         if let Some(ed) = self.editing.as_mut() {
             if move_to_fx && ed.spot == EditSpot::Grid {
+                ed.clear_prediction();
                 ed.spot = EditSpot::FormulaBar;
             }
             ed.focus_requested = true;
@@ -8047,8 +7932,7 @@ impl SheetApp {
             apply_formula_pick(ed, help, idx);
             ed.help_dismissed_at = None;
             ed.selection_override = None;
-            ed.autocomplete_full = None;
-            ed.autocomplete_suffix = None;
+            ed.clear_prediction();
             if ed.mode == EditMode::Point {
                 ed.mode = EditMode::Enter;
             }
@@ -8685,9 +8569,17 @@ impl SheetApp {
                                 && formula_help_at_with_recent(&ed.buf, ed.caret, self.recent_fns_slice())
                                     .is_some_and(|h| !h.suggestions.is_empty())
                         });
-                        if dismiss_suggestions {
+                        let dismiss_prediction = self.editing.as_ref().is_some_and(|ed| {
+                            ed.spot == EditSpot::Grid && !ed.prediction.items.is_empty()
+                                && cell_prediction::popup::live_rect(ctx).is_some()
+                        });
+                        if dismiss_prediction || dismiss_suggestions {
                             if let Some(ed) = self.editing.as_mut() {
-                                ed.dismiss_help();
+                                if dismiss_prediction {
+                                    ed.dismiss_prediction();
+                                } else {
+                                    ed.dismiss_help();
+                                }
                                 ed.focus_requested = true;
                             }
                             ctx.input_mut(|i| {
@@ -18486,6 +18378,7 @@ impl doc_io::DocIoHost for SheetApp {
     fn focus_editing_for_cross_book_ref(&mut self, move_to_fx: bool) {
         if let Some(ed) = self.editing.as_mut() {
             if move_to_fx && ed.spot == EditSpot::Grid {
+                ed.clear_prediction();
                 ed.spot = EditSpot::FormulaBar;
             }
             ed.focus_requested = true;

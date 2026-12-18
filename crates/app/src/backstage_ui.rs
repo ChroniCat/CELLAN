@@ -1334,7 +1334,7 @@ pub(crate) fn show_options_dialog(
                     if ui
                         .checkbox(
                             &mut opts.prefs.autocomplete,
-                            pick("输入时自动补全本列已有内容", "Enable AutoComplete for cell values"),
+                            pick("输入时显示本列已有内容的候选（预判输入）", "Suggest existing values from this column as I type"),
                         )
                         .changed()
                     {

@@ -121,6 +121,9 @@ pub(crate) fn clear_formula_help_pick_guard(ctx: &egui::Context) {
 /// Accepts rects recorded in the current pass OR immediately preceding pass so grid gesture
 /// handlers (which execute before `draw_cell_editor`) reliably block click/scroll fall-through.
 pub(crate) fn pointer_over_formula_help(ctx: &egui::Context, pos: Pos2) -> bool {
+    if crate::cell_prediction::popup::pointer_over(ctx, pos) {
+        return true;
+    }
     let cur = ctx.cumulative_pass_nr();
     if let Some(sess) = ctx.data(|d| d.get_temp::<Option<DragSession>>(drag_cache_id()).flatten()) {
         if sess.active

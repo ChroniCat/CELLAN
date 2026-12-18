@@ -3820,6 +3820,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                             .min(ed.buf.chars().count())
                                     })
                                     .unwrap_or(ed.caret);
+                                ed.clear_prediction();
                                 ed.spot = EditSpot::FormulaBar;
                                 ed.mode = EditMode::Edit;
                                 ed.ime_composing = false;
