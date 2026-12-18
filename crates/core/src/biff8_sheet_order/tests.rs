@@ -235,7 +235,7 @@ fn local_names_and_wps_tab_metadata_follow_the_bound_sheet() {
     emit(0xff6, &body);
     emit(0xa, &[]);
     drop(stream);
-    order.sync_paper(&mut cf).unwrap();
+    order.sync_paper(&mut cf, 0).unwrap();
     let mut bytes = Vec::new();
     cf.open_stream("/ETExtData")
         .unwrap()

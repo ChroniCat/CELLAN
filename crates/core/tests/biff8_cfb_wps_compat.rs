@@ -162,12 +162,9 @@ fn build_minimal_biff8_stream(extra_sheet_records: &[u8]) -> Vec<u8> {
 }
 
 fn count_wb_xfs_and_sheets(wb_stream: &[u8]) -> (usize, usize) {
-    let mut p = 0usize;
     let mut xfs = 0usize;
     let mut sheets = 0usize;
-    while p + 4 <= wb_stream.len() {
-        let tag = u16::from_le_bytes([wb_stream[p], wb_stream[p + 1]]);
-        let len = usize::from(u16::from_le_bytes([wb_stream[p + 2], wb_stream[p + 3]]));
+    for (_, tag, _) in biff_records(wb_stream) {
         if tag == 0x00E0 {
             xfs += 1;
         } else if tag == 0x0085 {
@@ -175,7 +172,6 @@ fn count_wb_xfs_and_sheets(wb_stream: &[u8]) -> (usize, usize) {
         } else if tag == 0x000A {
             break;
         }
-        p += 4 + len;
     }
     (xfs, sheets)
 }
@@ -414,6 +410,203 @@ fn wps_style_checksum_matches_all_repo_wps_fixtures_and_extends_xfs_cleanly() {
     // 4. Reject shrinking or mismatched old_xf_count
     assert!(cfb_api::extend_wps_etextdata_xfs(&orig, 1027, 1026).is_err());
     assert!(cfb_api::extend_wps_etextdata_xfs(&orig, 1026, 1030).is_err());
+}
+
+fn replace_stream(path: &Path, name: &str, bytes: &[u8]) {
+    let mut cf = cfb::open_rw(path).unwrap();
+    cf.create_stream(name).unwrap().write_all(bytes).unwrap();
+    cf.flush().unwrap();
+}
+
+fn sibling_streams(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut cf = cfb::open(path).unwrap();
+    let paths: Vec<_> = cf.walk()
+        .filter(|entry| entry.is_stream() && !entry.name().eq_ignore_ascii_case("Workbook"))
+        .map(|entry| entry.path().to_owned())
+        .collect();
+    paths.into_iter().map(|part| {
+        let mut bytes = Vec::new();
+        cf.open_stream(&part).unwrap().read_to_end(&mut bytes).unwrap();
+        (part, bytes)
+    }).collect()
+}
+
+fn biff_records(bytes: &[u8]) -> impl Iterator<Item = (usize, u16, &[u8])> {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        let header = bytes.get(pos..pos + 4)?;
+        let tag = u16::from_le_bytes([header[0], header[1]]);
+        let len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        let start = pos;
+        pos += 4 + len;
+        Some((start, tag, &bytes[start + 4..pos]))
+    })
+}
+
+fn global_xf_records(bytes: &[u8]) -> Vec<&[u8]> {
+    biff_records(bytes).take_while(|&(_, tag, _)| tag != 0x000A)
+        .filter_map(|(_, tag, body)| (tag == 0x00E0).then_some(body))
+        .collect()
+}
+
+#[test]
+fn wps_surplus_xfs_preserve_private_streams_across_cell_and_row_edits() {
+    use sheetcore::structural::{Structural, apply_structural_wb};
+    use sheetcore::style::CellStyle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("surplus.xls");
+    std::fs::copy(fixture("xls-m0/wps_invoice_ledger.xls"), &path).unwrap();
+    let source = sheetcore::cfb::read_workbook_stream_file(&path).unwrap();
+    let (xfs, sheets) = count_wb_xfs_and_sheets(&source);
+    let checksum = cfb_api::compute_wps_style_checksum(&source).unwrap();
+    let et = build_wps_etextdata_full(!checksum, xfs as u16 + 11, sheets as u16, false, 0, "");
+    replace_stream(&path, "/ETExtData", &et);
+    {
+        let mut cf = cfb::open_rw(&path).unwrap();
+        cf.create_storage_all("/MsoDataStore/CustomXmlParts_Item(1)").unwrap();
+        cf.create_stream("/MsoDataStore/CustomXmlParts_Item(1)/Item")
+            .unwrap().write_all(b"<allowEditUser/>").unwrap();
+        cf.create_stream("/MsoDataStore/CustomXmlParts_Item(1)/Properties")
+            .unwrap().write_all(b"<datastoreItem/>").unwrap();
+    }
+
+    let original_siblings = sibling_streams(&path);
+    cfb_api::check_relocatable_cfb_file(&path, None, None).unwrap();
+    let assert_preserved = || {
+        let saved = sheetcore::cfb::read_workbook_stream_file(&path).unwrap();
+        assert_eq!(count_wb_xfs_and_sheets(&saved), (xfs, sheets));
+        assert_eq!(global_xf_records(&saved), global_xf_records(&source));
+        assert_eq!(cfb_api::compute_wps_style_checksum(&saved).unwrap(), checksum);
+        assert_eq!(sibling_streams(&path), original_siblings);
+    };
+    let (mut wb, diag) = xlsx::load_diag(&path).unwrap();
+    assert!(xlsx::is_biff8_seamless_open(&wb, &diag), "{diag:?}");
+    let amount = Value::Number(123.5);
+    let memo = Value::Text("surplus XF: a longer text with 汉字".into());
+    wb.sheets[0].set(4, 4, Cell { value: amount.clone(), formula: None });
+    wb.sheets[0].set(45, 1, Cell { value: memo.clone(), formula: None });
+    xlsx::save_atomic_with_receipt(&path, &wb).unwrap().apply_to(&mut wb);
+    assert_preserved();
+    let (reopened, diag) = xlsx::load_diag(&path).unwrap();
+    assert!(xlsx::is_biff8_seamless_open(&reopened, &diag));
+    assert_eq!(reopened.sheets[0].value(4, 4), amount);
+    assert_eq!(reopened.sheets[0].value(45, 1), memo);
+
+    apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: 40, n: 1 });
+    xlsx::save_atomic(&path, &wb).unwrap();
+    assert_preserved();
+    let mut reopened = xlsx::load(&path).unwrap();
+    assert_eq!(reopened.sheets[0].value(4, 4), amount);
+    assert_eq!(reopened.sheets[0].value(46, 1), memo);
+
+    let saved = std::fs::read(&path).unwrap();
+    let style_id = reopened.styles.intern(CellStyle {
+        bold: true,
+        format: "0.0000000\" synthetic units\"".into(),
+        ..Default::default()
+    });
+    reopened.sheets[0].set_style(4, 4, style_id);
+    let refusal = xlsx::save_atomic(&path, &reopened).unwrap_err();
+    assert!(format!("{refusal:#}").contains("WPS"), "{refusal:#}");
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+    let mut rename_only = xlsx::load(&path).unwrap();
+    assert!(sheetcore::sheet_ops::rename_sheet(&mut rename_only, 0, "Renamed"));
+    let refusal = xlsx::save_atomic(&path, &rename_only).unwrap_err();
+    assert!(format!("{refusal:#}").contains("ETExtData"), "{refusal:#}");
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+}
+
+#[test]
+fn wps_surplus_xfs_do_not_admit_short_truncated_or_wrong_sheet_extensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invalid.xls");
+    std::fs::copy(fixture("xls-m0/wps_invoice_ledger.xls"), &path).unwrap();
+    let source = sheetcore::cfb::read_workbook_stream_file(&path).unwrap();
+    let (xfs, sheets) = count_wb_xfs_and_sheets(&source);
+    let extension = |styles, sheets| build_wps_etextdata_full(0, styles, sheets, false, 0, "");
+    // The BIFF8 style limit applies to real XFs. Opaque private slots may span CONTINUEs.
+    replace_stream(&path, "/ETExtData", &extension(4096, sheets as u16));
+    let (wb, diag) = xlsx::load_diag(&path).unwrap();
+    assert!(xlsx::is_biff8_seamless_open(&wb, &diag));
+
+    let mut truncated = extension(xfs as u16 + 11, sheets as u16);
+    truncated.pop();
+    for et in [
+        extension(xfs as u16 - 1, sheets as u16),
+        extension(xfs as u16 + 11, sheets as u16 + 1),
+        truncated,
+    ] {
+        replace_stream(&path, "/ETExtData", &et);
+        assert!(cfb_api::check_relocatable_cfb_file(&path, Some(xfs), Some(sheets)).is_err());
+        assert!(cfb_api::check_relocatable_cfb_file(&path, None, None).is_err());
+        let (wb, diag) = xlsx::load_diag(&path).unwrap();
+        assert!(!xlsx::is_biff8_seamless_open(&wb, &diag), "{diag:?}");
+    }
+}
+
+#[test]
+fn wps_surplus_xfs_require_matching_workbook_xfcrc_and_valid_style_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad-xfcrc.xls");
+    std::fs::copy(fixture("xls-m0/wps_invoice_ledger.xls"), &path).unwrap();
+    let source = sheetcore::cfb::read_workbook_stream_file(&path).unwrap();
+    let (xfs, sheets) = count_wb_xfs_and_sheets(&source);
+    let et = build_wps_etextdata_full(0, xfs as u16 + 11, sheets as u16, false, 0, "");
+    replace_stream(&path, "/ETExtData", &et);
+
+    let find_record = |tag: u16| {
+        biff_records(&source).find(|&(_, id, _)| id == tag)
+            .unwrap_or_else(|| panic!("fixture is missing BIFF record {tag:04X}")).0
+    };
+    let pos = find_record(0x087C);
+    // Changing the record type leaves every worksheet offset untouched but removes XFCRC.
+    // Changing either its stored count or its checksum invalidates the existing XFCRC.
+    for offset in [pos, pos + 4 + 14, pos + 4 + 16] {
+        let mut damaged = source.clone();
+        if offset == pos {
+            damaged[pos..pos + 2].copy_from_slice(&0x0863u16.to_le_bytes()); // BOOKEXT
+        } else {
+            damaged[offset] ^= 1;
+        }
+        replace_stream(&path, "/Workbook", &damaged);
+        let (wb, diag) = xlsx::load_diag(&path).unwrap();
+        assert!(!xlsx::is_biff8_seamless_open(&wb, &diag), "{diag:?}");
+    }
+
+    // None of these references are covered by XFCRC. Each points inside the
+    // private extension, one past the end of the main XF table.
+    for (tag, field) in [
+        (0x00FD, 4),  // LABELSST
+        (0x00BE, 4),  // first styled blank in MULBLANK
+        (0x0208, 14), // ROW
+        (0x007D, 6),  // COLINFO
+        (0x087D, 14), // XFExt
+    ] {
+        let body = find_record(tag) + 4;
+        let mut invalid = source.clone();
+        if tag == 0x0208 {
+            invalid[body + 12] |= 0x80; // fGhostDirty makes ixfe a live row style
+        }
+        invalid[body + field..body + field + 2].copy_from_slice(&(xfs as u16).to_le_bytes());
+        replace_stream(&path, "/Workbook", &invalid);
+        let (wb, diag) = xlsx::load_diag(&path).unwrap();
+        assert!(!xlsx::is_biff8_seamless_open(&wb, &diag), "tag {tag:04X}: {diag:?}");
+    }
+
+    // Unknown records or a nonzero trailer still prevent length-changing relocation.
+    // Keep the style tables, XFCRC, cell references and known record positions intact.
+    let mut unknown = source.clone();
+    let header = find_record(0x0014); // worksheet HEADER
+    unknown[header..header + 2].copy_from_slice(&0x7FB7u16.to_le_bytes());
+    let mut trailer = source;
+    trailer.push(1);
+    for (case, damaged) in [("unknown record", unknown), ("nonzero trailer", trailer)] {
+        replace_stream(&path, "/Workbook", &damaged);
+        let (wb, diag) = xlsx::load_diag(&path).unwrap();
+        assert!(!xlsx::is_biff8_seamless_open(&wb, &diag), "{case}: {diag:?}");
+    }
 }
 
 #[test]

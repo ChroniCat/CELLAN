@@ -367,12 +367,7 @@ pub(super) fn stage(
 ) -> Result<([u8; 32], u64)> {
     layout.ensure_relocatable()?;
     let old_xfs = layout.xf_locked.len();
-    check_relocatable_cfb_source(
-        staged,
-        raw.as_deref(),
-        Some(old_xfs),
-        Some(layout.substreams.len()),
-    )?;
+    check_relocatable_cfb_source(staged, raw.as_deref(), &data, &layout)?;
     let mut cf = cfb::CompoundFile::open(Cursor::new(match raw {
         Some(b) => b,
         None => std::fs::read(staged)?,
@@ -530,7 +525,7 @@ pub(super) fn stage(
     );
     replace_workbook_stream_in_cf(&mut cf, part, &data)?;
     sync_wps_etextdata_xfs_in_cf(&mut cf, &data, old_xfs, final_layout.xf_locked.len())?;
-    order.sync_paper(&mut cf)?;
+    order.sync_paper(&mut cf, final_layout.xf_locked.len())?;
     cf.flush()?;
     let bytes = cf.into_inner().into_inner();
     let mut verify = cfb::CompoundFile::open(Cursor::new(&bytes))?;
@@ -538,6 +533,7 @@ pub(super) fn stage(
         &mut verify,
         Some(final_layout.xf_locked.len()),
         Some(wb.sheets.len()),
+        Some(&data),
     )?;
     ensure!(
         Catalog::read(&mut verify, &data)? == expected,

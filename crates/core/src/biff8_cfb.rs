@@ -22,7 +22,7 @@
 //!   format string), and each `XF (0x00E0)` (20-byte body).
 
 use anyhow::{Context, Result, bail, ensure};
-use std::io::{Read, Seek};
+use std::io::{BufReader, Read, Seek};
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) const BOF: u16 = 0x0809;
@@ -547,15 +547,134 @@ pub(crate) fn extend_wps_etextdata_xfs_with_checksum(
     Ok(out)
 }
 
+/// Used only when preflight did not supply the real counts. An exact match needs no
+/// whole Workbook allocation or worksheet scan, including through the file-only API.
+fn read_workbook_counts(mut reader: impl Read) -> Result<(usize, usize)> {
+    let mut header = [0u8; 4];
+    let mut buffer = [0u8; MAX_BIFF_BODY];
+    let (mut xfs, mut sheets) = (0, 0);
+    let mut first = true;
+    loop {
+        reader.read_exact(&mut header)?;
+        let tag = word(&header, 0)?;
+        let size = usize::from(word(&header, 2)?);
+        let body = buffer.get_mut(..size).context("Workbook 记录长度超限")?;
+        reader.read_exact(body)?;
+        if first {
+            ensure!(
+                tag == BOF && size == 16 && word(body, 0)? == 0x0600 && word(body, 2)? == 5,
+                "Workbook 缺少 BIFF8 全局子流"
+            );
+            first = false;
+        } else {
+            match tag {
+                BOF => bail!("Workbook 全局子流缺少 EOF"),
+                EOF => {
+                    ensure!(size == 0, "Workbook 全局 EOF 损坏");
+                    return Ok((xfs, sheets));
+                }
+                XF => xfs += 1,
+                0x0085 => sheets += 1, // BoundSheet8
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Keep surplus private slots opaque only when the main Workbook itself can be
+/// relocated and every supported style reference resolves within its current XF table.
+fn check_surplus_xf_coverage(data: &[u8], xf_count: usize, sheet_count: usize) -> Result<()> {
+    use crate::xlsx::biff8_reloc::{WorkbookLayout, XFCRC, compute_globals_xfcrc};
+
+    let layout = WorkbookLayout::parse(data)?;
+    layout.ensure_relocatable()?;
+    ensure!(
+        layout.xf_locked.len() == xf_count && layout.substreams.len() == sheet_count,
+        "Workbook 样式或工作表数量与预检不一致"
+    );
+    ensure!(
+        layout.substreams.iter().all(|s| s.dt == 0),
+        "无法核验非普通工作表的样式引用"
+    );
+
+    let expected_crc = compute_globals_xfcrc(data)?;
+    let check_index = |index: u16| {
+        ensure!(
+            usize::from(index) < xf_count,
+            "样式索引 {index} 超出主 XF 表"
+        );
+        Ok(())
+    };
+    let mut saw_crc = false;
+    let mut pos = 0;
+    while pos < layout.trailing_start {
+        let globals = pos < layout.globals_end;
+        let (tag, body) = next_record(data, &mut pos)?;
+        ensure!(body.len() <= MAX_BIFF_BODY, "Workbook 记录长度超限");
+        match tag {
+            XF if globals => {
+                ensure!(body.len() == 20, "Workbook XF 记录长度异常");
+                let flags = word(body, 4)?;
+                if flags & 0x0004 == 0 || flags >> 4 != 0x0FFF {
+                    check_index(flags >> 4)?;
+                }
+            }
+            XFCRC if globals => {
+                ensure!(
+                    !saw_crc && body.len() == 20 && word(body, 0)? == XFCRC,
+                    "Workbook XFCRC 记录损坏或重复"
+                );
+                let stored_crc = (
+                    word(body, 14)?,
+                    u32::from_le_bytes(body[16..20].try_into()?),
+                );
+                ensure!(
+                    stored_crc == expected_crc,
+                    "Workbook XFCRC 与主样式表不匹配"
+                );
+                saw_crc = true;
+            }
+            0x0293 if globals => check_index(word(body, 0)? & 0x0FFF)?, // STYLE
+            0x087D if globals => check_index(word(body, 14)?)?,         // XFExt
+            // BLANK, NUMBER, LABEL, BOOLERR, FORMULA, RSTRING, LABELSST, RK.
+            0x0201 | 0x0203 | 0x0204 | 0x0205 | 0x0006 | 0x00D6 | 0x00FD | 0x027E if !globals => {
+                check_index(word(body, 4)?)?
+            }
+            0x00BE | 0x00BD if !globals => {
+                // MULBLANK or MULRK
+                let stride = if tag == 0x00BE { 2 } else { 6 };
+                ensure!(body.len() >= 6 + stride, "多单元格记录被截断");
+                let first = usize::from(word(body, 2)?);
+                let last = usize::from(word(body, body.len() - 2)?);
+                ensure!(
+                    first <= last && last < 256 && body.len() == 6 + (last - first + 1) * stride,
+                    "多单元格记录的样式索引与列范围不一致"
+                );
+                for entry in body[4..body.len() - 2].chunks_exact(stride) {
+                    check_index(word(entry, 0)?)?;
+                }
+            }
+            0x0208 if !globals && word(body, 12)? & 0x0080 != 0 => {
+                check_index(word(body, 14)? & 0x0FFF)?
+            }
+            0x007D if !globals => check_index(word(body, 6)?)?, // COLINFO
+            _ => {}
+        }
+    }
+    ensure!(saw_crc, "Workbook 缺少 XFCRC，无法保留多余的 WPS 扩展槽");
+    Ok(())
+}
+
 /// Verify that a CFB container has no digital signatures, no encryption/DRM streams,
 /// and only known-safe sibling streams/storages so `/Workbook` stream relocation is safe.
 ///
 /// - When `/Revision Log` exists, strictly validates it via [`validate_empty_revision_log`].
-/// - When `/ETExtData` exists, strictly validates it via [`validate_wps_etextdata`].
+/// - When `/ETExtData` exists, verifies its framing, sheet references and XF coverage.
 pub(crate) fn check_relocatable_cfb<F: Read + Seek>(
     cf: &mut cfb::CompoundFile<F>,
     expected_xf_count: Option<usize>,
     expected_sheet_count: Option<usize>,
+    workbook_stream: Option<&[u8]>,
 ) -> Result<()> {
     ensure!(
         !cf.exists("/_signatures") && !cf.exists("/_xmlsignatures"),
@@ -606,12 +725,53 @@ pub(crate) fn check_relocatable_cfb<F: Read + Seek>(
     }
 
     if let Some(et_path) = et_ext_path {
-        let raw = read_bounded_stream(
-            cf.open_stream(&et_path)?,
-            MAX_ETEXTDATA_BYTES,
-            "WPS 扩展流",
-        )?;
-        validate_wps_etextdata(&raw, expected_xf_count, expected_sheet_count)?;
+        let raw =
+            read_bounded_stream(cf.open_stream(&et_path)?, MAX_ETEXTDATA_BYTES, "WPS 扩展流")?;
+        let info = validate_wps_etextdata(&raw, None, expected_sheet_count)?;
+        if expected_xf_count == Some(info.xf_count) && expected_sheet_count.is_some() {
+            return Ok(());
+        }
+        let part = if cf.is_stream("/Workbook") {
+            "/Workbook"
+        } else {
+            "/Book"
+        };
+        let (xfs, sheets) = match (expected_xf_count, expected_sheet_count) {
+            (Some(xfs), Some(sheets)) => (xfs, sheets),
+            _ => {
+                let counts = if let Some(bytes) = workbook_stream {
+                    read_workbook_counts(bytes)?
+                } else {
+                    read_workbook_counts(BufReader::new(cf.open_stream(part)?))?
+                };
+                ensure!(
+                    expected_xf_count.is_none_or(|n| n == counts.0)
+                        && expected_sheet_count.is_none_or(|n| n == counts.1),
+                    "Workbook 样式或工作表数量与预检不一致"
+                );
+                counts
+            }
+        };
+        if expected_sheet_count.is_none() {
+            validate_wps_etextdata(&raw, None, Some(sheets))?;
+        }
+        if info.xf_count != xfs {
+            use crate::xlsx::biff8_reloc::MAX_BIFF8_XFS;
+            ensure!(
+                (16..=MAX_BIFF8_XFS).contains(&xfs) && info.xf_count > xfs,
+                "ETExtData 样式槽数 ({}) 与工作簿 ({xfs}) 不兼容",
+                info.xf_count
+            );
+            if let Some(bytes) = workbook_stream {
+                check_surplus_xf_coverage(bytes, xfs, sheets)?;
+            } else {
+                // Open and save already hold the stream. Bound the exceptional second copy
+                // for standalone CFB inspection when only a file handle is available.
+                let bytes =
+                    read_bounded_stream(cf.open_stream(part)?, 64 * 1024 * 1024, "Workbook")?;
+                check_surplus_xf_coverage(&bytes, xfs, sheets)?;
+            }
+        }
     }
 
     Ok(())

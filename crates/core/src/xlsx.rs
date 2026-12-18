@@ -1034,7 +1034,7 @@ fn load_document_contents(
                         sheet.biff8_origin = Some((digest, ordinal));
                     }
                     diag.biff8_relocatable = cfb::open(path).ok().is_some_and(|mut cf| {
-                        crate::biff8_cfb::check_relocatable_cfb(&mut cf, None, None).is_ok()
+                        crate::biff8_cfb::check_relocatable_cfb(&mut cf, None, None, None).is_ok()
                     });
                     diag.push(None, "Workbook", "BIFF8 原包写回",
                         "已保留原文件。普通工作表中可原位修改数值、布尔值、错误值、任意长度文本、清空单元格，并支持未保护工作表的整行增删；其他复杂编辑请另存副本。".into(), false);

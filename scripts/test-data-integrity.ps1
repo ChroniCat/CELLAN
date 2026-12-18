@@ -578,6 +578,9 @@ try {
         "revision_log_validator_accepts_empty_headers_and_rejects_active_changes",
         "wps_etextdata_validates_wps12_tail_and_rejects_malformed_records",
         "wps_style_checksum_matches_all_repo_wps_fixtures_and_extends_xfs_cleanly",
+        "wps_surplus_xfs_preserve_private_streams_across_cell_and_row_edits",
+        "wps_surplus_xfs_do_not_admit_short_truncated_or_wrong_sheet_extensions",
+        "wps_surplus_xfs_require_matching_workbook_xfcrc_and_valid_style_references",
         "xls_read_classifies_modeled_notes_and_autofilter_objs_vs_unmodeled_shapes",
         "cfb_relocatability_and_seamless_open_gate_for_revision_log_wps12_and_opaque_streams")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "biff8_cf12_structural") @(
