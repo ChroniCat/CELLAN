@@ -1289,6 +1289,27 @@ impl LockTable {
             .map(|((_, r, c), h)| ((*r, *c), h))
     }
 
+    /// 检查列带批量删除（或其撤销）是否会删除或平移其他站点正持有的活跃编辑租约
+    pub fn conflicts_band_rows(
+        &self,
+        sheet: usize,
+        bands: &[crate::band_delete::BandRowIntervals],
+        site: u32,
+        now_ms: u64,
+    ) -> Option<((u32, u32), &Holder)> {
+        self.map
+            .iter()
+            .find(|((sh, r, c), h)| {
+                *sh == sheet
+                    && h.site != site
+                    && now_ms.saturating_sub(h.at_ms) < self.ttl_ms
+                    && bands
+                        .iter()
+                        .any(|b| (b.cols.0..=b.cols.1).contains(c) && *r >= b.first_row())
+            })
+            .map(|((_, r, c), h)| ((*r, *c), h))
+    }
+
     /// 批量删除不连续行区间后单遍同步平移租约表坐标；被删行上的租约一并移除
     pub fn shift_delete_row_intervals(&mut self, sheet: usize, intervals: &[(u32, u32)]) {
         if self.map.is_empty() {
@@ -1774,15 +1795,17 @@ pub const fn remap_sheet_index_reorder(sheet: usize, from: usize, to: usize) -> 
 /// - Gen 5：全员画布对象协同事务代际（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
 /// - Gen 6：全员工作表筛选、平权元数据及可撤销结构事务（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
 /// - Gen 7：整笔协作事务同步显式动态数组声明（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
-/// - Gen 8（`N - 1`）：v3 LZ4 线缆压缩、二进制覆盖分片/样式调色板/批量合并快照、紧凑 UTF-16 代理对编码；
-/// - Gen 9（`N`）：独立低优先级二进制分片媒体通道（内容寻址 SHA-256 按需拉取 + 后台回填，取代快照内联 Base64 图片）。
+/// - Gen 8：v3 LZ4 线缆压缩、二进制覆盖分片/样式调色板/批量合并快照、紧凑 UTF-16 代理对编码（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
+/// - Gen 9（`N - 1`）：独立低优先级二进制分片媒体通道（内容寻址 SHA-256 按需拉取 + 后台回填，取代快照内联 Base64 图片）。
 ///   整行、整列的样式编码由每次连接的 `Hello` 和 `Welcome` 单独协商。
 ///   客户端声明最高 `style_wire_version`，宿主回复双方支持的最高版本。
-///   Gen 8 或缺少该字段的 Gen 9 使用逐项分片。双方都支持 v1 时才发送区间和调色板。
-pub const PROTOCOL_GEN_CURRENT: u16 = 9;
+///   缺少该字段的 Gen 9 使用逐项分片。双方都支持 v1 时才发送区间和调色板。
+/// - Gen 10（`N`）：多段单元格删除并上移（`RoomTxPatch::DeleteBandRows`）。旧端解不出该事务，
+///   房间内还有 Gen 9 成员时整笔拒绝，不会退化成逐段位移或整行删除。
+pub const PROTOCOL_GEN_CURRENT: u16 = 10;
 
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
-pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 8;
+pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 9;
 
 /// 引入全员工作表协同事务（`RoomTxPatch::SheetTab`）的协议代际。
 pub const PROTOCOL_GEN_SHEET_TAB_TX: u16 = 4;
@@ -1804,6 +1827,9 @@ pub const PROTOCOL_GEN_COMPACT_PERF_V8: u16 = 8;
 
 /// 引入独立低优先级二进制分片媒体通道（`Msg::MediaGet`/`MediaChunk`/`MediaError`/`MediaCancel`、`0x0F..=0x12`）与轻量级图片/单元格图片摘要清单的协议代际。
 pub const PROTOCOL_GEN_MEDIA_CHANNEL: u16 = 9;
+
+/// 引入多段单元格删除协作事务（`RoomTxPatch::DeleteBandRows`）的协议代际。
+pub const PROTOCOL_GEN_BAND_DELETE: u16 = 10;
 
 /// 首次支持可选样式编码协商的协议代际。早期 Gen 9 只支持逐项编码。
 pub const PROTOCOL_GEN_STYLE_WIRE: u16 = 9;
@@ -2365,6 +2391,11 @@ impl ProtocolCapabilities {
     #[inline]
     pub const fn supports_dynamic_array_tx(&self) -> bool {
         self.protocol_gen >= PROTOCOL_GEN_DYNAMIC_ARRAY_TX
+    }
+
+    #[inline]
+    pub const fn supports_band_delete_tx(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_BAND_DELETE
     }
 
     #[inline]
@@ -5734,12 +5765,39 @@ impl RowDeleteIntervals {
 /// Sorted, strictly increasing pre-insert row insertion runs `[(at_0, n_0), ...]`,
 /// equivalent to applying `InsertRows { at: at_i, n: n_i }` in descending `at` order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct InsertRowRuns {
+pub(crate) struct InsertRowRuns {
     runs: Vec<(u32, u32)>,
     prefix_inserted: Vec<u32>,
+    /// Only these columns move (`None` = whole rows), mirroring `structural::RowDeleteMap::band`.
+    band: Option<(u32, u32)>,
 }
 
 impl InsertRowRuns {
+    /// Blank runs that put every row deleted by `del` back where it was, inside `band` only.
+    pub(crate) fn undoing(
+        del: &crate::structural::RowDeleteMap,
+        band: (u32, u32),
+    ) -> Option<Self> {
+        let runs: Vec<(u32, u32)> = del
+            .intervals
+            .iter()
+            .zip(&del.prefix_deleted)
+            .map(|(&(lo, hi), &removed)| (lo - removed, hi - lo + 1))
+            .collect();
+        Self::from_sorted_runs(&runs).map(|ins| Self { band: Some(band), ..ins })
+    }
+
+    /// Move the closed row span `[lo, hi]`, splitting it where blank rows are inserted inside.
+    pub(crate) fn push_moved_spans(&self, mut lo: u32, hi: u32, out: &mut Vec<(u32, u32)>) {
+        let mut next = self.runs.partition_point(|&(at, _)| at <= lo);
+        while lo <= hi {
+            let end = self.runs.get(next).map_or(hi, |&(at, _)| hi.min(at - 1));
+            out.extend(self.map_range(lo, end));
+            lo = end + 1;
+            next += 1;
+        }
+    }
+
     fn from_sorted_runs(raw: &[(u32, u32)]) -> Option<Self> {
         let mut runs: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
         for &(at, n) in raw {
@@ -5767,16 +5825,17 @@ impl InsertRowRuns {
         Some(Self {
             runs,
             prefix_inserted,
+            band: None,
         })
     }
 
     #[inline]
-    fn min_at(&self) -> u32 {
+    pub(crate) fn min_at(&self) -> u32 {
         self.runs[0].0
     }
 
     #[inline]
-    fn fwd_row(&self, r: u32) -> Option<u32> {
+    pub(crate) fn fwd_row(&self, r: u32) -> Option<u32> {
         if r >= MAX_ROWS {
             return None;
         }
@@ -5786,7 +5845,7 @@ impl InsertRowRuns {
     }
 
     #[inline]
-    fn inv_row(&self, new_r: u32) -> Option<u32> {
+    pub(crate) fn inv_row(&self, new_r: u32) -> Option<u32> {
         if new_r >= MAX_ROWS {
             return None;
         }
@@ -5850,25 +5909,13 @@ impl InsertRowRuns {
     }
 
     #[inline]
-    fn map_range(&self, a: u32, b: u32) -> Option<(u32, u32)> {
+    pub(crate) fn map_range(&self, a: u32, b: u32) -> Option<(u32, u32)> {
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
         Some((self.fwd_row(lo)?, self.fwd_row(hi)?))
     }
 
-    fn rewrite_formula_for_source(
-        &self,
-        formula: &str,
-        own_sheet: &str,
-        target_sheet: &str,
-        biff8: bool,
-    ) -> Option<String> {
-        if !crate::transform::formula_may_be_affected_from(
-            formula,
-            crate::refs::Axis::Row,
-            self.min_at(),
-        ) {
-            return None;
-        }
+    /// Coalesce runs that no row token in `formula` separates into ascending `(at, n)` steps.
+    pub(crate) fn coalesced_steps_for(&self, formula: &str) -> Vec<(u32, u32)> {
         let mentioned = extract_mentioned_rows(formula);
         let end_idx = mentioned
             .last()
@@ -5887,7 +5934,28 @@ impl InsertRowRuns {
                 cur_idx = up_to_r;
             }
         }
+        steps
+    }
+
+    pub(crate) fn rewrite_formula_for_source(
+        &self,
+        formula: &str,
+        own_sheet: &str,
+        target_sheet: &str,
+        biff8: bool,
+    ) -> Option<String> {
+        if !crate::transform::formula_may_be_affected_from(
+            formula,
+            crate::refs::Axis::Row,
+            self.min_at(),
+        ) {
+            return None;
+        }
+        let mut steps = self.coalesced_steps_for(formula);
         if steps.is_empty() {
+            if self.band.is_some() {
+                return None;
+            }
             // Non-canonical spelling below `min_at` (e.g., `=sum(a1:a2)`, `=A001`, `=SUM(A3:A1)`,
             // `=sum(a:a)`) passed `formula_may_be_affected_from`; run one no-move pass at `min_at`
             // so compacted `InsertRows` canonicalizes identically to sequential `shift_structural`.
@@ -5899,6 +5967,7 @@ impl InsertRowRuns {
             at: self.min_at(),
             n: 1,
             delete: false,
+            col_filter: self.band,
             own_sheet: own_sheet.to_string(),
             target_sheet: target_sheet.to_string(),
             ..Default::default()
@@ -5946,6 +6015,8 @@ enum BatchSheetOp {
     Structural(crate::structural::Structural),
     DeleteRowIntervals(RowDeleteIntervals),
     InsertRowRuns(InsertRowRuns),
+    /// Rows deleted (or put back) inside one column band. Whole-row maps treat it as identity.
+    Band(Arc<crate::band_delete::BandMap>),
 }
 
 impl BatchSheetOp {
@@ -5961,6 +6032,7 @@ impl BatchSheetOp {
             }
             Self::DeleteRowIntervals(d) => d.intervals.is_empty(),
             Self::InsertRowRuns(ins) => ins.runs.is_empty(),
+            Self::Band(_) => false,
         }
     }
 
@@ -5972,6 +6044,7 @@ impl BatchSheetOp {
             Self::Structural(S::InsertRows { .. } | S::DeleteRows { .. })
                 | Self::DeleteRowIntervals(_)
                 | Self::InsertRowRuns(_)
+                | Self::Band(_)
         )
     }
 
@@ -5996,6 +6069,7 @@ impl BatchSheetOp {
             ) => *at,
             Self::DeleteRowIntervals(d) => d.min_at(),
             Self::InsertRowRuns(ins) => ins.min_at(),
+            Self::Band(map) => map.min_row(),
         }
     }
 
@@ -6023,7 +6097,7 @@ impl BatchSheetOp {
             }
             Self::DeleteRowIntervals(d) => d.fwd_row(r),
             Self::InsertRowRuns(ins) => ins.fwd_row(r),
-            Self::Structural(S::InsertCols { .. } | S::DeleteCols { .. }) => Some(r),
+            Self::Structural(S::InsertCols { .. } | S::DeleteCols { .. }) | Self::Band(_) => Some(r),
         }
     }
 
@@ -6055,7 +6129,9 @@ impl BatchSheetOp {
 
     #[inline]
     fn fwd_coord(&self, r: u32, c: u32) -> Option<(u32, u32)> {
-        if self.affects_rows() {
+        if let Self::Band(map) = self {
+            map.map_coord(r, c)
+        } else if self.affects_rows() {
             self.fwd_row(r).map(|nr| (nr, c))
         } else {
             self.fwd_col(c).map(|nc| (r, nc))
@@ -6110,6 +6186,7 @@ impl BatchSheetOp {
             }
             Self::DeleteRowIntervals(d) => d.inv_row(r).map(|old_r| (old_r, c)),
             Self::InsertRowRuns(ins) => ins.inv_row(r).map(|old_r| (old_r, c)),
+            Self::Band(map) => map.inv_coord(r, c),
         }
     }
 
@@ -6185,6 +6262,8 @@ impl BatchSheetOp {
                 let (pre_r1, pre_r2) = ins.inv_row_range(r1, r2)?;
                 Some((pre_r1, c1, pre_r2, c2))
             }
+            // Columns inside and outside the band move differently, so cover both.
+            Self::Band(_) => Some((0, c1, MAX_ROWS - 1, c2)),
         }
     }
 
@@ -6203,6 +6282,7 @@ impl BatchSheetOp {
                 let (nr1, nr2) = ins.map_range(r1, r2)?;
                 (nr2 > nr1 || c2 > c1).then_some((nr1, c1, nr2, c2))
             }
+            Self::Band(map) => map.map_merge(rect),
         }
     }
 
@@ -6240,6 +6320,7 @@ impl BatchSheetOp {
             Self::InsertRowRuns(ins) => {
                 ins.rewrite_formula_for_source(formula, own_sheet, target_sheet, biff8)
             }
+            Self::Band(map) => map.rewrite_formula(formula, own_sheet, target_sheet, biff8),
         }
     }
 }
@@ -6365,6 +6446,17 @@ impl StructuralBatch {
                 ops: vec![BatchSheetOp::DeleteRowIntervals(del)],
             },
             None => Self { ops: Vec::new() },
+        }
+    }
+
+    /// Multi-block cell deletion with the cells below moving up (`forward`), or its inverse.
+    pub fn from_band_rows(bands: &[crate::band_delete::BandRowIntervals], forward: bool) -> Self {
+        Self {
+            ops: bands
+                .iter()
+                .filter_map(|band| crate::band_delete::BandMap::new(band, forward))
+                .map(|map| BatchSheetOp::Band(Arc::new(map)))
+                .collect(),
         }
     }
 
@@ -6570,6 +6662,8 @@ impl StructuralBatch {
                     spans = next;
                 }
                 BatchSheetOp::DeleteRowIntervals(_) | BatchSheetOp::InsertRowRuns(_) => {}
+                // Row and column formats belong to whole rows, so a band never moves them.
+                BatchSheetOp::Band(_) => continue,
             }
             // Coalesce adjacent equal spans after each op.
             let mut merged: Vec<(u32, u32, T)> = Vec::with_capacity(spans.len());
@@ -6967,7 +7061,8 @@ impl BaselineBook {
                             BatchSheetOp::InsertRowRuns(ins) => {
                                 sh.row_styles.remap_insertions(|r| ins.fwd_row(r));
                             }
-                            BatchSheetOp::Structural(S::InsertCols { .. } | S::DeleteCols { .. }) => {}
+                            BatchSheetOp::Structural(S::InsertCols { .. } | S::DeleteCols { .. })
+                            | BatchSheetOp::Band(_) => {}
                         }
                     }
                 }
@@ -7399,12 +7494,29 @@ impl BaselineBook {
             return;
         }
         for op in &batch.ops {
+            if let BatchSheetOp::Band(map) = op {
+                self.move_band(target_sheet, map);
+                continue;
+            }
             self.pending_structural.push(PendingBaselineOp {
                 sheet: target_sheet,
                 op: op.clone(),
             });
         }
         self.maybe_compact_or_materialize();
+    }
+
+    /// Band moves depend on both axes and do not commute with the fused row and column passes,
+    /// so flush the queue and move the band right away.
+    fn move_band(&mut self, target_sheet: usize, map: &crate::band_delete::BandMap) {
+        self.materialize();
+        let biff8 = self.biff8;
+        let target_name = self.sheets[target_sheet].name.clone();
+        self.sheets[target_sheet].remap_col_band_rows_no_journal(map);
+        for (si, sh) in self.sheets.iter_mut().enumerate() {
+            let foreign = (si != target_sheet).then_some(target_name.as_str());
+            map.rewrite_cell_formulas(sh, foreign, &target_name, biff8);
+        }
     }
 
     /// Bulk-restore cells and palette-indexed explicit styles onto this `BaselineBook`.
@@ -8369,6 +8481,50 @@ impl CellOps {
         }
     }
 
+    /// 单遍平移覆盖单元格、公式索引与基准工作簿，再改写覆盖单元格里的公式。
+    fn shift_structural_batch(
+        &mut self,
+        names: &[String],
+        sheet: usize,
+        batch: &StructuralBatch,
+        biff8: bool,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        let first = (sheet, if batch.has_col_ops() { 0 } else { batch.min_row_at().unwrap_or(0) }, 0);
+        let moved: Vec<_> = self
+            .overlay
+            .extract_if(first..=(sheet, u32::MAX, u32::MAX), |_, _| true)
+            .filter_map(|((_, r, c), mut op)| {
+                let (row, col) = batch.map_coord(r, c)?;
+                if (row, col) != (r, c) {
+                    let cell = Arc::make_mut(&mut op);
+                    (cell.row, cell.col) = (row, col);
+                }
+                Some(((sheet, row, col), op))
+            })
+            .collect();
+        self.overlay.extend(moved);
+        batch.shift_coord_set(&mut self.formula_keys, sheet);
+        if let Some(base) = &mut self.baseline {
+            batch.shift_coord_set(&mut self.removed_baseline, sheet);
+            base.shift_structural_batch(sheet, batch);
+        }
+        let Some(target_name) = names.get(sheet) else {
+            return;
+        };
+        for key in &self.formula_keys {
+            if let Some(cell) = self.overlay.get_mut(key)
+                && let Some(own_name) = names.get(cell.sheet)
+                && let Some(formula) = cell.formula.as_deref()
+                && let Some(next) = batch.rewrite_formula(formula, own_name, target_name, biff8)
+            {
+                Arc::make_mut(cell).formula = Some(Arc::from(next));
+            }
+        }
+    }
+
     pub fn insert_sheets(&mut self, at: usize, count: usize) {
         if count == 0 {
             return;
@@ -9089,6 +9245,17 @@ impl Peer {
             .rewrite_formulas_delete_row_intervals(names, sheet, intervals, biff8);
     }
 
+    /// 按 `batch` 单遍平移副本坐标并改写全工作簿公式引用。
+    pub fn shift_structural_batch_for_source(
+        &mut self,
+        names: &[String],
+        sheet: usize,
+        batch: &StructuralBatch,
+        biff8: bool,
+    ) {
+        self.cells.shift_structural_batch(names, sheet, batch, biff8);
+    }
+
     /// 工作表插入后同步平移副本状态中的所有表索引
     pub fn insert_sheets(&mut self, at: usize, count: usize) {
         self.cells.insert_sheets(at, count);
@@ -9789,14 +9956,15 @@ mod tests {
     #[test]
     fn protocol_generation_negotiation_matrix_and_copy() {
         // Window invariant: current generation N supports N and N - 1.
-        assert_eq!(PROTOCOL_GEN_CURRENT, 9);
-        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 8);
+        assert_eq!(PROTOCOL_GEN_CURRENT, 10);
+        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 9);
         assert_eq!(PROTOCOL_GEN_CANVAS_OBJECT_TX, 5);
         assert_eq!(PROTOCOL_GEN_SHEET_FILTER_SYNC, 6);
         assert_eq!(PROTOCOL_GEN_PEER_EQ_META, 6);
         assert_eq!(PROTOCOL_GEN_DYNAMIC_ARRAY_TX, 7);
         assert_eq!(PROTOCOL_GEN_COMPACT_PERF_V8, 8);
         assert_eq!(PROTOCOL_GEN_MEDIA_CHANNEL, 9);
+        assert_eq!(PROTOCOL_GEN_BAND_DELETE, 10);
         assert_eq!(PROTOCOL_GEN_CURRENT - PROTOCOL_GEN_MIN_SUPPORTED, 1);
 
         // N <-> N: Compatible, no denial, no upgrade notice.
@@ -9814,8 +9982,8 @@ mod tests {
         assert!(same.upgrade_notice(ProtocolRole::Host, Some("张三")).is_none());
         assert!(same.upgrade_notice(ProtocolRole::Guest, None).is_none());
 
-        // N <-> N - 1 (Gen 8): UpgradeRecommended, allowed with clear Chinese guidance.
-        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 7);
+        // N <-> N - 1 (Gen 9): UpgradeRecommended, allowed with clear Chinese guidance.
+        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 8);
         assert_eq!(
             prev,
             ProtocolNegotiation::UpgradeRecommended {
@@ -9827,9 +9995,9 @@ mod tests {
         assert!(prev.is_upgrade_recommended() && prev.is_allowed() && !prev.is_rejected());
         assert!(prev.denial_message(ProtocolRole::Host).is_none());
         let host_notice = prev.upgrade_notice(ProtocolRole::Host, Some("李四")).unwrap();
-        assert!(host_notice.contains("李四") && host_notice.contains("第 8 代") && host_notice.contains("升级"));
+        assert!(host_notice.contains("李四") && host_notice.contains("第 9 代") && host_notice.contains("升级"));
         let guest_notice = prev.upgrade_notice(ProtocolRole::Guest, None).unwrap();
-        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 8 代") && guest_notice.contains("升级"));
+        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 9 代") && guest_notice.contains("升级"));
 
         // N <-> N + 1 (future peer that still accepts N): UpgradeRecommended.
         let next = negotiate_with_current(PROTOCOL_GEN_CURRENT + 1, PROTOCOL_GEN_CURRENT);
@@ -9837,7 +10005,11 @@ mod tests {
         let guest_upgrade_self = next.upgrade_notice(ProtocolRole::Guest, None).unwrap();
         assert!(guest_upgrade_self.contains("新版协作协议") && guest_upgrade_self.contains("升级本机"));
 
-        // N <-> Gen 7 / Gen 6 / Gen 5 / Gen 4 / Gen 3 / Gen 2 (< N - 1): RejectedTooOld for both Host and Guest.
+        // N <-> Gen 8 / Gen 7 / Gen 6 / Gen 5 / Gen 4 / Gen 3 / Gen 2 (< N - 1): RejectedTooOld for both Host and Guest.
+        let gen8 = negotiate_with_current(8, 7);
+        assert!(gen8.is_rejected() && !gen8.is_allowed());
+        assert!(gen8.denial_message(ProtocolRole::Host).unwrap().contains("升级客户端"));
+        assert!(gen8.denial_message(ProtocolRole::Guest).unwrap().contains("升级宿主"));
         let gen7 = negotiate_with_current(7, 6);
         assert!(gen7.is_rejected() && !gen7.is_allowed());
         assert!(gen7.denial_message(ProtocolRole::Host).unwrap().contains("升级客户端"));
@@ -9876,7 +10048,7 @@ mod tests {
         assert!(gen0.is_rejected());
         assert!(gen0.denial_message(ProtocolRole::Guest).unwrap().contains("升级宿主"));
 
-        // N <-> Future Gen 11 requiring min Gen 10 (> N): RejectedTooOld pointing at local upgrade.
+        // N <-> Future Gen 12 requiring min Gen 11 (> N): RejectedTooOld pointing at local upgrade.
         let future_too_new = negotiate_with_current(PROTOCOL_GEN_CURRENT + 2, PROTOCOL_GEN_CURRENT + 1);
         assert_eq!(
             future_too_new,
@@ -9891,7 +10063,7 @@ mod tests {
         let host_too_old = future_too_new.denial_message(ProtocolRole::Host).unwrap();
         assert!(host_too_old.contains("升级宿主") && host_too_old.contains("低于对方最低要求"));
 
-        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=9, min=11): rejected as local below min.
+        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=10, min=12): rejected as local below min.
         let corrupt = negotiate_with_current(PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_CURRENT + 2);
         assert!(corrupt.is_rejected());
         assert!(corrupt.denial_message(ProtocolRole::Guest).unwrap().contains("升级客户端"));
@@ -9932,23 +10104,23 @@ mod tests {
 
     #[test]
     fn protocol_handshake_messages_effective_capabilities_and_registry_completeness() {
-        // 1. Minimal Gen 9 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
-        //    plus Gen 4..9 capabilities, while preserving optional transport negotiation (binary_v3 / compact_v3).
-        let minimal_gen9_text: Msg = serde_json::from_str(
-            r#"{"t":"Hello","site":2,"name":"Gen9Text","doc":"d","proof":"p","protocol_gen":9,"min_protocol_gen":8,"binary_v3":false,"compact_v3":false}"#,
+        // 1. Minimal Gen 10 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
+        //    plus Gen 4..10 capabilities, while preserving optional transport negotiation (binary_v3 / compact_v3).
+        let minimal_current_text: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":2,"name":"Gen10Text","doc":"d","proof":"p","protocol_gen":10,"min_protocol_gen":9,"binary_v3":false,"compact_v3":false}"#,
         )
         .unwrap();
-        assert_eq!(minimal_gen9_text.effective_protocol_gen(), Some(9));
-        assert_eq!(minimal_gen9_text.effective_min_protocol_gen(), Some(8));
+        assert_eq!(minimal_current_text.effective_protocol_gen(), Some(10));
+        assert_eq!(minimal_current_text.effective_min_protocol_gen(), Some(9));
         assert_eq!(
-            minimal_gen9_text.negotiate_protocol(),
+            minimal_current_text.negotiate_protocol(),
             Some(ProtocolNegotiation::Compatible {
-                local_gen: 9,
-                peer_gen: 9,
+                local_gen: 10,
+                peer_gen: 10,
             })
         );
-        let caps = minimal_gen9_text.effective_capabilities().unwrap();
-        assert_eq!(caps.protocol_gen, 9);
+        let caps = minimal_current_text.effective_capabilities().unwrap();
+        assert_eq!(caps.protocol_gen, 10);
         assert!(caps.reorder_tx && caps.cell_shifts && caps.room_tx && caps.full_tx_overlay);
         assert!(caps.conditional_paste && caps.table_image_sync && caps.overlay_unicode_labels);
         assert!(caps.pivot_sync && caps.validation_sync && caps.table_filter_sync);
@@ -9961,10 +10133,11 @@ mod tests {
         assert!(caps.supports_dynamic_array_tx());
         assert!(caps.supports_merge_snapshot());
         assert!(caps.supports_media_channel());
+        assert!(caps.supports_band_delete_tx());
         assert!(!caps.binary_v3 && !caps.compact_v3 && !caps.uses_compact_v3());
         assert!(!caps.supports_lz4_v3() && !caps.supports_compact_perf_v8() && !caps.supports_compact_media_v9());
 
-        // Gen 9 with binary_v3 only -> LZ4 & media_channel enabled, compact_perf_v8 / compact_media_v9 disabled.
+        // Current generation with binary_v3 only -> LZ4 & media_channel enabled, compact_perf_v8 / compact_media_v9 disabled.
         let gen9_bin = ProtocolCapabilities::current_with_transport(true, false);
         assert!(
             gen9_bin.supports_lz4_v3()
@@ -9973,7 +10146,7 @@ mod tests {
                 && gen9_bin.supports_media_channel()
                 && !gen9_bin.supports_compact_media_v9()
         );
-        // Gen 9 with binary_v3 + compact_v3 -> all v8/v9 transport features enabled.
+        // Current generation with binary_v3 + compact_v3 -> all v8/v9 transport features enabled.
         let gen9_compact = ProtocolCapabilities::current_with_transport(true, true);
         assert!(
             gen9_compact.supports_lz4_v3()
@@ -9983,17 +10156,18 @@ mod tests {
                 && gen9_compact.supports_compact_media_v9()
         );
 
-        // 2. Both directions preserve Gen 8 (N - 1) features with UpgradeRecommended and disable Gen 9 media channel.
+        // 2. Both directions preserve Gen 9 (N - 1) features with UpgradeRecommended and disable the Gen 10
+        //    multi-band delete transaction.
         for kind in ["Hello", "Welcome"] {
             let mut wire = serde_json::json!({
-                "t": kind, "site": 3, "doc": "d", "protocol_gen": 8, "min_protocol_gen": 7,
+                "t": kind, "site": 3, "doc": "d", "protocol_gen": 9, "min_protocol_gen": 8,
                 "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true, "full_tx_overlay": true,
                 "conditional_paste": true, "table_image_sync": true, "sort_permutation": true,
                 "palette_styles": true, "pivot_sync": true, "validation_sync": true,
                 "table_filter_sync": true, "binary_v3": true, "compact_v3": true,
             });
             if kind == "Hello" {
-                wire["name"] = "Gen8".into();
+                wire["name"] = "Gen9".into();
                 wire["proof"] = "p".into();
                 wire["overlay_unicode_labels"] = true.into();
             } else {
@@ -10002,16 +10176,17 @@ mod tests {
                 wire["structural_ack"] = true.into();
                 wire["thread_changes"] = true.into();
             }
-            let gen8: Msg = serde_json::from_value(wire.clone()).unwrap();
-            assert!(gen8.negotiate_protocol().unwrap().is_upgrade_recommended());
-            let caps8 = gen8.effective_capabilities().unwrap();
-            assert_eq!(caps8.protocol_gen, 8);
-            assert!(caps8.supports_sheet_tab_tx() && caps8.supports_canvas_object_tx());
-            assert!(caps8.supports_full_reorder_tx() && caps8.supports_sheet_filter_sync());
-            assert!(caps8.supports_peer_eq_meta() && caps8.supports_dynamic_array_tx());
-            assert!(caps8.binary_v3 && caps8.uses_compact_v3());
-            assert!(caps8.supports_lz4_v3() && caps8.supports_compact_perf_v8() && caps8.supports_merge_snapshot());
-            assert!(!caps8.supports_media_channel() && !caps8.supports_compact_media_v9());
+            let gen9: Msg = serde_json::from_value(wire.clone()).unwrap();
+            assert!(gen9.negotiate_protocol().unwrap().is_upgrade_recommended());
+            let caps9 = gen9.effective_capabilities().unwrap();
+            assert_eq!(caps9.protocol_gen, 9);
+            assert!(caps9.supports_sheet_tab_tx() && caps9.supports_canvas_object_tx());
+            assert!(caps9.supports_full_reorder_tx() && caps9.supports_sheet_filter_sync());
+            assert!(caps9.supports_peer_eq_meta() && caps9.supports_dynamic_array_tx());
+            assert!(caps9.binary_v3 && caps9.uses_compact_v3());
+            assert!(caps9.supports_lz4_v3() && caps9.supports_compact_perf_v8() && caps9.supports_merge_snapshot());
+            assert!(caps9.supports_media_channel() && caps9.supports_compact_media_v9());
+            assert!(!caps9.supports_band_delete_tx());
 
             for missing in ["table_filter_sync", "room_tx", "conditional_paste"] {
                 let mut partial = wire.clone();
@@ -10023,11 +10198,22 @@ mod tests {
                 assert_eq!(limited.supports_peer_eq_meta(), missing != "room_tx");
                 assert_eq!(limited.supports_full_reorder_tx(), missing == "table_filter_sync");
                 assert!(limited.supports_dynamic_array_tx());
-                assert!(!limited.supports_media_channel());
+                assert!(!limited.supports_band_delete_tx());
             }
         }
 
-        // Gen 7 fields remain readable for diagnosis, but Gen 7 is now below the [8, 9] window.
+        // Gen 8 fields remain readable for diagnosis, but Gen 8 is now below the [9, 10] window.
+        let legacy_gen8: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":3,"name":"Gen8","doc":"d","proof":"p","protocol_gen":8,"min_protocol_gen":7,"reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":true,"binary_v3":true,"compact_v3":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_gen8.effective_protocol_gen(), Some(8));
+        assert!(legacy_gen8.negotiate_protocol().unwrap().is_rejected());
+        let caps8 = legacy_gen8.effective_capabilities().unwrap();
+        assert!(caps8.supports_compact_perf_v8() && !caps8.supports_media_channel());
+        assert!(!caps8.supports_band_delete_tx());
+
+        // Gen 7 fields remain readable for diagnosis, but Gen 7 is now below the [9, 10] window.
         let legacy_gen7: Msg = serde_json::from_str(
             r#"{"t":"Hello","site":3,"name":"Gen7","doc":"d","proof":"p","protocol_gen":7,"min_protocol_gen":6,"reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":true,"binary_v3":true,"compact_v3":true}"#,
         )
@@ -10039,7 +10225,7 @@ mod tests {
         assert!(caps7.supports_dynamic_array_tx());
         assert!(!caps7.supports_lz4_v3() && !caps7.supports_compact_perf_v8() && !caps7.supports_media_channel());
 
-        // Gen 6 fields remain readable for diagnosis, but Gen 6 is now below the [8, 9] window.
+        // Gen 6 fields remain readable for diagnosis, but Gen 6 is now below the [9, 10] window.
         let legacy_gen6: Msg = serde_json::from_str(
             r#"{"t":"Hello","site":3,"name":"Gen6","doc":"d","proof":"p","protocol_gen":6,"min_protocol_gen":5,"reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":false,"binary_v3":true,"compact_v3":false}"#,
         )

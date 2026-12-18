@@ -39,7 +39,7 @@ fn cell_formula(f: &str) -> Cell {
     }
 }
 
-fn make_app(wb: Workbook, name: &str) -> SheetApp {
+pub(super) fn make_app(wb: Workbook, name: &str) -> SheetApp {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
@@ -52,7 +52,7 @@ fn make_app(wb: Workbook, name: &str) -> SheetApp {
     app
 }
 
-fn poll_until(
+pub(super) fn poll_until(
     peers: &mut [&mut SheetApp],
     timeout_ms: u64,
     label: &str,
@@ -77,7 +77,7 @@ fn poll_until(
     }
 }
 
-fn connect_room(
+pub(super) fn connect_room(
     wb: Workbook,
     doc_title: &str,
     guest_shared_path: Option<std::path::PathBuf>,
@@ -138,7 +138,7 @@ fn connect_room(
     (host, guest, port)
 }
 
-fn join_late_gen6(port: u16, doc_title: &str, site: u32, name: &str, host: &mut SheetApp) -> SheetApp {
+pub(super) fn join_late_gen6(port: u16, doc_title: &str, site: u32, name: &str, host: &mut SheetApp) -> SheetApp {
     let mut late = make_app(Workbook::new_blank(), name);
     late.net = Some(
         net::join(
@@ -162,7 +162,7 @@ fn join_late_gen6(port: u16, doc_title: &str, site: u32, name: &str, host: &mut 
     late
 }
 
-fn handshake_peer(
+pub(super) fn handshake_peer(
     port: u16,
     doc_title: &str,
     site: u32,

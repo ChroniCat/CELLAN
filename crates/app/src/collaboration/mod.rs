@@ -15,3 +15,5 @@ mod peer_equality_b2_tests;
 mod peer_equality_b3_tests;
 #[cfg(test)]
 mod collab_media_room_tests;
+#[cfg(test)]
+mod band_delete_room_tests;

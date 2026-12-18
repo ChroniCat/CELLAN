@@ -4309,6 +4309,15 @@ impl Sheet {
         });
     }
 
+    /// Same move on a room baseline, which is never saved and needs no edit journals.
+    pub(crate) fn remap_col_band_rows_no_journal(&mut self, map: &crate::band_delete::BandMap) {
+        let ((c1, c2), top) = (map.cols(), map.min_row());
+        let map_row = |r| map.map_row(r);
+        self.bump_formula_revision();
+        self.cells.remap_col_band_rows(c1, c2, top, map_row, &mut CellJournal::default());
+        self.styles.remap_col_band_rows(c1, c2, top, map_row, &mut CellJournal::default());
+    }
+
     fn edit_col_band_rows(
         &mut self,
         edit: impl FnOnce(&mut Store, &mut crate::store::CellStyles, &mut CellJournal, &mut CellJournal),

@@ -74,6 +74,7 @@ try {
         'test', '--locked', '--offline', '-p', 'sheetcore', '--no-run', '--lib',
         '--test', 'cell_shift_preflight',
         '--test', 'band_row_delete',
+        '--test', 'band_row_delete_room',
         '--test', 'room_cell_shift',
         '--test', 'audit_extra_dist',
         '--test', 'save_failure_injection',
@@ -515,6 +516,14 @@ try {
         "whole_column_source_and_fully_deleted_source_keep_the_pivot",
         "pivot_report_moves_whole_and_is_never_split",
         "objects_that_cannot_be_split_reject_without_changes")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "band_row_delete_room") @(
+        "room_patch_replays_the_offline_delete_with_undo_and_redo",
+        "room_patch_undo_restores_objects_removed_with_the_rows",
+        "room_patch_rejects_content_changed_by_another_member",
+        "room_patch_undo_is_refused_when_it_would_cut_new_objects",
+        "room_patch_validates_untrusted_wire_bands",
+        "room_patch_without_room_for_undo_still_deletes",
+        "room_shadow_state_follows_the_workbook_through_delete_and_undo")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "room_cell_shift") @(
         "room_shift_replays_all_metadata_styles_and_foreign_references_atomically",
         "room_shift_reconnect_uses_current_metadata_local_source_path_and_local_values")
@@ -1620,7 +1629,14 @@ try {
         "cell_shift_band_tests::delete_up_without_goto_visible_still_keeps_filtered_rows",
         "cell_shift_band_tests::goto_blanks_delete_up_removes_every_block_in_one_step",
         "cell_shift_band_tests::protected_sheet_rejects_visible_delete_up_without_changes",
-        "cell_shift_band_tests::room_rejects_multi_block_delete_up_atomically_and_still_shifts_one_block",
+        "cell_shift_band_tests::room_multi_block_delete_up_commits_once_and_still_shifts_one_block",
+        "collaboration::band_delete_room_tests::room_visible_delete_up_matches_offline_from_both_sides_with_undo_redo_and_late_join",
+        "collaboration::band_delete_room_tests::room_single_block_over_pivot_source_or_filter_goes_through_band_delete",
+        "collaboration::band_delete_room_tests::room_band_delete_waits_for_other_members_edit_lock",
+        "collaboration::band_delete_room_tests::room_band_delete_rejects_stale_content_and_keeps_concurrent_edits",
+        "collaboration::band_delete_room_tests::room_band_delete_replays_once_and_recovers_receipt_after_reconnect",
+        "collaboration::band_delete_room_tests::room_band_delete_is_refused_whole_while_an_older_client_is_present",
+        "collaboration::band_delete_room_tests::room_band_delete_without_undo_payload_says_so",
         "cell_shift::track_d_tests::host_check_room_tx_axis_structural_cache_hit_and_invalidation_preserves_cas",
         "cell_shift::track_d_tests::room_axis_structural_preserves_dep_graph_and_matches_full_recalc_across_formulas",
         "data_reorder::track_d_sort_tests::styled_sort_broadcast_and_remote_apply_preserves_cells_styles_and_guest_receipt",

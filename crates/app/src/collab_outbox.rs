@@ -125,6 +125,37 @@ fn shifted_meta_point(kind: &SheetMetaKind, shift: &CoordTransform) -> bool {
 
 /// Rebase queued metadata with the same axis and bounds as the workbook.
 /// Thread compare-and-set snapshots also carry their own cell coordinates.
+/// 单元格批注、超链接、讨论和忽略错误跟随所在单元格。返回 `None` 表示该元数据不挂在单元格上。
+fn shift_cell_meta(
+    kind: &mut SheetMetaKind,
+    map: impl Fn(u32, u32) -> Option<(u32, u32)>,
+) -> Option<bool> {
+    use SheetMetaKind::*;
+    let follow = |row: &mut u32, col: &mut u32| {
+        map(*row, *col).map(|next| (*row, *col) = next).is_some()
+    };
+    Some(match kind {
+        Note { row, col, .. } | Hyperlink { row, col, .. }
+        | ThreadReply { row, col, .. } | ThreadResolve { row, col, .. } => follow(row, col),
+        Thread { row, col, thread } => {
+            if !follow(row, col) { return Some(false); }
+            if let Some(t) = thread { (t.r, t.c) = (*row, *col); }
+            true
+        }
+        ThreadChange { row, col, before, after, before_note, legacy_note } => {
+            if !follow(row, col) { return Some(false); }
+            for t in [before, after].into_iter().flatten() { (t.r, t.c) = (*row, *col); }
+            for n in [before_note, legacy_note].into_iter().flatten() { (n.r, n.c) = (*row, *col); }
+            true
+        }
+        IgnoredErrors(items) => {
+            items.retain_mut(|(row, col, _)| follow(row, col));
+            !items.is_empty()
+        }
+        _ => return None,
+    })
+}
+
 fn shift_meta(kind: &mut SheetMetaKind, shift: &CoordTransform) -> bool {
     use SheetMetaKind::*;
     let rows = shift.axis() == sheetcore::refs::Axis::Row;
@@ -133,6 +164,12 @@ fn shift_meta(kind: &mut SheetMetaKind, shift: &CoordTransform) -> bool {
         *v = next;
         true
     };
+    let map_cell = |r, c| {
+        if rows { Some((shift.map_index(r)?, c)) } else { Some((r, shift.map_index(c)?)) }
+    };
+    if let Some(kept) = shift_cell_meta(kind, map_cell) {
+        return kept;
+    }
     match kind {
         ColWidths(items) | RowHeights(items) => {
             items.retain_mut(|(index, _)| map(index));
@@ -141,19 +178,6 @@ fn shift_meta(kind: &mut SheetMetaKind, shift: &CoordTransform) -> bool {
         HiddenRows(items) | HiddenCols(items) => {
             items.retain_mut(|(index, _)| map(index));
             !items.is_empty()
-        }
-        Note { row, col, .. } | Hyperlink { row, col, .. }
-        | ThreadReply { row, col, .. } | ThreadResolve { row, col, .. } => map(if rows { row } else { col }),
-        Thread { row, col, thread } => {
-            if !map(if rows { &mut *row } else { &mut *col }) { return false; }
-            if let Some(t) = thread { (t.r, t.c) = (*row, *col); }
-            true
-        }
-        ThreadChange { row, col, before, after, before_note, legacy_note } => {
-            if !map(if rows { &mut *row } else { &mut *col }) { return false; }
-            for t in [before, after].into_iter().flatten() { (t.r, t.c) = (*row, *col); }
-            for n in [before_note, legacy_note].into_iter().flatten() { (n.r, n.c) = (*row, *col); }
-            true
         }
         Freeze(Some((r, c))) => {
             let boundary = if rows { r } else { c };
@@ -174,10 +198,6 @@ fn shift_meta(kind: &mut SheetMetaKind, shift: &CoordTransform) -> bool {
             (*a, *b) = range;
             true
         }
-        IgnoredErrors(items) => {
-            items.retain_mut(|(row, col, _)| map(if rows { row } else { col }));
-            !items.is_empty()
-        }
         // Table/worksheet filters and Gen 6 CAS/non-coordinate peer-equality metadata
         // are host-arbitrated or worksheet-level and do not shift by local coordinates.
         TableFilter { .. }
@@ -197,8 +217,26 @@ fn shift_meta(kind: &mut SheetMetaKind, shift: &CoordTransform) -> bool {
         | CalcSettings { .. }
         | ExternalLinks { .. }
         | ExternalSources { .. }
-        | LegacyArrays { .. } => true,
+        | LegacyArrays { .. }
+        // Cell-anchored metadata was handled by `shift_cell_meta`.
+        | Note { .. }
+        | Hyperlink { .. }
+        | Thread { .. }
+        | ThreadChange { .. }
+        | ThreadReply { .. }
+        | ThreadResolve { .. }
+        | IgnoredErrors(_) => true,
     }
+}
+
+/// 已提交的坐标变化如何改写排队中的编辑。
+struct Rebase<'a> {
+    sheet: usize,
+    map_cell: &'a dyn Fn(u32, u32) -> Option<(u32, u32)>,
+    /// `(公式, 所在工作表名)`，不受影响时返回 `None`。
+    rewrite: &'a dyn Fn(&str, &str) -> Option<String>,
+    map_merge: &'a dyn Fn((u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)>,
+    shift_meta: &'a dyn Fn(&mut SheetMetaKind) -> bool,
 }
 
 /// 绑定到具体 `(doc_uid, session_id)` 与提交序号 `commit_seq` 的队列分片。
@@ -963,21 +1001,78 @@ impl CollabOutbox {
     ) {
         let sheet = shift.target_sheet();
         let Some(target) = names.get(sheet) else { return };
+        let rebase = Rebase {
+            sheet,
+            map_cell: &|r, c| shift.map_cell(r, c),
+            rewrite: &|f, own| {
+                let next = shift.rewrite_formula_for_source(f, target, own, biff8);
+                (next != f).then_some(next)
+            },
+            map_merge: &|rect| match *shift {
+                CoordTransform::AxisPermute { axis, from, n, at, .. } =>
+                    sheetcore::sync::permute_axis_merge_rect(rect, axis, from, n, at),
+                _ => shift.map_rect(rect).filter(|&(r, c, b, d)| r != b || c != d),
+            },
+            shift_meta: &|kind| {
+                use SheetMetaKind::*;
+                match (&*kind, shift.axis()) {
+                    (ColWidths(_) | HiddenCols(_), sheetcore::refs::Axis::Row)
+                    | (RowHeights(_) | HiddenRows(_), sheetcore::refs::Axis::Col) => true,
+                    _ => shift_meta(kind, shift),
+                }
+            },
+        };
+        self.rebase_chunks(doc_uid, session, names, &rebase);
+    }
+
+    /// Rebase queued unsubmitted chunks across a committed multi-block cell deletion (or its
+    /// undo). Cells, styles and merges take one pass however many intervals were deleted.
+    pub(crate) fn shift_band_rows(
+        &mut self,
+        doc_uid: u64,
+        session: &str,
+        names: &[String],
+        patch: &sheetcore::room_tx::DeleteBandRowsPatch,
+        forward: bool,
+        biff8: bool,
+    ) {
+        let sheet = patch.target_sheet();
+        let Some(target) = names.get(sheet).filter(|_| !self.chunks.is_empty()) else { return };
+        let batch = patch.structural_batch(forward);
+        let rebase = Rebase {
+            sheet,
+            map_cell: &|r, c| batch.map_coord(r, c),
+            rewrite: &|f, own| batch.rewrite_formula(f, own, target, biff8),
+            map_merge: &|rect| batch.map_merge_rect(rect),
+            // 行高、隐藏行和冻结线属于整行，列带位移不改变它们。
+            shift_meta: &|kind| match kind {
+                SheetMetaKind::AutoFilter { range: Some(range) } => {
+                    batch.map_merge_rect(*range).map(|next| *range = next).is_some()
+                }
+                _ => shift_cell_meta(kind, |r, c| batch.map_coord(r, c)).unwrap_or(true),
+            },
+        };
+        self.rebase_chunks(doc_uid, session, names, &rebase);
+    }
+
+    fn rebase_chunks(&mut self, doc_uid: u64, session: &str, names: &[String], rebase: &Rebase<'_>) {
+        let sheet = rebase.sheet;
         self.chunks.retain_mut(|chunk| {
             if chunk.doc_uid != doc_uid || chunk.session_id != session { return true; }
             match &mut chunk.payload {
                 OutboxPayload::Cells(ops) => {
                     ops.retain_mut(|cell| {
                         if cell.sheet == sheet {
-                            let Some(pos) = shift.map_cell(cell.row, cell.col) else { return false };
+                            let Some(pos) = (rebase.map_cell)(cell.row, cell.col) else { return false };
                             if pos != (cell.row, cell.col) {
                                 let cell = Arc::make_mut(cell);
                                 (cell.row, cell.col) = pos;
                             }
                         }
-                        if let Some(f) = &cell.formula && let Some(own) = names.get(cell.sheet) {
-                            let next = shift.rewrite_formula_for_source(f, target, own, biff8);
-                            if next != f.as_ref() { Arc::make_mut(cell).formula = Some(next.into()); }
+                        if let Some(f) = &cell.formula && let Some(own) = names.get(cell.sheet)
+                            && let Some(next) = (rebase.rewrite)(f, own)
+                        {
+                            Arc::make_mut(cell).formula = Some(next.into());
                         }
                         true
                     });
@@ -990,7 +1085,7 @@ impl CollabOutbox {
                     let mut old_before = std::mem::take(&mut chunk.before_styles).into_iter();
                     for (r, c, st) in old_items {
                         let b = old_before.next().unwrap_or(None);
-                        if let Some((nr, nc)) = shift.map_cell(r, c) {
+                        if let Some((nr, nc)) = (rebase.map_cell)(r, c) {
                             next_items.push((nr, nc, st));
                             next_before.push(b);
                         }
@@ -1000,23 +1095,11 @@ impl CollabOutbox {
                     !items.is_empty()
                 }
                 OutboxPayload::Merge { sheet: si, rect, .. } if *si == sheet => {
-                    let next = match *shift {
-                        CoordTransform::AxisPermute { axis, from, n, at, .. } =>
-                            sheetcore::sync::permute_axis_merge_rect(*rect, axis, from, n, at),
-                        _ => shift.map_rect(*rect).filter(|&(r, c, b, d)| r != b || c != d),
-                    };
-                    let Some(next) = next else { return false };
+                    let Some(next) = (rebase.map_merge)(*rect) else { return false };
                     *rect = next;
                     true
                 }
-                OutboxPayload::SheetMeta { sheet: si, kind } if *si == sheet => {
-                    use SheetMetaKind::*;
-                    match (&*kind, shift.axis()) {
-                        (ColWidths(_) | HiddenCols(_), sheetcore::refs::Axis::Row)
-                        | (RowHeights(_) | HiddenRows(_), sheetcore::refs::Axis::Col) => true,
-                        _ => shift_meta(kind, shift),
-                    }
-                }
+                OutboxPayload::SheetMeta { sheet: si, kind } if *si == sheet => (rebase.shift_meta)(kind),
                 _ => true,
             }
         });

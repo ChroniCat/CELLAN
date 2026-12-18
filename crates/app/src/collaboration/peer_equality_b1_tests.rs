@@ -1983,7 +1983,7 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
     };
 
     // 1. Gen 5 & Gen 6 are outside the Gen 8/7 window. A full Gen 7 peer can participate throughout.
-    for retired_gen in [5u16, 6, 7] {
+    for retired_gen in [5u16, 6, 7, 8] {
         let (_, _, retired) = wait_hs(
             &mut host,
             &mut guest6,

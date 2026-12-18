@@ -1491,6 +1491,7 @@ impl SheetApp {
                                 | sheetcore::tx::RoomTxPatch::DeleteRowIntervals(_)
                                 | sheetcore::tx::RoomTxPatch::AxisStructural(_)
                                 | sheetcore::tx::RoomTxPatch::Subtotal(_)
+                                | sheetcore::tx::RoomTxPatch::DeleteBandRows(_)
                         ) || matches!(
                             &*patch,
                             sheetcore::tx::RoomTxPatch::SheetTab(st) if st.changes_sheet_topology()
@@ -3161,7 +3162,9 @@ impl SheetApp {
                             self.doc.collab.completed_transfer_move =
                                 self.doc.collab.pending_transfer_move.take();
                         }
-                        if matches!(*patch, sheetcore::tx::RoomTxPatch::DeleteRowIntervals(_)) {
+                        if matches!(*patch, sheetcore::tx::RoomTxPatch::DeleteRowIntervals(_))
+                            || patch.as_delete_band_rows().is_some_and(|p| !p.is_reversible())
+                        {
                             self.undo.clear();
                         } else {
                             self.finish_room_tx_history(

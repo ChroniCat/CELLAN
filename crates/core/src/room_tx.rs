@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::band_delete_sync::DeleteBandRowsPatch;
 pub use crate::axis_structural_sync::{
     AxisStructuralPatch, FormulaGuard, PortableAxisCell, PortableStructuralUndoDelta,
     SubtotalIntent, SubtotalPatch,
@@ -2034,6 +2035,7 @@ pub enum RoomTxPatch {
     DeleteRowIntervals(DeleteRowIntervalsPatch),
     AxisStructural(AxisStructuralPatch),
     Subtotal(SubtotalPatch),
+    DeleteBandRows(DeleteBandRowsPatch),
 }
 
 impl From<DefinedNamesPatch> for RoomTxPatch {
@@ -2090,6 +2092,12 @@ impl From<SubtotalPatch> for RoomTxPatch {
     }
 }
 
+impl From<DeleteBandRowsPatch> for RoomTxPatch {
+    fn from(patch: DeleteBandRowsPatch) -> Self {
+        Self::DeleteBandRows(patch)
+    }
+}
+
 impl From<TxPatch> for RoomTxPatch {
     fn from(patch: TxPatch) -> Self {
         match patch {
@@ -2103,6 +2111,7 @@ impl From<TxPatch> for RoomTxPatch {
             TxPatch::DeleteRowIntervals(p) => Self::DeleteRowIntervals(p),
             TxPatch::AxisStructural(p) => Self::AxisStructural(p),
             TxPatch::Subtotal(p) => Self::Subtotal(p),
+            TxPatch::DeleteBandRows(p) => Self::DeleteBandRows(p),
         }
     }
 }
@@ -2120,6 +2129,7 @@ impl From<RoomTxPatch> for TxPatch {
             RoomTxPatch::DeleteRowIntervals(p) => Self::DeleteRowIntervals(p),
             RoomTxPatch::AxisStructural(p) => Self::AxisStructural(p),
             RoomTxPatch::Subtotal(p) => Self::Subtotal(p),
+            RoomTxPatch::DeleteBandRows(p) => Self::DeleteBandRows(p),
         }
     }
 }
@@ -2192,6 +2202,13 @@ impl RoomTxPatch {
         }
     }
 
+    pub fn as_delete_band_rows(&self) -> Option<&DeleteBandRowsPatch> {
+        match self {
+            Self::DeleteBandRows(p) => Some(p),
+            _ => None,
+        }
+    }
+
     pub fn to_tx_patch(&self) -> TxPatch {
         TxPatch::from(self.clone())
     }
@@ -2233,6 +2250,12 @@ impl RoomTxPatch {
         )
     }
 
+    /// True for patches introduced with Protocol Gen 10 (`PROTOCOL_GEN_BAND_DELETE`). Older
+    /// clients cannot decode them, so the whole room must support the generation first.
+    pub fn needs_band_delete_gen10(&self) -> bool {
+        matches!(self, Self::DeleteBandRows(_))
+    }
+
     /// Number of per-cell LWW op timestamps consumed by this patch on commit.
     pub fn cell_op_count(&self) -> usize {
         self.cell_op_count_for_phase(true)
@@ -2254,6 +2277,7 @@ impl RoomTxPatch {
             Self::Table(p) => p.cell_op_count_for_phase(forward),
             Self::AxisStructural(p) => p.cell_op_count_for_phase(forward),
             Self::Subtotal(p) => p.cell_op_count_for_phase(forward),
+            Self::DeleteBandRows(p) => p.cell_op_count_for_phase(forward),
             Self::DefinedNames(_) | Self::AxisPermute(_) | Self::DeleteRowIntervals(_) => 0,
         }
     }
@@ -2270,6 +2294,7 @@ impl RoomTxPatch {
             Self::DeleteRowIntervals(p) => p.target_sheet(),
             Self::AxisStructural(p) => p.target_sheet(),
             Self::Subtotal(p) => p.target_sheet(),
+            Self::DeleteBandRows(p) => p.target_sheet(),
         }
     }
 
@@ -2285,6 +2310,7 @@ impl RoomTxPatch {
             Self::DeleteRowIntervals(p) => p.referenced_sheets(),
             Self::AxisStructural(p) => p.referenced_sheets(),
             Self::Subtotal(p) => p.referenced_sheets(),
+            Self::DeleteBandRows(p) => p.referenced_sheets(),
         }
     }
 
@@ -2300,6 +2326,7 @@ impl RoomTxPatch {
             Self::DeleteRowIntervals(p) => p.wire_valid(),
             Self::AxisStructural(p) => p.wire_valid(),
             Self::Subtotal(p) => p.wire_valid(),
+            Self::DeleteBandRows(p) => p.wire_valid(),
         }
     }
 
@@ -2315,6 +2342,7 @@ impl RoomTxPatch {
             Self::DeleteRowIntervals(p) => p.can_install(wb),
             Self::AxisStructural(p) => p.can_install(wb),
             Self::Subtotal(p) => p.can_install(wb),
+            Self::DeleteBandRows(p) => p.can_install(wb),
         }
     }
 
@@ -2330,6 +2358,7 @@ impl RoomTxPatch {
             Self::DeleteRowIntervals(p) => p.canonical_forward(wb).map(Self::DeleteRowIntervals),
             Self::AxisStructural(p) => p.canonical_forward(wb).map(Self::AxisStructural),
             Self::Subtotal(p) => p.canonical_forward(wb).map(Self::Subtotal),
+            Self::DeleteBandRows(p) => p.canonical_forward(wb).map(Self::DeleteBandRows),
         }
     }
 
@@ -2345,6 +2374,7 @@ impl RoomTxPatch {
             Self::DeleteRowIntervals(p) => p.matches(wb, forward),
             Self::AxisStructural(p) => p.matches(wb, forward),
             Self::Subtotal(p) => p.matches(wb, forward),
+            Self::DeleteBandRows(p) => p.matches(wb, forward),
         }
     }
 
@@ -2360,6 +2390,7 @@ impl RoomTxPatch {
             Self::DeleteRowIntervals(p) => p.matches_replica(wb, forward),
             Self::AxisStructural(p) => p.matches_replica(wb, forward),
             Self::Subtotal(p) => p.matches_replica(wb, forward),
+            Self::DeleteBandRows(p) => p.matches_replica(wb, forward),
         }
     }
 
@@ -2375,6 +2406,7 @@ impl RoomTxPatch {
             Self::DeleteRowIntervals(p) => p.apply(wb, forward),
             Self::AxisStructural(p) => p.apply(wb, forward),
             Self::Subtotal(p) => p.apply(wb, forward),
+            Self::DeleteBandRows(p) => p.apply(wb, forward),
         }
     }
 
@@ -2390,6 +2422,7 @@ impl RoomTxPatch {
             Self::DeleteRowIntervals(p) => p.apply_committed(wb, forward),
             Self::AxisStructural(p) => p.apply_committed(wb, forward),
             Self::Subtotal(p) => p.apply_committed(wb, forward),
+            Self::DeleteBandRows(p) => p.apply_committed(wb, forward),
         }
     }
 
@@ -2404,6 +2437,7 @@ impl RoomTxPatch {
             Self::DeleteRowIntervals(p) => p.label(),
             Self::AxisStructural(p) => p.label(),
             Self::Subtotal(p) => p.label(),
+            Self::DeleteBandRows(p) => p.label(),
             Self::CellShift(p) => {
                 if p.insert {
                     "插入单元格"
@@ -2426,6 +2460,7 @@ impl RoomTxPatch {
             Self::DeleteRowIntervals(p) => p.is_empty(),
             Self::AxisStructural(p) => p.is_empty(),
             Self::Subtotal(p) => p.is_empty(),
+            Self::DeleteBandRows(p) => p.is_empty(),
         }
     }
 }

@@ -68,6 +68,8 @@ type Stamp = (CellShiftPhase, u64, u64);
 pub(super) type ShiftPending = Arc<Mutex<Option<(u64, CellShiftPhase, Arc<CellShiftPatch>)>>>;
 pub(super) type RoomTxPending = Arc<Mutex<Option<(u64, CellShiftPhase, Arc<RoomTxPatch>)>>>;
 
+pub(crate) const BAND_DELETE_NEEDS_UPGRADE: &str =
+    "房间中有旧版本客户端，请所有成员升级后再一次删除多段单元格";
 const MAX_SHIFT_JOURNAL_ENTRIES: usize = 4_096;
 const MAX_SHIFT_JOURNAL_LATEST: usize = 64;
 const MAX_DEPARTED_SHIFT_LATEST: usize = 16;
@@ -108,6 +110,7 @@ pub(super) struct ShiftJournal {
     used_delete_row_intervals_tx: bool,
     used_axis_structural_tx: bool,
     used_subtotal_tx: bool,
+    used_band_delete_tx: bool,
     latest: HashMap<u32, CommittedShift>,
     acks: HashMap<u32, (u64, u64)>,
     #[cfg(test)]
@@ -2109,6 +2112,11 @@ impl CellShiftHost {
                 "房间中有旧版本客户端，请所有成员升级后再执行该新版协作操作".into(),
             );
         }
+        if patch.needs_band_delete_gen10()
+            && !roster.all_peers_have_cap(|c| c.supports_band_delete_tx())
+        {
+            return Err(BAND_DELETE_NEEDS_UPGRADE.into());
+        }
         if patch.needs_sheet_tab_sync() && !roster.all_peers_have_cap(|c| c.supports_sheet_tab_tx()) {
             return Err(
                 "房间中有旧版本客户端，请所有成员升级后再增删、改名、移动、复制或隐藏工作表".into(),
@@ -2331,6 +2339,28 @@ impl CellShiftHost {
                             );
                         }
                     }
+                }
+                Ok(())
+            }
+            RoomTxPatch::DeleteBandRows(bd) => {
+                let forward = phase != CellShiftPhase::Undo;
+                let locks = lock_unpoison(&self.locks);
+                let now = self.t0.elapsed().as_millis() as u64;
+                let moved = locks
+                    .conflicts_band_rows(bd.target_sheet(), &bd.bands, site, now)
+                    .map(|((r, c), holder)| (r, c, holder));
+                let guarded = || {
+                    bd.formula_guard_coords(forward).into_iter().find_map(|(si, r, c)| {
+                        locks.holder_other(si, r, c, site, now).map(|holder| (r, c, holder))
+                    })
+                };
+                if let Some((r, c, holder)) = moved.or_else(guarded) {
+                    return Err(format!(
+                        "{} 正在编辑 {}，请待其完成后再{}",
+                        holder.name,
+                        sheetcore::cell_name(r, c),
+                        bd.label()
+                    ));
                 }
                 Ok(())
             }
@@ -2858,6 +2888,7 @@ impl CellShiftHost {
                 | RoomTxPatch::DeleteRowIntervals(_)
                 | RoomTxPatch::AxisStructural(_)
                 | RoomTxPatch::Subtotal(_)
+                | RoomTxPatch::DeleteBandRows(_)
         );
         let (digest, precomputed_json) = match precomputed {
             Some((d, json)) => (d, json),
@@ -2923,6 +2954,7 @@ impl CellShiftHost {
                 (RoomTxPatch::DefinedNames(a), RoomTxPatch::DefinedNames(b)) => a == b,
                 (RoomTxPatch::AxisPermute(a), RoomTxPatch::AxisPermute(b)) => a == b,
                 (RoomTxPatch::DeleteRowIntervals(a), RoomTxPatch::DeleteRowIntervals(b)) => a == b,
+                (RoomTxPatch::DeleteBandRows(a), RoomTxPatch::DeleteBandRows(b)) => a == b,
                 _ => false,
             };
         let canonical = if same_as_request { patch } else { canonical };
@@ -2955,6 +2987,7 @@ impl CellShiftHost {
                 | RoomTxPatch::DeleteRowIntervals(_)
                 | RoomTxPatch::AxisStructural(_)
                 | RoomTxPatch::Subtotal(_)
+                | RoomTxPatch::DeleteBandRows(_)
         );
         let _order = lock_unpoison(&self.order);
         self.check_room_tx(site, conn, revision, canonical_requires_full_overlay, &canonical)?;
@@ -3149,7 +3182,7 @@ impl CellShiftHost {
                 let seq = self.record_reversible_structural_state(
                     &mut wm,
                     ap.sheet(),
-                    &steps,
+                    &sheetcore::sync::StructuralBatch::from_steps(&steps),
                     ops,
                     ap.style_palette(),
                     ap.phase_cells(forward),
@@ -3180,7 +3213,7 @@ impl CellShiftHost {
                 let seq = self.record_reversible_structural_state(
                     &mut wm,
                     sp.sheet(),
-                    &steps,
+                    &sheetcore::sync::StructuralBatch::from_steps(&steps),
                     ops,
                     sp.style_palette(),
                     sp.phase_cells(forward),
@@ -3188,6 +3221,28 @@ impl CellShiftHost {
                     axis_styles,
                     merges,
                     comments,
+                );
+                (seq, true)
+            }
+            RoomTxPatch::DeleteBandRows(bd) => {
+                let op_count = bd.cell_op_count_for_phase(forward);
+                if op_count > 0 {
+                    first_ts = self.clock.load(Ordering::Acquire).max(1) + 1;
+                    if first_ts.saturating_add(op_count as u64) > sheetcore::sync::MAX_LOGICAL_TS {
+                        return Err("协作时钟超出范围".into());
+                    }
+                }
+                let seq = self.record_reversible_structural_state(
+                    &mut wm,
+                    bd.target_sheet(),
+                    &bd.structural_batch(forward),
+                    bd.cell_ops(site, first_ts, phase),
+                    &bd.style_palette,
+                    bd.restored_cells(forward),
+                    false,
+                    bd.axis_style_span_changes(forward),
+                    bd.merge_changes(forward),
+                    bd.comment_changes(forward),
                 );
                 (seq, true)
             }
@@ -3217,6 +3272,7 @@ impl CellShiftHost {
             matches!(*canonical, RoomTxPatch::DeleteRowIntervals(_));
         journal.used_axis_structural_tx |= matches!(*canonical, RoomTxPatch::AxisStructural(_));
         journal.used_subtotal_tx |= matches!(*canonical, RoomTxPatch::Subtotal(_));
+        journal.used_band_delete_tx |= canonical.needs_band_delete_gen10();
         if canonical_requires_full_overlay {
             journal.used_full_overlay_tx = true;
         }
@@ -3282,7 +3338,7 @@ impl CellShiftHost {
         &self,
         wm: &mut HostWatermark,
         sheet: usize,
-        steps: &[sheetcore::structural::Structural],
+        batch: &sheetcore::sync::StructuralBatch,
         ops: Vec<Op>,
         style_palette: &[(
             sheetcore::style::CellStyle,
@@ -3298,7 +3354,6 @@ impl CellShiftHost {
         ),
     ) -> u64 {
         let names = lock_unpoison(&self.sheet_names).clone();
-        let batch = sheetcore::sync::StructuralBatch::from_steps(steps);
         shift_state_batch(
             &self.baseline,
             &self.formula_keys,
@@ -3311,11 +3366,11 @@ impl CellShiftHost {
             &self.cursors,
             &names,
             sheet,
-            &batch,
+            batch,
         );
-        shift_delta_merges_batch(&self.merges, sheet, &batch);
-        shift_host_threads_batch(&self.threads, sheet, &batch);
-        wm.shift_structural_batch(sheet, &batch);
+        shift_delta_merges_batch(&self.merges, sheet, batch);
+        shift_host_threads_batch(&self.threads, sheet, batch);
+        wm.shift_structural_batch(sheet, batch);
 
         if !ops.is_empty() {
             wm.record_ops_for_barrier(ops.iter());
@@ -4432,6 +4487,9 @@ impl CellShiftHost {
                 if j.used_subtotal_tx && !caps.supports_peer_eq_meta() {
                     return Err("该房间已使用协作分类汇总同步，请升级客户端后加入".into());
                 }
+                if j.used_band_delete_tx && !caps.supports_band_delete_tx() {
+                    return Err("该房间已使用多段单元格删除同步，请升级客户端后加入".into());
+                }
                 let rec = j.latest.get_mut(&site).map(|receipt| {
                     receipt.departed_at = None;
                     let (phase, first_ts, rseq) = receipt.stamp;
@@ -4965,6 +5023,9 @@ impl Net {
                 "协作宿主或房间成员版本较旧，请所有成员升级客户端后再执行{}",
                 patch.label()
             ));
+        }
+        if patch.needs_band_delete_gen10() && !self.supports_band_delete_tx() {
+            return Err(BAND_DELETE_NEEDS_UPGRADE.into());
         }
         if let Some(host) = self.shift_host.clone() {
             if self.pending_structure.swap(true, Ordering::AcqRel) {

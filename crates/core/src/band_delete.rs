@@ -4,17 +4,20 @@
 //! 逐段执行 `CellShift` 会反复搬动同一批数据。这里把每个列带的全部区间合成一张行映射，
 //! 单元格、样式、公式和绑定各只处理一遍。
 
+use serde::{Deserialize, Serialize};
+
 use crate::cells::Shift;
 use crate::model::{Sheet, Workbook};
 use crate::participant::{CoordParticipant, norm_rect, point_in_rect, rects_intersect};
 use crate::refs::Axis;
 use crate::structural::{CellShift, CellShiftConflict, RowDeleteMap};
+use crate::sync::InsertRowRuns;
 use crate::transform::CoordTransform;
 
 type Rect = (u32, u32, u32, u32);
 
 /// 一个列带 `[cols.0..=cols.1]` 内要删除的闭区间行。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BandRowIntervals {
     pub cols: (u32, u32),
     pub rows: Vec<(u32, u32)>,
@@ -78,33 +81,169 @@ pub(crate) fn summary_shift(bands: &[BandRowIntervals]) -> Option<CellShift> {
     Some(CellShift::new((top, left, bottom, right), Shift::Vertical, false))
 }
 
+/// 列带内行号的保序换算：删掉若干段，或者把同样的空行插回原位。
+#[derive(Clone, Debug)]
+enum RowRuns {
+    Delete(RowDeleteMap),
+    Restore(InsertRowRuns),
+}
+
 /// 列带内的行映射，以及它对跨列矩形的影响规则。
-struct BandMap {
+#[derive(Clone, Debug)]
+pub(crate) struct BandMap {
     cols: (u32, u32),
-    rows: RowDeleteMap,
+    rows: RowRuns,
 }
 
 impl BandMap {
-    fn new(band: &BandRowIntervals) -> Option<Self> {
-        let rows = RowDeleteMap::from_intervals(&band.rows)?.with_band(band.cols);
+    /// `forward` 为假时得到删除的逆映射，行号从删除后换回删除前。
+    pub(crate) fn new(band: &BandRowIntervals, forward: bool) -> Option<Self> {
+        let del = RowDeleteMap::from_intervals(&band.rows)?;
+        let rows = if forward {
+            RowRuns::Delete(del.with_band(band.cols))
+        } else {
+            RowRuns::Restore(InsertRowRuns::undoing(&del, band.cols)?)
+        };
         Some(Self { cols: band.cols, rows })
     }
 
+    pub(crate) fn cols(&self) -> (u32, u32) {
+        self.cols
+    }
+
+    pub(crate) fn min_row(&self) -> u32 {
+        match &self.rows {
+            RowRuns::Delete(del) => del.min_at(),
+            RowRuns::Restore(ins) => ins.min_at(),
+        }
+    }
+
+    pub(crate) fn map_row(&self, row: u32) -> Option<u32> {
+        match &self.rows {
+            RowRuns::Delete(del) => del.map(row),
+            RowRuns::Restore(ins) => ins.fwd_row(row),
+        }
+    }
+
+    pub(crate) fn map_rows(&self, lo: u32, hi: u32) -> Option<(u32, u32)> {
+        match &self.rows {
+            RowRuns::Delete(del) => del.map_range(lo, hi),
+            RowRuns::Restore(ins) => ins.map_range(lo, hi),
+        }
+    }
+
+    /// 单元格的新位置。列带以外的单元格不动，被删的单元格返回 `None`。
+    pub(crate) fn map_coord(&self, row: u32, col: u32) -> Option<(u32, u32)> {
+        if col < self.cols.0 || self.cols.1 < col {
+            return Some((row, col));
+        }
+        self.map_row(row).map(|r| (r, col))
+    }
+
+    pub(crate) fn inv_coord(&self, row: u32, col: u32) -> Option<(u32, u32)> {
+        if col < self.cols.0 || self.cols.1 < col {
+            return Some((row, col));
+        }
+        let row = match &self.rows {
+            RowRuns::Delete(del) => del.inverse_map(row),
+            RowRuns::Restore(ins) => ins.inv_row(row),
+        };
+        row.map(|r| (r, col))
+    }
+
+    /// 合并区域的新位置。校验保证落在列带内的合并要么整块移动、要么整块删除。
+    pub(crate) fn map_merge(&self, rect: Rect) -> Option<Rect> {
+        if rect.0 < self.min_row() || !self.covers_cols(rect) {
+            return Some(rect);
+        }
+        self.map_rect(rect)
+    }
+
+    /// 连续的行段逐段换算。插回空行会把一段拆成几段，新插入的行不算在内。
+    fn push_moved_rows(&self, lo: u32, hi: u32, out: &mut Vec<(u32, u32)>) {
+        match &self.rows {
+            RowRuns::Delete(del) => out.extend(del.map_range(lo, hi)),
+            RowRuns::Restore(ins) => ins.push_moved_spans(lo, hi, out),
+        }
+    }
+
+    pub(crate) fn rewrite_formula(
+        &self,
+        text: &str,
+        own: &str,
+        target: &str,
+        biff8: bool,
+    ) -> Option<String> {
+        match &self.rows {
+            RowRuns::Delete(del) => {
+                let next = del.rewrite_formula_for_source(text, own, target, biff8);
+                (next != text).then_some(next)
+            }
+            RowRuns::Restore(ins) => ins.rewrite_formula_for_source(text, own, target, biff8),
+        }
+    }
+
+    /// 改写一张表的单元格公式。`foreign` 在公式不属于目标表时给出目标表名，供预筛选。
+    pub(crate) fn rewrite_cell_formulas(
+        &self,
+        sheet: &mut Sheet,
+        foreign: Option<&str>,
+        target: &str,
+        biff8: bool,
+    ) {
+        let own = sheet.name.clone();
+        let one = |old: &str| self.rewrite_formula(old, &own, target, biff8).map(Into::into);
+        let changed = match &self.rows {
+            RowRuns::Delete(del) => sheet.cells_mut().rewrite_formulas_delete_intervals(
+                foreign,
+                &own,
+                target,
+                &del.intervals,
+                &del.prefix_deleted,
+                del.band,
+                biff8,
+                one,
+            ),
+            RowRuns::Restore(_) => sheet.cells_mut().rewrite_formulas_parallel(foreign, one),
+        };
+        sheet.edited |= changed;
+    }
+
+    /// 逐步改写内部跳转地址时用的 `(起始行, 行数)`，按从下到上的顺序执行。
+    fn link_steps(&self, location: &str) -> Vec<CellShift> {
+        let (steps, insert) = match &self.rows {
+            RowRuns::Delete(del) => (del.coalesced_steps_for_texts([location]), false),
+            RowRuns::Restore(ins) => (ins.coalesced_steps_for(location), true),
+        };
+        let rect = |at: u32, n: u32| (at, self.cols.0, at + n - 1, self.cols.1);
+        steps
+            .iter()
+            .rev()
+            .map(|&(at, n)| CellShift::new(rect(at, n), Shift::Vertical, insert))
+            .collect()
+    }
+
     fn ray(&self) -> Rect {
-        (self.rows.min_at(), self.cols.0, crate::sync::MAX_ROWS - 1, self.cols.1)
+        (self.min_row(), self.cols.0, crate::sync::MAX_ROWS - 1, self.cols.1)
     }
 
     fn covers_cols(&self, rect: Rect) -> bool {
         self.cols.0 <= rect.1 && rect.3 <= self.cols.1
     }
 
-    /// 矩形整块在列带内，且行要么全删、要么一行不少地上移。
+    /// 矩形整块在列带内，且行要么全删、要么一行不多不少地移动。
     fn moves_whole(&self, rect: Rect) -> bool {
-        self.covers_cols(rect) && !self.rows.partially_slices_span(rect.0, rect.2)
+        self.covers_cols(rect)
+            && match &self.rows {
+                RowRuns::Delete(del) => !del.partially_slices_span(rect.0, rect.2),
+                RowRuns::Restore(ins) => ins
+                    .map_range(rect.0, rect.2)
+                    .is_some_and(|(lo, hi)| hi - lo == rect.2 - rect.0),
+            }
     }
 
     fn map_rect(&self, rect: Rect) -> Option<Rect> {
-        let (lo, hi) = self.rows.map_range(rect.0, rect.2)?;
+        let (lo, hi) = self.map_rows(rect.0, rect.2)?;
         Some((lo, rect.1, hi, rect.3))
     }
 
@@ -144,7 +283,7 @@ fn hidden_rows_to_move(sheet: &Sheet, map: &BandMap) -> Option<(u32, u32)> {
     }
     // 就地高级筛选没有保存范围。列带外还有内容时，隐藏行仍由那些内容决定，保持原位。
     let last = sheet.hidden_rows.intervals().last()?.1;
-    let top = map.rows.min_at();
+    let top = map.min_row();
     let outside = [
         map.cols.0.checked_sub(1).map(|c| (top, 0, last, c)),
         Some((top, map.cols.1 + 1, last, crate::sync::MAX_COLS - 1)),
@@ -169,7 +308,8 @@ fn preflight_band(wb: &Workbook, sheet_idx: usize, map: &BandMap) -> Result<(), 
     }
 
     // 这些对象只看是否碰到受影响的列带，沿用单次位移的判断。
-    let probe = CellShift::new((ray.0, ray.1, ray.0, ray.3), Shift::Vertical, false);
+    let restoring = matches!(map.rows, RowRuns::Restore(_));
+    let probe = CellShift::new((ray.0, ray.1, ray.0, ray.3), Shift::Vertical, restoring);
     let probe = CoordTransform::from_cell_shift(sheet_idx, &probe);
     CoordParticipant::Tables.preflight(wb, &probe)?;
     CoordParticipant::ArraysAndSpills.preflight(wb, &probe)?;
@@ -208,7 +348,7 @@ fn preflight_band(wb: &Workbook, sheet_idx: usize, map: &BandMap) -> Result<(), 
     for (si, sh) in wb.sheets.iter().enumerate() {
         for sp in &sh.sparklines {
             let dropped =
-                si == sheet_idx && point_in_rect((sp.r, sp.c), ray) && map.rows.map(sp.r).is_none();
+                si == sheet_idx && point_in_rect((sp.r, sp.c), ray) && map.map_row(sp.r).is_none();
             let rect = norm_rect(sp.rect);
             if dropped
                 || !sparkline_reads(sp, si == sheet_idx, &sheet.name)
@@ -250,7 +390,31 @@ pub fn preflight(
     if wb.sheets.get(sheet_idx).is_none() || bands.is_empty() || !disjoint || !bands.iter().all(in_grid) {
         return Err(CellShiftConflict::InvalidTarget);
     }
-    for map in bands.iter().filter_map(BandMap::new) {
+    for map in bands.iter().filter_map(|b| BandMap::new(b, true)) {
+        preflight_band(wb, sheet_idx, &map)?;
+    }
+    Ok(())
+}
+
+/// 校验能否把删掉的行插回原位。删除之后新增的对象若会被切开，或末尾放不下，就不能撤销。
+pub(crate) fn preflight_restore(
+    wb: &Workbook,
+    sheet_idx: usize,
+    bands: &[BandRowIntervals],
+) -> Result<(), CellShiftConflict> {
+    let sheet = wb.sheets.get(sheet_idx).ok_or(CellShiftConflict::InvalidTarget)?;
+    for band in bands {
+        let Some(map) = BandMap::new(band, false) else { continue };
+        let removed: u32 = band.rows.iter().map(|&(lo, hi)| hi - lo + 1).sum();
+        let tail = (
+            crate::sync::MAX_ROWS - removed,
+            band.cols.0,
+            crate::sync::MAX_ROWS - 1,
+            band.cols.1,
+        );
+        if sheet.iter_rect_views(tail).next().is_some() {
+            return Err(CellShiftConflict::Overflow);
+        }
         preflight_band(wb, sheet_idx, &map)?;
     }
     Ok(())
@@ -258,7 +422,16 @@ pub fn preflight(
 
 /// 执行删除。调用方须先通过 [`preflight`]。
 pub(crate) fn apply(wb: &mut Workbook, sheet_idx: usize, bands: &[BandRowIntervals]) {
-    for map in bands.iter().filter_map(BandMap::new) {
+    run(wb, sheet_idx, bands, true);
+}
+
+/// 把删掉的行按空行插回，其余内容回到删除前的位置。被删的内容由调用方另行写回。
+pub(crate) fn restore_blank(wb: &mut Workbook, sheet_idx: usize, bands: &[BandRowIntervals]) {
+    run(wb, sheet_idx, bands, false);
+}
+
+fn run(wb: &mut Workbook, sheet_idx: usize, bands: &[BandRowIntervals], forward: bool) {
+    for map in bands.iter().filter_map(|b| BandMap::new(b, forward)) {
         move_target_sheet(&mut wb.sheets[sheet_idx], &map);
         rewrite_references(wb, sheet_idx, &map);
         move_pivots(wb, sheet_idx, &map);
@@ -269,7 +442,7 @@ pub(crate) fn apply(wb: &mut Workbook, sheet_idx: usize, bands: &[BandRowInterva
 
 fn move_target_sheet(sheet: &mut Sheet, map: &BandMap) {
     let hidden_span = hidden_rows_to_move(sheet, map);
-    crate::cells::delete_band_rows(sheet, map.cols, &map.rows);
+    crate::cells::move_band_rows(sheet, map);
 
     if let Some((top, bottom)) = hidden_span {
         let mut next = Vec::with_capacity(sheet.hidden_rows.intervals().len());
@@ -282,7 +455,7 @@ fn move_target_sheet(sheet: &mut Sheet, map: &BandMap) {
             }
             let (lo, hi) = (lo.max(top), hi.min(bottom));
             if lo <= hi {
-                next.extend(map.rows.map_range(lo, hi));
+                map.push_moved_rows(lo, hi, &mut next);
             }
         }
         let next = crate::layout::HiddenIndices::from_intervals(next);
@@ -296,7 +469,7 @@ fn move_target_sheet(sheet: &mut Sheet, map: &BandMap) {
         && rects_intersect(range, map.ray())
         && map.covers_cols(range)
     {
-        let header_kept = map.rows.map(range.0).is_some();
+        let header_kept = map.map_row(range.0).is_some();
         match map.map_rect(range).filter(|_| header_kept) {
             Some(next) if next == range => {}
             Some(next) => {
@@ -320,26 +493,14 @@ fn move_target_sheet(sheet: &mut Sheet, map: &BandMap) {
 fn rewrite_references(wb: &mut Workbook, sheet_idx: usize, map: &BandMap) {
     let target = wb.sheets[sheet_idx].name.clone();
     let biff8 = wb.biff8_source.is_some();
-    let del = &map.rows;
     for (si, sheet) in wb.sheets.iter_mut().enumerate() {
         let own = sheet.name.clone();
         let foreign = (si != sheet_idx).then_some(target.as_str());
-        let changed = sheet.cells_mut().rewrite_formulas_delete_intervals(
-            foreign,
-            &own,
-            &target,
-            &del.intervals,
-            &del.prefix_deleted,
-            del.band,
-            biff8,
-            |old| {
-                let new = del.rewrite_formula_for_source(old, &own, &target, biff8);
-                (new != old).then(|| new.into())
-            },
-        );
-        sheet.edited |= changed;
+        map.rewrite_cell_formulas(sheet, foreign, &target, biff8);
 
-        let rewrite = |text: &str| del.rewrite_formula(text, &own, &target);
+        let rewrite = |text: &str| {
+            map.rewrite_formula(text, &own, &target, false).unwrap_or_else(|| text.to_string())
+        };
         for table in &mut sheet.tables {
             for formula in table.calculated_columns.values_mut() {
                 let next = rewrite(formula);
@@ -375,12 +536,11 @@ fn rewrite_references(wb: &mut Workbook, sheet_idx: usize, map: &BandMap) {
     }
     rewrite_link_locations(&mut wb.sheets[sheet_idx], map);
     crate::external::remap_sources(wb, sheet_idx, Axis::Row, Some(map.cols), |lo, hi| {
-        del.map_range(lo, hi)
+        map.map_rows(lo, hi)
     });
     for (_, scope, text) in wb.names.iter_mut() {
         let own = scope.and_then(|i| wb.sheets.get(i)).map_or("", |s| s.name.as_str());
-        let next = del.rewrite_formula(text, own, &target);
-        if next != *text {
+        if let Some(next) = map.rewrite_formula(text, own, &target, false) {
             *text = next;
             wb.names_dirty = true;
         }
@@ -396,12 +556,7 @@ fn rewrite_link_locations(sheet: &mut Sheet, map: &BandMap) {
         .filter(|(_, link)| !link.external && link.target.is_empty() && !link.location.is_empty())
         .filter_map(|(&pos, link)| {
             let mut next = link.location.clone();
-            for &(at, n) in map.rows.coalesced_steps_for_texts([link.location.as_str()]).iter().rev() {
-                let step = CellShift::new(
-                    (at, map.cols.0, at + n - 1, map.cols.1),
-                    Shift::Vertical,
-                    false,
-                );
+            for step in map.link_steps(&link.location) {
                 let step = CoordTransform::from_cell_shift(0, &step);
                 if let Some(moved) =
                     crate::transform::rewrite_internal_link_location(&next, &own, &step)
@@ -446,10 +601,10 @@ fn move_pivots(wb: &mut Workbook, sheet_idx: usize, map: &BandMap) {
             p.last_meta.rect = next;
             p.last_meta.anchor = p.anchor;
             for b in &mut p.last_meta.filter_buttons {
-                b.row = map.rows.map(b.row).unwrap_or(b.row);
+                b.row = map.map_row(b.row).unwrap_or(b.row);
             }
             for b in &mut p.last_meta.collapse_buttons {
-                b.row = map.rows.map(b.row).unwrap_or(b.row);
+                b.row = map.map_row(b.row).unwrap_or(b.row);
             }
             p.modified = true;
         }
