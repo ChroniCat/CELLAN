@@ -346,14 +346,14 @@ fn perf_typing_dialog_shortcuts_sync_same_frame_and_preserve_dialog_tab_focus_re
         "Ctrl+F 打开查找对话框后必须通过 CenterChromeKey 在同帧二次 pass 立刻挂载浮窗"
     );
     // egui::Area marks brand-new windows as an invisible sizing_pass on their first pass and
-    // schedules a 0ms repaint for the fade-in paint frame; verify that frame paints "查找与替换".
+    // schedules a 0ms repaint for the fade-in paint frame; verify that frame paints "查找、替换和定位".
     assert_eq!(
         out_ctrl_f.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
         std::time::Duration::ZERO
     );
     let out_ctrl_f_paint = run_app_frame(&mut app, &ctx, vec![]);
     assert!(
-        has_rendered_text(&out_ctrl_f_paint, "查找与替换"),
+        has_rendered_text(&out_ctrl_f_paint, "查找、替换和定位"),
         "查找与替换对话框在首帧 sizing_pass 之后必须立即绘制标题"
     );
 

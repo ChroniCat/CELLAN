@@ -839,6 +839,7 @@ pub(crate) fn format_compact_match_counter(
 }
 
 pub(crate) enum FindUiAction {
+    OpenGoto,
     FindNext { backwards: bool },
     ReplaceCurrent,
     ReplaceAll,
@@ -1492,6 +1493,67 @@ fn hidden_scope_label(rows: bool, cols: bool, skip: bool, en: bool) -> Option<&'
     Some(if skip { skipped } else { included })
 }
 
+pub(crate) const GOTO_TAB: u8 = 2;
+
+pub(crate) fn navigation_window(ctx: &egui::Context, goto: bool) -> ui_kit::Dlg {
+    let en = crate::i18n::is_en();
+    ui_kit::window(
+        ctx,
+        crate::i18n::pick("查找、替换和定位", "Find, Replace and Go To"),
+        if en { 560.0 } else { 520.0 },
+    )
+    .min_width(if en { 520.0 } else { 480.0 })
+    .block_background(goto)
+    .resizable(true)
+}
+
+/// All three pages share the same window and tab strip. Compact mode is a Find shortcut.
+pub(crate) fn navigation_tabs(ui: &mut egui::Ui, tab: &mut u8, can_switch: bool) -> bool {
+    let en = crate::i18n::is_en();
+    let labels = if en { ["Find", "Replace", "Go To"] } else { ["查找", "替换", "定位"] };
+    let goto = *tab == GOTO_TAB;
+    let mut compact = false;
+    ui.horizontal(|ui| {
+        let reserve = if en { 98.0 } else { 78.0 };
+        ui.allocate_ui_with_layout(
+            Vec2::new((ui.available_width() - reserve).max(180.0), 34.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.add_enabled_ui(can_switch, |ui| ui_kit::dialog_tabs(ui, tab, &labels));
+            },
+        );
+        if !goto {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                compact = ui_kit::pill(
+                    ui,
+                    crate::i18n::pick("精简浮条", "Compact Bar"),
+                    crate::i18n::pick("切换为右上角精简悬浮查找条", "Switch to compact top-right floating Find bar"),
+                ).clicked();
+            });
+        }
+    });
+    let owns_shortcuts = ui.memory(|m| m.focused()).is_some_and(|id| {
+        ui.ctx().read_response(id).is_some_and(|r| r.layer_id == ui.layer_id())
+            && !ui_kit::text_edit_ime_busy(ui.ctx(), id)
+            && !ui_kit::text_edit_context_menu_open(ui.ctx(), id)
+    });
+    if can_switch && owns_shortcuts && !ui.memory(|m| m.any_popup_open()) {
+        ui.input_mut(|i| {
+            if !i.modifiers.alt && !i.modifiers.shift {
+                if !goto && (i.consume_key(egui::Modifiers::COMMAND, Key::G)
+                    || i.consume_key(egui::Modifiers::NONE, Key::F5)) {
+                    *tab = GOTO_TAB;
+                } else if goto && i.consume_key(egui::Modifiers::COMMAND, Key::F) {
+                    *tab = 0;
+                } else if i.consume_key(egui::Modifiers::COMMAND, Key::H) {
+                    *tab = 1;
+                }
+            }
+        });
+    }
+    compact
+}
+
 /// 查找/替换窗口（内置选区范围感知与内嵌结果列表，支持直接点选任意命中行定位；
 /// 支持一键切换右上角精简悬浮查找条模式）。
 pub(crate) fn show_find_dialog(
@@ -1528,47 +1590,16 @@ pub(crate) fn show_find_dialog(
     } else {
         "将匹配的公式改为固定值"
     };
-    ui_kit::window(
-        ctx,
-        if en { "Find & Replace" } else { "查找与替换" },
-        if en { 560.0_f32 } else { 520.0_f32 },
-    )
-        .min_width(if en { 520.0_f32 } else { 480.0_f32 })
-        .block_background(false)
+    navigation_window(ctx, false)
         .open(&mut open)
-        .resizable(true)
         .show(ctx, |ui| {
-            let tabs = if en {
-                ["Find", "Replace"]
-            } else {
-                ["查找", "替换"]
-            };
-            ui.horizontal(|ui| {
-                let pill_reserve = if en { 98.0_f32 } else { 78.0_f32 };
-                let tabs_w = (ui.available_width() - pill_reserve).max(180.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(tabs_w, 34.0),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui_kit::dialog_tabs(ui, &mut ui_ctx.find.tab, &tabs);
-                    },
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui_kit::pill(
-                        ui,
-                        if en { "Compact Bar" } else { "精简浮条" },
-                        if en {
-                            "Switch to compact top-right floating Find bar"
-                        } else {
-                            "切换为右上角精简悬浮查找条"
-                        },
-                    )
-                    .clicked()
-                    {
-                        switch_to_compact = true;
-                    }
-                });
-            });
+            let mut tab = ui_ctx.find.tab;
+            switch_to_compact = navigation_tabs(ui, &mut tab, ui_ctx.find_jobs.find_scan.is_none());
+            if tab == GOTO_TAB {
+                actions.push(FindUiAction::OpenGoto);
+                return;
+            }
+            ui_ctx.find.tab = tab;
             ui.add_space(4.0);
             let mut text_changed = false;
             ui_kit::field(ui, if en { "Find what" } else { "查找内容" }, |ui| {
@@ -1819,6 +1850,21 @@ pub(crate) fn show_find_dialog(
                     ui_ctx.find.debounce_since = Some(now);
                 }
             }
+            ui.add_enabled_ui(ui_ctx.find.has_query(), |ui| {
+                ui.horizontal(|ui| {
+                    if ui_kit::secondary_button(ui, if en { "Previous" } else { "上一个" })
+                        .on_hover_text(crate::i18n::pick("向前查找，首次直接到最后一项 (Shift+Enter)", "Find previous, starting at the last match (Shift+Enter)"))
+                        .clicked()
+                    {
+                        do_prev = true;
+                    }
+                    if ui_kit::primary_button(ui, if en { "Find Next" } else { "查找下一个" })
+                        .clicked()
+                    {
+                        do_find = true;
+                    }
+                });
+            });
             if ui_ctx.find.tab == 1 {
                 ui_kit::field(ui, if en { "Replace with" } else { "替换为" }, |ui| {
                     let r = ui_kit::text_input(
@@ -2449,18 +2495,6 @@ pub(crate) fn show_find_dialog(
                 if ui_kit::secondary_button(ui, if en { "Close" } else { "关闭" }).clicked() {
                     close = true;
                 }
-                ui.add_enabled_ui(has_query, |ui| {
-                    if ui_kit::primary_button(ui, if en { "Find Next" } else { "查找下一个" })
-                        .clicked()
-                    {
-                        do_find = true;
-                    }
-                    if ui_kit::secondary_button(ui, if en { "Previous" } else { "上一个" })
-                        .clicked()
-                    {
-                        do_prev = true;
-                    }
-                });
             });
         });
 
@@ -2623,6 +2657,7 @@ pub(crate) fn show_find_all_window(
         return Vec::new();
     }
     let mut open = true;
+    let mut step = None;
     let mut picked: Option<(Hit, usize, usize)> = None;
     let en = crate::i18n::is_en();
     let all = Arc::clone(&ui_ctx.find.find_all);
@@ -2635,18 +2670,26 @@ pub(crate) fn show_find_all_window(
         .show(ctx, |ui| {
             if !all.is_empty() {
                 let pal = theme::palette();
-                ui.label(
-                    egui::RichText::new(if en {
-                        if all.len() == 1 {
-                            "1 match found".to_owned()
+                ui.horizontal(|ui| {
+                    if ui_kit::secondary_button(ui, if en { "Previous" } else { "上一个" }).clicked() {
+                        step = Some(true);
+                    }
+                    if ui_kit::secondary_button(ui, if en { "Next" } else { "下一个" }).clicked() {
+                        step = Some(false);
+                    }
+                    ui.label(
+                        egui::RichText::new(if en {
+                            if all.len() == 1 {
+                                "1 match found".to_owned()
+                            } else {
+                                format!("{} matches found", all.len())
+                            }
                         } else {
-                            format!("{} matches found", all.len())
-                        }
-                    } else {
-                        format!("找到 {} 处", all.len())
-                    })
-                    .color(pal.text_weak),
-                );
+                            format!("找到 {} 处", all.len())
+                        })
+                        .color(pal.text_weak),
+                    );
+                });
             }
             if let FindResultsAction::Pick(h, idx, total) = render_find_results_list(
                 ui,
@@ -2665,7 +2708,9 @@ pub(crate) fn show_find_all_window(
             }
         });
     ui_ctx.find.find_all_open = open;
-    if let Some((hit, index, total)) = picked {
+    if let Some(backwards) = step {
+        vec![FindUiAction::FindNext { backwards }]
+    } else if let Some((hit, index, total)) = picked {
         vec![FindUiAction::PickHit { hit, index, total }]
     } else {
         Vec::new()

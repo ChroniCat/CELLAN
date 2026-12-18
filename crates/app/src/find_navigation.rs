@@ -126,16 +126,67 @@ impl Query {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FindStep {
+    Next,
+    Previous,
+    Last,
+}
+
+impl FindStep {
+    fn index(self, wb: &Workbook, hits: &[Hit], cursor: Hit, order: SearchOrder) -> Option<(usize, bool)> {
+        let (index, wrapped) = match self {
+            Self::Last => hits.len().checked_sub(1).map(|index| (index, true)),
+            Self::Next => search::next_index(hits, cursor, true, order),
+            Self::Previous => search::next_index(hits, cursor, false, order),
+        }?;
+        visible_find_index(wb, hits, index, matches!(self, Self::Next), wrapped)
+    }
+}
+
+// Results are grouped by sheet in either search order. Skip each hidden sheet
+// as one block while retaining the complete index for counts and replacements.
+fn visible_find_index(
+    wb: &Workbook, hits: &[Hit], mut index: usize, forward: bool, mut wrapped: bool,
+) -> Option<(usize, bool)> {
+    let start = hits[index].sheet;
+    loop {
+        let sheet = hits[index].sheet;
+        if wb.sheets.get(sheet).is_some_and(|sh| !sh.hidden) {
+            return Some((index, wrapped));
+        }
+        if forward {
+            index = hits.partition_point(|h| h.sheet <= sheet);
+            if index == hits.len() {
+                index = 0;
+                wrapped = true;
+            }
+        } else {
+            let first = hits.partition_point(|h| h.sheet < sheet);
+            if first == 0 {
+                index = hits.len() - 1;
+                wrapped = true;
+            } else {
+                index = first - 1;
+            }
+        }
+        if hits[index].sheet == start {
+            return None;
+        }
+    }
+}
+
 struct Pending {
     cursor: Hit,
     selection_end: (u32, u32),
     extra_selection: Vec<Rect>,
     status: String,
     /// Directions pressed before a distant first hit was known.
-    steps: Vec<bool>,
+    steps: Vec<FindStep>,
 }
 
 pub(super) struct Navigation {
+    visited_hit: bool,
     query: Arc<Query>,
     gate: crate::bg_gate::CoordGate,
     hits: Arc<Vec<Hit>>,
@@ -763,6 +814,9 @@ impl SheetApp {
         self.sel_end = self.sel;
         self.doc.view.extra_sel.clear();
         self.interaction.nav_rect = None;
+        if let Some(nav) = &mut self.find_jobs.find_navigation {
+            nav.visited_hit = true;
+        }
         self.find.observed_sel = Some(self.current_sel_signature());
         self.find.scroll_to_hit = Some(hit);
         self.ensure_visible();
@@ -783,6 +837,9 @@ impl SheetApp {
         self.sel_end = (hit.row, hit.col);
         self.doc.view.extra_sel.clear();
         self.interaction.nav_rect = None;
+        if let Some(nav) = &mut self.find_jobs.find_navigation {
+            nav.visited_hit = true;
+        }
         self.find.observed_sel = Some(self.current_sel_signature());
         self.ensure_visible();
         if let Some((i, total)) = rank {
@@ -814,6 +871,10 @@ impl SheetApp {
             Some(i) => (i + 1) % total,
             None if backwards => total - 1,
             None => 0,
+        };
+        let Some((next_idx, _)) = visible_find_index(&self.wb, hits, next_idx, !backwards, false) else {
+            self.status = "可见工作表中没找到".into();
+            return;
         };
         let hit = hits[next_idx];
         self.find.record_history();
@@ -991,6 +1052,7 @@ impl SheetApp {
             let query = Arc::new(query);
             let snapshot = self.search_workbook(&query);
             let mut nav = Navigation {
+                visited_hit: false,
                 query: query.clone(),
                 gate,
                 hits: Arc::default(),
@@ -1055,7 +1117,7 @@ impl SheetApp {
             self.find.results_collapsed = false;
             self.status = format!("查找全部：{} 处", self.find.hits);
         } else {
-            if self.find.open {
+            if self.find.open || self.find.find_all_open {
                 self.find.find_all = nav.hits.clone();
             }
             let scope = match self.find.scope {
@@ -1136,17 +1198,25 @@ impl SheetApp {
             return;
         };
         nav.summary = None;
+        let step = if !backwards {
+            FindStep::Next
+        } else if (self.find.open || self.find.find_all_open) && !nav.visited_hit {
+            FindStep::Last
+        } else {
+            FindStep::Previous
+        };
         if nav.receiver.is_none() {
             self.find.hits = nav.hits.len();
-            if self.find.open {
+            if self.find.open || self.find.find_all_open {
                 self.find.find_all = nav.hits.clone();
             }
-            if let Some((i, wrap)) = search::next_index(&nav.hits, cur, !backwards, nav.query.order)
-            {
+            if let Some((i, wrap)) = step.index(&self.wb, &nav.hits, cur, nav.query.order) {
                 let (hit, total) = (nav.hits[i], nav.hits.len());
                 self.navigate_to_hit(hit, Some((i, total)), backwards, wrap);
-            } else {
+            } else if nav.hits.is_empty() {
                 self.status = "没找到".into();
+            } else {
+                self.status = "可见工作表中没找到".into();
             }
         } else {
             if let Some(p) = nav.pending.as_mut() {
@@ -1155,17 +1225,20 @@ impl SheetApp {
                     && p.selection_end == self.sel_end
                     && p.extra_selection == self.doc.view.extra_sel
                 {
-                    p.steps.push(backwards);
+                    p.steps.push(if backwards { FindStep::Previous } else { FindStep::Next });
                     return;
                 }
             }
-            let nearby = nav.query.nearby(&self.wb, cur, backwards);
+            let nearby = match step {
+                FindStep::Last => None,
+                _ => nav.query.nearby(&self.wb, cur, backwards),
+            };
             let mut steps = Vec::new();
             if let Some(hit) = nearby {
                 self.navigate_to_hit(hit, None, backwards, false);
             } else {
                 self.status = "正在查找…".into();
-                steps.push(backwards);
+                steps.push(step);
             }
             let pending = Pending {
                 cursor: self.find_cursor(),
@@ -1236,7 +1309,7 @@ impl SheetApp {
         nav.receiver = None;
         nav.hits = Arc::new(hits);
         self.find.hits = nav.hits.len();
-        if self.find.open {
+        if self.find.open || self.find.find_all_open {
             self.find.find_all = nav.hits.clone();
         }
         if let Some(list) = nav.summary.take() {
@@ -1266,12 +1339,17 @@ impl SheetApp {
         }
         let mut wrap = false;
         let mut backwards = false;
-        for direction in p.steps {
-            let (i, wrapped) = search::next_index(&nav.hits, hit, !direction, order).unwrap();
+        for step in p.steps {
+            let Some((i, wrapped)) = step.index(&self.wb, &nav.hits, hit, order) else {
+                if self.status == p.status {
+                    self.status = "可见工作表中没找到".into();
+                }
+                return;
+            };
             hit = nav.hits[i];
             rank = Some(i);
             wrap = wrapped;
-            backwards = direction;
+            backwards = !matches!(step, FindStep::Next);
         }
         if let Some(i) = rank {
             let total = nav.hits.len();
@@ -1922,6 +2000,88 @@ mod tests {
         wait_for_index(&mut app);
         assert_eq!(app.find.hits, 0);
         assert_eq!(app.status, "没找到");
+    }
+
+    #[test]
+    fn previous_in_new_find_dialog_jumps_to_last_then_wraps_in_both_directions() {
+        let _env = crate::test_env::TestEnv::new("find-last-from-dialog");
+        for (count, standalone) in [(7, true), (12_000, false)] {
+            let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+            for row in 0..count {
+                app.wb.sheet_mut(0).set(row, 0, text("match"));
+            }
+            app.sel = (count / 2, 0);
+            app.sel_end = app.sel;
+            app.find_open_new_session();
+            app.find.find = "match".into();
+            if standalone {
+                app.find_summary(true);
+                app.find.open = false;
+            }
+            app.find_next(true);
+            wait_for_index(&mut app);
+            assert_eq!(app.sel, (count - 1, 0));
+            assert_eq!(app.find.scroll_to_hit, Some(app.find_cursor()));
+            assert_eq!(app.find.hits, count as usize);
+            app.find_next(false);
+            assert_eq!(app.sel, (0, 0));
+            app.find_next(true);
+            assert_eq!(app.sel, (count - 1, 0));
+            app.find_next(true);
+            assert_eq!(app.sel, (count - 2, 0));
+        }
+    }
+
+    #[test]
+    fn find_cycles_visible_workbook_hits_and_counts_hidden_sheet_matches() {
+        let _env = crate::test_env::TestEnv::new("find-last-visible-sheet");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        for name in ["visible", "hidden"] {
+            app.wb.sheets.push(sheetcore::Sheet::new(name));
+        }
+        for sh in &mut app.wb.sheets {
+            sh.set(1, 0, text("match"));
+        }
+        app.wb.sheets[2].hidden = true;
+        app.find_open_new_session();
+        app.find.scope = 1;
+        app.find.find = "match".into();
+        app.find_next(true);
+        assert_eq!((app.sheet_idx, app.sel), (1, (1, 0)));
+        assert_eq!(app.find.hits, 3);
+        app.find_next(false);
+        assert_eq!(app.sheet_idx, 0);
+        app.find_next(true);
+        assert_eq!(app.sheet_idx, 1);
+        app.wb.sheets[2].set(1, 0, text("hidden only"));
+        app.find.find = "hidden only".into();
+        app.find_next(true);
+        assert_eq!(app.find.hits, 1);
+        assert_eq!(app.sheet_idx, 1);
+        assert_eq!(app.status, "可见工作表中没找到");
+    }
+
+    #[test]
+    fn opening_goto_discards_pending_reverse_find_navigation() {
+        let _env = crate::test_env::TestEnv::new("goto-pending-find");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheet_mut(0).set(20, 0, text("match"));
+        app.find_open_new_session();
+        app.find.find = "match".into();
+        app.ensure_navigation(true);
+        let (tx, rx) = mpsc::channel();
+        let nav = app.find_jobs.find_navigation.as_mut().unwrap();
+        let cancel = nav.cancel.clone();
+        let hits = (*nav.hits).clone();
+        nav.receiver = Some(rx);
+        app.find_next(true);
+        assert_eq!(app.sel, (0, 0));
+        app.open_goto_dlg(0);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(tx.send(hits).is_err());
+        app.poll_navigation(&ctx);
+        assert_eq!(app.sel, (0, 0));
     }
 
     #[test]

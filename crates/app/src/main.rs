@@ -6942,6 +6942,7 @@ impl SheetApp {
     }
 
     fn find_open_new_session(&mut self) {
+        self.dialogs.cell_sheet.goto_dlg = None;
         let main = self.sel_rect();
         find_replace::open_new_session(
             &mut self.find,
@@ -8469,7 +8470,7 @@ impl SheetApp {
         let mut dispatch_ctx = KeyDispatchContext {
             editing: self.editing.is_some(),
             editing_is_formula: self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('=')),
-            dialog_modal: self.chrome.dialog_modal,
+            dialog_modal: self.chrome.dialog_modal || self.dialogs.cell_sheet.goto_dlg.is_some(),
             fmt_dlg: self.dialogs.format.fmt_dlg,
             profile_open: self.dialogs.collab_chart_app.profile_open,
             about_open: self.dialogs.collab_chart_app.about_open,
@@ -13908,6 +13909,10 @@ impl SheetApp {
 
     /// 查找/替换窗口薄适配器（UI 渲染委派至 `find_replace::show_find_dialog`，返回动作后派发）
     fn find_dialog(&mut self, ctx: &egui::Context) {
+        if self.dialogs.cell_sheet.goto_dlg.is_some() {
+            self.draw_goto_dlg(ctx);
+            return;
+        }
         if !self.find.open {
             return;
         }
@@ -13998,6 +14003,7 @@ impl SheetApp {
     ) {
         for action in actions {
             match action {
+                find_replace::FindUiAction::OpenGoto => self.open_goto_dlg(0),
                 find_replace::FindUiAction::FindNext { backwards } => self.find_next(backwards),
                 find_replace::FindUiAction::ReplaceCurrent => {
                     self.replace_current();
@@ -16159,7 +16165,6 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.format_dialog(ctx);
         self.rich_dialog(ctx);
         self.paste_special_dialog(ctx);
-        self.draw_goto_dlg(ctx);
         self.draw_fill_series_dlg(ctx);
         self.draw_cf_rule_dlg(ctx);
         self.account_window(ctx);
