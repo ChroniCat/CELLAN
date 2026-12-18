@@ -2110,6 +2110,64 @@ impl CanvasObjectsPatch {
         Ok(patch)
     }
 
+    /// Prepare an atomic deletion of a mixed set of charts, floating pictures and
+    /// shapes/text boxes on one worksheet (e.g. Go To → Objects, then Delete) as a
+    /// single room transaction and therefore a single room Undo step.
+    pub fn prepare_delete_objects(
+        wb: &Workbook,
+        sheet: usize,
+        charts: &[usize],
+        pictures: &[usize],
+        shapes: &[usize],
+        label: impl Into<String>,
+    ) -> Result<Self, CanvasPatchError> {
+        let sh = wb.sheets.get(sheet).ok_or(CanvasPatchError::InvalidSheet)?;
+        if !sheet_allows_object_edit(sh) {
+            return Err(CanvasPatchError::ProtectedSheet);
+        }
+        let plan = CanvasDeletePlan::new(sh, charts, pictures, shapes)
+            .ok_or(CanvasPatchError::InvalidPayload("对象已不存在，请重新选择"))?;
+        let tb_diff = CanvasTextBoxDiff::from_slices(&sh.textboxes, &plan.shapes_after);
+        let chart_diff = CanvasChartDiff::from_slices(
+            sh.charts.as_slice(),
+            &plan.charts_after,
+            &sh.deleted_charts,
+            &plan.deleted_charts_after,
+        );
+        let pic_diff = CanvasPictureDiff::from_slices(&sh.pictures, &plan.pictures_after, Vec::new());
+        if tb_diff.is_none() && chart_diff.is_none() && pic_diff.is_none() {
+            return Err(CanvasPatchError::NoChange);
+        }
+        let mut picture_assets = BTreeMap::new();
+        let mut total_raw_bytes = 0usize;
+        if let Some(diff) = &pic_diff {
+            collect_picture_assets_for_diff(
+                wb,
+                &sh.pictures,
+                &plan.pictures_after,
+                diff,
+                &mut picture_assets,
+                &mut total_raw_bytes,
+            )?;
+        }
+        let patch = Self {
+            label: sanitize_label(label.into(), "删除对象"),
+            sheet_names: vec![(sheet, sh.name.clone())],
+            canvas_sheets: vec![CanvasSheetPatch {
+                sheet,
+                textboxes: tb_diff,
+                charts: chart_diff,
+                pictures: pic_diff,
+            }],
+            picture_assets,
+            cell_embed: None,
+        };
+        if !patch.wire_valid() {
+            return Err(CanvasPatchError::InvalidPayload("画布对象数据超限或格式无效"));
+        }
+        Ok(patch)
+    }
+
     /// Prepare an atomic floating-picture-to-cell embed transaction: removes
     /// `sheet.pictures[pic_index]`, decrements `chart.picture_depth` for any chart
     /// above it, registers `image_asset` under `image_id`, and writes
@@ -2666,6 +2724,86 @@ impl CanvasObjectsPatch {
         }
         wb.dirty = true;
         true
+    }
+}
+
+/// Post-deletion canvas state for a mixed object deletion on one sheet, shared by the
+/// offline transaction (`TxIntent::DeleteCanvasObjects`) and the room patch
+/// ([`CanvasObjectsPatch::prepare_delete_objects`]) so both produce identical results.
+///
+/// Surviving charts have `picture_depth` lowered by the number of deleted pictures
+/// beneath them; deleted file-backed charts are registered in `deleted_charts` so the
+/// next save drops their package parts.
+pub(crate) struct CanvasDeletePlan {
+    pub charts_after: Vec<Chart>,
+    pub deleted_charts_after: Vec<(String, String)>,
+    pub pictures_after: Vec<Picture>,
+    pub shapes_after: Vec<TextBox>,
+    /// Some chart was removed or had its picture depth changed.
+    pub charts_changed: bool,
+}
+
+impl CanvasDeletePlan {
+    /// Returns `None` when an index is out of range.
+    pub(crate) fn new(
+        sh: &Sheet,
+        charts: &[usize],
+        pictures: &[usize],
+        shapes: &[usize],
+    ) -> Option<Self> {
+        let sorted = |v: &[usize]| {
+            let mut v = v.to_vec();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let (charts, pictures, shapes) = (sorted(charts), sorted(pictures), sorted(shapes));
+        if charts.last().is_some_and(|&i| i >= sh.charts.len())
+            || pictures.last().is_some_and(|&i| i >= sh.pictures.len())
+            || shapes.last().is_some_and(|&i| i >= sh.textboxes.len())
+        {
+            return None;
+        }
+        let mut deleted_charts_after = sh.deleted_charts.clone();
+        let mut charts_after = Vec::with_capacity(sh.charts.len());
+        let mut charts_changed = !charts.is_empty();
+        for (i, ch) in sh.charts.iter().enumerate() {
+            if charts.binary_search(&i).is_ok() {
+                if !ch.part.is_empty() && !ch.drawing.is_empty() {
+                    deleted_charts_after.push((ch.drawing.clone(), ch.part.clone()));
+                }
+                continue;
+            }
+            let mut ch = ch.clone();
+            if ch.picture_depth != usize::MAX {
+                let below = pictures.partition_point(|&p| p < ch.picture_depth);
+                if below > 0 {
+                    ch.picture_depth -= below;
+                    charts_changed = true;
+                }
+            }
+            charts_after.push(ch);
+        }
+        let keep = |idx: &[usize], i: usize| idx.binary_search(&i).is_err();
+        Some(Self {
+            charts_after,
+            deleted_charts_after,
+            pictures_after: sh
+                .pictures
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| keep(&pictures, i))
+                .map(|(_, p)| p.clone())
+                .collect(),
+            shapes_after: sh
+                .textboxes
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| keep(&shapes, i))
+                .map(|(_, t)| t.clone())
+                .collect(),
+            charts_changed,
+        })
     }
 }
 

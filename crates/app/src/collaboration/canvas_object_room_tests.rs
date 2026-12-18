@@ -1246,3 +1246,118 @@ fn collab_canvas_stale_watermark_ooxml_chart_receipt_preserves_content_dirty_for
     guest_a.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn collab_goto_objects_mixed_delete_is_one_room_step_with_undo_redo_and_save() {
+    let env = crate::test_env::TestEnv::new("collab-goto-objects-delete");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let shared_path = env.path("objects_room.xlsx");
+    let mut seed_wb = make_chart_workbook();
+    let chart = sheetcore::chart_write::chart_from_selection(
+        seed_wb.sheet(0),
+        &seed_wb.sheet(0).name,
+        (0, 0, 3, 1),
+        "营收",
+        ChartKind::Column,
+    );
+    seed_wb.sheet_mut(0).charts.push(chart);
+    seed_wb.sheet_mut(0).charts_dirty = true;
+    sheetcore::xlsx::save_atomic(&shared_path, &seed_wb).unwrap();
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Host");
+    host.start_host();
+    let info = session_lock::read(&shared_path).expect("host lock card");
+    let mut guest_a = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "GuestA");
+    guest_a.join_lock(&info);
+    let mut guest_b = join_invite_guest(3, "GuestB", &info.host, &info.secret, "objects_room.xlsx");
+    poll_until(&mut [&mut host, &mut guest_a, &mut guest_b], "initial join", |p| {
+        p[1..].iter().all(|a| a.doc.collab.joined_doc && !a.doc.collab.in_snapshot)
+            && p[2].wb.sheet(0).charts.len() == 1
+    });
+    let saved_chart = (
+        host.wb.sheet(0).charts[0].drawing.clone(),
+        host.wb.sheet(0).charts[0].part.clone(),
+    );
+    assert!(!saved_chart.1.is_empty());
+
+    let ins = CanvasObjectsPatch::prepare_pictures_and_textboxes(
+        &guest_a.wb,
+        0,
+        &[make_picture("xl/media/goto0.png", "Logo0", (6, 0, 8, 2))],
+        vec![],
+        &[TextBox { id: 7, name: "Note".into(), text: "备注".into(), ..Default::default() }],
+        "插入图片与备注",
+    )
+    .unwrap();
+    guest_a.submit_canvas_objects_in_room(ins).unwrap();
+    let counts = |a: &SheetApp| {
+        let sh = a.wb.sheet(0);
+        (sh.charts.len(), sh.pictures.len(), sh.textboxes.len())
+    };
+    poll_until(&mut [&mut host, &mut guest_a, &mut guest_b], "objects converge", |p| {
+        p.iter().all(|a| counts(a) == (1, 1, 1))
+    });
+
+    // GuestA: Go To → Objects selects all three kinds, Delete removes them in ONE room tx.
+    guest_a.select_special(crate::wps_menus::SpecialTarget::Objects);
+    assert_eq!(
+        guest_a.canvas_focus(),
+        &crate::app_state::CanvasFocus::Objects { charts: vec![0], pictures: vec![0], shapes: vec![0] }
+    );
+    guest_a.delete_selected_canvas_objects();
+    poll_until(&mut [&mut host, &mut guest_a, &mut guest_b], "mixed delete converges", |p| {
+        p.iter().all(|a| counts(a) == (0, 0, 0) && a.wb.sheet(0).deleted_charts.contains(&saved_chart))
+    });
+    assert_eq!(guest_a.canvas_focus(), &crate::app_state::CanvasFocus::Grid);
+
+    // One room undo restores every object on every peer; redo removes them again.
+    assert!(guest_a.apply_undo(false), "{}", guest_a.status);
+    poll_until(&mut [&mut host, &mut guest_a, &mut guest_b], "single undo restores all", |p| {
+        p.iter().all(|a| {
+            counts(a) == (1, 1, 1)
+                && a.wb.sheet(0).textboxes[0].text == "备注"
+                && a.wb.sheet(0).pictures[0].data.as_deref() == Some(&PNG_1X1.to_vec())
+                && !a.wb.sheet(0).deleted_charts.contains(&saved_chart)
+        })
+    });
+    assert!(guest_a.apply_undo(true), "{}", guest_a.status);
+    poll_until(&mut [&mut host, &mut guest_a, &mut guest_b], "redo deletes all again", |p| {
+        p.iter().all(|a| counts(a) == (0, 0, 0))
+    });
+
+    // A peer whose sheet forbids object edits refuses before sending anything.
+    assert!(guest_a.apply_undo(false), "{}", guest_a.status);
+    poll_until(&mut [&mut host, &mut guest_a, &mut guest_b], "restored before protection", |p| {
+        p.iter().all(|a| counts(a) == (1, 1, 1))
+    });
+    let mut prot = SheetProtection::default();
+    prot.sheet = true;
+    prot.objects = true;
+    prot.perms.edit_objects = false;
+    guest_b.wb.sheet_mut(0).protection = Some(prot);
+    guest_b.select_special(crate::wps_menus::SpecialTarget::Objects);
+    guest_b.delete_selected_canvas_objects();
+    assert!(!guest_b.net.as_ref().unwrap().pending_structure());
+    guest_b.wb.sheet_mut(0).protection = None;
+    assert_eq!(counts(&guest_b), (1, 1, 1));
+
+    // Delete for real and save through the host: the reopened file has no objects left.
+    guest_a.select_special(crate::wps_menus::SpecialTarget::Objects);
+    guest_a.delete_selected_canvas_objects();
+    poll_until(&mut [&mut host, &mut guest_a, &mut guest_b], "final delete converges", |p| {
+        p.iter().all(|a| counts(a) == (0, 0, 0))
+    });
+    guest_a.save(false);
+    poll_until(&mut [&mut host, &mut guest_a, &mut guest_b], "delegated save finishes", |p| {
+        !p[0].wb.dirty && !p[1].wb.dirty
+    });
+    let reopened = sheetcore::xlsx::load(&shared_path).unwrap();
+    let sh = reopened.sheet(0);
+    assert_eq!((sh.charts.len(), sh.pictures.len(), sh.textboxes.len()), (0, 0, 0));
+    assert_eq!(sh.value(1, 1), Value::Number(120.0), "cells survive the object delete");
+
+    guest_b.leave_session();
+    guest_a.leave_session();
+    host.leave_session();
+}

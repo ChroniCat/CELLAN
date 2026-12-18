@@ -232,6 +232,11 @@ enum GuardFocusBefore {
         primary_id: u32,
         selected: Vec<(usize, u32)>,
     },
+    Objects {
+        charts: Vec<(usize, u64)>,
+        pictures: Vec<(usize, String, String)>,
+        shapes: Vec<(usize, u32)>,
+    },
 }
 
 impl CanvasUiRemoteGuard {
@@ -324,6 +329,31 @@ impl SheetApp {
                 primary_idx: *primary,
                 primary_id: sh.textboxes.get(*primary).map_or(0, |t| t.id),
                 selected: selected
+                    .iter()
+                    .map(|&i| (i, sh.textboxes.get(i).map_or(0, |t| t.id)))
+                    .collect(),
+            },
+            crate::app_state::CanvasFocus::Objects {
+                charts,
+                pictures,
+                shapes,
+            } => GuardFocusBefore::Objects {
+                charts: charts
+                    .iter()
+                    .map(|&i| (i, sh.charts.get(i).map_or(0, |c| c.uid.raw())))
+                    .collect(),
+                pictures: pictures
+                    .iter()
+                    .map(|&i| {
+                        let (part, name) = sh
+                            .pictures
+                            .get(i)
+                            .map(|p| (p.part.clone(), p.name.clone()))
+                            .unwrap_or_default();
+                        (i, part, name)
+                    })
+                    .collect(),
+                shapes: shapes
                     .iter()
                     .map(|&i| (i, sh.textboxes.get(i).map_or(0, |t| t.id)))
                     .collect(),
@@ -601,6 +631,29 @@ impl SheetApp {
                         if self.interaction.canvas_focus() != &next_focus {
                             self.set_canvas_focus(next_focus);
                         }
+                    }
+                }
+                GuardFocusBefore::Objects {
+                    charts,
+                    pictures,
+                    shapes,
+                } if guard.affected_charts || guard.affected_pics || guard.affected_shapes => {
+                    let next_focus = crate::app_state::CanvasFocus::from_objects(
+                        charts
+                            .iter()
+                            .filter_map(|&(oi, uid)| remap_chart(&self.wb, oi, uid))
+                            .collect(),
+                        pictures
+                            .iter()
+                            .filter_map(|(oi, part, name)| remap_pic(&self.wb, *oi, part, name))
+                            .collect(),
+                        shapes
+                            .iter()
+                            .filter_map(|&(oi, oid)| remap_shape(&self.wb, oi, oid))
+                            .collect(),
+                    );
+                    if self.interaction.canvas_focus() != &next_focus {
+                        self.set_canvas_focus(next_focus);
                     }
                 }
                 _ => {}
@@ -2580,6 +2633,67 @@ impl SheetApp {
         self.tb_commit_shapes_vec(label, before, after, Some(format!("已{label}")));
         if self.net.is_none() {
             self.tb_select_single(None);
+        }
+    }
+
+    /// 删除「定位 → 对象」混选的全部图表、图片与形状。单机走 `TxIntent::DeleteCanvasObjects`，
+    /// 协作房间提交一笔组合 `CanvasObjectsPatch`；两种方式都只占一个撤销步骤。
+    pub(crate) fn delete_selected_canvas_objects(&mut self) {
+        let Some((charts, pictures, shapes)) = self
+            .interaction
+            .canvas_focus()
+            .objects()
+            .map(|(c, p, s)| (c.to_vec(), p.to_vec(), s.to_vec()))
+        else {
+            return;
+        };
+        let label = crate::i18n::pick("删除对象", "Delete objects");
+        if !self.object_edit_allowed(label) {
+            return;
+        }
+        let si = self.sheet_idx;
+        if self.net.is_some() {
+            let prepared = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_delete_objects(
+                &self.wb, si, &charts, &pictures, &shapes, label,
+            );
+            match prepared {
+                Ok(patch) => {
+                    if let Err(err) = self.submit_canvas_objects_in_room(patch) {
+                        self.set_status_warn(err);
+                    }
+                }
+                Err(err) => self.set_status_warn(err.message()),
+            }
+            return;
+        }
+        let (nc, np, ns) = (charts.len(), pictures.len(), shapes.len());
+        let focus = (si, self.sel.0, self.sel.1);
+        let intent = sheetcore::tx::TxIntent::DeleteCanvasObjects {
+            sheet: si,
+            charts,
+            pictures,
+            shapes,
+        };
+        match self.execute_local_tx(intent, Some(label.to_owned()), focus) {
+            Ok(_) => {
+                self.clear_canvas_focus();
+                self.dialogs.collab_chart_app.pic_crop_dlg = None;
+                self.dialogs.collab_chart_app.tb_dlg = None;
+                self.chart_studio.inline_title_modal = None;
+                self.sanitize_canvas_focus();
+                self.set_status_info(if crate::i18n::is_en() {
+                    format!(
+                        "Deleted {} object(s): {nc} chart(s), {np} picture(s), {ns} shape(s) (Ctrl+Z to restore)",
+                        nc + np + ns
+                    )
+                } else {
+                    format!(
+                        "已删除 {} 个对象：图表 {nc}、图片 {np}、形状 {ns}（Ctrl+Z 可恢复）",
+                        nc + np + ns
+                    )
+                });
+            }
+            Err(err) => self.set_status_warn(err.message()),
         }
     }
 

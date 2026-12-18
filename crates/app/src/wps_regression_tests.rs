@@ -4913,6 +4913,305 @@ fn find_replace_goto_tabs_share_one_window_and_keep_the_search() {
     assert!(app.find.open && app.find.tab == 0);
 }
 
+fn goto_selected_cells(app: &SheetApp) -> Vec<(u32, u32)> {
+    let mut cells: Vec<(u32, u32)> = app
+        .sel_rects()
+        .into_iter()
+        .flat_map(|(r1, c1, r2, c2)| (r1..=r2).flat_map(move |r| (c1..=c2).map(move |c| (r, c))))
+        .collect();
+    cells.sort_unstable();
+    cells
+}
+
+fn goto_dialog_frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1100.0, 900.0))),
+            events,
+            ..Default::default()
+        },
+        |ctx| app.find_dialog(ctx),
+    )
+}
+
+/// Click (or double-click) the visible dialog text `name`, as a real pointer would.
+fn goto_dialog_click(app: &mut SheetApp, ctx: &egui::Context, name: &str, double: bool) {
+    // ~1 s of idle frames (egui counts a triple click within 2 × 0.3 s) so earlier
+    // clicks never chain into this one.
+    for _ in 0..60 {
+        let _ = goto_dialog_frame(app, ctx, vec![]);
+    }
+    let out = goto_dialog_frame(app, ctx, vec![]);
+    let pos = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t)
+                if t.galley.job.text == name && s.clip_rect.contains(t.visual_bounding_rect().center()) =>
+            {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("visible dialog text {name:?}"));
+    for _ in 0..if double { 2 } else { 1 } {
+        for pressed in [true, false] {
+            let _ = goto_dialog_frame(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+}
+
+fn goto_run_keys(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+    let mut input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0))),
+        ..Default::default()
+    };
+    input.events = events;
+    let _ = ctx.run(input, |ctx| app.handle_keys(ctx));
+}
+
+fn goto_key(key: Key) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+fn goto_data_sheet(app: &mut SheetApp) {
+    let sh = app.wb.sheet_mut(0);
+    let cell = |value, formula: Option<&str>| sheetcore::model::Cell { value, formula: formula.map(Into::into) };
+    sh.set(0, 0, cell(Value::Number(1.0), None));
+    sh.set(1, 0, cell(Value::Text("甲".into()), None));
+    sh.set(2, 0, cell(Value::Bool(true), None));
+    sh.set(3, 0, cell(Value::Number(2.0), Some("=A1*2")));
+    sh.set(4, 0, cell(Value::Text("甲乙".into()), Some("=A2&\"乙\"")));
+    app.sel = (6, 2);
+    app.sel_end = (6, 2);
+}
+
+#[test]
+fn goto_data_combines_constants_and_formulas_with_type_filters() {
+    use crate::wps_menus::{SpecialOptions, SpecialTarget};
+    let _env = crate::test_env::TestEnv::new("goto-data-filters");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    goto_data_sheet(&mut app);
+    let mut pick = |constants, formulas, numbers, text| {
+        app.sel = (6, 2);
+        app.sel_end = (6, 2);
+        app.doc.view.extra_sel.clear();
+        app.select_special_with_options(
+            SpecialTarget::Data,
+            SpecialOptions { constants, formulas, numbers, text, ..SpecialOptions::default() },
+        );
+        (goto_selected_cells(&app), app.status.clone())
+    };
+    let all: Vec<(u32, u32)> = (0..5).map(|r| (r, 0)).collect();
+    assert_eq!(pick(true, true, true, true).0, all, "常量与公式同时勾选应一次选中两类");
+    assert_eq!(pick(true, true, true, false).0, vec![(0, 0), (2, 0), (3, 0)], "去掉文本后只剩数字与逻辑值");
+    assert_eq!(pick(false, true, false, true).0, vec![(4, 0)], "仅公式 + 仅文本");
+    assert_eq!(pick(true, false, true, true).0, vec![(0, 0), (1, 0), (2, 0)], "仅常量");
+
+    let (cells, status) = pick(false, false, true, true);
+    assert_eq!(cells, vec![(6, 2)], "两类都不勾选时不得改动选区");
+    assert!(status.contains("常量") && status.contains("公式"), "{status}");
+    app.select_special_with_options(
+        SpecialTarget::Data,
+        SpecialOptions { numbers: false, text: false, bools: false, errors: false, ..SpecialOptions::default() },
+    );
+    assert_eq!(goto_selected_cells(&app), vec![(6, 2)], "类型全不勾选时不得改动选区");
+    assert!(app.status.contains("子类型"), "{}", app.status);
+
+    // The ribbon's single-category commands keep their old meaning.
+    app.select_special(SpecialTarget::Formulas);
+    assert_eq!(goto_selected_cells(&app), vec![(3, 0), (4, 0)]);
+    app.sel = (6, 2);
+    app.sel_end = (6, 2);
+    app.doc.view.extra_sel.clear();
+    app.select_special(SpecialTarget::Constants);
+    assert_eq!(goto_selected_cells(&app), vec![(0, 0), (1, 0), (2, 0)]);
+}
+
+#[test]
+fn goto_dialog_data_row_picks_constants_and_formulas_together() {
+    let _env = crate::test_env::TestEnv::new("goto-dialog-data-row");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    goto_data_sheet(&mut app);
+
+    app.ribbon_action("GotoSpecialOpen", &ctx);
+    goto_dialog_click(&mut app, &ctx, "数据（常量 / 公式）", false);
+    let st = app.dialogs.cell_sheet.goto_dlg.as_ref().expect("go-to dialog stays open");
+    assert_eq!(st.special, crate::wps_menus::SpecialTarget::Data);
+    assert!(st.data_constants && st.data_formulas, "默认常量与公式都勾选");
+    // Both category boxes and the type boxes are shown for the Data row.
+    goto_dialog_click(&mut app, &ctx, "文本", false);
+    assert!(!app.dialogs.cell_sheet.goto_dlg.as_ref().unwrap().sub_text);
+    goto_dialog_click(&mut app, &ctx, "数据（常量 / 公式）", true);
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_none(), "双击直接定位并关闭");
+    assert_eq!(goto_selected_cells(&app), vec![(0, 0), (2, 0), (3, 0)]);
+
+    // From a single cell the search covers the used range again.
+    app.sel = (6, 2);
+    app.sel_end = (6, 2);
+    app.doc.view.extra_sel.clear();
+    app.ribbon_action("GotoSpecialOpen", &ctx);
+    goto_dialog_click(&mut app, &ctx, "数据（常量 / 公式）", false);
+    goto_dialog_click(&mut app, &ctx, "常量", false);
+    let st = app.dialogs.cell_sheet.goto_dlg.as_ref().unwrap();
+    assert!(!st.data_constants && st.data_formulas);
+    let _ = goto_dialog_frame(&mut app, &ctx, vec![goto_key(Key::Enter)]);
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_none());
+    assert_eq!(goto_selected_cells(&app), vec![(3, 0), (4, 0)], "只勾公式时只选公式");
+}
+
+const GOTO_PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC, 0x33, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+#[test]
+fn goto_objects_selects_every_kind_and_delete_removes_them_in_one_undo_step() {
+    use crate::app_state::CanvasFocus;
+    use crate::wps_menus::SpecialTarget;
+    let env = crate::test_env::TestEnv::new("goto-objects-mixed-delete");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    app.sel = (8, 3);
+    app.sel_end = (8, 3);
+
+    app.select_special(SpecialTarget::Objects);
+    assert_eq!(app.canvas_focus(), &CanvasFocus::Grid);
+    assert!(app.status.contains("未找到"), "{}", app.status);
+
+    {
+        let sh = app.wb.sheet_mut(0);
+        for (r, label, v) in [(0, "月份", 0.0), (1, "一月", 120.0), (2, "二月", 180.0), (3, "三月", 240.0)] {
+            sh.set(r, 0, sheetcore::model::Cell { value: Value::Text(label.into()), formula: None });
+            if r > 0 {
+                sh.set(r, 1, sheetcore::model::Cell { value: Value::Number(v), formula: None });
+            }
+        }
+        sh.textboxes = vec![
+            sheetcore::textbox::TextBox { id: 1, name: "形状1".into(), text: "说明".into(), ..Default::default() },
+            sheetcore::textbox::TextBox { id: 2, name: "形状2".into(), ..Default::default() },
+        ];
+        sh.textboxes_dirty = true;
+    }
+    // Shapes alone reuse the existing multi-shape selection (move / align / delete all work).
+    app.select_special(SpecialTarget::Objects);
+    assert_eq!(app.canvas_focus(), &CanvasFocus::Shape { primary: 1, selected: vec![0, 1] });
+
+    {
+        let sh = app.wb.sheet_mut(0);
+        let mut chart = sheetcore::chart_write::chart_from_selection(
+            sh, "Sheet1", (0, 0, 3, 1), "营收", sheetcore::charts::ChartKind::Column,
+        );
+        chart.anchor = (2, 4, 12, 9);
+        sh.charts.push(chart);
+        sh.charts_dirty = true;
+        sh.pictures.push(sheetcore::pic::Picture {
+            part: "xl/media/goto1.png".into(),
+            name: "图片 1".into(),
+            rect: (14, 1, 17, 3),
+            off: [0, 0, 120_000, 120_000],
+            data: Some(std::sync::Arc::new(GOTO_PNG_1X1.to_vec())),
+            ..Default::default()
+        });
+        sh.pictures_dirty = true;
+    }
+    let objects = CanvasFocus::Objects { charts: vec![0], pictures: vec![0], shapes: vec![0, 1] };
+
+    // Real entry: Go To → double-click 「对象」.
+    app.ribbon_action("GotoSpecialOpen", &ctx);
+    goto_dialog_click(&mut app, &ctx, "对象", true);
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_none());
+    assert_eq!(app.canvas_focus(), &objects, "{}", app.status);
+    assert!(app.status.contains("4 个对象"), "{}", app.status);
+
+    // Copy/cut must not silently act on the cells underneath.
+    app.clipboard.clip = None;
+    goto_run_keys(&mut app, &ctx, vec![egui::Event::Copy]);
+    goto_run_keys(&mut app, &ctx, vec![egui::Event::Cut]);
+    assert!(app.clipboard.clip.is_none());
+    assert_eq!(app.canvas_focus(), &objects);
+    assert!(!app.undo.can_undo());
+
+    goto_run_keys(&mut app, &ctx, vec![goto_key(Key::Escape)]);
+    assert_eq!(app.canvas_focus(), &CanvasFocus::Grid, "Esc 取消混选");
+    app.select_special(SpecialTarget::Objects);
+    assert_eq!(app.canvas_focus(), &objects);
+
+    // Protected objects: Delete is refused without history or changes.
+    let mut prot = sheetcore::protection::SheetProtection::default();
+    prot.sheet = true;
+    prot.objects = true;
+    prot.perms.edit_objects = false;
+    app.wb.sheet_mut(0).protection = Some(prot);
+    goto_run_keys(&mut app, &ctx, vec![goto_key(Key::Delete)]);
+    let sh = app.wb.sheet(0);
+    assert_eq!((sh.charts.len(), sh.pictures.len(), sh.textboxes.len()), (1, 1, 2));
+    assert!(!app.undo.can_undo());
+    app.wb.sheet_mut(0).protection = None;
+
+    let counts = |app: &SheetApp| {
+        let sh = app.wb.sheet(0);
+        (sh.charts.len(), sh.pictures.len(), sh.textboxes.len())
+    };
+    goto_run_keys(&mut app, &ctx, vec![goto_key(Key::Delete)]);
+    assert_eq!(counts(&app), (0, 0, 0), "{}", app.status);
+    assert_eq!(app.canvas_focus(), &CanvasFocus::Grid);
+    assert!(app.wb.sheet(0).value(1, 0) == Value::Text("一月".into()), "Delete 不得清除底下的单元格");
+
+    let path = env.path("goto_objects.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    let sh = reopened.sheet(0);
+    assert_eq!((sh.charts.len(), sh.pictures.len(), sh.textboxes.len()), (0, 0, 0));
+
+    assert!(app.apply_undo(false), "{}", app.status);
+    assert_eq!(counts(&app), (1, 1, 2));
+    assert!(!app.undo.can_undo(), "混选删除只占一个撤销步骤");
+    assert_eq!(app.wb.sheet(0).textboxes[0].text, "说明");
+    sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    let sh = reopened.sheet(0);
+    assert_eq!((sh.charts.len(), sh.pictures.len(), sh.textboxes.len()), (1, 1, 2));
+    assert_eq!(sh.charts[0].title, "营收");
+
+    assert!(app.apply_undo(true), "{}", app.status);
+    assert_eq!(counts(&app), (0, 0, 0));
+    assert!(app.apply_undo(false), "{}", app.status);
+    assert_eq!(counts(&app), (1, 1, 2));
+
+    // Objects removed underneath the selection (undo, remote edits) shrink it to a valid set.
+    app.select_special(SpecialTarget::Objects);
+    app.wb.sheet_mut(0).pictures.clear();
+    app.sanitize_canvas_focus();
+    assert_eq!(app.canvas_focus(), &CanvasFocus::Objects { charts: vec![0], pictures: vec![], shapes: vec![0, 1] });
+    app.wb.sheet_mut(0).charts.clear();
+    app.sanitize_canvas_focus();
+    assert_eq!(app.canvas_focus(), &CanvasFocus::Shape { primary: 1, selected: vec![0, 1] });
+}
+
 #[test]
 fn wps_ctrl_g_dialog_keyboard_history_multirange_tables_and_validation() {
     let _env = crate::test_env::TestEnv::new("wps-ctrl-g-dialog");

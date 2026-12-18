@@ -44,6 +44,8 @@ pub(crate) enum SeriesPreset {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SpecialTarget {
+    /// WPS「数据」：常量与公式可同时勾选，再按数字/文本/逻辑值/错误过滤。
+    Data,
     Formulas,
     Constants,
     Blanks,
@@ -67,6 +69,7 @@ impl SpecialTarget {
     pub(crate) fn label(self) -> &'static str {
         let tr = crate::i18n::pick;
         match self {
+            SpecialTarget::Data => tr("数据", "Data"),
             SpecialTarget::Formulas => tr("公式", "Formulas"),
             SpecialTarget::Constants => tr("常量", "Constants"),
             SpecialTarget::Blanks => tr("空值", "Blanks"),
@@ -91,6 +94,9 @@ impl SpecialTarget {
 /// 定位条件的细分过滤选项（对应 WPS / Excel 的子复选框与级别/相同单选）
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct SpecialOptions {
+    /// 「数据」：是否包含常量 / 公式（单独的「常量」「公式」条件忽略这两项）
+    pub constants: bool,
+    pub formulas: bool,
     pub numbers: bool,
     pub text: bool,
     pub bools: bool,
@@ -104,6 +110,8 @@ pub(crate) struct SpecialOptions {
 impl Default for SpecialOptions {
     fn default() -> Self {
         Self {
+            constants: true,
+            formulas: true,
             numbers: true,
             text: true,
             bools: true,
@@ -120,7 +128,10 @@ pub(crate) struct GotoDlgState {
     pub tab: u8,
     pub target_ref: String,
     pub special: SpecialTarget,
-    /// 公式/常量子类型过滤（数字/文本/逻辑值/错误值）
+    /// 「数据」包含的类别：常量 / 公式（可同时勾选）
+    pub data_constants: bool,
+    pub data_formulas: bool,
+    /// 数据子类型过滤（数字/文本/逻辑值/错误值）
     pub sub_numbers: bool,
     pub sub_text: bool,
     pub sub_bools: bool,
@@ -3935,6 +3946,8 @@ impl SheetApp {
             tab,
             target_ref: default_ref,
             special: SpecialTarget::Blanks,
+            data_constants: true,
+            data_formulas: true,
             sub_numbers: true,
             sub_text: true,
             sub_bools: true,
@@ -4075,23 +4088,18 @@ impl SheetApp {
                     self.status = tr("当前工作表未找到任何对象", "No objects found on this worksheet").into();
                     return;
                 }
-                let picked = if np > 0 {
-                    self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(0));
-                    tr("图片", "picture")
-                } else if nt > 0 {
-                    self.set_canvas_focus(crate::app_state::CanvasFocus::shape_single(0));
-                    tr("文本框", "text box")
-                } else {
-                    self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
-                    tr("图表", "chart")
-                };
+                self.set_canvas_focus(crate::app_state::CanvasFocus::from_objects(
+                    (0..nc).collect(),
+                    (0..np).collect(),
+                    (0..nt).collect(),
+                ));
                 self.status = if en {
                     format!(
-                        "Selected {picked} ({total} object(s) on sheet: {np} picture(s), {nt} text box(es), {nc} chart(s))"
+                        "Selected all {total} object(s) on this sheet: {nc} chart(s), {np} picture(s), {nt} shape(s). Press Delete to remove them"
                     )
                 } else {
                     format!(
-                        "已选中{picked}对象（本表共 {total} 个对象：图片 {np}、文本框 {nt}、图表 {nc}）"
+                        "已选中本表全部 {total} 个对象：图表 {nc}、图片 {np}、形状 {nt}，按 Delete 可一次删除"
                     )
                 };
                 return;
@@ -4107,8 +4115,18 @@ impl SheetApp {
             _ => {}
         }
 
-        if matches!(target, SpecialTarget::Formulas | SpecialTarget::Constants)
-            && !opts.numbers
+        if target == SpecialTarget::Data && !opts.constants && !opts.formulas {
+            self.status = tr(
+                "定位「数据」时请至少勾选「常量」或「公式」",
+                "Check Constants or Formulas to go to \"Data\"",
+            )
+            .into();
+            return;
+        }
+        if matches!(
+            target,
+            SpecialTarget::Data | SpecialTarget::Formulas | SpecialTarget::Constants
+        ) && !opts.numbers
             && !opts.text
             && !opts.bools
             && !opts.errors
@@ -4193,6 +4211,7 @@ impl SheetApp {
             target,
             SpecialTarget::Blanks
                 | SpecialTarget::VisibleCells
+                | SpecialTarget::Data
                 | SpecialTarget::Formulas
                 | SpecialTarget::Constants
                 | SpecialTarget::Errors
@@ -4303,28 +4322,37 @@ impl SheetApp {
             }
         } else if matches!(
             target,
-            SpecialTarget::Formulas
+            SpecialTarget::Data
+                | SpecialTarget::Formulas
                 | SpecialTarget::Constants
                 | SpecialTarget::Errors
                 | SpecialTarget::Comments
         ) {
             let mut pts: Vec<(u32, u32)> = Vec::new();
             match target {
-                SpecialTarget::Formulas => {
-                    for (cr, view) in sh.formula_cells() {
-                        if in_search(cr.row, cr.col) && matches_sub(view.value_cow().as_ref()) {
-                            pts.push((cr.row, cr.col));
+                SpecialTarget::Data | SpecialTarget::Formulas | SpecialTarget::Constants => {
+                    // 「数据」= 勾选的常量 ∪ 勾选的公式；两类格子互斥，各扫一遍即可。
+                    let (want_formulas, want_constants) = match target {
+                        SpecialTarget::Formulas => (true, false),
+                        SpecialTarget::Constants => (false, true),
+                        _ => (opts.formulas, opts.constants),
+                    };
+                    if want_formulas {
+                        for (cr, view) in sh.formula_cells() {
+                            if in_search(cr.row, cr.col) && matches_sub(view.value_cow().as_ref()) {
+                                pts.push((cr.row, cr.col));
+                            }
                         }
                     }
-                }
-                SpecialTarget::Constants => {
-                    for (cr, cell) in sh.iter() {
-                        if cell.formula.is_none()
-                            && !matches!(cell.value, Value::Empty)
-                            && in_search(cr.row, cr.col)
-                            && matches_sub(&cell.value)
-                        {
-                            pts.push((cr.row, cr.col));
+                    if want_constants {
+                        for (cr, cell) in sh.iter() {
+                            if cell.formula.is_none()
+                                && !matches!(cell.value, Value::Empty)
+                                && in_search(cr.row, cr.col)
+                                && matches_sub(&cell.value)
+                            {
+                                pts.push((cr.row, cr.col));
+                            }
                         }
                     }
                 }
@@ -4789,9 +4817,8 @@ impl SheetApp {
                     let left_w = cols[0].available_width();
                     cols[0].spacing_mut().item_spacing.y = 2.0;
                     for (t, txt) in [
+                        (SpecialTarget::Data, tr("数据（常量 / 公式）", "Data (constants / formulas)")),
                         (SpecialTarget::Blanks, tr("空值", "Blanks")),
-                        (SpecialTarget::Constants, tr("常量", "Constants")),
-                        (SpecialTarget::Formulas, tr("公式", "Formulas")),
                         (SpecialTarget::Errors, tr("错误值", "Errors")),
                         (SpecialTarget::MergedCells, tr("合并单元格", "Merged cells")),
                         (SpecialTarget::VisibleCells, tr("可见单元格 (Alt+;)", "Visible cells only (Alt+;)")),
@@ -4819,13 +4846,27 @@ impl SheetApp {
 
                 // 3) 细分选项条（按所选条件动态展示）
                 if st.tab == 1 {
-                    if matches!(st.special, SpecialTarget::Formulas | SpecialTarget::Constants) {
+                    if matches!(
+                        st.special,
+                        SpecialTarget::Data | SpecialTarget::Formulas | SpecialTarget::Constants
+                    ) {
                         ui.add_space(6.0);
                         ui_kit::hairline(ui);
                         ui.add_space(4.0);
+                        if st.special == SpecialTarget::Data {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(tr("包含:", "Include:"))
+                                        .size(ui_kit::T_BODY)
+                                        .color(pal.text_weak),
+                                );
+                                ui.checkbox(&mut st.data_constants, tr("常量", "Constants"));
+                                ui.checkbox(&mut st.data_formulas, tr("公式", "Formulas"));
+                            });
+                        }
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(tr("子类型:", "Subtypes:"))
+                                RichText::new(tr("数据类型:", "Data types:"))
                                     .size(ui_kit::T_BODY)
                                     .color(pal.text_weak),
                             );
@@ -4952,6 +4993,8 @@ impl SheetApp {
             self.select_special_with_options(
                 sp,
                 SpecialOptions {
+                    constants: st.data_constants,
+                    formulas: st.data_formulas,
                     numbers: st.sub_numbers,
                     text: st.sub_text,
                     bools: st.sub_bools,
