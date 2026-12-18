@@ -21,7 +21,9 @@ mod net_seeder;
 mod net_cursor;
 #[path = "net_snapshot_cache.rs"]
 mod net_snapshot_cache;
-pub(crate) use cell_shift::{cell_shift_ops, paste_cell_ops, pivot_sync_ops};
+pub(crate) use cell_shift::{
+    BAND_DELETE_NEEDS_UPGRADE, cell_shift_ops, paste_cell_ops, pivot_sync_ops,
+};
 use cell_shift::{
     CellShiftHost, RoomTxPending, ShiftPending, finish_shift_snapshot, reject_pending_room_tx,
     reject_pending_shift, structural_anchor,
@@ -9648,6 +9650,17 @@ impl Net {
             })
         }
     }
+    pub(crate) fn supports_band_delete_tx(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_none_or(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_band_delete_tx())
+            })
+        } else {
+            self.supports_room_tx() && self.protocol_negotiation().is_some_and(|n| {
+                n.is_allowed() && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_BAND_DELETE
+            })
+        }
+    }
     pub fn protocol_upgrade_notice(&self) -> Option<String> {
         lock_unpoison(&self.protocol_upgrade_notice).clone()
     }
@@ -17663,6 +17676,7 @@ fn join_session(
                                         | RoomTxPatch::DeleteRowIntervals(_)
                                         | RoomTxPatch::AxisStructural(_)
                                         | RoomTxPatch::Subtotal(_)
+                                        | RoomTxPatch::DeleteBandRows(_)
                                 ) || matches!(&*patch, RoomTxPatch::SheetTab(st) if st.changes_sheet_topology())
                                 {
                                     shift_seq = shift_seq.max(seq);

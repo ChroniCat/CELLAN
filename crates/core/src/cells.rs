@@ -424,13 +424,10 @@ pub(crate) fn try_insert(sheet: &mut Sheet, rect: (u32, u32, u32, u32), shift: S
     true
 }
 
-/// 一次删除列带内的多段行，下方单元格按 `rows` 的映射上移。
-pub(crate) fn delete_band_rows(
-    sheet: &mut Sheet,
-    (c1, c2): (u32, u32),
-    rows: &crate::structural::RowDeleteMap,
-) {
-    let top = rows.min_at();
+/// 按 `map` 一次搬动列带内的全部行，被删的行随之消失。
+pub(crate) fn move_band_rows(sheet: &mut Sheet, map: &crate::band_delete::BandMap) {
+    let (c1, c2) = map.cols();
+    let top = map.min_row();
     let Some((used_r2, used_c2)) = used(sheet) else {
         return;
     };
@@ -438,19 +435,16 @@ pub(crate) fn delete_band_rows(
         return;
     }
     let c2_eff = c2.min(used_c2);
-    sheet.remap_col_band_rows(c1, c2_eff, top, |r| rows.map(r));
-    shift_ray_metadata(sheet, (top, c1, used_r2, c2_eff), |r, c| Some((rows.map(r)?, c)));
+    sheet.remap_col_band_rows(c1, c2_eff, top, |r| map.map_row(r));
+    shift_ray_metadata(sheet, (top, c1, used_r2, c2_eff), |r, c| map.map_coord(r, c));
     let before_len = sheet.merges.len();
     let mut merges_changed = false;
     sheet.merges.retain_mut(|m| {
-        if m.0 < top || m.1 < c1 || m.3 > c2 {
-            return true;
-        }
-        let Some((r1, r2)) = rows.map_range(m.0, m.2) else {
+        let Some(next) = map.map_merge(*m) else {
             return false;
         };
-        merges_changed |= (r1, r2) != (m.0, m.2);
-        (m.0, m.2) = (r1, r2);
+        merges_changed |= next != *m;
+        *m = next;
         true
     });
     sheet.merges_dirty |= merges_changed || sheet.merges.len() != before_len;

@@ -4,6 +4,7 @@ use super::SheetApp;
 use crate::net::CoordEpoch;
 use sheetcore::{
     band_delete::BandRowIntervals,
+    band_delete_sync::{DeleteBandRowsPatch, MAX_DELETE_BANDS},
     cell_shift_patch::CellShiftPatch,
     refs::Axis,
     sync::CellShiftPhase,
@@ -16,8 +17,6 @@ use std::sync::Arc;
 
 /// 逐格记录撤销的单次位移最多波及的单元格数。
 const MAX_SPARSE_SHIFT_CELLS: u64 = 200_000;
-/// 批量删除时每个列带都要改写一遍全表引用，列带过多会失去一次完成的意义。
-const MAX_DELETE_BANDS: usize = 256;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct OutboxCoord {
@@ -188,6 +187,8 @@ pub(super) struct ShiftIntro {
     pub(crate) applying_room_axis_structural: bool,
     /// True only while applying a host-confirmed `RoomTxPatch::Subtotal` through `execute_local_tx`.
     pub(crate) applying_room_subtotal: bool,
+    /// True only while applying a host-confirmed `RoomTxPatch::DeleteBandRows` through `execute_local_tx`.
+    pub(crate) applying_room_band_delete: bool,
     /// Single-slot Host-local cache of the just-prepared or just-validated `RoomTxPatch`
     /// (`AxisStructural` Forward/Undo/Redo and `ConditionalPaste` Forward/Undo/Redo) so
     /// immediate loopback `NetEvent::CheckRoomTx` (and inline `queue_room_paste` self-check)
@@ -230,6 +231,7 @@ impl ShiftIntro {
         self.applying_room_delete_row_intervals = false;
         self.applying_room_axis_structural = false;
         self.applying_room_subtotal = false;
+        self.applying_room_band_delete = false;
         self.host_validated_room_tx = None;
         self.history_patch_preverified = false;
         self.clear_peer_shift_tracking();
@@ -1179,13 +1181,9 @@ impl SheetApp {
             && let [(top, bottom)] = band.rows[..]
         {
             let rect = (top, band.cols.0, bottom, band.cols.1);
-            if self.net.is_some() || self.single_shift_up_fits(si, rect) {
+            if self.single_shift_up_fits(si, rect) {
                 return Some(rect);
             }
-        } else if self.net.is_some() {
-            self.status =
-                "当前协作会话暂不支持一次删除多段单元格并上移，可改用“删除整行”或逐段删除".into();
-            return None;
         }
         if bands.len() > MAX_DELETE_BANDS {
             self.status = "选区的列分布过于零散，请缩小选区后再删除单元格".into();
@@ -1207,6 +1205,7 @@ impl SheetApp {
         !batch_only && u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) <= MAX_SPARSE_SHIFT_CELLS
     }
 
+    /// 离线时立即提交。协作时先由主持人确认，各成员再各自重放同一组列带。
     fn execute_band_delete(&mut self, si: usize, bands: Vec<BandRowIntervals>) {
         const LABEL: &str = "删除单元格";
         let intent = TxIntent::from_delete_band_row_intervals(si, bands.clone());
@@ -1234,44 +1233,63 @@ impl SheetApp {
             }
         }
 
-        let top = bands.iter().map(BandRowIntervals::first_row).min().unwrap_or(0);
-        let cols = bands.first().map_or((0, 0), |b| b.cols);
-        let count = sheetcore::band_delete::deleted_cell_count(&bands);
-        let kept_hidden = !self.wb.sheet(si).hidden_rows.is_empty();
-        let pivots_before: Vec<_> = self.wb.pivots.iter().map(|p| (p.id, p.spec.source)).collect();
+        if self.net.is_some() {
+            let sent = DeleteBandRowsPatch::prepare(&self.wb, si, bands, "")
+                .and_then(|patch| self.request_room_tx(RoomTxPatch::DeleteBandRows(patch)));
+            self.status = match sent {
+                Ok(_) => format!("正在等待主持人确认{LABEL}"),
+                Err(reason) => reason,
+            };
+            return;
+        }
+        let before = BandDeleteReport::before(&self.wb, si);
         let focus = (si, self.sel.0, self.sel.1);
-        let effects = match self.execute_local_tx(intent, Some(LABEL.into()), focus) {
-            Ok((_, effects)) => effects,
-            Err(TxError::NoOp) => return,
-            Err(err) => {
-                self.status = err.message().into();
-                return;
+        match self.execute_local_tx(intent, Some(LABEL.into()), focus) {
+            Ok((_, effects)) => {
+                self.finish_band_delete(si, &bands, &before, effects.detached_sources, true);
             }
-        };
+            Err(TxError::NoOp) => {}
+            Err(err) => self.status = err.message().into(),
+        }
+    }
 
-        // 原来的多段选区已失去意义，停在删除起点之后的第一行可见行。
-        let last_row = sheetcore::sync::MAX_ROWS - 1;
-        let row = self
-            .wb
-            .sheet(si)
-            .hidden_rows
-            .complement_in(top, last_row)
-            .first()
-            .map_or(top, |r| r.0);
-        self.interaction.nav_rect = None;
-        self.doc.view.extra_sel.clear();
-        self.doc.view.bump_extra_sel_rev();
-        self.sel = (row, cols.0);
-        self.sel_end = (row, cols.1);
-        self.ensure_visible();
+    /// 删除完成后收起选区并说明连带变化，离线提交和主持人确认后共用。
+    fn finish_band_delete(
+        &mut self,
+        si: usize,
+        bands: &[BandRowIntervals],
+        before: &BandDeleteReport,
+        detached_sources: bool,
+        collapse_selection: bool,
+    ) {
+        if collapse_selection {
+            // 原来的多段选区已失去意义，停在删除起点之后的第一行可见行。
+            let top = bands.iter().map(BandRowIntervals::first_row).min().unwrap_or(0);
+            let cols = bands.first().map_or((0, 0), |b| b.cols);
+            let last_row = sheetcore::sync::MAX_ROWS - 1;
+            let row = self
+                .wb
+                .sheet(si)
+                .hidden_rows
+                .complement_in(top, last_row)
+                .first()
+                .map_or(top, |r| r.0);
+            self.interaction.nav_rect = None;
+            self.doc.view.extra_sel.clear();
+            self.doc.view.bump_extra_sel_rev();
+            self.sel = (row, cols.0);
+            self.sel_end = (row, cols.1);
+            self.ensure_visible();
+        }
 
+        let count = sheetcore::band_delete::deleted_cell_count(bands);
         self.status = format!("已删除 {count} 个单元格，下方单元格已上移");
-        if kept_hidden {
+        if before.kept_hidden {
             self.status.push_str("（筛选隐藏行已保留）");
         }
-        let removed = pivots_before.len().saturating_sub(self.wb.pivots.len());
+        let removed = before.pivots.len().saturating_sub(self.wb.pivots.len());
         let resized = self.wb.pivots.iter().any(|p| {
-            pivots_before.iter().any(|&(id, source)| id == p.id && source != p.spec.source)
+            before.pivots.iter().any(|&(id, source)| id == p.id && source != p.spec.source)
         });
         if resized {
             self.status.push_str("；透视表数据源范围已同步，刷新透视表后更新结果");
@@ -1280,7 +1298,7 @@ impl SheetApp {
             self.status
                 .push_str(&format!("；已移除 {removed} 个报表区域被删除的透视表"));
         }
-        if effects.detached_sources {
+        if detached_sources {
             self.status
                 .push_str("；部分数据源的绑定区域已失效，请重新选择区域并导入");
         }
@@ -2339,6 +2357,24 @@ impl SheetApp {
         res.is_ok()
     }
 
+    /// 返回是否有外部数据源的绑定区域因删除而失效。
+    fn apply_room_band_delete_locally(
+        &mut self,
+        patch: &DeleteBandRowsPatch,
+        forward: bool,
+        label: &str,
+    ) -> Option<bool> {
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        self.doc.collab.shift_intro.applying_room_band_delete = true;
+        let res = self.execute_local_tx(
+            TxIntent::from_delete_band_rows_patch(Arc::new(patch.clone()), forward),
+            Some(label.to_string()),
+            focus,
+        );
+        self.doc.collab.shift_intro.applying_room_band_delete = false;
+        res.ok().map(|(_, effects)| effects.detached_sources)
+    }
+
     fn apply_room_delete_row_intervals_locally(
         &mut self,
         patch: &sheetcore::room_tx::DeleteRowIntervalsPatch,
@@ -2435,6 +2471,9 @@ impl SheetApp {
                 "协作主持人或房间成员版本较旧，请所有成员升级客户端后再执行{}",
                 patch.label()
             ));
+        }
+        if patch.needs_band_delete_gen10() && !net.supports_band_delete_tx() {
+            return Err(crate::net::BAND_DELETE_NEEDS_UPGRADE.into());
         }
         self.check_room_tx_inner(net.site, CellShiftPhase::Forward, &patch, skip_wb_matches)?;
         let Ok(id) = getrandom::u64() else {
@@ -2552,6 +2591,22 @@ impl SheetApp {
                     || !self.apply_room_subtotal_locally(sp, redo, &label)
                 {
                     self.status = "分类汇总区域或关联内容已更改，已保留历史记录".into();
+                    return false;
+                }
+                self.finish_room_tx_history_owned(id, phase, patch, false);
+                self.status = if redo {
+                    format!("已重做{label}")
+                } else {
+                    format!("已撤销{label}")
+                };
+                return true;
+            }
+            if let RoomTxPatch::DeleteBandRows(bd) = &*patch {
+                let checked = self.check_band_delete(bd, redo);
+                if checked.is_err() || self.apply_room_band_delete_locally(bd, redo, &label).is_none() {
+                    self.status = checked
+                        .err()
+                        .unwrap_or_else(|| "关联工作表已更改，已保留历史记录".into());
                     return false;
                 }
                 self.finish_room_tx_history_owned(id, phase, patch, false);
@@ -2744,6 +2799,15 @@ impl SheetApp {
                     } else {
                         ap.check_protection_and_conflicts(&self.wb, true)?;
                         return Err("目标行列或关联内容已由其他成员修改，请重新操作".into());
+                    }
+                }
+                RoomTxPatch::DeleteBandRows(bd) => {
+                    if let Some(next) = bd.canonical_forward(&self.wb) {
+                        skip_wb_matches = true;
+                        Arc::new(RoomTxPatch::DeleteBandRows(next))
+                    } else {
+                        bd.check_conflicts(&self.wb, true)?;
+                        return Err(BAND_DELETE_CHANGED.into());
                     }
                 }
                 RoomTxPatch::Subtotal(sp) => {
@@ -3143,6 +3207,32 @@ impl SheetApp {
                 }
                 Ok(())
             }
+            RoomTxPatch::DeleteBandRows(bd) => {
+                if skip_wb_matches {
+                    self.check_band_delete_protection(bd, forward)?;
+                } else {
+                    self.check_band_delete(bd, forward)?;
+                }
+                let now = self.lock_now();
+                let locks = &self.doc.collab.locks;
+                let moved = locks
+                    .conflicts_band_rows(bd.target_sheet(), &bd.bands, site, now)
+                    .map(|((r, c), holder)| (r, c, holder));
+                let guarded = || {
+                    bd.formula_guard_coords(forward).into_iter().find_map(|(si, r, c)| {
+                        locks.holder_other(si, r, c, site, now).map(|holder| (r, c, holder))
+                    })
+                };
+                if let Some((r, c, holder)) = moved.or_else(guarded) {
+                    return Err(format!(
+                        "{} 正在编辑 {}，请待其完成后再{}",
+                        holder.name,
+                        sheetcore::cell_name(r, c),
+                        bd.label()
+                    ));
+                }
+                Ok(())
+            }
             RoomTxPatch::Subtotal(sp) => {
                 sp.check_protection_and_conflicts(&self.wb, forward)?;
                 if !sp.matches(&self.wb, forward) {
@@ -3194,6 +3284,46 @@ impl SheetApp {
                 Ok(())
             }
         }
+    }
+
+    /// 发起人、主持人和离线历史回放共用的内容与保护校验。
+    fn check_band_delete(&self, patch: &DeleteBandRowsPatch, forward: bool) -> Result<(), String> {
+        patch.check_conflicts(&self.wb, forward)?;
+        if !patch.matches(&self.wb, forward) {
+            return Err(if forward {
+                BAND_DELETE_CHANGED.into()
+            } else {
+                "删除后引用过被删单元格的公式已更改，无法撤销，已保留历史记录".into()
+            });
+        }
+        self.check_band_delete_protection(patch, forward)
+    }
+
+    /// 受保护的工作表上，位移经过的锁定单元格和会被改写的锁定公式都不允许改动。
+    fn check_band_delete_protection(
+        &self,
+        patch: &DeleteBandRowsPatch,
+        forward: bool,
+    ) -> Result<(), String> {
+        let si = patch.target_sheet();
+        let sh = self.wb.sheets.get(si).ok_or("目标工作表已更改，请重新操作")?;
+        for band in patch.bands.iter().filter(|_| sh.protection.is_some()) {
+            let bottom = band.rows.last().map_or(0, |r| r.1);
+            let rect = (band.first_row(), band.cols.0, bottom, band.cols.1);
+            let op = sheetcore::structural::CellShift::new(
+                rect,
+                sheetcore::cells::Shift::Vertical,
+                !forward,
+            );
+            let extent = moved_extent(sh, rect, false, if forward { 0 } else { op.count() });
+            let formulas = op.affected_formula_positions(sh, &sh.name);
+            if Self::rect_has_protected_locked_cell(&self.wb, sh, extent)
+                || formulas.iter().any(|&(r, c)| self.cell_locked_on(si, r, c))
+            {
+                return Err("工作表受保护：目标区域含锁定单元格，不能删除单元格".into());
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn commit_room_tx(
@@ -3719,6 +3849,82 @@ impl SheetApp {
                 true
             }
             RoomTxPatch::AxisStructural(_) => unreachable!("handled above"),
+            RoomTxPatch::DeleteBandRows(bd) => {
+                let sheet = bd.target_sheet();
+                let pre_cov = self.capture_pre_structural_coverage();
+                let names_before: Vec<String> =
+                    self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                let before = BandDeleteReport::before(&self.wb, sheet);
+                let biff8 = self.wb.biff8_source.is_some();
+                let ops = if first_ts > 0 { bd.cell_ops(site, first_ts, phase) } else { Vec::new() };
+                // 等待确认期间选区已移到别处时，不再把它拉回删除位置。
+                let still_selected = self.sheet_idx == sheet
+                    && (bd.deletes_within(self.sel_rect())
+                        || self.doc.view.extra_sel.iter().any(|&rect| bd.deletes_within(rect)));
+                let Some(detached) = self.apply_room_band_delete_locally(bd, forward, label) else {
+                    self.resync_room_cell_shift();
+                    return false;
+                };
+                let cancelled_edit = self.on_live_band_rows_committed(
+                    site,
+                    bd,
+                    phase,
+                    ops,
+                    &names_before,
+                    biff8,
+                    first_ts,
+                    seq,
+                    old_seq,
+                    pre_clock,
+                );
+                self.record_post_structural_coverage(pre_cov);
+                if local {
+                    if let Some(net) = &self.net {
+                        net.finish_structure();
+                    }
+                    if bd.is_reversible() {
+                        self.finish_room_tx_history(
+                            id,
+                            phase,
+                            Arc::new(TxPatch::DeleteBandRows(bd.clone())),
+                        );
+                    } else {
+                        self.undo.clear();
+                    }
+                    match phase {
+                        CellShiftPhase::Undo => self.status = format!("已撤销{label}"),
+                        CellShiftPhase::Redo => self.status = format!("已重做{label}"),
+                        CellShiftPhase::Forward => {
+                            self.finish_band_delete(
+                                sheet,
+                                &bd.bands,
+                                &before,
+                                detached,
+                                still_selected,
+                            );
+                            if !bd.is_reversible() {
+                                self.status.push_str("；删除内容过多，协作期间不支持撤销");
+                            }
+                        }
+                    }
+                } else {
+                    let (u_depth, r_depth) = self.undo.depth();
+                    let cleared_local_undo = u_depth > 0 || r_depth > 0;
+                    self.undo.clear();
+                    self.record_remote_note_revision(site, "远端删除单元格", sheet, label.into());
+                    let who = self.peer_display_name(site);
+                    let action = if forward { label.to_owned() } else { format!("撤销{label}") };
+                    if cleared_local_undo {
+                        self.set_status_warn(format!("{who}：{action}（本地撤销记录已清空）"));
+                    } else {
+                        self.set_status_info(format!("{who}：{action}"));
+                    }
+                }
+                if cancelled_edit {
+                    self.status.push_str("；当前编辑的单元格已被删除，已取消编辑");
+                }
+                true
+            }
             RoomTxPatch::Subtotal(sp) => {
                 let pre_cov = self.capture_pre_structural_coverage();
                 let names_before: Vec<String> =
@@ -4246,7 +4452,6 @@ impl SheetApp {
             net.set_shift_seq(seq);
         }
 
-        let mut cancelled_edit = false;
         let map_opt = |mut r: u32, mut c: u32| -> Option<(u32, u32)> {
             for op in steps {
                 let next = sheetcore::sync::shift_structural_coord(r, c, op)?;
@@ -4303,7 +4508,70 @@ impl SheetApp {
         {
             let _ = peer.apply_batch(ops);
         }
+        self.follow_committed_coords(sheet, map_opt, clamp_coord)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn on_live_band_rows_committed(
+        &mut self,
+        site: u32,
+        patch: &DeleteBandRowsPatch,
+        phase: CellShiftPhase,
+        ops: Vec<sheetcore::sync::Op>,
+        names_before: &[String],
+        biff8: bool,
+        first_ts: u64,
+        seq: u64,
+        old_seq: u64,
+        pre_clock: u64,
+    ) -> bool {
+        let my_site = self.net.as_ref().map_or(0, |n| n.site);
+        let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+        let forward = !matches!(phase, CellShiftPhase::Undo);
+        let sheet = patch.target_sheet();
+        self.doc.collab.shift_intro.record_live_shift(
+            !hosting && site == my_site,
+            first_ts,
+            ops.len(),
+            seq,
+            old_seq,
+            pre_clock,
+        );
+        if let Some(net) = self.net.as_ref() {
+            net.set_shift_seq(seq);
+            self.doc.collab.outbox.shift_band_rows(
+                self.doc_uid,
+                &net.outbox_session_id(),
+                names_before,
+                patch,
+                forward,
+                biff8,
+            );
+        }
+        let batch = patch.structural_batch(forward);
+        self.doc.collab.locks.shift_structural_batch(sheet, &batch);
+        if let Some(peer) = self.doc.collab.peer.as_mut() {
+            peer.shift_structural_batch_for_source(names_before, sheet, &batch, biff8);
+            if !ops.is_empty() {
+                let _ = peer.apply_batch(ops);
+            }
+        }
+        self.follow_committed_coords(
+            sheet,
+            |r, c| batch.map_coord(r, c),
+            |r, c| patch.follow_cell(&batch, r, c),
+        )
+    }
+
+    /// Move the local lock, in-progress edit, remote cursors and selection with their cells.
+    /// Returns whether the cell being edited was deleted and its edit cancelled.
+    fn follow_committed_coords(
+        &mut self,
+        sheet: usize,
+        map_opt: impl Fn(u32, u32) -> Option<(u32, u32)>,
+        clamp_coord: impl Fn(u32, u32) -> (u32, u32),
+    ) -> bool {
+        let mut cancelled_edit = false;
         if let Some((ls, lr, lc)) = self.doc.collab.my_lock
             && ls == sheet
         {
@@ -4651,6 +4919,23 @@ impl SheetApp {
                     }
                 }
             }
+        }
+    }
+}
+
+const BAND_DELETE_CHANGED: &str = "要删除的单元格已由其他成员修改，请重新选择后再删除";
+
+/// 删除前的状态，用来说明删除带来的连带变化。
+struct BandDeleteReport {
+    pivots: Vec<(u64, (u32, u32, u32, u32))>,
+    kept_hidden: bool,
+}
+
+impl BandDeleteReport {
+    fn before(wb: &sheetcore::Workbook, sheet: usize) -> Self {
+        Self {
+            pivots: wb.pivots.iter().map(|p| (p.id, p.spec.source)).collect(),
+            kept_hidden: !wb.sheet(sheet).hidden_rows.is_empty(),
         }
     }
 }

@@ -7,9 +7,9 @@ use eframe::egui;
 use sheetcore::pivot::Agg;
 use sheetcore::pivot_engine::PivotTableModel;
 use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
-use sheetcore::{Cell, Sheet, Value};
+use sheetcore::{Cell, Sheet, Value, Workbook};
 
-fn number(v: f64) -> Cell {
+pub(crate) fn number(v: f64) -> Cell {
     Cell { value: Value::Number(v), formula: None }
 }
 
@@ -21,9 +21,14 @@ fn formula(f: String) -> Cell {
     Cell { value: Value::Empty, formula: Some(f.into()) }
 }
 
-/// A:D 为“部门、金额、税额、备注”，第二张表上有以整块数据为源的透视表。
 fn ledger(app: &mut SheetApp, rows: u32) {
-    let sh = app.wb.sheet_mut(0);
+    ledger_book(&mut app.wb, rows);
+    app.recalc_all_and_deps_adaptive();
+}
+
+/// A:D 为“部门、金额、税额、备注”，第二张表上有以整块数据为源的透视表。
+pub(crate) fn ledger_book(wb: &mut Workbook, rows: u32) {
+    let sh = wb.sheet_mut(0);
     for (c, h) in ["部门", "金额", "税额", "备注"].iter().enumerate() {
         sh.set(0, c as u32, text(h));
     }
@@ -34,7 +39,7 @@ fn ledger(app: &mut SheetApp, rows: u32) {
         sh.set(r, 3, text(&format!("第{r}笔")));
     }
     let (name, identity) = (sh.name.clone(), sh.identity);
-    app.wb.sheets.push(Sheet::new("汇总"));
+    wb.sheets.push(Sheet::new("汇总"));
     let mut model = PivotTableModel::new(
         "PT1".into(),
         name.clone(),
@@ -57,12 +62,11 @@ fn ledger(app: &mut SheetApp, rows: u32) {
         },
     );
     model.rect = (2, 0, 5, 1);
-    app.wb.pivots.push(model);
-    app.wb.sheets[1].set(0, 5, formula(format!("=SUM({name}!B2:B{})", rows + 1)));
-    app.recalc_all_and_deps_adaptive();
+    wb.pivots.push(model);
+    wb.sheets[1].set(0, 5, formula(format!("=SUM({name}!B2:B{})", rows + 1)));
 }
 
-fn filter_sales_and_pick_visible(app: &mut SheetApp, ctx: &egui::Context, rows: u32) {
+pub(crate) fn filter_sales_and_pick_visible(app: &mut SheetApp, ctx: &egui::Context, rows: u32) {
     select(app, (3, 0, 3, 0));
     app.ctx_menu_run(CtxAct::FilterByCellValue, 0, ctx);
     assert_eq!(app.wb.sheet(0).filter.as_ref().unwrap().range, (0, 0, rows, 3));
@@ -70,7 +74,7 @@ fn filter_sales_and_pick_visible(app: &mut SheetApp, ctx: &egui::Context, rows: 
     app.select_special(SpecialTarget::VisibleCells);
 }
 
-fn select(app: &mut SheetApp, (r1, c1, r2, c2): (u32, u32, u32, u32)) {
+pub(crate) fn select(app: &mut SheetApp, (r1, c1, r2, c2): (u32, u32, u32, u32)) {
     app.sel = (r1, c1);
     app.sel_end = (r2, c2);
     app.interaction.nav_rect = None;
@@ -193,39 +197,39 @@ fn protected_sheet_rejects_visible_delete_up_without_changes() {
 }
 
 #[test]
-fn room_rejects_multi_block_delete_up_atomically_and_still_shifts_one_block() {
+fn room_multi_block_delete_up_commits_once_and_still_shifts_one_block() {
     let env = crate::test_env::TestEnv::new("visible-delete-up-room");
     let ctx = egui::Context::default();
     let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
-        for r in 2..6 {
+        for r in 2..8 {
             wb.sheet_mut(0).set(r, 0, number(f64::from(r * 10)));
         }
     });
-    let cells = |app: &SheetApp| {
-        (0..8)
-            .flat_map(|r| (0..3).map(move |c| (r, c)))
-            .map(|(r, c)| app.wb.sheet(0).value(r, c))
-            .collect::<Vec<_>>()
+    let column = |app: &SheetApp| {
+        (0..8).map(|r| app.wb.sheet(0).value(r, 0).display()).collect::<Vec<_>>().join(",")
     };
-    let before = cells(&guest);
+    assert_eq!(column(&guest), "2,1,20,30,40,50,60,70");
     let depth = guest.undo.depth();
     select(&mut guest, (1, 0, 1, 0));
     guest.doc.view.extra_sel.push((3, 0, 3, 0));
     guest.doc.view.bump_extra_sel_rev();
     guest.ctx_menu_run(CtxAct::DeleteShiftUp, 0, &ctx);
-    assert!(guest.status.contains("协作会话暂不支持"), "{}", guest.status);
-    assert_eq!(cells(&guest), before);
-    assert_eq!(guest.undo.depth(), depth);
+    assert!(guest.status.contains("等待主持人确认"), "{}", guest.status);
+    assert_eq!(column(&guest), "2,1,20,30,40,50,60,70", "确认前不改动本地内容");
+    let after = "2,20,40,50,60,70,,";
+    until(&mut host, &mut guest, |h, g| column(h) == after && column(g) == after);
+    assert!(guest.status.contains("已删除 2 个单元格"), "{}", guest.status);
+    assert_eq!(guest.sel_rects(), vec![(1, 0, 1, 0)]);
+    assert_eq!(guest.undo.depth(), (depth.0 + 1, 0), "多段删除只占一步撤销");
 
-    // 相邻的两段就是一个矩形，照常走协作位移。
-    let expected = host.wb.sheet(0).value(3, 0);
+    // 相邻的两段就是一个矩形，照常走单次协作位移。
     select(&mut guest, (1, 0, 1, 0));
     guest.doc.view.extra_sel.push((2, 0, 2, 0));
     guest.doc.view.bump_extra_sel_rev();
     guest.ctx_menu_run(CtxAct::DeleteShiftUp, 0, &ctx);
-    until(&mut host, &mut guest, |h, g| {
-        h.wb.sheet(0).value(1, 0) == expected && g.wb.sheet(0).value(1, 0) == expected
-    });
+    assert!(guest.status.contains("单元格位移"), "{}", guest.status);
+    let after = "2,50,60,70,,,,";
+    until(&mut host, &mut guest, |h, g| column(h) == after && column(g) == after);
 }
 
 /// 完整界面入口的耗时：`--ignored --nocapture` 单独实测。

@@ -3679,6 +3679,17 @@ pub(crate) fn estimate_tx_patch_bytes(patch: &crate::tx::TxPatch) -> usize {
                     .sum::<usize>()
                 + estimate_structural_undo_delta_bytes(&p.undo)
         }
+        TxPatch::DeleteBandRows(p) => {
+            size_of::<crate::tx::DeleteBandRowsPatch>()
+                + p.sheet_names.iter().map(|(_, n)| size_of::<(usize, String)>() + n.len()).sum::<usize>()
+                + p.bands.iter().map(|b| size_of_val(b) + size_of_val(&b.rows[..])).sum::<usize>()
+                + p.label.len()
+                + p.style_palette
+                    .iter()
+                    .map(|(st, ex)| estimate_cell_style_bytes(st) + ex.estimated_bytes())
+                    .sum::<usize>()
+                + p.undo.as_deref().map_or(0, estimate_structural_undo_delta_bytes)
+        }
         TxPatch::Subtotal(p) => {
             size_of::<crate::tx::SubtotalPatch>()
                 + p.sheet_names.capacity() * size_of::<(usize, String)>()
@@ -10739,6 +10750,10 @@ impl UndoStack {
                 let r = p.intent.region();
                 (p.target_sheet(), r.0, r.1)
             }
+            crate::tx::TxPatch::DeleteBandRows(p) => {
+                let (row, col) = p.first_cell();
+                (p.target_sheet(), row, col)
+            }
         };
         self.push_tx_delta(
             label,
@@ -10801,6 +10816,7 @@ impl UndoStack {
                         | crate::tx::TxPatch::Table(_)
                         | crate::tx::TxPatch::AxisStructural(_)
                         | crate::tx::TxPatch::Subtotal(_)
+                        | crate::tx::TxPatch::DeleteBandRows(_)
                 ) {
                     sheet_ids
                         .iter()

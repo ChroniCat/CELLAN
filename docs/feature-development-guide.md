@@ -14,7 +14,7 @@
 | 粘贴、剪切、填充 | [传递策略](../crates/core/src/transfer.rs) 和对应家族入口 | 声明目标、清源、格式、属性、跨表范围。先完成所有预检再修改 |
 | 异步计划 | [PreparedEdit / CommitGuard](../crates/app/src/tx_exec.rs) 及相应后台任务入口 | 提交前复核文档、工作表、坐标和计划依赖。相同显示值可能已换了输入所有者 |
 | 批注、列宽、筛选等 | commit_meta_tx 和统一元数据出口 | 队列发送使用 enqueue_collab_sheet_meta。需要即时结果及回滚时使用 send_ordered_sheet_meta |
-| 结构变更 | [structural_ops](../crates/app/src/structural_ops.rs) 和 CoordTransform | 保留坐标映射、待发队列顺序及协作冲突处理。多段单元格删除后上移用 [TxIntent::from_delete_band_row_intervals](../crates/core/src/band_delete.rs) 一次提交，不循环执行单次位移。该入口暂无协作补丁，房间内须明确拒绝 |
+| 结构变更 | [structural_ops](../crates/app/src/structural_ops.rs) 和 CoordTransform | 保留坐标映射、待发队列顺序及协作冲突处理。多段单元格删除后上移用 [TxIntent::from_delete_band_row_intervals](../crates/core/src/band_delete.rs) 一次提交，不循环执行单次位移。协作房间走 [DeleteBandRowsPatch](../crates/core/src/band_delete_sync.rs) 房间事务（协议第 10 代，`PROTOCOL_GEN_BAND_DELETE`），单个矩形碰到透视表数据源或筛选区时同样改走该补丁；宿主按自己的工作簿复核被删内容摘要、编辑锁和保护后整笔确认，成员重放同一操作。房间内有第 9 代客户端时整笔拒绝并提示升级；房间用过后旧客户端不能加入。撤销载荷超过 20 万格时仍可删除，但协作期间不可撤销 |
 | 一次新增多张工作表 | `SheetTabIntent::AppendMany` → execute_local_tx，范例为[拆分工作表](../crates/app/src/wps_data_tools/split.rs) | 在工作线程生成好整批 `Sheet`，提交前用 `settle_sheets` 按最新状态换算样式并避开同名表。整批只占一个撤销步骤。协作房间自动转为一笔事务，单次上限 256 张表、20 万单元格，超出时在发送前说明 |
 
 显示可读取计算结果。复制输入、生成历史和发送编辑应使用 `authored_input` 或 `input_state`。通过公共执行层处理保护、租约、历史、版本、重算及协作。业务代码不取得 `&mut Workbook`、`&mut Sheet`、`&mut UndoStack` 或 `&mut Net`。如果新功能需要额外能力，先为公共层设计一项有明确写入范围和回放语义的能力。

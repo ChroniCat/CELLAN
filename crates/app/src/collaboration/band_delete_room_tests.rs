@@ -1,0 +1,424 @@
+//! 协作房间里“筛选 → 定位可见单元格 → 删除单元格 → 下方上移”的真实连接回归：
+//! 两个方向的收敛、编辑锁、过期请求、重放、旧客户端、撤销重做和后加入成员。
+use super::peer_equality_b3_tests::{
+    connect_room, handshake_peer, join_late_gen6, make_app, poll_until,
+};
+use crate::SheetApp;
+use crate::cell_shift_band_tests::{filter_sales_and_pick_visible, ledger_book, number, select};
+use crate::ctx_menu_ops::CtxAct;
+use crate::data_reorder::{sort_apps_with_baseline, until};
+use eframe::egui;
+use sheetcore::band_delete::BandRowIntervals;
+use sheetcore::room_tx::{DeleteBandRowsPatch, RoomTxPatch};
+use sheetcore::sync::{CellShiftPhase, PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_MIN_SUPPORTED};
+use sheetcore::{Value, Workbook};
+use std::sync::Arc;
+
+const ROWS: u32 = 31;
+const WAIT: u64 = 8_000;
+
+fn ledger() -> Workbook {
+    let mut wb = Workbook::new_blank();
+    ledger_book(&mut wb, ROWS);
+    sheetcore::formula::recalc_all(&mut wb);
+    wb
+}
+
+/// 用户能看到或会被存盘的内容，包括数值、公式、筛选、隐藏行和透视表范围。
+fn visible_state(app: &SheetApp) -> Vec<String> {
+    let mut out = Vec::new();
+    for sheet in &app.wb.sheets {
+        for (key, cell, _) in sheet.iter_with_styles() {
+            let Some(cell) = cell.map(|c| c.to_cell()) else { continue };
+            out.push(format!("{} {},{} {:?} {:?}", sheet.name, key.row, key.col, cell.value, cell.formula));
+        }
+        out.push(format!("{:?}", sheet.filter.as_ref().map(|f| {
+            let mut allows: Vec<_> = f
+                .allows
+                .iter()
+                .map(|(col, set)| (*col, set.iter().cloned().collect::<std::collections::BTreeSet<_>>()))
+                .collect();
+            allows.sort();
+            (f.range, allows)
+        })));
+        out.push(format!("{:?}", sheet.hidden_rows.intervals()));
+        out.push(format!("{:?}", sheet.merges.as_slice()));
+    }
+    out.push(format!("{:?}", app.wb.pivots.iter().map(|p| (p.spec.source, p.rect)).collect::<Vec<_>>()));
+    out
+}
+
+fn assert_same(app: &SheetApp, expected: &[String], who: &str) {
+    let state = visible_state(app);
+    for (a, b) in state.iter().zip(expected) {
+        assert_eq!(a, b, "{who}");
+    }
+    assert_eq!(state.len(), expected.len(), "{who}");
+}
+
+fn settled(app: &SheetApp) -> bool {
+    !app.net.as_ref().unwrap().pending_structure()
+}
+
+fn pick(app: &mut SheetApp, rects: &[(u32, u32, u32, u32)]) {
+    select(app, rects[0]);
+    app.doc.view.extra_sel.extend_from_slice(&rects[1..]);
+    app.doc.view.bump_extra_sel_rev();
+}
+
+fn delete_up(app: &mut SheetApp) {
+    app.ctx_menu_run(CtxAct::DeleteShiftUp, 0, &egui::Context::default());
+}
+
+/// 同样的操作在离线工作簿上的结果，协作各方都应与它一致。
+fn offline_states() -> (Vec<String>, Vec<String>) {
+    let ctx = egui::Context::default();
+    let mut app = make_app(ledger(), "Offline");
+    filter_sales_and_pick_visible(&mut app, &ctx, ROWS);
+    let before = visible_state(&app);
+    delete_up(&mut app);
+    assert!(app.status.contains("已删除 40 个单元格"), "{}", app.status);
+    (before, visible_state(&app))
+}
+
+#[test]
+fn room_visible_delete_up_matches_offline_from_both_sides_with_undo_redo_and_late_join() {
+    let env = crate::test_env::TestEnv::new("band-delete-room-parity");
+    let ctx = egui::Context::default();
+    let (before, after) = offline_states();
+    for guest_acts in [true, false] {
+        let (mut host, mut guest, port) = connect_room(ledger(), "band.xlsx", None);
+        let hidden = {
+            let actor = if guest_acts { &mut guest } else { &mut host };
+            filter_sales_and_pick_visible(actor, &ctx, ROWS);
+            actor.wb.sheet(0).hidden_rows.clone()
+        };
+        poll_until(&mut [&mut host, &mut guest], WAIT, "filter converges", |p| {
+            p.iter().all(|a| a.wb.sheet(0).hidden_rows == hidden && settled(a))
+        });
+        let depth = if guest_acts { guest.undo.depth() } else { host.undo.depth() };
+
+        delete_up(if guest_acts { &mut guest } else { &mut host });
+        poll_until(&mut [&mut host, &mut guest], WAIT, "delete converges", |p| {
+            p.iter().all(|a| a.wb.pivots[0].spec.source == (0, 0, 21, 3) && settled(a))
+        });
+        assert_same(&host, &after, "host");
+        assert_same(&guest, &after, "guest");
+        let (actor, other) = if guest_acts { (&guest, &host) } else { (&host, &guest) };
+        assert!(actor.status.contains("已删除 40 个单元格"), "{}", actor.status);
+        assert!(actor.status.contains("透视表数据源范围已同步"), "{}", actor.status);
+        assert_eq!(actor.sel_rects().len(), 1, "多段选区应收回");
+        assert_eq!(actor.undo.depth(), (depth.0 + 1, 0));
+        assert!(other.status.contains("删除单元格"), "{}", other.status);
+
+        let late = join_late_gen6(port, "band.xlsx", 5, "Late", &mut host);
+        assert_same(&late, &after, "late joiner after delete");
+        drop(late);
+
+        for redo in [false, true, false] {
+            let actor = if guest_acts { &mut guest } else { &mut host };
+            actor.do_undo(redo);
+            let source = (0, 0, if redo { 21 } else { ROWS }, 3);
+            poll_until(&mut [&mut host, &mut guest], WAIT, "history converges", |p| {
+                p.iter().all(|a| a.wb.pivots[0].spec.source == source && settled(a))
+            });
+            let expected = if redo { &after } else { &before };
+            assert_same(&host, expected, "host history");
+            assert_same(&guest, expected, "guest history");
+        }
+        let late = join_late_gen6(port, "band.xlsx", 6, "Later", &mut host);
+        assert_same(&late, &before, "late joiner after undo");
+
+        // 撤销写回的内容随后还能正常编辑、保存。
+        host.wb.sheet_mut(0).set(3, 1, number(1000.0));
+        host.recalc_and_broadcast(&[(0, 3, 1)]);
+        poll_until(&mut [&mut host, &mut guest], WAIT, "edit after undo", |p| {
+            p[1].wb.sheets[1].value(0, 5) == Value::Number(f64::from(ROWS * (ROWS + 1) / 2 - 3 + 1000))
+        });
+        let path = env.path("band-room.xlsx");
+        sheetcore::xlsx::save(&path, &guest.wb).unwrap();
+        let reopened = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.sheet(0).value(3, 1), Value::Number(1000.0));
+        assert_eq!(reopened.pivots[0].spec.source, (0, 0, ROWS, 3));
+    }
+}
+
+#[test]
+fn room_single_block_over_pivot_source_or_filter_goes_through_band_delete() {
+    let _env = crate::test_env::TestEnv::new("band-delete-room-single");
+    let (mut host, mut guest, _) = connect_room(ledger(), "band.xlsx", None);
+    guest.wb.sheet_mut(0).filter = None;
+    let before = visible_state(&guest);
+    pick(&mut guest, &[(2, 0, 4, 3)]);
+    delete_up(&mut guest);
+    assert!(guest.status.contains("等待主持人确认删除单元格"), "{}", guest.status);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "pivot source shrinks", |p| {
+        p.iter().all(|a| a.wb.pivots[0].spec.source == (0, 0, ROWS - 3, 3) && settled(a))
+    });
+    assert_eq!(host.wb.sheet(0).value(2, 1), Value::Number(5.0));
+    assert_eq!(visible_state(&host), visible_state(&guest));
+    guest.do_undo(false);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "undo restores source", |p| {
+        p.iter().all(|a| a.wb.pivots[0].spec.source == (0, 0, ROWS, 3) && settled(a))
+    });
+    assert_same(&host, &before, "host");
+    assert_same(&guest, &before, "guest");
+}
+
+#[test]
+fn room_band_delete_waits_for_other_members_edit_lock() {
+    let _env = crate::test_env::TestEnv::new("band-delete-room-lock");
+    let (mut host, mut guest, _) = connect_room(ledger(), "band.xlsx", None);
+    let before = visible_state(&guest);
+    let rects = [(5, 0, 5, 3), (9, 0, 10, 3)];
+
+    // 主持人刚开始编辑会被上移的 C15，来宾还没收到编辑锁就发出删除。
+    host.sel = (14, 2);
+    host.sel_end = host.sel;
+    host.begin_edit(None);
+    host.poll_net();
+    assert_eq!(host.doc.collab.my_lock, Some((0, 14, 2)));
+    assert!(guest.doc.collab.locks.is_empty());
+    pick(&mut guest, &rects);
+    delete_up(&mut guest);
+    assert!(!settled(&guest), "{}", guest.status);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "host refuses", |p| settled(p[1]));
+    assert!(guest.status.contains("正在编辑 C15"), "{}", guest.status);
+
+    // 收到编辑锁之后在本地就拦下，不再发给主持人。
+    poll_until(&mut [&mut host, &mut guest], WAIT, "lease reaches guest", |p| {
+        p[1].lock_holder_on(0, 14, 2).is_some()
+    });
+    pick(&mut guest, &rects);
+    delete_up(&mut guest);
+    assert!(settled(&guest) && guest.status.contains("正在编辑 C15"), "{}", guest.status);
+    assert_same(&host, &before, "host");
+    assert_same(&guest, &before, "guest");
+    assert_eq!(guest.undo.depth(), (0, 0));
+
+    // 编辑位置在删除列带以外时互不影响。
+    host.cancel_edit();
+    host.sel = (14, 6);
+    host.sel_end = host.sel;
+    host.begin_edit(None);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "lease moves", |p| {
+        p[1].lock_holder_on(0, 14, 6).is_some() && p[1].lock_holder_on(0, 14, 2).is_none()
+    });
+    pick(&mut guest, &rects);
+    delete_up(&mut guest);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "delete beside an edit", |p| {
+        p.iter().all(|a| a.wb.pivots[0].spec.source == (0, 0, ROWS - 3, 3) && settled(a))
+    });
+    assert!(host.editing.is_some(), "列带以外的编辑不应被打断");
+    assert_eq!(host.doc.collab.my_lock, Some((0, 14, 6)));
+}
+
+#[test]
+fn room_band_delete_rejects_stale_content_and_keeps_concurrent_edits() {
+    let _env = crate::test_env::TestEnv::new("band-delete-room-stale");
+    let (mut host, mut guest, _) = connect_room(ledger(), "band.xlsx", None);
+    let rects = [(5, 0, 5, 3), (9, 0, 10, 3)];
+
+    // 来宾发出删除时，主持人已经改过其中一格。
+    host.wb.sheet_mut(0).set(9, 1, number(5_000.0));
+    host.recalc_and_broadcast(&[(0, 9, 1)]);
+    pick(&mut guest, &rects);
+    delete_up(&mut guest);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "stale request settles", |p| {
+        settled(p[1]) && p[1].wb.sheet(0).value(9, 1) == Value::Number(5_000.0)
+    });
+    assert_eq!(guest.undo.depth(), (0, 0));
+    assert_eq!(host.wb.pivots[0].spec.source, (0, 0, ROWS, 3), "{}", guest.status);
+    assert_eq!(visible_state(&host), visible_state(&guest));
+
+    // 主持人按自己的工作簿复核内容，不依赖消息到达的先后。
+    let site = guest.net.as_ref().unwrap().site;
+    let bands = BandRowIntervals::from_rects(&rects);
+    let mut stale = guest.wb.clone();
+    stale.sheet_mut(0).set(9, 1, number(9.0));
+    let request = DeleteBandRowsPatch::prepare(&stale, 0, bands, "").unwrap();
+    let request = Arc::new(RoomTxPatch::from(request));
+    let refused = host.validate_room_tx_request(site, CellShiftPhase::Forward, request.clone());
+    assert!(refused.unwrap_err().contains("已由其他成员修改"));
+
+    // 主持人才有的工作表保护同样由主持人拦下。
+    host.wb.sheet_mut(0).set(9, 1, number(9.0));
+    host.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection {
+        sheet: true,
+        ..Default::default()
+    });
+    let refused = host.validate_room_tx_request(site, CellShiftPhase::Forward, request);
+    assert!(refused.unwrap_err().contains("受保护"));
+    host.wb.sheet_mut(0).protection = None;
+    host.wb.sheet_mut(0).set(9, 1, number(5_000.0));
+
+    // 改动落在保留的行上时删除照常完成，新内容跟着上移。
+    pick(&mut guest, &rects);
+    delete_up(&mut guest);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "retry commits", |p| {
+        p.iter().all(|a| a.wb.pivots[0].spec.source == (0, 0, ROWS - 3, 3) && settled(a))
+    });
+    host.wb.sheet_mut(0).set(20, 1, number(777.0));
+    host.recalc_and_broadcast(&[(0, 20, 1)]);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "edit reaches guest", |p| {
+        p[1].wb.sheet(0).value(20, 1) == Value::Number(777.0)
+    });
+    guest.do_undo(false);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "undo keeps the edit", |p| {
+        p.iter().all(|a| {
+            a.wb.sheet(0).value(23, 1) == Value::Number(777.0)
+                && a.wb.pivots[0].spec.source == (0, 0, ROWS, 3)
+                && settled(a)
+        })
+    });
+    assert_eq!(host.wb.sheet(0).value(9, 1), Value::Number(5_000.0));
+    assert_eq!(visible_state(&host), visible_state(&guest));
+}
+
+#[test]
+fn room_band_delete_replays_once_and_recovers_receipt_after_reconnect() {
+    let env = crate::test_env::TestEnv::new("band-delete-room-receipt");
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+        for r in 0..12 {
+            wb.sheet_mut(0).set(r, 3, number(f64::from(r)));
+        }
+    });
+    let column = |app: &SheetApp| {
+        (0..12).map(|r| app.wb.sheet(0).value(r, 3).display()).collect::<Vec<_>>().join(",")
+    };
+    let rects = [(2, 3, 2, 3), (5, 3, 6, 3)];
+    let after = "0,1,3,4,7,8,9,10,11,,,";
+    let patch = DeleteBandRowsPatch::prepare(&guest.wb, 0, BandRowIntervals::from_rects(&rects), "");
+    let patch = Arc::new(RoomTxPatch::from(patch.unwrap()));
+    let id = 0x4241_4e44;
+    let request = |app: &SheetApp, phase| {
+        app.net.as_ref().unwrap().request_room_tx(id, phase, patch.clone())
+    };
+    request(&guest, CellShiftPhase::Forward).unwrap();
+    until(&mut host, &mut guest, |h, g| column(h) == after && column(g) == after && settled(g));
+
+    // 来宾没收到确认就断线：重连时宿主补发回执，已删除的内容不会再删一次。
+    guest.undo.clear();
+    let net = guest.net.as_ref().unwrap();
+    net.arm_room_tx_pending_for_test(id, CellShiftPhase::Forward, patch.clone());
+    net.request_snapshot_resync();
+    until(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
+    until(&mut host, &mut guest, |_, g| {
+        g.doc.collab.joined_doc
+            && !g.doc.collab.in_snapshot
+            && !g.doc.collab.room_lost
+            && g.undo.depth() == (1, 0)
+            && settled(g)
+    });
+    assert_eq!((column(&host).as_str(), column(&guest).as_str()), (after, after));
+
+    // 同一请求重复到达时，宿主认出已处理过的编号。
+    request(&guest, CellShiftPhase::Forward).unwrap();
+    for _ in 0..40 {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!((column(&host).as_str(), column(&guest).as_str()), (after, after));
+    guest.net.as_ref().unwrap().finish_structure();
+
+    // 补回来的历史可以照常撤销、重做。
+    guest.do_undo(false);
+    let before = "0,1,2,3,4,5,6,7,8,9,10,11";
+    until(&mut host, &mut guest, |h, g| column(h) == before && column(g) == before && settled(g));
+    guest.do_undo(true);
+    until(&mut host, &mut guest, |h, g| column(h) == after && column(g) == after && settled(g));
+}
+
+#[test]
+fn room_band_delete_is_refused_whole_while_an_older_client_is_present() {
+    let _env = crate::test_env::TestEnv::new("band-delete-room-legacy");
+    let (mut host, mut guest, port) = connect_room(ledger(), "band.xlsx", None);
+    let before = visible_state(&host);
+    let rects = [(5, 0, 5, 3), (9, 0, 10, 3)];
+    let join = |site| {
+        std::thread::spawn(move || {
+            handshake_peer(port, "band.xlsx", site, PROTOCOL_GEN_MIN_SUPPORTED, true)
+        })
+    };
+    let wait = |host: &mut SheetApp, guest: &mut SheetApp, joining: std::thread::JoinHandle<_>| {
+        poll_until(&mut [host, guest], WAIT, "older client handshake", |_| joining.is_finished());
+        joining.join().unwrap()
+    };
+    let (older, _session, welcome) = wait(&mut host, &mut guest, join(7));
+    assert_eq!(welcome["t"], "Welcome", "{welcome}");
+    poll_until(&mut [&mut host, &mut guest], WAIT, "older client listed", |p| {
+        !p[0].net.as_ref().unwrap().supports_band_delete_tx()
+    });
+
+    // 主持人本地就拦下，来宾的请求由主持人拒绝，都没有改动任何单元格。
+    pick(&mut host, &rects);
+    delete_up(&mut host);
+    assert!(host.status.contains("请所有成员升级"), "{}", host.status);
+    pick(&mut guest, &rects);
+    delete_up(&mut guest);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "guest refused", |p| settled(p[1]));
+    assert!(guest.status.contains("请所有成员升级"), "{}", guest.status);
+    assert_same(&host, &before, "host");
+    assert_same(&guest, &before, "guest");
+    assert_eq!((host.undo.depth(), guest.undo.depth()), ((0, 0), (0, 0)));
+
+    // 旧客户端看得懂的单段位移不受影响。
+    pick(&mut guest, &[(2, 6, 2, 6)]);
+    delete_up(&mut guest);
+    assert!(guest.status.contains("单元格位移"), "{}", guest.status);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "single shift settles", |p| settled(p[1]));
+
+    drop(older);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "older client leaves", |p| {
+        p[0].net.as_ref().unwrap().supports_band_delete_tx()
+    });
+    pick(&mut guest, &rects);
+    delete_up(&mut guest);
+    poll_until(&mut [&mut host, &mut guest], WAIT, "delete after upgrade", |p| {
+        p.iter().all(|a| a.wb.pivots[0].spec.source == (0, 0, ROWS - 3, 3) && settled(a))
+    });
+
+    // 房间用过新操作后，旧客户端加入时得到升级提示。
+    let (_, _, denied) = wait(&mut host, &mut guest, join(8));
+    assert_eq!(denied["t"], "Denied", "{denied}");
+    assert!(denied["reason"].as_str().unwrap().contains("升级客户端"), "{denied}");
+
+    // 主持人还是旧版本时，来宾不发送请求。
+    let net = guest.net.as_ref().unwrap();
+    net.set_protocol_negotiation_for_test(Some(
+        sheetcore::sync::ProtocolNegotiation::UpgradeRecommended {
+            local_gen: PROTOCOL_GEN_CURRENT,
+            peer_gen: PROTOCOL_GEN_MIN_SUPPORTED,
+            min_required: PROTOCOL_GEN_MIN_SUPPORTED,
+        },
+    ));
+    pick(&mut guest, &rects);
+    delete_up(&mut guest);
+    assert!(settled(&guest) && guest.status.contains("请所有成员升级"), "{}", guest.status);
+}
+
+/// 撤销内容超过单条协作事务上限时仍可删除，并明确说明不能撤销。
+#[test]
+fn room_band_delete_without_undo_payload_says_so() {
+    let env = crate::test_env::TestEnv::new("band-delete-room-large");
+    let rows = 30_000u32;
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+        for r in 0..rows {
+            for c in 1..15 {
+                wb.sheet_mut(0).set(r, c, number(f64::from(r)));
+            }
+        }
+    });
+    let rects: Vec<_> = (0..rows).filter(|r| r % 2 == 1).map(|r| (r, 1, r, 14)).collect();
+    pick(&mut guest, &rects);
+    delete_up(&mut guest);
+    let last = Value::Number(f64::from(rows - 2));
+    until(&mut host, &mut guest, |h, g| {
+        [h, g].iter().all(|a| a.wb.sheet(0).value(rows / 2 - 1, 14) == last) && settled(g)
+    });
+    assert!(guest.status.contains("协作期间不支持撤销"), "{}", guest.status);
+    assert_eq!(guest.undo.depth(), (0, 0));
+    assert_eq!(host.wb.sheet(0).value(rows / 2, 14), Value::Empty);
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(2.0), "列带以外不动");
+}

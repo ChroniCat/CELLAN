@@ -3217,6 +3217,7 @@ pub fn collect_region(sheet: &Sheet, r1: u32, c1: u32, r2: u32, c2: u32) -> Hash
 /// Sorted, non-adjacent closed deletion intervals `[(lo_0, hi_0), ...]` (`lo_{j+1} >= hi_j + 2`)
 /// with prefix deleted row counts for `O(log K)` coordinate/range remapping and `O(|formula| log K)`
 /// single-pass formula rewriting.
+#[derive(Clone, Debug)]
 pub(crate) struct RowDeleteMap {
     pub(crate) intervals: Vec<(u32, u32)>,
     /// `prefix_deleted[i]` = total deleted rows across `intervals[..i]` (`len == intervals.len() + 1`).

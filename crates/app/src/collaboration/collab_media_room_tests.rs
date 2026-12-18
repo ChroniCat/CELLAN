@@ -16,13 +16,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sheetcore::cell_images::CellImage;
-use sheetcore::cell_shift_patch::CellShiftOverlay;
 use sheetcore::model::{Cell, Value, Workbook};
 use sheetcore::pic::{MediaDigest, Picture};
-use sheetcore::sync::{
-    COMPACT_TAG_MEDIA_CANCEL, COMPACT_TAG_MEDIA_CHUNK, COMPACT_TAG_MEDIA_ERROR,
-    COMPACT_TAG_MEDIA_GET, MediaErrorCode, Msg,
-};
+use sheetcore::sync::{COMPACT_TAG_MEDIA_CHUNK, COMPACT_TAG_MEDIA_ERROR, MediaErrorCode, Msg};
 use sheetcore::tx::CanvasObjectsPatch;
 
 use crate::collab_media::{GuestMediaCache, MediaPriority, RemotePartState};
@@ -1350,7 +1346,7 @@ fn collab_media_gen9_gen8_interop_and_gen7_reject() {
     let env = crate::test_env::TestEnv::new("collab-media-gen9-gen8-interop");
     env.sc("SC_HOST_ADDR", "127.0.0.1");
 
-    // Part A: Gen 9 Host with 1 small pic + 1 9 MiB pic (> Gen 8 8 MiB inline cap, < Gen 9 64 MiB cap).
+    // Part A: current Host with 1 small pic + 1 9 MiB pic (> Gen 8 8 MiB inline cap, < Gen 9 64 MiB cap).
     let small_bytes = make_unique_png_payload(9001, 4096);
     let nine_mb_bytes = make_unique_png_payload(9002, 9 * 1024 * 1024);
     let nine_mb_digest = MediaDigest::of_bytes(&nine_mb_bytes);
@@ -1382,83 +1378,23 @@ fn collab_media_gen9_gen8_interop_and_gen7_reject() {
     let invite =
         session_lock::format_share_invite_message("interop_media_host.xlsx", &addr.unwrap(), &secret);
 
-    // A1: Retired Gen 7 peer is rejected at handshake with upgrade guidance.
-    {
+    // A1: Gen 10 (multi-band delete) retired Gen 8 together with Gen 7. Neither can join, so the
+    //     legacy inline picture overlay is never produced for a member of a current room.
+    for (site, retired) in [(70u32, 7u16), (80, 8)] {
         let doc_c = doc_name.clone();
         let pw_c = pw.clone();
         let jh = std::thread::spawn(move || {
-            RawPeerConn::connect(port, 70, "Gen7Peer", &doc_c, &pw_c, 7, 7, true, true)
+            RawPeerConn::connect(port, site, "RetiredPeer", &doc_c, &pw_c, retired, retired, true, true)
         });
         while !jh.is_finished() {
             host.poll_net();
             std::thread::sleep(Duration::from_millis(5));
         }
-        let err = jh.join().unwrap().err().expect("Gen 7 must be denied");
+        let err = jh.join().unwrap().err().expect("retired generation must be denied");
         match err {
             Msg::Denied { reason } => assert!(reason.contains("升级"), "{reason}"),
-            other => panic!("expected Denied for Gen 7, got {other:?}"),
+            other => panic!("expected Denied for Gen {retired}, got {other:?}"),
         }
-    }
-
-    // A2: Gen 8 (N-1) peer receives legacy inline overlay (0 media manifest, skipped_pictures == 1,
-    //     0 Gen 9 compact media tags 0x0F..=0x12).
-    {
-        let doc_c = doc_name.clone();
-        let pw_c = pw.clone();
-        let jh = std::thread::spawn(move || {
-            RawPeerConn::connect(port, 80, "Gen8Peer", &doc_c, &pw_c, 8, 8, true, true)
-                .expect("Gen 8 peer must be welcomed")
-        });
-        while !jh.is_finished() {
-            host.poll_net();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let mut g8 = jh.join().unwrap();
-        let mut overlay_bytes = Vec::new();
-        loop {
-            host.poll_net();
-            let (_, tag, msg) = g8.read_frame();
-            assert!(
-                !matches!(
-                    tag,
-                    Some(
-                        COMPACT_TAG_MEDIA_GET
-                            | COMPACT_TAG_MEDIA_CHUNK
-                            | COMPACT_TAG_MEDIA_ERROR
-                            | COMPACT_TAG_MEDIA_CANCEL
-                    )
-                ),
-                "Gen 8 peer must NEVER receive Gen 9 media compact tags: {tag:?}"
-            );
-            match msg {
-                Msg::CellShiftOverlayPart {
-                    data, raw_data, ..
-                } => {
-                    if !raw_data.is_empty() {
-                        overlay_bytes.extend_from_slice(&raw_data);
-                    } else if !data.is_empty() {
-                        overlay_bytes.extend_from_slice(&hex::decode(&data).unwrap());
-                    }
-                }
-                Msg::MediaChunk { .. } | Msg::MediaError { .. } => {
-                    panic!("Gen 8 peer must NEVER receive Gen 9 media messages");
-                }
-                Msg::Snapshot { .. } | Msg::SnapshotChunk { last: true, .. } => break,
-                _ => {}
-            }
-        }
-        let ov: CellShiftOverlay =
-            serde_json::from_slice(&overlay_bytes).expect("decode Gen 8 legacy overlay");
-        assert!(
-            ov.picture_media_manifest().is_none(),
-            "Gen 8 peer must receive legacy inline overlay (picture_media_manifest == None)"
-        );
-        assert_eq!(
-            ov.skipped_pictures(),
-            1,
-            "Gen 8 legacy overlay must record skipped_pictures == 1 for the 9 MiB picture"
-        );
-        drop(g8);
     }
 
     // A3: Real Gen 9 guest joins the SAME host room and receives BOTH pictures (including the 9 MiB one!).
@@ -1491,160 +1427,46 @@ fn collab_media_gen9_gen8_interop_and_gen7_reject() {
     guest9.leave_session();
     host.leave_session();
 
-    // Part B: Mock Gen 8 TCP Host sending legacy inline overlay -> Real Gen 9 Guest hydrates inline
-    //         and sends ZERO Msg::MediaGet frames!
-    let mut legacy_wb = Workbook::new_blank();
-    legacy_wb.sheets[0].pictures.push(make_picture(
-        "xl/media/from_gen8_host.png",
-        "旧宿Inline图",
-        0,
-        PNG_1X1.to_vec(),
-    ));
-    let legacy_overlay = CellShiftOverlay::capture(&legacy_wb);
-    let legacy_ov_bytes = serde_json::to_vec(&legacy_overlay).unwrap();
-
+    // Part B: A retired Gen 8 host is refused before the password exchange. The guest sends no
+    //         Hello and no Msg::MediaGet, and keeps no partial room state.
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let mock_port = listener.local_addr().unwrap().port();
-    let saw_media_get = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let saw_media_get_srv = Arc::clone(&saw_media_get);
-    let stop_srv = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_srv_bg = Arc::clone(&stop_srv);
     let srv = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_millis(50)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let mut w = BufWriter::new(stream.try_clone().unwrap());
         let mut r = BufReader::new(stream);
-        let salt = [21u8; 16];
-        let room_salt = [23u8; 16];
-        let rk = sheetcore::wire::RoomKey::derive("pw-g8", &room_salt);
         let ch = Msg::ChallengeSalt {
             nonce: 808,
-            salt: sheetcore::wire::b64_encode(&salt),
-            room_salt: sheetcore::wire::b64_encode(&room_salt),
+            salt: sheetcore::wire::b64_encode(&[21u8; 16]),
+            room_salt: sheetcore::wire::b64_encode(&[23u8; 16]),
             protocol_gen: 8,
             min_protocol_gen: 8,
         };
         writeln!(w, "{}", serde_json::to_string(&ch).unwrap()).unwrap();
         w.flush().unwrap();
-
-        let mut sess = sheetcore::wire::Session::host_side(&rk, &salt);
-        let hello_line = loop {
-            let mut line = String::new();
-            match r.read_line(&mut line) {
-                Ok(n) if n > 0 => break line,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                other => panic!("mock Gen 8 host failed reading Hello: {other:?}"),
-            }
-        };
-        let _hello: Msg = serde_json::from_str(&sess.open(hello_line.trim()).unwrap()).unwrap();
-
-        let welcome = Msg::Welcome {
-            site: 2,
-            doc: "gen8-host.xlsx".into(),
-            peers: vec![(1, "Gen8Host".into(), 1)],
-            protocol_gen: 8,
-            min_protocol_gen: 8,
-            style_wire_version: 0,
-            delta_sync: false,
-            clock: 1,
-            batch_ops: true,
-            cell_shifts: true,
-            room_tx: true,
-            full_tx_overlay: true,
-            conditional_paste: true,
-            reorder_tx: true,
-            table_image_sync: true,
-            pivot_sync: true,
-            validation_sync: true,
-            table_filter_sync: true,
-            sort_permutation: true,
-            structural_ack: true,
-            thread_changes: true,
-            palette_styles: true,
-            room_id: "mock-gen8-room".into(),
-            watermark: 1,
-            structure_revision: 0,
-            binary_v3: false,
-            compact_v3: false,
-            acked_op_ts: 0,
-        };
-        writeln!(w, "{}", sess.seal(&serde_json::to_string(&welcome).unwrap())).unwrap();
-        let ov_msg = Msg::CellShiftOverlayPart {
-            seq: 0,
-            index: 0,
-            last: true,
-            data: hex::encode(&legacy_ov_bytes),
-            raw_data: Vec::new(),
-        };
-        writeln!(w, "{}", sess.seal(&serde_json::to_string(&ov_msg).unwrap())).unwrap();
-        writeln!(
-            w,
-            "{}",
-            sess.seal(&serde_json::to_string(&Msg::Snapshot { ops: Vec::new() }).unwrap())
-        )
-        .unwrap();
-        w.flush().unwrap();
-
-        // Keep socket open until guest completes snapshot & leaves (avoiding Windows TCP RST),
-        // while verifying ZERO MediaGet/MediaCancel frames are ever sent to Gen 8 host.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !stop_srv_bg.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
-            let mut line = String::new();
-            match r.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if let Some(plain) = sess.open(line.trim())
-                        && let Ok(Msg::MediaGet { .. } | Msg::MediaCancel { .. }) =
-                            serde_json::from_str::<Msg>(&plain)
-                    {
-                        saw_media_get_srv.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
-                Err(_) => break,
-            }
-        }
+        let mut line = String::new();
+        // EOF (or a reset) means the guest hung up without answering the challenge.
+        matches!(r.read_line(&mut line), Ok(0) | Err(_)) || line.trim().is_empty()
     });
-
     let mock_invite = session_lock::format_share_invite_message(
         "gen8-host.xlsx",
         &format!("127.0.0.1:{mock_port}"),
         "pw-g8",
     );
-    let mut g9_to_g8 = make_invite_guest(&mock_invite, "Gen9ToGen8");
+    let mut g10_to_g8 = make_invite_guest(&mock_invite, "Gen10ToGen8");
     poll_until(
-        &mut [&mut g9_to_g8],
+        &mut [&mut g10_to_g8],
         10,
-        "Gen 9 guest receives legacy inline picture from Gen 8 host",
-        |p| p[0].doc.collab.joined_doc && !p[0].doc.collab.in_snapshot,
+        "current guest refuses a retired Gen 8 host",
+        |p| p[0].net.is_none(),
     );
-    assert_eq!(g9_to_g8.wb.sheet(0).pictures.len(), 1);
-    assert_eq!(
-        g9_to_g8.wb.sheet(0).pictures[0].data.as_deref(),
-        Some(&PNG_1X1.to_vec()),
-        "Gen 9 guest must hydrate inline picture from Gen 8 host without media channel"
-    );
-    assert_eq!(g9_to_g8.doc.collab.media.network_requests_sent, 0);
-    g9_to_g8.leave_session();
-    stop_srv.store(true, std::sync::atomic::Ordering::Release);
-    srv.join().expect("mock Gen 8 server join");
-    assert!(
-        !saw_media_get.load(std::sync::atomic::Ordering::Acquire),
-        "Gen 9 guest talking to Gen 8 host must NEVER send Msg::MediaGet"
-    );
+    assert!(!g10_to_g8.doc.collab.joined_doc);
+    assert!(g10_to_g8.wb.sheet(0).pictures.is_empty());
+    assert_eq!(g10_to_g8.doc.collab.media.network_requests_sent, 0);
+    assert!(srv.join().expect("mock Gen 8 server join"), "guest must not answer a retired host");
 }
 
 #[test]

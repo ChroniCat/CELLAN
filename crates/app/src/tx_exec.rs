@@ -566,6 +566,7 @@ impl SheetApp {
             || self.doc.collab.shift_intro.applying_room_delete_row_intervals
             || self.doc.collab.shift_intro.applying_room_axis_structural
             || self.doc.collab.shift_intro.applying_room_subtotal
+            || self.doc.collab.shift_intro.applying_room_band_delete
         {
             TxDeliveryState::RemoteApplied
         } else if self.net.as_ref().is_some_and(|n| n.hosting) {

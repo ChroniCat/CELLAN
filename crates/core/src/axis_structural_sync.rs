@@ -77,7 +77,7 @@ fn valid_sheet_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= MAX_SHORT_TEXT
 }
 
-fn valid_sheet_name_table(sheet_names: &[(usize, String)]) -> bool {
+pub(crate) fn valid_sheet_name_table(sheet_names: &[(usize, String)]) -> bool {
     if sheet_names.is_empty() || sheet_names.len() > MAX_SHEET_INDEX {
         return false;
     }
@@ -286,7 +286,7 @@ impl FormulaGuard {
             && valid_shift_value(&self.after)
     }
 
-    fn matches(&self, wb: &Workbook, forward: bool) -> bool {
+    pub(crate) fn matches(&self, wb: &Workbook, forward: bool) -> bool {
         let Some(sh) = wb.sheets.get(self.sheet) else {
             return false;
         };
@@ -362,12 +362,12 @@ impl std::io::Write for BoundedLenWriter {
 }
 
 #[inline]
-fn json_fits_limit<T: Serialize>(value: &T, limit: usize) -> bool {
+pub(crate) fn json_fits_limit<T: Serialize>(value: &T, limit: usize) -> bool {
     let mut writer = BoundedLenWriter::new(limit);
     serde_json::to_writer(&mut writer, value).is_ok() && writer.len <= limit
 }
 
-struct StylePaletteBuilder {
+pub(crate) struct StylePaletteBuilder {
     palette: Vec<(CellStyle, StyleExtras)>,
     index: HashMap<(u64, bool), Vec<u16>>,
     sid_cache_table: Option<*const StyleTable>,
@@ -375,7 +375,7 @@ struct StylePaletteBuilder {
 }
 
 impl StylePaletteBuilder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             palette: Vec::new(),
             index: HashMap::new(),
@@ -413,7 +413,7 @@ impl StylePaletteBuilder {
         Some(id)
     }
 
-    fn finish(self) -> Vec<(CellStyle, StyleExtras)> {
+    pub(crate) fn finish(self) -> Vec<(CellStyle, StyleExtras)> {
         self.palette
     }
 }
@@ -708,7 +708,7 @@ impl PortableStructuralUndoDelta {
     /// (where `reconstructed` is obtained by running the inverse structural op(s) on `after`).
     /// `map_before_to_after` maps a `(sheet, before_row, before_col)` coordinate to its
     /// post-forward `(after_row, after_col)` coordinate (returning `None` if deleted).
-    fn capture(
+    pub(crate) fn capture(
         sheet: usize,
         before: &Workbook,
         after: &Workbook,
@@ -1097,7 +1097,7 @@ impl PortableStructuralUndoDelta {
         Ok(())
     }
 
-    fn wire_valid(&self, sheet_count: usize, palette_len: usize) -> bool {
+    pub(crate) fn wire_valid(&self, sheet_count: usize, palette_len: usize) -> bool {
         if self.restored_cells.len() > MAX_STRUCTURAL_UNDO_CELLS
             || self.formula_guards.len() > MAX_STRUCTURAL_UNDO_CELLS
             || self.notes.len() > MAX_STRUCTURAL_UNDO_CELLS
@@ -1325,7 +1325,7 @@ impl PortableStructuralUndoDelta {
         true
     }
 
-    fn apply(
+    pub(crate) fn apply(
         &self,
         wb: &mut Workbook,
         sheet: usize,
@@ -1782,7 +1782,7 @@ impl PortableStructuralUndoDelta {
         self.restored_cells.iter().filter(|c| c.changes_input).count()
     }
 
-    fn undo_cell_ops(&self, site: u32, first_ts: u64) -> Vec<Op> {
+    pub(crate) fn undo_cell_ops(&self, site: u32, first_ts: u64) -> Vec<Op> {
         let mut ops = Vec::with_capacity(self.undo_cell_op_count());
         let mut ts = first_ts;
         for c in &self.restored_cells {
@@ -1864,7 +1864,7 @@ impl PortableStructuralUndoDelta {
         Some(AxisStylePatch { rows, cols })
     }
 
-    fn undo_axis_style_span_changes(
+    pub(crate) fn undo_axis_style_span_changes(
         &self,
         palette: &[(CellStyle, StyleExtras)],
     ) -> Option<crate::sync::AxisStyleSpanPatch> {

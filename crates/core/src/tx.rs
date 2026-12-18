@@ -23,8 +23,8 @@ use crate::undo::{CellDelta, ChartUndoEdit, MetaEdit, PivotUndoEdit, StructureSn
 pub use crate::canvas_sync::CanvasObjectsPatch;
 pub use crate::cell_shift_patch::{CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay as TxOverlay};
 pub use crate::room_tx::{
-    AxisPermutePatch, AxisStructuralPatch, DefinedNamesPatch, DeleteRowIntervalsPatch,
-    FormulaGuard, PortableAxisCell, PortableNewSheet, PortableSheetCell,
+    AxisPermutePatch, AxisStructuralPatch, DefinedNamesPatch, DeleteBandRowsPatch,
+    DeleteRowIntervalsPatch, FormulaGuard, PortableAxisCell, PortableNewSheet, PortableSheetCell,
     PortableStructuralUndoDelta, RoomTxPatch, SheetTabOp, SheetTabPatch, SubtotalIntent,
     SubtotalPatch, TableIntent, TablePatch, TablePatchError, TablePatchOp, TableRichDelta,
     TableSheetState, validate_delete_row_intervals_on_workbook,
@@ -309,6 +309,11 @@ pub enum TxIntent {
         patch: Arc<SubtotalPatch>,
         forward: bool,
     },
+    /// Apply a host-committed [`DeleteBandRowsPatch`] atomically through `WorkbookTx`.
+    ApplyDeleteBandRowsPatch {
+        patch: Arc<DeleteBandRowsPatch>,
+        forward: bool,
+    },
     /// Commit a locally prepared multi-sheet [`SheetTabPatch`] atomically in a single
     /// transaction and 1-step Undo/Redo entry (offline batch sheet insert / duplicate / rename).
     SheetTabPatchLocal(Arc<SheetTabPatch>),
@@ -446,6 +451,10 @@ impl TxIntent {
         Self::ApplySubtotalPatch { patch, forward }
     }
 
+    pub fn from_delete_band_rows_patch(patch: Arc<DeleteBandRowsPatch>, forward: bool) -> Self {
+        Self::ApplyDeleteBandRowsPatch { patch, forward }
+    }
+
     pub fn from_local_sheet_tab_patch(patch: Arc<SheetTabPatch>) -> Self {
         Self::SheetTabPatchLocal(patch)
     }
@@ -533,6 +542,7 @@ impl TxIntent {
             Self::CommittedRoomAxisStructural { patch, .. } => patch.label().into(),
             Self::Subtotal(intent) => intent.default_label().into(),
             Self::ApplySubtotalPatch { patch, .. } => patch.label().into(),
+            Self::ApplyDeleteBandRowsPatch { patch, .. } => patch.label().into(),
             Self::SheetTabPatchLocal(patch) => patch.label().into(),
         }
     }
@@ -938,6 +948,7 @@ pub enum TxPatch {
     DeleteRowIntervals(DeleteRowIntervalsPatch),
     AxisStructural(AxisStructuralPatch),
     Subtotal(SubtotalPatch),
+    DeleteBandRows(DeleteBandRowsPatch),
 }
 
 impl From<CellShiftPatch> for TxPatch {
@@ -994,6 +1005,12 @@ impl From<SubtotalPatch> for TxPatch {
     }
 }
 
+impl From<DeleteBandRowsPatch> for TxPatch {
+    fn from(patch: DeleteBandRowsPatch) -> Self {
+        Self::DeleteBandRows(patch)
+    }
+}
+
 impl TxPatch {
     /// Prepare a portable collaborative patch for a supported `TxIntent`.
     pub fn prepare(wb: &Workbook, intent: &TxIntent) -> Option<Self> {
@@ -1046,6 +1063,14 @@ impl TxPatch {
             TxIntent::ApplyDeleteRowIntervalsPatch { patch } => {
                 Some(Self::DeleteRowIntervals((**patch).clone()))
             }
+            TxIntent::DeleteBandRowIntervals { sheet, bands } => {
+                DeleteBandRowsPatch::prepare(wb, *sheet, bands.clone(), "")
+                    .ok()
+                    .map(Self::DeleteBandRows)
+            }
+            TxIntent::ApplyDeleteBandRowsPatch { patch, .. } => {
+                Some(Self::DeleteBandRows((**patch).clone()))
+            }
             TxIntent::AxisStructuralPatch { patch, .. } => {
                 Some(Self::AxisStructural((**patch).clone()))
             }
@@ -1060,7 +1085,6 @@ impl TxPatch {
             | TxIntent::StructuralWithCells { .. }
             | TxIntent::InsertCopiedAxis(_)
             | TxIntent::DataTable { .. }
-            | TxIntent::DeleteBandRowIntervals { .. }
             | TxIntent::DeleteColIntervals { .. } => None,
         }
     }
@@ -1206,6 +1230,13 @@ impl TxPatch {
         }
     }
 
+    pub fn as_delete_band_rows(&self) -> Option<&DeleteBandRowsPatch> {
+        match self {
+            Self::DeleteBandRows(p) => Some(p),
+            _ => None,
+        }
+    }
+
     pub fn into_subtotal(self) -> Option<SubtotalPatch> {
         match self {
             Self::Subtotal(p) => Some(p),
@@ -1225,6 +1256,7 @@ impl TxPatch {
             Self::DeleteRowIntervals(p) => p.target_sheet(),
             Self::AxisStructural(p) => p.target_sheet(),
             Self::Subtotal(p) => p.target_sheet(),
+            Self::DeleteBandRows(p) => p.target_sheet(),
         }
     }
 
@@ -1240,6 +1272,7 @@ impl TxPatch {
             Self::DeleteRowIntervals(p) => p.referenced_sheets(),
             Self::AxisStructural(p) => p.referenced_sheets(),
             Self::Subtotal(p) => p.referenced_sheets(),
+            Self::DeleteBandRows(p) => p.referenced_sheets(),
         }
     }
 
@@ -1255,6 +1288,7 @@ impl TxPatch {
             Self::DeleteRowIntervals(p) => p.wire_valid(),
             Self::AxisStructural(p) => p.wire_valid(),
             Self::Subtotal(p) => p.wire_valid(),
+            Self::DeleteBandRows(p) => p.wire_valid(),
         }
     }
 
@@ -1270,6 +1304,7 @@ impl TxPatch {
             Self::DeleteRowIntervals(p) => p.can_install(wb),
             Self::AxisStructural(p) => p.can_install(wb),
             Self::Subtotal(p) => p.can_install(wb),
+            Self::DeleteBandRows(p) => p.can_install(wb),
         }
     }
 
@@ -1285,6 +1320,7 @@ impl TxPatch {
             Self::DeleteRowIntervals(p) => p.canonical_forward(wb).map(Self::DeleteRowIntervals),
             Self::AxisStructural(p) => p.canonical_forward(wb).map(Self::AxisStructural),
             Self::Subtotal(p) => p.canonical_forward(wb).map(Self::Subtotal),
+            Self::DeleteBandRows(p) => p.canonical_forward(wb).map(Self::DeleteBandRows),
         }
     }
 
@@ -1300,6 +1336,7 @@ impl TxPatch {
             Self::DeleteRowIntervals(p) => p.matches(wb, forward),
             Self::AxisStructural(p) => p.matches(wb, forward),
             Self::Subtotal(p) => p.matches(wb, forward),
+            Self::DeleteBandRows(p) => p.matches(wb, forward),
         }
     }
 
@@ -1315,6 +1352,7 @@ impl TxPatch {
             Self::DeleteRowIntervals(p) => p.matches_replica(wb, forward),
             Self::AxisStructural(p) => p.matches_replica(wb, forward),
             Self::Subtotal(p) => p.matches_replica(wb, forward),
+            Self::DeleteBandRows(p) => p.matches_replica(wb, forward),
         }
     }
 
@@ -1330,6 +1368,7 @@ impl TxPatch {
             Self::DeleteRowIntervals(p) => p.apply(wb, forward),
             Self::AxisStructural(p) => p.apply(wb, forward),
             Self::Subtotal(p) => p.apply(wb, forward),
+            Self::DeleteBandRows(p) => p.apply(wb, forward),
         }
     }
 
@@ -1345,6 +1384,7 @@ impl TxPatch {
             Self::DeleteRowIntervals(p) => p.apply_committed(wb, forward),
             Self::AxisStructural(p) => p.apply_committed(wb, forward),
             Self::Subtotal(p) => p.apply_committed(wb, forward),
+            Self::DeleteBandRows(p) => p.apply_committed(wb, forward),
         }
     }
 
@@ -1366,6 +1406,7 @@ impl TxPatch {
             Self::DeleteRowIntervals(p) => p.label(),
             Self::AxisStructural(p) => p.label(),
             Self::Subtotal(p) => p.label(),
+            Self::DeleteBandRows(p) => p.label(),
         }
     }
 
@@ -1381,6 +1422,7 @@ impl TxPatch {
             Self::DeleteRowIntervals(p) => p.is_empty(),
             Self::AxisStructural(p) => p.is_empty(),
             Self::Subtotal(p) => p.is_empty(),
+            Self::DeleteBandRows(p) => p.is_empty(),
         }
     }
 }
@@ -3195,6 +3237,12 @@ impl WorkbookTx {
                 }
                 Ok(())
             }
+            TxIntent::ApplyDeleteBandRowsPatch { patch, .. } => {
+                if !patch.can_install(wb) {
+                    return Err(TxError::CollabRejected);
+                }
+                Ok(())
+            }
             TxIntent::SheetTabPatchLocal(patch) => {
                 if !patch.matches(wb, true) {
                     return Err(TxError::CollabRejected);
@@ -3405,6 +3453,9 @@ impl WorkbookTx {
             }
             TxIntent::ApplySubtotalPatch { patch, forward } => {
                 Self::execute_subtotal_patch(wb, patch, forward, label, focus)
+            }
+            TxIntent::ApplyDeleteBandRowsPatch { patch, forward } => {
+                Self::execute_delete_band_rows_patch(wb, &patch, forward, label, focus)
             }
             TxIntent::SheetTabPatchLocal(patch) => {
                 Self::execute_local_sheet_tab_patch(wb, patch, label, focus)
@@ -3694,6 +3745,44 @@ impl WorkbookTx {
                 detached_sources: false,
                 revision_deltas: Default::default(),
                 touched_sheets,
+                new_focus: None,
+            },
+            delivery: TxDeliveryState::RemoteApplied,
+            by_site: 0,
+        })
+    }
+
+    fn execute_delete_band_rows_patch(
+        wb: &mut Workbook,
+        patch: &DeleteBandRowsPatch,
+        forward: bool,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        let unbound = |wb: &Workbook| {
+            let is_unbound = |s: &&crate::external::Source| matches!(s.kind, crate::external::Kind::Unbound(_));
+            wb.sources.iter().filter(is_unbound).count()
+        };
+        let unbound_before = unbound(wb);
+        if !patch.apply_committed(wb, forward) {
+            return Err(TxError::CollabRejected);
+        }
+        Ok(TxCommit {
+            label,
+            focus,
+            // The room commit handler records history once, so no patch clone is kept here.
+            delta: TxDelta::DefinedNames { before: Vec::new(), after: Vec::new() },
+            changes: TxChangeSet::default(),
+            collab_sync: TxCollabSync::default(),
+            effects: TxEffects {
+                recalc: RecalcScope::Full,
+                invalidate_deps: true,
+                invalidate_render_caches: true,
+                coord_changed: true,
+                structural: true,
+                detached_sources: unbound(wb) > unbound_before,
+                revision_deltas: Default::default(),
+                touched_sheets: patch.referenced_sheets(),
                 new_focus: None,
             },
             delivery: TxDeliveryState::RemoteApplied,
