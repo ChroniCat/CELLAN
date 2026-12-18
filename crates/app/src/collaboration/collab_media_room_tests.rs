@@ -162,6 +162,7 @@ impl RawPeerConn {
             protocol_gen,
             min_protocol_gen,
             style_wire_version: 0,
+            axis_structural_version: 0,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: true,

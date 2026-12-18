@@ -216,8 +216,13 @@ fn b3_axis_structural_host_and_guest_undo_redo_convergence_and_delegated_save() 
         st.bold = true;
         wb.styles.intern(st)
     };
+    let edge = sheetcore::style::Border { style: 2, color: [25, 100, 150] };
+    let band_style = wb.styles.intern(sheetcore::style::CellStyle {
+        border: [edge; 4], ..Default::default()
+    });
     {
         let sh = wb.sheet_mut(0);
+        sh.set_row_style_range(0, 1, band_style);
         sh.set(0, 0, cell_text("Item"));
         sh.set(0, 1, cell_text("Amt"));
         sh.set(1, 0, cell_text("A"));
@@ -250,6 +255,12 @@ fn b3_axis_structural_host_and_guest_undo_redo_convergence_and_delegated_save() 
                 && p[1].wb.sheet(1).formula_of(0, 0) == Some("=Data!B5")
         },
     );
+    for app in [&guest, &host] {
+        for row in 1..=2 {
+            let sid = app.wb.sheet(0).style_of(row, 100);
+            assert_eq!(app.wb.styles.get(sid).border, [edge; 4]);
+        }
+    }
     assert!(guest.host_receipt_covers_workbook(), "guest insert must remain covered for delegated save");
 
     // 2. Guest Undo restores row 2 & =Data!B3 on BOTH host and guest!
@@ -339,6 +350,10 @@ fn b3_axis_structural_host_and_guest_undo_redo_convergence_and_delegated_save() 
 
     // 6. Late Gen 6 peer catches up cleanly via overlay.
     let late = join_late_gen6(port, "b3_axis_struct.xlsx", 3, "LatePeer", &mut host);
+    for row in 1..=2 {
+        let sid = late.wb.sheet(0).style_of(row, 100);
+        assert_eq!(late.wb.styles.get(sid).border, [edge; 4], "late snapshot lost inserted row style");
+    }
     assert_eq!(late.wb.sheet(0).value(4, 1), Value::Number(25.0));
     assert_eq!(late.wb.sheet(1).formula_of(0, 0), Some("=Data!B5"));
     assert_eq!(late.wb.sheet(0).merges.as_slice(), &[(6, 0, 6, 1)]);

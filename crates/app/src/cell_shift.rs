@@ -2125,12 +2125,20 @@ impl SheetApp {
         if Self::axis_delete_exceeds_undo_cap(&self.wb, sheet, op) {
             return Ok(false);
         }
+        // A guest does not have the authoritative roster. Send a legacy forward
+        // request; the host chooses the canonical patch after checking all peers.
+        let continue_borders = net.hosting && net.supports_inserted_borders();
         self.flush_before_ordered_change()?;
         let pre_doc_uid = self.doc_uid;
         let pre_doc_gen = self.doc_gen;
         let pre_coord_epoch = self.wb.coord_epoch();
         let pre_fp = self.workbook_mutation_fingerprint();
-        let patch = match sheetcore::room_tx::AxisStructuralPatch::prepare(&self.wb, sheet, op.clone()) {
+        let prepare = if continue_borders {
+            sheetcore::room_tx::AxisStructuralPatch::prepare_with_inserted_borders
+        } else {
+            sheetcore::room_tx::AxisStructuralPatch::prepare
+        };
+        let patch = match prepare(&self.wb, sheet, op.clone()) {
             Ok(p) => p,
             Err(err) if sheetcore::room_tx::AxisStructuralPatch::is_payload_too_large_error(&err) => {
                 return Ok(false);
@@ -2793,7 +2801,17 @@ impl SheetApp {
                     )
                 }
                 RoomTxPatch::AxisStructural(ap) => {
-                    if let Some(next) = ap.canonical_forward(&self.wb) {
+                    let with_borders = self.net.as_ref().is_some_and(|n| n.hosting && n.supports_inserted_borders());
+                    let next = if with_borders && !ap.has_inserted_borders() && ap.matches(&self.wb, true) {
+                        match sheetcore::room_tx::AxisStructuralPatch::prepare_with_inserted_borders(&self.wb, ap.sheet, ap.op.clone()) {
+                            Ok(next) => Some(next),
+                            Err(err) if sheetcore::room_tx::AxisStructuralPatch::is_payload_too_large_error(&err) => ap.canonical_forward(&self.wb),
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        ap.canonical_forward(&self.wb)
+                    };
+                    if let Some(next) = next {
                         skip_wb_matches = true;
                         Arc::new(RoomTxPatch::AxisStructural(next))
                     } else {

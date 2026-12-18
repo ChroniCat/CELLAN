@@ -3881,6 +3881,51 @@ pub(crate) fn collect_move_formula_rewrites(
     out
 }
 
+/// Capture the styles before either rectangle changes. An outer border can be
+/// stored on the adjoining unselected cell, which keeps its own side of the line.
+fn drag_styles(
+    wb: &Workbook,
+    si: usize,
+    (top, left, bottom, right): (u32, u32, u32, u32),
+) -> (sheetcore::style::StyleTable, Vec<u16>) {
+    let sheet = wb.sheet(si);
+    let mut palette = wb.styles.clone();
+    let mut variants = std::collections::HashMap::new();
+    let mut ids = Vec::with_capacity((bottom - top + 1) as usize * (right - left + 1) as usize);
+    for r in top..=bottom {
+        for c in left..=right {
+            let base = sheet.style_of(r, c);
+            let mut sid = base;
+            if r == top || r == bottom || c == left || c == right {
+                let style = wb.styles.get(base);
+                let mut edges = style.border;
+                for (side, outside, neighbour) in [
+                    (0, c == left, c.checked_sub(1).map(|col| (r, col))),
+                    (1, c == right, (c + 1 < sheetcore::sync::MAX_COLS).then_some((r, c + 1))),
+                    (2, r == top, r.checked_sub(1).map(|row| (row, c))),
+                    (3, r == bottom, (r + 1 < sheetcore::sync::MAX_ROWS).then_some((r + 1, c))),
+                ] {
+                    if outside && let Some((row, col)) = neighbour {
+                        let opposite = wb.styles.get(sheet.style_of(row, col)).border[side ^ 1];
+                        if crate::border_lines::border_rank(&opposite) > crate::border_lines::border_rank(&edges[side]) {
+                            edges[side] = opposite;
+                        }
+                    }
+                }
+                if edges != style.border {
+                    sid = *variants.entry((base, edges)).or_insert_with(|| {
+                        let mut derived = style.clone();
+                        derived.border = edges;
+                        palette.intern_derived(base, derived)
+                    });
+                }
+            }
+            ids.push(sid);
+        }
+    }
+    (palette, ids)
+}
+
 /// 拖动选区移动（dr/dc 可正可负）：值、样式、批注、富文本、超链接一起搬。
 pub(crate) fn move_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
     move_selection_with_history(host, dr, dc, true);
@@ -3937,6 +3982,7 @@ pub(crate) fn move_selection_with_history(
             Some((si, (nr1, nc1, nr2, nc2))),
         )
     };
+    let (drag_palette, dst_styles) = drag_styles(host.ctx_mut().wb, si, (r1, c1, r2, c2));
     let (src_styles_change, dst_styles_change) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
@@ -3953,12 +3999,8 @@ pub(crate) fn move_selection_with_history(
         let mut dst_fmt = false;
         'dst_scan: for dr0 in 0..=(r2 - r1) {
             for dc0 in 0..=(c2 - c1) {
-                let src_explicit = sh
-                    .styles
-                    .get(&CellRef::new(r1 + dr0, c1 + dc0))
-                    .copied()
-                    .unwrap_or(0);
-                if sh.style_of(nr1 + dr0, nc1 + dc0) != src_explicit
+                let index = dr0 as usize * (c2 - c1 + 1) as usize + dc0 as usize;
+                if sh.style_of(nr1 + dr0, nc1 + dc0) != dst_styles[index]
                     || sh.rich.get(&(r1 + dr0, c1 + dc0)) != sh.rich.get(&(nr1 + dr0, nc1 + dc0))
                 {
                     dst_fmt = true;
@@ -4042,6 +4084,7 @@ pub(crate) fn move_selection_with_history(
     let room_original = host.room_paste_original(true);
     let (txn, move_note_edit, refs, names_changed, invalidate_render) = {
         let ctx = host.ctx_mut();
+        ctx.wb.styles = drag_palette;
         let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
         let before_cf = carry_cf.then(|| ctx.wb.sheet(si).cf.clone());
         let link_changes = if policy.writes_hyperlinks() {
@@ -4060,19 +4103,15 @@ pub(crate) fn move_selection_with_history(
         };
         let txn = capture_sheet_txn(ctx.wb, si, &keys);
         let src_sheet_name = ctx.wb.sheet(si).name.clone();
-        let h = (r2 - r1 + 1) as usize;
         let w = (c2 - c1 + 1) as usize;
         let mut cells: Vec<(u32, u32, Option<Cell>, bool)> = Vec::new();
-        let mut dst_styles: Vec<u16> = Vec::with_capacity(h * w);
         for r in r1..=r2 {
             for c in c1..=c2 {
                 let sheet = ctx.wb.sheet(si);
                 let state = sheet.input_state(r, c);
                 let cell = state.input.map(|cell| cell.into_owned());
-                let style = sheet.styles.get(&CellRef::new(r, c)).copied().unwrap_or(0);
                 let declared_dynamic =
                     policy.carries_dynamic_declaration() && state.declared_dynamic;
-                dst_styles.push(style);
                 if cell.is_some() || declared_dynamic {
                     cells.push((r - r1, c - c1, cell, declared_dynamic));
                 }
@@ -4465,6 +4504,7 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
         return;
     }
     let policy = CellTransferPolicy::for_op(TransferOpKind::DragCopy);
+    let (drag_palette, dst_styles) = drag_styles(host.ctx_mut().wb, si, (r1, c1, r2, c2));
     let (styles_change, runs_change, links_change) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
@@ -4476,7 +4516,7 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
                 let src = (r1 + dr0, c1 + dc0);
                 let dst = (nr1 + dr0, nc1 + dc0);
                 styles |= policy.writes_styles() && !styles
-                    && sh.style_of(src.0, src.1) != sh.style_of(dst.0, dst.1);
+                    && dst_styles[dr0 as usize * (c2 - c1 + 1) as usize + dc0 as usize] != sh.style_of(dst.0, dst.1);
                 runs |= !runs && !sh.rich.is_empty() && sh.rich.get(&src) != sh.rich.get(&dst);
                 links |= !links && !sh.hyperlinks.is_empty()
                     && sh.hyperlinks.get(&src) != sh.hyperlinks.get(&dst);
@@ -4522,24 +4562,21 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
     let dst_keys = sheetcore::undo::rect_keys(nr1, nc1, nr2, nc2);
     let (before_dv, before_cf, txn, annotations, rich_or_links_changed) = {
         let ctx = host.ctx_mut();
+        ctx.wb.styles = drag_palette;
         let before_dv = (carry_dv && room_original.is_none()).then(|| ctx.wb.sheet(si).dv.clone());
         let before_cf = (carry_cf && room_original.is_none()).then(|| ctx.wb.sheet(si).cf.clone());
         let txn = capture_sheet_txn(ctx.wb, si, &dst_keys);
         // 先把源区域的快照取出来（不改源；空单元格的样式一并保留）
-        let h = (r2 - r1 + 1) as usize;
         let w = (c2 - c1 + 1) as usize;
         let mut cells: Vec<(u32, u32, Option<Cell>, bool)> = Vec::new();
-        let mut dst_styles: Vec<u16> = Vec::with_capacity(h * w);
         let (mut annotations, rich, links) = {
             let sh = ctx.wb.sheet(si);
             for r in r1..=r2 {
                 for c in c1..=c2 {
                     let state = sh.input_state(r, c);
                     let cell = state.input.map(|c| c.into_owned());
-                    let sid = sh.style_of(r, c);
                     let declared_dynamic =
                         policy.carries_dynamic_declaration() && state.declared_dynamic;
-                    dst_styles.push(sid);
                     if cell.is_some() || declared_dynamic {
                         cells.push((r - r1, c - c1, cell, declared_dynamic));
                     }
@@ -5296,6 +5333,57 @@ mod tests {
         host.collab_conflict = Some("Alice 正在编辑 B1，不能插入并移动".into());
         shift_insert_by(&mut host, 2, 0);
         assert_eq!(host.status, "Alice 正在编辑 B1，不能插入并移动");
+    }
+
+    #[test]
+    fn border_drag_preserves_inherited_and_neighbour_edges_on_move_copy_and_undo() {
+        use sheetcore::style::{Border, CellStyle};
+        let env = crate::test_env::TestEnv::new("drag-visible-borders");
+        let thin = Border { style: 1, color: [20, 40, 60] };
+        let thick = Border { style: 3, color: [200, 80, 20] };
+        for (copy, width) in [(false, 1), (false, 2), (true, 2)] {
+            let mut host = MockFillHost::new();
+            let mut inherited = CellStyle::default();
+            inherited.border[2] = thin;
+            let base = host.wb.styles.intern(inherited);
+            host.wb.sheet_mut(0).set_row_style(1, base);
+            let mut neighbour = CellStyle::default();
+            neighbour.border[3] = thick;
+            let outer = host.wb.styles.intern(neighbour);
+            host.wb.sheet_mut(0).set_style(0, 1, outer);
+            host.sel = (1, 1);
+            host.sel_end = (1, width);
+            host.deny_preflight = true;
+            let palette_len = host.wb.styles.len();
+            if copy {
+                copy_selection_by(&mut host, 2, 0);
+            } else {
+                move_selection_by(&mut host, 2, 0);
+            }
+            assert_eq!(host.wb.styles.len(), palette_len);
+            assert_eq!(host.wb.sheet(0).style_of(3, 1), 0);
+            assert_eq!(host.undo.depth(), (0, 0));
+            host.deny_preflight = false;
+            if copy {
+                copy_selection_by(&mut host, 2, 0);
+            } else {
+                move_selection_by(&mut host, 2, 0);
+            }
+            let sh = host.wb.sheet(0);
+            assert_eq!(host.wb.styles.get(sh.style_of(3, 1)).border[2], thick);
+            if width == 2 {
+                assert_eq!(host.wb.styles.get(sh.style_of(3, 2)).border[2], thin);
+            }
+            assert_eq!(sh.style_of(0, 1), outer);
+            assert_eq!(sh.style_of(1, 1), if copy { base } else { 0 });
+            let path = env.path("border-drag.xlsx");
+            sheetcore::xlsx::save_atomic(&path, &host.wb).unwrap();
+            let reopened = sheetcore::xlsx::load(&path).unwrap();
+            assert_eq!(reopened.styles.get(reopened.sheet(0).style_of(3, 1)).border[2], thick);
+            assert!(host.undo.undo_workbook(&mut host.wb, |_, _, _, _| true).is_some());
+            assert_eq!(host.wb.sheet(0).style_of(1, 1), base);
+            assert_eq!(host.wb.sheet(0).style_of(3, 1), 0);
+        }
     }
 
     #[test]

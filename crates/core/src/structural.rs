@@ -6,6 +6,8 @@
 
 use crate::model::{Cell, CellRef, Sheet};
 use crate::refs::MappedShift;
+mod inserted_borders;
+pub(crate) use inserted_borders::InsertedBorders;
 use std::collections::HashSet;
 
 /// 当插入/删除行列时，同步重写指向 `target_sheet` 的内部超链接目标（如 `Sheet1!B5`、`#Sheet1!$A$1:$C$3`、`B5`）。
@@ -184,6 +186,7 @@ fn shift_axis(v: u32, at: u32, n: u32, del: bool, limit: u32) -> Option<u32> {
 
 /// 行插入到表格数据区时，从相邻数据行复制计算列公式。
 pub(crate) struct TableRowFill {
+    between_data_rows: bool,
     pub(crate) row: u32,
     pub(crate) col: u32,
     pub(crate) formula: std::sync::Arc<str>,
@@ -1611,6 +1614,7 @@ impl Sheet {
                         crate::refs::rewrite(formula, &shift).into()
                     };
                     out.push(TableRowFill {
+                        between_data_rows: data_start < at && at <= data_end,
                         row,
                         col,
                         formula: formula_arc,
@@ -1620,6 +1624,27 @@ impl Sheet {
             }
         }
         out
+    }
+
+    /// Calculated columns copy the template number format and font, while the new row
+    /// receives the border pattern already resolved from both sides of the insertion.
+    pub(crate) fn fit_table_fill_borders(
+        &self,
+        styles: &mut crate::style::StyleTable,
+        fills: &mut [TableRowFill],
+    ) -> bool {
+        let mut changed = false;
+        for fill in fills.iter_mut().filter(|fill| fill.between_data_rows) {
+            let Some(template) = fill.style else { continue };
+            let border = styles.get(self.style_of(fill.row, fill.col)).border;
+            if styles.get(template).border != border {
+                let mut style = styles.get(template).clone();
+                style.border = border;
+                fill.style = Some(styles.intern_derived(template, style));
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn apply_table_row_fills(&mut self, fills: Vec<TableRowFill>) {
@@ -3039,7 +3064,12 @@ impl crate::model::Workbook {
 }
 
 pub fn apply_structural_wb(wb: &mut crate::model::Workbook, sheet_idx: usize, op: &Structural) {
-    apply_structural_wb_inner(wb, sheet_idx, op, true);
+    apply_structural_wb_inner(wb, sheet_idx, op, true, false);
+}
+
+/// A forward user insertion continues borders between the two original neighboring bands.
+pub(crate) fn apply_axis_edit(wb: &mut crate::model::Workbook, sheet_idx: usize, op: &Structural, inherit_borders: bool) {
+    apply_structural_wb_inner(wb, sheet_idx, op, true, inherit_borders);
 }
 
 /// Metadata-only variant of [`apply_structural_wb`] for cell-less/style-less dry-run shells
@@ -3049,7 +3079,7 @@ pub(crate) fn apply_structural_wb_metadata_only(
     sheet_idx: usize,
     op: &Structural,
 ) {
-    apply_structural_wb_inner(wb, sheet_idx, op, false);
+    apply_structural_wb_inner(wb, sheet_idx, op, false, false);
 }
 
 fn apply_structural_wb_inner(
@@ -3057,6 +3087,7 @@ fn apply_structural_wb_inner(
     sheet_idx: usize,
     op: &Structural,
     with_table_fills: bool,
+    inherit_borders: bool,
 ) {
     let tx = crate::transform::CoordTransform::from_structural(sheet_idx, op);
     if tx.is_noop() || tx.preflight(wb).is_err() {
@@ -3075,7 +3106,8 @@ fn apply_structural_wb_inner(
     let explicit_rows = (matches!(*op, Structural::InsertCols { .. } | Structural::DeleteCols { .. })
         && sheet.has_in_place_advanced_filter(&wb.styles, wb.date_system))
         .then(|| sheet.hidden_rows.clone());
-    let deferred_fills = if let Structural::InsertRows { at, n } = *op {
+    let borders = inherit_borders.then(|| InsertedBorders::plan(sheet, &wb.styles, op)).flatten();
+    let mut deferred_fills = if let Structural::InsertRows { at, n } = *op {
         if with_table_fills {
             sheet.insert_rows_deferred_fills(at, n)
         } else {
@@ -3089,6 +3121,9 @@ fn apply_structural_wb_inner(
         sheet.apply_structural(op);
         Vec::new()
     };
+    if let Some(borders) = borders {
+        borders.apply(sheet, &mut wb.styles);
+    }
     tx.apply_workbook_references(wb);
     if removed_criterion {
         wb.reapply_sheet_filters(sheet_idx);
@@ -3102,6 +3137,9 @@ fn apply_structural_wb_inner(
         sheet.filter_dirty = true;
     }
     if !deferred_fills.is_empty() {
+        if inherit_borders {
+            wb.sheets[sheet_idx].fit_table_fill_borders(&mut wb.styles, &mut deferred_fills);
+        }
         wb.sheets[sheet_idx].apply_table_row_fills(deferred_fills);
     }
     if wb.biff8_source.is_some() {
@@ -3133,6 +3171,10 @@ pub fn move_cols_wb(wb: &mut crate::model::Workbook, sheet_idx: usize, from: u32
 /// boundary. Table calculated columns may inherit that newly inserted subtotal
 /// row, so defer only the grand total insertion when a table intersects the edit.
 pub(crate) fn insert_subtotal_rows(wb: &mut crate::model::Workbook, sheet_idx: usize, positions: &[u32]) {
+    insert_rows_at_positions(wb, sheet_idx, positions, false);
+}
+
+pub(crate) fn insert_rows_at_positions(wb: &mut crate::model::Workbook, sheet_idx: usize, positions: &[u32], inherit_borders: bool) {
     let Some(&at) = positions.first() else { return };
     if crate::transform::CoordTransform::from_multi_insert(
         sheet_idx,
@@ -3145,7 +3187,7 @@ pub(crate) fn insert_subtotal_rows(wb: &mut crate::model::Workbook, sheet_idx: u
         return;
     }
     if positions.len() == 1 {
-        apply_structural_wb(wb, sheet_idx, &Structural::InsertRows { at, n: 1 });
+        apply_structural_wb_inner(wb, sheet_idx, &Structural::InsertRows { at, n: 1 }, true, inherit_borders);
         return;
     }
     let last = *positions.last().unwrap();
@@ -3156,6 +3198,11 @@ pub(crate) fn insert_subtotal_rows(wb: &mut crate::model::Workbook, sheet_idx: u
         let mut shift = (Structural::InsertRows { at, n: 1 }).reference_shift();
         shift.own_sheet = sheet.name.clone();
         shift.target_sheet = sheet.name.clone();
+        let borders: Vec<_> = grouped.iter().enumerate().filter(|_| inherit_borders).filter_map(|(i, &row)| {
+            let mut plan = InsertedBorders::plan(sheet, &wb.styles, &Structural::InsertRows { at: row, n: 1 })?;
+            plan.at += i as u32;
+            Some(plan)
+        }).collect();
         let mut fills = Vec::new();
         if inherits {
             for (i, &row) in grouped.iter().enumerate() {
@@ -3176,6 +3223,7 @@ pub(crate) fn insert_subtotal_rows(wb: &mut crate::model::Workbook, sheet_idx: u
         let map = MappedShift { shift: &shift, insertions: grouped };
         let sheet = &mut wb.sheets[sheet_idx];
         sheet.insert_mapped_rows(&map);
+        for plan in borders { plan.apply(sheet, &mut wb.styles); }
         let max_row = crate::sync::MAX_ROWS - 1;
         for table in &mut sheet.tables {
             let (r1, _, r2, _) = table.range;
@@ -3200,12 +3248,15 @@ pub(crate) fn insert_subtotal_rows(wb: &mut crate::model::Workbook, sheet_idx: u
                 crate::model::BiffRowOp::InsertRows { sheet_idx, at, count: 1 }
             }));
         }
+        if inherit_borders {
+            wb.sheets[sheet_idx].fit_table_fill_borders(&mut wb.styles, &mut fills);
+        }
         wb.sheets[sheet_idx].apply_table_row_fills(fills);
         wb.refresh_table_filter_rows(sheet_idx);
     }
     if inherits {
         let total = last + grouped.len() as u32;
-        apply_structural_wb(wb, sheet_idx, &Structural::InsertRows { at: total, n: 1 });
+        apply_structural_wb_inner(wb, sheet_idx, &Structural::InsertRows { at: total, n: 1 }, true, inherit_borders);
     }
 }
 

@@ -2213,6 +2213,10 @@ impl RoomTxPatch {
         TxPatch::from(self.clone())
     }
 
+    pub fn needs_inserted_border_sync(&self) -> bool {
+        matches!(self, Self::AxisStructural(p) if p.has_inserted_borders())
+    }
+
     pub fn needs_dynamic_array_sync(&self) -> bool {
         matches!(self, Self::ConditionalPaste(p) if p.needs_dynamic_array_sync())
     }

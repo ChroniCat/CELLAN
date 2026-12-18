@@ -560,6 +560,7 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
             min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             style_wire_version: 0,
+            axis_structural_version: 0,
             delta_sync: false,
             clock: 1,
             batch_ops: true,
@@ -776,6 +777,53 @@ fn phase7_f2_direction_b_rejects_post_axis_permute_v0_overlay_from_legacy_host()
     let _ = server.join();
 }
 
+
+#[test]
+fn inserted_borders_gate_legacy_gen9_before_commit_and_on_late_join() {
+    use sheetcore::{room_tx::AxisStructuralPatch, structural::Structural, style::{Border, CellStyle}};
+    let _env = crate::test_env::TestEnv::new("axis-border-version-roster");
+    let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
+    let (mut wb, _) = seed(&host);
+    let border = Border { style: 1, color: [64, 32, 16] };
+    let sid = wb.styles.intern(CellStyle { border: [border; 4], ..Default::default() });
+    wb.sheet_mut(0).set_style(0, 0, sid);
+    wb.sheet_mut(0).set_style(1, 0, sid);
+    let patch = Arc::new(RoomTxPatch::AxisStructural(
+        AxisStructuralPatch::prepare_with_inserted_borders(&wb, 0, Structural::InsertRows { at: 1, n: 1 }).unwrap()
+    ));
+    assert!(patch.needs_inserted_border_sync());
+    let (r, w, _, welcome) = handshake_room_with_gen(port, 2, 9, true, true, true);
+    assert_eq!(welcome["t"], "Welcome", "{welcome}");
+    wait_event(&host, |e| matches!(e, NetEvent::PeerJoined(2, ..)));
+    assert!(!host.supports_inserted_borders());
+    assert!(host.request_room_tx(110, CellShiftPhase::Forward, patch.clone()).is_err());
+    let legacy = Arc::new(RoomTxPatch::AxisStructural(
+        AxisStructuralPatch::prepare(&wb, 0, Structural::InsertRows { at: 1, n: 1 }).unwrap()
+    ));
+    host.request_room_tx(109, CellShiftPhase::Forward, legacy.clone()).unwrap();
+    let NetEvent::CheckRoomTx { reply, .. } = wait_event(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. })) else { unreachable!() };
+    reply.send(Ok(legacy)).unwrap();
+    let NetEvent::RoomTxCommitted { seq, .. } =
+        wait_event(&host, |e| matches!(e, NetEvent::RoomTxCommitted { id: 109, .. })) else { unreachable!() };
+    host.ack_room_tx(seq);
+    host.finish_structure();
+    drop((r, w));
+    wait_event(&host, |e| matches!(e, NetEvent::PeerLeft(2)));
+    assert!(host.supports_inserted_borders());
+    host.request_room_tx(111, CellShiftPhase::Forward, patch.clone()).unwrap();
+    let reply = match wait_event(&host, |event| matches!(event,
+        NetEvent::CheckRoomTx { .. } | NetEvent::StructuralRejected(_))) {
+        NetEvent::CheckRoomTx { reply, .. } => reply,
+        NetEvent::StructuralRejected(reason) => panic!("all-current room rejected insert: {reason}"),
+        _ => unreachable!(),
+    };
+    reply.send(Ok(patch)).unwrap();
+    wait_event(&host, |e| matches!(e, NetEvent::RoomTxCommitted { id: 111, .. }));
+    host.finish_structure();
+    let (_, _, _, denied) = handshake_room_with_gen(port, 3, 9, true, true, true);
+    assert_eq!(denied["t"], "Denied", "{denied}");
+    assert!(denied["reason"].as_str().unwrap().contains("插入边框"), "{denied}");
+}
 
 #[test]
 fn dynamic_array_tx_gates_gen6_before_commit_and_on_late_join() {

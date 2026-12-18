@@ -19226,9 +19226,63 @@ fn excel_cursor_states_cover_cell_border_fill_handle_headers_and_editor() {
 }
 
 #[test]
-fn excel_border_drag_blocks_fast_micro_slip_and_allows_deliberate_move() {
+fn ribbon_insert_row_and_column_continue_grid_borders_after_xlsx_reopen() {
+    use sheetcore::style::{Border, CellStyle};
+
+    let env = crate::test_env::TestEnv::new("insert-grid-borders");
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
+    let pen = Border { style: 2, color: [23, 81, 139] };
+    let sid = app.wb.styles.intern(CellStyle { border: [pen; 4], ..Default::default() });
+    for r in 2..5 {
+        for c in 2..5 {
+            app.wb.sheet_mut(0).set_style(r, c, sid);
+        }
+    }
+    app.wb.sheet_mut(0).set(3, 3, text("原位置"));
+    let path = env.path("border-grid.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+    app.wb = sheetcore::xlsx::load(&path).unwrap();
+    app.sel = (3, 3);
+    app.sel_end = app.sel;
+    app.ribbon_action("InsertRow", &ctx);
+    app.ribbon_action("InsertColumn", &ctx);
+    assert_eq!(app.wb.sheet(0).value(4, 4), Value::Text("原位置".into()));
+    assert!(app.apply_undo(false));
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).value(3, 3), Value::Text("原位置".into()));
+    assert_eq!(app.wb.styles.get(app.wb.sheet(0).style_of(5, 5)).border, [Border::default(); 4]);
+    assert!(app.apply_undo(true));
+    assert!(app.apply_undo(true));
+    sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    let sheet = saved.sheet(0);
+    let borders = |r, c| saved.styles.get(sheet.style_of(r, c)).border;
+    for r in 2..6 {
+        for c in 2..6 {
+            let cell = borders(r, c);
+            // Either adjacent cell can own a shared grid line in an imported workbook.
+            assert!(cell[0] == pen || borders(r, c - 1)[1] == pen, "left of ({r}, {c})");
+            assert!(cell[2] == pen || borders(r - 1, c)[3] == pen, "above ({r}, {c})");
+        }
+        assert_eq!(borders(r, 5)[1], pen);
+        assert_eq!(borders(5, r)[3], pen);
+    }
+    assert_eq!(sheet.value(3, 3), Value::Empty);
+    assert_eq!(sheet.value(4, 4), Value::Text("原位置".into()));
+    assert_eq!(borders(3, 7), [Border::default(); 4]);
+}
+
+#[test]
+fn excel_border_drag_blocks_fast_micro_slip_and_allows_deliberate_move() {
+    let _env = crate::test_env::TestEnv::new("border-drag-carries-inherited-edge");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let edge = sheetcore::style::Border { style: 5, color: [26, 78, 124] };
+    let mut row_style = sheetcore::style::CellStyle::default();
+    row_style.border[0] = edge;
+    let row_sid = app.wb.styles.intern(row_style);
+    app.wb.sheets[0].set_row_style(1, row_sid);
     app.wb.sheets[0].set(1, 1, text("重要数据"));
     app.wb.sheets[0].set(2, 1, text("相邻数据"));
     app.sel = (1, 1);
@@ -19268,6 +19322,16 @@ fn excel_border_drag_blocks_fast_micro_slip_and_allows_deliberate_move() {
     assert!(app.interaction.cell_move.is_none());
     assert_eq!(app.wb.sheets[0].value(1, 1), Value::Empty);
     assert_eq!(app.wb.sheets[0].value(2, 1).display(), "重要数据");
+    let left_edge = |app: &SheetApp, row, col| {
+        app.wb.styles.get(app.wb.sheet(0).style_of(row, col)).border[0]
+    };
+    assert_eq!(left_edge(&app, 2, 1), edge);
+    assert_eq!(left_edge(&app, 1, 2), edge);
+    assert!(app.apply_undo(false));
+    assert_eq!(left_edge(&app, 1, 1), edge);
+    assert_eq!(left_edge(&app, 2, 1), Default::default());
+    assert!(app.apply_undo(true));
+    assert_eq!(left_edge(&app, 2, 1), edge);
 }
 
 #[test]
