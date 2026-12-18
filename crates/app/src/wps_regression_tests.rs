@@ -4409,7 +4409,8 @@ fn long_comment_editor_scrolls_stays_in_viewport_and_supports_find_and_jump() {
     app.sel = (10, 5);
     app.sel_end = (10, 5);
     app.open_note_editor_at(Some(&ctx), Some(egui::pos2(540.0, 620.0)));
-    let win_id = egui::Id::new(("note_sticky_editor", 0usize, 10u32, 5u32));
+    let window_salt = crate::note_editor_dialog::note_editor_window_id(0, 10, 5);
+    let win_id = egui::Id::new(("dlgwin_id", window_salt)).with("area");
 
     let mut widths = Vec::new();
     let mut last_out = None;

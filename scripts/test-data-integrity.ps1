@@ -1713,6 +1713,7 @@ try {
         "find_navigation::tests::find_cycles_visible_workbook_hits_and_counts_hidden_sheet_matches",
         "find_navigation::tests::opening_goto_discards_pending_reverse_find_navigation",
         "wps_regression_tests::find_replace_goto_tabs_share_one_window_and_keep_the_search",
+        "wps_regression_tests::long_comment_editor_scrolls_stays_in_viewport_and_supports_find_and_jump",
         "wps_regression_tests::find_results_show_last_match_beyond_five_hundred_and_only_report_current_count",
         "wps_regression_tests::wps_ctrl_g_dialog_keyboard_history_multirange_tables_and_validation",
         "find_navigation::tests::step_find_result_list_binary_search_row_and_column_major",

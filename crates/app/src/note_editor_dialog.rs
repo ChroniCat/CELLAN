@@ -111,7 +111,8 @@ pub(crate) fn compute_note_window_layout(
         w_short
     };
     let show_meta_bar = line_count > 1 || find_open || is_long_note;
-    let chrome_overhead = 64.0
+    let chrome_overhead = crate::tokens::dialog::TITLE_H
+        + 64.0
         + 26.0
         + if show_meta_bar { 24.0 } else { 0.0 }
         + if find_open { 34.0 } else { 0.0 }
