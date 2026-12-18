@@ -276,6 +276,12 @@ pub enum TxIntent {
         sheet: usize,
         intervals: Vec<(u32, u32)>,
     },
+    /// Offline deletion of many cell blocks with the cells below moving up, one entry per
+    /// column band (1-step undoable). Used for filtered "visible cells" selections.
+    DeleteBandRowIntervals {
+        sheet: usize,
+        bands: Vec<crate::band_delete::BandRowIntervals>,
+    },
     /// Offline batched discontiguous column deletion (closed `(lo, hi)` intervals, 1-step undoable).
     DeleteColIntervals {
         sheet: usize,
@@ -409,6 +415,13 @@ impl TxIntent {
         Self::DeleteRowIntervals { sheet, intervals }
     }
 
+    pub fn from_delete_band_row_intervals(
+        sheet: usize,
+        bands: Vec<crate::band_delete::BandRowIntervals>,
+    ) -> Self {
+        Self::DeleteBandRowIntervals { sheet, bands }
+    }
+
     pub fn from_delete_col_intervals(sheet: usize, intervals: Vec<(u32, u32)>) -> Self {
         Self::DeleteColIntervals { sheet, intervals }
     }
@@ -513,6 +526,7 @@ impl TxIntent {
             Self::Table(table) => table.default_label(),
             Self::TablePrepared(patch) => patch.label().into(),
             Self::DeleteRowIntervals { .. } => "批量删除行".into(),
+            Self::DeleteBandRowIntervals { .. } => "删除单元格".into(),
             Self::DeleteColIntervals { .. } => "批量删除列".into(),
             Self::ApplyDeleteRowIntervalsPatch { patch } => patch.label().into(),
             Self::AxisStructuralPatch { patch, .. } => patch.label().into(),
@@ -1046,6 +1060,7 @@ impl TxPatch {
             | TxIntent::StructuralWithCells { .. }
             | TxIntent::InsertCopiedAxis(_)
             | TxIntent::DataTable { .. }
+            | TxIntent::DeleteBandRowIntervals { .. }
             | TxIntent::DeleteColIntervals { .. } => None,
         }
     }
@@ -3039,6 +3054,16 @@ impl WorkbookTx {
                 }
                 Ok(())
             }
+            TxIntent::DeleteBandRowIntervals { sheet, bands } => {
+                if wb.sheets.get(*sheet).is_none() {
+                    return Err(TxError::InvalidSheet);
+                }
+                if bands.is_empty() {
+                    return Err(TxError::NoOp);
+                }
+                crate::band_delete::preflight(wb, *sheet, bands)?;
+                Ok(())
+            }
             TxIntent::DeleteRowIntervals { sheet, intervals } => {
                 let Some(sh) = wb.sheets.get(*sheet) else {
                     return Err(TxError::InvalidSheet);
@@ -3353,6 +3378,9 @@ impl WorkbookTx {
             }
             TxIntent::DeleteRowIntervals { sheet, intervals } => {
                 Self::execute_delete_row_intervals(wb, sheet, intervals, label, focus)
+            }
+            TxIntent::DeleteBandRowIntervals { sheet, bands } => {
+                Self::execute_delete_band_row_intervals(wb, sheet, bands, label, focus)
             }
             TxIntent::StructuralWithCells { sheet, op, writes } => {
                 Self::execute_structural_with_cells(wb, sheet, op, writes, label, focus)
@@ -3788,6 +3816,44 @@ impl WorkbookTx {
         };
         let before = crate::undo::snapshot_structure(wb, sheet_idx, &summary_op);
         crate::structural::delete_row_intervals_wb(wb, sheet_idx, patch.intervals());
+        wb.dirty = true;
+        let detached_sources = before.detached_source(wb);
+        let touched_sheets = structure_touched_sheets(&before, wb, sheet_idx);
+        let after = before.capture_after(wb);
+        let history = StructureHistory::record(before, after);
+        Ok(TxCommit {
+            label,
+            focus,
+            delta: TxDelta::Structure(history),
+            changes: TxChangeSet::default(),
+            collab_sync: TxCollabSync::default(),
+            effects: TxEffects {
+                recalc: RecalcScope::Full,
+                invalidate_deps: true,
+                invalidate_render_caches: true,
+                coord_changed: true,
+                structural: true,
+                detached_sources,
+                revision_deltas: Default::default(),
+                touched_sheets,
+                new_focus: None,
+            },
+            delivery: TxDeliveryState::LocalCommitted,
+            by_site: 0,
+        })
+    }
+
+    fn execute_delete_band_row_intervals(
+        wb: &mut Workbook,
+        sheet_idx: usize,
+        bands: Vec<crate::band_delete::BandRowIntervals>,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        let summary = crate::band_delete::summary_shift(&bands).ok_or(TxError::NoOp)?;
+        // Page-level snapshots keep undo independent of how many cells move.
+        let before = crate::undo::snapshot_cell_shift(wb, sheet_idx, &summary);
+        crate::band_delete::apply(wb, sheet_idx, &bands);
         wb.dirty = true;
         let detached_sources = before.detached_source(wb);
         let touched_sheets = structure_touched_sheets(&before, wb, sheet_idx);

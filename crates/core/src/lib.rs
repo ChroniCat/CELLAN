@@ -45,6 +45,7 @@ pub mod cell_images;
 pub mod print;
 pub mod protection;
 pub mod file_sharing;
+pub mod band_delete;
 pub mod cells;
 pub mod cell_shift_patch;
 pub mod search;

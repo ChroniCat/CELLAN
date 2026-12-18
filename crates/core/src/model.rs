@@ -4289,14 +4289,35 @@ impl Sheet {
 
     /// 仅在 `[c1..=c2]` 列带内将 `>= at` 行的单元格与显式样式整块下移或删除上移。
     pub(crate) fn shift_col_band_rows(&mut self, c1: u32, c2: u32, at: u32, n: u32, delete: bool) {
+        self.edit_col_band_rows(|cells, styles, cleared, style_edits| {
+            cells.shift_col_band_rows(c1, c2, at, n, delete, cleared);
+            styles.shift_col_band_rows(c1, c2, at, n, delete, style_edits);
+        });
+    }
+
+    /// 按单调递增的行映射一次搬完 `[c1..=c2]` 列带内 `>= at` 的行（`None` 表示该行被删）。
+    pub(crate) fn remap_col_band_rows(
+        &mut self,
+        c1: u32,
+        c2: u32,
+        at: u32,
+        map_row: impl Fn(u32) -> Option<u32>,
+    ) {
+        self.edit_col_band_rows(|cells, styles, cleared, style_edits| {
+            cells.remap_col_band_rows(c1, c2, at, &map_row, cleared);
+            styles.remap_col_band_rows(c1, c2, at, &map_row, style_edits);
+        });
+    }
+
+    fn edit_col_band_rows(
+        &mut self,
+        edit: impl FnOnce(&mut Store, &mut crate::store::CellStyles, &mut CellJournal, &mut CellJournal),
+    ) {
         if self.cells.has_formulas() {
             self.bump_formula_revision();
         }
-        self.cells
-            .shift_col_band_rows(c1, c2, at, n, delete, &mut self.cleared);
         let styles_before = self.style_edits.len();
-        self.styles
-            .shift_col_band_rows(c1, c2, at, n, delete, &mut self.style_edits);
+        edit(&mut self.cells, &mut self.styles, &mut self.cleared, &mut self.style_edits);
         if self.style_edits.len() != styles_before {
             self.display_style_revision = next_sheet_identity();
             if !self.loading {

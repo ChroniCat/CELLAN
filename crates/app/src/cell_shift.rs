@@ -3,6 +3,7 @@
 use super::SheetApp;
 use crate::net::CoordEpoch;
 use sheetcore::{
+    band_delete::BandRowIntervals,
     cell_shift_patch::CellShiftPatch,
     refs::Axis,
     sync::CellShiftPhase,
@@ -12,6 +13,11 @@ use sheetcore::{
     },
 };
 use std::sync::Arc;
+
+/// 逐格记录撤销的单次位移最多波及的单元格数。
+const MAX_SPARSE_SHIFT_CELLS: u64 = 200_000;
+/// 批量删除时每个列带都要改写一遍全表引用，列带过多会失去一次完成的意义。
+const MAX_DELETE_BANDS: usize = 256;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct OutboxCoord {
@@ -1041,7 +1047,13 @@ impl SheetApp {
             return;
         }
         self.commit_edit(None);
-        let rect = self.sel_rect();
+        let mut rect = self.sel_rect();
+        if !insert && !horizontal {
+            let Some(next) = self.delete_blocks_shift_up(rect) else {
+                return;
+            };
+            rect = next;
+        }
         // 整行/整列选择时直接走稀疏结构变更，避免展开千万格坐标卡死
         if rect.1 == 0 && rect.3 >= 16_383 {
             if insert {
@@ -1078,7 +1090,7 @@ impl SheetApp {
         let (r1, c1, last_row, last_col) =
             moved_extent(sh, rect, horizontal, if insert { op.count() } else { 0 });
         let area = u64::from(last_row - r1 + 1) * u64::from(last_col - c1 + 1);
-        if area > 200_000 {
+        if area > MAX_SPARSE_SHIFT_CELLS {
             self.status = "插入/删除单元格影响范围过大，请改用整行或整列插入/删除".into();
             return;
         }
@@ -1119,6 +1131,155 @@ impl SheetApp {
         } else {
             "已删除单元格（上方上移）".into()
         };
+        if effects.detached_sources {
+            self.status
+                .push_str("；部分数据源的绑定区域已失效，请重新选择区域并导入");
+        }
+    }
+
+    /// “下方单元格上移”只删除筛选后可见的单元格，多段选区合成一次事务。
+    ///
+    /// 选区整理后仍是一个普通矩形、且单次位移能够处理时返回该矩形，由 [`Self::shift_cells`]
+    /// 继续走逐格历史与协作通道。返回 `None` 表示已处理完毕或已给出原因。
+    fn delete_blocks_shift_up(
+        &mut self,
+        primary: (u32, u32, u32, u32),
+    ) -> Option<(u32, u32, u32, u32)> {
+        let picked = if self.doc.view.extra_sel.is_empty() {
+            vec![primary]
+        } else {
+            self.sel_rects()
+        };
+        let full_rows = |b: &BandRowIntervals| b.cols == (0, sheetcore::sync::MAX_COLS - 1);
+        let full_cols = |b: &BandRowIntervals| b.rows == [(0, sheetcore::sync::MAX_ROWS - 1)];
+        let picked_bands = BandRowIntervals::from_rects(&picked);
+        // 整行、整列由各自的结构命令处理，它们同样会保留筛选隐藏行。
+        if picked_bands.iter().all(full_rows) || picked_bands.iter().all(full_cols) {
+            if picked.len() == 1 {
+                return Some(primary);
+            }
+            let is_col = !picked_bands.iter().all(full_rows);
+            let intervals = if is_col {
+                picked_bands.iter().map(|b| b.cols).collect()
+            } else {
+                picked_bands.into_iter().flat_map(|b| b.rows).collect()
+            };
+            crate::structural_ops::delete_axis_intervals(self, is_col, intervals);
+            return None;
+        }
+
+        let si = self.sheet_idx;
+        let blocks = self.visible_rects_for_filter(&picked);
+        let bands = BandRowIntervals::from_rects(&blocks);
+        if bands.is_empty() {
+            self.status = "选区内没有可删除的可见单元格（筛选隐藏行已保留）".into();
+            return None;
+        }
+        if let [band] = bands.as_slice()
+            && let [(top, bottom)] = band.rows[..]
+        {
+            let rect = (top, band.cols.0, bottom, band.cols.1);
+            if self.net.is_some() || self.single_shift_up_fits(si, rect) {
+                return Some(rect);
+            }
+        } else if self.net.is_some() {
+            self.status =
+                "当前协作会话暂不支持一次删除多段单元格并上移，可改用“删除整行”或逐段删除".into();
+            return None;
+        }
+        if bands.len() > MAX_DELETE_BANDS {
+            self.status = "选区的列分布过于零散，请缩小选区后再删除单元格".into();
+            return None;
+        }
+        self.execute_band_delete(si, bands);
+        None
+    }
+
+    /// 单次位移会逐格记录撤销，影响面过大，或碰到筛选、透视表时改用批量事务。
+    fn single_shift_up_fits(&self, si: usize, rect: (u32, u32, u32, u32)) -> bool {
+        use sheetcore::structural::{CellShift, CellShiftConflict};
+        let op = CellShift::new(rect, sheetcore::cells::Shift::Vertical, false);
+        let batch_only = matches!(
+            WorkbookTx::preflight(&self.wb, &TxIntent::from_cell_shift(si, &op)),
+            Err(TxError::Conflict(CellShiftConflict::Pivot | CellShiftConflict::AutoFilter))
+        );
+        let (r1, c1, r2, c2) = moved_extent(self.wb.sheet(si), rect, false, 0);
+        !batch_only && u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) <= MAX_SPARSE_SHIFT_CELLS
+    }
+
+    fn execute_band_delete(&mut self, si: usize, bands: Vec<BandRowIntervals>) {
+        const LABEL: &str = "删除单元格";
+        let intent = TxIntent::from_delete_band_row_intervals(si, bands.clone());
+        if let Err(err) = WorkbookTx::preflight(&self.wb, &intent) {
+            self.status = err.message().into();
+            return;
+        }
+        for band in &bands {
+            let (top, bottom) = (band.first_row(), band.rows.last().map_or(0, |r| r.1));
+            let rect = (top, band.cols.0, bottom, band.cols.1);
+            let sh = self.wb.sheet(si);
+            // 只有受保护的工作表才需要知道上移会波及哪些单元格和公式。
+            let (extent, formulas) = if sh.protection.is_some() {
+                let op = sheetcore::structural::CellShift::new(
+                    rect,
+                    sheetcore::cells::Shift::Vertical,
+                    false,
+                );
+                (moved_extent(sh, rect, false, 0), op.affected_formula_positions(sh, &sh.name))
+            } else {
+                (rect, Vec::new())
+            };
+            if !self.check_sparse_rect_preflight(si, extent, &formulas, LABEL) {
+                return;
+            }
+        }
+
+        let top = bands.iter().map(BandRowIntervals::first_row).min().unwrap_or(0);
+        let cols = bands.first().map_or((0, 0), |b| b.cols);
+        let count = sheetcore::band_delete::deleted_cell_count(&bands);
+        let kept_hidden = !self.wb.sheet(si).hidden_rows.is_empty();
+        let pivots_before: Vec<_> = self.wb.pivots.iter().map(|p| (p.id, p.spec.source)).collect();
+        let focus = (si, self.sel.0, self.sel.1);
+        let effects = match self.execute_local_tx(intent, Some(LABEL.into()), focus) {
+            Ok((_, effects)) => effects,
+            Err(TxError::NoOp) => return,
+            Err(err) => {
+                self.status = err.message().into();
+                return;
+            }
+        };
+
+        // 原来的多段选区已失去意义，停在删除起点之后的第一行可见行。
+        let last_row = sheetcore::sync::MAX_ROWS - 1;
+        let row = self
+            .wb
+            .sheet(si)
+            .hidden_rows
+            .complement_in(top, last_row)
+            .first()
+            .map_or(top, |r| r.0);
+        self.interaction.nav_rect = None;
+        self.doc.view.extra_sel.clear();
+        self.doc.view.bump_extra_sel_rev();
+        self.sel = (row, cols.0);
+        self.sel_end = (row, cols.1);
+        self.ensure_visible();
+
+        self.status = format!("已删除 {count} 个单元格，下方单元格已上移");
+        if kept_hidden {
+            self.status.push_str("（筛选隐藏行已保留）");
+        }
+        let removed = pivots_before.len().saturating_sub(self.wb.pivots.len());
+        let resized = self.wb.pivots.iter().any(|p| {
+            pivots_before.iter().any(|&(id, source)| id == p.id && source != p.spec.source)
+        });
+        if resized {
+            self.status.push_str("；透视表数据源范围已同步，刷新透视表后更新结果");
+        }
+        if removed > 0 {
+            self.status
+                .push_str(&format!("；已移除 {removed} 个报表区域被删除的透视表"));
+        }
         if effects.detached_sources {
             self.status
                 .push_str("；部分数据源的绑定区域已失效，请重新选择区域并导入");

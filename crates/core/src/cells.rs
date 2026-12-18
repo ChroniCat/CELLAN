@@ -424,6 +424,39 @@ pub(crate) fn try_insert(sheet: &mut Sheet, rect: (u32, u32, u32, u32), shift: S
     true
 }
 
+/// 一次删除列带内的多段行，下方单元格按 `rows` 的映射上移。
+pub(crate) fn delete_band_rows(
+    sheet: &mut Sheet,
+    (c1, c2): (u32, u32),
+    rows: &crate::structural::RowDeleteMap,
+) {
+    let top = rows.min_at();
+    let Some((used_r2, used_c2)) = used(sheet) else {
+        return;
+    };
+    if c1 > used_c2 || top > used_r2 {
+        return;
+    }
+    let c2_eff = c2.min(used_c2);
+    sheet.remap_col_band_rows(c1, c2_eff, top, |r| rows.map(r));
+    shift_ray_metadata(sheet, (top, c1, used_r2, c2_eff), |r, c| Some((rows.map(r)?, c)));
+    let before_len = sheet.merges.len();
+    let mut merges_changed = false;
+    sheet.merges.retain_mut(|m| {
+        if m.0 < top || m.1 < c1 || m.3 > c2 {
+            return true;
+        }
+        let Some((r1, r2)) = rows.map_range(m.0, m.2) else {
+            return false;
+        };
+        merges_changed |= (r1, r2) != (m.0, m.2);
+        (m.0, m.2) = (r1, r2);
+        true
+    });
+    sheet.merges_dirty |= merges_changed || sheet.merges.len() != before_len;
+    sheet.edited = true;
+}
+
 /// 删除 rect 里的 n 格：Vertical=下方上移，Horizontal=右侧左移
 pub fn delete(sheet: &mut Sheet, rect: (u32, u32, u32, u32), shift: Shift, n: u32) {
     if !in_grid(rect, shift, n) {

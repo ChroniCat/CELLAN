@@ -2934,6 +2934,8 @@ pub(crate) fn rewrite_shared_run_permute(
 /// Template-level rewrite for multi-interval row deletion (`DeleteRows` across sorted disjoint
 /// closed intervals `intervals` with cumulative `prefix_deleted`).
 /// Collapses all deleted intervals strictly below a slab's referenced rows into ONE bulk step.
+/// `col_band` limits the deletion to those columns (`None` = whole rows), with the same
+/// reference rules as a partial `CellShift`.
 pub(crate) fn rewrite_shared_run_delete_intervals(
     tpl: &std::sync::Arc<SharedFormulaTemplate>,
     dr0: i32,
@@ -2943,6 +2945,7 @@ pub(crate) fn rewrite_shared_run_delete_intervals(
     target_sheet: &str,
     intervals: &[(u32, u32)],
     prefix_deleted: &[u32],
+    col_band: Option<(u32, u32)>,
     biff8: bool,
     cache: &mut TemplateRewriteCache,
 ) -> TemplateRewriteResult {
@@ -2965,6 +2968,7 @@ pub(crate) fn rewrite_shared_run_delete_intervals(
         at: min_del,
         n: 1,
         delete: true,
+        col_filter: col_band,
         own_sheet: own_sheet.to_string(),
         target_sheet: target_sheet.to_string(),
         ..Default::default()

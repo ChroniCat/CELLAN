@@ -73,6 +73,7 @@ try {
     $corePrebuildArgs = @(
         'test', '--locked', '--offline', '-p', 'sheetcore', '--no-run', '--lib',
         '--test', 'cell_shift_preflight',
+        '--test', 'band_row_delete',
         '--test', 'room_cell_shift',
         '--test', 'audit_extra_dist',
         '--test', 'save_failure_injection',
@@ -496,6 +497,7 @@ try {
         "cell_shift_patch::overlay::pivot_overlay_tests::gen9_manifest_finalization_is_idempotent_and_never_resurrects_oversized_in_memory_part",
         "richtext::tests::resolved_run_and_base_run_preserve_partial_unbold_and_mixed_fonts_across_xlsx_roundtrip",
         "tx::tests::tx_delete_col_intervals_and_structural_with_cells_atomic_undo_redo_and_guards",
+        "band_delete::tests::many_blocks_move_in_a_single_page_pass",
         "cf::wave5_cf_incremental_tests::dup_case_insensitive_and_whole_column_dynamic_growth")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
@@ -505,6 +507,14 @@ try {
         "whole_axis_and_multi_insert_reject_tail_overflow_across_all_participants_without_mutating",
         "whole_axis_insert_allows_full_axis_rules_and_non_overflowing_objects_and_bounds_physical_mapper",
         "edge_pinned_rules_pivot_filter_layout_and_uniform_tail_styles_allow_insert_and_roundtrip")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "band_row_delete") @(
+        "batch_band_delete_matches_sequential_single_shifts",
+        "visible_cells_delete_shrinks_filter_and_pivot_source_with_undo_and_reopen",
+        "xls_round_trips_or_refuses_without_touching_the_file",
+        "partial_width_delete_keeps_source_and_filter_addresses",
+        "whole_column_source_and_fully_deleted_source_keep_the_pivot",
+        "pivot_report_moves_whole_and_is_never_split",
+        "objects_that_cannot_be_split_reject_without_changes")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "room_cell_shift") @(
         "room_shift_replays_all_metadata_styles_and_foreign_references_atomically",
         "room_shift_reconnect_uses_current_metadata_local_source_path_and_local_values")
@@ -1606,6 +1616,11 @@ try {
         "net::cell_shift::shift_journal_tests::pre_encoded_room_tx_wire_lines_are_bit_identical_to_serde_msg",
         "net::integrity_tests::host_state_and_delta_ops_share_cow_grid_with_nonempty_baseline_workbook",
         "net::integrity_tests::host_lazy_baseline_snapshot_stream_and_tail_overflow_match_after_batch_shifts",
+        "cell_shift_band_tests::filtered_visible_cells_delete_up_over_pivot_source_with_single_undo",
+        "cell_shift_band_tests::delete_up_without_goto_visible_still_keeps_filtered_rows",
+        "cell_shift_band_tests::goto_blanks_delete_up_removes_every_block_in_one_step",
+        "cell_shift_band_tests::protected_sheet_rejects_visible_delete_up_without_changes",
+        "cell_shift_band_tests::room_rejects_multi_block_delete_up_atomically_and_still_shifts_one_block",
         "cell_shift::track_d_tests::host_check_room_tx_axis_structural_cache_hit_and_invalidation_preserves_cas",
         "cell_shift::track_d_tests::room_axis_structural_preserves_dep_graph_and_matches_full_recalc_across_formulas",
         "data_reorder::track_d_sort_tests::styled_sort_broadcast_and_remote_apply_preserves_cells_styles_and_guest_receipt",

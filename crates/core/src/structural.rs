@@ -3220,7 +3220,10 @@ pub fn collect_region(sheet: &Sheet, r1: u32, c1: u32, r2: u32, c2: u32) -> Hash
 pub(crate) struct RowDeleteMap {
     pub(crate) intervals: Vec<(u32, u32)>,
     /// `prefix_deleted[i]` = total deleted rows across `intervals[..i]` (`len == intervals.len() + 1`).
-    prefix_deleted: Vec<u32>,
+    pub(crate) prefix_deleted: Vec<u32>,
+    /// Only these columns move up (`None` = whole rows). Coordinate maps stay row-only;
+    /// formula rewrites apply the same column rule as a partial `CellShift`.
+    pub(crate) band: Option<(u32, u32)>,
 }
 
 impl RowDeleteMap {
@@ -3250,7 +3253,13 @@ impl RowDeleteMap {
         Some(Self {
             intervals,
             prefix_deleted,
+            band: None,
         })
+    }
+
+    pub(crate) fn with_band(mut self, band: (u32, u32)) -> Self {
+        self.band = Some(band);
+        self
     }
 
     #[inline]
@@ -3306,7 +3315,7 @@ impl RowDeleteMap {
 
     /// Coalesce contiguous deleted intervals that contain no row token mentioned in `texts`
     /// into a compact sequence of `(at, n)` shifts (`O(mentioned * log K)`).
-    fn coalesced_steps_for_texts<'a>(
+    pub(crate) fn coalesced_steps_for_texts<'a>(
         &self,
         texts: impl IntoIterator<Item = &'a str>,
     ) -> Vec<(u32, u32)> {
@@ -3399,6 +3408,7 @@ impl RowDeleteMap {
             at: self.min_at(),
             n: 1,
             delete: true,
+            col_filter: self.band,
             own_sheet: own_sheet.to_string(),
             target_sheet: target_sheet.to_string(),
             ..Default::default()
@@ -4031,6 +4041,7 @@ pub fn delete_row_intervals_wb(
             &target_name,
             &del_map.intervals,
             &del_map.prefix_deleted,
+            del_map.band,
             biff8,
             |old| {
                 let new = del_map.rewrite_formula_for_source(old, &own_name, &target_name, biff8);
