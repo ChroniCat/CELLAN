@@ -751,7 +751,8 @@ fn is_network_path(p: &Path) -> bool {
 fn normalize_path_for_compare(p: &Path) -> String {
     #[cfg(windows)]
     {
-        let mut raw = p.to_string_lossy().replace('/', "\\");
+        let raw_lossy = p.to_string_lossy();
+        let mut raw = sheetcore::path_norm::normalize_nfc(&raw_lossy).replace('/', "\\");
         if let Some(rest) = raw.strip_prefix(r"\\?\") {
             if rest
                 .as_bytes()
@@ -818,7 +819,8 @@ fn normalize_path_for_compare(p: &Path) -> String {
     }
     #[cfg(not(windows))]
     {
-        let raw = p.to_string_lossy();
+        let raw_lossy = p.to_string_lossy();
+        let raw = sheetcore::path_norm::normalize_nfc(&raw_lossy);
         let abs = raw.starts_with('/');
         let mut parts: Vec<&str> = Vec::new();
         for seg in raw.split('/') {
@@ -835,10 +837,15 @@ fn normalize_path_for_compare(p: &Path) -> String {
                 parts.push(seg);
             }
         }
-        if abs {
+        let joined = if abs {
             format!("/{}", parts.join("/"))
         } else {
             parts.join("/")
+        };
+        if cfg!(target_os = "macos") {
+            joined.to_lowercase()
+        } else {
+            joined
         }
     }
 }
@@ -1439,5 +1446,21 @@ mod tests {
         assert!(app.status.contains("已清理"), "status={}", app.status);
         assert!(!load().iter().any(|p| same(p, &gone_c)));
         assert!(load().iter().any(|p| same(p, &net_p)));
+    }
+
+    #[test]
+    fn same_path_pure_memory_unifies_macos_nfd_and_windows_nfc() {
+        let nfc = Path::new("/Users/chronicat/Documents/レポート_が_Café.xlsx");
+        let nfd = Path::new("/Users/chronicat/Documents/レホ\u{309A}ート_か\u{3099}_Cafe\u{0301}.xlsx");
+        assert!(same(nfc, nfd));
+
+        let _env = TestEnv::new("recent-nfc-nfd-dedup");
+        touch(nfd);
+        touch(nfc);
+        assert_eq!(load().len(), 1, "NFC and NFD recent entries must deduplicate");
+        assert!(toggle_pin(nfd));
+        assert!(is_pinned(nfc));
+        forget(nfc);
+        assert!(load().is_empty());
     }
 }

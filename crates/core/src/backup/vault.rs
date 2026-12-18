@@ -486,7 +486,8 @@ impl MaterializedSnapshot {
 /// stripping extended-length `\\?\` / `\\?\UNC\` prefixes).
 pub fn normalize_doc_path(path: &Path) -> String {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let slash = abs.to_string_lossy().replace('\\', "/");
+    let raw = abs.to_string_lossy().replace('\\', "/");
+    let slash = crate::path_norm::normalize_nfc(&raw);
     if cfg!(windows) {
         let lower = slash.to_lowercase();
         match lower.strip_prefix("//?/") {
@@ -495,7 +496,7 @@ pub fn normalize_doc_path(path: &Path) -> String {
             None => lower,
         }
     } else {
-        slash
+        slash.into_owned()
     }
 }
 
@@ -3160,7 +3161,7 @@ impl Vault {
     ) -> Result<Option<String>, VaultError> {
         let norm_saved = normalize_doc_path(saved_path);
         let new_doc_id = doc_id_from_normalized_path(&norm_saved);
-        let saved_display = saved_path.to_string_lossy().into_owned();
+        let saved_display = crate::path_norm::normalize_nfc_owned(&saved_path.to_string_lossy());
         let saved_ext = saved_path
             .extension()
             .and_then(|e| e.to_str())
@@ -5487,5 +5488,14 @@ mod perf_w3_tests {
         assert_eq!(fast[0].rows[1][2], "凭证-1");
         assert_eq!(fast[1].name, "汇总");
         assert_eq!(fast[1].rows[0], vec!["TRUE", "#DIV/0!"]);
+    }
+
+    #[test]
+    fn normalize_doc_path_and_doc_id_unify_nfc_and_nfd_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nfc = tmp.path().join("財務部").join("レポート_が_Café.xlsx");
+        let nfd = tmp.path().join("財務部").join("レホ\u{309A}ート_か\u{3099}_Cafe\u{0301}.xlsx");
+        assert_eq!(normalize_doc_path(&nfc), normalize_doc_path(&nfd));
+        assert_eq!(doc_id_for_path(&nfc), doc_id_for_path(&nfd));
     }
 }

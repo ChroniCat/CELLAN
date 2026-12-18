@@ -263,7 +263,8 @@ pub struct ExternalBook {
 impl ExternalBook {
     pub fn file_name(&self) -> String {
         let t = self.target.replace('\\', "/");
-        percent_decode(t.rsplit('/').next().unwrap_or(&t))
+        let decoded = percent_decode(t.rsplit('/').next().unwrap_or(&t));
+        crate::path_norm::normalize_nfc_owned(&decoded)
     }
 }
 
@@ -1146,17 +1147,9 @@ impl LinkNameMatcher {
             let mut best: Option<&str> = None;
             let mut run_start: Option<usize> = None;
             for (idx, ch) in lower.char_indices() {
-                // Only select code points from CJK/Kana/Hangul blocks that are strictly caseless
-                // and can never be emitted by Unicode lowercasing/case-folding of another char.
-                let is_caseless_non_ascii = matches!(
-                    ch,
-                    '\u{3040}'..='\u{30FF}'
-                        | '\u{3400}'..='\u{4DBF}'
-                        | '\u{4E00}'..='\u{9FFF}'
-                        | '\u{AC00}'..='\u{D7AF}'
-                        | '\u{F900}'..='\u{FAFF}'
-                );
-                if is_caseless_non_ascii {
+                // Only select code points that are strictly caseless AND invariant across
+                // NFC/NFD (so decomposed Kana/Hangul formulas never false-negative the prefilter).
+                if crate::path_norm::is_nfc_nfd_invariant_caseless_char(ch) {
                     run_start.get_or_insert(idx);
                 } else if let Some(st) = run_start.take() {
                     let cand = &lower[st..idx];
@@ -1208,7 +1201,8 @@ fn formula_mentions_any_link_name(prefix: &str, matchers: &[LinkNameMatcher]) ->
                     continue;
                 }
             }
-            let lowered = non_ascii_lower.get_or_insert_with(|| prefix.to_lowercase());
+            let lowered = non_ascii_lower
+                .get_or_insert_with(|| crate::path_norm::normalize_nfc(prefix).to_lowercase());
             if lowered.contains(m.lower.as_str()) {
                 return true;
             }
@@ -2344,8 +2338,9 @@ pub fn resolve_path_with_hints(
         if let Ok(rd) = std::fs::read_dir(base) {
             for entry in rd.flatten().take(40) {
                 if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                    let cand = entry.path().join(&fname);
-                    if cand.exists() {
+                    if let Some(cand) =
+                        crate::path_norm::resolve_child_in_dir_nfc(&entry.path(), &fname, 256)
+                    {
                         return Some(cand);
                     }
                 }
@@ -2355,10 +2350,8 @@ pub fn resolve_path_with_hints(
 
     // 2) 最近打开或同窗口已打开标签页中的精确同名文件
     for hp in hints {
-        if hp
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase() == fname_lower)
-            .unwrap_or(false)
+        if crate::path_norm::file_name_lossy_nfc(hp)
+            .is_some_and(|n| n.to_lowercase() == fname_lower)
             && hp.exists()
         {
             return Some(hp.clone());
@@ -2373,8 +2366,7 @@ pub fn resolve_path_with_hints(
             continue;
         }
         seen_dirs.push(dir.to_path_buf());
-        let cand = dir.join(&fname);
-        if cand.exists() {
+        if let Some(cand) = crate::path_norm::resolve_child_in_dir_nfc(dir, &fname, 256) {
             return Some(cand);
         }
     }
@@ -2468,18 +2460,21 @@ pub fn resolve_safe_local_path(link: &ExternalBook, base: &Path) -> Option<PathB
         return None;
     }
     let canon_base = std::fs::canonicalize(base).ok()?;
+    let canon_base_nfc = crate::path_norm::normalize_path_nfc(&canon_base);
     let verify_inside = |cand: PathBuf| -> Option<PathBuf> {
         if is_network_or_remote_target(&cand.to_string_lossy()) || !cand.is_file() {
             return None;
         }
         let canon = std::fs::canonicalize(&cand).ok()?;
-        canon.starts_with(&canon_base).then_some(cand)
+        let inside = canon.starts_with(&canon_base)
+            || crate::path_norm::normalize_path_nfc(&canon).starts_with(canon_base_nfc.as_ref());
+        inside.then_some(cand)
     };
 
     // 1) 相对路径（禁止 ..、盘符与根路径）
     let raw_target = link.target.trim();
     if !raw_target.is_empty() && !has_external_path_syntax(raw_target) {
-        let rel = raw_target.replace('\\', "/");
+        let rel = crate::path_norm::normalize_nfc(&raw_target.replace('\\', "/")).into_owned();
         if let Some(found) = verify_inside(base.join(&rel)) {
             return Some(found);
         }
@@ -2489,15 +2484,20 @@ pub fn resolve_safe_local_path(link: &ExternalBook, base: &Path) -> Option<PathB
     if fname.is_empty() || has_external_path_syntax(&fname) {
         return None;
     }
-    // 2) 同目录同名
-    if let Some(found) = verify_inside(base.join(&fname)) {
+    // 2) 同目录同名（支持 NFD/NFC 目录项回退）
+    if let Some(child) = crate::path_norm::resolve_child_in_dir_nfc(base, &fname, 256)
+        && let Some(found) = verify_inside(child)
+    {
         return Some(found);
     }
     // 3) 当前工作簿目录的一级子文件夹（如 `./分表/xxx.xlsx`）
     if let Ok(rd) = std::fs::read_dir(base) {
         for entry in rd.flatten().take(40) {
             if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                if let Some(found) = verify_inside(entry.path().join(&fname)) {
+                if let Some(child) =
+                    crate::path_norm::resolve_child_in_dir_nfc(&entry.path(), &fname, 256)
+                    && let Some(found) = verify_inside(child)
+                {
                     return Some(found);
                 }
             }
@@ -3153,18 +3153,52 @@ fn resolve_path(link: &ExternalBook, base: &Path) -> Option<PathBuf> {
     if !fname.is_empty() {
         cands.push(base.join(&fname));
     }
-    cands.into_iter().find(|p| p.exists())
+    for cand in &cands {
+        if cand.exists() {
+            return Some(cand.clone());
+        }
+    }
+    for cand in &cands {
+        if let (Some(parent), Some(name)) = (cand.parent(), cand.file_name())
+            && !is_network_or_remote_target(&parent.to_string_lossy())
+            && let Some(found) =
+                crate::path_norm::resolve_child_in_dir_nfc(parent, &name.to_string_lossy(), 256)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn path_of(target: &str, base: &Path) -> PathBuf {
     let t = target.trim();
-    // file:///F:\dir\a.xlsx 或 file:///F:/dir/a.xlsx
+    // file:///F:\dir\a.xlsx、file:///F:/dir/a.xlsx 或 Unix file:///Users/dir/a.xlsx
     let decoded = if let Some(local) = t.strip_prefix("file:///") {
-        percent_decode(local)
+        let dec = percent_decode(local);
+        #[cfg(not(windows))]
+        {
+            let b = dec.as_bytes();
+            let has_win_drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+            if !has_win_drive && !dec.starts_with('/') {
+                format!("/{dec}")
+            } else {
+                dec
+            }
+        }
+        #[cfg(windows)]
+        {
+            dec
+        }
     } else if let Some(server) = t.strip_prefix("file://") {
         format!("//{}", percent_decode(server))
-    } else { percent_decode(t) };
-    let p = PathBuf::from(decoded.replace('/', "\\"));
+    } else {
+        percent_decode(t)
+    };
+    let nfc = crate::path_norm::normalize_nfc(&decoded);
+    #[cfg(windows)]
+    let p = PathBuf::from(nfc.replace('/', "\\"));
+    #[cfg(not(windows))]
+    let p = PathBuf::from(nfc.replace('\\', "/"));
     if p.is_absolute() {
         p
     } else {
@@ -3392,11 +3426,16 @@ fn file_part(s: &str) -> String {
 #[inline]
 fn link_file_name_matches_ci(link: &ExternalBook, want: &str, full_n: &str) -> bool {
     let tail = file_part_slice(&link.target);
-    if !tail.as_bytes().contains(&b'%') {
+    if !tail.as_bytes().contains(&b'%') && tail.is_ascii() && want.is_ascii() && full_n.is_ascii() {
         tail.eq_ignore_ascii_case(want) || tail.eq_ignore_ascii_case(full_n)
     } else {
-        let decoded = percent_decode(tail);
-        decoded.eq_ignore_ascii_case(want) || decoded.eq_ignore_ascii_case(full_n)
+        let decoded: std::borrow::Cow<'_, str> = if tail.as_bytes().contains(&b'%') {
+            std::borrow::Cow::Owned(percent_decode(tail))
+        } else {
+            std::borrow::Cow::Borrowed(tail)
+        };
+        crate::path_norm::eq_nfc_case_insensitive(&decoded, want)
+            || crate::path_norm::eq_nfc_case_insensitive(&decoded, full_n)
     }
 }
 
@@ -3410,9 +3449,11 @@ pub fn resolve_book(wb: &Workbook, name: &str) -> Option<usize> {
     }
     let want = file_part_slice(n);
     wb.links.iter().position(|l| {
-        l.target.eq_ignore_ascii_case(n)
+        crate::path_norm::eq_nfc_case_insensitive(&l.target, n)
             || link_file_name_matches_ci(l, want, n)
-            || l.abs.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(n))
+            || l.abs
+                .as_deref()
+                .is_some_and(|a| crate::path_norm::eq_nfc_case_insensitive(a, n))
     })
 }
 
@@ -3745,9 +3786,12 @@ pub fn is_external_formula(f: &str) -> bool {
 pub fn books_in_formula(f: &str) -> Vec<String> {
     let mut books: Vec<String> = Vec::new();
     for token in book_tokens(f).into_iter().filter(|t| t.bracketed) {
-        let name = token.decoded(f);
-        if !books.iter().any(|old| old.eq_ignore_ascii_case(&name)) {
-            books.push(name.into_owned());
+        let name = crate::path_norm::normalize_nfc_owned(&token.decoded(f));
+        if !books
+            .iter()
+            .any(|old| crate::path_norm::eq_nfc_case_insensitive(old, &name))
+        {
+            books.push(name);
         }
     }
     books
@@ -4462,5 +4506,33 @@ mod tests {
         assert_eq!(vals_mix.get(&(0, 0, 2)), Some(&Value::Bool(true)));
         assert_eq!(vals_mix.get(&(0, 1, 2)), Some(&Value::Bool(false)));
         assert_eq!(vals_mix.get(&(0, 3, 2)), Some(&Value::Error(crate::formula::ErrKind::Div0)));
+    }
+
+    #[test]
+    fn xlink_matching_and_formula_prefilter_unify_nfc_and_nfd_book_names() {
+        let mut wb = Workbook::new_blank();
+        wb.links.push(ExternalBook {
+            index: 1,
+            target: "sub/レホ\u{309A}ート_か\u{3099}_Cafe\u{0301}.xlsx".into(),
+            ..Default::default()
+        });
+        assert_eq!(wb.links[0].file_name(), "レポート_が_Café.xlsx");
+        assert_eq!(resolve_book(&wb, "レポート_が_Café.xlsx"), Some(0));
+        assert_eq!(resolve_book(&wb, "レホ\u{309A}ート_か\u{3099}_CAFE\u{0301}.XLSX"), Some(0));
+
+        let matchers = build_link_matchers(&wb);
+        assert!(formula_mentions_any_link_name(
+            "'[レポート_が_Café.xlsx]Sheet1'!A1",
+            &matchers
+        ));
+        assert!(formula_mentions_any_link_name(
+            "'[レホ\u{309A}ート_か\u{3099}_Cafe\u{0301}.xlsx]Sheet1'!A1",
+            &matchers
+        ));
+
+        let deduped = books_in_formula(
+            "='[レポート_が_Café.xlsx]S'!A1+'[レホ\u{309A}ート_か\u{3099}_CAFE\u{0301}.xlsx]S'!A2",
+        );
+        assert_eq!(deduped, vec!["レポート_が_Café.xlsx".to_string()]);
     }
 }

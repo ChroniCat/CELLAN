@@ -11,8 +11,10 @@ pub(super) fn sidecar_dir(file: &Path) -> PathBuf {
 }
 
 fn sidecar_name(file: &Path, suffix: &str) -> std::ffi::OsString {
+    let raw_name = file.file_name().unwrap_or_else(|| "workbook".as_ref());
+    let norm_name = sheetcore::path_norm::normalize_os_str_nfc(raw_name);
     let mut name = std::ffi::OsString::from(".~sheetflow-");
-    name.push(file.file_name().unwrap_or_else(|| "workbook".as_ref()));
+    name.push(&*norm_name);
     name.push(".");
     name.push(suffix);
     name

@@ -203,14 +203,17 @@ pub fn dir_for(file: &Path) -> PathBuf {
         .parent()
         .and_then(|p| p.canonicalize().ok().or_else(|| Some(p.to_path_buf())))
         .unwrap_or_default();
-    let norm = parent.to_string_lossy().replace('\\', "/");
-    let norm = if cfg!(windows) { norm.to_lowercase() } else { norm };
+    let raw = parent.to_string_lossy().replace('\\', "/");
+    let nfc = crate::path_norm::normalize_nfc(&raw);
+    let norm = if cfg!(windows) {
+        nfc.to_lowercase()
+    } else {
+        nfc.into_owned()
+    };
     let mut h = Sha256::new();
     h.update(norm.as_bytes());
     let bucket: String = h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let name = file
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
+    let name = crate::path_norm::file_name_lossy_nfc(file)
         .unwrap_or_else(|| "workbook".into());
     let root = std::env::var_os("SC_REV_CACHE_DIR")
         .map(PathBuf::from)
@@ -280,8 +283,9 @@ pub fn audit_log_path(doc: &Path) -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("CELLAN")
         .join("audit");
+    let norm = crate::path_norm::normalize_nfc(&doc.to_string_lossy()).to_lowercase();
     let mut h = Sha256::new();
-    h.update(doc.to_string_lossy().to_lowercase().as_bytes());
+    h.update(norm.as_bytes());
     let digest = h.finalize();
     let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     base.join(format!("{hex}.jsonl"))

@@ -65,7 +65,7 @@ fn read_dir_entries(path: &Path) -> Option<Arc<Vec<Entry>>> {
         let rd = std::fs::read_dir(path).ok()?;
         for e in rd.flatten() {
             let p = e.path();
-            let name = e.file_name().to_string_lossy().to_string();
+            let name = sheetcore::path_norm::normalize_nfc_owned(&e.file_name().to_string_lossy());
             if name.starts_with('$')
                 || name.starts_with(".~")
                 || name.starts_with("~$")
@@ -439,7 +439,7 @@ impl FileTree {
         self.request_visible_directories();
 
         // 下方滚动卡片区（快速访问 + 最近 + 目录树）
-        let filter_lower = self.filter.trim().to_lowercase();
+        let filter_lower = sheetcore::path_norm::normalize_nfc(self.filter.trim()).to_lowercase();
         let mut flat: Vec<(PathBuf, bool)> = Vec::new();
         let scroll_avail = body_ui.available_rect_before_wrap();
         egui::Frame::NONE
@@ -506,10 +506,12 @@ impl FileTree {
                                 if !recent.is_empty() && !self.filtering() {
                                     section(ui, "最近");
                                     for p in recent.iter().take(6) {
-                                        let name = p
-                                            .file_name()
-                                            .map(|s| s.to_string_lossy().to_string())
-                                            .unwrap_or_else(|| p.display().to_string());
+                                        let name = sheetcore::path_norm::file_name_lossy_nfc(p)
+                                            .unwrap_or_else(|| {
+                                                sheetcore::path_norm::normalize_nfc_owned(
+                                                    &p.to_string_lossy(),
+                                                )
+                                            });
                                         let is_cur = self.current.as_ref() == Some(p);
                                         let is_sel = self.selected.as_ref() == Some(p);
                                         let mut act = None;

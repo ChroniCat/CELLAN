@@ -4097,6 +4097,7 @@ dependencies = [
  "stacker",
  "tempfile",
  "ttf-parser",
+ "unicode-normalization",
  "windows-sys 0.52.0",
  "zip 8.6.0",
 ]

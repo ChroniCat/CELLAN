@@ -90,16 +90,32 @@ impl<'a> PathComparison<'a> {
         if let Some(requested) = self.canonical.get_or_init(|| canonical_path(self.requested))
             && let Some(candidate) = canonical_path(path)
         {
-            return requested == &candidate;
+            return requested == &candidate
+                || sheetcore::path_norm::normalize_path_nfc(requested)
+                    == sheetcore::path_norm::normalize_path_nfc(&candidate);
         }
-        cfg!(windows) && path.to_string_lossy().eq_ignore_ascii_case(&self.requested.to_string_lossy())
+        let a = path.to_string_lossy();
+        let b = self.requested.to_string_lossy();
+        if cfg!(any(windows, target_os = "macos")) {
+            let a_slash = a.replace('\\', "/");
+            let b_slash = b.replace('\\', "/");
+            sheetcore::path_norm::eq_nfc_case_insensitive(&a_slash, &b_slash)
+        } else {
+            sheetcore::path_norm::eq_nfc(&a, &b)
+        }
     }
 }
 
 fn accept_forward(state: &Mutex<InstanceState>, path: &Path) -> (bool, Option<eframe::egui::Context>) {
     let (files, wake) = {
         let Ok(st) = state.lock() else { return (false, None) };
-        if st.accept_new_tab || st.open_files.iter().any(|p| p == path) {
+        if st.accept_new_tab
+            || st.open_files.iter().any(|p| {
+                p == path
+                    || sheetcore::path_norm::normalize_path_nfc(p)
+                        == sheetcore::path_norm::normalize_path_nfc(path)
+            })
+        {
             return (true, st.wake_ctx.clone());
         }
         (st.open_files.clone(), st.wake_ctx.clone())
@@ -405,5 +421,13 @@ mod tests {
             .map(|_| rx.recv_timeout(Duration::from_secs(2)).expect("forwarded batch path"))
             .collect();
         assert_eq!(received, batch);
+    }
+
+    #[test]
+    fn path_comparison_matches_nfc_and_nfd_nonexistent_paths() {
+        let nfc = Path::new("/Volumes/SharedNAS/財務/レポート_が_Café.xlsx");
+        let nfd = Path::new("/Volumes/SharedNAS/財務/レホ\u{309A}ート_か\u{3099}_Cafe\u{0301}.xlsx");
+        assert!(PathComparison::new(nfc).matches(nfd));
+        assert!(PathComparison::new(nfd).matches(nfc));
     }
 }

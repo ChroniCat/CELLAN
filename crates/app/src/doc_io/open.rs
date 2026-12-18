@@ -302,7 +302,12 @@ pub(crate) fn focus_existing_tab_by_path(host: &mut impl DocIoHost, path: &Path)
             return false;
         }
         let text_probe = delimited_extension(path).then(|| single_instance::PathComparison::new(path));
-        let matches = |p: &PathBuf| p == path || text_probe.as_ref().is_some_and(|probe| probe.matches(p));
+        let path_nfc = sheetcore::path_norm::normalize_path_nfc(path);
+        let matches = |p: &PathBuf| {
+            p == path
+                || sheetcore::path_norm::normalize_path_nfc(p) == path_nfc
+                || text_probe.as_ref().is_some_and(|probe| probe.matches(p))
+        };
         let active_hit = c.wb.path.iter().chain(c.tasks.open_path.iter()).any(matches);
         let parked_idx = if active_hit {
             None

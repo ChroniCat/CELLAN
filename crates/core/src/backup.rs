@@ -15,8 +15,13 @@ fn dir_bucket(file: &Path) -> String {
         .parent()
         .and_then(|p| p.canonicalize().ok().or_else(|| Some(p.to_path_buf())))
         .unwrap_or_default();
-    let norm = parent.to_string_lossy().replace('\\', "/");
-    let norm = if cfg!(windows) { norm.to_lowercase() } else { norm };
+    let raw = parent.to_string_lossy().replace('\\', "/");
+    let nfc = crate::path_norm::normalize_nfc(&raw);
+    let norm = if cfg!(windows) {
+        nfc.to_lowercase()
+    } else {
+        nfc.into_owned()
+    };
     let mut h = Sha256::new();
     h.update(norm.as_bytes());
     let digest = h.finalize();
@@ -24,9 +29,7 @@ fn dir_bucket(file: &Path) -> String {
 }
 
 pub fn history_dir(file: &Path) -> PathBuf {
-    let name = file
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
+    let name = crate::path_norm::file_name_lossy_nfc(file)
         .unwrap_or_else(|| "workbook".into());
     std::env::temp_dir()
         .join("cellan-history-cache")
@@ -113,9 +116,7 @@ pub(crate) fn keep_previous_for_save(
     }
     let dir = history_dir(file);
     std::fs::create_dir_all(&dir)?;
-    let name = file
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
+    let name = crate::path_norm::file_name_lossy_nfc(file)
         .unwrap_or_else(|| "workbook.xlsx".into());
     let stamp = stamp();
     // Pruning may have removed the unsuffixed version already. Continue past
@@ -164,7 +165,7 @@ pub fn list(file: &Path) -> Vec<Version> {
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let original_name = file.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let original_name = crate::path_norm::file_name_lossy_nfc(file).unwrap_or_default();
     let mut out: Vec<(Version, u64)> = entries
         .flatten()
         .filter_map(|e| {
@@ -172,7 +173,7 @@ pub fn list(file: &Path) -> Vec<Version> {
             if !path.is_file() {
                 return None;
             }
-            let name = path.file_name()?.to_string_lossy().to_string();
+            let name = crate::path_norm::file_name_lossy_nfc(&path)?;
             let prefix = name.strip_suffix(&format!("-{original_name}"))?;
             let mut pieces = prefix.split('-');
             let date = pieces.next()?;

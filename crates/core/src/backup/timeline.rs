@@ -122,7 +122,8 @@ pub fn protect_directory(path: &Path) -> Result<()> {
 
 fn directory(root: &Path, file: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(file)?;
-    let name = path.to_string_lossy().replace('\\', "/");
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let name = crate::path_norm::normalize_nfc(&raw);
     let key = if cfg!(windows) {
         let lower = name.to_lowercase();
         match lower.strip_prefix("//?/") {
@@ -131,7 +132,7 @@ fn directory(root: &Path, file: &Path) -> Result<PathBuf> {
             None => lower,
         }
     } else {
-        name
+        name.into_owned()
     };
     Ok(root.join(crate::audit::hex_encode(&Sha256::digest(key.as_bytes()))))
 }
@@ -972,5 +973,14 @@ mod tests {
         let out2 = tmp.path().join("out2.xlsx");
         listed2[0].export_new(&out2).unwrap();
         assert_eq!(fs::read(&out2).unwrap(), v2);
+    }
+
+    #[test]
+    fn timeline_directory_maps_nfc_and_nfd_paths_to_same_bucket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let nfc = tmp.path().join("レポート_が_Café.xlsx");
+        let nfd = tmp.path().join("レホ\u{309A}ート_か\u{3099}_Cafe\u{0301}.xlsx");
+        assert_eq!(directory(&root, &nfc).unwrap(), directory(&root, &nfd).unwrap());
     }
 }
