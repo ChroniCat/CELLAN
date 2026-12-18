@@ -12,7 +12,10 @@
     [switch]$PrepareOnly,
     [switch]$CleanTarget,
     # Rerun the Gate and performance scorecard even when they already passed for this commit.
-    [switch]$ForceGate
+    [switch]$ForceGate,
+    # Owner's explicit request only: skip Metrics, the Gate and the performance scorecard.
+    # The package is still built, signed and served; no performance reference is recorded.
+    [switch]$SkipAdmission
 )
 
 $ErrorActionPreference = "Stop"
@@ -377,48 +380,52 @@ if (-not $runGate) {
     }
 }
 
-$savedVerifyCargoEnv = Save-AndClearCargoBuildEnv
-try {
-    $env:CARGO_TARGET_DIR = $verifyTargetDir
+if ($SkipAdmission) {
+    Write-Warning "[admission] -SkipAdmission: Metrics, the Gate and the performance scorecard are NOT run for $releaseCommit (owner request)."
+} else {
+    $savedVerifyCargoEnv = Save-AndClearCargoBuildEnv
+    try {
+        $env:CARGO_TARGET_DIR = $verifyTargetDir
 
-    Write-Host "[gate] Running release Metrics check (-FailOnRegression)..." -ForegroundColor Cyan
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $archBaselineScript `
-        -Mode Metrics -CompareJson $baselineM0 -FailOnRegression -OutJson $metricsJson
-    if ($LASTEXITCODE -ne 0) {
-        throw "Release Metrics gate failed ($LASTEXITCODE)"
-    }
-    Assert-CellanMetricsReport $metricsJson $releaseCommit
-
-    if ($runGate) {
-        Write-Host "[gate] Running release strict-ratchet Gate (30 suites + data-integrity)..." -ForegroundColor Cyan
+        Write-Host "[gate] Running release Metrics check (-FailOnRegression)..." -ForegroundColor Cyan
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $archBaselineScript `
-            -Mode Gate -DiffBase $releaseDiffBase -OutJson $gateJson
+            -Mode Metrics -CompareJson $baselineM0 -FailOnRegression -OutJson $metricsJson
         if ($LASTEXITCODE -ne 0) {
-            throw "Release Gate failed ($LASTEXITCODE)"
+            throw "Release Metrics gate failed ($LASTEXITCODE)"
         }
-        $g = Assert-CellanGateReport $gateJson $releaseCommit $releaseDiffBase
-        Write-Host ("[gate] Release admission passed: {0} suites, {1} checks (strict ratchet active)." -f $g.total_suites_passed, $g.total_passed) -ForegroundColor Green
-        Save-ReleaseAdmission ''
-    }
+        Assert-CellanMetricsReport $metricsJson $releaseCommit
 
-    if ($runPerf) {
-        # Measure the clean release candidate before building or distributing the signed package.
-        $perfVerdict = Invoke-CellanPerformanceAdmission $releaseCommit $perfDirectory
-        Write-Host "[performance] $perfVerdict $perfDirectory"
-        Save-ReleaseAdmission $perfReportPath
+        if ($runGate) {
+            Write-Host "[gate] Running release strict-ratchet Gate (30 suites + data-integrity)..." -ForegroundColor Cyan
+            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $archBaselineScript `
+                -Mode Gate -DiffBase $releaseDiffBase -OutJson $gateJson
+            if ($LASTEXITCODE -ne 0) {
+                throw "Release Gate failed ($LASTEXITCODE)"
+            }
+            $g = Assert-CellanGateReport $gateJson $releaseCommit $releaseDiffBase
+            Write-Host ("[gate] Release admission passed: {0} suites, {1} checks (strict ratchet active)." -f $g.total_suites_passed, $g.total_passed) -ForegroundColor Green
+            Save-ReleaseAdmission ''
+        }
+
+        if ($runPerf) {
+            # Measure the clean release candidate before building or distributing the signed package.
+            $perfVerdict = Invoke-CellanPerformanceAdmission $releaseCommit $perfDirectory
+            Write-Host "[performance] $perfVerdict $perfDirectory"
+            Save-ReleaseAdmission $perfReportPath
+        }
+    } finally {
+        if ($null -eq $prevArchDiffBase) {
+            Remove-Item -LiteralPath "Env:CELLAN_ARCH_DIFF_BASE" -ErrorAction SilentlyContinue
+        } else {
+            $env:CELLAN_ARCH_DIFF_BASE = $prevArchDiffBase
+        }
+        if ($null -eq $prevCargoTargetDir) {
+            Remove-Item -LiteralPath "Env:CARGO_TARGET_DIR" -ErrorAction SilentlyContinue
+        } else {
+            $env:CARGO_TARGET_DIR = $prevCargoTargetDir
+        }
+        Restore-CargoBuildEnv $savedVerifyCargoEnv
     }
-} finally {
-    if ($null -eq $prevArchDiffBase) {
-        Remove-Item -LiteralPath "Env:CELLAN_ARCH_DIFF_BASE" -ErrorAction SilentlyContinue
-    } else {
-        $env:CELLAN_ARCH_DIFF_BASE = $prevArchDiffBase
-    }
-    if ($null -eq $prevCargoTargetDir) {
-        Remove-Item -LiteralPath "Env:CARGO_TARGET_DIR" -ErrorAction SilentlyContinue
-    } else {
-        $env:CARGO_TARGET_DIR = $prevCargoTargetDir
-    }
-    Restore-CargoBuildEnv $savedVerifyCargoEnv
 }
 
 # 4. Build static single-file release executable with embedded update endpoint (x86-64-v3 + optional/auto PGO)
@@ -599,7 +606,11 @@ Write-Host "[sign] Signed CELLAN.exe ($('{0:N1}' -f ($size / 1MB)) MB, SHA256=$(
 # 6. Publish to local silent HTTP server & auto-start on login
 if (-not $NoServe) {
     # Future comparisons use only the SHA accepted and archived in dist/CELLAN.
-    Save-CellanReleasePerformance $repoRoot $releaseCommit $perfReportPath
+    if ($SkipAdmission) {
+        Write-Warning "[performance] -SkipAdmission: no performance reference recorded for $releaseCommit; stable comparisons stay unavailable until a measured release."
+    } else {
+        Save-CellanReleasePerformance $repoRoot $releaseCommit $perfReportPath
+    }
     $appDataRoot = Join-Path $env:LOCALAPPDATA "CELLAN"
     $serveDir = Join-Path $appDataRoot "publish-server"
     $hostDir = Join-Path $appDataRoot "publish-host"
