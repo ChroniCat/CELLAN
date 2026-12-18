@@ -1910,10 +1910,19 @@ impl PortableStructuralUndoDelta {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct InsertedAxisStyle {
+    axis_style: Option<u16>,
+}
+
 /// Reversible Gen 6 collaborative transaction patch for whole-row / whole-column
 /// insert and delete (`Structural::{InsertRows, DeleteRows, InsertCols, DeleteCols}`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AxisStructuralPatch {
+    /// Presence opts into explicit replay of inserted borders. The optional palette index
+    /// describes a span-compressed row/column default; individual overrides are in forward_cells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inserted_borders: Option<InsertedAxisStyle>,
     pub sheet: usize,
     pub sheet_names: Vec<(usize, String)>,
     pub op: Structural,
@@ -2764,6 +2773,109 @@ fn shift_subtotal_levels_and_breaks_metadata(
 }
 
 impl AxisStructuralPatch {
+    pub fn has_inserted_borders(&self) -> bool {
+        self.inserted_borders.is_some()
+    }
+
+    pub fn prepare_with_inserted_borders(
+        wb: &Workbook,
+        sheet: usize,
+        op: Structural,
+    ) -> Result<Self, String> {
+        let mut patch = Self::prepare(wb, sheet, op)?;
+        let source = &wb.sheets[sheet];
+        let plan = crate::structural::InsertedBorders::plan(source, &wb.styles, &patch.op);
+        let (rows, at) = match patch.op {
+            Structural::InsertRows { at, .. } => (true, at),
+            Structural::InsertCols { at, .. } => (false, at),
+            _ => return Ok(patch),
+        };
+        let mut fills = if let Structural::InsertRows { at, n } = patch.op {
+            source.capture_table_row_fills_direct(at, n)
+        } else {
+            Vec::new()
+        };
+        if plan.is_none() && fills.is_empty() {
+            return Ok(patch);
+        }
+        if plan
+            .as_ref()
+            .is_some_and(|p| p.explicit_count() > MAX_STRUCTURAL_UNDO_CELLS as u64)
+        {
+            return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+        }
+        // Materialize only the new style band, using the same row/column precedence as the
+        // actual insertion. Formula templates may override the border style after synthesis.
+        let mut band = Workbook::new_blank();
+        band.styles = wb.styles.clone();
+        if rows {
+            band.sheets[0].col_styles = source.col_styles.clone();
+        } else {
+            band.sheets[0].row_styles = source.row_styles.clone();
+        }
+        let has_plan = plan.is_some();
+        if let Some(plan) = plan {
+            plan.apply(&mut band.sheets[0], &mut band.styles);
+        }
+        let template_changed = band.sheets[0].fit_table_fill_borders(&mut band.styles, &mut fills);
+        if !has_plan && !template_changed {
+            return Ok(patch);
+        }
+        for fill in fills {
+            if let Some(sid) = fill.style {
+                band.sheets[0].set_style(fill.row, fill.col, sid);
+            }
+        }
+        for cell in &mut patch.forward_cells {
+            cell.style_idx = None;
+        }
+        let mut palette = StylePaletteBuilder::new();
+        palette.palette = std::mem::take(&mut patch.style_palette);
+        for (i, (style, extras)) in palette.palette.iter().enumerate() {
+            palette
+                .index
+                .entry((crate::sync::cell_style_hash(style), extras.quote))
+                .or_default()
+                .push(i as u16);
+        }
+        let sh = &band.sheets[0];
+        let axis_sid = (if rows { &sh.row_styles } else { &sh.col_styles })
+            .get(&at)
+            .copied();
+        let too_large = || AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.to_string();
+        let axis_style = axis_sid
+            .map(|id| palette.intern(&band, id).ok_or_else(too_large))
+            .transpose()?;
+        patch.inserted_borders = Some(InsertedAxisStyle { axis_style });
+        let mut cells: BTreeMap<_, _> = patch
+            .forward_cells
+            .into_iter()
+            .map(|c| ((c.row, c.col), c))
+            .collect();
+        for (key, &sid) in sh.styles.iter() {
+            let cell = cells
+                .entry((key.row, key.col))
+                .or_insert_with(|| PortableAxisCell {
+                    sheet,
+                    row: key.row,
+                    col: key.col,
+                    value: ShiftValue {
+                        value: ValueWire::Empty,
+                        formula: None,
+                    },
+                    style_idx: None,
+                    changes_input: false,
+                });
+            cell.style_idx = Some(palette.intern(&band, sid).ok_or_else(too_large)?);
+        }
+        patch.forward_cells = cells.into_values().collect();
+        patch.style_palette = palette.finish();
+        if patch.forward_cells.len() > MAX_STRUCTURAL_UNDO_CELLS || !patch.fits_wire_limit() {
+            return Err(too_large());
+        }
+        Ok(patch)
+    }
+
     pub fn is_payload_too_large_error(err: &str) -> bool {
         err == AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR
     }
@@ -3247,6 +3359,7 @@ impl AxisStructuralPatch {
             op,
             style_palette: palette.finish(),
             forward_cells,
+            inserted_borders: None,
             undo,
         };
         if !patch.fits_wire_limit() {
@@ -3352,6 +3465,7 @@ impl AxisStructuralPatch {
             op,
             style_palette: palette.finish(),
             forward_cells,
+            inserted_borders: None,
             undo,
         };
         if !patch.fits_wire_limit() {
@@ -3447,6 +3561,18 @@ impl AxisStructuralPatch {
             && valid_sheet_name_table(&self.sheet_names)
             && self.sheet_names.iter().any(|(i, _)| *i == self.sheet)
             && self.style_palette.len() <= u16::MAX as usize + 1
+            && self.inserted_borders.as_ref().is_none_or(|b| {
+                matches!(
+                    self.op,
+                    Structural::InsertRows { .. } | Structural::InsertCols { .. }
+                ) && b
+                    .axis_style
+                    .is_none_or(|i| (i as usize) < self.style_palette.len())
+                    && self
+                        .forward_cells
+                        .iter()
+                        .all(|c| self.in_inserted_slice(c.sheet, c.row, c.col))
+            })
             && self.forward_cells.len() <= MAX_STRUCTURAL_UNDO_CELLS
             && self.forward_cells.iter().all(|c| {
                 c.sheet == self.sheet
@@ -3542,7 +3668,10 @@ impl AxisStructuralPatch {
         if forward {
             // For DeleteRows / DeleteCols (Forward or Redo): verify deleted slice cells still match
             // what this patch expects to delete, so a stale delete never wipes newly written peer data.
-            if matches!(self.op, Structural::DeleteRows { .. } | Structural::DeleteCols { .. }) {
+            if matches!(
+                self.op,
+                Structural::DeleteRows { .. } | Structural::DeleteCols { .. }
+            ) {
                 let (is_row, at, n) = match self.op {
                     Structural::DeleteRows { at, n } => (true, at, n),
                     Structural::DeleteCols { at, n } => (false, at, n),
@@ -3567,12 +3696,36 @@ impl AxisStructuralPatch {
         } else {
             // For Undo of InsertRows / InsertCols: deleting `[at, at + n)` MUST NOT discard any
             // cells, notes, threads, rich text, or hyperlinks written inside the inserted slice!
-            if matches!(self.op, Structural::InsertRows { .. } | Structural::InsertCols { .. }) {
+            if matches!(
+                self.op,
+                Structural::InsertRows { .. } | Structural::InsertCols { .. }
+            ) {
                 let (is_row, at, n) = match self.op {
                     Structural::InsertRows { at, n } => (true, at, n),
                     Structural::InsertCols { at, n } => (false, at, n),
                     _ => unreachable!(),
                 };
+                if let Some(borders) = &self.inserted_borders {
+                    let axis = if is_row {
+                        &sh.row_styles
+                    } else {
+                        &sh.col_styles
+                    };
+                    let mut same = true;
+                    axis.visit_range_segments(at, at + n - 1, |_, _, live| {
+                        same &= match (live, borders.axis_style) {
+                            (None, None) => true,
+                            (Some(id), Some(idx)) => {
+                                let (st, ex) = &self.style_palette[idx as usize];
+                                wb.styles.get(id) == st && StyleExtras::read(wb, id) == *ex
+                            }
+                            _ => false,
+                        };
+                    });
+                    if !same {
+                        return false;
+                    }
+                }
                 let rect = if is_row {
                     (at, 0, at + n - 1, MAX_COLS - 1)
                 } else {
@@ -3588,9 +3741,8 @@ impl AxisStructuralPatch {
                 ) {
                     return false;
                 }
-                let in_rect = |r: u32, c: u32| {
-                    r >= rect.0 && r <= rect.2 && c >= rect.1 && c <= rect.3
-                };
+                let in_rect =
+                    |r: u32, c: u32| r >= rect.0 && r <= rect.2 && c >= rect.1 && c <= rect.3;
                 if sh.notes.keys().any(|k| in_rect(k.row, k.col))
                     || sh.threads.keys().any(|k| in_rect(k.row, k.col))
                     || sh.rich.keys().any(|&(r, c)| in_rect(r, c))
@@ -3611,7 +3763,11 @@ impl AxisStructuralPatch {
         if !self.matches(wb, true) {
             return None;
         }
-        Self::prepare(wb, self.sheet, self.op.clone()).ok()
+        if self.has_inserted_borders() {
+            Self::prepare_with_inserted_borders(wb, self.sheet, self.op.clone()).ok()
+        } else {
+            Self::prepare(wb, self.sheet, self.op.clone()).ok()
+        }
     }
 
     pub fn apply(&self, wb: &mut Workbook, forward: bool) -> bool {
@@ -3624,6 +3780,31 @@ impl AxisStructuralPatch {
         }
         let eff = self.effective_structural(forward);
         crate::structural::apply_structural_wb(wb, self.sheet, &eff);
+        if forward && let Some(borders) = &self.inserted_borders {
+            let ids: Vec<_> = self
+                .style_palette
+                .iter()
+                .map(|(s, e)| {
+                    wb.styles
+                        .intern_with_ext(s.clone(), e.theme, e.pattern.clone(), e.quote)
+                })
+                .collect();
+            let sh = &mut wb.sheets[self.sheet];
+            if let Some(i) = borders.axis_style {
+                match self.op {
+                    Structural::InsertRows { at, n } => {
+                        sh.set_row_style_range(at, at + n - 1, ids[i as usize]);
+                    }
+                    Structural::InsertCols { at, n } => {
+                        sh.set_col_style_range(at, at + n - 1, ids[i as usize]);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            for cell in &self.forward_cells {
+                sh.set_explicit_style(cell.row, cell.col, cell.style_idx.map(|i| ids[i as usize]));
+            }
+        }
         if !forward {
             self.undo.apply(wb, self.sheet, &self.style_palette);
         }
@@ -3704,11 +3885,22 @@ impl AxisStructuralPatch {
         &self,
         forward: bool,
     ) -> Option<crate::sync::AxisStyleSpanPatch> {
-        if forward {
-            None
-        } else {
-            self.undo.undo_axis_style_span_changes(&self.style_palette)
+        if !forward {
+            return self.undo.undo_axis_style_span_changes(&self.style_palette);
         }
+        let idx = self.inserted_borders.as_ref()?.axis_style?;
+        let (style, _) = self.style_palette.get(usize::from(idx))?;
+        let mut patch = crate::sync::AxisStyleSpanPatch {
+            palette: vec![style.clone()],
+            rows: Vec::new(),
+            cols: Vec::new(),
+        };
+        match self.op {
+            Structural::InsertRows { at, n } => patch.rows.push((at, at + n - 1, Some(0))),
+            Structural::InsertCols { at, n } => patch.cols.push((at, at + n - 1, Some(0))),
+            _ => return None,
+        }
+        Some(patch)
     }
 
     pub fn merge_changes(&self, forward: bool) -> Vec<(usize, u32, u32, u32, u32, bool)> {

@@ -17,6 +17,47 @@ fn late_join(
 }
 
 #[test]
+fn guest_inserted_borders_converge_through_undo_and_redo() {
+    use sheetcore::{Value, structural::Structural, style::{Border, CellStyle}};
+    let env = crate::test_env::TestEnv::new("room-inserted-border-history");
+    let edge = Border { style: 3, color: [80, 60, 140] };
+    let baseline = |wb: &mut sheetcore::Workbook| {
+        let sid = wb.styles.intern(CellStyle { border: [edge; 4], ..Default::default() });
+        for row in 0..2 {
+            wb.sheet_mut(0).set_style(row, 1, sid);
+        }
+    };
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
+    assert!(host.net.as_ref().unwrap().supports_inserted_borders());
+    guest.structural(Structural::InsertRows { at: 1, n: 1 });
+    for step in 0..3 {
+        let inserted = step != 1;
+        if step != 0 { assert!(guest.apply_undo(inserted), "{}", guest.status); }
+        until(&mut host, &mut guest, |h, g| {
+            [h, g].iter().all(|app| {
+                app.wb.sheet(0).value(if inserted { 2 } else { 1 }, 0) == Value::Number(1.0)
+                    && !app.net.as_ref().unwrap().pending_structure()
+            })
+        });
+        for app in [&host, &guest] {
+            let sh = app.wb.sheet(0);
+            assert_eq!(app.wb.styles.get(sh.style_of(1, 1)).border, [edge; 4]);
+            assert_eq!(app.wb.styles.get(sh.style_of(2, 1)).border,
+                if inserted { [edge; 4] } else { [Border::default(); 4] });
+        }
+    }
+    let mut late = late_join(&env, &guest, baseline);
+    until(&mut host, &mut late, |_, app| {
+        app.doc.collab.joined_doc && !app.doc.collab.in_snapshot
+            && app.wb.sheet(0).value(2, 0) == Value::Number(1.0)
+    });
+    for row in 0..=2 {
+        let sh = late.wb.sheet(0);
+        assert_eq!(late.wb.styles.get(sh.style_of(row, 1)).border, [edge; 4]);
+    }
+}
+
+#[test]
 fn partial_cell_shift_room_new_join_sees_names_edited_after_room_creation() {
     let env = crate::test_env::TestEnv::new("shift-recent-names");
     let (mut host, guest) = sort_apps(&env);

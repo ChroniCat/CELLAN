@@ -238,6 +238,7 @@ pub struct InsertCopiedAxisIntent {
 #[derive(Clone, Debug)]
 pub enum TxIntent {
     Transform(CoordTransform),
+    InsertWithBorders(CoordTransform),
     SheetTab(SheetTabIntent),
     DefinedNames(DefinedNameIntent),
     CellBatch(CellBatchIntent),
@@ -355,6 +356,12 @@ impl TxIntent {
         Self::Transform(CoordTransform::from_structural(sheet_idx, op))
     }
 
+    pub fn from_structural_with_inserted_borders(sheet_idx: usize, op: &Structural) -> Self {
+        if matches!(op, Structural::InsertRows { .. } | Structural::InsertCols { .. }) {
+            Self::InsertWithBorders(CoordTransform::from_structural(sheet_idx, op))
+        } else { Self::from_structural(sheet_idx, op) }
+    }
+
     pub fn from_cell_shift(sheet_idx: usize, op: &CellShift) -> Self {
         Self::Transform(CoordTransform::from_cell_shift(sheet_idx, op))
     }
@@ -381,6 +388,10 @@ impl TxIntent {
 
     pub fn from_multi_insert(sheet_idx: usize, axis: Axis, positions: Vec<u32>) -> Self {
         Self::Transform(CoordTransform::from_multi_insert(sheet_idx, axis, positions))
+    }
+
+    pub fn from_multi_insert_with_inserted_borders(sheet_idx: usize, axis: Axis, positions: Vec<u32>) -> Self {
+        Self::InsertWithBorders(CoordTransform::from_multi_insert(sheet_idx, axis, positions))
     }
 
     pub fn from_sheet_tab(tab: SheetTabIntent) -> Self {
@@ -453,7 +464,7 @@ impl TxIntent {
     /// Default Chinese user-facing undo/revision label for this transaction.
     pub fn default_label(&self) -> String {
         match self {
-            Self::Transform(tx) => match tx {
+            Self::Transform(tx) | Self::InsertWithBorders(tx) => match tx {
                 CoordTransform::AxisShift {
                     band: Some(_),
                     delete,
@@ -998,7 +1009,7 @@ impl TxPatch {
     /// Prepare a portable collaborative patch for a supported `TxIntent`.
     pub fn prepare(wb: &Workbook, intent: &TxIntent) -> Option<Self> {
         match intent {
-            TxIntent::Transform(tx) => match tx {
+            TxIntent::Transform(tx) | TxIntent::InsertWithBorders(tx) => match tx {
                 CoordTransform::AxisShift { band: Some(_), .. } => {
                     let cs = tx.as_cell_shift()?;
                     CellShiftPatch::prepare(wb, tx.target_sheet(), cs).map(Self::CellShift)
@@ -1017,7 +1028,11 @@ impl TxPatch {
                         (Axis::Col, false) => Structural::InsertCols { at: *at, n: *n },
                         (Axis::Col, true) => Structural::DeleteCols { at: *at, n: *n },
                     };
-                    AxisStructuralPatch::prepare(wb, *sheet_idx, op)
+                    (if matches!(intent, TxIntent::InsertWithBorders(_)) {
+                        AxisStructuralPatch::prepare_with_inserted_borders(wb, *sheet_idx, op)
+                    } else {
+                        AxisStructuralPatch::prepare(wb, *sheet_idx, op)
+                    })
                         .ok()
                         .map(Self::AxisStructural)
                 }
@@ -2818,7 +2833,7 @@ impl WorkbookTx {
     /// Validate `intent` against `wb` without mutating any state.
     pub fn preflight(wb: &Workbook, intent: &TxIntent) -> Result<(), TxError> {
         match intent {
-            TxIntent::Transform(tx) => {
+            TxIntent::Transform(tx) | TxIntent::InsertWithBorders(tx) => {
                 let sheet_idx = tx.target_sheet();
                 if wb.sheets.get(sheet_idx).is_none() {
                     return Err(TxError::InvalidSheet);
@@ -3357,7 +3372,8 @@ impl WorkbookTx {
         Self::preflight(wb, &intent)?;
         let label = label.unwrap_or_else(|| intent.default_label());
         match intent {
-            TxIntent::Transform(tx) => Self::execute_transform(wb, tx, label, focus),
+            TxIntent::Transform(tx) => Self::execute_transform(wb, tx, label, focus, false),
+            TxIntent::InsertWithBorders(tx) => Self::execute_transform(wb, tx, label, focus, true),
             TxIntent::SheetTab(tab) => Self::execute_sheet_tab(wb, tab, label, focus),
             TxIntent::DefinedNames(names) => Self::execute_defined_names(wb, names, label, focus),
             TxIntent::CellBatch(batch) => Self::execute_cell_batch(wb, batch, label, focus),
@@ -4243,6 +4259,7 @@ impl WorkbookTx {
         tx: CoordTransform,
         label: String,
         focus: (usize, u32, u32),
+        inherit_borders: bool,
     ) -> Result<TxCommit, TxError> {
         match tx {
             CoordTransform::AxisShift {
@@ -4270,7 +4287,7 @@ impl WorkbookTx {
                     (Axis::Col, true) => Structural::DeleteCols { at, n },
                 };
                 let before = crate::undo::snapshot_structure(wb, sheet_idx, &op);
-                crate::structural::apply_structural_wb(wb, sheet_idx, &op);
+                crate::structural::apply_axis_edit(wb, sheet_idx, &op, inherit_borders);
                 wb.dirty = true;
                 let detached_sources = before.detached_source(wb);
                 let touched_sheets = structure_touched_sheets(&before, wb, sheet_idx);
@@ -4348,14 +4365,15 @@ impl WorkbookTx {
                 let before = crate::undo::snapshot_structure(wb, sheet_idx, &earliest);
                 match axis {
                     Axis::Row => {
-                        crate::structural::insert_subtotal_rows(wb, sheet_idx, &positions);
+                        crate::structural::insert_rows_at_positions(wb, sheet_idx, &positions, inherit_borders);
                     }
                     Axis::Col => {
                         for &at in positions.iter().rev() {
-                            crate::structural::apply_structural_wb(
+                            crate::structural::apply_axis_edit(
                                 wb,
                                 sheet_idx,
                                 &Structural::InsertCols { at, n: 1 },
+                                inherit_borders,
                             );
                         }
                     }

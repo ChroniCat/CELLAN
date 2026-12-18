@@ -1346,7 +1346,13 @@ pub(crate) fn apply_local_structural(
         (ctx.wb.pivots.len(), *ctx.sel)
     };
     let label = op.label();
-    let intent = TxIntent::from_structural(idx, &op);
+    // A legacy Structural message carries coordinates alone. All participants must
+    // replay that message identically, including the host applying its local echo.
+    let intent = if host.ctx_mut().net.is_some() {
+        TxIntent::from_structural(idx, &op)
+    } else {
+        TxIntent::from_structural_with_inserted_borders(idx, &op)
+    };
     let (entry_id, effects) = match host.execute_local_tx_with_recalc(
         intent,
         Some(label.clone()),
@@ -1681,7 +1687,7 @@ pub(crate) fn delete_axis_intervals(
     }
 }
 
-/// 执行批量多位置插行/插列（离线走 `TxIntent::from_multi_insert` 单步撤销，协作会话安全拒绝）。
+/// 执行批量多位置插行/插列，离线作为一次可撤销的结构编辑。
 fn execute_multi_insert_axis(
     host: &mut impl StructuralOpsHost,
     is_col: bool,
@@ -1720,7 +1726,7 @@ fn execute_multi_insert_axis(
     } else {
         sheetcore::refs::Axis::Row
     };
-    let intent = TxIntent::from_multi_insert(idx, axis, positions);
+    let intent = TxIntent::from_multi_insert_with_inserted_borders(idx, axis, positions);
     {
         let ctx = host.ctx_mut();
         if let Err(err) = sheetcore::tx::WorkbookTx::preflight(ctx.wb, &intent) {

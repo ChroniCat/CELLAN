@@ -97,6 +97,7 @@ pub(super) struct ShiftJournal {
     used_conditional_paste: bool,
     used_reorder_tx: bool,
     used_dynamic_array_tx: bool,
+    used_inserted_borders: bool,
     used_table_image_sync: bool,
     used_validation_sync: bool,
     used_full_overlay_tx: bool,
@@ -2101,6 +2102,9 @@ impl CellShiftHost {
         if !roster.all_peers_have_cap(|c| c.room_tx) {
             return Err("房间中有旧版本客户端，请所有成员升级后再执行该协作操作".into());
         }
+        if patch.needs_inserted_border_sync() && !roster.all_peers_have_cap(|c| c.supports_inserted_borders()) {
+            return Err("当前成员版本不支持同步插入边框，请重试行列插入".into());
+        }
         if patch.needs_dynamic_array_sync() && !roster.all_peers_have_cap(|c| c.supports_dynamic_array_tx()) {
             return Err("房间中有旧版本客户端，请所有成员升级后再移动动态数组公式".into());
         }
@@ -3208,6 +3212,7 @@ impl CellShiftHost {
         journal.used_table_image_sync |= canonical.needs_table_image_sync();
         journal.used_validation_sync |= canonical.needs_validation_sync();
         journal.used_reorder_tx |= canonical.needs_record_move_sync();
+        journal.used_inserted_borders |= canonical.needs_inserted_border_sync();
         journal.used_dynamic_array_tx |= canonical.needs_dynamic_array_sync();
         journal.used_conditional_paste |= matches!(*canonical, RoomTxPatch::ConditionalPaste(_));
         journal.used_sheet_tab_tx |= matches!(*canonical, RoomTxPatch::SheetTab(_));
@@ -4399,6 +4404,9 @@ impl CellShiftHost {
                 if j.used_validation_sync && !caps.validation_sync {
                     return Err("房间已使用数据验证同步，请升级客户端后加入".into());
                 }
+                if j.used_inserted_borders && !caps.supports_inserted_borders() {
+                    return Err("房间已使用插入边框同步，请升级客户端后加入".into());
+                }
                 if j.used_dynamic_array_tx && !caps.supports_dynamic_array_tx() {
                     return Err("该房间已同步动态数组声明，请升级客户端后加入".into());
                 }
@@ -4956,6 +4964,9 @@ impl Net {
             return Err(
                 "协作宿主或房间成员版本较旧，请所有成员升级客户端后再编辑形状、图表或图片".into(),
             );
+        }
+        if patch.needs_inserted_border_sync() && !self.supports_inserted_borders() {
+            return Err("当前协作版本不支持同步插入边框，请重新连接".into());
         }
         if patch.needs_dynamic_array_sync() && !self.supports_dynamic_array_tx() {
             return Err("协作成员版本较旧，无法同步动态数组声明。请所有成员升级后重试".into());

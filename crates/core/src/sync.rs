@@ -1779,6 +1779,8 @@ pub const fn remap_sheet_index_reorder(sheet: usize, from: usize, to: usize) -> 
 ///   整行、整列的样式编码由每次连接的 `Hello` 和 `Welcome` 单独协商。
 ///   客户端声明最高 `style_wire_version`，宿主回复双方支持的最高版本。
 ///   Gen 8 或缺少该字段的 Gen 9 使用逐项分片。双方都支持 v1 时才发送区间和调色板。
+///   `axis_structural_version` 独立协商行列事务载荷。Gen 8 和未声明的 Gen 9 使用原插入行为。
+///   全员支持 v1 时，主持人可提交含插入区边框的事务；该会话的后加入成员也须支持 v1。
 pub const PROTOCOL_GEN_CURRENT: u16 = 9;
 
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
@@ -1810,6 +1812,14 @@ pub const PROTOCOL_GEN_STYLE_WIRE: u16 = 9;
 /// 本端支持的最高样式编码版本。版本 0 为原有逐项编码，版本 1 增加区间和调色板。
 pub const STYLE_WIRE_VERSION: u16 = 1;
 
+/// Gen 9 peers explicitly negotiate inserted-border axis patches. Missing version means legacy shifts.
+pub const PROTOCOL_GEN_BORDER_INSERT: u16 = 9;
+pub const AXIS_STRUCTURAL_VERSION: u16 = 1;
+
+const fn negotiated_axis_version(generation: u16, version: u16) -> u16 {
+    if generation >= PROTOCOL_GEN_BORDER_INSERT && version >= 1 { AXIS_STRUCTURAL_VERSION } else { 0 }
+}
+
 const fn negotiated_style_wire_version(protocol_gen: u16, peer_version: u16) -> u16 {
     if protocol_gen < PROTOCOL_GEN_STYLE_WIRE {
         0
@@ -1820,7 +1830,7 @@ const fn negotiated_style_wire_version(protocol_gen: u16, peer_version: u16) -> 
     }
 }
 
-fn is_legacy_style_wire(version: &u16) -> bool {
+fn is_legacy_wire_version(version: &u16) -> bool {
     *version == 0
 }
 
@@ -2158,6 +2168,7 @@ pub fn is_protocol_upgrade_message(msg: &str) -> bool {
 pub struct ProtocolCapabilities {
     pub protocol_gen: u16,
     pub style_wire_version: u16,
+    pub axis_structural_version: u16,
     // --- Baseline capabilities (guaranteed true in Gen 3+) ---
     pub reorder_tx: bool,
     pub cell_shifts: bool,
@@ -2186,6 +2197,7 @@ impl ProtocolCapabilities {
         Self {
             protocol_gen: PROTOCOL_GEN_CURRENT,
             style_wire_version: STYLE_WIRE_VERSION,
+            axis_structural_version: AXIS_STRUCTURAL_VERSION,
             reorder_tx: true,
             cell_shifts: true,
             sort_permutation: true,
@@ -2210,6 +2222,7 @@ impl ProtocolCapabilities {
     pub const fn from_hello_fields(
         protocol_gen: u16,
         style_wire_version: u16,
+        axis_structural_version: u16,
         reorder_tx: bool,
         cell_shifts: bool,
         sort_permutation: bool,
@@ -2231,12 +2244,14 @@ impl ProtocolCapabilities {
             Self {
                 protocol_gen: eff_gen,
                 style_wire_version: negotiated_style_wire_version(eff_gen, style_wire_version),
+                axis_structural_version: negotiated_axis_version(eff_gen, axis_structural_version),
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
             Self {
                 protocol_gen: eff_gen,
                 style_wire_version: negotiated_style_wire_version(eff_gen, style_wire_version),
+                axis_structural_version: negotiated_axis_version(eff_gen, axis_structural_version),
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2262,6 +2277,7 @@ impl ProtocolCapabilities {
     pub const fn from_welcome_fields(
         protocol_gen: u16,
         style_wire_version: u16,
+        axis_structural_version: u16,
         reorder_tx: bool,
         cell_shifts: bool,
         sort_permutation: bool,
@@ -2285,12 +2301,14 @@ impl ProtocolCapabilities {
             Self {
                 protocol_gen: eff_gen,
                 style_wire_version: negotiated_style_wire_version(eff_gen, style_wire_version),
+                axis_structural_version: negotiated_axis_version(eff_gen, axis_structural_version),
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
             Self {
                 protocol_gen: eff_gen,
                 style_wire_version: negotiated_style_wire_version(eff_gen, style_wire_version),
+                axis_structural_version: negotiated_axis_version(eff_gen, axis_structural_version),
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2388,6 +2406,10 @@ impl ProtocolCapabilities {
     }
 
     #[inline]
+    pub const fn supports_inserted_borders(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_BORDER_INSERT && self.axis_structural_version >= 1
+    }
+
     pub const fn supports_axis_spans(&self) -> bool {
         self.protocol_gen >= PROTOCOL_GEN_STYLE_WIRE && self.style_wire_version >= 1
     }
@@ -2577,8 +2599,10 @@ pub enum Msg {
         #[serde(default)]
         min_protocol_gen: u16,
         /// Maximum supported style encoding. Absent on unextended Gen 9 and Gen 8.
-        #[serde(default, skip_serializing_if = "is_legacy_style_wire")]
+        #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
         style_wire_version: u16,
+        #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
+        axis_structural_version: u16,
         // === Baseline wire-compat flags（当前代际由协议保证，N-1 按实际宣告协商） ===
         // Older peers cannot replay defined-name changes in cell-shift history.
         #[serde(default, rename = "cell_shifts_v2")]
@@ -2632,8 +2656,10 @@ pub enum Msg {
         #[serde(default)]
         min_protocol_gen: u16,
         /// Encoding selected from the client offer and the host capability.
-        #[serde(default, skip_serializing_if = "is_legacy_style_wire")]
+        #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
         style_wire_version: u16,
+        #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
+        axis_structural_version: u16,
         #[serde(default)]
         delta_sync: bool,
         #[serde(default)]
@@ -3347,6 +3373,7 @@ impl Msg {
             Msg::Hello {
                 protocol_gen,
                 style_wire_version,
+                axis_structural_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3365,6 +3392,7 @@ impl Msg {
             } => Some(ProtocolCapabilities::from_hello_fields(
                 protocol_gen,
                 style_wire_version,
+                axis_structural_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3383,6 +3411,7 @@ impl Msg {
             Msg::Welcome {
                 protocol_gen,
                 style_wire_version,
+                axis_structural_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3403,6 +3432,7 @@ impl Msg {
             } => Some(ProtocolCapabilities::from_welcome_fields(
                 protocol_gen,
                 style_wire_version,
+                axis_structural_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -9926,6 +9956,25 @@ mod tests {
                     serde_json::to_value(&msg).unwrap().get("style_wire_version").is_some(),
                     offered.is_some_and(|v| v > 0)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn inserted_border_version_requires_explicit_gen9_offer_on_both_handshake_messages() {
+        for kind in ["Hello", "Welcome"] {
+            for (generation, offered, supported) in [(8, Some(1), false), (9, None, false), (9, Some(1), true), (9, Some(3), true)] {
+                let mut wire = serde_json::json!({
+                    "t": kind, "site": 2, "doc": "sheet", "name": "peer", "proof": "proof",
+                    "peers": [], "protocol_gen": generation, "style_wire_version": 1,
+                });
+                if let Some(version) = offered {
+                    wire["axis_structural_version"] = version.into();
+                }
+                let msg: Msg = serde_json::from_value(wire).unwrap();
+                let caps = msg.effective_capabilities().unwrap();
+                assert_eq!(caps.supports_inserted_borders(), supported);
+                assert_eq!(caps.axis_structural_version, u16::from(supported));
             }
         }
     }
