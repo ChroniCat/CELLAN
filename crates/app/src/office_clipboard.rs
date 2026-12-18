@@ -1314,7 +1314,7 @@ pub(crate) fn convert_block(b: sheetcore::clipboard_xmlss::Block) -> OfficeBlock
 }
 
 /// 读整块内存（二进制格式不能按 NUL 截断）
-#[cfg(all(windows, not(test)))]
+#[cfg(windows)]
 fn read_format_raw(fmt: u32) -> Option<Vec<u8>> {
     if fmt == 0 {
         return None;
