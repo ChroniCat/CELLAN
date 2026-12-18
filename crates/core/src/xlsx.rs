@@ -5874,6 +5874,8 @@ fn replace_locked(
 ) -> std::io::Result<()> {
     use std::io::{Seek, SeekFrom};
     use std::os::windows::fs::OpenOptionsExt;
+    // The host's write guard refuses this writer too; it steps aside until `dst` closes.
+    let _paused = crate::write_guard::pause(path);
     let mut dst = std::fs::File::options().read(true).write(true).share_mode(1).open(path)?;
     let previous_owned;
     let backup;

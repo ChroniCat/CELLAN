@@ -660,6 +660,8 @@ pub(crate) struct DocCollabState {
     /// 上次套用时工作簿的 epoch
     pub(crate) history_last_epoch: u64,
     pub(crate) fw_blocked_peer: Option<String>,
+    /// 主持期间 WPS/Excel 先占着原文件时的占用者（空串表示 WPS 未写名字），对方关闭后清空
+    pub(crate) office_editor: Option<String>,
     pub(crate) bg_editor_rx: Option<Receiver<Option<String>>>,
     pub(crate) last_cursor: Option<(usize, u32, u32, u32, u32)>,
     /// 周期发现的节流
@@ -782,6 +784,7 @@ impl DocCollabState {
             history_planted: 0,
             history_last_epoch: u64::MAX,
             fw_blocked_peer: None,
+            office_editor: None,
             bg_editor_rx: None,
             last_cursor: None,
             auto_tick: None,
@@ -840,6 +843,7 @@ impl DocCollabState {
         self.bg_editor_rx = None;
         self.lock_beat = None;
         self.fw_blocked_peer = None;
+        self.office_editor = None;
         self.collab_ui_cache = None;
         self.collab_ui_probe_rx = None;
         self.collab_ui_probe_path = None;

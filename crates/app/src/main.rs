@@ -14671,6 +14671,8 @@ fn load_display_name() -> String {
 pub(crate) struct HostHeartbeatStatus {
     pub(crate) conflict_winner: Option<session_lock::LockInfo>,
     pub(crate) fw_blocked_update: Option<Option<String>>,
+    /// WPS/Excel 正在编辑原文件时为 `Some(Some(占用者))`，恢复占用后为 `Some(None)`；无变化为 `None`。
+    pub(crate) office_editor_update: Option<Option<String>>,
 }
 
 struct HostHeartbeatShared {
@@ -14680,6 +14682,37 @@ struct HostHeartbeatShared {
     wake_ctx: Option<egui::Context>,
     conflict_winner: Option<session_lock::LockInfo>,
     fw_blocked_update: Option<Option<String>>,
+    office_editor_update: Option<Option<String>>,
+}
+
+/// 把写入占用的检查结果转成「谁正在用 WPS/Excel 编辑」，有变化时通知界面。
+/// 替换原文件期间的暂停不算变化；占用者没写名字（WPS）时为空串。
+fn report_office_editor(
+    shared: &std::sync::Arc<(std::sync::Mutex<HostHeartbeatShared>, std::sync::Condvar)>,
+    last: &mut Option<String>,
+    state: sheetcore::write_guard::GuardState,
+) {
+    use sheetcore::write_guard::GuardState;
+    let editor = match state {
+        GuardState::Paused => return,
+        GuardState::Blocked { office: Some(name) } => Some(name),
+        GuardState::Held | GuardState::Blocked { office: None } | GuardState::Unavailable => None,
+    };
+    if editor == *last {
+        return;
+    }
+    last.clone_from(&editor);
+    let wake = {
+        let mut g = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.stopped {
+            return;
+        }
+        g.office_editor_update = Some(editor);
+        g.wake_ctx.clone()
+    };
+    if let Some(ctx) = wake {
+        ctx.request_repaint();
+    }
 }
 
 /// 独立宿主后台心跳线程：与活动标签页渲染解耦，即使切到其他标签页（`TabSlot::Parked`）、
@@ -14747,6 +14780,7 @@ impl HostHeartbeat {
                 wake_ctx,
                 conflict_winner: None,
                 fw_blocked_update: None,
+                office_editor_update: None,
             }),
             std::sync::Condvar::new(),
         ));
@@ -14766,6 +14800,11 @@ impl HostHeartbeat {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let mut do_beat_now = initial_write_immediately;
             let mut last_blocked: Option<String> = None;
+            // 主持期间占住原文件的写入权：WPS/Excel 只能只读打开，CELLAN 访客照常读取入房。
+            // 每次心跳确认仍占着当前文件；先被 WPS/Excel 占用时提示主持人，对方关闭后自动接管。
+            let write_guard = sheetcore::write_guard::WriteGuard::hold(&worker_path);
+            let mut last_office: Option<String> = None;
+            report_office_editor(&worker_shared, &mut last_office, write_guard.refresh());
             loop {
                 let user_name = {
                     let (lock, cvar) = &*worker_shared;
@@ -14828,7 +14867,8 @@ impl HostHeartbeat {
                         if let Some(ctx) = wake {
                             ctx.request_repaint();
                         }
-                        // 裁决落败后立即停止覆写 `.lock`/`.elect`，等待 UI 完成降级并调用 `stop()`
+                        // 裁决落败后立即停止覆写 `.lock`/`.elect` 并放开写入占用，等待 UI 完成降级并调用 `stop()`
+                        drop(write_guard);
                         let (lock, cvar) = &*worker_shared;
                         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while !g.stopped
@@ -14880,6 +14920,7 @@ impl HostHeartbeat {
                     session_lock::release_election_for(&worker_path, &worker_session);
                     return;
                 }
+                report_office_editor(&worker_shared, &mut last_office, write_guard.refresh());
                 worker_beats.fetch_add(1, std::sync::atomic::Ordering::Release);
 
                 // 3) 轮询防火墙受阻提示 `.fw`
@@ -14950,6 +14991,7 @@ impl HostHeartbeat {
         HostHeartbeatStatus {
             conflict_winner: g.conflict_winner.take(),
             fw_blocked_update: g.fw_blocked_update.take(),
+            office_editor_update: g.office_editor_update.take(),
         }
     }
 

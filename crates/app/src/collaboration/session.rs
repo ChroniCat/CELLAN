@@ -530,6 +530,7 @@ impl SheetApp {
         if let Some(mut hb) = self.doc.collab.host_heartbeat.take() {
             hb.stop();
         }
+        self.doc.collab.office_editor = None;
     }
 
     // Immediate delivery belongs only to the committing document. Do not give
@@ -684,6 +685,7 @@ impl SheetApp {
         if let Some(mut hb) = doc.state.collab.host_heartbeat.take() {
             hb.stop();
         }
+        doc.state.collab.office_editor = None;
         let async_lock_io = doc.state.collab.host_start_wake_ctx.is_some()
             && reason != SessionExitReason::CloseWindow;
         if let Some(net) = doc.core.net.as_ref() {
@@ -729,6 +731,7 @@ impl SheetApp {
         if let Some(mut hb) = doc.state.collab.host_heartbeat.take() {
             hb.stop();
         }
+        doc.state.collab.office_editor = None;
         let my_session = doc
             .core.net
             .as_ref()
@@ -2332,6 +2335,9 @@ impl SheetApp {
                 if let Some(fw) = status.fw_blocked_update {
                     self.doc.collab.fw_blocked_peer = fw;
                 }
+                if let Some(editor) = status.office_editor_update {
+                    self.doc.collab.office_editor = editor;
+                }
                 if let Some(winner) = status.conflict_winner {
                     self.demote_conflicting_host(&winner);
                 }
@@ -2371,6 +2377,7 @@ impl SheetApp {
                     if let Some(mut old) = doc.state.collab.host_heartbeat.take() {
                         old.stop();
                     }
+                    doc.state.collab.office_editor = None;
                     doc.state.collab.host_heartbeat = Some(HostHeartbeat::start(
                         path,
                         port,
@@ -2386,7 +2393,11 @@ impl SheetApp {
                 }
                 let winner = if let Some(hb) = doc.state.collab.host_heartbeat.as_ref() {
                     hb.set_wake_ctx(ctx);
-                    hb.take_status().conflict_winner
+                    let status = hb.take_status();
+                    if let Some(editor) = status.office_editor_update {
+                        doc.state.collab.office_editor = editor;
+                    }
+                    status.conflict_winner
                 } else {
                     None
                 };
@@ -2395,6 +2406,7 @@ impl SheetApp {
                 }
             } else if let Some(mut old) = doc.state.collab.host_heartbeat.take() {
                 old.stop();
+                doc.state.collab.office_editor = None;
             }
         }
     }
