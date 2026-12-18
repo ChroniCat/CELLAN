@@ -192,6 +192,13 @@ pub(crate) enum CanvasFocus {
         primary: usize,
         selected: Vec<usize>,
     },
+    /// 「定位 → 对象」选中的多类对象（图表 / 图片 / 形状混选；不变量：各列表有序去重，
+    /// 且至少含两类对象，单类对象一律收敛为上面的专用变体）。只支持整体删除与取消选中。
+    Objects {
+        charts: Vec<usize>,
+        pictures: Vec<usize>,
+        shapes: Vec<usize>,
+    },
 }
 
 /// 供 `CenterChromeKey` 零分配比对的紧凑画布焦点快照。
@@ -203,6 +210,9 @@ pub(crate) enum CanvasFocusKey {
     Picture(usize),
     Shape {
         primary: usize,
+        count: usize,
+    },
+    Objects {
         count: usize,
     },
 }
@@ -233,6 +243,43 @@ impl CanvasFocus {
                 selected,
             },
             None => Self::Grid,
+        }
+    }
+
+    /// 规范化多类对象选择：空集为 `Grid`，单个对象为对应专用变体，只有形状时为形状多选，
+    /// 其余为 `Objects` 混选。
+    pub(crate) fn from_objects(
+        mut charts: Vec<usize>,
+        mut pictures: Vec<usize>,
+        mut shapes: Vec<usize>,
+    ) -> Self {
+        for v in [&mut charts, &mut pictures, &mut shapes] {
+            v.sort_unstable();
+            v.dedup();
+        }
+        match (charts.len(), pictures.len(), shapes.len()) {
+            (0, 0, 0) => Self::Grid,
+            (1, 0, 0) => Self::Chart(charts[0]),
+            (0, 1, 0) => Self::Picture(pictures[0]),
+            (0, 0, _) => Self::from_shape_selection(None, shapes),
+            _ => Self::Objects {
+                charts,
+                pictures,
+                shapes,
+            },
+        }
+    }
+
+    /// 混选对象集合 `(图表, 图片, 形状)`；非 `Objects` 焦点返回 `None`。
+    #[inline]
+    pub(crate) fn objects(&self) -> Option<(&[usize], &[usize], &[usize])> {
+        match self {
+            Self::Objects {
+                charts,
+                pictures,
+                shapes,
+            } => Some((charts, pictures, shapes)),
+            _ => None,
         }
     }
 
@@ -282,6 +329,13 @@ impl CanvasFocus {
             Self::Shape { primary, selected } => CanvasFocusKey::Shape {
                 primary: *primary,
                 count: selected.len(),
+            },
+            Self::Objects {
+                charts,
+                pictures,
+                shapes,
+            } => CanvasFocusKey::Objects {
+                count: charts.len() + pictures.len() + shapes.len(),
             },
         }
     }
@@ -982,6 +1036,14 @@ impl GridInteractionState {
                 {
                     self.tb_change_picker = None;
                 }
+            }
+            CanvasFocus::Objects { .. } => {
+                self.chart_drag = None;
+                self.pic_drag = None;
+                self.tb_drag = None;
+                self.tb_align_guides.clear();
+                self.tb_ctx_menu = None;
+                self.tb_change_picker = None;
             }
         }
         prev

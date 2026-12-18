@@ -18,7 +18,10 @@ use crate::refs::{Axis, AxisMove};
 use crate::sheet_ops::{DeletedSheetPivots, RenameReferences};
 use crate::structural::{CellShift, CellShiftConflict, Structural};
 use crate::transform::CoordTransform;
-use crate::undo::{CellDelta, ChartUndoEdit, MetaEdit, PivotUndoEdit, StructureSnapshot};
+use crate::undo::{
+    CanvasUndoEdit, CellDelta, ChartUndoEdit, MetaEdit, PictureEdit, PivotUndoEdit, ShapeEdit,
+    StructureSnapshot,
+};
 
 pub use crate::canvas_sync::CanvasObjectsPatch;
 pub use crate::cell_shift_patch::{CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay as TxOverlay};
@@ -266,6 +269,15 @@ pub enum TxIntent {
     CanvasObjects {
         patch: Arc<CanvasObjectsPatch>,
         forward: bool,
+    },
+    /// Offline atomic deletion of a mixed set of canvas objects on one worksheet
+    /// (charts, floating pictures and shapes/text boxes; 1-step undoable). Indices refer
+    /// to `sheet.charts`, `sheet.pictures` and `sheet.textboxes` respectively.
+    DeleteCanvasObjects {
+        sheet: usize,
+        charts: Vec<usize>,
+        pictures: Vec<usize>,
+        shapes: Vec<usize>,
     },
     /// Collaborative or offline Excel Table (`ListObject`) design/lifecycle transaction.
     Table(TableIntent),
@@ -532,6 +544,7 @@ impl TxIntent {
             }
             Self::DataTable { .. } => "模拟运算表".into(),
             Self::CanvasObjects { patch, .. } => patch.label().into(),
+            Self::DeleteCanvasObjects { .. } => "删除对象".into(),
             Self::Table(table) => table.default_label(),
             Self::TablePrepared(patch) => patch.label().into(),
             Self::DeleteRowIntervals { .. } => "批量删除行".into(),
@@ -1053,6 +1066,14 @@ impl TxPatch {
             }
             TxIntent::SheetTab(tab) => SheetTabPatch::prepare_intent(wb, tab).map(Self::SheetTab),
             TxIntent::CanvasObjects { patch, .. } => Some(Self::CanvasObjects((**patch).clone())),
+            TxIntent::DeleteCanvasObjects {
+                sheet,
+                charts,
+                pictures,
+                shapes,
+            } => CanvasObjectsPatch::prepare_delete_objects(wb, *sheet, charts, pictures, shapes, "删除对象")
+                .ok()
+                .map(Self::CanvasObjects),
             TxIntent::Table(table) => TablePatch::prepare(wb, table).ok().map(Self::Table),
             TxIntent::TablePrepared(patch) => Some(Self::Table((**patch).clone())),
             TxIntent::DeleteRowIntervals { sheet, intervals } => {
@@ -1464,6 +1485,8 @@ pub enum TxDelta {
     },
     Meta(Box<MetaEdit>),
     Chart(Box<ChartUndoEdit>),
+    /// Atomic mixed chart / floating picture / shape edit on one sheet (one undo step).
+    Canvas(Box<CanvasUndoEdit>),
     Pivot(Box<PivotUndoEdit>),
     DefinedNames {
         before: Vec<(String, Option<usize>, String)>,
@@ -1510,6 +1533,7 @@ impl TxDelta {
             | Self::SheetTab { .. }
             | Self::Chart(_)
             | Self::Pivot(_) => false,
+            Self::Canvas(edit) => edit.is_empty(),
         }
     }
 
@@ -1518,7 +1542,11 @@ impl TxDelta {
     pub fn is_structural(&self) -> bool {
         matches!(
             self,
-            Self::Structure(_) | Self::SheetTab { .. } | Self::Chart(_) | Self::Pivot(_)
+            Self::Structure(_)
+                | Self::SheetTab { .. }
+                | Self::Chart(_)
+                | Self::Canvas(_)
+                | Self::Pivot(_)
         )
     }
 }
@@ -1821,6 +1849,35 @@ impl TxCommit {
             label: label.into(),
             focus,
             delta: TxDelta::Chart(Box::new(edit)),
+            changes: TxChangeSet::default(),
+            collab_sync: TxCollabSync::default(),
+            effects: TxEffects {
+                recalc: RecalcScope::None,
+                invalidate_deps: false,
+                invalidate_render_caches: true,
+                coord_changed: false,
+                structural: false,
+                detached_sources: false,
+                revision_deltas: Default::default(),
+                touched_sheets: vec![sheet],
+                new_focus: None,
+            },
+            delivery: TxDeliveryState::LocalCommitted,
+            by_site: 0,
+        }
+    }
+
+    /// Wrap a pre-applied [`CanvasUndoEdit`] as a unified [`TxCommit`].
+    pub fn from_canvas(
+        label: impl Into<String>,
+        focus: (usize, u32, u32),
+        edit: CanvasUndoEdit,
+    ) -> Self {
+        let sheet = edit.sheet;
+        Self {
+            label: label.into(),
+            focus,
+            delta: TxDelta::Canvas(Box::new(edit)),
             changes: TxChangeSet::default(),
             collab_sync: TxCollabSync::default(),
             effects: TxEffects {
@@ -3081,6 +3138,12 @@ impl WorkbookTx {
                 }
                 Ok(())
             }
+            TxIntent::DeleteCanvasObjects {
+                sheet,
+                charts,
+                pictures,
+                shapes,
+            } => validate_delete_canvas_objects(wb, *sheet, charts, pictures, shapes),
             TxIntent::Table(TableIntent::ApplyRoomPatch { patch, .. }) => {
                 if !patch.can_install(wb) {
                     return Err(TxError::CollabRejected);
@@ -3420,6 +3483,12 @@ impl WorkbookTx {
             TxIntent::CanvasObjects { patch, forward } => {
                 Self::execute_canvas_objects(wb, patch, forward, label, focus)
             }
+            TxIntent::DeleteCanvasObjects {
+                sheet,
+                charts,
+                pictures,
+                shapes,
+            } => Self::execute_delete_canvas_objects(wb, sheet, charts, pictures, shapes, label, focus),
             TxIntent::Table(table) => Self::execute_table(wb, table, label, focus),
             TxIntent::TablePrepared(patch) => {
                 Self::execute_prepared_table_patch(wb, patch, label, focus)
@@ -4279,6 +4348,63 @@ impl WorkbookTx {
             delivery: TxDeliveryState::RemoteApplied,
             by_site: 0,
         })
+    }
+
+    fn execute_delete_canvas_objects(
+        wb: &mut Workbook,
+        sheet: usize,
+        charts: Vec<usize>,
+        pictures: Vec<usize>,
+        shapes: Vec<usize>,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        validate_delete_canvas_objects(wb, sheet, &charts, &pictures, &shapes)?;
+        let plan = crate::canvas_sync::CanvasDeletePlan::new(&wb.sheets[sheet], &charts, &pictures, &shapes)
+            .ok_or(TxError::CollabRejected)?;
+        let sh = &mut wb.sheets[sheet];
+        let chart_edit = plan.charts_changed.then(|| {
+            let charts_after: crate::model::SharedList<crate::charts::Chart> = plan.charts_after.into();
+            let edit = ChartUndoEdit {
+                sheet,
+                charts_before: std::mem::replace(&mut sh.charts, charts_after.clone()),
+                charts_after,
+                deleted_before: std::mem::replace(&mut sh.deleted_charts, plan.deleted_charts_after.clone()),
+                deleted_after: plan.deleted_charts_after,
+            };
+            sh.charts_dirty = true;
+            edit
+        });
+        let picture_edit = (!pictures.is_empty()).then(|| {
+            let edit = PictureEdit {
+                sheet,
+                before: std::mem::replace(&mut sh.pictures, plan.pictures_after.clone()),
+                after: plan.pictures_after,
+                chart_depths: Vec::new(),
+            };
+            sh.pictures_dirty = true;
+            edit
+        });
+        let shape_edit = (!shapes.is_empty()).then(|| {
+            let edit = ShapeEdit {
+                sheet,
+                before: std::mem::replace(&mut sh.textboxes, plan.shapes_after.clone()),
+                after: plan.shapes_after,
+            };
+            sh.textboxes_dirty = true;
+            edit
+        });
+        wb.dirty = true;
+        Ok(TxCommit::from_canvas(
+            label,
+            focus,
+            CanvasUndoEdit {
+                sheet,
+                charts: chart_edit,
+                pictures: picture_edit,
+                shapes: shape_edit,
+            },
+        ))
     }
 
     fn execute_canvas_objects(
@@ -5915,6 +6041,35 @@ impl WorkbookTx {
 }
 
 #[inline]
+/// Shared precheck for [`TxIntent::DeleteCanvasObjects`]: the sheet must exist and allow
+/// object edits, at least one object must be named, and every index must be in range.
+fn validate_delete_canvas_objects(
+    wb: &Workbook,
+    sheet: usize,
+    charts: &[usize],
+    pictures: &[usize],
+    shapes: &[usize],
+) -> Result<(), TxError> {
+    let sh = wb.sheets.get(sheet).ok_or(TxError::InvalidSheet)?;
+    if sh
+        .protection
+        .as_ref()
+        .is_some_and(|p| !p.can(crate::protection::ProtOp::EditObjects))
+    {
+        return Err(TxError::WriteBlocked);
+    }
+    if charts.is_empty() && pictures.is_empty() && shapes.is_empty() {
+        return Err(TxError::NoOp);
+    }
+    if charts.iter().any(|&i| i >= sh.charts.len())
+        || pictures.iter().any(|&i| i >= sh.pictures.len())
+        || shapes.iter().any(|&i| i >= sh.textboxes.len())
+    {
+        return Err(TxError::CollabRejected);
+    }
+    Ok(())
+}
+
 fn cell_input_changed(before: &Cell, after: &Cell) -> bool {
     if before.formula.is_some() || after.formula.is_some() {
         before.formula != after.formula
@@ -6023,6 +6178,120 @@ fn structure_touched_sheets(
 mod tests {
     use super::*;
     use crate::{Value, formula::recalc_all_force, undo::UndoStack};
+
+    #[test]
+    fn delete_canvas_objects_is_one_undo_step_and_matches_room_patch() {
+        use crate::charts::Chart;
+        use crate::pic::Picture;
+        use crate::textbox::TextBox;
+
+        let pic = |name: &str| Picture {
+            part: format!("xl/media/{name}.png"),
+            name: name.into(),
+            rect: (0, 0, 2, 2),
+            data: Some(std::sync::Arc::new(vec![1, 2, 3])),
+            ..Default::default()
+        };
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.pictures = vec![pic("p0"), pic("p1"), pic("p2")];
+            let saved = Chart {
+                title: "saved".into(),
+                part: "xl/charts/chart1.xml".into(),
+                drawing: "xl/drawings/drawing1.xml".into(),
+                picture_depth: 3,
+                ..Default::default()
+            };
+            let kept = Chart {
+                title: "kept".into(),
+                picture_depth: 2,
+                ..Default::default()
+            };
+            sh.charts = vec![saved, kept].into();
+            sh.textboxes = vec![
+                TextBox { id: 1, name: "a".into(), ..Default::default() },
+                TextBox { id: 2, name: "b".into(), ..Default::default() },
+            ];
+        }
+        wb.dirty = false;
+        type Snap = (Vec<String>, Vec<(String, usize)>, Vec<(String, String)>, Vec<u32>);
+        let snap = |wb: &Workbook| -> Snap {
+            let sh = &wb.sheets[0];
+            (
+                sh.pictures.iter().map(|p| p.name.clone()).collect(),
+                sh.charts.iter().map(|c| (c.title.clone(), c.picture_depth)).collect(),
+                sh.deleted_charts.clone(),
+                sh.textboxes.iter().map(|t| t.id).collect(),
+            )
+        };
+        let before = snap(&wb);
+        let expected: Snap = (
+            vec!["p1".into()],
+            // "kept" sat above pictures 0 and 1; only picture 0 is deleted beneath it.
+            vec![("kept".into(), 1)],
+            vec![("xl/drawings/drawing1.xml".into(), "xl/charts/chart1.xml".into())],
+            vec![1],
+        );
+
+        // Rejections leave the workbook untouched.
+        let reject = |wb: &mut Workbook, charts: Vec<usize>, pictures: Vec<usize>, shapes: Vec<usize>| {
+            WorkbookTx::execute(wb, TxIntent::DeleteCanvasObjects { sheet: 0, charts, pictures, shapes }, (0, 0, 0))
+                .map(|_| ())
+                .unwrap_err()
+        };
+        assert_eq!(reject(&mut wb, vec![], vec![], vec![]), TxError::NoOp);
+        assert_eq!(reject(&mut wb, vec![2], vec![], vec![]), TxError::CollabRejected);
+        let mut prot = crate::protection::SheetProtection::default();
+        prot.sheet = true;
+        prot.objects = true;
+        prot.perms.edit_objects = false;
+        wb.sheets[0].protection = Some(prot);
+        assert_eq!(reject(&mut wb, vec![0], vec![0], vec![0]), TxError::WriteBlocked);
+        assert!(matches!(
+            crate::canvas_sync::CanvasObjectsPatch::prepare_delete_objects(&wb, 0, &[0], &[0], &[0], "x"),
+            Err(crate::canvas_sync::CanvasPatchError::ProtectedSheet)
+        ));
+        wb.sheets[0].protection = None;
+        assert_eq!(snap(&wb), before);
+        assert!(!wb.dirty);
+
+        // The room patch built from the same state lands on the same result and reverses cleanly.
+        let patch = crate::canvas_sync::CanvasObjectsPatch::prepare_delete_objects(
+            &wb, 0, &[0], &[0, 2], &[1], "删除对象",
+        )
+        .unwrap();
+        let mut via_room = wb.clone();
+        assert!(patch.apply(&mut via_room, true));
+        assert_eq!(snap(&via_room), expected);
+        assert!(patch.apply(&mut via_room, false));
+        assert_eq!(snap(&via_room), before);
+
+        let commit = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::DeleteCanvasObjects {
+                sheet: 0,
+                charts: vec![0],
+                pictures: vec![2, 0, 2],
+                shapes: vec![1],
+            },
+            (0, 0, 0),
+        )
+        .unwrap();
+        assert_eq!(commit.label, "删除对象");
+        assert!(commit.delta.is_structural() && !commit.delta.is_empty());
+        assert!(wb.dirty);
+        assert_eq!(snap(&wb), expected);
+
+        let mut undo = UndoStack::new();
+        undo.push_tx(commit);
+        undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!(snap(&wb), before);
+        assert!(!undo.can_undo(), "the mixed delete must be exactly one undo step");
+        undo.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!(snap(&wb), expected);
+        assert!(!undo.can_redo());
+    }
 
     #[test]
     fn compound_batches_validate_before_writing_and_sort_spill_ownership() {

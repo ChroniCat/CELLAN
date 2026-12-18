@@ -8923,6 +8923,10 @@ impl SheetApp {
                 self.tb_select_single(None);
                 return;
             }
+            if self.interaction.canvas_focus().objects().is_some() {
+                self.clear_canvas_focus();
+                return;
+            }
         }
 
         // 阶段 4：剪贴板、查找、整页/边缘跳转与填充快捷键
@@ -8937,6 +8941,16 @@ impl SheetApp {
         }
         if let Some(values_only) = self.clipboard.grid_paste.as_ref().and_then(|hook| hook.take()) {
             self.clip_paste(values_only, None);
+            return;
+        }
+        if matches!(post.intent, PostKeyTipsIntent::Copy | PostKeyTipsIntent::Cut)
+            && self.interaction.canvas_focus().objects().is_some()
+        {
+            // 混选对象只支持整体删除；不能让复制/剪切悄悄落到底下的单元格上。
+            self.set_status_warn(crate::i18n::pick(
+                "已选中多类对象，暂不支持一起复制或剪切；可按 Delete 删除，或单击某个对象单独操作",
+                "Copying or cutting several kinds of objects together is not supported; press Delete to remove them, or click one object",
+            ));
             return;
         }
         match post.intent {
@@ -9130,6 +9144,22 @@ impl SheetApp {
         };
         if !typed_before_motion {
             let motion = key_dispatch::classify_grid_motion(&snap);
+            if (motion.del_clear || motion.bksp_edit) && self.interaction.canvas_focus().objects().is_some() {
+                self.delete_selected_canvas_objects();
+                ctx.input_mut(|i| {
+                    i.events.retain(|ev| {
+                        !matches!(
+                            ev,
+                            egui::Event::Key {
+                                key: Key::Delete | Key::Backspace,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    });
+                });
+                return;
+            }
             if motion.del_clear || motion.bksp_edit {
                 if motion.del_clear && self.interaction.selected_chart().is_some() {
                     self.delete_selected_chart();
@@ -12721,6 +12751,16 @@ impl SheetApp {
                 } else {
                     None
                 }
+            }
+            CanvasFocus::Objects {
+                charts,
+                pictures,
+                shapes,
+            } => {
+                let in_range = |v: &[usize], len: usize| v.iter().copied().filter(|&i| i < len).collect::<Vec<_>>();
+                let (c, p, s) = (in_range(charts, ch_len), in_range(pictures, pic_len), in_range(shapes, tb_len));
+                (c.len() != charts.len() || p.len() != pictures.len() || s.len() != shapes.len())
+                    .then(|| CanvasFocus::from_objects(c, p, s))
             }
         };
         if let Some(next) = stale {

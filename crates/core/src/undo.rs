@@ -2285,6 +2285,80 @@ impl ChartUndoEdit {
     }
 }
 
+/// 同一工作表上图表、浮动图片与形状的组合改动（如「定位 → 对象」后一次删除全部对象），
+/// 作为一个撤销步骤整体回退。图片删除引起的 `chart.picture_depth` 变化已含在 `charts` 前后快照中，
+/// 因此 `pictures.chart_depths` 恒为空。
+#[derive(Clone, Debug)]
+pub struct CanvasUndoEdit {
+    pub sheet: usize,
+    pub charts: Option<ChartUndoEdit>,
+    pub pictures: Option<PictureEdit>,
+    pub shapes: Option<ShapeEdit>,
+}
+
+impl CanvasUndoEdit {
+    pub fn is_empty(&self) -> bool {
+        self.charts.is_none() && self.pictures.is_none() && self.shapes.is_none()
+    }
+
+    pub(crate) fn apply(
+        &self,
+        wb: &mut Workbook,
+        label: &str,
+        focus: (usize, u32, u32),
+        redo: bool,
+    ) -> Applied {
+        if let Some(charts) = &self.charts {
+            charts.apply(wb, label, focus, redo);
+        }
+        if let Some(sh) = wb.sheets.get_mut(self.sheet) {
+            if let Some(pics) = &self.pictures {
+                sh.pictures = if redo { pics.after.clone() } else { pics.before.clone() };
+                sh.pictures_dirty = true;
+            }
+            if let Some(shapes) = &self.shapes {
+                sh.textboxes = if redo { shapes.after.clone() } else { shapes.before.clone() };
+                sh.textboxes_dirty = true;
+            }
+        }
+        wb.dirty = true;
+        Applied {
+            touched: Vec::new(),
+            style_changes: Vec::new(),
+            label: label.to_owned(),
+            focus,
+            skipped: 0,
+            structural: false,
+            coord_changed: false,
+            refresh_sizes: None,
+            merge_changes: Vec::new(),
+            merge_conflict: false,
+            total_touched: 0,
+            recalc_journal: None,
+            style_only: false,
+        }
+    }
+
+    fn payload_bytes(&self) -> usize {
+        let mut bytes = 512;
+        if let Some(edit) = &self.charts {
+            bytes += edit.charts_before.iter().map(chart_heap_bytes).sum::<usize>();
+            if !edit.charts_before.ptr_eq(&edit.charts_after) {
+                bytes += edit.charts_after.iter().map(chart_heap_bytes).sum::<usize>();
+            }
+        }
+        if let Some(edit) = &self.pictures {
+            bytes += edit.before.iter().chain(&edit.after).map(|p|
+                std::mem::size_of_val(p) + p.data.as_ref().map_or(0, |data| data.len())).sum::<usize>();
+        }
+        if let Some(edit) = &self.shapes {
+            bytes += edit.before.iter().chain(&edit.after).map(|shape|
+                std::mem::size_of_val(shape) + shape.text.len() + shape.name.len()).sum::<usize>();
+        }
+        bytes
+    }
+}
+
 /// Lossless columnar compaction for large single-sheet `PivotUndoEdit::deltas` (`> 256` unique cells).
 /// Preserves every `CellDelta` field (value, formula, before/after style, dynamic flags) bit-for-bit
 /// while storing numeric cells at ~8 B/cell instead of ~112 B/`CellDelta` (8–10x smaller in RAM).
@@ -4264,6 +4338,7 @@ impl TxAction {
                 ))
             }
             TxDelta::Chart(edit) => Some((edit.apply(wb, &self.label, self.focus, redo), false)),
+            TxDelta::Canvas(edit) => Some((edit.apply(wb, &self.label, self.focus, redo), false)),
             TxDelta::Pivot(edit) => {
                 let changed_names = edit.relocation.as_ref().is_some_and(|m| m.references.names_changed());
                 Some((edit.apply(wb, &self.label, self.focus, redo), changed_names))
@@ -9898,6 +9973,7 @@ impl UndoStack {
                 };
                 512 + b_bytes + a_bytes
             }
+            TxDelta::Canvas(edit) => edit.payload_bytes(),
             TxDelta::Pivot(edit) => {
                 let mut arcs = ArcHeapCounter::default();
                 for d in &edit.deltas {

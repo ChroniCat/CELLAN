@@ -1141,6 +1141,41 @@ impl SheetApp {
             }
         }
         for pi in painted_pictures..pic_count { paint_picture_idx(self, pi, dump); }
+        // 「定位 → 对象」混选：每个对象一圈强调色外框 + 四角小方块（只表示选中，不提供缩放）
+        if !dumping
+            && let Some((charts, pictures, shapes)) = self.interaction.canvas_focus().objects()
+        {
+            let body_clip = Rect::from_min_max(
+                egui::pos2(origin.x + head_w, origin.y + hh),
+                resp.rect.max,
+            )
+            .intersect(painter.clip_rect());
+            let sel_p = painter.with_clip_rect(body_clip);
+            let canvas_pal = grid_pal.canvas_ui_palette();
+            let sh = self.wb.sheet(self.sheet_idx);
+            let rects = charts
+                .iter()
+                .filter_map(|&ci| sh.charts.get(ci).map(|ch| view.chart_rect(ch)))
+                .chain(pictures.iter().filter_map(|&pi| pic_rect_for(sh, pi)))
+                // `shapes` 有序去重：遍历一次已绘制形状并二分命中，形状很多时仍是 O(m log n)。
+                .chain(
+                    tb_rects
+                        .iter()
+                        .filter(|(k, _)| shapes.binary_search(k).is_ok())
+                        .map(|(_, r)| *r),
+                );
+            for rect in rects {
+                if !rect.expand(4.0).intersects(body_clip) {
+                    continue;
+                }
+                sel_p.rect_stroke(rect, 0.0, Stroke::new(1.5_f32, canvas_pal.accent), egui::StrokeKind::Inside);
+                for pt in [rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()] {
+                    let hr = Rect::from_center_size(pt, Vec2::splat(6.0));
+                    sel_p.rect_filled(hr, 1.0, canvas_pal.card_bg);
+                    sel_p.rect_stroke(hr, 1.0, Stroke::new(1.2_f32, canvas_pal.accent), egui::StrokeKind::Inside);
+                }
+            }
+        }
         // 选中的图片：8 向缩放手柄（严格裁剪在网格正文区）+ 悬浮快捷工具条（旋转/裁剪/置顶/置底/复制/删除）
         let mut pic_bar_act: Option<(usize, u8)> = None;
         if let Some(i) = self.interaction.selected_picture() {
