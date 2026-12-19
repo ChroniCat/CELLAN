@@ -422,14 +422,46 @@ pub(super) fn read_shared_strings<R: Read + Seek>(
 /// styles, row heights, column widths, hidden rows/cols, and merge ranges in one
 /// streaming pass. Returns `true` when any formula cell record (`0x0008..=0x000b`)
 /// was encountered in the worksheet.
+fn nullable_wide(b: &[u8], at: usize) -> Option<(Option<String>, usize)> {
+    let n = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?);
+    if n == u32::MAX {
+        return Some((None, at + 4));
+    }
+    let (s, end) = wide(b, at)?;
+    Some((Some(s), end))
+}
+
+fn parse_brt_hlink(b: &[u8]) -> Option<crate::hyperlinks::RawLink> {
+    if b.len() < 16 {
+        return None;
+    }
+    let (r1, r2, c1, c2) = (dword(b, 0), dword(b, 4), dword(b, 8), dword(b, 12));
+    if r1 > r2 || r2 >= 1_048_576 || c1 > c2 || c2 >= 16_384 {
+        return None;
+    }
+    let (rid, at) = nullable_wide(b, 16)?;
+    let (location, at) = wide(b, at)?;
+    let (tooltip, _at) = wide(b, at)?;
+    Some(crate::hyperlinks::RawLink {
+        r: r1,
+        c: c1,
+        rid: rid.filter(|s| !s.is_empty()),
+        location: (!location.is_empty()).then_some(location),
+        tooltip: (!tooltip.is_empty()).then_some(tooltip),
+        span: (r2 - r1, c2 - c1),
+        attributes: Vec::new(),
+    })
+}
+
 pub(super) fn load_sheet_from_stream(
     data: impl Read,
     sh: &mut Sheet,
     ids: &[u16],
     sst: &[CellText],
-) -> Result<bool> {
+) -> Result<(bool, Vec<crate::hyperlinks::RawLink>)> {
     let mut row = u32::MAX;
     let mut merges = Vec::new();
+    let mut raw_links = Vec::new();
     let mut has_formulas = false;
     records(data, |id, b| match id {
         0 if b.len() >= 4 => {
@@ -499,10 +531,15 @@ pub(super) fn load_sheet_from_stream(
                 merges.push((r1, c1, r2, c2));
             }
         }
+        0x01ee => {
+            if let Some(link) = parse_brt_hlink(b) {
+                raw_links.push(link);
+            }
+        }
         _ => {}
     })?;
     sh.merges = merges.into();
-    Ok(has_formulas)
+    Ok((has_formulas, raw_links))
 }
 
 fn read_rels<R: Read + Seek>(
@@ -744,5 +781,43 @@ mod tests {
             super::theme_palette(&mut zip),
             crate::style_theme::load(&fixture, &[]).palette
         );
+    }
+
+    #[test]
+    fn parse_brt_hlink_decodes_external_and_internal_records() {
+        fn push_xl_wide(out: &mut Vec<u8>, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            out.extend((units.len() as u32).to_le_bytes());
+            for u in units {
+                out.extend(u.to_le_bytes());
+            }
+        }
+        let mut ext = Vec::new();
+        for n in [40u32, 41, 1, 1] {
+            ext.extend(n.to_le_bytes());
+        }
+        push_xl_wide(&mut ext, "rId1");
+        push_xl_wide(&mut ext, "/alerts");
+        push_xl_wide(&mut ext, "货柜滞港预警");
+        push_xl_wide(&mut ext, "https://designer-manage.hollantex.net");
+        let parsed = super::parse_brt_hlink(&ext).expect("must decode external BrtHLink");
+        assert_eq!((parsed.r, parsed.c), (40, 1));
+        assert_eq!(parsed.span, (1, 0));
+        assert_eq!(parsed.rid.as_deref(), Some("rId1"));
+        assert_eq!(parsed.location.as_deref(), Some("/alerts"));
+        assert_eq!(parsed.tooltip.as_deref(), Some("货柜滞港预警"));
+
+        let mut internal = Vec::new();
+        for n in [2u32, 2, 0, 0] {
+            internal.extend(n.to_le_bytes());
+        }
+        internal.extend(u32::MAX.to_le_bytes()); // null relId
+        push_xl_wide(&mut internal, "Sheet2!C5");
+        push_xl_wide(&mut internal, "");
+        push_xl_wide(&mut internal, "明细");
+        let parsed_int = super::parse_brt_hlink(&internal).expect("must decode internal BrtHLink");
+        assert_eq!((parsed_int.r, parsed_int.c), (2, 0));
+        assert_eq!(parsed_int.rid, None);
+        assert_eq!(parsed_int.location.as_deref(), Some("Sheet2!C5"));
     }
 }

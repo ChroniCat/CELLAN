@@ -1373,7 +1373,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                     => {
                         needs_office = true;
                     }
-                    0x01B8 if crate::xls_hyperlink::decode(body).is_none() => {
+                    0x01B8 if !crate::xls_hyperlink::is_losslessly_encodable(body) => {
                         needs_office = true;
                     }
                     0x0080 if body.len() >= 8 && body[..8].iter().any(|&b| b != 0) => {

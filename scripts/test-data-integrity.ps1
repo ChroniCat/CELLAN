@@ -516,7 +516,11 @@ try {
         "richtext::tests::resolved_run_and_base_run_preserve_partial_unbold_and_mixed_fonts_across_xlsx_roundtrip",
         "tx::tests::tx_delete_col_intervals_and_structural_with_cells_atomic_undo_redo_and_guards",
         "band_delete::tests::many_blocks_move_in_a_single_page_pass",
-        "cf::wave5_cf_incremental_tests::dup_case_insensitive_and_whole_column_dynamic_growth")
+        "cf::wave5_cf_incremental_tests::dup_case_insensitive_and_whole_column_dynamic_growth",
+        "hyperlinks::tests::lookup_handles_spanned_hyperlinks_and_case_insensitive_external_rels",
+        "xls_hyperlink::tests::decodes_url_hlink_with_display_name_location_and_tooltip",
+        "xls_hyperlink::tests::decodes_unc_and_file_moniker_hlinks",
+        "xlsx::binary::format::tests::parse_brt_hlink_decodes_external_and_internal_records")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",
@@ -1858,7 +1862,9 @@ try {
         "edit_regression_tests::ctx_head_wps_stats_strip_copy_formulas_protection_and_xlsx_roundtrip",
         "edit_regression_tests::ctx_head_wps_copied_axis_freeze_sort_filter_and_collab_sync",
         "grid_render_cache::tests::cf_worker_resubmits_when_cf_definitions_change_with_same_cell_version",
-        "wps_regression_tests::highlight_duplicates_whole_column_empty_multi_sel_case_insensitive_and_roundtrip")
+        "wps_regression_tests::highlight_duplicates_whole_column_empty_multi_sel_case_insensitive_and_roundtrip",
+        "small_dialogs::cell_sheet::tests::resolve_hyperlink_target_preserves_external_fragment_and_relative_paths",
+        "edit_regression_tests::single_click_hyperlink_opens_web_and_fragment_links_while_hold_and_drag_select")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

@@ -21283,6 +21283,191 @@ fn ctrl_click_hyperlink_keeps_existing_selection_on_press_and_follows_link() {
 }
 
 #[test]
+fn single_click_hyperlink_opens_web_and_fragment_links_while_hold_and_drag_select() {
+    let _env = crate::test_env::TestEnv::new("single-click-hyperlink-open-hold-drag");
+    let _ = crate::small_dialogs::cell_sheet::take_test_launched_hyperlinks();
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+
+    // B1: external URL + OOXML fragment in `location`
+    app.wb.sheet_mut(0).set(0, 1, text("https://designer-manage.hollantex.net"));
+    app.wb.sheet_mut(0).hyperlinks.insert(
+        (0, 1),
+        sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "https://designer-manage.hollantex.net/".into(),
+            location: "/alerts".into(),
+            tooltip: "货柜滞港预警".into(),
+            ..Default::default()
+        },
+    );
+    // B2:B3 spanned hyperlink (click non-anchor B3)
+    app.wb.sheet_mut(0).set(2, 1, text("飞书文档"));
+    app.wb.sheet_mut(0).hyperlinks.insert(
+        (1, 1),
+        sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "https://pcnfjf3zymdu.feishu.cn/wiki/abc".into(),
+            span: (1, 0),
+            ..Default::default()
+        },
+    );
+    // B4: plain-text standalone URL (no `sh.hyperlinks` metadata)
+    app.wb.sheet_mut(0).set(
+        3,
+        1,
+        text("https://docs.qq.com/sheet/DT2FubU5JRWNuVmNp?tab=t8okpu"),
+    );
+    // B5: =HYPERLINK(...) formula cell
+    app.wb.sheet_mut(0).set(
+        4,
+        1,
+        sheetcore::model::Cell {
+            value: Value::Text("外汇中心".into()),
+            formula: Some("=HYPERLINK(\"https://www.chinamoney.com.cn/chinese/\",\"外汇中心\")".into()),
+        },
+    );
+
+    let cell_pt = |app: &SheetApp, r: u32, c: u32| {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(
+            HEAD_W + sh.cols.pos(c) + sh.cols.size(c) * 0.5,
+            HEAD_H + sh.rows.pos(r) + sh.rows.size(r) * 0.5,
+        )
+    };
+    let run_frame = |app: &mut SheetApp,
+                     pos: egui::Pos2,
+                     pressed: Option<bool>,
+                     mods: egui::Modifiers,
+                     time: f64|
+     -> egui::CursorIcon {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: mods,
+            });
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            time: Some(time),
+            modifiers: mods,
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+        out.platform_output.cursor_icon
+    };
+
+    let b1 = cell_pt(&app, 0, 1);
+    let b3 = cell_pt(&app, 2, 1);
+    let b4 = cell_pt(&app, 3, 1);
+    let b5 = cell_pt(&app, 4, 1);
+    let c1 = cell_pt(&app, 0, 2);
+    let none = egui::Modifiers::default();
+
+    // Warm up grid layout rect so egui registers hover hit-testing
+    let _ = run_frame(&mut app, b1, None, none, 0.9);
+    // 1. Hover without Ctrl shows PointingHand cursor
+    assert_eq!(run_frame(&mut app, b1, None, none, 1.0), egui::CursorIcon::PointingHand);
+
+    // 2. Normal single left-click on B1 opens external URL with `#fragment` and moves active cell
+    run_frame(&mut app, b1, Some(true), none, 1.05);
+    run_frame(&mut app, b1, Some(false), none, 1.12);
+    assert_eq!(
+        crate::small_dialogs::cell_sheet::take_test_launched_hyperlinks(),
+        vec!["https://designer-manage.hollantex.net/#/alerts"]
+    );
+    assert_eq!(app.sel, (0, 1));
+
+    // 3. Normal single left-click on non-anchor cell B3 inside B2:B3 spanned hyperlink
+    run_frame(&mut app, b3, Some(true), none, 2.0);
+    run_frame(&mut app, b3, Some(false), none, 2.05);
+    assert_eq!(
+        crate::small_dialogs::cell_sheet::take_test_launched_hyperlinks(),
+        vec!["https://pcnfjf3zymdu.feishu.cn/wiki/abc"]
+    );
+
+    // 4. Normal single left-click on plain-text standalone URL cell B4
+    run_frame(&mut app, b4, Some(true), none, 3.0);
+    run_frame(&mut app, b4, Some(false), none, 3.05);
+    assert_eq!(
+        crate::small_dialogs::cell_sheet::take_test_launched_hyperlinks(),
+        vec!["https://docs.qq.com/sheet/DT2FubU5JRWNuVmNp?tab=t8okpu"]
+    );
+
+    // 5. Normal single left-click on =HYPERLINK(...) formula cell B5
+    run_frame(&mut app, b5, Some(true), none, 4.0);
+    run_frame(&mut app, b5, Some(false), none, 4.05);
+    assert_eq!(
+        crate::small_dialogs::cell_sheet::take_test_launched_hyperlinks(),
+        vec!["https://www.chinamoney.com.cn/chinese/"]
+    );
+
+    // 6. Click-and-hold (>= 0.45s) on B1 selects B1 without opening the link
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    run_frame(&mut app, b1, Some(true), none, 5.0);
+    let hold_cursor = run_frame(&mut app, b1, None, none, 5.6);
+    assert_eq!(hold_cursor, egui::CursorIcon::Cell);
+    run_frame(&mut app, b1, Some(false), none, 5.65);
+    assert!(
+        crate::small_dialogs::cell_sheet::take_test_launched_hyperlinks().is_empty(),
+        "长按选中超链接格不应打开网页"
+    );
+    assert_eq!(app.sel, (0, 1));
+
+    // 7. Click-and-drag from B1 to C1 selects B1:C1 without opening the link
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    run_frame(&mut app, b1, Some(true), none, 6.0);
+    run_frame(&mut app, c1, None, none, 6.05);
+    run_frame(&mut app, c1, Some(false), none, 6.10);
+    assert!(
+        crate::small_dialogs::cell_sheet::take_test_launched_hyperlinks().is_empty(),
+        "从超链接格起手框选不应打开网页"
+    );
+    assert_eq!(app.sel_rect(), (0, 1, 0, 2));
+
+    // 8. Shift+Click on B1 extends selection without opening the link
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    let shift = egui::Modifiers { shift: true, ..Default::default() };
+    run_frame(&mut app, b1, Some(true), shift, 7.0);
+    run_frame(&mut app, b1, Some(false), shift, 7.05);
+    assert!(
+        crate::small_dialogs::cell_sheet::take_test_launched_hyperlinks().is_empty(),
+        "Shift+点击超链接格应扩选而非打开网页"
+    );
+    assert_eq!(app.sel_rect(), (0, 0, 0, 1));
+
+    // 9. Cell context menu exposes enabled "打开超链接" and opens the target
+    app.sel = (3, 1);
+    app.sel_end = (3, 1);
+    let rows = app.cell_ctx_menu_rows();
+    let open_row = rows
+        .iter()
+        .find(|r| r.act == Some(CtxAct::OpenHyperlink))
+        .expect("超链接格右键菜单应提供「打开超链接」");
+    assert!(open_row.enabled);
+    app.ctx_menu_run(CtxAct::OpenHyperlink, 0, &ctx);
+    assert_eq!(
+        crate::small_dialogs::cell_sheet::take_test_launched_hyperlinks(),
+        vec!["https://docs.qq.com/sheet/DT2FubU5JRWNuVmNp?tab=t8okpu"]
+    );
+}
+
+#[test]
 fn size_dialog_row_height_spin_clicks_persist_and_apply_to_selected_rows() {
     use egui::accesskit::Role;
     let _env = crate::test_env::TestEnv::new("size-dialog-row-height-spin");

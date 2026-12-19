@@ -66,6 +66,7 @@ pub(crate) enum CtxAct {
     SortDesc,
     SortCustom,
     FormatCells,
+    OpenHyperlink,
     Hyperlink,
     CellAuditBlame,
     MergeCells,
@@ -696,6 +697,7 @@ pub(crate) struct CellCtxMenuInput {
     pub(crate) unmerge_ok: bool,
     pub(crate) del_note_ok: bool,
     pub(crate) del_dv_ok: bool,
+    pub(crate) open_link_ok: bool,
     pub(crate) del_link_ok: bool,
     pub(crate) del_obj_ok: bool,
     pub(crate) is_native_pivot: bool,
@@ -771,6 +773,7 @@ pub(crate) fn build_cell_ctx_menu_rows(
             CtxAct::UnmergeCells => input.unmerge_ok,
             CtxAct::DeleteComment | CtxAct::ClearComments => input.del_note_ok,
             CtxAct::ClearValidation => input.del_dv_ok,
+            CtxAct::OpenHyperlink => input.open_link_ok,
             CtxAct::ClearHyperlinks => input.del_link_ok,
             CtxAct::DeletePicturesAndTextBoxes => input.del_obj_ok,
             CtxAct::ClearFilter | CtxAct::ReapplyFilter => input.filter_has_criteria && !input.blocked,
@@ -803,6 +806,15 @@ pub(crate) fn build_cell_ctx_menu_rows(
         ];
         pivot_rows.extend(rows);
         rows = pivot_rows;
+    }
+    if input.open_link_ok
+        && let Some(pos) = rows.iter().position(|r| r.act == Some(CtxAct::Hyperlink))
+    {
+        let p = crate::i18n::pick;
+        rows.insert(
+            pos,
+            CtxRow::item(p("打开超链接", "Open Hyperlink"), Some(Icon::Link), "", CtxAct::OpenHyperlink),
+        );
     }
     for row in &mut rows {
         if row.is_sep() {
@@ -1670,6 +1682,7 @@ pub(crate) enum CtxHostOp {
     RequestSort { col: u32, asc: bool },
     RequestMultiSort,
     OpenFormatDialog,
+    OpenHyperlinkAtSel,
     OpenHyperlinkDialog,
     ToggleMerge(bool),
     OpenNoteEditor,
@@ -2074,6 +2087,7 @@ pub(crate) fn run_ctx_menu_action(
         }
         CtxAct::SortCustom => host.exec_op(CtxHostOp::RequestMultiSort, ctx),
         CtxAct::FormatCells => host.exec_op(CtxHostOp::OpenFormatDialog, ctx),
+        CtxAct::OpenHyperlink => host.exec_op(CtxHostOp::OpenHyperlinkAtSel, ctx),
         CtxAct::Hyperlink => host.exec_op(CtxHostOp::OpenHyperlinkDialog, ctx),
         CtxAct::CellAuditBlame => {
             let c = host.ctx_mut();
@@ -2570,6 +2584,7 @@ mod tests {
             unmerge_ok: false,
             del_note_ok: false,
             del_dv_ok: false,
+            open_link_ok: false,
             del_link_ok: false,
             del_obj_ok: false,
             is_native_pivot: false,

@@ -1910,6 +1910,7 @@ pub(crate) struct ExtraSelectionPredsCache {
     pub(crate) has_hyperlink: Option<(u64, bool)>,
     pub(crate) has_objects: Option<(u64, bool)>,
     pub(crate) has_adv_filter: Option<(u64, bool)>,
+    pub(crate) spanned_hyperlinks: Option<(u64, usize, u64, bool)>,
 }
 
 #[derive(Default)]

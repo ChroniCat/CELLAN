@@ -205,8 +205,14 @@ pub(crate) enum GridPressMode {
     ShiftExtend { anchor: (u32, u32) },
     /// Ctrl+Shift+按下连续扩选：保留 `extra_sel` 与原锚点 `anchor`，拖动时按合并闭包扩展。
     CtrlShiftExtend { anchor: (u32, u32) },
-    /// Ctrl+按下超链接：交由松开点击打开链接，不移动选区也不进入拖选。
-    Hyperlink,
+    /// 按下超链接单元格（普通单击或 Ctrl+单击）：短按松开直接打开链接；
+    /// 非 Ctrl 模式下拖动超出死区或长按超过阈值时自动转为普通选区/拖选。
+    Hyperlink {
+        anchor: (u32, u32),
+        ctrl: bool,
+        press_time: f64,
+        press_pos: egui::Pos2,
+    },
 }
 
 /// 鼠标按住拖动拾取公式引用的激活态（仅在有效网格单元格或表头按下启动拾取时置位，
@@ -1862,6 +1868,7 @@ impl SheetApp {
                     net_site,
                     locks: &self.doc.collab.locks,
                     has_notes,
+                    has_spanned_links: self.has_spanned_hyperlinks(),
                     cf_map: &cf_map,
                     grid_pal,
                     painter: &painter,
@@ -3731,11 +3738,12 @@ impl SheetApp {
         if editor_hit_rect.is_some_and(|r| r.contains(p)) {
             return;
         }
-        // Ctrl 悬停在超链接单元格上时给出手型指针提示可直接点击跳转
+        // 悬停在超链接单元格上时（无需按 Ctrl，且非 Shift 扩选态）立即显示手型指针与目标悬浮提示
+        let shift_held = ui.input(|i| i.modifiers.shift);
         if self.clipboard.format_painter.is_none()
             && !surface.readonly
             && self.editing.is_none()
-            && ui.input(|i| i.modifiers.command || i.modifiers.ctrl)
+            && !shift_held
         {
             let r = surface.view.y.index_at(p.y);
             let c = surface.view.x.index_at(p.x);
@@ -3745,19 +3753,83 @@ impl SheetApp {
                 .at(r, c)
                 .map(|(mr1, mc1, _, _)| (mr1, mc1))
                 .unwrap_or((r, c));
-            let has_link = self
-                .wb
-                .sheet(self.sheet_idx)
-                .hyperlinks
-                .contains_key(&anchor)
-                || self.formula_hyperlink_target(anchor.0, anchor.1).is_some();
-            if has_link {
+            if let Some(link) = self.hyperlink_at_cell(anchor) {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                if !ui.input(|i| i.pointer.any_down()) {
+                    paint_hyperlink_hover_tooltip(ctx, p, &link);
+                }
                 return;
             }
         }
         ctx.set_cursor_icon(body_cursor);
     }
+}
+
+fn truncate_tooltip_chars(s: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
+    if s.chars().count() <= max_chars {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        std::borrow::Cow::Owned(out)
+    }
+}
+
+fn paint_hyperlink_hover_tooltip(
+    ctx: &egui::Context,
+    pointer: egui::Pos2,
+    link: &sheetcore::hyperlinks::Hyperlink,
+) {
+    let addr = crate::small_dialogs::cell_sheet::hyperlink_display_address(link);
+    let tip = link.tooltip.trim();
+    if addr.is_empty() && tip.is_empty() {
+        return;
+    }
+    let en = crate::i18n::is_en();
+    let hint = if en {
+        "Click to follow · Click and hold or drag to select"
+    } else {
+        "单击打开链接 · 按住或拖动可选中单元格"
+    };
+    let screen = ctx.screen_rect().shrink(8.0);
+    let est_w = 340.0_f32;
+    let est_h = if !tip.is_empty() && !addr.is_empty() { 64.0 } else { 46.0 };
+    let mut pos = pointer + Vec2::new(12.0, 18.0);
+    if pos.x + est_w > screen.right() {
+        pos.x = (screen.right() - est_w).max(screen.left());
+    }
+    if pos.y + est_h > screen.bottom() {
+        pos.y = (pointer.y - est_h - 8.0).max(screen.top());
+    }
+    egui::Area::new(egui::Id::new("grid_hyperlink_hover_tip"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .movable(false)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            let pal = theme::palette();
+            ui_kit::popup_frame(ui.style())
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_max_width(360.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if !tip.is_empty() {
+                        ui.label(
+                            egui::RichText::new(truncate_tooltip_chars(tip, 120))
+                                .size(12.0)
+                                .color(pal.text),
+                        );
+                    }
+                    if !addr.is_empty() {
+                        ui.label(
+                            egui::RichText::new(truncate_tooltip_chars(&addr, 96))
+                                .size(11.0)
+                                .color(pal.info_fg),
+                        );
+                    }
+                    ui.label(egui::RichText::new(hint).size(11.0).color(pal.text_weak));
+                });
+        });
 }
 
 #[cfg(test)]

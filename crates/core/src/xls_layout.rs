@@ -370,6 +370,13 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                 0x01b8 => {
                     if let Some(link)=crate::xls_hyperlink::decode(body){out.sheets[si].links.push(link);}
                 }
+                0x0800 => {
+                    if let Some((addr, tip)) = crate::xls_hyperlink::decode_tooltip(body)
+                        && let Some((_, link)) = out.sheets[si].links.iter_mut().rev().find(|(p, _)| *p == addr)
+                    {
+                        link.tooltip = tip;
+                    }
+                }
                 COLINFO if body.len() >= 6 => {
                     if let Some(span) = physical_columns(body)
                         && u16le(body, 8).is_some_and(|bits| bits & 1 != 0)

@@ -398,7 +398,7 @@ pub(crate) fn biff_unmodeled_feature(id: u16, body: &[u8]) -> Option<&'static st
         0x00B0 => Some("数据透视表"),
         0x0871 | 0x0872 | 0x0877 | 0x0878 => Some("表格对象"),
         0x009B | 0x009D | 0x009E | 0x087E => Some("筛选条件"),
-        0x01B8 if crate::xls_hyperlink::decode(body).is_none() => Some("复杂超链接"),
+        0x01B8 if !crate::xls_hyperlink::is_losslessly_encodable(body) => Some("复杂超链接"),
         0x0800 => Some("超链接提示文本"),
         crate::xls_layout::HEADERFOOTER if crate::xls_layout::has_unmodeled_header_footer(body) => {
             Some("首页或奇偶页不同页眉页脚")
@@ -1904,6 +1904,13 @@ fn parse_biff_worksheet_slot(
             HLINK => {
                 if let Some((addr, link)) = crate::xls_hyperlink::decode(body) {
                     sh.hyperlinks.insert(addr, link);
+                }
+            }
+            0x0800 => {
+                if let Some((addr, tip)) = crate::xls_hyperlink::decode_tooltip(body)
+                    && let Some(link) = sh.hyperlinks.get_mut(&addr)
+                {
+                    link.tooltip = tip;
                 }
             }
             PROTECT | PASSWORD | OBJPROTECT | SCENPROTECT if body.len() >= 2 => {

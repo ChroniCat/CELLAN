@@ -289,7 +289,13 @@ impl SheetApp {
                 let font = cell_display_font(
                     painter.ctx(), font_name, fs, bold, self.app.prefs.tabular_nums, showing_formula, &txt,
                 );
-                let is_link = sh.hyperlinks.contains_key(&(r, c));
+                let is_link = sheetcore::hyperlinks::lookup_with_hint(
+                    &sh.hyperlinks,
+                    r,
+                    c,
+                    self.has_spanned_hyperlinks(),
+                )
+                .is_some();
                 let is_cf_fill_only = ov.and_then(|o| o.fill).is_some() && ov.and_then(|o| o.color).is_none();
                 let mut color = super::retained::resolve_cell_text_color(
                     base_color,
