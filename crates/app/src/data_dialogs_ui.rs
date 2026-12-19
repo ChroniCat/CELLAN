@@ -4349,20 +4349,31 @@ pub(crate) fn show_data_dialog(
                                 .map(|(c, _, _)| *c)
                                 .unwrap_or(state.sel.1);
                             let (r1, _, r2, _) = state.sel_rect;
-                            let mut meta = sheetcore::sort_filter::collect_column_dates_and_colors(
-                                state.wb.sheet(state.sheet_idx),
-                                &state.wb.styles,
-                                state.wb.date_system,
+                            let mut meta = sheetcore::sort_filter::collect_column_dates_and_colors_in_workbook(
+                                state.wb,
+                                state.sheet_idx,
                                 (r1, primary_col, r2.min(r1 + 5_000), primary_col),
                                 primary_col,
                             );
-                            let cf = &state.wb.sheet(state.sheet_idx).cf;
-                            for dxf in &cf.dxfs {
-                                if let Some(fill) = dxf.fill && !meta.fill_colors.contains(&Some(fill)) {
-                                    meta.fill_colors.push(Some(fill));
-                                }
-                                if let Some(color) = dxf.color && !meta.font_colors.contains(&color) {
-                                    meta.font_colors.push(color);
+                            if r2 > r1.saturating_add(5_000) {
+                                let cf = &state.wb.sheet(state.sheet_idx).cf;
+                                for block in &cf.blocks {
+                                    let hits_col = block.ranges.iter().any(|&(br1, bc1, br2, bc2)| {
+                                        bc1 <= primary_col && primary_col <= bc2 && br1 <= r2 && br2 >= r1
+                                    });
+                                    if !hits_col {
+                                        continue;
+                                    }
+                                    for rule in &block.rules {
+                                        if let Some(dxf) = rule.kind.dxf_id().and_then(|id| cf.dxfs.get(id)) {
+                                            if let Some(fill) = dxf.fill && !meta.fill_colors.contains(&Some(fill)) {
+                                                meta.fill_colors.push(Some(fill));
+                                            }
+                                            if let Some(color) = dxf.color && !meta.font_colors.contains(&color) {
+                                                meta.font_colors.push(color);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             ui.horizontal_wrapped(|ui| {

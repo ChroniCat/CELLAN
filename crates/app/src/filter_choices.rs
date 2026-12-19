@@ -1699,6 +1699,44 @@ impl FilterPopup {
         anchor: egui::Pos2,
         wake: Option<egui::Context>,
     ) -> Option<Self> {
+        Self::open_for_range_in(sheet, styles, sys, None, doc_gen, range, col, anchor, wake)
+    }
+
+    pub(super) fn open_for_range_in_workbook(
+        wb: &sheetcore::Workbook,
+        sheet_idx: usize,
+        doc_gen: u64,
+        range: (u32, u32, u32, u32),
+        col: u32,
+        anchor: egui::Pos2,
+        wake: Option<egui::Context>,
+    ) -> Option<Self> {
+        let sheet = wb.sheets.get(sheet_idx)?;
+        Self::open_for_range_in(
+            sheet,
+            &wb.styles,
+            wb.date_system,
+            Some((wb, sheet_idx)),
+            doc_gen,
+            range,
+            col,
+            anchor,
+            wake,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_for_range_in(
+        sheet: &Sheet,
+        styles: &sheetcore::style::StyleTable,
+        sys: sheetcore::model::DateSystem,
+        wb: Option<(&sheetcore::Workbook, usize)>,
+        doc_gen: u64,
+        range: (u32, u32, u32, u32),
+        col: u32,
+        anchor: egui::Pos2,
+        wake: Option<egui::Context>,
+    ) -> Option<Self> {
         if !(range.1..=range.3).contains(&col) {
             return None;
         }
@@ -1737,16 +1775,17 @@ impl FilterPopup {
             use_cascading: range.2.saturating_sub(range.0) <= 100_000
                 || filter.has_active_except_col(col),
         };
-        popup.prepare_styled_choices(sheet, filter, styles, sys);
+        popup.prepare_styled_choices_in(sheet, filter, styles, sys, wb);
         Some(popup)
     }
 
-    fn prepare_styled_choices(
+    fn prepare_styled_choices_in(
         &mut self,
         sheet: &Sheet,
         filter: &Filter,
         styles: &sheetcore::style::StyleTable,
         sys: sheetcore::model::DateSystem,
+        wb: Option<(&sheetcore::Workbook, usize)>,
     ) {
         let popup = self;
         let col = popup.col;
@@ -1849,14 +1888,30 @@ impl FilterPopup {
             };
 
             if range.2.saturating_sub(range.0) > 2048 && wake.is_some() {
-                // Lightweight snapshot: cells, styles, merges, and hidden-row intervals needed by
-                // `cascading_column_choices` + `collect_column_dates_and_colors` (no charts/pics/cf/dv).
-                let mut snap_sheet = sheet.search_snapshot();
-                snap_sheet.hidden_rows = sheet.hidden_rows.clone();
-                snap_sheet.hidden_rows_user = sheet.hidden_rows_user.clone();
-                if !sheet.merges.is_empty() {
-                    snap_sheet.merges = sheet.merges.clone();
-                }
+                use sheetcore::sort_filter::CfColorSnapshotMode;
+                let cf_mode = sheetcore::sort_filter::cf_color_filter_snapshot_mode(sheet, filter, col);
+                let snap_wb = match (cf_mode, wb) {
+                    (CfColorSnapshotMode::WorkbookCf, Some((book, si))) => {
+                        Some((book.filter_cf_snapshot(si), si))
+                    }
+                    _ => None,
+                };
+                // Lightweight snapshot: only clone `cf` (or lightweight COW workbook snapshot for
+                // formula CF) when color-affecting conditional formatting actually overlaps.
+                let snap_sheet = if snap_wb.is_none() {
+                    let mut snap = sheet.search_snapshot();
+                    snap.hidden_rows = sheet.hidden_rows.clone();
+                    snap.hidden_rows_user = sheet.hidden_rows_user.clone();
+                    if !sheet.merges.is_empty() {
+                        snap.merges = sheet.merges.clone();
+                    }
+                    if cf_mode != CfColorSnapshotMode::None {
+                        snap.cf = sheet.cf.clone();
+                    }
+                    Some(snap)
+                } else {
+                    None
+                };
                 let snap_filter = filter.clone();
                 let snap_styles = styles.clone();
                 let allows_bg = allows.clone();
@@ -1866,40 +1921,71 @@ impl FilterPopup {
                 let (meta_tx, meta_rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
                     let other = snap_filter.without_col(col);
-                    let other_hidden = if other.has_any_active() {
-                        Some(other.hidden_row_intervals_with_styles(
-                            &snap_sheet,
-                            &snap_styles,
-                            sys,
-                        ))
-                    } else {
-                        None
-                    };
-                    let (list_opt, meta) = std::thread::scope(|s| {
-                        let h_meta = s.spawn(|| {
-                            sheetcore::sort_filter::collect_column_dates_and_colors_with_hidden(
-                                &snap_sheet,
-                                &snap_styles,
-                                sys,
+                    let (list_opt, meta) = if let Some((ref book, si)) = snap_wb {
+                        let sh = book.sheet(si);
+                        let other_hidden = if other.has_any_active() {
+                            Some(other.hidden_row_intervals_in_workbook(book, si))
+                        } else {
+                            None
+                        };
+                        std::thread::scope(|s| {
+                            let h_meta = s.spawn(|| {
+                                sheetcore::sort_filter::collect_column_dates_and_colors_with_hidden_in_workbook(
+                                    book,
+                                    si,
+                                    range,
+                                    col,
+                                    other_hidden.as_ref(),
+                                )
+                            });
+                            let list = build_cascading(
+                                sh,
                                 range,
                                 col,
+                                &book.styles,
+                                book.date_system,
                                 other_hidden.as_ref(),
-                            )
-                        });
-                        let list = build_cascading(
-                            &snap_sheet,
-                            range,
-                            col,
-                            &snap_styles,
-                            sys,
-                            other_hidden.as_ref(),
-                            allows_bg.as_deref(),
-                            wake_bg.clone(),
-                            &cancel_bg,
-                        );
-                        let meta = h_meta.join().ok();
-                        (list, meta)
-                    });
+                                allows_bg.as_deref(),
+                                wake_bg.clone(),
+                                &cancel_bg,
+                            );
+                            let meta = h_meta.join().ok();
+                            (list, meta)
+                        })
+                    } else if let Some(ref sh) = snap_sheet {
+                        let other_hidden = if other.has_any_active() {
+                            Some(other.hidden_row_intervals_with_styles(sh, &snap_styles, sys))
+                        } else {
+                            None
+                        };
+                        std::thread::scope(|s| {
+                            let h_meta = s.spawn(|| {
+                                sheetcore::sort_filter::collect_column_dates_and_colors_with_hidden(
+                                    sh,
+                                    &snap_styles,
+                                    sys,
+                                    range,
+                                    col,
+                                    other_hidden.as_ref(),
+                                )
+                            });
+                            let list = build_cascading(
+                                sh,
+                                range,
+                                col,
+                                &snap_styles,
+                                sys,
+                                other_hidden.as_ref(),
+                                allows_bg.as_deref(),
+                                wake_bg.clone(),
+                                &cancel_bg,
+                            );
+                            let meta = h_meta.join().ok();
+                            (list, meta)
+                        })
+                    } else {
+                        (None, None)
+                    };
                     if let Some(meta) = meta {
                         let _ = meta_tx.send(meta);
                     }
@@ -1915,7 +2001,10 @@ impl FilterPopup {
             } else {
                 let other = filter.without_col(col);
                 let other_hidden = if other.has_any_active() {
-                    Some(other.hidden_row_intervals_with_styles(sheet, styles, sys))
+                    Some(match wb {
+                        Some((book, si)) => other.hidden_row_intervals_in_workbook(book, si),
+                        None => other.hidden_row_intervals_with_styles(sheet, styles, sys),
+                    })
                 } else {
                     None
                 };
@@ -1938,8 +2027,24 @@ impl FilterPopup {
             popup.prepare_choices();
             // 保留单列页快照快路径，整列日期与颜色统计同样在后台完成。
             if let Some(ctx) = wake {
-                let mut snapshot = sheet.search_snapshot();
-                snapshot.merges = sheet.merges.clone();
+                use sheetcore::sort_filter::CfColorSnapshotMode;
+                let cf_mode = sheetcore::sort_filter::cf_color_filter_snapshot_mode(sheet, filter, col);
+                let snap_wb = match (cf_mode, wb) {
+                    (CfColorSnapshotMode::WorkbookCf, Some((book, si))) => {
+                        Some((book.filter_cf_snapshot(si), si))
+                    }
+                    _ => None,
+                };
+                let snap_sheet = if snap_wb.is_none() {
+                    let mut snapshot = sheet.search_snapshot();
+                    snapshot.merges = sheet.merges.clone();
+                    if cf_mode != CfColorSnapshotMode::None {
+                        snapshot.cf = sheet.cf.clone();
+                    }
+                    Some(snapshot)
+                } else {
+                    None
+                };
                 let styles = styles.clone();
                 let cancel = popup.cancel_load.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -1947,9 +2052,17 @@ impl FilterPopup {
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    let meta = sheetcore::sort_filter::collect_column_dates_and_colors(
-                        &snapshot, &styles, sys, range, col,
-                    );
+                    let meta = if let Some((ref book, si)) = snap_wb {
+                        sheetcore::sort_filter::collect_column_dates_and_colors_in_workbook(
+                            book, si, range, col,
+                        )
+                    } else if let Some(ref snapshot) = snap_sheet {
+                        sheetcore::sort_filter::collect_column_dates_and_colors(
+                            snapshot, &styles, sys, range, col,
+                        )
+                    } else {
+                        Default::default()
+                    };
                     if tx.send(meta).is_ok() {
                         ctx.request_repaint();
                     }
@@ -2011,6 +2124,35 @@ impl FilterPopup {
         styles: &sheetcore::style::StyleTable,
         sys: sheetcore::model::DateSystem,
     ) -> bool {
+        self.refresh_source_in(sheet, doc_gen, styles, sys, None)
+    }
+
+    pub(super) fn refresh_source_in_workbook(
+        &mut self,
+        wb: &sheetcore::Workbook,
+        sheet_idx: usize,
+        doc_gen: u64,
+    ) -> bool {
+        let Some(sheet) = wb.sheets.get(sheet_idx) else {
+            return false;
+        };
+        self.refresh_source_in(
+            sheet,
+            doc_gen,
+            &wb.styles,
+            wb.date_system,
+            Some((wb, sheet_idx)),
+        )
+    }
+
+    fn refresh_source_in(
+        &mut self,
+        sheet: &Sheet,
+        doc_gen: u64,
+        styles: &sheetcore::style::StyleTable,
+        sys: sheetcore::model::DateSystem,
+        wb: Option<(&sheetcore::Workbook, usize)>,
+    ) -> bool {
         let (identity, revision, generation, range) = self.source;
         let Some(filter) = sheet.filter_for_range(range) else {
             return false;
@@ -2029,15 +2171,18 @@ impl FilterPopup {
         let allowed = filter.allows.get(&self.col);
         // 级联列表依赖其他列的单元格、样式和筛选条件，不能只比较当前列的页。
         let other_active = filter.has_active_except_col(self.col);
-        if !self.use_cascading && !other_active
-            && self.column_snapshot.same_pages(&updated) && self.initial_allows.as_deref() == allowed
+        if !self.use_cascading
+            && !other_active
+            && sheet.cf.blocks.is_empty()
+            && self.column_snapshot.same_pages(&updated)
+            && self.initial_allows.as_deref() == allowed
         {
             return true;
         }
         self.column_snapshot = updated;
         self.initial_allows = allowed.cloned().map(Arc::new);
         self.use_cascading = range.2.saturating_sub(range.0) <= 100_000 || other_active;
-        self.prepare_styled_choices(sheet, filter, styles, sys);
+        self.prepare_styled_choices_in(sheet, filter, styles, sys, wb);
         true
     }
 
@@ -4609,5 +4754,234 @@ mod tests {
         .unwrap();
         let (set, all_on, cnt) = single_list.into_only_item_for_apply(0);
         assert!(all_on && set.is_empty() && cnt == 1);
+    }
+
+    #[test]
+    fn filter_popup_and_context_menu_filter_by_cf_colors_with_undo_and_large_bg_load() {
+        use sheetcore::cf::{CfBlock, CfKind, CfRule, Dxf};
+        let _env = crate::test_env::TestEnv::new("filter_cf_colors_ui");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        let pink = [255, 199, 206];
+        let dark_red = [156, 0, 6];
+        let orange = [237, 125, 49];
+        let cf_green_font = [0, 128, 0];
+
+        let pink_red_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            fill: Some(pink),
+            color: dark_red,
+            ..Default::default()
+        });
+        {
+            app.wb.sheet_mut(0).name = "Receivable".into();
+            let mut ref_sh = Sheet::new("Marked");
+            ref_sh.set(0, 0, Cell { value: Value::Text("BH085".into()), formula: None });
+            ref_sh.set(1, 0, Cell { value: Value::Text("E5464".into()), formula: None });
+            app.wb.sheets.push(ref_sh);
+
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("柜号".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("状态".into()), formula: None });
+            let rows = [
+                ("BH085", "A", true),  // r=1: static pink -> CF orange
+                ("E5464", "A", true),  // r=2: static pink -> CF orange
+                ("YH909", "B", true),  // r=3: stays pink
+                ("BH085", "B", true),  // r=4: static pink -> CF orange
+                ("YH275", "B", true),  // r=5: stays pink
+                ("PLAIN", "B", false), // r=6: no fill + CF green font
+            ];
+            for (i, &(code, st, has_pink)) in rows.iter().enumerate() {
+                let r = (i + 1) as u32;
+                sh.set(r, 0, Cell { value: Value::Text(code.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Text(st.into()), formula: None });
+                if has_pink {
+                    sh.set_style(r, 0, pink_red_sid);
+                }
+            }
+            sh.cf.dxfs.push(Dxf { fill: Some(orange), ..Default::default() });
+            sh.cf.dxfs.push(Dxf { color: Some(cf_green_font), ..Default::default() });
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(1, 0, 6, 0)],
+                pivot: false,
+                rules: vec![
+                    CfRule {
+                        priority: 1,
+                        stop: false,
+                        kind: CfKind::Expr {
+                            formula: "COUNTIF(Marked!$A$1:$A$2,A2)>0".into(),
+                            dxf: 0,
+                        },
+                    },
+                    CfRule {
+                        priority: 2,
+                        stop: false,
+                        kind: CfKind::Text {
+                            contains: "PLAIN".into(),
+                            dxf: 1,
+                        },
+                    },
+                ],
+            });
+            sh.filter = Some(Filter::new(0, 0, 6, 1));
+        }
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+        let run = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.filter_dialog(ctx),
+            )
+        };
+        let a11y_contains = |out: &egui::FullOutput, needle: &str| -> Option<egui::Pos2> {
+            let upd = out.platform_output.accesskit_update.as_ref()?;
+            upd.nodes
+                .iter()
+                .filter(|(_, n)| n.label().is_some_and(|l| l.contains(needle)))
+                .filter_map(|(_, n)| n.bounds())
+                .map(|b| egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+                .next()
+        };
+        let click = |app: &mut SheetApp, pos: egui::Pos2| {
+            let _ = run(app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+            let _ = run(app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        };
+
+        // 1. Open FilterPopup on Col A: Orange (#ED7D31), Pink (#FFC7CE), and CF Green font (#008000) must all appear!
+        let mut pop = FilterPopup::open_for_range_in_workbook(
+            &app.wb,
+            0,
+            app.doc_gen,
+            (0, 0, 6, 1),
+            0,
+            egui::pos2(60.0, 60.0),
+            Some(ctx.clone()),
+        )
+        .unwrap();
+        pop.color_open = true;
+        app.dialogs.data.filter_popup = Some(pop);
+        let _ = run(&mut app, vec![]);
+        let out = run(&mut app, vec![]);
+        let orange_pos = a11y_contains(&out, "#ED7D31").expect("CF orange fill swatch must exist");
+        assert!(a11y_contains(&out, "#FFC7CE").is_some(), "pink fill swatch must exist");
+        assert!(a11y_contains(&out, "#008000").is_some(), "CF green font swatch must exist");
+
+        // 2. Click Orange swatch -> keeps rows 1, 2, 4; hides rows 3, 5, 6.
+        click(&mut app, orange_pos);
+        assert_eq!(
+            (1..=6).filter(|r| !app.wb.sheet(0).hidden_rows.contains(r)).collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+
+        // 3. Multi-select Pink swatch -> OR keeps rows 1..=5; hides row 6.
+        let out = run(&mut app, vec![]);
+        let pink_pos = a11y_contains(&out, "#FFC7CE").expect("pink swatch");
+        click(&mut app, pink_pos);
+        assert_eq!(
+            (1..=6).filter(|r| !app.wb.sheet(0).hidden_rows.contains(r)).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+
+        // 4. Toggle Orange OFF -> keeps ONLY visually-Pink rows 3, 5 (NOT CF-orange rows 1, 2, 4!).
+        let out = run(&mut app, vec![]);
+        let orange_pos2 = a11y_contains(&out, "#ED7D31").expect("orange swatch still visible");
+        click(&mut app, orange_pos2);
+        assert_eq!(
+            (1..=6).filter(|r| !app.wb.sheet(0).hidden_rows.contains(r)).collect::<Vec<_>>(),
+            vec![3, 5]
+        );
+
+        // 5. Undo restores OR (1..=5); Redo restores Pink-only (3, 5).
+        app.dialogs.data.filter_popup = None;
+        app.do_undo(false);
+        assert_eq!(
+            (1..=6).filter(|r| !app.wb.sheet(0).hidden_rows.contains(r)).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        app.do_undo(true);
+        assert_eq!(
+            (1..=6).filter(|r| !app.wb.sheet(0).hidden_rows.contains(r)).collect::<Vec<_>>(),
+            vec![3, 5]
+        );
+
+        // 6. Right-click 「按所选单元格的填充色筛选」 on CF-orange cell (1, 0) must filter by ORANGE, NOT static pink!
+        app.sel = (1, 0);
+        app.sel_end = (1, 0);
+        app.filter_by_cell_fill_color();
+        assert_eq!(
+            app.wb.sheet(0).filter.as_ref().unwrap().col_colors(0),
+            vec![sheetcore::sort_filter::ColorFilter::Fill(Some(orange))]
+        );
+        assert_eq!(
+            (1..=6).filter(|r| !app.wb.sheet(0).hidden_rows.contains(r)).collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+
+        // 7. Right-click 「按所选单元格的字体色筛选」 on CF-green-font cell (6, 0) must filter by CF green font!
+        app.sel = (6, 0);
+        app.sel_end = (6, 0);
+        app.filter_by_cell_font_color();
+        assert_eq!(
+            app.wb.sheet(0).filter.as_ref().unwrap().col_colors(0),
+            vec![sheetcore::sort_filter::ColorFilter::Font(cf_green_font)]
+        );
+        assert_eq!(
+            (1..=6).filter(|r| !app.wb.sheet(0).hidden_rows.contains(r)).collect::<Vec<_>>(),
+            vec![6]
+        );
+
+        // 8. Large-range (> 2048 rows) background thread snapshot preserves cross-sheet formula CF colors!
+        let mut big_wb = Workbook::new_blank();
+        big_wb.sheets[0].name = "Big".into();
+        let mut big_ref = Sheet::new("BigMarked");
+        big_ref.set(0, 0, Cell { value: Value::Text("HIT".into()), formula: None });
+        big_wb.sheets.push(big_ref);
+        {
+            let sh = &mut big_wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Code".into()), formula: None });
+            for r in 1..=2_100u32 {
+                let v = if r % 100 == 0 { "HIT" } else { "MISS" };
+                sh.set(r, 0, Cell { value: Value::Text(v.into()), formula: None });
+            }
+            sh.cf.dxfs.push(Dxf { fill: Some(orange), ..Default::default() });
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(1, 0, 2_100, 0)],
+                pivot: false,
+                rules: vec![CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: CfKind::Expr {
+                        formula: "COUNTIF(BigMarked!$A$1:$A$1,A2)>0".into(),
+                        dxf: 0,
+                    },
+                }],
+            });
+            sh.filter = Some(Filter::new(0, 0, 2_100, 0));
+        }
+        let mut big_pop = FilterPopup::open_for_range_in_workbook(
+            &big_wb,
+            0,
+            1,
+            (0, 0, 2_100, 0),
+            0,
+            egui::pos2(20.0, 20.0),
+            Some(ctx.clone()),
+        )
+        .unwrap();
+        let meta_rx = big_pop.meta_loading.take().expect("large range spawns background meta worker");
+        let meta_big = meta_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("background CF meta completes");
+        let orange_idx = meta_big
+            .fill_colors
+            .iter()
+            .position(|&c| c == Some(orange))
+            .expect("background meta must include CF orange");
+        assert_eq!(meta_big.fill_color_counts[orange_idx], 21);
     }
 }

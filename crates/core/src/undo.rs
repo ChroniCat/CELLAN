@@ -11418,16 +11418,20 @@ impl UndoStack {
         // Explicit hidden-row frames (in-place Advanced Filter / Reapply) carry
         // `after_hidden: Some(_)` and retain their exact restored intervals.
         for (si, change) in &self.last_meta_sync {
-            if let Some(sh) = wb.sheets.get_mut(*si)
-                && (matches!(change, crate::sync::SheetMetaKind::TableFilter { .. })
+            let needs_rebuild = wb.sheets.get(*si).is_some_and(|sh| {
+                matches!(change, crate::sync::SheetMetaKind::TableFilter { .. })
                     || matches!(
                         change,
                         crate::sync::SheetMetaKind::SheetFilter { after_hidden: None, .. }
                     )
                     || (matches!(change, crate::sync::SheetMetaKind::AutoFilter { .. })
-                        && !sh.tables.is_empty()))
-            {
-                sh.hidden_rows = sh.filtered_rows(&wb.styles, wb.date_system);
+                        && !sh.tables.is_empty())
+            });
+            if needs_rebuild {
+                let hidden = wb.filtered_rows_for_sheet(*si);
+                if let Some(sh) = wb.sheets.get_mut(*si) {
+                    sh.hidden_rows = hidden;
+                }
             }
         }
     }

@@ -2893,9 +2893,12 @@ fn read_biff8_masked(
     wb.calc_manual = calc_manual;
     // Separate filter-hidden rows from user-hidden rows while strictly preserving the on-disk
     // BIFF8 ROW.fDyZero union (`hidden_rows ∪ hidden_rows_user == disk_hidden`).
-    for sh in &mut wb.sheets {
-        if sh.filters().any(|f| f.has_any_active()) && !sh.hidden_rows_user.is_empty() {
-            let filtered = sh.filtered_rows(&wb.styles, wb.date_system);
+    for si in 0..wb.sheets.len() {
+        let needs = wb.sheets[si].filters().any(|f| f.has_any_active())
+            && !wb.sheets[si].hidden_rows_user.is_empty();
+        if needs {
+            let filtered = wb.filtered_rows_for_sheet(si);
+            let sh = &mut wb.sheets[si];
             if !filtered.is_empty() {
                 let inter = intersect_sorted_intervals(
                     sh.hidden_rows_user.intervals(),

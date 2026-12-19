@@ -1814,8 +1814,12 @@ fn load_rust_inner<'a>(
                 if lay.filter.is_some() {
                     sheet.filter = lay.filter.clone();
                 }
-                restore_hidden_rows(sheet, wb_styles, wb.date_system, manual_hidden.as_ref());
             }
+        }
+    }
+    for si in 0..wb.sheets.len() {
+        if layouts.contains_key(&wb.sheets[si].name) {
+            restore_hidden_rows_in_workbook(&mut wb, si, manual_hidden.as_ref());
         }
     }
 
@@ -2037,25 +2041,37 @@ fn load_rust_inner<'a>(
 /// Excel stores a single hidden bit per row, shared by all ListObjects and
 /// manual hiding. Our own marker also remembers manually hidden rows that
 /// overlap filtered rows. Without it, subtract the union of all criteria.
-fn restore_hidden_rows(
-    sheet: &mut Sheet,
-    styles: &crate::style::StyleTable,
-    sys: DateSystem,
+fn restore_hidden_rows_in_workbook(
+    wb: &mut Workbook,
+    sheet_idx: usize,
     manual: Option<&std::collections::HashMap<String, Vec<(u32, u32)>>>,
 ) {
     use crate::layout::HiddenIndices;
-    let saved = manual.and_then(|m| m.get(&sheet.name)).cloned().unwrap_or_default();
-    if sheet.filters().any(|f| f.has_any_active()) {
-        if manual.is_some() && saved.is_empty() && !sheet.hidden_rows_user.is_empty()
-            && sheet.tables.is_empty() && let Some(f) = &sheet.filter
-        {
-            // The plain worksheet fast path can reuse the saved row mask.
-            let (top, _, bottom, _) = f.range;
-            sheet.hidden_rows = HiddenIndices::from_intervals(clip_intervals(
-                sheet.hidden_rows_user.intervals(), top.saturating_add(1), bottom,
-            ));
+    let saved = manual
+        .and_then(|m| m.get(&wb.sheets[sheet_idx].name))
+        .cloned()
+        .unwrap_or_default();
+    let has_active = wb.sheets[sheet_idx].filters().any(|f| f.has_any_active());
+    if has_active {
+        let fast_plain = manual.is_some()
+            && saved.is_empty()
+            && !wb.sheets[sheet_idx].hidden_rows_user.is_empty()
+            && wb.sheets[sheet_idx].tables.is_empty()
+            && wb.sheets[sheet_idx].filter.is_some();
+        if fast_plain {
+            let sheet = &mut wb.sheets[sheet_idx];
+            if let Some(f) = &sheet.filter {
+                // The plain worksheet fast path can reuse the saved row mask.
+                let (top, _, bottom, _) = f.range;
+                sheet.hidden_rows = HiddenIndices::from_intervals(clip_intervals(
+                    sheet.hidden_rows_user.intervals(),
+                    top.saturating_add(1),
+                    bottom,
+                ));
+            }
         } else {
-            let mut filtered = sheet.filtered_rows(styles, sys);
+            let mut filtered = wb.filtered_rows_for_sheet(sheet_idx);
+            let sheet = &mut wb.sheets[sheet_idx];
             if manual.is_some() && !sheet.hidden_rows_user.is_empty() {
                 // Preserve any extra in-place Advanced Filter rows outside manual hidden rows
                 // when coexisting with active ListObject table filters.
@@ -2068,22 +2084,25 @@ fn restore_hidden_rows(
             }
             sheet.hidden_rows = filtered;
         }
+        let sheet = &mut wb.sheets[sheet_idx];
         if manual.is_none() && !sheet.hidden_rows_user.is_empty() && !sheet.hidden_rows.is_empty() {
             sheet.hidden_rows_user = HiddenIndices::from_intervals(subtract_intervals(
-                sheet.hidden_rows_user.intervals(), sheet.hidden_rows.intervals(),
+                sheet.hidden_rows_user.intervals(),
+                sheet.hidden_rows.intervals(),
             ));
         }
-    } else if manual.is_some() && !sheet.hidden_rows_user.is_empty() {
+    } else if manual.is_some() && !wb.sheets[sheet_idx].hidden_rows_user.is_empty() {
         // In-place Advanced Filter hides rows without an active `<autoFilter>` node while
         // `MANUAL_HIDDEN_NAME` records the exact manual hidden set; keep residual XML-hidden
         // rows as filter-hidden so they are never wiped on reopen.
+        let sheet = &mut wb.sheets[sheet_idx];
         let residual = subtract_intervals(sheet.hidden_rows_user.intervals(), &saved);
         if !residual.is_empty() {
             sheet.hidden_rows = HiddenIndices::from_intervals(residual);
         }
     }
     if manual.is_some() {
-        sheet.hidden_rows_user = HiddenIndices::from_intervals(saved);
+        wb.sheets[sheet_idx].hidden_rows_user = HiddenIndices::from_intervals(saved);
     }
 }
 
@@ -6989,8 +7008,12 @@ fn try_load_ooxml_from_memory(
                 if lay.filter.is_some() {
                     sheet.filter = lay.filter.clone();
                 }
-                restore_hidden_rows(sheet, wb_styles, wb.date_system, manual_hidden.as_ref());
             }
+        }
+    }
+    for si in 0..wb.sheets.len() {
+        if layouts.contains_key(&wb.sheets[si].name) {
+            restore_hidden_rows_in_workbook(&mut wb, si, manual_hidden.as_ref());
         }
     }
 

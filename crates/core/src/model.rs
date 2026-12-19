@@ -5724,6 +5724,37 @@ impl Workbook {
             sh.pictures = next;
         }
     }
+
+    /// Lightweight COW snapshot for background AutoFilter metadata/cascading workers when
+    /// conditional-formatting rules require formula evaluation (including cross-sheet refs,
+    /// defined names, and structured table references). Shares cell/style pages via `Arc`.
+    pub fn filter_cf_snapshot(&self, sheet_idx: usize) -> Self {
+        let mut wb = Self::new_blank();
+        wb.date_system = self.date_system;
+        wb.styles = self.styles.clone();
+        wb.names = self.names.clone();
+        wb.sheets = self
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(i, sh)| {
+                let mut snap = sh.search_snapshot();
+                if !sh.tables.is_empty() {
+                    snap.tables = sh.tables.clone();
+                }
+                if i == sheet_idx {
+                    snap.cf = sh.cf.clone();
+                    snap.hidden_rows = sh.hidden_rows.clone();
+                    snap.hidden_rows_user = sh.hidden_rows_user.clone();
+                    if !sh.merges.is_empty() {
+                        snap.merges = sh.merges.clone();
+                    }
+                }
+                snap
+            })
+            .collect();
+        wb
+    }
 }
 
 /// Descriptor of the on-disk OOXML package backing a `Workbook`'s lazy media parts,

@@ -3006,6 +3006,355 @@ impl ColMergeIndex {
     }
 }
 
+/// 解析单元格静态样式的可见填充色，与网格渲染 (`retained.rs`/`cells.rs`) 口径一致：
+/// 非纯色图案填充取 `display_pattern_of(sid).bg`，纯色/无图案取 `styles.get(sid).fill`。
+#[inline]
+pub(crate) fn effective_static_fill(
+    styles: &crate::style::StyleTable,
+    sid: u16,
+) -> Option<[u8; 3]> {
+    if let Some(p) = styles.display_pattern_of(sid)
+        && !p.kind.is_empty()
+        && p.kind != "solid"
+        && p.kind != "none"
+    {
+        return p.bg;
+    }
+    styles.get(sid).fill
+}
+
+#[inline]
+fn cf_rule_can_color(cf: &crate::cf::CfSheet, kind: &crate::cf::CfKind) -> bool {
+    match kind {
+        crate::cf::CfKind::Scale { points } => points.len() >= 2,
+        other => other
+            .dxf_id()
+            .and_then(|id| cf.dxfs.get(id))
+            .is_some_and(|d| d.fill.is_some() || d.color.is_some()),
+    }
+}
+
+#[inline]
+fn cf_block_can_color(cf: &crate::cf::CfSheet, block: &crate::cf::CfBlock) -> bool {
+    block.rules.iter().any(|r| cf_rule_can_color(cf, &r.kind))
+}
+
+#[inline]
+fn cf_rule_needs_stats(kind: &crate::cf::CfKind) -> bool {
+    matches!(
+        kind,
+        crate::cf::CfKind::Dup { .. }
+            | crate::cf::CfKind::Top { .. }
+            | crate::cf::CfKind::Avg { .. }
+            | crate::cf::CfKind::Scale { .. }
+    )
+}
+
+#[inline]
+fn cf_rule_needs_formula(kind: &crate::cf::CfKind) -> bool {
+    match kind {
+        crate::cf::CfKind::Expr { .. } => true,
+        crate::cf::CfKind::CellIs { op, a, b, .. } => {
+            let is_plain_lit = |s: &str| {
+                let t = s.trim();
+                t.is_empty()
+                    || t.parse::<f64>().is_ok()
+                    || (t.len() >= 2
+                        && t.starts_with('"')
+                        && t.ends_with('"')
+                        && !t[1..t.len() - 1].contains('"'))
+            };
+            !is_plain_lit(a)
+                || (matches!(op, crate::cf::CfOp::Between | crate::cf::CfOp::NotBetween)
+                    && !is_plain_lit(b))
+        }
+        crate::cf::CfKind::Scale { points } => points
+            .iter()
+            .any(|(cfvo, _)| cfvo.kind == crate::cf::CfvoKind::Formula),
+        crate::cf::CfKind::Bar { min, max, .. } => {
+            min.kind == crate::cf::CfvoKind::Formula || max.kind == crate::cf::CfvoKind::Formula
+        }
+        crate::cf::CfKind::IconSet { thresholds, .. } => thresholds
+            .iter()
+            .any(|cfvo| cfvo.kind == crate::cf::CfvoKind::Formula),
+        _ => false,
+    }
+}
+
+fn cf_color_row_spans_for_col(
+    cf: &crate::cf::CfSheet,
+    r1: u32,
+    r2: u32,
+    col: u32,
+) -> Vec<(u32, u32)> {
+    if cf.blocks.is_empty() || r1 > r2 {
+        return Vec::new();
+    }
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for block in &cf.blocks {
+        if !cf_block_can_color(cf, block) {
+            continue;
+        }
+        for &(br1, bc1, br2, bc2) in &block.ranges {
+            if bc1 <= col && col <= bc2 && br1 <= r2 && br2 >= r1 {
+                spans.push((br1.max(r1), br2.min(r2)));
+            }
+        }
+    }
+    if spans.len() > 1 {
+        spans.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+        for (a, b) in spans {
+            if let Some(last) = merged.last_mut()
+                && a <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(b);
+            } else {
+                merged.push((a, b));
+            }
+        }
+        spans = merged;
+    }
+    spans
+}
+
+#[inline]
+fn spans_intersect_range(spans: &[(u32, u32)], lo: u32, hi: u32) -> bool {
+    if spans.is_empty() || lo > hi {
+        return false;
+    }
+    let idx = spans.partition_point(|&(_, end)| end < lo);
+    spans.get(idx).is_some_and(|&(start, _)| start <= hi)
+}
+
+/// 统计与 `(col, row_spans)` 存在重叠的全部 CF 块（含可能 `stop_if_true` 截断的非着色块）
+/// 是否需要统计量 (`CfStats`) 或公式求值 (`Calc`)。
+fn cf_requirements_for_spans(
+    cf: &crate::cf::CfSheet,
+    col_spans: &[(u32, Vec<(u32, u32)>)],
+) -> (bool, bool) {
+    let mut needs_stats = false;
+    let mut needs_formula = false;
+    for block in &cf.blocks {
+        let overlaps = block.ranges.iter().any(|&(br1, bc1, br2, bc2)| {
+            col_spans.iter().any(|(col, spans)| {
+                bc1 <= *col && *col <= bc2 && spans_intersect_range(spans, br1, br2)
+            })
+        });
+        if !overlaps {
+            continue;
+        }
+        for rule in &block.rules {
+            if cf_rule_needs_stats(&rule.kind) {
+                needs_stats = true;
+            }
+            if cf_rule_needs_formula(&rule.kind) {
+                needs_formula = true;
+            }
+        }
+        if needs_stats && needs_formula {
+            break;
+        }
+    }
+    (needs_stats, needs_formula)
+}
+
+fn cf_requirements_sheet_wide(cf: &crate::cf::CfSheet) -> (bool, bool) {
+    let mut needs_stats = false;
+    let mut needs_formula = false;
+    for block in &cf.blocks {
+        for rule in &block.rules {
+            if cf_rule_needs_stats(&rule.kind) {
+                needs_stats = true;
+            }
+            if cf_rule_needs_formula(&rule.kind) {
+                needs_formula = true;
+            }
+        }
+        if needs_stats && needs_formula {
+            break;
+        }
+    }
+    (needs_stats, needs_formula)
+}
+
+fn maybe_local_cf_book(
+    sheet: &Sheet,
+    needs_formula: bool,
+    workbook: Option<(&crate::Workbook, usize)>,
+) -> Option<crate::Workbook> {
+    if !needs_formula || workbook.is_some() {
+        return None;
+    }
+    let mut book = crate::Workbook::new_blank();
+    book.sheets = vec![sheet.clone()];
+    Some(book)
+}
+
+struct CfColorEval<'a> {
+    stats: crate::cf::CfStats,
+    rule_index: crate::cf::RuleIndex,
+    formulas: crate::formula::RuleFormulas,
+    calc: Option<crate::formula::Calc<'a>>,
+    sheet_index: usize,
+}
+
+impl<'a> CfColorEval<'a> {
+    fn new(
+        sheet: &Sheet,
+        needs_stats: bool,
+        needs_formula: bool,
+        workbook: Option<(&'a crate::Workbook, usize)>,
+    ) -> Self {
+        let mut stats = crate::cf::CfStats::default();
+        if needs_stats {
+            crate::cf::compute_stats(&sheet.cf, sheet, &mut stats);
+        }
+        let rule_index = crate::cf::RuleIndex::new(&sheet.cf);
+        let mut formulas = crate::formula::RuleFormulas::default();
+        let (mut calc, sheet_index) = match (needs_formula, workbook) {
+            (true, Some((wb, si))) => (Some(crate::formula::Calc::new(wb)), si),
+            _ => (None, 0),
+        };
+        if needs_stats
+            && needs_formula
+            && let Some(calc_mut) = calc.as_mut()
+        {
+            stats.precompute_formula_cfvos(&sheet.cf, sheet, |f, dr, dc| {
+                formulas.shifted(f, dr, dc).ok().map(|node| {
+                    crate::formula::from_fvalue(
+                        &calc_mut.eval_node_at(&node, sheet_index, (0, 0)),
+                    )
+                })
+            });
+        }
+        Self {
+            stats,
+            rule_index,
+            formulas,
+            calc,
+            sheet_index,
+        }
+    }
+
+    #[inline]
+    fn overlay(&mut self, sheet: &Sheet, r: u32, c: u32) -> crate::cf::Overlay {
+        let row_rules = self.rule_index.row(&sheet.cf, r);
+        row_rules.overlay_at_with_eval(&self.stats, sheet, c, |f, dr, dc| {
+            let calc = self.calc.as_mut()?;
+            self.formulas.shifted(f, dr, dc).ok().map(|node| {
+                crate::formula::from_fvalue(&calc.eval_node_at(&node, self.sheet_index, (r, c)))
+            })
+        })
+    }
+}
+
+/// 描述后台筛选弹窗线程为正确计算颜色筛选所需的条件格式快照级别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfColorSnapshotMode {
+    /// 目标列及其他已生效的颜色筛选列均不受条件格式颜色影响（无需克隆 CF）。
+    None,
+    /// 存在影响颜色的条件格式，但不含公式求值（仅需克隆 `sheet.cf`）。
+    SheetCf,
+    /// 存在影响颜色的条件格式且含公式/引用求值（需要轻量工作簿快照以支持跨表与命名区域）。
+    WorkbookCf,
+}
+
+/// 判断打开 `col` 列筛选弹窗时，后台线程计算颜色元数据与级联隐藏行需要何种级别的 CF 快照。
+pub fn cf_color_filter_snapshot_mode(
+    sheet: &Sheet,
+    filter: &Filter,
+    col: u32,
+) -> CfColorSnapshotMode {
+    if sheet.cf.blocks.is_empty() {
+        return CfColorSnapshotMode::None;
+    }
+    let (r1, c1, r2_raw, c2) = filter.range;
+    let r2 = effective_filter_last_row(sheet, r1, r2_raw);
+    if r1 >= r2 {
+        return CfColorSnapshotMode::None;
+    }
+    let first = r1 + 1;
+    let mut cols: Vec<u32> = Vec::new();
+    if (c1..=c2).contains(&col) {
+        cols.push(col);
+    }
+    for &c in filter.color_filters.keys().chain(
+        filter
+            .multi_color_filters
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(c, _)| c),
+    ) {
+        if (c1..=c2).contains(&c) && !cols.contains(&c) {
+            cols.push(c);
+        }
+    }
+    if cols.is_empty() {
+        return CfColorSnapshotMode::None;
+    }
+    let has_merges = !sheet.merges.is_empty()
+        && cols
+            .iter()
+            .any(|&c| !ColMergeIndex::for_col(sheet, r1, r2, c).is_empty());
+    if has_merges {
+        if !sheet
+            .cf
+            .blocks
+            .iter()
+            .any(|b| cf_block_can_color(&sheet.cf, b))
+        {
+            return CfColorSnapshotMode::None;
+        }
+        let (_, needs_formula) = cf_requirements_sheet_wide(&sheet.cf);
+        return if needs_formula {
+            CfColorSnapshotMode::WorkbookCf
+        } else {
+            CfColorSnapshotMode::SheetCf
+        };
+    }
+    let mut col_spans: Vec<(u32, Vec<(u32, u32)>)> = Vec::new();
+    for c in cols {
+        let spans = cf_color_row_spans_for_col(&sheet.cf, first, r2, c);
+        if !spans.is_empty() {
+            col_spans.push((c, spans));
+        }
+    }
+    if col_spans.is_empty() {
+        return CfColorSnapshotMode::None;
+    }
+    let (_, needs_formula) = cf_requirements_for_spans(&sheet.cf, &col_spans);
+    if needs_formula {
+        CfColorSnapshotMode::WorkbookCf
+    } else {
+        CfColorSnapshotMode::SheetCf
+    }
+}
+
+/// 解析工作簿中单元格 `(r, c)` 的最终可见 `(填充色, 字体色)`，与网格渲染口径一致：
+/// 叠加条件格式（含公式/跨表公式/重复值/色阶等），回退到单元格/行/列静态样式（含图案背景色）。
+pub fn effective_cell_colors_in_workbook(
+    wb: &crate::Workbook,
+    sheet_idx: usize,
+    r: u32,
+    c: u32,
+) -> (Option<[u8; 3]>, [u8; 3]) {
+    let Some(sheet) = wb.sheets.get(sheet_idx) else {
+        return (None, [0, 0, 0]);
+    };
+    let sid = sheet.style_of(r, c);
+    let static_fill = effective_static_fill(&wb.styles, sid);
+    let static_font = wb.styles.get(sid).color;
+    let spans = cf_color_row_spans_for_col(&sheet.cf, r, r, c);
+    if spans.is_empty() {
+        return (static_fill, static_font);
+    }
+    let (needs_stats, needs_formula) = cf_requirements_for_spans(&sheet.cf, &[(c, spans)]);
+    let mut eval = CfColorEval::new(sheet, needs_stats, needs_formula, Some((wb, sheet_idx)));
+    let ov = eval.overlay(sheet, r, c);
+    (ov.fill.or(static_fill), ov.color.unwrap_or(static_font))
+}
+
 #[inline]
 fn effective_filter_last_row(sheet: &Sheet, r1: u32, r2: u32) -> u32 {
     let mut used_max_r = sheet.used_bounds().map(|(_, _, ur2, _)| ur2).unwrap_or(r1);
@@ -3351,12 +3700,39 @@ impl Filter {
         out
     }
 
-    /// 支持日期分组、单/多颜色、Top-N 与动态筛选的完整隐藏行区间计算（需要样式表与日期体系）。
+    /// 支持日期分组、单/多颜色（含条件格式叠加色与图案背景色）、Top-N 与动态筛选的完整隐藏行区间计算。
     pub fn hidden_row_intervals_with_styles(
         &self,
         sheet: &Sheet,
         styles: &crate::style::StyleTable,
         sys: crate::model::DateSystem,
+    ) -> crate::layout::HiddenIndices {
+        self.hidden_row_intervals_with_styles_in(sheet, styles, sys, None)
+    }
+
+    /// 在完整工作簿上下文中计算筛选隐藏行区间（支持跨表公式与命名区域驱动的条件格式颜色筛选）。
+    pub fn hidden_row_intervals_in_workbook(
+        &self,
+        wb: &crate::Workbook,
+        sheet_idx: usize,
+    ) -> crate::layout::HiddenIndices {
+        let Some(sheet) = wb.sheets.get(sheet_idx) else {
+            return crate::layout::HiddenIndices::default();
+        };
+        self.hidden_row_intervals_with_styles_in(
+            sheet,
+            &wb.styles,
+            wb.date_system,
+            Some((wb, sheet_idx)),
+        )
+    }
+
+    fn hidden_row_intervals_with_styles_in(
+        &self,
+        sheet: &Sheet,
+        styles: &crate::style::StyleTable,
+        sys: crate::model::DateSystem,
+        workbook: Option<(&crate::Workbook, usize)>,
     ) -> crate::layout::HiddenIndices {
         let has_date_groups = self.date_groups.values().any(|g| !g.is_empty());
         let has_multi_colors = self.multi_color_filters.values().any(|v| !v.is_empty());
@@ -3534,25 +3910,46 @@ impl Filter {
         }
 
         // Precompute style-ID pass tables once for all single/multi color filters.
+        struct CompiledColorRule {
+            col: u32,
+            lut: Vec<bool>,
+            default_ok: bool,
+            targets: Vec<ColorFilter>,
+            cf_spans: Vec<(u32, u32)>,
+        }
         let style_count = styles.len().max(1);
-        let match_color_filter = |sid: u16, cf: ColorFilter| -> bool {
-            let st = styles.get(sid);
+        let static_fills: Vec<Option<[u8; 3]>> =
+            if !self.color_filters.is_empty() || has_multi_colors {
+                (0..style_count)
+                    .map(|sid| effective_static_fill(styles, sid as u16))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let match_color_filter = |sid: usize, cf: ColorFilter| -> bool {
             match cf {
-                ColorFilter::Fill(target) => st.fill == target,
-                ColorFilter::Font(target) => st.color == target,
+                ColorFilter::Fill(target) => static_fills[sid] == target,
+                ColorFilter::Font(target) => styles.get(sid as u16).color == target,
             }
         };
-        let mut color_rules: Vec<(u32, Vec<bool>, bool)> = Vec::new();
+        let mut color_rules: Vec<CompiledColorRule> = Vec::new();
         for (&col, &cf) in &self.color_filters {
             if col < c1 || col > c2 {
                 continue;
             }
             let mut lut = Vec::with_capacity(style_count);
             for sid in 0..style_count {
-                lut.push(match_color_filter(sid as u16, cf));
+                lut.push(match_color_filter(sid, cf));
             }
             let default_ok = lut[0];
-            color_rules.push((col, lut, default_ok));
+            let cf_spans = cf_color_row_spans_for_col(&sheet.cf, first, r2, col);
+            color_rules.push(CompiledColorRule {
+                col,
+                lut,
+                default_ok,
+                targets: vec![cf],
+                cf_spans,
+            });
         }
         if has_multi_colors {
             for (&col, cfs) in &self.multi_color_filters {
@@ -3561,17 +3958,54 @@ impl Filter {
                 }
                 let mut lut = Vec::with_capacity(style_count);
                 for sid in 0..style_count {
-                    let st = styles.get(sid as u16);
-                    let ok = cfs.iter().any(|cf| match *cf {
-                        ColorFilter::Fill(target) => st.fill == target,
-                        ColorFilter::Font(target) => st.color == target,
-                    });
+                    let ok = cfs.iter().any(|&cf| match_color_filter(sid, cf));
                     lut.push(ok);
                 }
                 let default_ok = lut[0];
-                color_rules.push((col, lut, default_ok));
+                let cf_spans = cf_color_row_spans_for_col(&sheet.cf, first, r2, col);
+                color_rules.push(CompiledColorRule {
+                    col,
+                    lut,
+                    default_ok,
+                    targets: cfs.clone(),
+                    cf_spans,
+                });
             }
         }
+        let (need_cf_colors, cf_needs_stats, cf_needs_formula) =
+            if color_rules.is_empty() || sheet.cf.blocks.is_empty() {
+                (false, false, false)
+            } else if !col_merges.is_empty() {
+                let any = sheet
+                    .cf
+                    .blocks
+                    .iter()
+                    .any(|b| cf_block_can_color(&sheet.cf, b));
+                if any {
+                    let (ns, nf) = cf_requirements_sheet_wide(&sheet.cf);
+                    (true, ns, nf)
+                } else {
+                    (false, false, false)
+                }
+            } else {
+                let col_spans: Vec<(u32, Vec<(u32, u32)>)> = color_rules
+                    .iter()
+                    .filter(|r| !r.cf_spans.is_empty())
+                    .map(|r| (r.col, r.cf_spans.clone()))
+                    .collect();
+                if col_spans.is_empty() {
+                    (false, false, false)
+                } else {
+                    let (ns, nf) = cf_requirements_for_spans(&sheet.cf, &col_spans);
+                    (true, ns, nf)
+                }
+            };
+        let local_cf_book = maybe_local_cf_book(sheet, cf_needs_formula, workbook);
+        let mut cf_eval = need_cf_colors.then(|| {
+            let wb_ref = workbook
+                .or_else(|| local_cf_book.as_ref().map(|b| (b, 0)));
+            CfColorEval::new(sheet, cf_needs_stats, cf_needs_formula, wb_ref)
+        });
 
         let or_allows: HashMap<u32, AllowsMatcher<'_>> = or_cols
             .iter()
@@ -3598,7 +4032,7 @@ impl Filter {
             let has_row_styles = !sheet.row_styles.is_empty();
             let color_col_fbs: Vec<u16> = color_rules
                 .iter()
-                .map(|(col, _, _)| sheet.col_styles.get(col).copied().unwrap_or(0))
+                .map(|r| sheet.col_styles.get(&r.col).copied().unwrap_or(0))
                 .collect();
             let top_slabs: Vec<Vec<Option<&crate::store::ColSlab>>> = top_rules
                 .iter()
@@ -3643,39 +4077,93 @@ impl Filter {
                 }
                 let mut keep_mask = init_keep;
 
-                // 1) Color filters: StyleColumn::Uniform whole-page O(1) pass/reject!
-                for (ci, (col, lut, default_ok)) in color_rules.iter().enumerate() {
-                    let sc = sheet.styles.page_col(pi, *col);
+                // 1) Color filters: StyleColumn::Uniform whole-page O(1) pass/reject when no CF affects the page!
+                for (ci, rule) in color_rules.iter().enumerate() {
+                    let sc = sheet.styles.page_col(pi, rule.col);
                     let col_fb = color_col_fbs[ci];
+                    let page_has_cf = cf_eval.is_some()
+                        && spans_intersect_range(&rule.cf_spans, page_r_lo, page_r_hi);
                     let uniform_sid = match sc.map(std::sync::Arc::as_ref) {
                         Some(crate::store::StyleColumn::Uniform(sid)) => Some(*sid),
                         None if !has_row_styles => Some(col_fb),
                         _ => None,
                     };
-                    if let Some(sid) = uniform_sid {
-                        let ok = lut.get(usize::from(sid)).copied().unwrap_or(*default_ok);
-                        if !ok {
-                            keep_mask = [0; 4];
-                            break;
+                    if !page_has_cf {
+                        if let Some(sid) = uniform_sid {
+                            let ok = rule
+                                .lut
+                                .get(usize::from(sid))
+                                .copied()
+                                .unwrap_or(rule.default_ok);
+                            if !ok {
+                                keep_mask = [0; 4];
+                                break;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    for w in 0..4 {
-                        let mut bits = keep_mask[w];
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            let r_off = (w * 64 + tz) as u32;
-                            let sid = sc
-                                .and_then(|c| c.get(r_off).copied())
-                                .or_else(|| {
-                                    has_row_styles
-                                        .then(|| sheet.row_styles.get(&(base + r_off)).copied())
-                                        .flatten()
-                                })
-                                .unwrap_or(col_fb);
-                            if !lut.get(usize::from(sid)).copied().unwrap_or(*default_ok) {
-                                keep_mask[w] &= !(1u64 << tz);
+                        for w in 0..4 {
+                            let mut bits = keep_mask[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let r_off = (w * 64 + tz) as u32;
+                                let sid = sc
+                                    .and_then(|c| c.get(r_off).copied())
+                                    .or_else(|| {
+                                        has_row_styles
+                                            .then(|| sheet.row_styles.get(&(base + r_off)).copied())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(col_fb);
+                                if !rule
+                                    .lut
+                                    .get(usize::from(sid))
+                                    .copied()
+                                    .unwrap_or(rule.default_ok)
+                                {
+                                    keep_mask[w] &= !(1u64 << tz);
+                                }
+                            }
+                        }
+                    } else if let Some(eval) = cf_eval.as_mut() {
+                        for w in 0..4 {
+                            let mut bits = keep_mask[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let r_off = (w * 64 + tz) as u32;
+                                let r = base + r_off;
+                                let sid = uniform_sid.unwrap_or_else(|| {
+                                    sc.and_then(|c| c.get(r_off).copied())
+                                        .or_else(|| {
+                                            has_row_styles
+                                                .then(|| sheet.row_styles.get(&r).copied())
+                                                .flatten()
+                                        })
+                                        .unwrap_or(col_fb)
+                                });
+                                let ov = eval.overlay(sheet, r, rule.col);
+                                let ok = if ov.fill.is_none() && ov.color.is_none() {
+                                    rule.lut
+                                        .get(usize::from(sid))
+                                        .copied()
+                                        .unwrap_or(rule.default_ok)
+                                } else {
+                                    let static_fill = static_fills
+                                        .get(usize::from(sid))
+                                        .copied()
+                                        .unwrap_or_else(|| effective_static_fill(styles, sid));
+                                    let eff_fill = ov.fill.or(static_fill);
+                                    let eff_font =
+                                        ov.color.unwrap_or_else(|| styles.get(sid).color);
+                                    rule.targets.iter().any(|t| match *t {
+                                        ColorFilter::Fill(target) => eff_fill == target,
+                                        ColorFilter::Font(target) => eff_font == target,
+                                    })
+                                };
+                                if !ok {
+                                    keep_mask[w] &= !(1u64 << tz);
+                                }
                             }
                         }
                     }
@@ -3956,10 +4444,36 @@ impl Filter {
                         }
                     }
                     if keep {
-                        for (col, lut, default_ok) in &color_rules {
-                            let (er, ec) = resolve_cell(r, *col);
+                        for rule in &color_rules {
+                            let (er, ec) = resolve_cell(r, rule.col);
                             let sid = sheet.style_of(er, ec);
-                            if !lut.get(usize::from(sid)).copied().unwrap_or(*default_ok) {
+                            let ok = if let Some(eval) = cf_eval.as_mut() {
+                                let ov = eval.overlay(sheet, er, ec);
+                                if ov.fill.is_none() && ov.color.is_none() {
+                                    rule.lut
+                                        .get(usize::from(sid))
+                                        .copied()
+                                        .unwrap_or(rule.default_ok)
+                                } else {
+                                    let static_fill = static_fills
+                                        .get(usize::from(sid))
+                                        .copied()
+                                        .unwrap_or_else(|| effective_static_fill(styles, sid));
+                                    let eff_fill = ov.fill.or(static_fill);
+                                    let eff_font =
+                                        ov.color.unwrap_or_else(|| styles.get(sid).color);
+                                    rule.targets.iter().any(|t| match *t {
+                                        ColorFilter::Fill(target) => eff_fill == target,
+                                        ColorFilter::Font(target) => eff_font == target,
+                                    })
+                                }
+                            } else {
+                                rule.lut
+                                    .get(usize::from(sid))
+                                    .copied()
+                                    .unwrap_or(rule.default_ok)
+                            };
+                            if !ok {
                                 keep = false;
                                 break;
                             }
@@ -5241,7 +5755,7 @@ pub fn advanced_filter(
 }
 
 /// 扫描筛选列内的日期层级（年 -> 月 -> 日）、各日期/颜色计数、出现的填充色/字体色以及空白格状态。
-/// 自动识别数据区内的合并格（起始行 `> r1`），按左上锚点解析值、空白与样式。
+/// 自动识别数据区内的合并格（起始行 `> r1`），按左上锚点解析值、空白与样式（含条件格式叠加色与图案背景色）。
 pub fn collect_column_dates_and_colors(
     sheet: &Sheet,
     styles: &crate::style::StyleTable,
@@ -5249,7 +5763,28 @@ pub fn collect_column_dates_and_colors(
     range: (u32, u32, u32, u32),
     col: u32,
 ) -> ColumnFilterMeta {
-    collect_column_dates_and_colors_with_hidden(sheet, styles, sys, range, col, None)
+    collect_column_dates_and_colors_with_hidden_in(sheet, styles, sys, range, col, None, None)
+}
+
+/// 在完整工作簿上下文中扫描筛选列内的日期层级与颜色元数据（支持跨表公式与命名区域条件格式）。
+pub fn collect_column_dates_and_colors_in_workbook(
+    wb: &crate::Workbook,
+    sheet_idx: usize,
+    range: (u32, u32, u32, u32),
+    col: u32,
+) -> ColumnFilterMeta {
+    let Some(sheet) = wb.sheets.get(sheet_idx) else {
+        return ColumnFilterMeta::default();
+    };
+    collect_column_dates_and_colors_with_hidden_in(
+        sheet,
+        &wb.styles,
+        wb.date_system,
+        range,
+        col,
+        None,
+        Some((wb, sheet_idx)),
+    )
 }
 
 /// 扫描筛选列内的日期层级与颜色元数据，支持按其他列已生效的筛选条件级联过滤。
@@ -5266,13 +5801,41 @@ pub fn collect_column_dates_and_colors_for_filter(
     } else {
         None
     };
-    collect_column_dates_and_colors_with_hidden(
+    collect_column_dates_and_colors_with_hidden_in(
         sheet,
         styles,
         sys,
         filter.range,
         col,
         other_hidden.as_ref(),
+        None,
+    )
+}
+
+/// 在完整工作簿上下文中扫描筛选列内的日期层级与颜色元数据（支持级联与跨表条件格式）。
+pub fn collect_column_dates_and_colors_for_filter_in_workbook(
+    wb: &crate::Workbook,
+    sheet_idx: usize,
+    filter: &Filter,
+    col: u32,
+) -> ColumnFilterMeta {
+    let Some(sheet) = wb.sheets.get(sheet_idx) else {
+        return ColumnFilterMeta::default();
+    };
+    let other = filter.without_col(col);
+    let other_hidden = if other.has_any_active() {
+        Some(other.hidden_row_intervals_in_workbook(wb, sheet_idx))
+    } else {
+        None
+    };
+    collect_column_dates_and_colors_with_hidden_in(
+        sheet,
+        &wb.styles,
+        wb.date_system,
+        filter.range,
+        col,
+        other_hidden.as_ref(),
+        Some((wb, sheet_idx)),
     )
 }
 
@@ -5285,6 +5848,48 @@ pub fn collect_column_dates_and_colors_with_hidden(
     col: u32,
     other_hidden: Option<&crate::layout::HiddenIndices>,
 ) -> ColumnFilterMeta {
+    collect_column_dates_and_colors_with_hidden_in(
+        sheet,
+        styles,
+        sys,
+        range,
+        col,
+        other_hidden,
+        None,
+    )
+}
+
+/// 在已预计算 `other_hidden` 与完整工作簿上下文中扫描筛选列内的日期层级与颜色元数据。
+pub fn collect_column_dates_and_colors_with_hidden_in_workbook(
+    wb: &crate::Workbook,
+    sheet_idx: usize,
+    range: (u32, u32, u32, u32),
+    col: u32,
+    other_hidden: Option<&crate::layout::HiddenIndices>,
+) -> ColumnFilterMeta {
+    let Some(sheet) = wb.sheets.get(sheet_idx) else {
+        return ColumnFilterMeta::default();
+    };
+    collect_column_dates_and_colors_with_hidden_in(
+        sheet,
+        &wb.styles,
+        wb.date_system,
+        range,
+        col,
+        other_hidden,
+        Some((wb, sheet_idx)),
+    )
+}
+
+fn collect_column_dates_and_colors_with_hidden_in(
+    sheet: &Sheet,
+    styles: &crate::style::StyleTable,
+    sys: crate::model::DateSystem,
+    range: (u32, u32, u32, u32),
+    col: u32,
+    other_hidden: Option<&crate::layout::HiddenIndices>,
+    workbook: Option<(&crate::Workbook, usize)>,
+) -> ColumnFilterMeta {
     let (r1, _, r2_raw, _) = range;
     let r2 = effective_filter_last_row(sheet, r1, r2_raw);
     let mut meta = ColumnFilterMeta::default();
@@ -5293,42 +5898,129 @@ pub fn collect_column_dates_and_colors_with_hidden(
     }
     let first = r1 + 1;
     let merges = ColMergeIndex::for_col(sheet, r1, r2, col);
-    let mut seen_fills: FxHashMap<Option<[u8; 3]>, usize> = FxHashMap::default();
-    let mut seen_fonts: FxHashMap<[u8; 3], usize> = FxHashMap::default();
-    let mut sid_color_idx: Vec<Option<(usize, usize, bool)>> = vec![None; styles.len().max(1)];
-    let mut day_counts: FxHashMap<i64, u32> = FxHashMap::default();
-
-    let mut record_sid_n = |sid: u16, n: u32| -> bool {
-        let idx = usize::from(sid);
-        if idx >= sid_color_idx.len() {
-            sid_color_idx.resize(idx + 1, None);
-        }
-        let (fi, foi, is_date) = match sid_color_idx[idx] {
-            Some(entry) => entry,
-            None => {
-                let st = styles.get(sid);
-                let fi = *seen_fills.entry(st.fill).or_insert_with(|| {
-                    let i = meta.fill_colors.len();
-                    meta.fill_colors.push(st.fill);
-                    meta.fill_color_counts.push(0);
-                    i
-                });
-                let foi = *seen_fonts.entry(st.color).or_insert_with(|| {
-                    let i = meta.font_colors.len();
-                    meta.font_colors.push(st.color);
-                    meta.font_color_counts.push(0);
-                    i
-                });
-                let is_date = crate::style::is_date_format(&st.format);
-                let entry = (fi, foi, is_date);
-                sid_color_idx[idx] = Some(entry);
-                entry
-            }
-        };
-        meta.fill_color_counts[fi] = meta.fill_color_counts[fi].saturating_add(n);
-        meta.font_color_counts[foi] = meta.font_color_counts[foi].saturating_add(n);
-        is_date
+    let cf_spans = if merges.is_empty() {
+        cf_color_row_spans_for_col(&sheet.cf, first, r2, col)
+    } else {
+        Vec::new()
     };
+    let (need_cf, cf_needs_stats, cf_needs_formula) = if sheet.cf.blocks.is_empty() {
+        (false, false, false)
+    } else if !merges.is_empty() {
+        let any = sheet
+            .cf
+            .blocks
+            .iter()
+            .any(|b| cf_block_can_color(&sheet.cf, b));
+        if any {
+            let (ns, nf) = cf_requirements_sheet_wide(&sheet.cf);
+            (true, ns, nf)
+        } else {
+            (false, false, false)
+        }
+    } else if !cf_spans.is_empty() {
+        let (ns, nf) = cf_requirements_for_spans(&sheet.cf, &[(col, cf_spans.clone())]);
+        (true, ns, nf)
+    } else {
+        (false, false, false)
+    };
+    let local_cf_book = maybe_local_cf_book(sheet, cf_needs_formula, workbook);
+    let mut cf_eval = need_cf.then(|| {
+        let wb_ref = workbook
+            .or_else(|| local_cf_book.as_ref().map(|b| (b, 0)));
+        CfColorEval::new(sheet, cf_needs_stats, cf_needs_formula, wb_ref)
+    });
+
+    struct ColorMetaAcc<'a> {
+        styles: &'a crate::style::StyleTable,
+        meta: &'a mut ColumnFilterMeta,
+        seen_fills: FxHashMap<Option<[u8; 3]>, usize>,
+        seen_fonts: FxHashMap<[u8; 3], usize>,
+        /// Pure static properties per `sid`: `(static_fill, static_font, is_date)`.
+        sid_static: Vec<Option<(Option<[u8; 3]>, [u8; 3], bool)>>,
+        /// Cached indices into `meta` for un-overridden `sid` fast path.
+        sid_color_idx: Vec<Option<(usize, usize, bool)>>,
+    }
+
+    impl<'a> ColorMetaAcc<'a> {
+        #[inline]
+        fn static_props(&mut self, sid: u16) -> (Option<[u8; 3]>, [u8; 3], bool) {
+            let idx = usize::from(sid);
+            if idx >= self.sid_static.len() {
+                self.sid_static.resize(idx + 1, None);
+            }
+            if let Some(v) = self.sid_static[idx] {
+                return v;
+            }
+            let st = self.styles.get(sid);
+            let props = (
+                effective_static_fill(self.styles, sid),
+                st.color,
+                crate::style::is_date_format(&st.format),
+            );
+            self.sid_static[idx] = Some(props);
+            props
+        }
+
+        #[inline]
+        fn record_color_pair(&mut self, fill: Option<[u8; 3]>, font: [u8; 3], n: u32) -> (usize, usize) {
+            let fi = *self.seen_fills.entry(fill).or_insert_with(|| {
+                let i = self.meta.fill_colors.len();
+                self.meta.fill_colors.push(fill);
+                self.meta.fill_color_counts.push(0);
+                i
+            });
+            let foi = *self.seen_fonts.entry(font).or_insert_with(|| {
+                let i = self.meta.font_colors.len();
+                self.meta.font_colors.push(font);
+                self.meta.font_color_counts.push(0);
+                i
+            });
+            self.meta.fill_color_counts[fi] = self.meta.fill_color_counts[fi].saturating_add(n);
+            self.meta.font_color_counts[foi] = self.meta.font_color_counts[foi].saturating_add(n);
+            (fi, foi)
+        }
+
+        #[inline]
+        fn record_sid_n(&mut self, sid: u16, n: u32) -> bool {
+            let idx = usize::from(sid);
+            if idx >= self.sid_color_idx.len() {
+                self.sid_color_idx.resize(idx + 1, None);
+            }
+            if let Some((fi, foi, is_date)) = self.sid_color_idx[idx] {
+                self.meta.fill_color_counts[fi] = self.meta.fill_color_counts[fi].saturating_add(n);
+                self.meta.font_color_counts[foi] =
+                    self.meta.font_color_counts[foi].saturating_add(n);
+                return is_date;
+            }
+            let (fill, font, is_date) = self.static_props(sid);
+            let (fi, foi) = self.record_color_pair(fill, font, n);
+            self.sid_color_idx[idx] = Some((fi, foi, is_date));
+            is_date
+        }
+
+        #[inline]
+        fn record_sid_with_overlay(&mut self, sid: u16, ov: &crate::cf::Overlay) -> bool {
+            if ov.fill.is_none() && ov.color.is_none() {
+                return self.record_sid_n(sid, 1);
+            }
+            let (static_fill, static_font, is_date) = self.static_props(sid);
+            let eff_fill = ov.fill.or(static_fill);
+            let eff_font = ov.color.unwrap_or(static_font);
+            let _ = self.record_color_pair(eff_fill, eff_font, 1);
+            is_date
+        }
+    }
+
+    let style_cap = styles.len().max(1);
+    let mut acc = ColorMetaAcc {
+        styles,
+        meta: &mut meta,
+        seen_fills: FxHashMap::default(),
+        seen_fonts: FxHashMap::default(),
+        sid_static: vec![None; style_cap],
+        sid_color_idx: vec![None; style_cap],
+    };
+    let mut day_counts: FxHashMap<i64, u32> = FxHashMap::default();
 
     let mut record_date = |n: f64| {
         if !n.is_finite() || n < 0.0 {
@@ -5348,19 +6040,24 @@ pub fn collect_column_dates_and_colors_with_hidden(
             }
             let (er, ec) = merges.resolve(r, col);
             let sid = sheet.style_of(er, ec);
-            let is_date = record_sid_n(sid, 1);
+            let is_date = if let Some(eval) = cf_eval.as_mut() {
+                let ov = eval.overlay(sheet, er, ec);
+                acc.record_sid_with_overlay(sid, &ov)
+            } else {
+                acc.record_sid_n(sid, 1)
+            };
             let v = sheet.value_ref(er, ec);
             if is_value_blank(v.as_ref()) {
-                meta.blank_count = meta.blank_count.saturating_add(1);
+                acc.meta.blank_count = acc.meta.blank_count.saturating_add(1);
             } else if is_date && let Value::Number(n) = v.as_ref() {
                 record_date(*n);
             }
         }
-        meta.has_blanks = meta.blank_count > 0;
+        acc.meta.has_blanks = acc.meta.blank_count > 0;
         for (day, cnt) in day_counts {
             if let Some((y, m, d)) = crate::formula::functions::serial_to_date_in(sys, day as f64) {
-                meta.dates.entry(y).or_default().entry(m).or_default().insert(d);
-                meta.date_counts
+                acc.meta.dates.entry(y).or_default().entry(m).or_default().insert(d);
+                acc.meta.date_counts
                     .entry((y, m, d))
                     .and_modify(|c| *c = c.saturating_add(cnt))
                     .or_insert(cnt);
@@ -5499,15 +6196,17 @@ pub fn collect_column_dates_and_colors_with_hidden(
                 }
             }
         };
-        meta.blank_count = meta.blank_count.saturating_add(page_blanks);
+        acc.meta.blank_count = acc.meta.blank_count.saturating_add(page_blanks);
         let sc = sheet.styles.page_col(pi, col);
         let uniform_sid = match sc.map(std::sync::Arc::as_ref) {
             Some(crate::store::StyleColumn::Uniform(sid)) => Some(*sid),
             None if !has_row_styles => Some(col_fb),
             _ => None,
         };
-        if let Some(sid) = uniform_sid {
-            let is_date = record_sid_n(sid, visible_rows);
+        let page_has_cf = cf_eval.is_some()
+            && spans_intersect_range(&cf_spans, page_r_lo, page_r_hi);
+        if !page_has_cf && let Some(sid) = uniform_sid {
+            let is_date = acc.record_sid_n(sid, visible_rows);
             if !is_date {
                 continue;
             }
@@ -5596,11 +6295,22 @@ pub fn collect_column_dates_and_colors_with_hidden(
                 if page_hidden.is_some_and(|h| h.contains(&r)) {
                     continue;
                 }
-                let sid = sc
-                    .and_then(|c| c.get(r_off as u32).copied())
-                    .or_else(|| has_row_styles.then(|| sheet.row_styles.get(&r).copied()).flatten())
-                    .unwrap_or(col_fb);
-                if record_sid_n(sid, 1)
+                let sid = uniform_sid.unwrap_or_else(|| {
+                    sc.and_then(|c| c.get(r_off as u32).copied())
+                        .or_else(|| {
+                            has_row_styles
+                                .then(|| sheet.row_styles.get(&r).copied())
+                                .flatten()
+                        })
+                        .unwrap_or(col_fb)
+                });
+                let is_date = if page_has_cf && let Some(eval) = cf_eval.as_mut() {
+                    let ov = eval.overlay(sheet, r, col);
+                    acc.record_sid_with_overlay(sid, &ov)
+                } else {
+                    acc.record_sid_n(sid, 1)
+                };
+                if is_date
                     && let Some(s) = slab
                     && let Some(v) = s.value_ref(r_off as u32)
                     && let Value::Number(n) = v.as_ref()
@@ -5610,11 +6320,11 @@ pub fn collect_column_dates_and_colors_with_hidden(
             }
         }
     }
-    meta.has_blanks = meta.blank_count > 0;
+    acc.meta.has_blanks = acc.meta.blank_count > 0;
     for (day, cnt) in day_counts {
         if let Some((y, m, d)) = crate::formula::functions::serial_to_date_in(sys, day as f64) {
-            meta.dates.entry(y).or_default().entry(m).or_default().insert(d);
-            meta.date_counts
+            acc.meta.dates.entry(y).or_default().entry(m).or_default().insert(d);
+            acc.meta.date_counts
                 .entry((y, m, d))
                 .and_modify(|c| *c = c.saturating_add(cnt))
                 .or_insert(cnt);
@@ -7724,5 +8434,292 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn conditional_formatting_color_filter_collects_and_matches_overrides_formulas_dups_scales_and_merges() {
+        use crate::cf::{CfBlock, CfKind, CfOp, CfRule, Cfvo, Dxf};
+        use crate::model::{Cell, Sheet, Workbook};
+
+        let pink = [255, 199, 206];
+        let dark_red = [156, 0, 6];
+        let orange = [237, 125, 49];
+        let green_font = [0, 128, 0];
+
+        // 1. User scenario: rows 1..=6 have static Pink fill + Dark Red font, rows 7..=8 have No Fill + Black font.
+        // Cross-sheet formula CF (`=COUNTIF(Marked!$A$1:$A$3, A2)>0`) overlays Orange fill (preserving Dark Red font)
+        // on rows 1, 2, 4, 6.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Detail".into();
+        let mut marked = Sheet::new("Marked");
+        marked.set(0, 0, Cell { value: Value::Text("C-01".into()), formula: None });
+        marked.set(1, 0, Cell { value: Value::Text("C-02".into()), formula: None });
+        marked.set(2, 0, Cell { value: Value::Text("C-04".into()), formula: None });
+        wb.sheets.push(marked);
+
+        let pink_red_sid = wb.styles.intern(crate::style::CellStyle {
+            fill: Some(pink),
+            color: dark_red,
+            ..Default::default()
+        });
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("柜号".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            let rows: &[(&str, f64, bool)] = &[
+                ("C-01", 100.0, true), // r=1: static pink -> CF orange
+                ("C-02", 200.0, true), // r=2: static pink -> CF orange
+                ("C-03", 300.0, true), // r=3: stays pink
+                ("C-04", 400.0, true), // r=4: static pink -> CF orange
+                ("C-05", 500.0, true), // r=5: stays pink
+                ("C-01", 600.0, true), // r=6: static pink -> CF orange
+                ("C-06", 700.0, false), // r=7: no fill
+                ("C-07", 800.0, false), // r=8: no fill
+            ];
+            for (i, &(code, amt, has_pink)) in rows.iter().enumerate() {
+                let r = (i + 1) as u32;
+                sh.set(r, 0, Cell { value: Value::Text(code.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(amt), formula: None });
+                if has_pink {
+                    sh.set_style(r, 0, pink_red_sid);
+                }
+            }
+            sh.cf.dxfs.push(Dxf { fill: Some(orange), ..Default::default() });
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(1, 0, 8, 0)],
+                pivot: false,
+                rules: vec![CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: CfKind::Expr {
+                        formula: "COUNTIF(Marked!$A$1:$A$3,A2)>0".into(),
+                        dxf: 0,
+                    },
+                }],
+            });
+            sh.filter = Some(Filter::new(0, 0, 8, 1));
+        }
+
+        // Snapshot mode must detect WorkbookCf for formula CF on col 0 and None on col 1.
+        let f_snap = wb.sheet(0).filter.as_ref().unwrap();
+        assert_eq!(
+            cf_color_filter_snapshot_mode(wb.sheet(0), f_snap, 0),
+            CfColorSnapshotMode::WorkbookCf
+        );
+        assert_eq!(
+            cf_color_filter_snapshot_mode(wb.sheet(0), f_snap, 1),
+            CfColorSnapshotMode::None
+        );
+
+        // Effective cell colors match grid rendering.
+        assert_eq!(effective_cell_colors_in_workbook(&wb, 0, 1, 0), (Some(orange), dark_red));
+        assert_eq!(effective_cell_colors_in_workbook(&wb, 0, 3, 0), (Some(pink), dark_red));
+        assert_eq!(effective_cell_colors_in_workbook(&wb, 0, 7, 0), (None, [0, 0, 0]));
+
+        // Collection must expose Orange (4), Pink (2), No Fill (2), and Dark Red (6) / Black (2) fonts.
+        let meta = collect_column_dates_and_colors_in_workbook(&wb, 0, (0, 0, 8, 1), 0);
+        let fill_count = |c: Option<[u8; 3]>| {
+            meta.fill_colors
+                .iter()
+                .position(|&x| x == c)
+                .map(|i| meta.fill_color_counts[i])
+                .unwrap_or(0)
+        };
+        let font_count = |c: [u8; 3]| {
+            meta.font_colors
+                .iter()
+                .position(|&x| x == c)
+                .map(|i| meta.font_color_counts[i])
+                .unwrap_or(0)
+        };
+        assert_eq!(fill_count(Some(orange)), 4, "4 rows visually orange via cross-sheet CF");
+        assert_eq!(fill_count(Some(pink)), 2, "only 2 rows remain visually pink");
+        assert_eq!(fill_count(None), 2, "2 rows have no fill");
+        assert_eq!(font_count(dark_red), 6, "dark red font preserved under CF fill");
+        assert_eq!(font_count([0, 0, 0]), 2);
+
+        // Filter by Orange fill keeps rows 1, 2, 4, 6.
+        let mut f_orange = Filter::new(0, 0, 8, 1);
+        f_orange.set_col_colors(0, vec![ColorFilter::Fill(Some(orange))]);
+        let h_orange = f_orange.hidden_row_intervals_in_workbook(&wb, 0);
+        let vis_orange: Vec<u32> = (1..=8).filter(|r| !h_orange.contains(r)).collect();
+        assert_eq!(vis_orange, vec![1, 2, 4, 6]);
+
+        // Filter by Pink fill keeps ONLY rows 3, 5 (NOT the rows overridden to orange!).
+        let mut f_pink = Filter::new(0, 0, 8, 1);
+        f_pink.set_col_colors(0, vec![ColorFilter::Fill(Some(pink))]);
+        let h_pink = f_pink.hidden_row_intervals_in_workbook(&wb, 0);
+        let vis_pink: Vec<u32> = (1..=8).filter(|r| !h_pink.contains(r)).collect();
+        assert_eq!(vis_pink, vec![3, 5]);
+
+        // Filter by Dark Red font keeps rows 1..=6.
+        let mut f_font = Filter::new(0, 0, 8, 1);
+        f_font.set_col_colors(0, vec![ColorFilter::Font(dark_red)]);
+        let h_font = f_font.hidden_row_intervals_in_workbook(&wb, 0);
+        let vis_font: Vec<u32> = (1..=8).filter(|r| !h_font.contains(r)).collect();
+        assert_eq!(vis_font, vec![1, 2, 3, 4, 5, 6]);
+
+        // Cascading into Col B when Col A filters by CF Orange: only 4 orange rows counted.
+        let meta_b = collect_column_dates_and_colors_for_filter_in_workbook(&wb, 0, &f_orange, 1);
+        assert_eq!(meta_b.fill_colors, vec![None]);
+        assert_eq!(meta_b.fill_color_counts, vec![4]);
+
+        // XLSX save & reload roundtrip preserves CF orange color filter and hidden rows.
+        wb.apply_filter_for_range(0, (0, 0, 8, 1), Some(f_orange.clone())).unwrap();
+        let dir = std::env::temp_dir().join("cellan_cf_color_filter_rt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cf_orange_filter.xlsx");
+        let _ = std::fs::remove_file(&path);
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        let mut reloaded = crate::xlsx::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            reloaded.sheet(0).filter.as_ref().unwrap().col_colors(0),
+            vec![ColorFilter::Fill(Some(orange))]
+        );
+        let vis_reloaded: Vec<u32> = (1..=8)
+            .filter(|r| !reloaded.sheet(0).hidden_rows.contains(r))
+            .collect();
+        assert_eq!(vis_reloaded, vec![1, 2, 4, 6]);
+        assert_eq!(reloaded.reapply_sheet_filters(0), Some((4, false)));
+
+        // 2. When ALL pink cells are overridden by CF Orange, Pink must NOT appear with count 0.
+        let mut wb_full = Workbook::new_blank();
+        let p_sid = wb_full.styles.intern(crate::style::CellStyle {
+            fill: Some(pink),
+            ..Default::default()
+        });
+        {
+            let sh = &mut wb_full.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("H".into()), formula: None });
+            for r in 1..=3u32 {
+                sh.set(r, 0, Cell { value: Value::Number(10.0 * r as f64), formula: None });
+                sh.set_style(r, 0, p_sid);
+            }
+            sh.cf.dxfs.push(Dxf { fill: Some(orange), color: Some(green_font), ..Default::default() });
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(1, 0, 3, 0)],
+                pivot: false,
+                rules: vec![CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: CfKind::CellIs {
+                        op: CfOp::Greater,
+                        a: "0".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                }],
+            });
+        }
+        let meta_full = collect_column_dates_and_colors_in_workbook(&wb_full, 0, (0, 0, 3, 0), 0);
+        assert_eq!(meta_full.fill_colors, vec![Some(orange)]);
+        assert_eq!(meta_full.fill_color_counts, vec![3]);
+        assert_eq!(meta_full.font_colors, vec![green_font]);
+        assert_eq!(meta_full.font_color_counts, vec![3]);
+
+        // 3. Dup CF + stop_if_true (non-color priority-1 rule suppresses priority-2 orange fill) + ColorScale + ROW() + Merges.
+        let mut wb_adv = Workbook::new_blank();
+        {
+            let sh = &mut wb_adv.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Dup".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Scale".into()), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("Merge".into()), formula: None });
+            for (r, txt, num) in [
+                (1u32, "A", 0.0),
+                (2, "A", 50.0),
+                (3, "B", 100.0),
+                (4, "C", 0.0),
+            ] {
+                sh.set(r, 0, Cell { value: Value::Text(txt.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(num), formula: None });
+            }
+            // Merge C2:C3 (rows 1..=2, col 2) with anchor value 100; C4 (row 3) = 1; C5 (row 4) = 100.
+            sh.set(1, 2, Cell { value: Value::Number(100.0), formula: None });
+            sh.set(3, 2, Cell { value: Value::Number(1.0), formula: None });
+            sh.set(4, 2, Cell { value: Value::Number(100.0), formula: None });
+            sh.merges.push((1, 2, 2, 2));
+
+            // dxf 0: bold only (no fill/color) with stop_if_true on ROW()=2 (row index 1)
+            // dxf 1: orange fill on Dup
+            sh.cf.dxfs.push(Dxf { bold: true, ..Default::default() });
+            sh.cf.dxfs.push(Dxf { fill: Some(orange), ..Default::default() });
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(1, 0, 4, 0)],
+                pivot: false,
+                rules: vec![
+                    CfRule {
+                        priority: 1,
+                        stop: true,
+                        kind: CfKind::Expr { formula: "ROW()=2".into(), dxf: 0 },
+                    },
+                    CfRule {
+                        priority: 2,
+                        stop: false,
+                        kind: CfKind::Dup { unique: false, dxf: 1 },
+                    },
+                ],
+            });
+            // Col 1: 2-color Scale [255,0,0] -> [0,0,255]
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(1, 1, 4, 1)],
+                pivot: false,
+                rules: vec![CfRule {
+                    priority: 3,
+                    stop: false,
+                    kind: CfKind::Scale {
+                        points: vec![
+                            (Cfvo::min(), [255, 0, 0]),
+                            (Cfvo::max(), [0, 0, 255]),
+                        ],
+                    },
+                }],
+            });
+            // Col 2: CellIs >= 50 -> orange
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(1, 2, 4, 2)],
+                pivot: false,
+                rules: vec![CfRule {
+                    priority: 4,
+                    stop: false,
+                    kind: CfKind::CellIs {
+                        op: CfOp::GreaterEq,
+                        a: "50".into(),
+                        b: String::new(),
+                        dxf: 1,
+                    },
+                }],
+            });
+        }
+        // Col 0: row 1 ("A") is suppressed by priority-1 ROW()=2 stop_if_true; ONLY row 2 ("A") gets orange!
+        let meta_dup = collect_column_dates_and_colors_in_workbook(&wb_adv, 0, (0, 0, 4, 2), 0);
+        assert!(meta_dup.fill_colors.contains(&Some(orange)));
+        let mut f_dup = Filter::new(0, 0, 4, 2);
+        f_dup.set_col_colors(0, vec![ColorFilter::Fill(Some(orange))]);
+        let h_dup = f_dup.hidden_row_intervals_in_workbook(&wb_adv, 0);
+        assert_eq!((1..=4).filter(|r| !h_dup.contains(r)).collect::<Vec<_>>(), vec![2]);
+
+        // Col 1: ColorScale min=[255,0,0] on rows 1 & 4, mid=[128,0,128] on row 2, max=[0,0,255] on row 3.
+        let meta_scale = collect_column_dates_and_colors_in_workbook(&wb_adv, 0, (0, 0, 4, 2), 1);
+        assert!(meta_scale.fill_colors.contains(&Some([255, 0, 0])));
+        assert!(meta_scale.fill_colors.contains(&Some([0, 0, 255])));
+        let mut f_scale = Filter::new(0, 0, 4, 2);
+        f_scale.set_col_colors(1, vec![ColorFilter::Fill(Some([0, 0, 255]))]);
+        let h_scale = f_scale.hidden_row_intervals_in_workbook(&wb_adv, 0);
+        assert_eq!((1..=4).filter(|r| !h_scale.contains(r)).collect::<Vec<_>>(), vec![3]);
+
+        // Col 2 (merged C2:C3): rows 1, 2 (merged anchor=100) and row 4 (100) match orange; row 3 (1) does not.
+        let meta_merge = collect_column_dates_and_colors_in_workbook(&wb_adv, 0, (0, 0, 4, 2), 2);
+        let orange_merge_cnt = meta_merge
+            .fill_colors
+            .iter()
+            .position(|&c| c == Some(orange))
+            .map(|i| meta_merge.fill_color_counts[i])
+            .unwrap_or(0);
+        assert_eq!(orange_merge_cnt, 3);
+        let mut f_merge = Filter::new(0, 0, 4, 2);
+        f_merge.set_col_colors(2, vec![ColorFilter::Fill(Some(orange))]);
+        let h_merge = f_merge.hidden_row_intervals_in_workbook(&wb_adv, 0);
+        assert_eq!((1..=4).filter(|r| !h_merge.contains(r)).collect::<Vec<_>>(), vec![1, 2, 4]);
     }
 }

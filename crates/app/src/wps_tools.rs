@@ -338,21 +338,25 @@ impl SheetApp {
         }
         let (r, c) = self.sel;
         let (cf, color_desc) = {
-            let sh = self.wb.sheet(self.sheet_idx);
-            let (ar, ac) = cell_anchor_in_sheet(sh, r, c);
-            let st = self.wb.styles.get(sh.style_of(ar, ac));
+            let (ar, ac) = cell_anchor_in_sheet(self.wb.sheet(self.sheet_idx), r, c);
+            let (eff_fill, eff_font) = sheetcore::sort_filter::effective_cell_colors_in_workbook(
+                &self.wb,
+                self.sheet_idx,
+                ar,
+                ac,
+            );
             if by_font {
-                let fc = st.color;
+                let fc = eff_font;
                 (
                     sheetcore::sort_filter::ColorFilter::Font(fc),
                     format!("字体色 #{:02X}{:02X}{:02X}", fc[0], fc[1], fc[2]),
                 )
             } else {
-                let desc = match st.fill {
+                let desc = match eff_fill {
                     Some([rr, gg, bb]) => format!("填充色 #{rr:02X}{gg:02X}{bb:02X}"),
                     None => "无填充".into(),
                 };
-                (sheetcore::sort_filter::ColorFilter::Fill(st.fill), desc)
+                (sheetcore::sort_filter::ColorFilter::Fill(eff_fill), desc)
             }
         };
         let label = if by_font { "按字体色筛选" } else { "按填充色筛选" };

@@ -1411,7 +1411,7 @@ impl SheetApp {
         let col = st.col;
         let range = st.source.3;
         let sh = self.wb.sheet(self.sheet_idx);
-        if !st.refresh_source(sh, self.doc_gen, &self.wb.styles, self.wb.date_system) {
+        if !st.refresh_source_in_workbook(&self.wb, self.sheet_idx, self.doc_gen) {
             return;
         }
         let Some(filter) = sh.filter_for_range(range) else { return };
@@ -1437,10 +1437,9 @@ impl SheetApp {
             }
         }
         if st.meta.is_none() && st.loading.is_none() && st.meta_loading.is_none() {
-            let meta = sheetcore::sort_filter::collect_column_dates_and_colors_for_filter(
-                sh,
-                &self.wb.styles,
-                self.wb.date_system,
+            let meta = sheetcore::sort_filter::collect_column_dates_and_colors_for_filter_in_workbook(
+                &self.wb,
+                self.sheet_idx,
                 filter,
                 col,
             );
@@ -1500,12 +1499,13 @@ impl SheetApp {
         let mut date_only_req: Option<(std::collections::HashSet<(i32, u32, u32)>, bool)> = None;
         let has_dates = st.meta.as_ref().is_some_and(|m| !m.dates.is_empty());
         let date_has_blanks = st.meta.as_ref().is_some_and(|m| m.has_blanks);
-        let has_colors = st.meta.as_ref().is_some_and(|m| {
-            m.fill_colors.len() > 1
-                || m.font_colors.len() > 1
-                || m.fill_colors.iter().any(|c| c.is_some())
-                || m.font_colors.iter().any(|&c| c != [0, 0, 0])
-        });
+        let has_colors = has_color_flt
+            || st.meta.as_ref().is_some_and(|m| {
+                m.fill_colors.len() > 1
+                    || m.font_colors.len() > 1
+                    || m.fill_colors.iter().any(|c| c.is_some())
+                    || m.font_colors.iter().any(|&c| c != [0, 0, 0])
+            });
 
         let menu_row = |ui: &mut egui::Ui, label: &str, enabled: bool, icon: Option<Icon>, arrow: Option<egui::Direction>, active: bool| {
             let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
@@ -1666,73 +1666,121 @@ impl SheetApp {
                                 };
                                 ui.horizontal_wrapped(|ui| {
                                     ui.add_space(10.0);
-                                    for (idx, &fill) in meta.fill_colors.iter().enumerate() {
-                                        let cf = sheetcore::sort_filter::ColorFilter::Fill(fill);
-                                        let active = cur_colors.contains(&cf);
-                                        let (sw, sw_resp) = ui.allocate_exact_size(
-                                            egui::vec2(22.0, 20.0),
-                                            egui::Sense::click(),
-                                        );
-                                        let bg = fill
-                                            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                                            .unwrap_or(pal.grid_bg);
-                                        let bg_rgb = [bg.r(), bg.g(), bg.b()];
-                                        ui.painter().rect_filled(sw, 3.0, bg);
-                                        if fill.is_none() {
-                                            ui.painter().line_segment(
-                                                [sw.left_bottom(), sw.right_top()],
-                                                Stroke::new(1.0_f32, pal.err_fg),
-                                            );
-                                        }
-                                        if active {
-                                            paint_check(ui.painter(), sw, bg_rgb);
-                                        }
-                                        ui.painter().rect_stroke(
-                                            sw,
-                                            3.0,
-                                            Stroke::new(
-                                                if active { 2.0_f32 } else { 1.0_f32 },
-                                                if active { pal.accent } else { pal.text_muted },
-                                            ),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        let cnt_suffix = meta
-                                            .fill_color_counts
-                                            .get(idx)
-                                            .copied()
-                                            .filter(|&c| c > 0)
-                                            .map(|c| {
-                                                if en {
-                                                    format!(" ({})", ui_kit::format_count(u64::from(c)))
-                                                } else {
-                                                    format!("（共 {} 个）", ui_kit::format_count(u64::from(c)))
-                                                }
+                                    let show_fills = meta.fill_colors.len() > 1
+                                        || meta.fill_colors.iter().any(|c| c.is_some())
+                                        || cur_colors.iter().any(|c| {
+                                            matches!(c, sheetcore::sort_filter::ColorFilter::Fill(_))
+                                        });
+                                    if show_fills {
+                                        let mut fill_items: Vec<(Option<[u8; 3]>, u32)> = meta
+                                            .fill_colors
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(idx, &fill)| {
+                                                (
+                                                    fill,
+                                                    meta.fill_color_counts
+                                                        .get(idx)
+                                                        .copied()
+                                                        .unwrap_or(0),
+                                                )
                                             })
-                                            .unwrap_or_default();
-                                        let tip = if en {
-                                            match (fill, active) {
-                                                (Some([r, g, b]), true) => format!("Remove fill color #{r:02X}{g:02X}{b:02X}{cnt_suffix} (multi-select)"),
-                                                (Some([r, g, b]), false) => format!("Filter by fill color #{r:02X}{g:02X}{b:02X}{cnt_suffix} (multi-select)"),
-                                                (None, true) => format!("Remove No Fill filter{cnt_suffix} (multi-select)"),
-                                                (None, false) => format!("Filter by No Fill{cnt_suffix} (multi-select)"),
+                                            .collect();
+                                        for cf in &cur_colors {
+                                            if let sheetcore::sort_filter::ColorFilter::Fill(fill) = *cf
+                                                && !fill_items.iter().any(|(f, _)| *f == fill)
+                                            {
+                                                fill_items.push((fill, 0));
                                             }
-                                        } else {
-                                            match (fill, active) {
-                                                (Some([r, g, b]), true) => format!("取消填充色 #{r:02X}{g:02X}{b:02X}{cnt_suffix}（支持多选）"),
-                                                (Some([r, g, b]), false) => format!("按填充色 #{r:02X}{g:02X}{b:02X} 筛选{cnt_suffix}（可叠加多选）"),
-                                                (None, true) => format!("取消无填充筛选{cnt_suffix}（支持多选）"),
-                                                (None, false) => format!("按无填充筛选{cnt_suffix}（可叠加多选）"),
+                                        }
+                                        for (fill, cnt) in fill_items {
+                                            let cf = sheetcore::sort_filter::ColorFilter::Fill(fill);
+                                            let active = cur_colors.contains(&cf);
+                                            let (sw, sw_resp) = ui.allocate_exact_size(
+                                                egui::vec2(22.0, 20.0),
+                                                egui::Sense::click(),
+                                            );
+                                            let bg = fill
+                                                .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                                                .unwrap_or(pal.grid_bg);
+                                            let bg_rgb = [bg.r(), bg.g(), bg.b()];
+                                            ui.painter().rect_filled(sw, 3.0, bg);
+                                            if fill.is_none() {
+                                                ui.painter().line_segment(
+                                                    [sw.left_bottom(), sw.right_top()],
+                                                    Stroke::new(1.0_f32, pal.err_fg),
+                                                );
                                             }
-                                        };
-                                        ui_kit::a11y_name(&sw_resp, &tip, true, Some(active));
-                                        if sw_resp.on_hover_text(tip).clicked() {
-                                            color_req = Some(toggle_color(cf));
+                                            if active {
+                                                paint_check(ui.painter(), sw, bg_rgb);
+                                            }
+                                            ui.painter().rect_stroke(
+                                                sw,
+                                                3.0,
+                                                Stroke::new(
+                                                    if active { 2.0_f32 } else { 1.0_f32 },
+                                                    if active { pal.accent } else { pal.text_muted },
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let cnt_suffix = (cnt > 0)
+                                                .then(|| {
+                                                    if en {
+                                                        format!(" ({})", ui_kit::format_count(u64::from(cnt)))
+                                                    } else {
+                                                        format!("（共 {} 个）", ui_kit::format_count(u64::from(cnt)))
+                                                    }
+                                                })
+                                                .unwrap_or_default();
+                                            let tip = if en {
+                                                match (fill, active) {
+                                                    (Some([r, g, b]), true) => format!("Remove fill color #{r:02X}{g:02X}{b:02X}{cnt_suffix} (multi-select)"),
+                                                    (Some([r, g, b]), false) => format!("Filter by fill color #{r:02X}{g:02X}{b:02X}{cnt_suffix} (multi-select)"),
+                                                    (None, true) => format!("Remove No Fill filter{cnt_suffix} (multi-select)"),
+                                                    (None, false) => format!("Filter by No Fill{cnt_suffix} (multi-select)"),
+                                                }
+                                            } else {
+                                                match (fill, active) {
+                                                    (Some([r, g, b]), true) => format!("取消填充色 #{r:02X}{g:02X}{b:02X}{cnt_suffix}（支持多选）"),
+                                                    (Some([r, g, b]), false) => format!("按填充色 #{r:02X}{g:02X}{b:02X} 筛选{cnt_suffix}（可叠加多选）"),
+                                                    (None, true) => format!("取消无填充筛选{cnt_suffix}（支持多选）"),
+                                                    (None, false) => format!("按无填充筛选{cnt_suffix}（可叠加多选）"),
+                                                }
+                                            };
+                                            ui_kit::a11y_name(&sw_resp, &tip, true, Some(active));
+                                            if sw_resp.on_hover_text(tip).clicked() {
+                                                color_req = Some(toggle_color(cf));
+                                            }
                                         }
                                     }
-                                    if meta.font_colors.len() > 1
+                                    let show_fonts = meta.font_colors.len() > 1
                                         || meta.font_colors.iter().any(|&c| c != [0, 0, 0])
-                                    {
-                                        for (idx, &fc) in meta.font_colors.iter().enumerate() {
+                                        || cur_colors.iter().any(|c| {
+                                            matches!(c, sheetcore::sort_filter::ColorFilter::Font(_))
+                                        });
+                                    if show_fonts {
+                                        let mut font_items: Vec<([u8; 3], u32)> = meta
+                                            .font_colors
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(idx, &fc)| {
+                                                (
+                                                    fc,
+                                                    meta.font_color_counts
+                                                        .get(idx)
+                                                        .copied()
+                                                        .unwrap_or(0),
+                                                )
+                                            })
+                                            .collect();
+                                        for cf in &cur_colors {
+                                            if let sheetcore::sort_filter::ColorFilter::Font(fc) = *cf
+                                                && !font_items.iter().any(|(c, _)| *c == fc)
+                                            {
+                                                font_items.push((fc, 0));
+                                            }
+                                        }
+                                        for (fc, cnt) in font_items {
                                             let cf = sheetcore::sort_filter::ColorFilter::Font(fc);
                                             let active = cur_colors.contains(&cf);
                                             let (sw, sw_resp) = ui.allocate_exact_size(
@@ -1788,16 +1836,12 @@ impl SheetApp {
                                                 ),
                                                 egui::StrokeKind::Inside,
                                             );
-                                            let cnt_suffix = meta
-                                                .font_color_counts
-                                                .get(idx)
-                                                .copied()
-                                                .filter(|&c| c > 0)
-                                                .map(|c| {
+                                            let cnt_suffix = (cnt > 0)
+                                                .then(|| {
                                                     if en {
-                                                        format!(" ({})", ui_kit::format_count(u64::from(c)))
+                                                        format!(" ({})", ui_kit::format_count(u64::from(cnt)))
                                                     } else {
-                                                        format!("（共 {} 个）", ui_kit::format_count(u64::from(c)))
+                                                        format!("（共 {} 个）", ui_kit::format_count(u64::from(cnt)))
                                                     }
                                                 })
                                                 .unwrap_or_default();

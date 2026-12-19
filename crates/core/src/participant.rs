@@ -765,7 +765,7 @@ impl CoordParticipant {
                             cols.into_iter().any(|col| f.has_col(col))
                         })
                     {
-                        let table_rows = sh.filtered_rows(&wb.styles, wb.date_system);
+                        let table_rows = wb.filtered_rows_for_sheet(sheet_idx);
                         if !table_rows.is_empty() && table_rows != sh.hidden_rows {
                             return Err(CellShiftConflict::CombinedFilters);
                         }

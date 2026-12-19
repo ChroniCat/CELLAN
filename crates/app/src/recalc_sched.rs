@@ -2067,7 +2067,7 @@ pub(crate) fn recalc_filter_hidden_on(host: &mut impl RecalcSchedHost, sheet_idx
             return;
         }
         let hidden = if sheet.tables.iter().any(|t| t.filter.is_some()) {
-            sheet.filtered_rows(&ctx.wb.styles, ctx.wb.date_system)
+            ctx.wb.filtered_rows_for_sheet(sheet_idx)
         } else {
             sheet
                 .filter
@@ -2090,7 +2090,7 @@ pub(crate) fn recalc_filter_hidden_on(host: &mut impl RecalcSchedHost, sheet_idx
                     if !needs_rich {
                         filter_choices::compute_filter_hidden_fast(sheet, f)
                     } else {
-                        f.hidden_row_intervals_with_styles(sheet, &ctx.wb.styles, ctx.wb.date_system)
+                        f.hidden_row_intervals_in_workbook(&ctx.wb, sheet_idx)
                     }
                 })
                 .unwrap_or_default()

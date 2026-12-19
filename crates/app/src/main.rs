@@ -18142,11 +18142,9 @@ impl headless_probes::HeadlessProbeHost for SheetApp {
         ops_open: bool,
         ops_anchor: egui::Pos2,
     ) {
-        let sh = self.wb.sheet(self.sheet_idx);
-        self.dialogs.data.filter_popup = FilterPopup::open_for_range(
-            sh,
-            &self.wb.styles,
-            self.wb.date_system,
+        self.dialogs.data.filter_popup = FilterPopup::open_for_range_in_workbook(
+            &self.wb,
+            self.sheet_idx,
             self.doc_gen,
             range,
             col,

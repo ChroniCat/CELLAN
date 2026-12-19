@@ -237,22 +237,46 @@ impl Filter {
 }
 
 impl crate::Workbook {
+    /// Compute all filter-hidden rows on `sheet` in full workbook context
+    /// (so conditional formatting color filters can evaluate cross-sheet formulas and defined names).
+    pub fn filtered_rows_for_sheet(&self, sheet: usize) -> HiddenIndices {
+        let Some(sh) = self.sheets.get(sheet) else {
+            return HiddenIndices::default();
+        };
+        let mut active = sh.filters().filter(|f| f.has_any_active());
+        let Some(first) = active.next() else {
+            return HiddenIndices::default();
+        };
+        let first = first.hidden_row_intervals_in_workbook(self, sheet);
+        let Some(second) = active.next() else {
+            return first;
+        };
+        let mut intervals = first.intervals().to_vec();
+        for f in std::iter::once(second).chain(active) {
+            intervals.extend_from_slice(
+                f.hidden_row_intervals_in_workbook(self, sheet).intervals(),
+            );
+        }
+        HiddenIndices::from_intervals(intervals)
+    }
+
     /// Refresh after moving cells and table columns, including dropping the last
     /// filtered column. A manual hide belongs to a separate set of rows.
     pub fn refresh_table_filter_rows(&mut self, sheet: usize) {
-        let Some(sh) = self.sheets.get_mut(sheet) else {
-            return;
-        };
-        if sh.tables.iter().any(|t| {
-            t.filter.is_some()
-                || sh
-                    .filter
-                    .as_ref()
-                    .is_some_and(|f| t.filter_range() == Some(f.range))
-        }) || (sh.tables_dirty && sh.filter_dirty && !sh.hidden_rows.is_empty())
-        {
-            let hidden = sh.filtered_rows(&self.styles, self.date_system);
-            if sh.hidden_rows != hidden {
+        let needs_refresh = self.sheets.get(sheet).is_some_and(|sh| {
+            sh.tables.iter().any(|t| {
+                t.filter.is_some()
+                    || sh
+                        .filter
+                        .as_ref()
+                        .is_some_and(|f| t.filter_range() == Some(f.range))
+            }) || (sh.tables_dirty && sh.filter_dirty && !sh.hidden_rows.is_empty())
+        });
+        if needs_refresh {
+            let hidden = self.filtered_rows_for_sheet(sheet);
+            if let Some(sh) = self.sheets.get_mut(sheet)
+                && sh.hidden_rows != hidden
+            {
                 sh.hidden_rows = hidden;
                 sh.filter_dirty = true;
             }
@@ -260,9 +284,31 @@ impl crate::Workbook {
     }
 
     pub fn has_in_place_advanced_filter(&self, sheet: usize) -> bool {
-        self.sheets
-            .get(sheet)
-            .is_some_and(|sh| sh.has_in_place_advanced_filter(&self.styles, self.date_system))
+        let Some(sh) = self.sheets.get(sheet) else {
+            return false;
+        };
+        if sh.ordinary_filter().is_some() || sh.hidden_rows.is_empty() {
+            return false;
+        }
+        let mut active_ranges: Vec<(u32, u32)> = Vec::new();
+        for f in sh.filters() {
+            if f.has_any_active() {
+                let data_start = f.range.0.saturating_add(1);
+                if data_start <= f.range.2 {
+                    active_ranges.push((data_start, f.range.2));
+                }
+            }
+        }
+        if active_ranges.is_empty() {
+            return true;
+        }
+        if sh.hidden_rows.intervals().iter().any(|&(lo, hi)| {
+            !active_ranges.iter().any(|&(a, b)| lo >= a && hi <= b)
+                && (lo..=hi).any(|r| !active_ranges.iter().any(|&(a, b)| r >= a && r <= b))
+        }) {
+            return true;
+        }
+        sh.hidden_rows != self.filtered_rows_for_sheet(sheet)
     }
 
     /// Host-side CAS precondition check for incoming Gen 6 `SheetMetaKind::SheetFilter`.
@@ -293,7 +339,7 @@ impl crate::Workbook {
             if sh.hidden_rows.intervals() != expected_hidden {
                 return false;
             }
-        } else if sh.has_in_place_advanced_filter(&self.styles, self.date_system) {
+        } else if self.has_in_place_advanced_filter(sheet) {
             // A non-explicit `SheetFilter` request did not observe the host's active
             // in-place Advanced Filter and must not silently wipe its hidden rows.
             return false;
@@ -307,7 +353,7 @@ impl crate::Workbook {
     pub fn capture_sheet_filter_correction(&self, sheet: usize) -> Option<SheetMetaKind> {
         let sh = self.sheets.get(sheet)?;
         let cur = sh.ordinary_filter();
-        let expected_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let expected_hidden = self.filtered_rows_for_sheet(sheet);
         let after_hidden = (sh.hidden_rows != expected_hidden).then_some(&sh.hidden_rows);
         Some(SheetMetaKind::sheet_filter_with_hidden(
             None,
@@ -320,11 +366,11 @@ impl crate::Workbook {
     /// Apply a local ordinary worksheet AutoFilter change and recompute `hidden_rows`.
     /// Returns `Some(visibility_changed)`, or `None` if sheet missing / overlaps a table.
     pub fn apply_ordinary_filter(&mut self, sheet: usize, after: Option<Filter>) -> Option<bool> {
-        let sh = self.sheets.get_mut(sheet)?;
-        if !sh.set_ordinary_filter(after) {
+        if !self.sheets.get_mut(sheet)?.set_ordinary_filter(after) {
             return None;
         }
-        let hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let hidden = self.filtered_rows_for_sheet(sheet);
+        let sh = self.sheets.get_mut(sheet)?;
         let vis_changed = sh.hidden_rows != hidden;
         if vis_changed {
             sh.hidden_rows = hidden;
@@ -341,15 +387,15 @@ impl crate::Workbook {
         after: Option<&OverlayFilter>,
         after_hidden: Option<&[(u32, u32)]>,
     ) -> Option<bool> {
-        let sh = self.sheets.get_mut(sheet)?;
         let target = after.map(OverlayFilter::to_filter);
-        if !sh.set_ordinary_filter(target) {
+        if !self.sheets.get_mut(sheet)?.set_ordinary_filter(target) {
             return None;
         }
         let new_hidden = match after_hidden {
             Some(ivs) => HiddenIndices::from_intervals(ivs.iter().copied()),
-            None => sh.filtered_rows(&self.styles, self.date_system),
+            None => self.filtered_rows_for_sheet(sheet),
         };
+        let sh = self.sheets.get_mut(sheet)?;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -366,12 +412,15 @@ impl crate::Workbook {
         range: Rect,
         after: Option<&OverlayFilter>,
     ) -> Option<bool> {
-        let sh = self.sheets.get_mut(sheet)?;
-        if !sh.set_table_filter(name, range, after.map(OverlayFilter::to_filter)) {
-            return None;
+        {
+            let sh = self.sheets.get_mut(sheet)?;
+            if !sh.set_table_filter(name, range, after.map(OverlayFilter::to_filter)) {
+                return None;
+            }
+            sh.bump_display_style_revision();
         }
-        sh.bump_display_style_revision();
-        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let new_hidden = self.filtered_rows_for_sheet(sheet);
+        let sh = self.sheets.get_mut(sheet)?;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -434,19 +483,22 @@ impl crate::Workbook {
         crit_rect: Option<Rect>,
         unique_only: bool,
     ) -> Result<(AdvFilterReport, bool), String> {
-        let sh = self
-            .sheets
-            .get_mut(sheet)
-            .ok_or_else(|| "工作表不存在".to_string())?;
-        let (rep, adv_hidden) = crate::sort_filter::compute_advanced_filter_hidden(
-            sh,
-            list_rect,
-            crit_rect,
-            unique_only,
-        )?;
-        sh.separate_table_filter();
-        sh.filter = None;
-        let table_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let (rep, adv_hidden) = {
+            let sh = self
+                .sheets
+                .get_mut(sheet)
+                .ok_or_else(|| "工作表不存在".to_string())?;
+            let res = crate::sort_filter::compute_advanced_filter_hidden(
+                sh,
+                list_rect,
+                crit_rect,
+                unique_only,
+            )?;
+            sh.separate_table_filter();
+            sh.filter = None;
+            res
+        };
+        let table_hidden = self.filtered_rows_for_sheet(sheet);
         let final_hidden = if table_hidden.is_empty() {
             adv_hidden
         } else if adv_hidden.is_empty() {
@@ -456,6 +508,10 @@ impl crate::Workbook {
             ivs.extend_from_slice(table_hidden.intervals());
             HiddenIndices::from_intervals(ivs)
         };
+        let sh = self
+            .sheets
+            .get_mut(sheet)
+            .ok_or_else(|| "工作表不存在".to_string())?;
         let vis_changed = sh.hidden_rows != final_hidden;
         sh.hidden_rows = final_hidden;
         sh.filter_dirty = true;
@@ -469,8 +525,8 @@ impl crate::Workbook {
         if !self.has_in_place_advanced_filter(sheet) {
             return None;
         }
+        let new_hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
-        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
         let vis_changed = sh.hidden_rows != new_hidden;
         sh.hidden_rows = new_hidden;
         sh.filter_dirty = true;
@@ -482,11 +538,11 @@ impl crate::Workbook {
     /// Returns `Some((hidden_row_count, visibility_changed))`, or `None` if no filter exists.
     /// Leaves `filter_dirty` untouched when visibility is unchanged (clean no-op).
     pub fn reapply_sheet_filters(&mut self, sheet: usize) -> Option<(usize, bool)> {
-        let sh = self.sheets.get_mut(sheet)?;
-        if sh.filters().next().is_none() {
+        if self.sheets.get(sheet)?.filters().next().is_none() {
             return None;
         }
-        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let new_hidden = self.filtered_rows_for_sheet(sheet);
+        let sh = self.sheets.get_mut(sheet)?;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -503,17 +559,21 @@ impl crate::Workbook {
         sheet: usize,
         range: Rect,
     ) -> Option<(Option<Filter>, HiddenIndices, bool)> {
+        let (before_filter, before_hidden) = {
+            let sh = self.sheets.get_mut(sheet)?;
+            if sh.overlaps_any_table(range) {
+                return None;
+            }
+            sh.separate_table_filter();
+            let before_filter = sh.ordinary_filter().cloned();
+            let before_hidden = sh.hidden_rows.clone();
+            if !sh.set_ordinary_filter(Some(Filter::new(range.0, range.1, range.2, range.3))) {
+                return None;
+            }
+            (before_filter, before_hidden)
+        };
+        let hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
-        if sh.overlaps_any_table(range) {
-            return None;
-        }
-        sh.separate_table_filter();
-        let before_filter = sh.ordinary_filter().cloned();
-        let before_hidden = sh.hidden_rows.clone();
-        if !sh.set_ordinary_filter(Some(Filter::new(range.0, range.1, range.2, range.3))) {
-            return None;
-        }
-        let hidden = sh.filtered_rows(&self.styles, self.date_system);
         let vis_changed = sh.hidden_rows != hidden;
         if vis_changed {
             sh.hidden_rows = hidden;
@@ -545,14 +605,18 @@ impl crate::Workbook {
         sheet: usize,
         range: Rect,
     ) -> Option<(Filter, HiddenIndices, bool)> {
+        let (before_filter, before_hidden) = {
+            let sh = self.sheets.get_mut(sheet)?;
+            let before_hidden = sh.hidden_rows.clone();
+            let filter = sh.filter_for_range_mut(range)?;
+            let before_filter = filter.clone();
+            filter.clear_all_criteria();
+            sh.filter_dirty = true;
+            sh.bump_display_style_revision();
+            (before_filter, before_hidden)
+        };
+        let new_hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
-        let before_hidden = sh.hidden_rows.clone();
-        let filter = sh.filter_for_range_mut(range)?;
-        let before_filter = filter.clone();
-        filter.clear_all_criteria();
-        sh.filter_dirty = true;
-        sh.bump_display_style_revision();
-        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -567,23 +631,27 @@ impl crate::Workbook {
         sheet: usize,
         range: Rect,
     ) -> Option<(Filter, HiddenIndices, bool)> {
-        let sh = self.sheets.get_mut(sheet)?;
-        let before_filter = sh.filter_for_range(range)?.clone();
-        let before_hidden = sh.hidden_rows.clone();
-        if let Some(name) = sh
-            .tables
-            .iter()
-            .find(|t| t.filter_range() == Some(range))
-            .map(|t| t.name.clone())
-        {
-            if !sh.set_table_filter(&name, range, None) {
+        let (before_filter, before_hidden) = {
+            let sh = self.sheets.get_mut(sheet)?;
+            let before_filter = sh.filter_for_range(range)?.clone();
+            let before_hidden = sh.hidden_rows.clone();
+            if let Some(name) = sh
+                .tables
+                .iter()
+                .find(|t| t.filter_range() == Some(range))
+                .map(|t| t.name.clone())
+            {
+                if !sh.set_table_filter(&name, range, None) {
+                    return None;
+                }
+                sh.bump_display_style_revision();
+            } else if !sh.set_ordinary_filter(None) {
                 return None;
             }
-            sh.bump_display_style_revision();
-        } else if !sh.set_ordinary_filter(None) {
-            return None;
-        }
-        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
+            (before_filter, before_hidden)
+        };
+        let new_hidden = self.filtered_rows_for_sheet(sheet);
+        let sh = self.sheets.get_mut(sheet)?;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -599,28 +667,32 @@ impl crate::Workbook {
         range: Rect,
         next: Option<Filter>,
     ) -> Option<(Option<Filter>, HiddenIndices, bool)> {
-        let sh = self.sheets.get_mut(sheet)?;
-        let before_hidden = sh.hidden_rows.clone();
-        let before_filter = if let Some(name) = sh
-            .tables
-            .iter()
-            .find(|t| t.filter_range() == Some(range))
-            .map(|t| t.name.clone())
-        {
-            let before = sh.filter_for_range(range).cloned();
-            if !sh.set_table_filter(&name, range, next) {
-                return None;
-            }
-            sh.bump_display_style_revision();
-            before
-        } else {
-            let before = sh.ordinary_filter().cloned();
-            if !sh.set_ordinary_filter(next) {
-                return None;
-            }
-            before
+        let (before_filter, before_hidden) = {
+            let sh = self.sheets.get_mut(sheet)?;
+            let before_hidden = sh.hidden_rows.clone();
+            let before_filter = if let Some(name) = sh
+                .tables
+                .iter()
+                .find(|t| t.filter_range() == Some(range))
+                .map(|t| t.name.clone())
+            {
+                let before = sh.filter_for_range(range).cloned();
+                if !sh.set_table_filter(&name, range, next) {
+                    return None;
+                }
+                sh.bump_display_style_revision();
+                before
+            } else {
+                let before = sh.ordinary_filter().cloned();
+                if !sh.set_ordinary_filter(next) {
+                    return None;
+                }
+                before
+            };
+            (before_filter, before_hidden)
         };
-        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
+        let new_hidden = self.filtered_rows_for_sheet(sheet);
+        let sh = self.sheets.get_mut(sheet)?;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -639,14 +711,18 @@ impl crate::Workbook {
     where
         F: FnOnce(&mut Filter),
     {
+        let (before_filter, before_hidden) = {
+            let sh = self.sheets.get_mut(sheet)?;
+            let before_hidden = sh.hidden_rows.clone();
+            let filter = sh.filter_for_range_mut(range)?;
+            let before_filter = filter.clone();
+            edit(filter);
+            sh.filter_dirty = true;
+            sh.bump_display_style_revision();
+            (before_filter, before_hidden)
+        };
+        let new_hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
-        let before_hidden = sh.hidden_rows.clone();
-        let filter = sh.filter_for_range_mut(range)?;
-        let before_filter = filter.clone();
-        edit(filter);
-        sh.filter_dirty = true;
-        sh.bump_display_style_revision();
-        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;
@@ -668,36 +744,40 @@ impl crate::Workbook {
     where
         F: FnOnce(&mut Filter),
     {
-        let sh = self.sheets.get_mut(sheet)?;
-        if table_name.is_none() {
-            if sh.overlaps_any_table(range) {
-                return None;
-            }
-            sh.separate_table_filter();
-        }
-        let before_filter = if table_name.is_some() {
-            sh.filter_for_range(range).cloned()
-        } else {
-            sh.ordinary_filter().cloned()
-        };
-        let before_hidden = sh.hidden_rows.clone();
-        let needs_new = before_filter.as_ref().is_none_or(|f| f.range != range);
-        if needs_new {
-            let f = Filter::new(range.0, range.1, range.2, range.3);
-            if let Some(name) = table_name {
-                if !sh.set_table_filter(name, range, Some(f)) {
+        let (before_filter, before_hidden) = {
+            let sh = self.sheets.get_mut(sheet)?;
+            if table_name.is_none() {
+                if sh.overlaps_any_table(range) {
                     return None;
                 }
-            } else if !sh.set_ordinary_filter(Some(f)) {
-                return None;
+                sh.separate_table_filter();
             }
-        }
-        let filter = sh.filter_for_range_mut(range)?;
-        filter.clear_col_all(col);
-        apply(filter);
-        sh.filter_dirty = true;
-        sh.bump_display_style_revision();
-        let new_hidden = sh.filtered_rows(&self.styles, self.date_system);
+            let before_filter = if table_name.is_some() {
+                sh.filter_for_range(range).cloned()
+            } else {
+                sh.ordinary_filter().cloned()
+            };
+            let before_hidden = sh.hidden_rows.clone();
+            let needs_new = before_filter.as_ref().is_none_or(|f| f.range != range);
+            if needs_new {
+                let f = Filter::new(range.0, range.1, range.2, range.3);
+                if let Some(name) = table_name {
+                    if !sh.set_table_filter(name, range, Some(f)) {
+                        return None;
+                    }
+                } else if !sh.set_ordinary_filter(Some(f)) {
+                    return None;
+                }
+            }
+            let filter = sh.filter_for_range_mut(range)?;
+            filter.clear_col_all(col);
+            apply(filter);
+            sh.filter_dirty = true;
+            sh.bump_display_style_revision();
+            (before_filter, before_hidden)
+        };
+        let new_hidden = self.filtered_rows_for_sheet(sheet);
+        let sh = self.sheets.get_mut(sheet)?;
         let vis_changed = sh.hidden_rows != new_hidden;
         if vis_changed {
             sh.hidden_rows = new_hidden;

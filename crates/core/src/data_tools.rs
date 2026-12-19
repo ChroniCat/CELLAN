@@ -2555,7 +2555,9 @@ impl SortFormatting<'_> {
     ) -> crate::cf::Overlay {
         row_rules.overlay_at_with_eval(&self.stats, sheet, c, |f, dr, dc| {
             self.formulas.shifted(f, dr, dc).ok().map(|node| {
-                crate::formula::from_fvalue(&self.calc.eval_node(&node, self.sheet_index))
+                crate::formula::from_fvalue(
+                    &self.calc.eval_node_at(&node, self.sheet_index, (row_rules.row, c)),
+                )
             })
         })
     }

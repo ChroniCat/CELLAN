@@ -301,16 +301,27 @@ impl MoveReferences {
         self.apply_charts(wb, redo);
         if let Some((id, before, after, filter)) = &self.table {
             let wanted = if redo { after } else { before };
-            if let Some(sh) = wb.sheets.iter_mut().find(|s| s.identity == *id)
-                && let Some(t) = sh.tables.iter_mut().find(|t| t.name == wanted.name) {
-                t.clone_from(wanted);
-                sh.tables_dirty = true;
-                if *filter && let Some(f) = &mut sh.filter { f.range = wanted.range; }
-                if *filter || wanted.filter.is_some() {
-                    sh.filter_dirty = true;
-                    sh.hidden_rows = sh.filtered_rows(&wb.styles, wb.date_system);
+            if let Some(si) = wb.sheets.iter().position(|s| s.identity == *id) {
+                let needs_filter_rebuild = {
+                    let sh = &mut wb.sheets[si];
+                    if let Some(t) = sh.tables.iter_mut().find(|t| t.name == wanted.name) {
+                        t.clone_from(wanted);
+                        sh.tables_dirty = true;
+                        if *filter && let Some(f) = &mut sh.filter { f.range = wanted.range; }
+                        let rebuild = *filter || wanted.filter.is_some();
+                        if rebuild {
+                            sh.filter_dirty = true;
+                        }
+                        sh.bump_display_style_revision();
+                        rebuild
+                    } else {
+                        false
+                    }
+                };
+                if needs_filter_rebuild {
+                    let hidden = wb.filtered_rows_for_sheet(si);
+                    wb.sheets[si].hidden_rows = hidden;
                 }
-                sh.bump_display_style_revision();
             }
         }
         self.names_changed() || self.table.is_some()
