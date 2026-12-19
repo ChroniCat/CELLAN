@@ -8,7 +8,7 @@
 //! 用 TCP 回环而不是命名互斥量：进程退出端口自动释放，
 //! 也不会在异常退出后留下"幽灵实例"。
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -126,50 +126,155 @@ fn accept_forward(state: &Mutex<InstanceState>, path: &Path) -> (bool, Option<ef
     (files.iter().any(|p| probe.matches(p)), wake)
 }
 
+/// 主实例转交服务端的资源上限。只有本机进程能连上回环端口，但仍不能让挂起、
+/// 半开或超长请求的连接无限占用线程与内存。
+#[derive(Clone, Copy)]
+struct ServerLimits {
+    /// 每次读/写的超时。合法客户端连上后立即发送一行路径，并以 3 s 读超时等待答复。
+    io_timeout: Duration,
+    /// 单行请求的字节上限。Windows 长路径最多 32,767 个 UTF-16 单元，UTF-8 最坏约 96 KiB。
+    max_line_bytes: u64,
+    /// 同时处理的连接上限。满额时 accept 线程等待空位，新连接留在内核 backlog 中排队，不会被丢弃。
+    max_concurrent: usize,
+}
+
+const SERVER_LIMITS: ServerLimits = ServerLimits {
+    io_timeout: Duration::from_secs(2),
+    max_line_bytes: 128 * 1024,
+    max_concurrent: 8,
+};
+
+#[derive(Default)]
+struct SlotCounts {
+    active: usize,
+    #[cfg(test)]
+    peak: usize,
+}
+
+/// 转交连接的计数信号量：`acquire` 在满额时阻塞，`HandoffSlot` 析构时释放一个名额。
+struct HandoffSlots {
+    counts: Mutex<SlotCounts>,
+    freed: std::sync::Condvar,
+    limit: usize,
+}
+
+struct HandoffSlot(Arc<HandoffSlots>);
+
+impl HandoffSlots {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            counts: Mutex::new(SlotCounts::default()),
+            freed: std::sync::Condvar::new(),
+            limit: limit.max(1),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>) -> HandoffSlot {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        while counts.active >= self.limit {
+            counts = self.freed.wait(counts).unwrap_or_else(|e| e.into_inner());
+        }
+        counts.active += 1;
+        #[cfg(test)]
+        {
+            counts.peak = counts.peak.max(counts.active);
+        }
+        HandoffSlot(Arc::clone(self))
+    }
+}
+
+impl Drop for HandoffSlot {
+    fn drop(&mut self) {
+        let mut counts = self.0.counts.lock().unwrap_or_else(|e| e.into_inner());
+        counts.active = counts.active.saturating_sub(1);
+        drop(counts);
+        self.0.freed.notify_one();
+    }
+}
+
 fn spawn_listener(listener: TcpListener, state: Arc<Mutex<InstanceState>>) -> Role {
+    spawn_listener_with(listener, state, SERVER_LIMITS, HandoffSlots::new(SERVER_LIMITS.max_concurrent))
+}
+
+fn spawn_listener_with(
+    listener: TcpListener,
+    state: Arc<Mutex<InstanceState>>,
+    limits: ServerLimits,
+    slots: Arc<HandoffSlots>,
+) -> Role {
     let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
+    let spawned = std::thread::Builder::new()
+        .name("cellan-instance-accept".into())
+        .spawn(move || loop {
+            // 先占名额再 accept：满额时新连接留在 backlog 中等待，而不是被关闭。
+            let slot = slots.acquire();
+            let Ok((stream, _)) = listener.accept() else {
+                continue;
+            };
             let tx = tx.clone();
             let state = state.clone();
-            std::thread::spawn(move || {
-                let mut writer = match stream.try_clone() {
-                    Ok(w) => w,
-                    Err(_) => return,
-                };
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => return,
-                        Ok(_) => {}
-                    }
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let path = PathBuf::from(trimmed);
-                    // 直接在后台线程比对并判定：界面最小化/被遮挡时不重绘，
-                    // 不能等 UI 线程回复再决定，否则发送方会超时
-                    let (accept, wake) = accept_forward(&state, &path);
-                    // The GUI receiver may have been dropped while an old
-                    // clipboard owner finishes in the background.
-                    let accept = accept && tx.send(path).is_ok();
-                    if writeln!(writer, "{}", if accept { "yes" } else { "no" }).is_err() {
-                        return;
-                    }
-                    let _ = writer.flush();
-                    if accept {
-                        if let Some(ctx) = wake {
-                            ctx.request_repaint();
-                        }
-                    }
-                }
-            });
+            // 线程创建失败时闭包随之析构：连接被关闭、名额被释放。
+            let _ = std::thread::Builder::new()
+                .name("cellan-instance-handoff".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    serve_handoff(stream, &tx, &state, limits);
+                });
+        });
+    match spawned {
+        Ok(_) => Role::Primary(rx),
+        // 无法启动监听线程时不能自称主实例，否则后来的实例连不上也绑不了端口。
+        Err(_) => Role::Standalone,
+    }
+}
+
+fn serve_handoff(
+    stream: TcpStream,
+    tx: &std::sync::mpsc::Sender<PathBuf>,
+    state: &Mutex<InstanceState>,
+    limits: ServerLimits,
+) {
+    if stream.set_read_timeout(Some(limits.io_timeout)).is_err() {
+        return;
+    }
+    let mut writer = match stream.try_clone() {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    if writer.set_write_timeout(Some(limits.io_timeout)).is_err() {
+        return;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match (&mut reader).take(limits.max_line_bytes + 1).read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            // 超长请求不可能是合法路径：直接断开，不缓存剩余字节。
+            Ok(n) if n as u64 > limits.max_line_bytes => return,
+            Ok(_) => {}
         }
-    });
-    Role::Primary(rx)
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        // 直接在后台线程比对并判定：界面最小化/被遮挡时不重绘，
+        // 不能等 UI 线程回复再决定，否则发送方会超时
+        let (accept, wake) = accept_forward(state, &path);
+        // The GUI receiver may have been dropped while an old
+        // clipboard owner finishes in the background.
+        let accept = accept && tx.send(path).is_ok();
+        if writeln!(writer, "{}", if accept { "yes" } else { "no" }).is_err() {
+            return;
+        }
+        let _ = writer.flush();
+        if accept {
+            if let Some(ctx) = wake {
+                ctx.request_repaint();
+            }
+        }
+    }
 }
 
 /// 试着自己当主实例；如果已有实例在跑，尝试把文件并入该窗口的多标签或切换到对应标签页
@@ -421,6 +526,82 @@ mod tests {
             .map(|_| rx.recv_timeout(Duration::from_secs(2)).expect("forwarded batch path"))
             .collect();
         assert_eq!(received, batch);
+    }
+
+    fn test_limits(max_concurrent: usize) -> ServerLimits {
+        ServerLimits {
+            io_timeout: Duration::from_millis(300),
+            max_line_bytes: 1024,
+            max_concurrent,
+        }
+    }
+
+    fn spawn_test_primary(limits: ServerLimits) -> (u16, Receiver<PathBuf>, Arc<HandoffSlots>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        let slots = HandoffSlots::new(limits.max_concurrent);
+        let state = Arc::new(Mutex::new(InstanceState { accept_new_tab: true, ..Default::default() }));
+        let Role::Primary(rx) = spawn_listener_with(listener, state, limits, Arc::clone(&slots)) else {
+            panic!("expected the primary instance");
+        };
+        (port, rx, slots)
+    }
+
+    fn is_timeout(err: &std::io::Error) -> bool {
+        matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+    }
+
+    #[test]
+    fn handoff_server_closes_idle_connection_after_io_timeout() {
+        let (port, rx, _) = spawn_test_primary(test_limits(4));
+        let mut idle = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        idle.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut buf = [0u8; 8];
+        match idle.read(&mut buf) {
+            Ok(n) => assert_eq!(n, 0, "服务端不应对空闲连接写出任何答复"),
+            Err(err) => assert!(!is_timeout(&err), "服务端必须按读超时主动断开空闲连接: {err}"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn handoff_server_rejects_oversized_request_line_without_forwarding() {
+        let (port, rx, _) = spawn_test_primary(test_limits(4));
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let _ = writeln!(s, "{}", "a".repeat(4096));
+        let mut answer = String::new();
+        if let Err(err) = BufReader::new(s).read_line(&mut answer) {
+            assert!(!is_timeout(&err), "超长请求必须被立即断开: {err}");
+        }
+        assert!(answer.is_empty(), "超长请求不得得到答复: {answer:?}");
+        assert!(rx.try_recv().is_err(), "超长请求不得转交给界面");
+
+        // 断开超长连接后，同一服务端仍能正常处理合法转交。
+        let ok = PathBuf::from(r"C:\work\after_oversized.xlsx");
+        assert!(matches!(
+            claim_with_port(port, Some(ok.clone()), Default::default()),
+            Role::FocusedExisting
+        ));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), ok);
+    }
+
+    #[test]
+    fn handoff_server_caps_concurrency_and_queues_instead_of_dropping() {
+        let limit = 2;
+        let (port, rx, slots) = spawn_test_primary(test_limits(limit));
+        let _idle: Vec<TcpStream> = (0..5)
+            .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        // 空闲连接占满名额时，合法请求留在 backlog 排队，等名额按超时释放后得到处理。
+        let forwarded = PathBuf::from(r"C:\work\queued.xlsx");
+        assert!(matches!(
+            claim_with_port(port, Some(forwarded.clone()), Default::default()),
+            Role::FocusedExisting
+        ));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), forwarded);
+        let peak = slots.counts.lock().unwrap().peak;
+        assert_eq!(peak, limit, "同时处理的连接数必须封顶于上限");
     }
 
     #[test]
