@@ -838,11 +838,26 @@ fn load_document_contents(
             // Fast Native Path (clean plain .xls) or fallback when Office is disabled/unavailable.
             let mut raw_arc = pf.raw_bytes.take().map(std::sync::Arc::new);
             let is_xls_ext = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xls"));
-            let mut bg_retain = if is_xls_ext && !pf.native_validation_properties && !office_enabled {
-                raw_arc.as_ref().map(|ab| {
+            // A workbook that will most likely keep `biff8_source` never uses this copy. If the
+            // native check later rejects it, the fallback below retains synchronously and still
+            // verifies the digest against `pf.digest`.
+            let likely_biff8_source = pf.inspect_raw.is_err()
+                || pf.has_vba
+                || (is_biff8_xls && (pf.has_wps_ext || pf.has_extra_streams || pf.needs_office));
+            let mut bg_retain = if is_xls_ext && !pf.native_validation_properties && !office_enabled
+                && !likely_biff8_source
+            {
+                raw_arc.as_ref().and_then(|ab| {
                     let ab_bg = std::sync::Arc::clone(ab);
                     let p_bg = path.to_path_buf();
-                    std::thread::spawn(move || retain_package(&p_bg, ab_bg.as_slice()))
+                    std::thread::Builder::new()
+                        .name("cellan-retain-xls".into())
+                        .spawn(move || retain_package(&p_bg, ab_bg.as_slice()))
+                        .ok()
+                })
+                .inspect(|_| {
+                    #[cfg(test)]
+                    XLS_BG_RETAIN_STARTS.with(|c| c.set(c.get() + 1));
                 })
             } else {
                 None
@@ -1063,6 +1078,13 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
     load_rust_inner(path, ctrl, None)
 }
 
+/// Read-only model load for verification/reopen checks whose workbook is compared and dropped.
+/// Skips the open-time retained copy + SHA-256 of the package: the result never becomes an
+/// editable document, so it needs no compare-and-replace digest or Save As template.
+fn load_rust_unretained(path: &Path) -> Result<(Workbook, LoadDiag)> {
+    load_rust_inner_opts(path, None, None, false)
+}
+
 fn load_rust_inner<'a>(
     path: &Path,
     ctrl: Option<std::sync::Arc<LoadControl>>,
@@ -1071,6 +1093,19 @@ fn load_rust_inner<'a>(
         zip::ZipArchive<std::io::Cursor<&'a [u8]>>,
         Option<[u8; 32]>,
     )>,
+) -> Result<(Workbook, LoadDiag)> {
+    load_rust_inner_opts(path, ctrl, preopened, true)
+}
+
+fn load_rust_inner_opts<'a>(
+    path: &Path,
+    ctrl: Option<std::sync::Arc<LoadControl>>,
+    preopened: Option<(
+        &'a std::sync::Arc<sheets::ArchiveBytes<'static>>,
+        zip::ZipArchive<std::io::Cursor<&'a [u8]>>,
+        Option<[u8; 32]>,
+    )>,
+    retain: bool,
 ) -> Result<(Workbook, LoadDiag)> {
     set_load_kind(LOAD_KIND_UNKNOWN);
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
@@ -1146,7 +1181,8 @@ fn load_rust_inner<'a>(
     // Async retain directly from the shared read-only `ArchiveBytes` (zero Vec copy, zero
     // sync `join()` blocking before returning `Workbook`). On early error return, dropping
     // `pending_retain` cancels the background retain and unmaps the source immediately.
-    let pending_retain = if let Some(ab) = archive_bytes_ref
+    let pending_retain = if retain
+        && let Some(ab) = archive_bytes_ref
         && shared_zip
             .as_ref()
             .is_some_and(|zip| zip.index_for_name("xl/workbook.xml").is_some())
@@ -5952,10 +5988,18 @@ pub fn save(path: &Path, wb: &Workbook) -> Result<()> {
 /// Retain a shared read-only `ArchiveBytes` (e.g. Windows mmap) to `%TEMP%` and compute its
 /// SHA-256 digest asynchronously off the open path. Releases the mmap handle immediately when
 /// done or cancelled.
+#[cfg(test)]
+thread_local! {
+    static OPEN_RETAIN_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static XLS_BG_RETAIN_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn retain_package_async_open(
     path: &Path,
     source: std::sync::Arc<sheets::ArchiveBytes<'static>>,
 ) -> Result<crate::model::PackageSource> {
+    #[cfg(test)]
+    OPEN_RETAIN_STARTS.with(|c| c.set(c.get() + 1));
     let scratch = private_workbook_dir()?;
     let file = scratch
         .path()
@@ -13463,6 +13507,60 @@ mod tests {
             save_atomic(&path, &stale).is_err(),
             "async-retained workbook must reject overwriting externally replaced file"
         );
+    }
+
+    #[test]
+    fn xls_open_with_native_source_skips_speculative_retain_and_plain_xls_still_retains() {
+        assert!(!crate::office_compat::enabled());
+        let dir = tempfile::tempdir().unwrap();
+        let feat = dir.path().join("features-retain.xls");
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qa01/formats/features.xls"),
+            &feat,
+        )
+        .unwrap();
+        XLS_BG_RETAIN_STARTS.with(|c| c.set(0));
+        let (wb, _) = load_diag(&feat).unwrap();
+        assert!(wb.biff8_source.is_some());
+        assert_eq!(XLS_BG_RETAIN_STARTS.with(|c| c.get()), 0, "BIFF8 source workbook must not copy the package");
+        assert!(wb.package_revision.snapshot(None).is_none());
+
+        // A plain .xls without a native source still gets a verified retained baseline.
+        let plain = dir.path().join("plain-retain.xls");
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].set(0, 0, Cell { value: Value::Number(3.0), formula: None });
+        save_atomic(&plain, &seed).unwrap();
+        let (wb, _) = load_diag(&plain).unwrap();
+        if wb.biff8_source.is_none() && wb.office_source.is_none() {
+            let source = wb.package_revision.snapshot(Some(&plain)).expect("plain xls retains its baseline");
+            let digest: [u8; 32] = {
+                use sha2::{Digest, Sha256};
+                Sha256::digest(std::fs::read(&plain).unwrap()).into()
+            };
+            assert_eq!(source.wait_digest(), Some(digest));
+        }
+    }
+
+    #[test]
+    fn verification_reload_skips_open_retain_but_document_load_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("verify-no-retain.xlsx");
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+        seed.sheets[0].set(1, 0, Cell { value: Value::Text("keep".into()), formula: None });
+        save_atomic(&path, &seed).unwrap();
+
+        OPEN_RETAIN_STARTS.with(|c| c.set(0));
+        let (checked, diag) = load_rust_unretained(&path).unwrap();
+        assert!(!diag.has_fatal());
+        assert_eq!(OPEN_RETAIN_STARTS.with(|c| c.get()), 0, "read-only reload must not copy+hash the package");
+        assert!(checked.package_revision.snapshot(None).is_none());
+        assert_eq!(checked.sheets[0].value(0, 0), Value::Number(7.0));
+        assert_eq!(checked.sheets[0].value(1, 0), Value::Text("keep".into()));
+
+        let (doc, _) = load_rust(&path, None).unwrap();
+        assert_eq!(OPEN_RETAIN_STARTS.with(|c| c.get()), 1, "document load keeps the open-time snapshot");
+        assert!(doc.package_revision.snapshot(Some(&path)).unwrap().wait_digest().is_some());
     }
 
     #[test]
