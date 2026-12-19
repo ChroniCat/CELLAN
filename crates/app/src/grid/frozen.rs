@@ -272,6 +272,7 @@ impl SheetApp {
                         net_site,
                         locks: &self.doc.collab.locks,
                         has_notes,
+                        has_spanned_links: self.has_spanned_hyperlinks(),
                         cf_map: &cf_map,
                         grid_pal,
                         painter: &painter,

@@ -24,6 +24,48 @@ impl Hyperlink {
     pub fn rect(&self, (row, col): (u32, u32)) -> (u32, u32, u32, u32) {
         (row, col, row.saturating_add(self.span.0), col.saturating_add(self.span.1))
     }
+
+    #[inline]
+    pub fn covers(&self, anchor: (u32, u32), cell: (u32, u32)) -> bool {
+        let (r1, c1, r2, c2) = self.rect(anchor);
+        cell.0 >= r1 && cell.0 <= r2 && cell.1 >= c1 && cell.1 <= c2
+    }
+}
+
+/// Fast-path lookup for a hyperlink at `(r, c)`, checking direct anchor first and
+/// falling back to multi-cell spanned hyperlinks when `may_have_span` is true.
+pub fn lookup_with_hint<'a>(
+    map: &'a crate::model::CellMetadata<(u32, u32), Hyperlink>,
+    r: u32,
+    c: u32,
+    may_have_span: bool,
+) -> Option<((u32, u32), &'a Hyperlink)> {
+    if map.is_empty() {
+        return None;
+    }
+    if let Some(link) = map.get(&(r, c)) {
+        return Some(((r, c), link));
+    }
+    if !may_have_span {
+        return None;
+    }
+    map.iter()
+        .find(|(pos, link)| link.span != (0, 0) && link.covers(**pos, (r, c)))
+        .map(|(&pos, link)| (pos, link))
+}
+
+/// Full lookup for a hyperlink covering `(r, c)` (direct anchor or multi-cell span).
+pub fn lookup<'a>(
+    map: &'a crate::model::CellMetadata<(u32, u32), Hyperlink>,
+    r: u32,
+    c: u32,
+) -> Option<((u32, u32), &'a Hyperlink)> {
+    lookup_with_hint(map, r, c, true)
+}
+
+#[inline]
+pub fn has_spanned(map: &crate::model::CellMetadata<(u32, u32), Hyperlink>) -> bool {
+    !map.is_empty() && map.values().any(|link| link.span != (0, 0))
 }
 
 pub type LinkChange = (usize, (u32, u32), Option<Hyperlink>, Option<Hyperlink>);
@@ -376,10 +418,14 @@ fn parse_a1(s: &str) -> Option<(u32, u32)> {
 
 fn parse_rels_xml(xml: &str) -> HashMap<String, (String, bool)> {
     let mut map = HashMap::new();
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     if let Ok(doc) = roxmltree::Document::parse(xml) {
         for tag in doc.root_element().children().filter(|tag| tag.tag_name().name() == "Relationship") {
             if let (Some(id), Some(target)) = (tag.attribute("Id"), tag.attribute("Target")) {
-                map.insert(id.to_owned(), (target.to_owned(), tag.attribute("TargetMode") == Some("External")));
+                let external = tag
+                    .attribute("TargetMode")
+                    .is_some_and(|m| m.eq_ignore_ascii_case("External"));
+                map.insert(id.to_owned(), (target.to_owned(), external));
             }
         }
     }
@@ -402,10 +448,19 @@ pub(crate) fn read_rels_from_zip<R: std::io::Read + std::io::Seek>(
     sheet_part: &str,
 ) -> HashMap<String, (String, bool)> {
     let rels = rels_part(sheet_part);
-    if zip.index_for_name(&rels).is_none() {
-        return HashMap::new();
-    }
-    let Ok(xml) = crate::xlsx::read_zip_text(zip, &rels) else {
+    let actual = if zip.index_for_name(&rels).is_some() {
+        rels
+    } else {
+        let Some(found) = zip
+            .file_names()
+            .find(|name| name.replace('\\', "/").eq_ignore_ascii_case(&rels))
+            .map(str::to_owned)
+        else {
+            return HashMap::new();
+        };
+        found
+    };
+    let Ok(xml) = crate::xlsx::read_zip_text(zip, &actual) else {
         return HashMap::new();
     };
     parse_rels_xml(&xml)
@@ -418,7 +473,7 @@ pub fn rels_part(sheet_part: &str) -> String {
     }
 }
 
-fn resolve_links(raw: Vec<RawLink>, rels: HashMap<String, (String, bool)>) -> HashMap<(u32, u32), Hyperlink> {
+pub(crate) fn resolve_links(raw: Vec<RawLink>, rels: HashMap<String, (String, bool)>) -> HashMap<(u32, u32), Hyperlink> {
     raw.into_iter().filter_map(|link| {
         let (target, external) = link.rid.as_ref().and_then(|id| rels.get(id))
             .cloned().unwrap_or_default();
@@ -751,5 +806,23 @@ mod tests {
         assert!(!replaced.contains("rId1") && replaced.contains("rId2") && replaced.contains("<sheetData>"));
         let cleared = splice_links(sheet_with, None);
         assert!(!cleared.contains("<hyperlinks") && cleared.contains("<pageMargins/>"));
+    }
+
+    #[test]
+    fn lookup_handles_spanned_hyperlinks_and_case_insensitive_external_rels() {
+        let xml = r#"<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData/><hyperlinks><hyperlink ref="B2:B5" r:id="rId1" location="/sheets/1"/></hyperlinks></worksheet>"#;
+        let rels_xml = "\u{feff}<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://pcnfjf3zymdu.feishu.cn/wiki/abc\" TargetMode=\"external\"/></Relationships>";
+        let raw = parse_sheet(xml);
+        let rels = parse_rels_xml(rels_xml);
+        let map: crate::model::CellMetadata<(u32, u32), Hyperlink> = resolve_links(raw, rels).into();
+        assert!(has_spanned(&map));
+        assert!(lookup(&map, 0, 1).is_none());
+        let (anchor, link) = lookup(&map, 3, 1).expect("B4 inside B2:B5 span must resolve");
+        assert_eq!(anchor, (1, 1));
+        assert!(link.external);
+        assert_eq!(link.target, "https://pcnfjf3zymdu.feishu.cn/wiki/abc");
+        assert_eq!(link.location, "/sheets/1");
+        assert!(lookup_with_hint(&map, 3, 1, false).is_none());
+        assert!(lookup_with_hint(&map, 1, 1, false).is_some());
     }
 }
