@@ -2623,6 +2623,7 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
             .retain(|&(doc, _), src| doc != closing_uid && *src != closing_uid);
         a.xlinks_trusted_docs.remove(&closing_uid);
     }
+    crate::collaboration::discard_pending_join_probe(closing_uid);
     let (is_active, only_one) = {
         let (c, _) = host.io_ref();
         (idx == c.workspace.active_tab, c.workspace.tabs.len() == 1)

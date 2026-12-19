@@ -3121,6 +3121,90 @@ fn pending_join_probes() -> &'static std::sync::Mutex<std::collections::HashMap<
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// 关闭标签页时丢弃该文档仍在等待的入会探测：探测线程随后发送的结果因接收端已释放而作废，
+/// 条目中的邀请口令先覆写再释放，避免关标签后残留在进程级表里。返回是否确有条目被移除。
+pub(crate) fn discard_pending_join_probe(doc_uid: u64) -> bool {
+    let removed = pending_join_probes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&doc_uid);
+    let Some(probe) = removed else {
+        return false;
+    };
+    if let Some(secret) = probe.invite_secret {
+        let mut bytes = secret.into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+    }
+    true
+}
+
+#[cfg(test)]
+mod pending_join_probe_lifecycle_tests {
+    use super::*;
+    use crate::test_env::TestEnv;
+
+    fn has_probe(doc_uid: u64) -> bool {
+        pending_join_probes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&doc_uid)
+    }
+
+    #[test]
+    fn closing_tab_discards_pending_join_probe_entry() {
+        let env = TestEnv::new("join-probe-close-tab");
+        let ctx = egui::Context::default();
+        for close_parked in [false, true] {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.workspace.show_start = false;
+            app.workspace.has_open_workbook = true;
+            app.wb.path = Some(env.path(&format!("probe-{close_parked}.xlsx")));
+            app.doc.collab.host_start_wake_ctx = Some(ctx.clone());
+            app.dialogs.collab_chart_app.join_addr = "127.0.0.1:9".into();
+            let uid = app.doc_uid;
+            app.join_shared_in_place();
+            assert!(has_probe(uid), "文件型工作簿入会应先登记后台探测");
+
+            let idx = if close_parked {
+                app.open_in_new_tab(PathBuf::new());
+                assert_ne!(app.doc_uid, uid);
+                0
+            } else {
+                app.workspace.active_tab
+            };
+            app.force_close_tab(idx);
+            assert!(!has_probe(uid), "关闭标签后不得残留入会探测条目（close_parked={close_parked}）");
+        }
+    }
+
+    #[test]
+    fn discard_pending_join_probe_removes_only_target_entry() {
+        let (_tx_a, rx_a) = std::sync::mpsc::channel();
+        let (_tx_b, rx_b) = std::sync::mpsc::channel();
+        let (a, b) = (crate::next_doc_uid(), crate::next_doc_uid());
+        for (uid, rx) in [(a, rx_a), (b, rx_b)] {
+            pending_join_probes().lock().unwrap_or_else(|e| e.into_inner()).insert(
+                uid,
+                PendingJoinProbe {
+                    addr: "127.0.0.1:9".into(),
+                    invite_secret: Some("secret".into()),
+                    is_invite_link: false,
+                    protect_unrelated_workbook: false,
+                    force_new_tab: false,
+                    expected_path: None,
+                    rx,
+                },
+            );
+        }
+        assert!(discard_pending_join_probe(a));
+        assert!(!discard_pending_join_probe(a), "重复丢弃应为无变化");
+        assert!(!has_probe(a));
+        assert!(has_probe(b), "不得误删其他文档的探测");
+        assert!(discard_pending_join_probe(b));
+    }
+}
+
 #[cfg(test)]
 mod collab_outbox_session_tests {
     use super::*;
