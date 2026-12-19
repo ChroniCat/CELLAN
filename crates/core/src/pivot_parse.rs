@@ -2298,6 +2298,19 @@ mod tests {
         let a8_view = crate::display::view_at(&wb, wb.sheet(0), 7, 0, None).unwrap();
         assert_eq!(a8_view.fill, Some(expected_fill));
         assert!(a8_view.bold);
+        // F53: the view carries the pivot fallback borders resolved in the same scan, and the
+        // print path (explicit sheet index) resolves exactly the same visual as the public path.
+        assert_eq!(a8_view.pivot_borders, p.render_cell_style(7, 0).unwrap().borders);
+        for (r, c) in [(4u32, 2u32), (7, 0), (5, 1), (6, 0), (2, 1)] {
+            let public = crate::display::view_at(&wb, wb.sheet(0), r, c, None);
+            let print = crate::display::view_with_merge(
+                &wb, wb.sheet(0), r, c, None, None, None,
+                crate::display::merge_span(wb.sheet(0), r, c),
+                crate::display::pivot_visual_at(&wb, Some(0), r, c),
+            );
+            assert_eq!(public, print, "print and public pivot views must match at ({r},{c})");
+        }
+        assert_eq!(crate::display::pivot_visual_at(&wb, Some(1), 7, 0), None, "other sheet has no pivot visual");
 
         // 5. 引擎自身重算（compute_table）也应保持单值 2 行表头，刷新后按钮不漂移
         let recomputed = compute_table(wb.sheet(1), p);
