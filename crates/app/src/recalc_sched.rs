@@ -298,6 +298,8 @@ pub(crate) static DISPOSED_LARGE_WORKBOOKS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 pub(crate) static DISPOSED_BASE_PACKAGE_WORKBOOKS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
+pub(crate) static DISPOSED_PENDING_RETAIN_WORKBOOKS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
 pub(crate) static DISPOSED_LARGE_DEPS: AtomicUsize = AtomicUsize::new(0);
 
 // Cached formula results can replace a large audit snapshot during first paint.
@@ -352,7 +354,9 @@ pub(crate) fn drop_large_workbook_and_collect(wb: Workbook) {
     let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
     let is_large = total_cells >= LARGE_WORKBOOK_DISPOSAL_CELLS;
     let has_base_package = wb.base_package.is_some();
-    if is_large || has_base_package {
+    // A still-running retain write makes `BasePackage::drop` wait for it.
+    let retain_pending = wb.has_pending_package_retain();
+    if is_large || has_base_package || retain_pending {
         #[cfg(test)]
         {
             if is_large {
@@ -360,6 +364,9 @@ pub(crate) fn drop_large_workbook_and_collect(wb: Workbook) {
             }
             if has_base_package {
                 DISPOSED_BASE_PACKAGE_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
+            }
+            if retain_pending {
+                DISPOSED_PENDING_RETAIN_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
             }
         }
         dispose_large(Box::new(wb));
@@ -371,7 +378,9 @@ pub(crate) fn drop_large_boxed_workbook_and_collect(wb: Box<Workbook>) {
     let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
     let is_large = total_cells >= LARGE_WORKBOOK_DISPOSAL_CELLS;
     let has_base_package = wb.base_package.is_some();
-    if is_large || has_base_package {
+    // A still-running retain write makes `BasePackage::drop` wait for it.
+    let retain_pending = wb.has_pending_package_retain();
+    if is_large || has_base_package || retain_pending {
         #[cfg(test)]
         {
             if is_large {
@@ -379,6 +388,9 @@ pub(crate) fn drop_large_boxed_workbook_and_collect(wb: Box<Workbook>) {
             }
             if has_base_package {
                 DISPOSED_BASE_PACKAGE_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
+            }
+            if retain_pending {
+                DISPOSED_PENDING_RETAIN_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
             }
         }
         dispose_large(wb);

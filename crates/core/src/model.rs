@@ -4623,13 +4623,42 @@ struct RetainWriteJob {
     signal: std::sync::Arc<AsyncBaseWrite>,
 }
 
+/// Chunk size for retained-copy writes; matches `execute_retain_hashed` so a dropped
+/// `BasePackage` never waits for more than one 256 KiB write after cancelling.
+const RETAIN_WRITE_CHUNK: usize = 256 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static RETAIN_WRITE_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RETAIN_WRITE_CANCEL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 fn execute_retain_write(job: RetainWriteJob) {
+    use std::io::Write;
     let RetainWriteJob { dst, bytes, signal } = job;
-    let ok = if signal.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+    let cancelled = || signal.cancelled.load(std::sync::atomic::Ordering::Acquire);
+    let ok = if cancelled() {
         false
     } else {
-        let write_ok = std::fs::write(&dst, &bytes).is_ok();
-        if !write_ok || signal.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        // The file handle is closed when this closure returns, before waiters are woken.
+        let write_ok = std::fs::File::create(&dst)
+            .and_then(|mut file| {
+                for (_index, chunk) in bytes.chunks(RETAIN_WRITE_CHUNK).enumerate() {
+                    #[cfg(test)]
+                    if RETAIN_WRITE_CANCEL_AFTER.with(|c| c.get()) == Some(_index) {
+                        signal.cancelled.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    if cancelled() {
+                        return Err(std::io::Error::other("retain cancelled"));
+                    }
+                    file.write_all(chunk)?;
+                    #[cfg(test)]
+                    RETAIN_WRITE_CHUNKS.with(|c| c.set(c.get() + 1));
+                }
+                Ok(())
+            })
+            .is_ok();
+        if !write_ok || cancelled() {
             let _ = std::fs::remove_file(&dst);
             false
         } else {
@@ -4724,6 +4753,61 @@ fn retain_write_worker() -> Option<&'static std::sync::mpsc::Sender<RetainWriteJ
                 .map(|_| tx)
         })
         .as_ref()
+}
+
+#[cfg(test)]
+mod retain_write_tests {
+    use super::*;
+
+    fn signal() -> std::sync::Arc<AsyncBaseWrite> {
+        std::sync::Arc::new(AsyncBaseWrite {
+            state: std::sync::Mutex::new(AsyncBaseState { done: false, ok: false, digest: None }),
+            cvar: std::sync::Condvar::new(),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn retain_write_is_chunked_and_stops_within_one_chunk_after_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (0..RETAIN_WRITE_CHUNK * 4 + 17).map(|i| i as u8).collect();
+
+        // Uncancelled: every chunk lands and the copy is byte-identical.
+        let full = dir.path().join("full.bin");
+        let sig = signal();
+        RETAIN_WRITE_CHUNKS.with(|c| c.set(0));
+        execute_retain_write(RetainWriteJob { dst: full.clone(), bytes: bytes.clone(), signal: sig.clone() });
+        assert_eq!(RETAIN_WRITE_CHUNKS.with(|c| c.get()), 5);
+        let st = sig.state.lock().unwrap();
+        assert!(st.done && st.ok);
+        drop(st);
+        assert_eq!(std::fs::read(&full).unwrap(), bytes);
+
+        // Cancelled after the first chunk: no further chunk is written and the partial copy is removed.
+        let part = dir.path().join("part.bin");
+        let sig = signal();
+        RETAIN_WRITE_CHUNKS.with(|c| c.set(0));
+        RETAIN_WRITE_CANCEL_AFTER.with(|c| c.set(Some(1)));
+        execute_retain_write(RetainWriteJob { dst: part.clone(), bytes, signal: sig.clone() });
+        RETAIN_WRITE_CANCEL_AFTER.with(|c| c.set(None));
+        assert_eq!(RETAIN_WRITE_CHUNKS.with(|c| c.get()), 1);
+        let st = sig.state.lock().unwrap();
+        assert!(st.done && !st.ok);
+        drop(st);
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn workbook_reports_pending_package_retain_until_job_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = Workbook::new_blank();
+        assert!(!wb.has_pending_package_retain());
+        let (pkg, gate) = BasePackage::retained_temp_blocked_for_test(dir.path().join("base.xlsx"));
+        wb.package_revision.set(Some(PackageSource::new_async(dir.path().join("a.xlsx"), true, pkg)));
+        assert!(wb.has_pending_package_retain());
+        gate.finish(true);
+        assert!(!wb.has_pending_package_retain());
+    }
 }
 
 impl BasePackage {
@@ -4852,7 +4936,7 @@ impl BasePackage {
         (pkg, BlockedRetainWrite { signal })
     }
 
-    #[cfg(test)]
+    /// True while a background retain write/hash for this package has not finished.
     #[inline]
     pub(crate) fn is_pending(&self) -> bool {
         self.pending_write
@@ -5115,6 +5199,13 @@ impl PackageRevision {
     pub(crate) fn expected(&self, path: &std::path::Path) -> Option<[u8; 32]> {
         self.snapshot(Some(path))
             .and_then(|source| source.expected_digest())
+    }
+
+    /// True if any retained package behind this revision is still being written in the background.
+    pub(crate) fn has_pending_retain(&self) -> bool {
+        self.template.as_ref().is_some_and(|s| s.preserved.is_pending())
+            || self.current.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                .is_some_and(|s| s.preserved.is_pending())
     }
 
     pub(crate) fn rebind_path(&mut self, old_path: &std::path::Path, new_path: &std::path::Path) {
@@ -5428,6 +5519,13 @@ impl Workbook {
                 if self.pivots.is_empty() { s.biff8_imports = None; }
             }
         }
+    }
+
+    /// True while the retained package copy behind this workbook's revision is still being
+    /// written or hashed in the background; dropping it would wait for that job to finish.
+    pub fn has_pending_package_retain(&self) -> bool {
+        self.package_revision.has_pending_retain()
+            || self.base_package.as_ref().is_some_and(|b| b.is_pending())
     }
 
     /// Expected digest from the loader, writer or an accepted shared save.
