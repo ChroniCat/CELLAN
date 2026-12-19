@@ -2070,9 +2070,24 @@ impl SheetApp {
     }
 
     pub(crate) fn draw_pivot_grid_filter_popup(&mut self, ctx: &egui::Context) {
-        let Some(mut st) = self.pivot_ui.grid_filter.take() else {
+        let Some(st) = self.pivot_ui.grid_filter.take() else {
             return;
         };
+        self.draw_pivot_grid_filter_popup_inner(ctx, st);
+        if self.pivot_ui.grid_filter.is_none() {
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            ctx.memory_mut(|m| m.stop_text_input());
+            self.editor.idle_ime_composing = false;
+        }
+    }
+
+    fn draw_pivot_grid_filter_popup_inner(
+        &mut self,
+        ctx: &egui::Context,
+        mut st: PivotFilterPopupState,
+    ) {
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == st.pivot_id) else {
             return;
         };
