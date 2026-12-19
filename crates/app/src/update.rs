@@ -917,7 +917,7 @@ pub fn try_cached_local_signed_bundle() -> Option<(PathBuf, SignedManifest)> {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
-        std::thread::spawn(|| {
+        crate::bg_gate::spawn_named("cellan-update", || {
             let _ = LOCAL_BUNDLE_CACHE.get_or_init(compute_local_signed_bundle);
         });
     }
@@ -936,7 +936,7 @@ pub fn warm_local_signed_bundle_async(
         on_ready(cached.clone());
         return;
     }
-    std::thread::spawn(move || {
+    crate::bg_gate::spawn_named("cellan-update", move || {
         let val = LOCAL_BUNDLE_CACHE
             .get_or_init(compute_local_signed_bundle)
             .clone();
@@ -1357,7 +1357,7 @@ pub fn probe_all_sources() -> Result<Option<AvailableUpdate>, String> {
         for (idx, u) in urls.into_iter().enumerate() {
             let tx_i = tx.clone();
             let pk_i = pk.clone();
-            std::thread::spawn(move || {
+            crate::bg_gate::spawn_named("cellan-update", move || {
                 let res = check_http_with_pubkey(&u, pk_i.as_deref());
                 let _ = tx_i.send((idx, res));
             });
@@ -1383,7 +1383,7 @@ pub fn probe_all_sources() -> Result<Option<AvailableUpdate>, String> {
         if is_unc_network_path(&d) {
             let (tx, rx) = std::sync::mpsc::channel();
             let pk_s = pk.clone();
-            std::thread::spawn(move || {
+            crate::bg_gate::spawn_named("cellan-update", move || {
                 let res = if d.is_dir() {
                     Some(check_shared_dir_with_pubkey(&d, pk_s.as_deref()))
                 } else {
@@ -1937,7 +1937,7 @@ pub fn serve_updates_on_listener(
         };
         let dir_clone = dir.clone();
         let cache_clone = manifest_cache.clone();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-update", move || {
             let _permit = permit;
             let _ = stream.set_nonblocking(false);
             let _ = handle_update_http_conn(stream, &dir_clone, &cache_clone);

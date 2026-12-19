@@ -392,7 +392,7 @@ impl SheetApp {
                 let columns = chosen.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let repaint = ctx.clone();
-                std::thread::spawn(move || {
+                crate::bg_gate::spawn_named("cellan-app-dialogs-data", move || {
                     let count = sheetcore::data_tools::count_duplicates(&snapshot, rect, &columns, header);
                     let _ = tx.send((config, count));
                     repaint.request_repaint();
@@ -856,7 +856,7 @@ impl SheetApp {
         wake: egui::Context,
     ) -> std::sync::mpsc::Receiver<Result<String, String>> {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-app-dialogs-data", move || {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let outcome = match sheetcore::xlsx::load(&path) {
                 Ok(ext_wb) => {
@@ -1289,7 +1289,7 @@ impl SheetApp {
                     sheetcore::tx::RecalcScope::Full,
                     false,
                 );
-                std::thread::spawn(move || drop(before_sheet));
+                crate::recalc_sched::dispose_large_value(before_sheet);
             } else if let Some(txn) = small_txn {
                 self.txn_end(
                     tr("高级筛选（复制到新位置）", "Advanced Filter (Copy to Location)"),

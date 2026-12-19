@@ -3403,7 +3403,7 @@ impl SheetApp {
             && prepared.guards.iter().all(|g| g.verify(self).is_ok());
         if !guard_ok {
             if prepared.large {
-                std::thread::spawn(move || drop(prepared));
+                crate::recalc_sched::dispose_large_value(prepared);
             }
             return Err(TxError::InvalidSheet);
         }
@@ -3535,7 +3535,7 @@ impl SheetApp {
         }
         self.status = status.clone();
         if prepared.large {
-            std::thread::spawn(move || drop(prepared));
+            crate::recalc_sched::dispose_large_value(prepared);
         }
         Ok((changes, status))
     }

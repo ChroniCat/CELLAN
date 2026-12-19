@@ -61,7 +61,7 @@ pub(crate) fn poll_collab_ui_probe(
             let (tx, rx) = mpsc::channel();
             *probe.rx = Some(rx);
             let wake = ctx.clone();
-            std::thread::spawn(move || {
+            crate::bg_gate::spawn_named("cellan-members-ui", move || {
                 let lock_host = host_hint.or_else(|| session_lock::read(&path).map(|i| i.host));
                 let marked = session_lock::is_dir_marked_shared(&path);
                 let auto_net = session_lock::is_network_path(&path);

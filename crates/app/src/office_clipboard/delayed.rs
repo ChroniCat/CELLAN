@@ -1159,7 +1159,7 @@ impl Owner {
         let mode = request.clone();
         let exit_budget_ms = Arc::new(AtomicU32::new(EXIT_PERSIST_BUDGET.as_millis() as u32));
         let budget_ref = exit_budget_ms.clone();
-        let thread = std::thread::spawn(move || unsafe {
+        let thread = crate::bg_gate::spawn_named("cellan-office-clipboard-delayed", move || unsafe {
             let allow_html = range.allows_html();
             // Skip scanning formulas entirely in O(1) when HTML will not be offered (full columns
             // or selections exceeding MAX_CLIPBOARD_HTML_EXPORT_CELLS) or when the sheet has no
@@ -1369,7 +1369,7 @@ impl Owner {
         }
         let seq = super::clipboard_sequence_number() as usize;
         let crop_range = range.clone();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-office-clipboard-delayed", move || {
             crop_range.ensure_cropped();
         });
         Some(Self {

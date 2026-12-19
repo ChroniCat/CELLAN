@@ -988,7 +988,7 @@ pub(crate) fn request_default_workbook_fonts_async(ctx: &egui::Context) {
 pub(super) fn async_loader() -> &'static std::sync::mpsc::Sender<LoaderMsg> {
     ASYNC_LOADER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<LoaderMsg>();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-system-fonts", move || {
             while let Ok(msg) = rx.recv() {
                 let mut prewarm_queue: Vec<(String, std::sync::Arc<FontData>)> = Vec::new();
                 let mut ui_cjk_wakes: Vec<egui::Context> = Vec::new();

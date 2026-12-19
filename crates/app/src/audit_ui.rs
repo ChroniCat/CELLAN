@@ -1849,7 +1849,7 @@ impl SheetApp {
                 let doc_gen = self.doc_gen;
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.tasks.audit_verify_rx = Some(rx);
-                std::thread::spawn(move || {
+                crate::bg_gate::spawn_named("cellan-audit-ui", move || {
                     let ver = audit_store::verify_workbook_full(
                         path.as_deref(),
                         &wb_snap,

@@ -1416,7 +1416,7 @@ impl SheetApp {
         let (tx, rx) = mpsc::channel();
         self.caches.invalid_job = Some(InvalidJob { view, generation, cancel: cancel.clone(), rx });
         let wake = ctx.clone();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-validation", move || {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             if let Some(result) = find_invalid(&wb, si, &cancel) { let _ = tx.send(result); }
             drop(tx);

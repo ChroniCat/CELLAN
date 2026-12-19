@@ -115,7 +115,7 @@ impl SheetApp {
         self.print_studio.printers_requested = true;
         let (tx, rx) = std::sync::mpsc::channel();
         self.app.bg_printers_rx = Some(rx);
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-page-setup", move || {
             let (list, def) = win_chrome::enumerate_printers_fast();
             let def_opt = (!def.is_empty()).then_some(def);
             let _ = tx.send((list, def_opt));

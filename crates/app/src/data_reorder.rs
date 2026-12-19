@@ -1350,7 +1350,7 @@ impl SheetApp {
         let (tx, rx) = mpsc::channel();
         let op = std::sync::Arc::new(operation);
         let worker_op = op.clone();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-data-reorder", move || {
             let result = (|| {
                 let mut prepared = snapshot.clone();
                 let rect = worker_op.row_data_rect(&snapshot, rect, declared_header);
@@ -1523,7 +1523,7 @@ impl SheetApp {
             || !pending.target.valid(self)
         {
             self.status = "目标表或协作状态已改变，请重新执行数据操作".into();
-            std::thread::spawn(move || drop((source, prepared)));
+            crate::recalc_sched::dispose_large_value((source, prepared));
             return self.settle_reorder(&pending, ReorderResult::Rejected, None);
         }
         let current = self.wb.sheet(pending.sheet);
@@ -1551,7 +1551,7 @@ impl SheetApp {
                     if count == 0 {
                         self.clear_notice_tag("reorder_err");
                         self.status = pending.operation.completed(0);
-                        std::thread::spawn(move || drop((source, prepared)));
+                        crate::recalc_sched::dispose_large_value((source, prepared));
                         return self.settle_reorder(&pending, ReorderResult::Unchanged, None);
                     }
                     let mut draft = self.wb.clone();
@@ -1586,7 +1586,7 @@ impl SheetApp {
                     self.clear_notice_tag("reorder_err");
                     self.status = operation.completed(moved_lines);
                     if total == 0 && batch.is_none() {
-                        std::thread::spawn(move || drop((source, prepared)));
+                        crate::recalc_sched::dispose_large_value((source, prepared));
                         return self.settle_reorder(&pending, ReorderResult::Unchanged, None);
                     }
                     self.wb.take_reorder_changes(pending.sheet, &mut prepared);
@@ -1631,7 +1631,7 @@ impl SheetApp {
                             self.undo.tag_sorted_cells(order_perm);
                         }
                     }
-                    std::thread::spawn(move || drop((source, prepared)));
+                    crate::recalc_sched::dispose_large_value((source, prepared));
                     ReorderResult::Applied
                 }
             }

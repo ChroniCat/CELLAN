@@ -509,7 +509,7 @@ impl SheetApp {
                 sheetcore::tx::RecalcScope::Full,
                 merge_edit.is_some(),
             );
-            std::thread::spawn(move || drop(before_sheet));
+            crate::recalc_sched::dispose_large_value(before_sheet);
         } else {
             let paste_delegated_eligible = self.tasks.saving.is_none()
                 && self.is_delegated_or_live_remote_guest()

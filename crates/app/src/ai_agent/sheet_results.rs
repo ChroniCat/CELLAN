@@ -543,7 +543,7 @@ impl SheetApp {
             .then(|| sheetcore::sync::calc_snapshot_workbook(&self.wb));
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-ai-agent-sheet-results", move || {
             let calculated = match (incremental, full) {
                 (Some((mut copy, (mut deps, needs_seed_sync), seeds)), _) => {
                     if needs_seed_sync {

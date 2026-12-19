@@ -27,7 +27,7 @@ impl ResignDialog {
         self.certificates.clear();
         self.selected = None;
         self.error = None;
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-document-sign-ui", move || {
             let _ = tx.send(document_sign::certificates().map_err(|e| format!("{e:#}")));
         });
     }

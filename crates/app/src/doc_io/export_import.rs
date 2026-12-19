@@ -180,7 +180,7 @@ pub(crate) fn import_workbook(host: &mut impl DocIoHost) {
         c.tasks.import_wb_rx = Some((*c.doc_uid, rx));
         *c.status = format!("正在后台读取要导入的工作簿 {}…", path.display());
     }
-    std::thread::spawn(move || {
+    crate::bg_gate::spawn_named("cellan-doc-io-export-import", move || {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             if sheetcore::crypto::needs_password(&path) {
                 return Err(

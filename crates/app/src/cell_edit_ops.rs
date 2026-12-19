@@ -1758,7 +1758,7 @@ pub(crate) fn apply_style_rect_edges<F: Fn(&mut sheetcore::style::CellStyle, [bo
             host.commit_cow_batch_tx("设置格式", si, &before_sheet, focus, recalc, false);
             let undo_id = host.ctx_mut().undo.top_undo_id();
             host.audit_note_style_rects("设置格式", si, &rects, undo_id);
-            std::thread::spawn(move || drop(before_sheet));
+            crate::recalc_sched::dispose_large_value(before_sheet);
             return true;
         }
     }
@@ -2008,7 +2008,7 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
         host.commit_cow_batch_tx("设置格式", si, &before_sheet, focus, recalc, false);
         let undo_id = host.ctx_mut().undo.top_undo_id();
         host.audit_note_style_rects("设置格式", si, &rects, undo_id);
-        std::thread::spawn(move || drop(before_sheet));
+        crate::recalc_sched::dispose_large_value(before_sheet);
         return true;
     }
 
@@ -3451,7 +3451,7 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
         );
         let undo_id = host.ctx_mut().undo.top_undo_id();
         host.audit_note_style_rects("格式刷", si, &[(tr1, tc1, tr2, tc2)], undo_id);
-        std::thread::spawn(move || drop(before_sheet));
+        crate::recalc_sched::dispose_large_value(before_sheet);
         let ctx = host.ctx_mut();
         if p.continuous {
             *ctx.status = "格式刷（连续）：继续选择目标区域，Esc 结束".into();

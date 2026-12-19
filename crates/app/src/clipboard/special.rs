@@ -356,7 +356,7 @@ impl SheetApp {
                             let mb = raw.len() as f64 / (1024.0 * 1024.0);
                             let tx = self.begin_background_paste_payload(xmlss_values_only, Some(ps_cfg));
                             self.status = format!("正在后台解析选择性粘贴数据（{mb:.1} MB）…");
-                            std::thread::spawn(move || {
+                            crate::bg_gate::spawn_named("cellan-clipboard-special", move || {
                                 let res = match office_clipboard::parse_raw_xmlss_checked(&raw, xmlss_values_only) {
                                     office_clipboard::XmlssRawParse::Sparse(sparse) => {
                                         Ok(super::sparse::BackgroundPastePayload::Xmlss(sparse))
@@ -399,7 +399,7 @@ impl SheetApp {
                                 );
                                 self.status = format!("正在后台解析选择性粘贴 HTML（{mb:.1} MB）…");
                                 let fallback_text = ext_text;
-                                std::thread::spawn(move || {
+                                crate::bg_gate::spawn_named("cellan-clipboard-special", move || {
                                     let res = match office_clipboard::parse_raw_html_checked(&raw) {
                                         Some(Ok(block)) => {
                                             Ok(super::sparse::BackgroundPastePayload::Html(block))
@@ -501,7 +501,7 @@ impl SheetApp {
                                     Some(ps_cfg),
                                 );
                                 self.status = format!("正在后台解析选择性粘贴文本（{mb:.1} MB）…");
-                                std::thread::spawn(move || {
+                                crate::bg_gate::spawn_named("cellan-clipboard-special", move || {
                                     let decoded = String::from_utf16_lossy(&words);
                                     let res = Self::parse_tsv_checked(
                                         &decoded,
@@ -538,7 +538,7 @@ impl SheetApp {
                         Some(ps_cfg),
                     );
                     self.status = format!("正在后台解析选择性粘贴文本（{mb:.1} MB）…");
-                    std::thread::spawn(move || {
+                    crate::bg_gate::spawn_named("cellan-clipboard-special", move || {
                         let res = Self::parse_tsv_checked(
                             &text,
                             super::paste::MAX_TSV_INPUT_BYTES,

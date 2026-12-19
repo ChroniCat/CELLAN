@@ -685,7 +685,7 @@ impl Worker {
     fn new() -> Self {
         let (input, jobs) = mpsc::channel();
         let (send, outputs) = mpsc::channel();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-diagnostic-cache", move || {
             while let Ok(job) = jobs.recv() {
                 match job {
                     Task::Dispose(old) => {
