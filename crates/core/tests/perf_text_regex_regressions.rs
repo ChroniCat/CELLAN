@@ -424,3 +424,83 @@ fn regex_jit_multithreaded_concurrent_matching_redos_and_edge_cases() {
         );
     }
 }
+
+/// F01: text-growing formulas stop at Excel's 32,767 UTF-16 unit cell limit with `#VALUE!`
+/// instead of doubling until an allocation failure aborts the process.
+#[test]
+fn text_building_chains_and_functions_stop_at_cell_limit_with_value_error() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, txt("x"));
+    wb.sheets[0].set(0, 1, txt("x"));
+    wb.sheets[0].set(0, 2, txt("x"));
+    wb.sheets[0].set(0, 3, txt("x"));
+    wb.sheets[0].set(0, 4, txt("\""));
+    wb.sheets[0].set(0, 5, txt("x"));
+    wb.sheets[0].set(0, 6, txt("😀"));
+    for r in 1..40u32 {
+        for (c, f) in [
+            (0, format!("=A{r}&A{r}")),
+            (1, format!("=CONCATENATE(B{r},B{r})")),
+            (2, format!(r#"=SUBSTITUTE(C{r},"x","xx")"#)),
+            (3, format!("=REPLACE(D{r},1,0,D{r})")),
+            (4, format!("=VALUETOTEXT(E{r},1)")),
+            (5, format!("=REPLACEB(F{r},1,0,F{r})")),
+            (6, format!("=G{r}&G{r}")),
+        ] {
+            set_formula(&mut wb.sheets[0], r, c, &f, FValue::Empty);
+        }
+    }
+    recalc_all_force(&mut wb);
+    for c in [0u32, 1, 2, 3, 5] {
+        // Row r (0-based) holds 2^r characters: 2^15 = 32,768 is the first one over the limit.
+        assert!(matches!(wb.sheets[0].value(14, c), Value::Text(ref t) if t.len() == 16_384), "col {c}");
+        for r in 15..40u32 {
+            assert_eq!(wb.sheets[0].value(r, c), Value::Error(ErrKind::Value), "row {r} col {c}");
+        }
+    }
+    // Col 6 starts with 2-unit emoji: row 13 holds 2^13 emojis = 16,384 UTF-16 units; row 14 is 32,768 -> #VALUE!.
+    assert!(matches!(wb.sheets[0].value(13, 6), Value::Text(ref t) if t.encode_utf16().count() == 16_384));
+    for r in 14..40u32 {
+        assert_eq!(wb.sheets[0].value(r, 6), Value::Error(ErrKind::Value), "emoji row {r}");
+    }
+    // Col 4 (`VALUETOTEXT(...,1)`): len(r) = 3 * 2^r - 2; row 13 is 24,574, row 14 would be 49,150 -> #VALUE!.
+    // Row 15 turns #VALUE! back into the literal text "#VALUE!" (Excel semantics) without panicking.
+    assert!(matches!(wb.sheets[0].value(13, 4), Value::Text(ref t) if t.len() == 24_574));
+    assert_eq!(wb.sheets[0].value(14, 4), Value::Error(ErrKind::Value));
+    assert_eq!(wb.sheets[0].value(15, 4), Value::Text("#VALUE!".into()));
+
+    let value = |wb: &Workbook, expr: &str| eval_formula(wb, 0, expr);
+    let len = |wb: &Workbook, expr: &str| eval_formula(wb, 0, &format!("=LEN({expr})"));
+    for version in [1u32, 2u32] {
+        wb.compatibility_version = version;
+        for (fits, expected_v1_len, over) in [
+            (r#"REPT("a",32766)&"b""#, 32_767.0, r#"REPT("a",32767)&"b""#),
+            (r#"REPT("甲",32766)&"乙""#, 32_767.0, r#"REPT("甲",32767)&"乙""#),
+            (r#"REPT("😀",16383)&"a""#, 32_767.0, r#"REPT("😀",16383)&"ab""#),
+            (r#"CONCATENATE(REPT("甲",32000),REPT("a",767))"#, 32_767.0, r#"CONCATENATE(REPT("甲",32000),REPT("a",768))"#),
+            (r#"CONCAT(REPT("甲",32767))"#, 32_767.0, r#"CONCAT(REPT("甲",32767),"乙")"#),
+            (r#"TEXTJOIN("-",TRUE,REPT("a",32765),"b")"#, 32_767.0, r#"TEXTJOIN("-",TRUE,REPT("a",32766),"b")"#),
+            (r#"TEXTJOIN("",FALSE,REPT("😀",16000),REPT("😀",383),"a")"#, 32_767.0, r#"TEXTJOIN("",FALSE,REPT("😀",16000),REPT("😀",384))"#),
+            (r#"REPT("😀",16383)"#, 32_766.0, r#"REPT("😀",16384)"#),
+            (r#"REPT("甲",32767)"#, 32_767.0, r#"REPT("甲",32768)"#),
+            (r#"SUBSTITUTE(REPT("甲",16383),"甲","乙乙")&"a""#, 32_767.0, r#"SUBSTITUTE(REPT("甲",16384),"甲","乙乙")"#),
+            (r#"SUBSTITUTE(REPT("a",32766),"a","bc",5)"#, 32_767.0, r#"SUBSTITUTE(REPT("a",32767),"a","bc",5)"#),
+            (r#"REPLACE(REPT("甲",32766),3,0,"乙")"#, 32_767.0, r#"REPLACE(REPT("甲",32767),3,0,"乙")"#),
+            (r#"REPLACE(REPT("甲",32767),3,2,"乙乙")"#, 32_767.0, r#"REPLACE(REPT("甲",32767),3,1,"乙乙")"#),
+            (r#"REPLACEB(REPT("a",32766),1,0,"b")"#, 32_767.0, r#"REPLACEB(REPT("a",32767),1,0,"b")"#),
+            (r#"REPLACEB(REPT("甲",32766),1,0,"乙")"#, 32_767.0, r#"REPLACEB(REPT("甲",32767),1,0,"乙")"#),
+            (r#"REPLACEB(REPT("甲",32767),1,2,"乙")"#, 32_767.0, r#"REPLACEB(REPT("甲",32767),1,2,"乙丙")"#),
+            (r#"VALUETOTEXT(REPT("a",32765),1)"#, 32_767.0, r#"VALUETOTEXT(REPT("a",32766),1)"#),
+            (r#"ARRAYTOTEXT({"甲","乙","丙"}&REPT("a",10920))"#, 32_767.0, r#"ARRAYTOTEXT({"甲","乙","丙"}&REPT("a",10921))"#),
+            (r#"ARRAYTOTEXT({"甲","乙"}&REPT("a",16379),1)"#, 32_767.0, r#"ARRAYTOTEXT({"甲","乙"}&REPT("a",16380),1)"#),
+        ] {
+            // Version 1 counts LEN in UTF-16 units; version 2 counts characters.
+            if version == 1 {
+                assert_eq!(len(&wb, fits), FValue::number(expected_v1_len), "v{version} {fits}");
+            } else {
+                assert!(matches!(value(&wb, &format!("={fits}")), FValue::Text(_)), "v{version} {fits}");
+            }
+            assert_eq!(value(&wb, &format!("={over}")), FValue::Error(ErrKind::Value), "v{version} {over}");
+        }
+    }
+}

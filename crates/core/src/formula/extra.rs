@@ -725,6 +725,22 @@ fn bit_operand(n: f64) -> Result<u64, ErrKind> {
     }
 }
 
+/// Text form of `v`, or `#VALUE!` when it would pass the 32,767-unit cell limit
+/// (strict mode doubles quotes, so chained `VALUETOTEXT(..,1)` grows geometrically).
+fn format_value_to_text_checked(v: &FValue, strict: bool) -> Result<String, ErrKind> {
+    if let FValue::Array(a) = v {
+        return format_value_to_text_checked(&a.get(0, 0), strict);
+    }
+    if let FValue::Text(s) = v {
+        let quotes = if strict { s.bytes().filter(|&b| b == b'"').count() + 2 } else { 0 };
+        let bytes = s.len().checked_add(quotes).ok_or(ErrKind::Value)?;
+        if !crate::cell_text::within_cell_text_limit(bytes, || s.utf16_len() + quotes) {
+            return Err(ErrKind::Value);
+        }
+    }
+    Ok(format_value_to_text(v, strict))
+}
+
 fn format_value_to_text(v: &FValue, strict: bool) -> String {
     match v {
         FValue::Array(a) => format_value_to_text(&a.get(0, 0), strict),
@@ -2222,7 +2238,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     return Err(ErrKind::Value);
                 }
                 Ok(FValue::Text(crate::model::CellText::from_interned_owned(
-                    format_value_to_text(vals[0], fmt == 1),
+                    format_value_to_text_checked(vals[0], fmt == 1)?,
                 )))
             })
         }),
@@ -2242,25 +2258,43 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 return Err(ErrKind::Value);
             }
             let (rows, cols, data) = arr_arg.grid_slice();
+            let mut out = crate::cell_text::CellTextBuffer::default();
             if fmt == 0 {
-                let parts: Vec<String> = data.iter().map(|v| format_value_to_text(v, false)).collect();
-                return Ok(FValue::Text(crate::model::CellText::from_interned_owned(parts.join(", "))));
+                for (i, v) in data.iter().enumerate() {
+                    if i > 0 && !out.try_push_str(", ") {
+                        return Err(ErrKind::Value);
+                    }
+                    let part = format_value_to_text_checked(v, false)?;
+                    if !out.try_push_str(&part) {
+                        return Err(ErrKind::Value);
+                    }
+                }
+                return Ok(FValue::Text(out.finish()));
             }
-            let mut out = String::from("{");
+            if !out.try_push_str("{") {
+                return Err(ErrKind::Value);
+            }
             for r_idx in 0..rows {
-                if r_idx > 0 {
-                    out.push(';');
+                if r_idx > 0 && !out.try_push_str(";") {
+                    return Err(ErrKind::Value);
                 }
                 for c_idx in 0..cols {
-                    if c_idx > 0 {
-                        out.push(',');
+                    if c_idx > 0 && !out.try_push_str(",") {
+                        return Err(ErrKind::Value);
                     }
-                    let v = data.get(r_idx * cols + c_idx).unwrap_or(&FValue::Empty);
-                    out.push_str(&format_value_to_text(v, true));
+                    let part = format_value_to_text_checked(
+                        data.get(r_idx * cols + c_idx).unwrap_or(&FValue::Empty),
+                        true,
+                    )?;
+                    if !out.try_push_str(&part) {
+                        return Err(ErrKind::Value);
+                    }
                 }
             }
-            out.push('}');
-            Ok(FValue::Text(crate::model::CellText::from_interned_owned(out)))
+            if !out.try_push_str("}") {
+                return Err(ErrKind::Value);
+            }
+            Ok(FValue::Text(out.finish()))
         }),
         "ROMAN" => r(|| {
             let n = int_arg(args, 0)?;
@@ -4085,7 +4119,9 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let result = if name == "MIDB" {
                 positions.slice(start, count as usize)
             } else {
-                positions.replace(start, count as usize, &arg(args, 3).cell_text()?)
+                positions
+                    .replace(start, count as usize, &arg(args, 3).cell_text()?)
+                    .ok_or(ErrKind::Value)?
             };
             Ok(FValue::Text(result))
         }),

@@ -18570,10 +18570,11 @@ impl<'a> Calc<'a> {
             }
             buf.clear();
             let mut row_err: Option<ErrKind> = None;
+            const MAX_KEY_UTF8: usize = crate::cell_text::CELL_TEXT_MAX_UTF16 * 3;
             for lt in &loaded {
-                match lt {
-                    LoadedTerm::Lit(s) => buf.push_str(s),
-                    LoadedTerm::Scalar(Ok(s)) => buf.push_str(s),
+                let piece: &str = match lt {
+                    LoadedTerm::Lit(s) => s,
+                    LoadedTerm::Scalar(Ok(s)) => s,
                     LoadedTerm::Scalar(Err(e)) => {
                         row_err = Some(*e);
                         break;
@@ -18581,7 +18582,14 @@ impl<'a> Calc<'a> {
                     LoadedTerm::Col(data) => {
                         let v = data.get(i).unwrap_or(&FValue::Empty);
                         match concat_operand_text(v) {
-                            Ok(ct) => buf.push_str(ct.as_ref()),
+                            Ok(ct) => {
+                                if buf.len().saturating_add(ct.len()) > MAX_KEY_UTF8 {
+                                    row_err = Some(ErrKind::Value);
+                                    break;
+                                }
+                                buf.push_str(ct.as_ref());
+                                continue;
+                            }
                             Err(e) => {
                                 row_err = Some(e);
                                 break;
@@ -18592,14 +18600,30 @@ impl<'a> Calc<'a> {
                         let v = data.get(i).unwrap_or(&FValue::Empty);
                         let tv = op.apply(self.ctx, v);
                         match concat_operand_text(&tv) {
-                            Ok(ct) => buf.push_str(ct.as_ref()),
+                            Ok(ct) => {
+                                if buf.len().saturating_add(ct.len()) > MAX_KEY_UTF8 {
+                                    row_err = Some(ErrKind::Value);
+                                    break;
+                                }
+                                buf.push_str(ct.as_ref());
+                                continue;
+                            }
                             Err(e) => {
                                 row_err = Some(e);
                                 break;
                             }
                         }
                     }
+                };
+                if buf.len().saturating_add(piece.len()) > MAX_KEY_UTF8 {
+                    row_err = Some(ErrKind::Value);
+                    break;
                 }
+                buf.push_str(piece);
+            }
+            // Mirror `&`: a key past the 32,767-unit cell limit evaluates to #VALUE!.
+            if row_err.is_none() && !crate::cell_text::str_within_cell_text_limit(&buf) {
+                row_err = Some(ErrKind::Value);
             }
             let lk = match row_err {
                 Some(e) => lookup_cache::LookupKey::Error(e as u8),
@@ -22249,7 +22273,7 @@ fn bin_scalar(op: BinOp, lv: &FValue, rv: &FValue) -> FValue {
     match op {
         BinOp::Concat => {
             match (concat_operand_text(lv), concat_operand_text(rv)) {
-                (Ok(a), Ok(b)) => FValue::Text(a.concat(&b)),
+                (Ok(a), Ok(b)) => a.concat(&b).map_or(FValue::Error(ErrKind::Value), FValue::Text),
                 (Err(e), _) | (_, Err(e)) => FValue::Error(e),
             }
         }

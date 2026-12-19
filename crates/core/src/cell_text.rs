@@ -202,7 +202,26 @@ impl CellText {
         }
     }
 
-    pub(crate) fn concat(&self, other: &Self) -> Self {
+    /// Exact length in UTF-16 code units (the unit of Excel's cell text limit).
+    pub(crate) fn utf16_len(&self) -> usize {
+        match self.unpaired_units() {
+            Some(units) => units.len(),
+            None if self.is_ascii() => self.len(),
+            None => self.encode_utf16().count(),
+        }
+    }
+
+    /// `self & other`, or `None` when the result would pass the 32,767-unit cell
+    /// limit (Excel's `#VALUE!`). The length is checked before anything is copied.
+    pub(crate) fn concat(&self, other: &Self) -> Option<Self> {
+        let bytes = self.len().checked_add(other.len())?;
+        if !within_cell_text_limit(bytes, || self.utf16_len() + other.utf16_len()) {
+            return None;
+        }
+        Some(self.concat_unchecked(other))
+    }
+
+    fn concat_unchecked(&self, other: &Self) -> Self {
         if self.unpaired_units().is_some() || other.unpaired_units().is_some() {
             let mut units = self.utf16().into_owned();
             units.extend_from_slice(&other.utf16());
@@ -297,13 +316,129 @@ impl fmt::Display for CellText {
     }
 }
 
+/// Excel and WPS cap a cell's text at 32,767 UTF-16 code units; text-building
+/// formula results beyond it are `#VALUE!`.
+pub(crate) const CELL_TEXT_MAX_UTF16: usize = 32_767;
+
+/// Whether text of `utf8_bytes` UTF-8 bytes fits the cell text limit. A UTF-16
+/// unit takes 1–3 UTF-8 bytes (a surrogate pair takes 4 bytes for 2 units, and a
+/// lone surrogate is displayed as the 3-byte U+FFFD), so `units <= bytes <= 3 * units`:
+/// both ends are decided in O(1) and `exact_units` only runs in between.
+#[inline]
+pub(crate) fn within_cell_text_limit(utf8_bytes: usize, exact_units: impl FnOnce() -> usize) -> bool {
+    if utf8_bytes <= CELL_TEXT_MAX_UTF16 {
+        return true;
+    }
+    if utf8_bytes > CELL_TEXT_MAX_UTF16 * 3 {
+        return false;
+    }
+    exact_units() <= CELL_TEXT_MAX_UTF16
+}
+
+/// Whether a plain string fits the cell text limit.
+#[inline]
+pub(crate) fn str_within_cell_text_limit(s: &str) -> bool {
+    within_cell_text_limit(s.len(), || s.encode_utf16().count())
+}
+
 #[derive(Default)]
 pub(crate) struct CellTextBuffer {
     text: String,
     wide: Option<Vec<u16>>,
+    /// Exact UTF-16 length of `text`, tracked once `try_push` neared the cell limit.
+    text_units: Option<usize>,
 }
 
 impl CellTextBuffer {
+    /// Appends `piece` unless the result would pass the 32,767-unit cell limit, in
+    /// which case nothing is copied and `false` is returned. Exact counting starts
+    /// only once the UTF-8 total passes the limit, and is then kept incrementally.
+    pub fn try_push(&mut self, piece: &CellText) -> bool {
+        let known_units = match &self.wide {
+            Some(wide) => Some(wide.len()),
+            None => self.text_units,
+        };
+        // UTF-8 bytes bound UTF-16 units from above.
+        let upper = known_units.unwrap_or(self.text.len()).saturating_add(piece.len());
+        let mut piece_units = None;
+        if upper > CELL_TEXT_MAX_UTF16 {
+            let current = match known_units {
+                Some(units) => units,
+                None => {
+                    if self.text.len() > CELL_TEXT_MAX_UTF16 * 3 {
+                        return false;
+                    }
+                    let units = self.text.encode_utf16().count();
+                    self.text_units = Some(units);
+                    units
+                }
+            };
+            if current > CELL_TEXT_MAX_UTF16
+                || piece.len() > (CELL_TEXT_MAX_UTF16 - current) * 3
+            {
+                return false;
+            }
+            let pu = piece.utf16_len();
+            if pu > CELL_TEXT_MAX_UTF16 - current {
+                return false;
+            }
+            piece_units = Some(pu);
+        }
+        if self.wide.is_none()
+            && let Some(units) = self.text_units
+        {
+            self.text_units = Some(units + piece_units.unwrap_or_else(|| piece.utf16_len()));
+        }
+        self.push(piece);
+        true
+    }
+
+    /// Appends plain UTF-8 `piece` unless the result would pass the 32,767-unit cell
+    /// limit, in which case nothing is copied and `false` is returned.
+    pub fn try_push_str(&mut self, piece: &str) -> bool {
+        let known_units = match &self.wide {
+            Some(wide) => Some(wide.len()),
+            None => self.text_units,
+        };
+        let upper = known_units.unwrap_or(self.text.len()).saturating_add(piece.len());
+        let mut piece_units = None;
+        if upper > CELL_TEXT_MAX_UTF16 {
+            let current = match known_units {
+                Some(units) => units,
+                None => {
+                    if self.text.len() > CELL_TEXT_MAX_UTF16 * 3 {
+                        return false;
+                    }
+                    let units = self.text.encode_utf16().count();
+                    self.text_units = Some(units);
+                    units
+                }
+            };
+            if current > CELL_TEXT_MAX_UTF16
+                || piece.len() > (CELL_TEXT_MAX_UTF16 - current) * 3
+            {
+                return false;
+            }
+            let pu = if piece.is_ascii() { piece.len() } else { piece.encode_utf16().count() };
+            if pu > CELL_TEXT_MAX_UTF16 - current {
+                return false;
+            }
+            piece_units = Some(pu);
+        }
+        if let Some(wide) = &mut self.wide {
+            wide.extend(piece.encode_utf16());
+        } else {
+            if let Some(units) = self.text_units {
+                let pu = piece_units.unwrap_or_else(|| {
+                    if piece.is_ascii() { piece.len() } else { piece.encode_utf16().count() }
+                });
+                self.text_units = Some(units + pu);
+            }
+            self.text.push_str(piece);
+        }
+        true
+    }
+
     pub fn push(&mut self, text: &CellText) {
         if let Some(new) = text.unpaired_units() {
             let wide = self
@@ -608,12 +743,12 @@ mod tests {
         assert_eq!(unpaired.unpaired_units(), Some(&[0x0041, 0xD800, 0x0042][..]));
 
         // CellText::concat uses stack buffer + interning for short strings, handles long & BiffText
-        let c1 = CellText::from("PRE-").concat(&CellText::from("OK"));
-        let c2 = CellText::from("PRE-").concat(&CellText::from("OK"));
+        let c1 = CellText::from("PRE-").concat(&CellText::from("OK")).unwrap();
+        let c2 = CellText::from("PRE-").concat(&CellText::from("OK")).unwrap();
         assert!(Arc::ptr_eq(&c1, &c2));
         assert_eq!(c1.as_ref(), "PRE-OK");
 
-        let long_c = CellText::from("x".repeat(100)).concat(&CellText::from("y".repeat(60)));
+        let long_c = CellText::from("x".repeat(100)).concat(&CellText::from("y".repeat(60))).unwrap();
         assert_eq!(long_c.len(), 160);
         assert!(long_c.starts_with("xxxx") && long_c.ends_with("yyyy"));
 

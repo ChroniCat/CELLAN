@@ -3903,10 +3903,9 @@ pub(super) fn call_by_id_in(
         })),
         FuncId::Concat => r(|| {
             let mut out = crate::cell_text::CellTextBuffer::default();
-            let mut units = 0;
             for a in args {
                 for v in a.slice() {
-                    append_join_text(&mut out, &mut units, &v.cell_text()?)?;
+                    append_join_text(&mut out, &v.cell_text()?)?;
                 }
             }
             Ok(FValue::Text(out.finish()))
@@ -3916,7 +3915,7 @@ pub(super) fn call_by_id_in(
             lift_broadcast(&arg_refs, |vals| {
                 let mut out = crate::cell_text::CellTextBuffer::default();
                 for v in vals {
-                    out.push(&v.cell_text()?);
+                    append_join_text(&mut out, &v.cell_text()?)?;
                 }
                 Ok(FValue::Text(out.finish()))
             })
@@ -3933,7 +3932,6 @@ pub(super) fn call_by_id_in(
             let ignore_empty = args.get(1).ok_or(ErrKind::Value)?.first().to_bool()?;
             let mut out = crate::cell_text::CellTextBuffer::default();
             let mut first = true;
-            let mut units = 0;
             let mut sep_idx = 0usize;
             for a in args.iter().skip(2) {
                 for v in a.slice() {
@@ -3942,10 +3940,10 @@ pub(super) fn call_by_id_in(
                         continue;
                     }
                     if !first {
-                        append_join_text(&mut out, &mut units, &seps[sep_idx % seps.len()])?;
+                        append_join_text(&mut out, &seps[sep_idx % seps.len()])?;
                         sep_idx += 1;
                     }
-                    append_join_text(&mut out, &mut units, &s)?;
+                    append_join_text(&mut out, &s)?;
                     first = false;
                 }
             }
@@ -3965,9 +3963,11 @@ pub(super) fn call_by_id_in(
                 return Err(ErrKind::Value);
             }
             let n = n_trunc as usize;
-            let char_len = s.chars().count();
-            if char_len.checked_mul(n).is_none_or(|t| t > 32_767)
-                || s.len().checked_mul(n).is_none_or(|t| t > 32_767 * 4)
+            // The cell limit counts UTF-16 units, so an emoji counts twice.
+            let unit_len = s.encode_utf16().count();
+            if unit_len
+                .checked_mul(n)
+                .is_none_or(|t| t > crate::cell_text::CELL_TEXT_MAX_UTF16)
             {
                 return Err(ErrKind::Value);
             }
@@ -3981,6 +3981,9 @@ pub(super) fn call_by_id_in(
                 None => {
                     if old.is_empty() {
                         return Ok(FValue::Text(crate::model::CellText::from_interned_owned(s)));
+                    }
+                    if !substitute_all_fits(&s, &old, &new) {
+                        return Err(ErrKind::Value);
                     }
                     Ok(FValue::Text(crate::model::CellText::from_interned_owned(s.replace(&old, &new))))
                 }
@@ -4003,6 +4006,15 @@ pub(super) fn call_by_id_in(
                         let Some(pos) = s[start..].find(&old) else { break };
                         let pos = start + pos;
                         if occurrence == nth as usize {
+                            let bytes = (s.len() - old.len())
+                                .checked_add(new.len())
+                                .ok_or(ErrKind::Value)?;
+                            if !crate::cell_text::within_cell_text_limit(bytes, || {
+                                s.encode_utf16().count() - old.encode_utf16().count()
+                                    + new.encode_utf16().count()
+                            }) {
+                                return Err(ErrKind::Value);
+                            }
                             let mut out = s;
                             out.replace_range(pos..pos + old.len(), &new);
                             return Ok(FValue::Text(crate::model::CellText::from_interned_owned(out)));
@@ -4022,7 +4034,15 @@ pub(super) fn call_by_id_in(
             }
             let new = v.get(3).copied().unwrap_or(&FValue::Empty).cell_text()?;
             let positions = TextPositions::new(ctx.compatibility_version);
-            Ok(FValue::Text(positions.replace(&s, start_f as usize - 1, count_f as usize, &new)))
+            let (start, count) = (start_f as usize - 1, count_f as usize);
+            // The result never exceeds `s` plus `new`; count exactly only near the cell limit.
+            if s.len().saturating_add(new.len()) > crate::cell_text::CELL_TEXT_MAX_UTF16
+                && positions.replace_utf16_len(&s, start, count, &new)
+                    > crate::cell_text::CELL_TEXT_MAX_UTF16
+            {
+                return Err(ErrKind::Value);
+            }
+            Ok(FValue::Text(positions.replace(&s, start, count, &new)))
         })),
         FuncId::Find | FuncId::Search => r(|| lift_args(args, 3, |v| {
             let needle = v.first().copied().unwrap_or(&FValue::Empty).cell_text()?;
@@ -5622,15 +5642,32 @@ fn ipmt_calc(rate: f64, per: f64, p: f64, pv_: f64, t: f64) -> f64 {
     }
 }
 
-/// The Excel CONCAT/TEXTJOIN result must fit a cell's 32,767 UTF-16 code units.
-fn append_join_text(out: &mut crate::cell_text::CellTextBuffer, units: &mut usize, text: &crate::model::CellText) -> Result<(), ErrKind> {
-    let len = text.unpaired_units().map_or_else(|| text.encode_utf16().count(), |u| u.len());
-    if len > 32_767 - *units {
-        return Err(ErrKind::Calc);
+/// CONCAT/CONCATENATE/TEXTJOIN results must fit a cell's 32,767 UTF-16 code units;
+/// Microsoft documents `#VALUE!` past that, the same error as `&`, REPT and SUBSTITUTE.
+fn append_join_text(out: &mut crate::cell_text::CellTextBuffer, text: &crate::model::CellText) -> Result<(), ErrKind> {
+    if out.try_push(text) { Ok(()) } else { Err(ErrKind::Value) }
+}
+
+/// Whether `SUBSTITUTE(s, old, new)` (every non-overlapping match, like `str::replace`)
+/// fits the cell text limit, decided before the result is allocated.
+fn substitute_all_fits(s: &str, old: &str, new: &str) -> bool {
+    use crate::cell_text::{CELL_TEXT_MAX_UTF16, within_cell_text_limit};
+    if new.len() <= old.len() && s.len() <= CELL_TEXT_MAX_UTF16 {
+        return true;
     }
-    out.push(text);
-    *units += len;
-    Ok(())
+    let hits = s.matches(old).count();
+    let Some(bytes) = hits
+        .checked_mul(new.len())
+        .and_then(|added| (s.len() - hits * old.len()).checked_add(added))
+    else {
+        return false;
+    };
+    within_cell_text_limit(bytes, || {
+        let units = s.encode_utf16().count() - hits * old.encode_utf16().count();
+        hits.checked_mul(new.encode_utf16().count())
+            .and_then(|added| units.checked_add(added))
+            .unwrap_or(usize::MAX)
+    })
 }
 
 fn format_value_in(sys: DateSystem, v: &FValue, fmt: &str) -> Result<String, ErrKind> {
