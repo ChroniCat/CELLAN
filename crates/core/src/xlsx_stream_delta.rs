@@ -1429,9 +1429,10 @@ fn worksheet_inner(
                         hdr = stripped.to_owned();
                     }
                     if page_edit {
-                        let wrapped = format!("{hdr}<sheetData/></worksheet>");
+                        let sd_empty = format!("<{prefix}sheetData/>");
+                        let wrapped = format!("{hdr}{sd_empty}</{root_qname}>");
                         let updated = crate::patch::set_page_setup(&wrapped, &sheet.page);
-                        let Some(pos) = updated.find("<sheetData/>") else {
+                        let Some(pos) = updated.find(&sd_empty) else {
                             return Ok(false);
                         };
                         hdr = updated[..pos].to_owned();
