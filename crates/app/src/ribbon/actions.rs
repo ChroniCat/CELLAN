@@ -335,7 +335,24 @@ impl SheetApp {
             "NormalView" => st.checked = self.doc.view.view_mode == 0,
             "PageLayoutView" => st.checked = self.doc.view.view_mode == 1,
             "PageBreakPreview" => st.checked = self.doc.view.view_mode == 2,
-            "ToggleSpotlight" => st.checked = self.app.prefs.spotlight,
+            "ToggleSpotlight" => {
+                st.checked = self.app.prefs.spotlight;
+                if let Some([r, g, b]) = self.app.prefs.spotlight_color {
+                    st.swatch = Some(egui::Color32::from_rgb(r, g, b));
+                }
+            }
+            "SpotlightModeCrosshair" => {
+                st.checked = self.app.prefs.spotlight
+                    && self.app.prefs.spotlight_mode == crate::spotlight::SpotlightMode::Crosshair as u8;
+            }
+            "SpotlightModeRows" => {
+                st.checked = self.app.prefs.spotlight
+                    && self.app.prefs.spotlight_mode == crate::spotlight::SpotlightMode::Rows as u8;
+            }
+            "SpotlightModeCols" => {
+                st.checked = self.app.prefs.spotlight
+                    && self.app.prefs.spotlight_mode == crate::spotlight::SpotlightMode::Cols as u8;
+            }
             "SplitPanes" | "ViewSplitPanes" => st.checked = self.doc.view.split_panes.is_some(),
             "TableTotals" => {
                 if let Some(t) = self.table_at_sel() {
@@ -2331,6 +2348,29 @@ impl SheetApp {
             "RejectDuplicates" => self.reject_duplicates(),
             "MergeSameCells" => self.merge_same_cells(),
             "ToggleSpotlight" => self.toggle_spotlight(),
+            "SpotlightSettings" => {
+                crate::frame_pipeline::close_status_appearance_popover(ctx);
+                let screen = ctx.screen_rect();
+                let anchor = egui::Rect::from_center_size(
+                    egui::pos2(screen.center().x, screen.top() + crate::ui_kit::TITLE_H + crate::ui_kit::RIBBON_H),
+                    egui::Vec2::splat(1.0),
+                );
+                crate::spotlight::open_popover(
+                    ctx,
+                    anchor,
+                    crate::spotlight::PopoverPlacement::CenterTop,
+                    crate::spotlight::PopoverSource::Command,
+                );
+            }
+            "SpotlightModeCrosshair" => {
+                self.set_spotlight_mode(crate::spotlight::SpotlightMode::Crosshair);
+            }
+            "SpotlightModeRows" => {
+                self.set_spotlight_mode(crate::spotlight::SpotlightMode::Rows);
+            }
+            "SpotlightModeCols" => {
+                self.set_spotlight_mode(crate::spotlight::SpotlightMode::Cols);
+            }
             "InsertCellImage" => self.choose_cell_image(),
             "LoadImageLinks" => self.enable_image_links(),
             "MergeTables" | "SplitTable" | "ReconcileTables" => self.open_data_tool(action),

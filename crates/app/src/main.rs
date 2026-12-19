@@ -101,6 +101,7 @@ mod diagnostic_cache;
 mod filter_choices;
 mod selection_index;
 mod selection_stats;
+mod spotlight;
 #[cfg(test)]
 use selection_stats::{StatsAcc, collect_stats_values, status_stats_rects, status_stats_text};
 mod fill_seq;

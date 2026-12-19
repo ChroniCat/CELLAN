@@ -39,6 +39,8 @@ pub(super) const UI_TEXT_EN: &[(&str, &str)] = &[
     ("点击查看最近状态消息历史", "Click to view recent status message history"),
     ("点击回到 100%", "Click to reset zoom to 100%"),
     ("阅读聚光灯：高亮当前行与当前列", "Reading Spotlight: highlight active row and column"),
+    ("阅读聚光灯：高亮选中行与列（点击开关，点击右侧箭头或右键自定义颜色与样式）", "Reading Spotlight: highlight selected rows and columns (click to toggle, arrow or right-click to customize)"),
+    ("聚光灯颜色、高亮方式与浓度设置", "Spotlight color, highlight mode, and opacity settings"),
     ("切换主题", "Switch Theme"),
     ("页面布局", "Page Layout"),
     ("分页预览", "Page Break Preview"),

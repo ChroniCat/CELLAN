@@ -914,18 +914,75 @@ fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui
 
     // 6. 视图（聚光灯 / 冻结窗格）
     let frozen = host.compact_is_frozen();
-    if overflow_groups.is_empty() && can_fit(&row, 62.0, false) {
+    if overflow_groups.is_empty() && can_fit(&row, 74.0, false) {
         compact_ribbon_sep(&mut row, pal);
-        compact_ribbon_icon_btn(
-            host,
-            &mut row,
-            rc,
-            "ToggleSpotlight",
-            "ToggleSpotlight",
-            Icon::Spotlight,
-            true,
-            crate::i18n::pick("聚光灯阅读模式", "Reading Spotlight"),
+        let spot_st = host.compact_ctl_state("ToggleSpotlight", rc.cur);
+        let spot_tip = crate::i18n::pick(
+            "聚光灯阅读模式（点击开关，点击箭头或右键自定义颜色）",
+            "Reading Spotlight (click to toggle, arrow or right-click to customize color)",
         );
+        let (spot_mr, spot_ar) = row
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let mr = ui_kit::small_on(ui, Icon::Spotlight, spot_st.checked, spot_tip);
+                if let Some(sw) = spot_st.swatch {
+                    let bar_r = Rect::from_min_size(
+                        egui::pos2(mr.rect.left() + 5.0, mr.rect.bottom() - 3.5),
+                        Vec2::new((mr.rect.width() - 10.0).max(8.0), 2.0),
+                    );
+                    ui.painter().rect_filled(bar_r, 1.0, sw);
+                }
+                ui_kit::focus_ring(ui, &mr, mr.rect, 3.0);
+                let ar = ui_kit::arrow_glyph_button(
+                    ui,
+                    Vec2::new(12.0, 24.0),
+                    pal.text_weak,
+                );
+                ui_kit::focus_ring(ui, &ar, ar.rect, 3.0);
+                if mr.hovered() || ar.hovered() {
+                    let pair = mr.rect.union(ar.rect);
+                    ui.painter().rect_stroke(
+                        pair,
+                        4.0,
+                        egui::Stroke::new(1.0_f32, pal.card_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(ar.rect.left(), pair.top() + 3.0),
+                            egui::pos2(ar.rect.left(), pair.bottom() - 3.0),
+                        ],
+                        egui::Stroke::new(1.0_f32, pal.card_border),
+                    );
+                }
+                (mr, ar)
+            })
+            .inner;
+        if rc.a11y {
+            ui_kit::a11y_name(
+                &spot_mr,
+                crate::i18n::pick("聚光灯阅读模式", "Reading Spotlight"),
+                spot_st.enabled,
+                Some(spot_st.checked),
+            );
+            ui_kit::a11y_name(
+                &spot_ar,
+                crate::i18n::pick("聚光灯颜色与样式", "Spotlight color & style"),
+                spot_st.enabled,
+                None,
+            );
+        }
+        if spot_mr.clicked() && spot_st.enabled {
+            host.compact_run_action("ToggleSpotlight", row.ctx());
+        } else if (spot_mr.secondary_clicked() || spot_ar.clicked()) && spot_st.enabled {
+            crate::frame_pipeline::close_status_appearance_popover(row.ctx());
+            crate::spotlight::toggle_popover(
+                row.ctx(),
+                spot_mr.rect.union(spot_ar.rect),
+                crate::spotlight::PopoverPlacement::BelowLeft,
+                crate::spotlight::PopoverSource::CompactRibbon,
+            );
+        }
         let freeze_tip = if frozen {
             crate::i18n::pick("取消冻结窗格", "Unfreeze Panes")
         } else {
@@ -1036,6 +1093,7 @@ fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui
                                 }
                                 6 => {
                                     item(ui, crate::i18n::pick("聚光灯阅读模式", "Reading Spotlight"), Some("ToggleSpotlight"), "ToggleSpotlight");
+                                    item(ui, crate::i18n::pick("聚光灯颜色与样式…", "Spotlight Color & Style…"), None, "SpotlightSettings");
                                     item(
                                         ui,
                                         if frozen {
@@ -2520,7 +2578,17 @@ fn split_a11y(
                                 let galley = layout_text(ui, label, 12.0);
                                 let min_w = (16.0 + 5.0 + galley.size().x + 10.0).max(24.0);
                                 let w = ctl.width.unwrap_or(min_w).max(min_w);
-                                ui_kit::labeled_w_on_galley(ui, icon, Some(galley), w, on, "")
+                                let resp = ui_kit::labeled_w_on_galley(ui, icon, Some(galley), w, on, "");
+                                if ctl.id == "ToggleSpotlight"
+                                    && let Some(sw) = st.swatch
+                                {
+                                    let bar_r = Rect::from_min_size(
+                                        egui::pos2(resp.rect.left() + 6.0, resp.rect.bottom() - 3.5),
+                                        Vec2::new(14.0, 2.0),
+                                    );
+                                    ui.painter().rect_filled(bar_r, 1.0, sw);
+                                }
+                                resp
                             }
                         };
                         if !matches!(ctl.id.as_str(), "Bold" | "Italic" | "Underline" | "FillColor" | "FontColor") {
@@ -2571,7 +2639,12 @@ fn split_a11y(
                     format!("{name} 选项")
                 };
                 if rc.a11y {
-                    ui_kit::a11y_name(&mr, name, enabled, (ctl.id == "Underline").then_some(on));
+                    ui_kit::a11y_name(
+                        &mr,
+                        name,
+                        enabled,
+                        matches!(ctl.id.as_str(), "Underline" | "ToggleSpotlight").then_some(on),
+                    );
                     ui_kit::a11y_name(&ar, &options, enabled, None);
                 }
                 if ar.hovered() {
@@ -2579,7 +2652,7 @@ fn split_a11y(
                 }
             }
             main_clicked = mr.clicked();
-            if ar.clicked() && enabled {
+            if (ar.clicked() || (ctl.id == "ToggleSpotlight" && mr.secondary_clicked())) && enabled {
                 open = true;
                 pos = ar.rect.left_bottom();
             }
@@ -2604,6 +2677,20 @@ fn split_a11y(
             app.chrome.color_popup_pos = Some(pos);
             app.chrome.color_popup = if app.chrome.color_popup == Some(want_font) { None } else { Some(want_font) };
             app.chrome.ribbon_popup = None;
+        } else if ctl.id == "ToggleSpotlight" {
+            app.chrome.ribbon_popup = None;
+            app.chrome.color_popup = None;
+            crate::frame_pipeline::close_status_appearance_popover(ui.ctx());
+            let anchor = Rect::from_min_max(
+                egui::pos2(keytip_rect.left(), keytip_rect.top()),
+                egui::pos2(pos.x + 16.0, pos.y),
+            );
+            crate::spotlight::toggle_popover(
+                ui.ctx(),
+                anchor,
+                crate::spotlight::PopoverPlacement::BelowLeft,
+                crate::spotlight::PopoverSource::Ribbon,
+            );
         } else {
             app.chrome.ribbon_popup = Some(Popup {
                 kind: PopupKind::Menu(menu_def.clone()),

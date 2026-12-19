@@ -6327,6 +6327,21 @@ pub fn color_swatch_picker(
     changed
 }
 
+/// 统一内嵌式 RGB 自由拾色面板（HSV 色相条 + 饱和度/明度方阵 + RGB/Hex 输入），
+/// 供浮层内展开使用，避免二次嵌套 `Area` 弹窗触发外层点击收起冲突。
+pub fn inline_color_picker_rgb(ui: &mut egui::Ui, rgb: &mut [u8; 3]) -> bool {
+    let mut c32 = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let changed = egui::color_picker::color_picker_color32(
+        ui,
+        &mut c32,
+        egui::color_picker::Alpha::Opaque,
+    );
+    if changed {
+        *rgb = [c32.r(), c32.g(), c32.b()];
+    }
+    changed
+}
+
 /// 纯矢量绘制清晰小挂锁图标（杜绝内嵌字体子集缺失 U+1F512 导致方框乱码）
 pub fn draw_padlock(painter: &egui::Painter, rect: Rect, col: Color32) {
     let s = rect.width().min(rect.height());

@@ -2120,8 +2120,9 @@ impl SheetApp {
             }
         }
 
-        // 聚光灯（阅读模式）十字交叉高亮条：在正文与冻结单元格底色之上统一叠加，
-        // 跨越合并单元格并拆为左/右/上/下 4 臂避免活动格自身双重 alpha 叠暗。
+        // 聚光灯（阅读模式）高亮条：联动单选、连续多行/多列及 Ctrl 非连续多选区，
+        // 按冻结/拆分窗格象限与视口精确裁剪，抠除选中单元格本身杜绝双重 alpha 叠暗，
+        // 支持行和列 / 仅高亮行 / 仅高亮列模式及自由配色与浓度调节。
         if self.app.prefs.spotlight {
             let grid_area = Rect::from_min_max(
                 egui::pos2(origin.x + head_w, origin.y + hh),
@@ -2129,75 +2130,172 @@ impl SheetApp {
             )
             .intersect(painter.clip_rect());
             if grid_area.width() > 0.0 && grid_area.height() > 0.0 {
-                let pt = painter.with_clip_rect(grid_area);
                 let canvas_pal = grid_pal.canvas_ui_palette();
-                let alpha = match canvas_pal.theme {
-                    theme::AppTheme::HighContrast => 0.20,
-                    theme::AppTheme::Dark => 0.16,
-                    _ => 0.11,
-                };
-                let spot_col = canvas_pal.accent.gamma_multiply(alpha);
-                let (ar1, ac1, ar2, ac2) = self
-                    .caches.cf_inputs
+                let spot_col =
+                    crate::spotlight::resolve_spotlight_color(&self.app.prefs, canvas_pal);
+                let spot_mode = crate::spotlight::SpotlightMode::from_u8(
+                    self.app.prefs.spotlight_mode,
+                );
+                let primary = self.expand_single_merge_rect(self.sel_rect());
+                let active_block = self
+                    .caches
+                    .cf_inputs
                     .merges
                     .at(self.sel.0, self.sel.1)
                     .unwrap_or((self.sel.0, self.sel.1, self.sel.0, self.sel.1));
-                let ry_min_clip = if !is_split && fy > 0 && ar1 >= fy { body_y } else { grid_area.top() };
-                let cx_min_clip = if !is_split && fx > 0 && ac1 >= fx { body_x } else { grid_area.left() };
-                let ry0_c = view.y.position(ar1).max(ry_min_clip);
-                let ry1_c = view.y.end_position(ar2).min(grid_area.bottom());
-                let cx0_c = view.x.position(ac1).max(cx_min_clip);
-                let cx1_c = view.x.end_position(ac2).min(grid_area.right());
-                let row_vis = ry1_c > ry0_c + 0.5;
-                let col_vis = cx1_c > cx0_c + 0.5;
-                if row_vis {
-                    if col_vis {
-                        if cx0_c > grid_area.left() {
-                            pt.rect_filled(
-                                Rect::from_min_max(egui::pos2(grid_area.left(), ry0_c), egui::pos2(cx0_c, ry1_c)),
-                                0.0,
-                                spot_col,
-                            );
-                        }
-                        if cx1_c < grid_area.right() {
-                            pt.rect_filled(
-                                Rect::from_min_max(egui::pos2(cx1_c, ry0_c), egui::pos2(grid_area.right(), ry1_c)),
-                                0.0,
-                                spot_col,
-                            );
-                        }
-                    } else {
-                        pt.rect_filled(
-                            Rect::from_min_max(egui::pos2(grid_area.left(), ry0_c), egui::pos2(grid_area.right(), ry1_c)),
-                            0.0,
-                            spot_col,
-                        );
+                let sel_idx = (!self.doc.view.extra_sel.is_empty()).then(|| self.selection_index());
+                let size_scale = self.interaction.paint_scale;
+
+                let mut x_strips = Vec::with_capacity(2);
+                if fx > 0 {
+                    let lo = grid_area.left();
+                    let hi = body_x.min(grid_area.right());
+                    if hi > lo + 0.25 {
+                        let cells = visible
+                            .frozen_cols
+                            .iter()
+                            .filter_map(|&c| {
+                                let x0 = view.x.frozen(c).max(lo);
+                                let x1 = (view.x.frozen(c) + cols.size(c)).min(hi);
+                                (x1 > x0 + 0.25).then_some(crate::spotlight::VisibleCellSpan {
+                                    idx: c,
+                                    lo: x0,
+                                    hi: x1,
+                                })
+                            })
+                            .collect();
+                        x_strips.push(crate::spotlight::AxisStrip {
+                            clip_lo: lo,
+                            clip_hi: hi,
+                            cells,
+                        });
                     }
-                }
-                if col_vis {
-                    if row_vis {
-                        if ry0_c > grid_area.top() {
-                            pt.rect_filled(
-                                Rect::from_min_max(egui::pos2(cx0_c, grid_area.top()), egui::pos2(cx1_c, ry0_c)),
-                                0.0,
-                                spot_col,
-                            );
-                        }
-                        if ry1_c < grid_area.bottom() {
-                            pt.rect_filled(
-                                Rect::from_min_max(egui::pos2(cx0_c, ry1_c), egui::pos2(cx1_c, grid_area.bottom())),
-                                0.0,
-                                spot_col,
-                            );
-                        }
-                    } else {
-                        pt.rect_filled(
-                            Rect::from_min_max(egui::pos2(cx0_c, grid_area.top()), egui::pos2(cx1_c, grid_area.bottom())),
-                            0.0,
-                            spot_col,
-                        );
+                    let blo = body_x.max(grid_area.left());
+                    let bhi = grid_area.right();
+                    if bhi > blo + 0.25 {
+                        let cells = visible
+                            .body_cols
+                            .iter()
+                            .filter_map(|&c| {
+                                let x0 = view.x.body(c).max(blo);
+                                let x1 = (view.x.body(c) + cols.size(c) * size_scale).min(bhi);
+                                (x1 > x0 + 0.25).then_some(crate::spotlight::VisibleCellSpan {
+                                    idx: c,
+                                    lo: x0,
+                                    hi: x1,
+                                })
+                            })
+                            .collect();
+                        x_strips.push(crate::spotlight::AxisStrip {
+                            clip_lo: blo,
+                            clip_hi: bhi,
+                            cells,
+                        });
                     }
+                } else {
+                    let lo = grid_area.left();
+                    let hi = grid_area.right();
+                    let cells = visible
+                        .body_cols
+                        .iter()
+                        .filter_map(|&c| {
+                            let x0 = view.x.body(c).max(lo);
+                            let x1 = (view.x.body(c) + cols.size(c) * size_scale).min(hi);
+                            (x1 > x0 + 0.25).then_some(crate::spotlight::VisibleCellSpan {
+                                idx: c,
+                                lo: x0,
+                                hi: x1,
+                            })
+                        })
+                        .collect();
+                    x_strips.push(crate::spotlight::AxisStrip {
+                        clip_lo: lo,
+                        clip_hi: hi,
+                        cells,
+                    });
                 }
+
+                let mut y_strips = Vec::with_capacity(2);
+                if fy > 0 {
+                    let lo = grid_area.top();
+                    let hi = body_y.min(grid_area.bottom());
+                    if hi > lo + 0.25 {
+                        let cells = visible
+                            .frozen_rows
+                            .iter()
+                            .filter_map(|&r| {
+                                let y0 = view.y.frozen(r).max(lo);
+                                let y1 = (view.y.frozen(r) + rows.size(r)).min(hi);
+                                (y1 > y0 + 0.25).then_some(crate::spotlight::VisibleCellSpan {
+                                    idx: r,
+                                    lo: y0,
+                                    hi: y1,
+                                })
+                            })
+                            .collect();
+                        y_strips.push(crate::spotlight::AxisStrip {
+                            clip_lo: lo,
+                            clip_hi: hi,
+                            cells,
+                        });
+                    }
+                    let blo = body_y.max(grid_area.top());
+                    let bhi = grid_area.bottom();
+                    if bhi > blo + 0.25 {
+                        let cells = visible
+                            .body_rows
+                            .iter()
+                            .filter_map(|&r| {
+                                let y0 = view.y.body(r).max(blo);
+                                let y1 = (view.y.body(r) + rows.size(r) * size_scale).min(bhi);
+                                (y1 > y0 + 0.25).then_some(crate::spotlight::VisibleCellSpan {
+                                    idx: r,
+                                    lo: y0,
+                                    hi: y1,
+                                })
+                            })
+                            .collect();
+                        y_strips.push(crate::spotlight::AxisStrip {
+                            clip_lo: blo,
+                            clip_hi: bhi,
+                            cells,
+                        });
+                    }
+                } else {
+                    let lo = grid_area.top();
+                    let hi = grid_area.bottom();
+                    let cells = visible
+                        .body_rows
+                        .iter()
+                        .filter_map(|&r| {
+                            let y0 = view.y.body(r).max(lo);
+                            let y1 = (view.y.body(r) + rows.size(r) * size_scale).min(hi);
+                            (y1 > y0 + 0.25).then_some(crate::spotlight::VisibleCellSpan {
+                                idx: r,
+                                lo: y0,
+                                hi: y1,
+                            })
+                        })
+                        .collect();
+                    y_strips.push(crate::spotlight::AxisStrip {
+                        clip_lo: lo,
+                        clip_hi: hi,
+                        cells,
+                    });
+                }
+
+                let spot_sel = crate::spotlight::SpotlightSelection {
+                    primary,
+                    active_block,
+                    extra_index: sel_idx.as_deref(),
+                };
+                let quads = crate::spotlight::compute_spotlight_quads(
+                    &x_strips,
+                    &y_strips,
+                    &spot_sel,
+                    spot_mode,
+                );
+                crate::spotlight::paint_spotlight_quads(&painter, &quads, spot_col);
             }
         }
 
