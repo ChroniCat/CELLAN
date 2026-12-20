@@ -2859,6 +2859,7 @@ fn collect_clear_keys_for_sheet(
             }
         }
         if policy.writes_styles() {
+            sh.collect_character_formatting_keys_in_rect(rect, &mut keys);
             let skip_col_styles = skip_whole_axis_styles && is_full_col_rect(rect);
             let skip_row_styles = skip_whole_axis_styles && is_full_row_rect(rect);
             if let Some(cap) = style_cap {
@@ -3006,21 +3007,41 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         ClearPart::All => TransferOpKind::ClearAll,
     });
     let primary_rect = host.sel_rect();
-    let (si_cur, rects) = {
+    let (si_cur, raw_sel_rects, rects) = {
         let ctx = host.ctx_mut();
         let mut sel_rects = ctx.extra_sel.to_vec();
         sel_rects.push(primary_rect);
         let vis = visible_rects_for_filter(ctx.wb.sheet(ctx.sheet_idx), &sel_rects);
-        (ctx.sheet_idx, vis)
+        (ctx.sheet_idx, sel_rects, vis)
     };
-    if rects.is_empty() {
+    let mut targets: Vec<(usize, Vec<(u32, u32, u32, u32)>)> = Vec::new();
+    if !rects.is_empty() {
+        targets.push((si_cur, rects.clone()));
+    }
+    {
+        let ctx = host.ctx_mut();
+        if ctx.selected_sheets.contains(&si_cur) {
+            for &si in ctx.selected_sheets {
+                if si == si_cur || si >= ctx.wb.sheets.len() || ctx.wb.sheet(si).is_hidden() {
+                    continue;
+                }
+                let visible = visible_rects_for_filter(ctx.wb.sheet(si), &raw_sel_rects);
+                if !visible.is_empty() {
+                    targets.push((si, visible));
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
         *host.ctx_mut().status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
         return;
     }
     // 数据透视表保护：全选单张原生透视表按 Delete/清除内容或全部时整体删除（可撤销）；
     // 禁止局部清除透视表单元格破坏报表结构。
-    let cur_rect_idx = ClearRectIndex::new(&rects).expect("non-empty rects");
-    if rects_overlap_any_pivot_indexed(host, si_cur, &cur_rect_idx) {
+    let cur_rect_idx = ClearRectIndex::new(&rects);
+    if let Some(cur_idx) = cur_rect_idx.as_ref()
+        && rects_overlap_any_pivot_indexed(host, si_cur, cur_idx)
+    {
         let delete_pid = if policy.writes_cells() && rects.len() == 1 {
             let ctx = host.ctx_mut();
             let (sr1, sc1, sr2, sc2) = rects[0];
@@ -3096,29 +3117,17 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         ClearPart::All => "清除全部",
     };
 
-    // A single-sheet snapshot cannot commit a grouped clear atomically. Build the
-    // visible write set for every selected tab before taking a fast path.
-    let mut targets = vec![(si_cur, rects.clone())];
-    {
-        let ctx = host.ctx_mut();
-        if ctx.selected_sheets.contains(&si_cur) {
-            for &si in ctx.selected_sheets {
-                if si == si_cur || si >= ctx.wb.sheets.len() { continue; }
-                let visible = visible_rects_for_filter(ctx.wb.sheet(si), &rects);
-                if !visible.is_empty() {
-                    targets.push((si, visible));
-                }
-            }
-        }
-    }
     let mut change_runs = false;
     for (si, ranges) in &targets {
-        let target_idx = if *si == si_cur {
+        let target_idx = if *si == si_cur && cur_rect_idx.is_some() {
             None
         } else {
             ClearRectIndex::new(ranges)
         };
-        let idx_ref = target_idx.as_ref().unwrap_or(&cur_rect_idx);
+        let idx_ref = target_idx
+            .as_ref()
+            .or(cur_rect_idx.as_ref())
+            .expect("non-empty target ranges");
         if *si != si_cur && rects_overlap_any_pivot_indexed(host, *si, idx_ref) {
             *host.ctx_mut().status = "不能清除成组工作表中的数据透视表区域".into();
             return;
@@ -3129,12 +3138,17 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         let mut req = AccessRequirements::for_sheet(*si);
         if policy.writes_cells() {
             req.content_rects.clone_from(ranges);
+        }
+        if policy.writes_cells() || policy.writes_styles() {
             let ctx = host.ctx_mut();
             let sh = ctx.wb.sheet(*si);
-            let has_runs = !sh.rich.is_empty()
-                && sh.rich.keys().any(|&(r, c)| idx_ref.contains_point(r, c));
+            let has_runs = (!sh.rich.is_empty()
+                && sh.rich.keys().any(|&(r, c)| idx_ref.contains_point(r, c)))
+                || sh.has_source_character_data_in_rects(ranges);
             change_runs |= has_runs;
-            req.format_cells = has_runs;
+            if policy.writes_cells() {
+                req.format_cells = has_runs;
+            }
         }
         if policy.writes_styles() {
             req.format_cell_rects.clone_from(ranges);
@@ -3145,15 +3159,18 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
     }
 
     // Fast O(pages) CoW batch clear for large/full-sheet non-collab selections (no BTreeSet / CellDelta explosion).
-    if targets.len() == 1 && !host.in_room()
+    if targets.len() == 1
+        && targets[0].0 == si_cur
+        && !host.in_room()
         && (is_giant_axis || total_area > sheetcore::undo::COW_BATCH_THRESHOLD as u64)
     {
         let si = si_cur;
+        let cur_idx = cur_rect_idx.as_ref().expect("non-empty rects for si_cur");
         if policy.writes_cells()
             && {
                 let ctx = host.ctx_mut();
                 let sh = ctx.wb.sheet(si);
-                cur_rect_idx.any_rect_overlaps_partial_array(sh)
+                cur_idx.any_rect_overlaps_partial_array(sh)
             }
         {
             *host.ctx_mut().status = format!("不能只修改数组公式的一部分，不能{what}");
@@ -3166,15 +3183,19 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         if !host.can_paste_validations(carry_dv) {
             return;
         }
-        let (before_sheet, cells_removed, dv_changed, focus) = {
+        let (before_sheet, cells_removed, dv_changed, rich_cleared, focus) = {
             let ctx = host.ctx_mut();
             let before_sheet = ctx.wb.sheet(si).clone();
             let mut cells_removed = 0usize;
+            let mut rich_cleared = false;
             {
                 let sh = ctx.wb.sheet_mut(si);
                 for &(r1, c1, r2, c2) in &rects {
                     if policy.writes_cells() {
                         cells_removed += sh.clear_cells_rect(r1, c1, r2, c2);
+                    }
+                    if !policy.writes_cells() && policy.writes_styles() {
+                        rich_cleared |= sh.strip_character_formatting_rect(r1, c1, r2, c2);
                     }
                 }
                 if policy.writes_styles() {
@@ -3237,7 +3258,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                         sh.notes
                             .keys()
                             .copied()
-                            .filter(|k| cell_ref_hits_clear_index(sh, &cur_rect_idx, k))
+                            .filter(|k| cell_ref_hits_clear_index(sh, cur_idx, k))
                             .collect()
                     };
                     for k in &nks {
@@ -3252,7 +3273,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                         sh.threads
                             .keys()
                             .copied()
-                            .filter(|k| cell_ref_hits_clear_index(sh, &cur_rect_idx, k))
+                            .filter(|k| cell_ref_hits_clear_index(sh, cur_idx, k))
                             .collect()
                     };
                     for k in &tks {
@@ -3272,15 +3293,27 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             if dv_changed {
                 *ctx.last_fill = None;
             }
-            (before_sheet, cells_removed, dv_changed, (si, ctx.sel.0, ctx.sel.1))
+            (
+                before_sheet,
+                cells_removed,
+                dv_changed,
+                rich_cleared,
+                (si, ctx.sel.0, ctx.sel.1),
+            )
         };
         let recalc = if policy.writes_cells() && cells_removed > 0 {
             sheetcore::tx::RecalcScope::Full
         } else {
             sheetcore::tx::RecalcScope::None
         };
-        let undo_id =
-            host.commit_fill_cow_batch_tx(what, si, &before_sheet, focus, recalc, dv_changed);
+        let undo_id = host.commit_fill_cow_batch_tx(
+            what,
+            si,
+            &before_sheet,
+            focus,
+            recalc,
+            dv_changed || rich_cleared,
+        );
         if undo_id.is_some() {
             if !policy.writes_cells() && policy.writes_styles() {
                 host.audit_note_style_rects(what, si, &rects, undo_id);
@@ -3328,6 +3361,8 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
     // so `col_styles`/`row_styles` sync atomically via `AxisStylePatch` without expanding 1M cell
     // style deltas.
     if targets.len() == 1
+        && targets[0].0 == si_cur
+        && let Some(cur_idx) = cur_rect_idx.as_ref()
         && (host.in_room() || host.has_net())
         && {
             let ctx = host.ctx_mut();
@@ -3335,7 +3370,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                 ctx.wb,
                 si_cur,
                 &targets[0].1,
-                &cur_rect_idx,
+                cur_idx,
                 policy,
                 carry_dv,
                 change_runs,
@@ -3408,18 +3443,27 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                     }
                     sh.remove(r, c);
                 }
+                if !policy.writes_cells() && policy.writes_styles() {
+                    if let Some(runs) = sh.rich.get(&(r, c)) {
+                        clear_note_edit.rich.push((target_si, (r, c), Some(runs.clone()), None));
+                    }
+                    sh.strip_character_formatting_cell(r, c);
+                }
                 if policy.writes_styles() && sh.style_of(r, c) != 0 {
                     sh.set_style(r, c, 0);
                 }
             }
             all_deltas.extend(sheetcore::undo::finish(before, sh));
             if policy.writes_comments() && (!sh.notes.is_empty() || !sh.threads.is_empty()) {
-                let comment_idx = if target_si == si_cur {
+                let comment_idx = if target_si == si_cur && cur_rect_idx.is_some() {
                     None
                 } else {
                     ClearRectIndex::new(&rects)
                 };
-                let cidx = comment_idx.as_ref().unwrap_or(&cur_rect_idx);
+                let cidx = comment_idx
+                    .as_ref()
+                    .or(cur_rect_idx.as_ref())
+                    .expect("non-empty comment rects");
                 let mut nks: Vec<_> = if sh.notes.is_empty() {
                     Vec::new()
                 } else {
@@ -3466,6 +3510,10 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         (before_dvs, all_deltas, clear_note_edit)
     };
     if let Some(original) = room_original {
+        if all_deltas.is_empty() && clear_note_edit.is_empty() && !carry_dv {
+            *host.ctx_mut().wb = original;
+            return;
+        }
         if host.submit_room_paste(original, false, false) {
             host.set_repeat_action(RepeatAction::Clear(part));
             *host.ctx_mut().last_fill = None;
@@ -3511,6 +3559,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
     } else {
         sheetcore::tx::RecalcScope::Cells(changed_cell_keys.clone())
     };
+    let invalidate_for_notes = !clear_note_edit.is_empty();
     let note_opt = (!clear_note_edit.is_empty()).then_some(clear_note_edit);
     let action = make_fill_action(what, all_deltas, focus);
     let delegated_sync_ok = host.has_net()
@@ -3537,7 +3586,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             note_opt,
             true,
             recalc,
-            false,
+            invalidate_for_notes,
             &changed_cell_keys,
             true,
         );
@@ -3931,6 +3980,64 @@ fn drag_styles(
     (palette, ids)
 }
 
+fn expand_single_merge_anchor_rect(
+    sh: &sheetcore::Sheet,
+    rect: (u32, u32, u32, u32),
+) -> (u32, u32, u32, u32) {
+    if rect.0 == rect.2
+        && rect.1 == rect.3
+        && let Some(m) = sh.merge_at(rect.0, rect.1)
+        && m.0 == rect.0
+        && m.1 == rect.1
+    {
+        return m;
+    }
+    rect
+}
+
+struct DragMergePlan {
+    src_merges: Vec<(u32, u32, u32, u32)>,
+    dst_merges: Vec<(u32, u32, u32, u32)>,
+}
+
+fn plan_drag_merges(
+    sh: &sheetcore::Sheet,
+    src: (u32, u32, u32, u32),
+    dst: (u32, u32, u32, u32),
+    is_move: bool,
+) -> Result<DragMergePlan, &'static str> {
+    if sh.merges.is_empty() {
+        return Ok(DragMergePlan {
+            src_merges: Vec::new(),
+            dst_merges: Vec::new(),
+        });
+    }
+    let contains = |outer: (u32, u32, u32, u32), m: (u32, u32, u32, u32)| {
+        m.0 >= outer.0 && m.2 <= outer.2 && m.1 >= outer.1 && m.3 <= outer.3
+    };
+    let mut src_merges = Vec::new();
+    for m in sh.merges.overlapping_rect(src.0, src.1, src.2, src.3) {
+        if !contains(src, m) {
+            return Err("不能部分移动或复制合并单元格，请选中完整合并区域");
+        }
+        src_merges.push(m);
+    }
+    let mut dst_merges = Vec::new();
+    for m in sh.merges.overlapping_rect(dst.0, dst.1, dst.2, dst.3) {
+        if is_move && src_merges.contains(&m) {
+            continue;
+        }
+        if !contains(dst, m) {
+            return Err("目标区域包含部分合并单元格，无法覆盖（请调整目标位置或先取消合并）");
+        }
+        dst_merges.push(m);
+    }
+    Ok(DragMergePlan {
+        src_merges,
+        dst_merges,
+    })
+}
+
 /// 拖动选区移动（dr/dc 可正可负）：值、样式、批注、富文本、超链接一起搬。
 pub(crate) fn move_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
     move_selection_with_history(host, dr, dc, true);
@@ -3946,7 +4053,12 @@ pub(crate) fn move_selection_with_history(
     if host.edit_blocked() {
         return false;
     }
-    let (r1, c1, r2, c2) = host.sel_rect();
+    let raw_sel = host.sel_rect();
+    let (si, (r1, c1, r2, c2)) = {
+        let ctx = host.ctx_mut();
+        let si = ctx.sheet_idx;
+        (si, expand_single_merge_anchor_rect(ctx.wb.sheet(si), raw_sel))
+    };
     if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
         *host.ctx_mut().status = "移动选区过大（超过 20 万格），操作已取消".into();
         return false;
@@ -3958,7 +4070,6 @@ pub(crate) fn move_selection_with_history(
     if (nr1, nc1) == (r1, c1) {
         return false;
     }
-    let si = host.ctx_mut().sheet_idx;
     if host.rect_overlaps_any_pivot(si, (r1, c1, r2, c2))
         || host.rect_overlaps_any_pivot(si, (nr1, nc1, nr2, nc2))
     {
@@ -3973,6 +4084,25 @@ pub(crate) fn move_selection_with_history(
         *host.ctx_mut().status = "移动目标超出工作表边界".into();
         return false;
     }
+    if {
+        let sh = host.ctx_mut().wb.sheet(si);
+        sh.hidden_rows.intersects_range(r1, r2) || sh.hidden_rows.intersects_range(nr1, nr2)
+    } {
+        *host.ctx_mut().status =
+            "不能在包含筛选隐藏行的区域执行拖拽移动，请先清除筛选或仅选择连续可见行".into();
+        return false;
+    }
+    let merge_plan = {
+        let sh = host.ctx_mut().wb.sheet(si);
+        match plan_drag_merges(sh, (r1, c1, r2, c2), (nr1, nc1, nr2, nc2), true) {
+            Ok(plan) => plan,
+            Err(msg) => {
+                *host.ctx_mut().status = msg.into();
+                return false;
+            }
+        }
+    };
+    let merges_change = !merge_plan.src_merges.is_empty() || !merge_plan.dst_merges.is_empty();
     let eff_dr = nr1 as i64 - r1 as i64;
     let eff_dc = nc1 as i64 - c1 as i64;
     let ext_rewrites = {
@@ -4017,8 +4147,13 @@ pub(crate) fn move_selection_with_history(
     };
     let mut main_req = AccessRequirements::for_sheet(si)
         .with_content_rect((nr1, nc1, nr2, nc2))
-        .with_source_clear(si, Vec::new(), vec![(r1, c1, r2, c2)], src_styles_change);
-    if dst_styles_change {
+        .with_source_clear(
+            si,
+            Vec::new(),
+            vec![(r1, c1, r2, c2)],
+            src_styles_change || !merge_plan.src_merges.is_empty(),
+        );
+    if dst_styles_change || merges_change {
         main_req = main_req.with_format_rect((nr1, nc1, nr2, nc2));
     }
     let mut keys = sheetcore::undo::rect_keys(r1, c1, r2, c2);
@@ -4087,9 +4222,10 @@ pub(crate) fn move_selection_with_history(
         return false;
     }
     let room_original = host.room_paste_original(true);
-    let (txn, move_note_edit, refs, names_changed, invalidate_render, ext_move_change) = {
+    let (txn, move_note_edit, move_merge_edit, refs, names_changed, invalidate_render, ext_move_change) = {
         let ctx = host.ctx_mut();
         ctx.wb.styles = drag_palette;
+        let before_merges = merges_change.then(|| ctx.wb.sheet(si).merges.to_vec());
         let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
         let before_cf = carry_cf.then(|| ctx.wb.sheet(si).cf.clone());
         let link_changes = if policy.writes_hyperlinks() {
@@ -4192,9 +4328,20 @@ pub(crate) fn move_selection_with_history(
                     }
                 }
             }
+            if merges_change {
+                sh.transfer_drag_merges(
+                    &merge_plan.src_merges,
+                    &merge_plan.dst_merges,
+                    eff_dr,
+                    eff_dc,
+                    true,
+                );
+            }
         }
         sheetcore::undo::NoteUndoEdit::install_links(ctx.wb, &link_changes);
         let move_note_edit = annotations.finish_undo_edit(ctx.wb.sheet(si), si, link_changes);
+        let move_merge_edit = before_merges
+            .and_then(|b| sheetcore::undo::MergeEdit::between(si, &b, &ctx.wb.sheet(si).merges));
         ctx.wb.apply_move_formula_rewrites(&ext_rewrites);
         let names_changed = refs.replay(ctx.wb, true);
         refs.install_cut_rich(ctx.wb, rich);
@@ -4234,7 +4381,15 @@ pub(crate) fn move_selection_with_history(
                 invalidate_render = true;
             }
         }
-        (txn, move_note_edit, refs, names_changed, invalidate_render, movement.to_external_ref_change())
+        (
+            txn,
+            move_note_edit,
+            move_merge_edit,
+            refs,
+            names_changed,
+            invalidate_render,
+            movement.to_external_ref_change(),
+        )
     };
     if let Some(original) = room_original {
         let submitted = host.submit_room_drag(original, keys);
@@ -4266,14 +4421,16 @@ pub(crate) fn move_selection_with_history(
         sheetcore::tx::RecalcScope::Cells(touched)
     };
     let note_opt = (!move_note_edit.is_empty()).then_some(move_note_edit);
-    let action = make_fill_action(label, deltas, (si, nr1, nc1));
+    let mut action = make_fill_action(label, deltas, (si, nr1, nc1));
+    action.merges = move_merge_edit;
+    let invalidate_for_move = invalidate_render || action.merges.is_some();
     let committed = host.commit_fill_move_references_tx(
         action,
         note_opt,
         refs,
         true,
         recalc,
-        invalidate_render,
+        invalidate_for_move,
         &[],
         false,
     );
@@ -4293,7 +4450,11 @@ pub(crate) fn move_selection_with_history(
 
 /// Shift+拖动：把选区「插」到目标位置（整行下移 / 整列右移），Excel 的 shift 拖放。
 pub(crate) fn shift_insert_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
-    let (r1, c1, r2, c2) = host.sel_rect();
+    let raw_sel = host.sel_rect();
+    let (r1, c1, r2, c2) = {
+        let ctx = host.ctx_mut();
+        expand_single_merge_anchor_rect(ctx.wb.sheet(ctx.sheet_idx), raw_sel)
+    };
     let offset = |start: u32, delta: i64| {
         i64::from(start)
             .saturating_add(delta)
@@ -4373,14 +4534,54 @@ pub(crate) fn shift_insert_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
     } else {
         (0, nc1, last_row, last_col)
     };
-    let (idx, src_has_style) = {
+    let (idx, src_has_style, hidden_conflict, merge_err) = {
         let ctx = host.ctx_mut();
         let idx = ctx.sheet_idx;
         let sh = ctx.wb.sheet(idx);
-        let src_has_style =
-            (r1..=r2).any(|r| (c1..=c2).any(|c| sh.style_of(r, c) != 0));
-        (idx, src_has_style)
+        let dst_r2 = dst_r1 + height - 1;
+        let hidden_conflict = sh.hidden_rows.intersects_range(r1, r2)
+            || sh.hidden_rows.intersects_range(dst_r1, dst_r2);
+        let merge_err: Option<&'static str> = if sh.merges.is_empty() {
+            None
+        } else if sh
+            .merges
+            .overlapping_rect(r1, c1, r2, c2)
+            .into_iter()
+            .any(|m| !(m.0 >= r1 && m.2 <= r2 && m.1 >= c1 && m.3 <= c2))
+        {
+            Some("不能部分移动或复制合并单元格，请选中完整合并区域")
+        } else if vertical
+            && sh
+                .merges
+                .overlapping_rect(nr1, c1, nr1, c2)
+                .into_iter()
+                .any(|m| m.0 < nr1 && m.2 >= nr1)
+        {
+            Some("目标位置会切分已有合并单元格，无法插入移动（请调整目标位置或先取消合并）")
+        } else if !vertical
+            && sh
+                .merges
+                .overlapping_rect(r1, nc1, r2, nc1)
+                .into_iter()
+                .any(|m| m.1 < nc1 && m.3 >= nc1)
+        {
+            Some("目标位置会切分已有合并单元格，无法插入移动（请调整目标位置或先取消合并）")
+        } else {
+            None
+        };
+        let src_has_style = (r1..=r2).any(|r| (c1..=c2).any(|c| sh.style_of(r, c) != 0))
+            || sh.merges.any_overlapping_rect(r1, c1, r2, c2);
+        (idx, src_has_style, hidden_conflict, merge_err)
     };
+    if hidden_conflict {
+        *host.ctx_mut().status =
+            "不能在包含筛选隐藏行的区域执行插入移动，请先清除筛选或仅选择连续可见行".into();
+        return;
+    }
+    if let Some(msg) = merge_err {
+        *host.ctx_mut().status = msg.into();
+        return;
+    }
     let req = AccessRequirements::for_sheet(idx)
         .with_content_rect(shifted_rect)
         .with_source_clear(idx, Vec::new(), vec![(r1, c1, r2, c2)], src_has_style);
@@ -4490,7 +4691,12 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
     if host.edit_blocked() {
         return;
     }
-    let (r1, c1, r2, c2) = host.sel_rect();
+    let raw_sel = host.sel_rect();
+    let (si, (r1, c1, r2, c2)) = {
+        let ctx = host.ctx_mut();
+        let si = ctx.sheet_idx;
+        (si, expand_single_merge_anchor_rect(ctx.wb.sheet(si), raw_sel))
+    };
     if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
         *host.ctx_mut().status = "移动选区过大（超过 20 万格），操作已取消".into();
         return;
@@ -4519,7 +4725,6 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
         *host.ctx_mut().status = "复制范围过大（单次最多支持 20 万个单元格）".into();
         return;
     }
-    let si = host.ctx_mut().sheet_idx;
     if host.rect_overlaps_any_pivot(si, (nr1, nc1, nr2, nc2)) {
         *host.ctx_mut().status = "不能复制到数据透视表区域内".into();
         return;
@@ -4527,6 +4732,26 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
     if !host.thread_rects_allowed(si, &[(r1, c1, r2, c2), (nr1, nc1, nr2, nc2)]) {
         return;
     }
+    if {
+        let sh = host.ctx_mut().wb.sheet(si);
+        sh.hidden_rows.intersects_range(r1, r2) || sh.hidden_rows.intersects_range(nr1, nr2)
+    } {
+        *host.ctx_mut().status =
+            "不能在包含筛选隐藏行的区域执行拖拽复制，请先清除筛选或使用 Ctrl+C / Ctrl+V 复制可见单元格"
+                .into();
+        return;
+    }
+    let merge_plan = {
+        let sh = host.ctx_mut().wb.sheet(si);
+        match plan_drag_merges(sh, (r1, c1, r2, c2), (nr1, nc1, nr2, nc2), false) {
+            Ok(plan) => plan,
+            Err(msg) => {
+                *host.ctx_mut().status = msg.into();
+                return;
+            }
+        }
+    };
+    let merges_change = !merge_plan.src_merges.is_empty() || !merge_plan.dst_merges.is_empty();
     let policy = CellTransferPolicy::for_op(TransferOpKind::DragCopy);
     let (drag_palette, dst_styles) = drag_styles(host.ctx_mut().wb, si, (r1, c1, r2, c2));
     let (styles_change, runs_change, links_change) = {
@@ -4549,7 +4774,7 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
         (styles, runs, links)
     };
     let mut req = AccessRequirements::for_sheet(si).with_content_rect((nr1, nc1, nr2, nc2));
-    if styles_change || runs_change {
+    if styles_change || runs_change || merges_change {
         req = req.with_format_rect((nr1, nc1, nr2, nc2));
     }
     if !host.preflight_access(&req, "复制单元格") {
@@ -4580,15 +4805,18 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
     if !host.can_paste_validations(carry_dv) {
         return;
     }
-    let room_original = host.room_paste_original(carry_dv || carry_cf || runs_change || links_change);
+    let room_original = host
+        .room_paste_original(carry_dv || carry_cf || runs_change || links_change || merges_change);
     let before_metadata = (room_original.is_none() && (runs_change || links_change))
         .then(|| host.ctx_mut().wb.sheet(si).clone());
     let dst_keys = sheetcore::undo::rect_keys(nr1, nc1, nr2, nc2);
-    let (before_dv, before_cf, txn, annotations, rich_or_links_changed) = {
+    let (before_dv, before_cf, before_merges, txn, annotations, rich_or_links_changed) = {
         let ctx = host.ctx_mut();
         ctx.wb.styles = drag_palette;
         let before_dv = (carry_dv && room_original.is_none()).then(|| ctx.wb.sheet(si).dv.clone());
         let before_cf = (carry_cf && room_original.is_none()).then(|| ctx.wb.sheet(si).cf.clone());
+        let before_merges =
+            (merges_change && room_original.is_none()).then(|| ctx.wb.sheet(si).merges.to_vec());
         let txn = capture_sheet_txn(ctx.wb, si, &dst_keys);
         // 先把源区域的快照取出来（不改源；空单元格的样式一并保留）
         let w = (c2 - c1 + 1) as usize;
@@ -4688,8 +4916,24 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
             if carry_cf {
                 copied_cf.paste_plan(sh, &transfer_plan);
             }
+            if merges_change {
+                sh.transfer_drag_merges(
+                    &merge_plan.src_merges,
+                    &merge_plan.dst_merges,
+                    eff_dr,
+                    eff_dc,
+                    false,
+                );
+            }
         }
-        (before_dv, before_cf, txn, annotations, rich_or_links_changed)
+        (
+            before_dv,
+            before_cf,
+            before_merges,
+            txn,
+            annotations,
+            rich_or_links_changed,
+        )
     };
     if let Some(original) = room_original {
         if host.submit_room_paste(original, false, false) {
@@ -4699,7 +4943,7 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
         }
         return;
     }
-    let (deltas, copy_note_edit, changed_old_dv, changed_old_cf, style_sids) = {
+    let (deltas, copy_note_edit, copy_merge_edit, changed_old_dv, changed_old_cf, style_sids) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
         let deltas = sheetcore::undo::finish(txn, sh);
@@ -4708,6 +4952,8 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
         } else {
             annotations.finish_undo_edit(sh, si, Vec::new())
         };
+        let copy_merge_edit =
+            before_merges.and_then(|b| sheetcore::undo::MergeEdit::between(si, &b, &sh.merges));
         let changed_old_dv = before_dv.filter(|old| *old != sh.dv);
         let changed_old_cf = before_cf.filter(|old| *old != sh.cf);
         let style_sids: Vec<(u32, u32, u16)> = deltas
@@ -4715,10 +4961,18 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
             .filter(|d| d.before_style != d.after_style)
             .map(|d| (d.row, d.col, d.after_style))
             .collect();
-        (deltas, copy_note_edit, changed_old_dv, changed_old_cf, style_sids)
+        (
+            deltas,
+            copy_note_edit,
+            copy_merge_edit,
+            changed_old_dv,
+            changed_old_cf,
+            style_sids,
+        )
     };
     if deltas.is_empty()
         && copy_note_edit.is_empty()
+        && copy_merge_edit.is_none()
         && changed_old_dv.is_none()
         && changed_old_cf.is_none()
     {
@@ -4734,16 +4988,19 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
         sheetcore::tx::RecalcScope::Cells(cell_keys.clone())
     };
     let note_opt = (!copy_note_edit.is_empty()).then_some(copy_note_edit);
-    let action = make_fill_action("复制单元格", deltas, (si, nr1, nc1));
+    let mut action = make_fill_action("复制单元格", deltas, (si, nr1, nc1));
+    action.merges = copy_merge_edit;
     let delegated_sync_ok = host.has_net()
         && changed_old_dv.is_none()
         && changed_old_cf.is_none()
+        && action.merges.is_none()
         && !rich_or_links_changed
         && note_opt
             .as_ref()
             .is_none_or(|rn| rn.rich.iter().all(|(_, _, _, a)| a.is_none()));
     let _delegated_scope =
         delegated_sync_ok.then(crate::collab_session::scoped_delegated_post_commit_sync);
+    let invalidate_for_copy = rich_or_links_changed || action.merges.is_some();
     let committed = if changed_old_dv.is_some() || changed_old_cf.is_some() {
         let mut refs = sheetcore::undo::MoveReferences::default();
         {
@@ -4771,7 +5028,7 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
             note_opt,
             true,
             recalc,
-            rich_or_links_changed,
+            invalidate_for_copy,
             &cell_keys,
             true,
         )

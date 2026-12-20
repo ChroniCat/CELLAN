@@ -84,7 +84,10 @@ impl Request {
             }
             let n = &mut counts[(k.col - left) as usize];
             n.used += 1;
-            if input.is_literal() && !sheet.rich.contains_key(&(k.row, k.col)) {
+            if input.is_literal()
+                && !sheet.rich.contains_key(&(k.row, k.col))
+                && !sheet.has_source_character_data(k.row, k.col)
+            {
                 n.first.get_or_insert(k.row);
                 n.last = Some(k.row);
                 n.literals += 1;
@@ -107,7 +110,12 @@ impl Request {
             }
             let evidence = match (n.first, n.last) {
                 (Some(a), Some(b)) => (a, b, n.literals),
-                _ if top > 0 && visible(top - 1) && sheet.input_state(top - 1, c).is_literal() => {
+                _ if top > 0
+                    && visible(top - 1)
+                    && sheet.input_state(top - 1, c).is_literal()
+                    && !sheet.rich.contains_key(&(top - 1, c))
+                    && !sheet.has_source_character_data(top - 1, c) =>
+                {
                     (top - 1, top - 1, 1)
                 }
                 _ => continue,
@@ -138,6 +146,7 @@ impl Request {
                 let literal = |c| {
                     sheet.input_state(k.row, c).is_literal()
                         && !sheet.rich.contains_key(&(k.row, c))
+                        && !sheet.has_source_character_data(k.row, c)
                 };
                 if visible(k.row) && literal(cols[0]) && !cols.iter().copied().all(literal) {
                     return Err("多列示例未对齐，请将示例放在相同的行或单独填充一列".into());

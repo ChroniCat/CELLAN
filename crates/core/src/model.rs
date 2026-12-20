@@ -2688,6 +2688,241 @@ impl Sheet {
             .is_some()
     }
 
+    /// Sparse O(pages * non-numeric slabs) check for whether any cell in `rects`
+    /// carries BIFF8 source character resources (`BiffText`).
+    pub fn has_source_character_data_in_rects(&self, rects: &[(u32, u32, u32, u32)]) -> bool {
+        if self.cells.is_empty() {
+            return false;
+        }
+        for &(r1, c1, r2, c2) in rects {
+            if r1 > r2 || c1 > c2 {
+                continue;
+            }
+            let p1 = r1 / crate::store::PAGE_ROWS;
+            let p2 = r2 / crate::store::PAGE_ROWS;
+            for (pi, page) in self.cells.iter_pages_in(p1, p2) {
+                let base = pi * crate::store::PAGE_ROWS;
+                let start_ro = r1.saturating_sub(base);
+                let end_ro = page.n_rows.min((r2 - base).saturating_add(1));
+                if start_ro >= end_ro {
+                    continue;
+                }
+                for (_, slab) in page.cols.iter_entries_in(c1, c2) {
+                    let mut found = false;
+                    match slab.as_ref() {
+                        crate::store::ColSlab::Numbers(_) => {}
+                        crate::store::ColSlab::Values(vs) => {
+                            vs.for_each_occupied(|ro, v| {
+                                let ro = ro as u32;
+                                if !found
+                                    && ro >= start_ro
+                                    && ro < end_ro
+                                    && let Value::Text(t) = v
+                                    && t.biff_text().is_some()
+                                {
+                                    found = true;
+                                }
+                            });
+                        }
+                        crate::store::ColSlab::Mixed(cs) => {
+                            cs.for_each_occupied(|ro, c| {
+                                let ro = ro as u32;
+                                if !found
+                                    && ro >= start_ro
+                                    && ro < end_ro
+                                    && c.biff_text().is_some()
+                                {
+                                    found = true;
+                                }
+                            });
+                        }
+                    }
+                    if found {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Collect all coordinates in `rect` carrying character-level formatting (`Sheet::rich`
+    /// runs or BIFF8 `BiffText` source character resources).
+    pub fn collect_character_formatting_keys_in_rect(
+        &self,
+        rect: (u32, u32, u32, u32),
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        let (r1, c1, r2, c2) = rect;
+        if r1 > r2 || c1 > c2 {
+            return;
+        }
+        if !self.rich.is_empty() {
+            for &(r, c) in self.rich.keys() {
+                if r >= r1 && r <= r2 && c >= c1 && c <= c2 {
+                    out.push((r, c));
+                }
+            }
+        }
+        if self.cells.is_empty() {
+            return;
+        }
+        let p1 = r1 / crate::store::PAGE_ROWS;
+        let p2 = r2 / crate::store::PAGE_ROWS;
+        for (pi, page) in self.cells.iter_pages_in(p1, p2) {
+            let base = pi * crate::store::PAGE_ROWS;
+            let start_ro = r1.saturating_sub(base);
+            let end_ro = page.n_rows.min((r2 - base).saturating_add(1));
+            if start_ro >= end_ro {
+                continue;
+            }
+            for (col, slab) in page.cols.iter_entries_in(c1, c2) {
+                match slab.as_ref() {
+                    crate::store::ColSlab::Numbers(_) => {}
+                    crate::store::ColSlab::Values(vs) => {
+                        vs.for_each_occupied(|ro, v| {
+                            let ro = ro as u32;
+                            if ro >= start_ro
+                                && ro < end_ro
+                                && let Value::Text(t) = v
+                                && t.biff_text().is_some()
+                            {
+                                out.push((base + ro, col));
+                            }
+                        });
+                    }
+                    crate::store::ColSlab::Mixed(cs) => {
+                        cs.for_each_occupied(|ro, c| {
+                            let ro = ro as u32;
+                            if ro >= start_ro && ro < end_ro && c.biff_text().is_some() {
+                                out.push((base + ro, col));
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clear character-level rich-text runs (`Sheet::rich`) and BIFF8 `BiffText` character
+    /// formatting on `(row, col)` while preserving the cell's plain text string.
+    pub fn strip_character_formatting_cell(&mut self, row: u32, col: u32) -> bool {
+        let mut changed = false;
+        if !self.rich.is_empty() && self.rich.remove(&(row, col)).is_some() {
+            self.rich_dirty = true;
+            changed = true;
+        }
+        let plain = self
+            .authored_input(row, col)
+            .and_then(|cell| match (&cell.formula, &cell.value) {
+                (None, Value::Text(t)) if t.biff_text().is_some() => Some(t.as_ref().to_owned()),
+                _ => None,
+            });
+        if let Some(plain) = plain {
+            self.set(
+                row,
+                col,
+                Cell {
+                    value: Value::text(plain),
+                    formula: None,
+                },
+            );
+            changed = true;
+        }
+        if changed {
+            self.bump_display_style_revision();
+        }
+        changed
+    }
+
+    /// Sparse O(rich + non-numeric slabs) clear of character-level rich runs and BIFF8
+    /// `BiffText` formatting inside `r1..=r2, c1..=c2` while keeping plain text intact.
+    pub fn strip_character_formatting_rect(
+        &mut self,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+    ) -> bool {
+        if r1 > r2 || c1 > c2 {
+            return false;
+        }
+        let mut changed = false;
+        if !self.rich.is_empty() {
+            let rich_keys: Vec<(u32, u32)> = self
+                .rich
+                .keys()
+                .copied()
+                .filter(|&(r, c)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
+                .collect();
+            for pos in rich_keys {
+                if self.rich.remove(&pos).is_some() {
+                    self.rich_dirty = true;
+                    changed = true;
+                }
+            }
+        }
+        let mut biff_cells: Vec<(u32, u32, String)> = Vec::new();
+        if !self.cells.is_empty() {
+            let p1 = r1 / crate::store::PAGE_ROWS;
+            let p2 = r2 / crate::store::PAGE_ROWS;
+            for (pi, page) in self.cells.iter_pages_in(p1, p2) {
+                let base = pi * crate::store::PAGE_ROWS;
+                let start_ro = r1.saturating_sub(base);
+                let end_ro = page.n_rows.min((r2 - base).saturating_add(1));
+                if start_ro >= end_ro {
+                    continue;
+                }
+                for (col, slab) in page.cols.iter_entries_in(c1, c2) {
+                    match slab.as_ref() {
+                        crate::store::ColSlab::Numbers(_) => {}
+                        crate::store::ColSlab::Values(vs) => {
+                            vs.for_each_occupied(|ro, v| {
+                                let ro = ro as u32;
+                                if ro >= start_ro
+                                    && ro < end_ro
+                                    && let Value::Text(t) = v
+                                    && t.biff_text().is_some()
+                                {
+                                    biff_cells.push((base + ro, col, t.as_ref().to_owned()));
+                                }
+                            });
+                        }
+                        crate::store::ColSlab::Mixed(cs) => {
+                            cs.for_each_occupied(|ro, c| {
+                                let ro = ro as u32;
+                                if ro >= start_ro
+                                    && ro < end_ro
+                                    && let (None, Value::Text(t)) = (&c.formula, &c.value)
+                                    && t.biff_text().is_some()
+                                {
+                                    biff_cells.push((base + ro, col, t.as_ref().to_owned()));
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for (r, c, plain) in biff_cells {
+            if !self.spilled.contains(&CellRef::new(r, c)) {
+                self.set(
+                    r,
+                    c,
+                    Cell {
+                        value: Value::text(plain),
+                        formula: None,
+                    },
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_display_style_revision();
+        }
+        changed
+    }
+
     /// Plan a leading/trailing whitespace trim for an authored literal text cell at `(row, col)`,
     /// preserving character-level `RichRun`s and BIFF8 source character resources (`BiffText`) on
     /// the remaining characters.
@@ -3892,6 +4127,95 @@ impl Sheet {
     pub fn unmerge_rects(&mut self, rects: &[(u32, u32, u32, u32)]) {
         if self.merges.unmerge_rects(rects) {
             self.merges_dirty = true;
+        }
+    }
+
+    /// Atomically move or copy fully-contained source merges by `(dr, dc)` while clearing
+    /// overwritten destination merges. Callers must pre-verify no partial merge slicing.
+    pub fn transfer_drag_merges(
+        &mut self,
+        src_merges: &[(u32, u32, u32, u32)],
+        dst_merges: &[(u32, u32, u32, u32)],
+        dr: i64,
+        dc: i64,
+        move_src: bool,
+    ) {
+        if src_merges.is_empty() && dst_merges.is_empty() {
+            return;
+        }
+        let mut to_remove: Vec<(u32, u32, u32, u32)> =
+            Vec::with_capacity(dst_merges.len() + if move_src { src_merges.len() } else { 0 });
+        to_remove.extend_from_slice(dst_merges);
+        if move_src {
+            to_remove.extend_from_slice(src_merges);
+        }
+        if !to_remove.is_empty() {
+            self.unmerge_rects(&to_remove);
+        }
+        if !src_merges.is_empty() {
+            let shifted = src_merges.iter().map(|&(mr1, mc1, mr2, mc2)| {
+                (
+                    (i64::from(mr1) + dr) as u32,
+                    (i64::from(mc1) + dc) as u32,
+                    (i64::from(mr2) + dr) as u32,
+                    (i64::from(mc2) + dc) as u32,
+                )
+            });
+            self.merge_ranges(shifted);
+        }
+    }
+
+    /// Tile relative format-painter merge rects inside `target` without overlapping existing merges.
+    pub fn apply_painter_merges(
+        &mut self,
+        merges: &[(u32, u32, u32, u32)],
+        target: (u32, u32, u32, u32),
+        sh: u32,
+        sw: u32,
+    ) {
+        const MAX_PAINTER_TILED_MERGES: usize = 100_000;
+        const MAX_PAINTER_MERGE_CHECKS: usize = 200_000;
+        if merges.is_empty() || sh == 0 || sw == 0 {
+            return;
+        }
+        let (tr1, tc1, tr2, tc2) = target;
+        let mut to_add: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut checks = 0usize;
+        let mut tr_off = 0u32;
+        'merges_outer: while tr1.saturating_add(tr_off) <= tr2 {
+            let mut tc_off = 0u32;
+            while tc1.saturating_add(tc_off) <= tc2 {
+                for &(dr1, dc1, dr2, dc2) in merges {
+                    checks += 1;
+                    if checks > MAX_PAINTER_MERGE_CHECKS {
+                        break 'merges_outer;
+                    }
+                    let nr1 = tr1 + tr_off + dr1;
+                    let nc1 = tc1 + tc_off + dc1;
+                    let nr2 = tr1 + tr_off + dr2;
+                    let nc2 = tc1 + tc_off + dc2;
+                    if nr2 <= tr2
+                        && nc2 <= tc2
+                        && !self.merges.any_overlapping_rect(nr1, nc1, nr2, nc2)
+                    {
+                        to_add.push((nr1, nc1, nr2, nc2));
+                        if to_add.len() >= MAX_PAINTER_TILED_MERGES {
+                            break 'merges_outer;
+                        }
+                    }
+                }
+                let Some(next_c) = tc_off.checked_add(sw) else {
+                    break;
+                };
+                tc_off = next_c;
+            }
+            let Some(next_r) = tr_off.checked_add(sh) else {
+                break;
+            };
+            tr_off = next_r;
+        }
+        if !to_add.is_empty() {
+            self.merge_ranges(to_add);
         }
     }
 
@@ -6680,6 +7004,350 @@ impl Workbook {
         sheet.remap_style_rect(rect.0, rect.1, rect.2, rect.3, |old_id| {
             cache.map(styles, old_id, f)
         })
+    }
+
+    /// Coordinate-aware cell style update across explicit `keys` on `sheet_idx`, returning
+    /// `(row, col, before_style, after_style)` wire items when `collect_wire` is true.
+    pub fn apply_style_coords_xy(
+        &mut self,
+        sheet_idx: usize,
+        keys: &[(u32, u32)],
+        collect_wire: bool,
+        mut f: impl FnMut(&mut crate::style::CellStyle, u32, u32),
+    ) -> Vec<(u32, u32, crate::style::CellStyle, crate::style::CellStyle)> {
+        let styles = &mut self.styles;
+        let sheet = &mut self.sheets[sheet_idx];
+        let mut wire = if collect_wire {
+            Vec::with_capacity(keys.len())
+        } else {
+            Vec::new()
+        };
+        for &(r, c) in keys {
+            let old = sheet.style_of(r, c);
+            let before_st = styles.get(old).clone();
+            let mut st = before_st.clone();
+            f(&mut st, r, c);
+            let id = styles.intern_derived(old, st);
+            if id == old {
+                continue;
+            }
+            sheet.set_style(r, c, id);
+            if collect_wire {
+                let after_st = styles.get(id).clone();
+                wire.push((r, c, before_st, after_st));
+            }
+        }
+        wire
+    }
+
+    /// Bulk-unmerge the specified rects on `sheet_idx`.
+    pub fn unmerge_sheet_rects(&mut self, sheet_idx: usize, rects: &[(u32, u32, u32, u32)]) {
+        self.sheets[sheet_idx].unmerge_rects(rects);
+    }
+
+    /// Apply Merge Across over visible row bands `(vr1, c1, vr2, c2)` on `sheet_idx`,
+    /// clearing non-leftmost cells and creating one horizontal merge per visible row.
+    /// Returns the coordinates of non-blank cells cleared.
+    pub fn apply_merge_across_visible_rects(
+        &mut self,
+        sheet_idx: usize,
+        vis_rects: &[(u32, u32, u32, u32)],
+    ) -> Vec<(u32, u32)> {
+        let sheet = &mut self.sheets[sheet_idx];
+        let mut cleared_keys = Vec::new();
+        let mut new_merges = Vec::new();
+        for &(vr1, c1, vr2, c2) in vis_rects {
+            sheet.unmerge_range(vr1, c1, vr2, c2);
+            if c1 < c2 {
+                let prev_len = cleared_keys.len();
+                cleared_keys.extend(
+                    sheet
+                        .iter_rect_views((vr1, c1 + 1, vr2, c2))
+                        .filter(|(_, cell)| !cell.is_blank())
+                        .map(|(k, _)| (k.row, k.col)),
+                );
+                if cleared_keys.len() > prev_len {
+                    sheet.clear_cells_rect(vr1, c1 + 1, vr2, c2);
+                }
+                for r in vr1..=vr2 {
+                    new_merges.push((r, c1, r, c2));
+                }
+            }
+        }
+        if !new_merges.is_empty() {
+            sheet.merge_ranges(new_merges);
+        }
+        cleared_keys
+    }
+
+    /// Large-selection CoW format painter application across one or more visible target rects.
+    /// Applies styles, optional tiled merges, and optional tiled CF in one pass; returns
+    /// `true` if any periodic pattern was clamped to the used-data budget.
+    pub fn apply_format_painter_cow_rects(
+        &mut self,
+        sheet_idx: usize,
+        pattern: &[Vec<u16>],
+        merges: &[(u32, u32, u32, u32)],
+        targets: &[((u32, u32, u32, u32), bool)],
+        mut apply_cf: impl FnMut(&mut crate::cf::CfSheet, &str, (u32, u32, u32, u32)) -> bool,
+    ) -> bool {
+        let sh = pattern.len() as u32;
+        let sw = pattern.first().map_or(0, Vec::len) as u32;
+        if sh == 0 || sw == 0 {
+            return false;
+        }
+        let max_r = crate::sync::MAX_ROWS - 1;
+        let max_c = crate::sync::MAX_COLS - 1;
+        let row_uniform = (1..sh as usize).all(|r| pattern[r] == pattern[0]);
+        let col_uniform = pattern.iter().all(|row| row.iter().all(|&sid| sid == row[0]));
+        let all_uniform = row_uniform && col_uniform;
+        let sheet = &mut self.sheets[sheet_idx];
+        let sheet_name = sheet.name.clone();
+        let mut clamped_note = false;
+
+        let effective_max_row = |s: &Sheet| -> Option<u32> {
+            s.used_bounds()
+                .map(|b| b.2)
+                .into_iter()
+                .chain(s.styles.max_coords().map(|c| c.0))
+                .chain(s.row_styles.max_index())
+                .max()
+        };
+
+        for &((tr1, tc1, tr2, tc2), allow_merges) in targets {
+            if tr1 > tr2 || tc1 > tc2 {
+                continue;
+            }
+            let full_cols = tr1 == 0 && tr2 >= 1_000_000;
+            let full_rows = tc1 == 0 && tc2 >= 16_000;
+            let full_sheet = full_cols && full_rows;
+            let mut eff_target = (tr1, tc1, tr2, tc2);
+            if full_sheet && row_uniform {
+                if !sheet.row_styles.is_empty() {
+                    sheet.row_styles.clear();
+                    sheet.row_styles_dirty = true;
+                }
+                sheet.clear_explicit_styles_in_rect(0, 0, max_r, max_c);
+                if all_uniform {
+                    sheet.set_col_style_range(0, max_c, pattern[0][0]);
+                } else {
+                    sheet.set_col_styles_batch(
+                        (0..=max_c).map(|c| (c, pattern[0][(c % sw) as usize])),
+                        (max_c + 1) as usize,
+                    );
+                }
+            } else if full_cols && !full_rows && row_uniform {
+                sheet.clear_explicit_styles_in_rect(0, tc1, max_r, tc2);
+                if all_uniform {
+                    sheet.set_col_style_range(tc1, tc2, pattern[0][0]);
+                } else {
+                    sheet.set_col_styles_batch(
+                        (tc1..=tc2).map(|c| (c, pattern[0][((c - tc1) % sw) as usize])),
+                        (tc2 - tc1 + 1) as usize,
+                    );
+                }
+                if !sheet.row_styles.is_empty() {
+                    let row_spans: Vec<crate::StyleSpan> = sheet.row_styles.spans().to_vec();
+                    for sp in row_spans {
+                        if all_uniform {
+                            if sp.style_id != pattern[0][0] {
+                                sheet.set_style_rect(sp.start, tc1, sp.end, tc2, pattern[0][0]);
+                            }
+                        } else {
+                            for c in tc1..=tc2 {
+                                let sid = pattern[0][((c - tc1) % sw) as usize];
+                                if sp.style_id != sid {
+                                    sheet.set_style_rect(sp.start, c, sp.end, c, sid);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if full_rows && !full_cols && all_uniform {
+                let sid = pattern[0][0];
+                if sid == 0 {
+                    sheet.clear_full_width_row_styles(&[(tr1, tr2)]);
+                } else {
+                    sheet.clear_explicit_styles_in_rect(tr1, 0, tr2, max_c);
+                    sheet.set_row_style_range(tr1, tr2, sid);
+                }
+            } else if all_uniform {
+                sheet.set_style_rect(tr1, tc1, tr2, tc2, pattern[0][0]);
+            } else if row_uniform {
+                let eff_c2 = if full_rows {
+                    let used_c = sheet
+                        .used_bounds()
+                        .map(|b| b.3)
+                        .unwrap_or(0)
+                        .max(sheet.styles.max_coords().map(|c| c.1).unwrap_or(0))
+                        .max(tc1.saturating_add(sw.saturating_sub(1)));
+                    used_c.min(tc2)
+                } else {
+                    tc2
+                };
+                eff_target.3 = eff_c2;
+                for col in tc1..=eff_c2 {
+                    let sid = pattern[0][((col - tc1) % sw) as usize];
+                    sheet.set_style_rect(tr1, col, tr2, col, sid);
+                }
+            } else if full_rows
+                && col_uniform
+                && (tr2 - tr1) < 65_536
+                && pattern.iter().all(|r| r[0] != 0)
+            {
+                sheet.clear_explicit_styles_in_rect(tr1, 0, tr2, max_c);
+                sheet.set_row_styles_batch(
+                    (tr1..=tr2).map(|r| (r, pattern[((r - tr1) % sh) as usize][0])),
+                    (tr2 - tr1 + 1) as usize,
+                );
+            } else {
+                const MAX_PAINTER_PERIODIC_CELLS: u64 = 2_000_000;
+                let mut eff_r2 = tr2;
+                let mut eff_c2 = tc2;
+                if tr2 >= 1_000_000 {
+                    let max_used_r = effective_max_row(sheet)
+                        .unwrap_or(0)
+                        .max(tr1.saturating_add(sh.saturating_sub(1)));
+                    eff_r2 = eff_r2.min(max_used_r);
+                }
+                if tc2 >= 16_000 {
+                    let max_used_c = sheet
+                        .used_bounds()
+                        .map(|b| b.3)
+                        .unwrap_or(0)
+                        .max(sheet.styles.max_coords().map(|c| c.1).unwrap_or(0))
+                        .max(tc1.saturating_add(sw.saturating_sub(1)));
+                    eff_c2 = eff_c2.min(max_used_c);
+                }
+                let cols_w = u64::from(eff_c2.saturating_sub(tc1) + 1);
+                if u64::from(eff_r2.saturating_sub(tr1) + 1).saturating_mul(cols_w)
+                    > MAX_PAINTER_PERIODIC_CELLS
+                {
+                    let max_rows_allowed = (MAX_PAINTER_PERIODIC_CELLS / cols_w.max(1)).max(1);
+                    eff_r2 = tr1
+                        .saturating_add((max_rows_allowed as u32).saturating_sub(1))
+                        .min(eff_r2);
+                    clamped_note = true;
+                }
+                eff_target = (tr1, tc1, eff_r2, eff_c2);
+                for col in tc1..=eff_c2 {
+                    let pat_c = ((col - tc1) % sw) as usize;
+                    let first_sid = pattern[0][pat_c];
+                    if (1..sh as usize).all(|pr| pattern[pr][pat_c] == first_sid) {
+                        sheet.set_style_rect(tr1, col, eff_r2, col, first_sid);
+                    } else {
+                        let mut row = tr1;
+                        while row <= eff_r2 {
+                            let sid = pattern[((row - tr1) % sh) as usize][pat_c];
+                            let mut run_end = row;
+                            while run_end < eff_r2
+                                && pattern[((run_end + 1 - tr1) % sh) as usize][pat_c] == sid
+                            {
+                                run_end += 1;
+                            }
+                            sheet.set_style_rect(row, col, run_end, col, sid);
+                            row = run_end + 1;
+                        }
+                    }
+                }
+            }
+            if allow_merges && !merges.is_empty() {
+                sheet.apply_painter_merges(merges, eff_target, sh, sw);
+            }
+            if apply_cf(&mut sheet.cf, &sheet_name, eff_target) {
+                sheet.cf_dirty = true;
+                sheet.bump_display_style_revision();
+            }
+        }
+        clamped_note
+    }
+
+    /// Standard-size format painter application across one or more visible target rects
+    /// (`(vis_rect, tile_origin, allow_merges)`), returning cell deltas, collab style wire
+    /// records, before/after merges, and whether CF changed.
+    #[allow(clippy::type_complexity)]
+    pub fn apply_format_painter_deltas(
+        &mut self,
+        sheet_idx: usize,
+        pattern: &[Vec<u16>],
+        merges: &[(u32, u32, u32, u32)],
+        targets: &[((u32, u32, u32, u32), (u32, u32), bool)],
+        collect_wire: bool,
+        mut apply_cf: impl FnMut(&mut crate::cf::CfSheet, &str, (u32, u32, u32, u32)) -> bool,
+    ) -> (
+        Vec<crate::undo::CellDelta>,
+        Vec<(u32, u32, crate::style::CellStyle, crate::style::CellStyle)>,
+        Vec<(u32, u32, u32, u32)>,
+        Vec<(u32, u32, u32, u32)>,
+        bool,
+    ) {
+        let sh = pattern.len() as u32;
+        let sw = pattern.first().map_or(0, Vec::len) as u32;
+        let styles = &self.styles;
+        let sheet = &mut self.sheets[sheet_idx];
+        let before_merges = sheet.merges.to_vec();
+        let sheet_name = sheet.name.clone();
+        let mut changes = Vec::new();
+        let mut wire = Vec::new();
+        let mut seen = (targets.len() > 1).then(std::collections::HashSet::new);
+        let mut cf_changed = false;
+
+        if sh > 0 && sw > 0 {
+            for &((vr1, vc1, vr2, vc2), (orig_r, orig_c), allow_merges) in targets {
+                if vr1 > vr2 || vc1 > vc2 {
+                    continue;
+                }
+                for row in vr1..=vr2 {
+                    for col in vc1..=vc2 {
+                        if let Some(set) = seen.as_mut()
+                            && !set.insert((row, col))
+                        {
+                            continue;
+                        }
+                        let pat_r = (row.saturating_sub(orig_r) % sh) as usize;
+                        let pat_c = (col.saturating_sub(orig_c) % sw) as usize;
+                        let sid = pattern[pat_r][pat_c];
+                        let before_style = sheet.style_of(row, col);
+                        if before_style == sid {
+                            continue;
+                        }
+                        let value = sheet
+                            .get(row, col)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_default();
+                        changes.push(crate::undo::CellDelta {
+                            dynamic: None,
+                            sheet: sheet_idx,
+                            row,
+                            col,
+                            before: value.clone(),
+                            after: value,
+                            before_style,
+                            after_style: sid,
+                        });
+                        sheet.set_style(row, col, sid);
+                        if collect_wire {
+                            wire.push((
+                                row,
+                                col,
+                                styles.get(before_style).clone(),
+                                styles.get(sid).clone(),
+                            ));
+                        }
+                    }
+                }
+                if allow_merges && !merges.is_empty() {
+                    sheet.apply_painter_merges(merges, (vr1, vc1, vr2, vc2), sh, sw);
+                }
+                if apply_cf(&mut sheet.cf, &sheet_name, (vr1, vc1, vr2, vc2)) {
+                    sheet.cf_dirty = true;
+                    sheet.bump_display_style_revision();
+                    cf_changed = true;
+                }
+            }
+        }
+        let after_merges = sheet.merges.to_vec();
+        (changes, wire, before_merges, after_merges, cf_changed)
     }
 
     /// Slab-level remap of existing explicit styles in `rect` on `sheet_idx` using `cache`.

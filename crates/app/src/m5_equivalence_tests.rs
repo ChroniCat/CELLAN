@@ -617,15 +617,28 @@ fn m55_trim_selected_cells_ribbon_e2e_multi_sel_protection_locks_undo_xlsx_and_t
     host.ribbon_action("TrimSpaces", &ctx);
 
     // 状态提示与精确改写格数（A1, A2, A4, E1 共 4 格；A3 Clean、B1 数字、B2 公式、C1:C3 动态数组均未动）
+    // 含富文本格 A1 时经由房间事务同步，先自动排空前置 64 条 CollabOutbox 积压分片保证 FIFO 顺序，再提交富文本去空格事务
     assert!(
         host.status.contains("已去除 4 个单元格的首尾空格"),
         "意外状态提示: {}",
         host.status
     );
+    assert!(
+        host.doc.collab.outbox.is_empty(),
+        "富文本房间事务提交前必须先排空积压 outbox 保持定序"
+    );
+
+    // 排空并通过真实 TCP 同步至 Guest，核对双端收敛
+    drain_outbox_and_sync(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).value(0, 0) == Value::Text("Alpha".into())
+            && g.wb.sheet(0).value(backlog_rows - 1, 8) == Value::Text("AFTER_BACKLOG".into())
+            && g.wb.sheet(0).value(0, 4) == Value::Text("MultiSel".into())
+            && g.wb.sheet(0).value(0, 0) == Value::Text("Alpha".into())
+    });
     assert_eq!(host.wb.sheet(0).value(0, 0), Value::Text("Alpha".into()));
     assert_eq!(host.wb.sheet(0).value(1, 0), Value::Text("Beta".into()));
     assert_eq!(host.wb.sheet(0).value(2, 0), Value::Text("Clean".into()));
-    assert_eq!(host.wb.sheet(0).value(3, 0), Value::Text("".into()));
+    assert_eq!(host.wb.sheet(0).value(3, 0), Value::Empty);
     assert_eq!(host.wb.sheet(0).value(0, 4), Value::Text("MultiSel".into()));
     assert_eq!(host.wb.sheet(0).value(0, 5), Value::Text("  Locked  ".into()));
     assert_eq!(host.wb.sheet(0).value(0, 1), Value::Number(42.5));
@@ -636,24 +649,20 @@ fn m55_trim_selected_cells_ribbon_e2e_multi_sel_protection_locks_undo_xlsx_and_t
     assert_eq!(host.wb.sheet(0).input_state(1, 2).origin, InputOrigin::SpillTail);
     assert_eq!(host.wb.sheet(0).input_state(2, 2).origin, InputOrigin::SpillTail);
     assert_eq!(host.wb.sheet(0).value(1, 2), Value::Text("  spill  ".into()));
-    assert!(!host.wb.sheet(0).rich.contains_key(&(0, 0)));
-
-    // 确认 trim 批次严格排队在积压分片之后（commit_seq 严格递增）
-    assert_eq!(host.doc.collab.outbox.pending_ops(), 64 + 4);
-    let trim_seq = host.doc.collab.outbox.chunks().back().unwrap().commit_seq();
-    assert!(trim_seq > backlog_seq, "trim 必须按提交序排在积压分片之后");
-
-    // 排空并通过真实 TCP 同步至 Guest，核对双端收敛
-    drain_outbox_and_sync(&mut host, &mut guest, |_, g| {
-        g.wb.sheet(0).value(backlog_rows - 1, 8) == Value::Text("AFTER_BACKLOG".into())
-            && g.wb.sheet(0).value(0, 4) == Value::Text("MultiSel".into())
-            && g.wb.sheet(0).value(0, 0) == Value::Text("Alpha".into())
-    });
+    let expected_a1_rich = vec![RichRun {
+        bold: true,
+        ..RichRun::plain("Alpha")
+    }];
+    assert_eq!(
+        host.wb.sheet(0).rich.get(&(0, 0)),
+        Some(&expected_a1_rich),
+        "A1 去首尾空格后应保留字符级加粗富文本格式"
+    );
     finish_silent_recalc(&mut guest, &ctx);
     assert_eq!(guest.wb.sheet(0).value(1, 1), Value::Number(5.0));
     let s1_host = capture_equiv_grid(&host.wb, 0, 4, 6);
     let s1_guest = capture_equiv_grid(&guest.wb, 0, 4, 6);
-    assert_equiv_grids("trim S1 host vs guest", &s1_guest, &s1_host, false, true);
+    assert_equiv_grids("trim S1 host vs guest", &s1_guest, &s1_host, true, true);
 
     // 4. 二次调用：严格 no-op（不入栈、不标脏、不升 doc_gen、不发包）
     host.wb.dirty = false;
@@ -672,26 +681,30 @@ fn m55_trim_selected_cells_ribbon_e2e_multi_sel_protection_locks_undo_xlsx_and_t
 
     // 5. Undo (S2 ≡ S0) -> Redo (S3 ≡ S1) + TCP 收敛 + XLSX 保存重开往返
     assert!(host.apply_undo(false), "undo trim failed: {}", host.status);
+    drain_outbox_and_sync(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).value(0, 0) == Value::Text("  Alpha  ".into())
+            && h.wb.sheet(0).value(0, 4) == Value::Text("  MultiSel  ".into())
+            && g.wb.sheet(0).value(0, 0) == Value::Text("  Alpha  ".into())
+            && g.wb.sheet(0).value(0, 4) == Value::Text("  MultiSel  ".into())
+    });
     finish_silent_recalc(&mut host, &ctx);
     let s2_host = capture_equiv_grid(&host.wb, 0, 4, 6);
     assert_equiv_grids("trim S2 vs S0 (with rich)", &s2_host, &s0_host, true, true);
-    drain_outbox_and_sync(&mut host, &mut guest, |_, g| {
-        g.wb.sheet(0).value(0, 0) == Value::Text("  Alpha  ".into())
-            && g.wb.sheet(0).value(0, 4) == Value::Text("  MultiSel  ".into())
-    });
     finish_silent_recalc(&mut guest, &ctx);
     assert_eq!(guest.wb.sheet(0).value(1, 1), Value::Number(9.0));
     let s2_guest = capture_equiv_grid(&guest.wb, 0, 4, 6);
-    assert_equiv_grids("trim S2 host vs guest", &s2_guest, &s2_host, false, true);
+    assert_equiv_grids("trim S2 host vs guest", &s2_guest, &s2_host, true, true);
 
     assert!(host.apply_undo(true), "redo trim failed: {}", host.status);
+    drain_outbox_and_sync(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).value(0, 0) == Value::Text("Alpha".into())
+            && h.wb.sheet(0).value(0, 4) == Value::Text("MultiSel".into())
+            && g.wb.sheet(0).value(0, 0) == Value::Text("Alpha".into())
+            && g.wb.sheet(0).value(0, 4) == Value::Text("MultiSel".into())
+    });
     finish_silent_recalc(&mut host, &ctx);
     let s3_host = capture_equiv_grid(&host.wb, 0, 4, 6);
     assert_equiv_grids("trim S3 vs S1", &s3_host, &s1_host, true, true);
-    drain_outbox_and_sync(&mut host, &mut guest, |_, g| {
-        g.wb.sheet(0).value(0, 0) == Value::Text("Alpha".into())
-            && g.wb.sheet(0).value(0, 4) == Value::Text("MultiSel".into())
-    });
     finish_silent_recalc(&mut guest, &ctx);
 
     // XLSX 保存重开往返验证（全部文件放在隔离 TestEnv 内）
@@ -701,6 +714,28 @@ fn m55_trim_selected_cells_ribbon_e2e_multi_sel_protection_locks_undo_xlsx_and_t
     sheetcore::formula::recalc_all(&mut reopened);
     let s3_reopened = capture_equiv_grid(&reopened, 0, 4, 6);
     assert_equiv_grids("trim S3 vs XLSX reopened", &s3_reopened, &s3_host, true, false);
+
+    // 6. 纯文本去空格场景下验证 CollabOutbox FIFO 定序（commit_seq 严格排在积压分片之后）
+    host.wb.sheets[0].set(1, 4, text("  PlainBacklog  "));
+    guest.wb.sheets[0].set(1, 4, text("  PlainBacklog  "));
+    host.find.find = "AFTER_BACKLOG".into();
+    host.find.replace = "FINAL_BACKLOG".into();
+    host.replace_all();
+    wait_find_scan(&mut host);
+    assert_eq!(host.doc.collab.outbox.pending_ops(), 64);
+    let plain_backlog_seq = host.doc.collab.outbox.chunks().front().unwrap().commit_seq();
+    assert!(plain_backlog_seq > backlog_seq);
+    host.sel = (1, 4);
+    host.sel_end = (1, 4);
+    host.doc.view.extra_sel.clear();
+    host.ribbon_action("TrimSpaces", &ctx);
+    assert_eq!(host.doc.collab.outbox.pending_ops(), 64 + 1);
+    let plain_trim_seq = host.doc.collab.outbox.chunks().back().unwrap().commit_seq();
+    assert!(plain_trim_seq > plain_backlog_seq, "纯文本 trim 必须按提交序排在积压分片之后");
+    drain_outbox_and_sync(&mut host, &mut guest, |_, g| {
+        g.wb.sheet(0).value(backlog_rows - 1, 8) == Value::Text("FINAL_BACKLOG".into())
+            && g.wb.sheet(0).value(1, 4) == Value::Text("PlainBacklog".into())
+    });
 }
 
 // ============================================================================
@@ -866,11 +901,27 @@ fn m55_cross_entry_semantic_equivalence_s0_s1_s2_s3_xlsx_and_tcp() {
                 && g.wb.sheet(0).value(0, 1) == Value::Text("TARGET_VAL-OK".into())
         });
 
-        // S1 核验：Host 与参考基准完全等价
+        // S1 核验：Host 与参考基准完全等价（TrimSelectedCells 额外保留裁剪后的字符级富文本 runs）
         let s1 = capture_equiv_grid(&host.wb, 0, 3, 5);
         assert_eq!(s1[0].evaluated, Value::Text("TARGET_VAL".into()), "{}", entry.name());
         assert_eq!(s1[0].origin, InputOrigin::Literal, "{}", entry.name());
-        assert!(s1[0].rich.is_none(), "{}: stale rich runs must be stripped", entry.name());
+        let preserves_trimmed_rich = matches!(entry, EquivEntry::TrimSelectedCells);
+        if preserves_trimmed_rich {
+            assert_eq!(
+                s1[0].rich,
+                Some(vec![
+                    RichRun::plain("TARGET_"),
+                    RichRun {
+                        bold: true,
+                        ..RichRun::plain("VAL")
+                    },
+                ]),
+                "{}: trimmed rich runs must be preserved",
+                entry.name()
+            );
+        } else {
+            assert!(s1[0].rich.is_none(), "{}: stale rich runs must be stripped", entry.name());
+        }
         assert_eq!(
             host.wb.sheet(0).value(0, 1),
             Value::Text("TARGET_VAL-OK".into()),
@@ -878,14 +929,26 @@ fn m55_cross_entry_semantic_equivalence_s0_s1_s2_s3_xlsx_and_tcp() {
             entry.name()
         );
         if let Some(ref_s1) = &reference_s1 {
-            assert_equiv_grids(&format!("{} S1 vs ref", entry.name()), &s1, ref_s1, true, true);
+            assert_equiv_grids(
+                &format!("{} S1 vs ref", entry.name()),
+                &s1,
+                ref_s1,
+                !preserves_trimmed_rich,
+                true,
+            );
         } else {
             reference_s1 = Some(s1.clone());
         }
 
         // TCP Guest 收敛核验（S1）
         let s1_guest = capture_equiv_grid(&guest.wb, 0, 3, 5);
-        assert_equiv_grids(&format!("{} S1 guest vs host", entry.name()), &s1_guest, &s1, false, true);
+        assert_equiv_grids(
+            &format!("{} S1 guest vs host", entry.name()),
+            &s1_guest,
+            &s1,
+            preserves_trimmed_rich,
+            true,
+        );
 
         // XLSX 保存重开往返核验（S1）
         let xlsx = env.root().join(format!("m55-equiv-{}.xlsx", entry.name()));

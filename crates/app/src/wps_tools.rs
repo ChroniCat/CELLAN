@@ -827,34 +827,23 @@ impl SheetApp {
             self.status = "请先选定包含两行以上的连续数据区域".into();
             return;
         }
+        let vis_rects = self.visible_rects_for_filter(&[(r1, c1, r2, c2)]);
+        if vis_rects.is_empty() {
+            self.status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
+            return;
+        }
         let mut to_merge: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut keys: Vec<(u32, u32)> = Vec::new();
         {
             let sh = self.wb.sheet(self.sheet_idx);
             for c in c1..=c2 {
-                let mut r = r1;
-                while r <= r2 {
-                    let disp = sh
-                        .get(r, c)
-                        .map(|cell| {
-                            let st = self.wb.styles.get(sh.style_of(r, c));
-                            sheetcore::style::format_value_in(
-                                self.wb.date_system,
-                                &cell.value,
-                                &st.format,
-                            )
-                        })
-                        .unwrap_or_default();
-                    if disp.trim().is_empty() {
-                        r += 1;
-                        continue;
-                    }
-                    let mut end = r;
-                    while end + 1 <= r2 {
-                        let next_disp = sh
-                            .get(end + 1, c)
+                for &(vr1, _, vr2, _) in &vis_rects {
+                    let mut r = vr1;
+                    while r <= vr2 {
+                        let disp = sh
+                            .get(r, c)
                             .map(|cell| {
-                                let st = self.wb.styles.get(sh.style_of(end + 1, c));
+                                let st = self.wb.styles.get(sh.style_of(r, c));
                                 sheetcore::style::format_value_in(
                                     self.wb.date_system,
                                     &cell.value,
@@ -862,19 +851,44 @@ impl SheetApp {
                                 )
                             })
                             .unwrap_or_default();
-                        if next_disp == disp {
-                            end += 1;
-                        } else {
-                            break;
+                        if disp.trim().is_empty() {
+                            r += 1;
+                            continue;
                         }
-                    }
-                    if end > r {
-                        to_merge.push((r, c, end, c));
-                        for rr in (r + 1)..=end {
-                            keys.push((rr, c));
+                        let mut end = r;
+                        while end + 1 <= vr2 {
+                            let next_disp = sh
+                                .get(end + 1, c)
+                                .map(|cell| {
+                                    let st = self.wb.styles.get(sh.style_of(end + 1, c));
+                                    sheetcore::style::format_value_in(
+                                        self.wb.date_system,
+                                        &cell.value,
+                                        &st.format,
+                                    )
+                                })
+                                .unwrap_or_default();
+                            if next_disp == disp {
+                                end += 1;
+                            } else {
+                                break;
+                            }
                         }
+                        if end > r {
+                            let crosses_hidden_merge = sh
+                                .merges
+                                .overlapping_rect(r, c, end, c)
+                                .into_iter()
+                                .any(|(mr1, _, mr2, _)| sh.hidden_rows.intersects_range(mr1, mr2));
+                            if !crosses_hidden_merge {
+                                to_merge.push((r, c, end, c));
+                                for rr in (r + 1)..=end {
+                                    keys.push((rr, c));
+                                }
+                            }
+                        }
+                        r = end + 1;
                     }
-                    r = end + 1;
                 }
             }
         }
@@ -962,6 +976,15 @@ impl SheetApp {
                     (non_blank, false)
                 }
             };
+            let all_filtered_hidden = {
+                let sh = self.wb.sheet(si);
+                !sh.hidden_rows.is_empty()
+                    && next_unfiltered_row(&sh.hidden_rows, sr1).is_none_or(|r| r > sr2)
+            };
+            if all_filtered_hidden {
+                self.status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
+                return;
+            }
             if has_data && (sr2 > sr1 || sc2 > sc1) {
                 if sr2 > sr1 {
                     if (sc2 - sc1 + 1) > 1_024 {
@@ -1098,24 +1121,26 @@ impl SheetApp {
                     let sh = self.wb.sheet(si);
                     let mut out = Vec::new();
                     if sr1 == sr2 && sc2 > sc1 {
-                        for c in sc1..=sc2 {
-                            if let Some((r1, _, r2, _)) =
-                                probe_auto_func_vertical_immediate(sh, sr1, c)
-                                    .or_else(|| probe_auto_func_vertical_skip_blank(sh, sr1, c))
-                            {
-                                let code = auto_func_vertical_subtotal_code(
-                                    sh, sr1, c, r1, r2, func,
-                                );
-                                let (formula, _) =
-                                    format_auto_func_formula(func, (r1, c, r2, c), code);
-                                out.push(CellWrite::cell(
-                                    sr1,
-                                    c,
-                                    Cell {
-                                        value: Value::Empty,
-                                        formula: Some(formula.into()),
-                                    },
-                                ));
+                        if !sh.hidden_rows.contains(&sr1) {
+                            for c in sc1..=sc2 {
+                                if let Some((r1, _, r2, _)) =
+                                    probe_auto_func_vertical_immediate(sh, sr1, c)
+                                        .or_else(|| probe_auto_func_vertical_skip_blank(sh, sr1, c))
+                                {
+                                    let code = auto_func_vertical_subtotal_code(
+                                        sh, sr1, c, r1, r2, func,
+                                    );
+                                    let (formula, _) =
+                                        format_auto_func_formula(func, (r1, c, r2, c), code);
+                                    out.push(CellWrite::cell(
+                                        sr1,
+                                        c,
+                                        Cell {
+                                            value: Value::Empty,
+                                            formula: Some(formula.into()),
+                                        },
+                                    ));
+                                }
                             }
                         }
                     } else if sc1 == sc2 && sr2 > sr1 {
@@ -1155,6 +1180,10 @@ impl SheetApp {
 
         // 单格：先向上探连续数值/筛选数据区，空则向左探，再空则越过空行上探
         let (r, c) = self.merge_anchor_at(self.sel.0, self.sel.1);
+        if self.wb.sheet(self.sheet_idx).hidden_rows.contains(&r) {
+            self.status = "当前单元格位于筛选隐藏行，无法编辑（筛选隐藏行已保留）".into();
+            return;
+        }
         let (formula, preview) = {
             let sheet = self.wb.sheet(self.sheet_idx);
             if let Some((rect, is_vertical)) = probe_auto_func_single(sheet, r, c) {
