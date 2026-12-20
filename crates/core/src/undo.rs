@@ -1695,9 +1695,10 @@ impl MetaEdit {
             sh.bump_display_style_revision();
             syncs.push((self.sheet, SheetMetaKind::ColWidths(items)));
         }
-        if !self.row_heights.is_empty() {
+        if !self.row_heights.is_empty() || !self.row_height_auto.is_empty() {
             let def = sh.rows.default_size();
-            let mut items = Vec::with_capacity(self.row_heights.len());
+            let mut touched_rows =
+                Vec::with_capacity(self.row_heights.len() + self.row_height_auto.len());
             for &(r, before, after) in &self.row_heights {
                 let target = if redo { after } else { before };
                 let h = target.unwrap_or(def);
@@ -1705,13 +1706,8 @@ impl MetaEdit {
                 if sh.rows.custom_size_at(r).is_none() {
                     sh.auto_row_heights.remove(&r);
                 }
-                items.push((r, h));
+                touched_rows.push(r);
             }
-            sh.layout_dirty = true;
-            sh.bump_display_style_revision();
-            syncs.push((self.sheet, SheetMetaKind::RowHeights(items)));
-        }
-        if !self.row_height_auto.is_empty() {
             for &(r, before_auto, after_auto) in &self.row_height_auto {
                 let auto = if redo { after_auto } else { before_auto };
                 if auto && sh.rows.custom_size_at(r).is_some() {
@@ -1719,8 +1715,17 @@ impl MetaEdit {
                 } else {
                     sh.auto_row_heights.remove(&r);
                 }
+                touched_rows.push(r);
             }
+            touched_rows.sort_unstable();
+            touched_rows.dedup();
+            let items: Vec<(u32, f32, bool)> = touched_rows
+                .into_iter()
+                .map(|r| (r, sh.rows.size(r), sh.auto_row_heights.contains(&r)))
+                .collect();
             sh.layout_dirty = true;
+            sh.bump_display_style_revision();
+            syncs.push((self.sheet, SheetMetaKind::RowHeightsAuto(items)));
         }
         if !self.hidden_rows_user.is_empty() {
             let mut items = Vec::with_capacity(self.hidden_rows_user.len());
@@ -17080,5 +17085,113 @@ mod array_edit_tests {
         assert!(wb.sheets[0].layout_dirty);
         let syncs = undo.take_meta_sync();
         assert!(syncs.iter().any(|(_, k)| matches!(k, crate::sync::SheetMetaKind::RowHeightsAuto(v) if v.len() == 1)));
+    }
+
+    #[test]
+    fn meta_edit_auto_only_and_mixed_row_heights_emit_row_heights_auto_on_undo_redo() {
+        let mut wb = Workbook::new_blank();
+        // Row 2 starts auto-grown at 42px; row 3 starts manual at 30px.
+        let _ = wb.apply_row_height_changes(0, &[(2, 42.0, true), (3, 30.0, false)]);
+        assert!(wb.sheets[0].auto_row_heights.contains(&2));
+        assert!(!wb.sheets[0].auto_row_heights.contains(&3));
+
+        // 1. Auto-only MetaEdit: user manually sets row 2 to the same 42px height (auto: true -> false).
+        let _ = wb.apply_row_height_changes(0, &[(2, 42.0, false)]);
+        assert!(!wb.sheets[0].auto_row_heights.contains(&2));
+        let mut undo = UndoStack::new();
+        undo.push_meta(
+            "调整行高",
+            (0, 2, 0),
+            MetaEdit {
+                sheet: 0,
+                row_height_auto: vec![(2, true, false)],
+                ..Default::default()
+            },
+        );
+
+        let rev_before_undo = wb.sheets[0].display_style_revision();
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(wb.sheets[0].auto_row_heights.contains(&2));
+        assert_ne!(
+            wb.sheets[0].display_style_revision(),
+            rev_before_undo,
+            "auto-only MetaEdit undo must bump display_style_revision"
+        );
+        let syncs = undo.take_meta_sync();
+        assert!(
+            syncs.iter().any(|(si, k)| {
+                *si == 0
+                    && matches!(
+                        k,
+                        crate::sync::SheetMetaKind::RowHeightsAuto(v)
+                            if v.len() == 1 && v[0].0 == 2 && (v[0].1 - 42.0).abs() < 0.01 && v[0].2
+                    )
+            }),
+            "auto-only MetaEdit undo must emit RowHeightsAuto(true), got {syncs:?}"
+        );
+
+        let rev_before_redo = wb.sheets[0].display_style_revision();
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(!wb.sheets[0].auto_row_heights.contains(&2));
+        assert_ne!(
+            wb.sheets[0].display_style_revision(),
+            rev_before_redo,
+            "auto-only MetaEdit redo must bump display_style_revision"
+        );
+        let syncs = undo.take_meta_sync();
+        assert!(
+            syncs.iter().any(|(si, k)| {
+                *si == 0
+                    && matches!(
+                        k,
+                        crate::sync::SheetMetaKind::RowHeightsAuto(v)
+                            if v.len() == 1 && v[0].0 == 2 && (v[0].1 - 42.0).abs() < 0.01 && !v[0].2
+                    )
+            }),
+            "auto-only MetaEdit redo must emit RowHeightsAuto(false), got {syncs:?}"
+        );
+
+        // 2. Mixed MetaEdit: row 2 flips back auto (same height 42px) while row 3 grows 30px -> 50px manual.
+        let _ = wb.apply_row_height_changes(0, &[(2, 42.0, true), (3, 50.0, false)]);
+        undo.push_meta(
+            "批量调整行高",
+            (0, 2, 0),
+            MetaEdit {
+                sheet: 0,
+                row_heights: vec![(3, Some(30.0), Some(50.0))],
+                row_height_auto: vec![(2, false, true)],
+                ..Default::default()
+            },
+        );
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        let syncs = undo.take_meta_sync();
+        assert!(
+            syncs.iter().any(|(si, k)| {
+                *si == 0
+                    && matches!(
+                        k,
+                        crate::sync::SheetMetaKind::RowHeightsAuto(v)
+                            if v.len() == 2
+                                && v[0].0 == 2 && (v[0].1 - 42.0).abs() < 0.01 && !v[0].2
+                                && v[1].0 == 3 && (v[1].1 - 30.0).abs() < 0.01 && !v[1].2
+                    )
+            }),
+            "mixed MetaEdit undo must emit union RowHeightsAuto for both rows, got {syncs:?}"
+        );
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        let syncs = undo.take_meta_sync();
+        assert!(
+            syncs.iter().any(|(si, k)| {
+                *si == 0
+                    && matches!(
+                        k,
+                        crate::sync::SheetMetaKind::RowHeightsAuto(v)
+                            if v.len() == 2
+                                && v[0].0 == 2 && (v[0].1 - 42.0).abs() < 0.01 && v[0].2
+                                && v[1].0 == 3 && (v[1].1 - 50.0).abs() < 0.01 && !v[1].2
+                    )
+            }),
+            "mixed MetaEdit redo must emit union RowHeightsAuto for both rows, got {syncs:?}"
+        );
     }
 }

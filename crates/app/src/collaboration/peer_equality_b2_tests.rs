@@ -1687,3 +1687,85 @@ fn auto_row_heights_mixed_room_downgrades_wire_for_legacy_peer_and_enforces_prot
     guest.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn auto_row_heights_meta_edit_same_height_auto_only_undo_redo_collab_sync() {
+    let env = crate::test_env::TestEnv::new("auto-row-heights-meta-auto-only-undo");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(1, 0, cell_text("line1\nline2"));
+    wb.sheets[0].rows.set(1, 42.0);
+    wb.sheets[0].auto_row_heights.insert(1);
+
+    let (mut host, mut guest, _port) = connect_room(wb, "auto-rh-meta-undo.xlsx", None);
+    assert!(host.wb.sheet(0).auto_row_heights.contains(&1));
+    assert!(guest.wb.sheet(0).auto_row_heights.contains(&1));
+
+    // Host performs a same-height manual override on row 1 (42px auto -> 42px manual):
+    // `row_heights` is empty; only `row_height_auto` changes!
+    let changes = host.wb.apply_row_height_changes(0, &[(1, 42.0, false)]);
+    assert_eq!(changes.len(), 1);
+    assert!(!host.wb.sheet(0).auto_row_heights.contains(&1));
+    host.commit_meta_tx(
+        "调整行高",
+        (0, 1, 0),
+        sheetcore::undo::MetaEdit {
+            sheet: 0,
+            row_height_auto: vec![(1, true, false)],
+            ..Default::default()
+        },
+        sheetcore::tx::RecalcScope::None,
+        false,
+        vec![(0, SheetMetaKind::RowHeightsAuto(vec![(1, 42.0, false)]))],
+    );
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest receives same-height auto->manual flip",
+        |p| {
+            (p[1].wb.sheet(0).rows.size(1) - 42.0).abs() < 0.05
+                && !p[1].wb.sheet(0).auto_row_heights.contains(&1)
+        },
+    );
+
+    // Undo on Host -> MetaEdit::apply_with_guard MUST emit RowHeightsAuto(1, 42.0, true) so Guest converges!
+    assert!(crate::structural_ops::apply_undo(&mut host, false));
+    assert!(host.wb.sheet(0).auto_row_heights.contains(&1));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest restores auto_row_heights on auto-only MetaEdit Undo",
+        |p| {
+            (p[1].wb.sheet(0).rows.size(1) - 42.0).abs() < 0.05
+                && p[1].wb.sheet(0).auto_row_heights.contains(&1)
+        },
+    );
+
+    // Redo on Host -> MetaEdit::apply_with_guard MUST emit RowHeightsAuto(1, 42.0, false) so Guest converges!
+    assert!(crate::structural_ops::apply_undo(&mut host, true));
+    assert!(!host.wb.sheet(0).auto_row_heights.contains(&1));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest clears auto_row_heights on auto-only MetaEdit Redo",
+        |p| {
+            (p[1].wb.sheet(0).rows.size(1) - 42.0).abs() < 0.05
+                && !p[1].wb.sheet(0).auto_row_heights.contains(&1)
+        },
+    );
+
+    // Saved .xlsx parity on Host and Guest after Redo (manual -> customHeight="1").
+    let host_xlsx = env.path("host_auto_only_redo.xlsx");
+    let guest_xlsx = env.path("guest_auto_only_redo.xlsx");
+    sheetcore::xlsx::save_atomic(&host_xlsx, &host.wb).expect("save host");
+    sheetcore::xlsx::save_atomic(&guest_xlsx, &guest.wb).expect("save guest");
+    for (who, path) in [("host", &host_xlsx), ("guest", &guest_xlsx)] {
+        let reloaded = sheetcore::xlsx::load(path).expect("reload");
+        assert!(
+            !reloaded.sheet(0).auto_row_heights.contains(&1),
+            "{who}: manual row 1 after Redo must persist customHeight=\"1\""
+        );
+    }
+
+    guest.leave_session();
+    host.leave_session();
+}
