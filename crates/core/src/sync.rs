@@ -5028,12 +5028,259 @@ pub fn encode_msg_compact(msg: &Msg) -> Vec<u8> {
     out
 }
 
+/// Fast O(1) prefix scan for the serde externally/internally tagged `"t":"Variant"` discriminator.
+/// Returns `Some(tag)` when `"t"` appears as the first JSON object key (the exact layout emitted
+/// by `serde_json` for `#[serde(tag = "t")] enum Msg`).
+pub fn peek_json_msg_tag(json_bytes: &[u8]) -> Option<&str> {
+    let mut i = 0usize;
+    while i < json_bytes.len() && json_bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if json_bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    while i < json_bytes.len() && json_bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if json_bytes.get(i..i + 3) != Some(b"\"t\"") {
+        return None;
+    }
+    i += 3;
+    while i < json_bytes.len() && json_bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if json_bytes.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    while i < json_bytes.len() && json_bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if json_bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < json_bytes.len() && (i - start) < 64 {
+        let b = json_bytes[i];
+        if b == b'"' {
+            return std::str::from_utf8(&json_bytes[start..i]).ok();
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Per-message-type JSON byte upper bound for v3 `DecodedWireFrame::Text` and `COMPACT_TAG_JSON`
+/// frames (F33). Prevents an authenticated peer from abusing the 48 MiB `RoomTx` ceiling with
+/// giant JSON bombs disguised as small control/cursor/lock/unknown messages, while preserving
+/// legitimate `COMPACT_TAG_JSON` fallback payloads.
+pub fn max_json_frame_bytes_for_tag(tag: &str) -> usize {
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+    match tag {
+        // Control, handshake, lock, ack, presence, single merge, and rejection frames.
+        "Challenge"
+        | "ChallengeSalt"
+        | "Denied"
+        | "Hello"
+        | "Rename"
+        | "CursorMsg"
+        | "MergeOp"
+        | "Watermark"
+        | "StructuralRejected"
+        | "StructureRevision"
+        | "LockReq"
+        | "LockOk"
+        | "LockDeny"
+        | "LockRelease"
+        | "SaveReq"
+        | "SaveRejected"
+        | "UpdateAnnounce"
+        | "UpdatePull"
+        | "AuditIdentity"
+        | "AuditAttest"
+        | "AuditModeReq"
+        | "AuditModeRejected"
+        | "RangeUnlockReq"
+        | "RangeUnlockResult"
+        | "Bye"
+        | "HostClosing"
+        | "SortCommitted"
+        | "SortRepairDone"
+        | "SortReply"
+        | "CellShiftAck"
+        | "CellShiftResync"
+        | "CellShiftRejected"
+        | "RoomTxRejected"
+        | "RoomTxAck"
+        | "PivotSyncRejected"
+        | "PivotSyncAck"
+        | "MediaGet"
+        | "MediaError"
+        | "MediaCancel" => 64 * KIB,
+        // Welcome may list up to 64 peer display names.
+        "Welcome" => 256 * KIB,
+        // Binary transfer slices (base64-encoded 128–256 KiB chunks).
+        "UpdateSlice" | "MediaChunk" => MIB,
+        // Chunked overlay parts.
+        "CellShiftOverlayPart" => 2 * MIB,
+        // Single structural op or save receipt with BIFF8/OOXML metadata.
+        "Saved" | "Structural" | "StructuralRequest" => 4 * MIB,
+        // Single cell edit (may contain large text/formula).
+        "Op" => 8 * MIB,
+        // Batched cell/sort/history/axis/palette-def/ref frames.
+        "Ops"
+        | "SortPermutation"
+        | "SortData"
+        | "SortRepairRequest"
+        | "SortRepairs"
+        | "StructuralLog"
+        | "MergeSnapshot"
+        | "AxisStyleOp"
+        | "AxisStyleSpanOp"
+        | "AxisStyleSnapshot"
+        | "AxisStyleSpanSnapshot"
+        | "StylePaletteDef"
+        | "StylePaletteRefs" => 16 * MIB,
+        // Signed audit chain snapshot & bulk lease rollback payloads.
+        "AuditSync" | "WriteDeny" => 24 * MIB,
+        // Pivot sync payloads (24 MiB binary + JSON/base64 overhead).
+        "PivotSyncRequest" | "PivotSyncCommitted" => 32 * MIB,
+        // Full room transactions, cell-shift patches, snapshots, rich styles, and sheet metadata.
+        "Snapshot"
+        | "SnapshotChunk"
+        | "StyleOp"
+        | "StylePaletteOp"
+        | "StyleSnapshot"
+        | "StylePaletteSnapshot"
+        | "SheetMetaOp"
+        | "SheetMetaSnapshot"
+        | "CellShiftRequest"
+        | "CellShiftCommitted"
+        | "CellShiftReceipt"
+        | "RoomTxRequest"
+        | "RoomTxCommitted"
+        | "RoomTxReceipt" => 48 * MIB,
+        // Unknown future message tags: allow small forward-compat notifications to skip cleanly,
+        // reject multi-MiB unknown JSON bombs before invoking serde_json.
+        _ => 256 * KIB,
+    }
+}
+
+fn msg_tag_name(msg: &Msg) -> &'static str {
+    match msg {
+        Msg::Challenge { .. } => "Challenge",
+        Msg::ChallengeSalt { .. } => "ChallengeSalt",
+        Msg::Denied { .. } => "Denied",
+        Msg::Hello { .. } => "Hello",
+        Msg::Rename { .. } => "Rename",
+        Msg::Welcome { .. } => "Welcome",
+        Msg::Snapshot { .. } => "Snapshot",
+        Msg::SnapshotChunk { .. } => "SnapshotChunk",
+        Msg::Op(_) => "Op",
+        Msg::Ops { .. } => "Ops",
+        Msg::SortPermutation(_) => "SortPermutation",
+        Msg::SortData { .. } => "SortData",
+        Msg::SortCommitted { .. } => "SortCommitted",
+        Msg::SortRepairDone { .. } => "SortRepairDone",
+        Msg::SortReply { .. } => "SortReply",
+        Msg::SortRepairRequest { .. } => "SortRepairRequest",
+        Msg::SortRepairs { .. } => "SortRepairs",
+        Msg::CursorMsg(_) => "CursorMsg",
+        Msg::StyleOp { .. } => "StyleOp",
+        Msg::StylePaletteOp { .. } => "StylePaletteOp",
+        Msg::AxisStyleOp { .. } => "AxisStyleOp",
+        Msg::AxisStyleSpanOp { .. } => "AxisStyleSpanOp",
+        Msg::MergeOp { .. } => "MergeOp",
+        Msg::SheetMetaOp { .. } => "SheetMetaOp",
+        Msg::SheetMetaSnapshot { .. } => "SheetMetaSnapshot",
+        Msg::StyleSnapshot { .. } => "StyleSnapshot",
+        Msg::StylePaletteSnapshot { .. } => "StylePaletteSnapshot",
+        Msg::StylePaletteDef { .. } => "StylePaletteDef",
+        Msg::StylePaletteRefs { .. } => "StylePaletteRefs",
+        Msg::MergeSnapshot { .. } => "MergeSnapshot",
+        Msg::AxisStyleSnapshot { .. } => "AxisStyleSnapshot",
+        Msg::AxisStyleSpanSnapshot { .. } => "AxisStyleSpanSnapshot",
+        Msg::Watermark { .. } => "Watermark",
+        Msg::StructuralLog { .. } => "StructuralLog",
+        Msg::Structural { .. } => "Structural",
+        Msg::StructuralRequest { .. } => "StructuralRequest",
+        Msg::StructuralRejected { .. } => "StructuralRejected",
+        Msg::StructureRevision { .. } => "StructureRevision",
+        Msg::LockReq { .. } => "LockReq",
+        Msg::LockOk { .. } => "LockOk",
+        Msg::LockDeny { .. } => "LockDeny",
+        Msg::WriteDeny { .. } => "WriteDeny",
+        Msg::LockRelease { .. } => "LockRelease",
+        Msg::SaveReq { .. } => "SaveReq",
+        Msg::Saved { .. } => "Saved",
+        Msg::SaveRejected { .. } => "SaveRejected",
+        Msg::UpdateAnnounce { .. } => "UpdateAnnounce",
+        Msg::UpdatePull { .. } => "UpdatePull",
+        Msg::UpdateSlice { .. } => "UpdateSlice",
+        Msg::AuditIdentity { .. } => "AuditIdentity",
+        Msg::AuditAttest { .. } => "AuditAttest",
+        Msg::AuditSync { .. } => "AuditSync",
+        Msg::AuditModeReq { .. } => "AuditModeReq",
+        Msg::AuditModeRejected { .. } => "AuditModeRejected",
+        Msg::RangeUnlockReq { .. } => "RangeUnlockReq",
+        Msg::RangeUnlockResult { .. } => "RangeUnlockResult",
+        Msg::Bye { .. } => "Bye",
+        Msg::HostClosing { .. } => "HostClosing",
+        Msg::CellShiftRequest { .. } => "CellShiftRequest",
+        Msg::CellShiftCommitted { .. } => "CellShiftCommitted",
+        Msg::CellShiftOverlayPart { .. } => "CellShiftOverlayPart",
+        Msg::CellShiftReceipt { .. } => "CellShiftReceipt",
+        Msg::CellShiftAck { .. } => "CellShiftAck",
+        Msg::CellShiftResync => "CellShiftResync",
+        Msg::CellShiftRejected { .. } => "CellShiftRejected",
+        Msg::RoomTxRequest { .. } => "RoomTxRequest",
+        Msg::RoomTxCommitted { .. } => "RoomTxCommitted",
+        Msg::RoomTxRejected { .. } => "RoomTxRejected",
+        Msg::RoomTxAck { .. } => "RoomTxAck",
+        Msg::RoomTxReceipt { .. } => "RoomTxReceipt",
+        Msg::PivotSyncRequest { .. } => "PivotSyncRequest",
+        Msg::PivotSyncCommitted { .. } => "PivotSyncCommitted",
+        Msg::PivotSyncRejected { .. } => "PivotSyncRejected",
+        Msg::PivotSyncAck { .. } => "PivotSyncAck",
+        Msg::MediaGet { .. } => "MediaGet",
+        Msg::MediaChunk { .. } => "MediaChunk",
+        Msg::MediaError { .. } => "MediaError",
+        Msg::MediaCancel { .. } => "MediaCancel",
+    }
+}
+
+/// Decode a JSON `Msg` payload after enforcing per-message-type byte caps (F33).
+pub fn decode_msg_json_bounded(json_bytes: &[u8]) -> Option<Msg> {
+    if let Some(tag) = peek_json_msg_tag(json_bytes) {
+        if json_bytes.len() > max_json_frame_bytes_for_tag(tag) {
+            return None;
+        }
+        return serde_json::from_slice(json_bytes).ok();
+    }
+    // Reordered keys (non-standard JSON where `"t"` is not the first key): only permit
+    // small payloads <= 256 KiB and still enforce the parsed variant's own byte cap.
+    if json_bytes.len() > 256 * 1024 {
+        return None;
+    }
+    let msg: Msg = serde_json::from_slice(json_bytes).ok()?;
+    if json_bytes.len() > max_json_frame_bytes_for_tag(msg_tag_name(&msg)) {
+        return None;
+    }
+    Some(msg)
+}
+
 /// 解码紧凑二进制内层帧为 `Msg`（含严格边界与 OOM 防护检查）
 pub fn decode_msg_compact(bytes: &[u8]) -> Option<Msg> {
     let mut cur = bytes;
     let tag = read_u8(&mut cur)?;
     match tag {
-        COMPACT_TAG_JSON => serde_json::from_slice(cur).ok(),
+        COMPACT_TAG_JSON => decode_msg_json_bounded(cur),
         COMPACT_TAG_OP => {
             let op = read_compact_op(&mut cur)?;
             cur.is_empty().then_some(Msg::Op(op))
@@ -12251,5 +12498,55 @@ mod tests {
         };
         assert!(peer.apply(newer));
         assert_eq!(peer.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(777.0));
+    }
+
+    #[test]
+    fn f33_bounded_json_and_compact_tag_json_enforce_per_type_caps_without_disabling_fallback() {
+        // 1. Legitimate COMPACT_TAG_JSON fallback (e.g., Rename on v8 & StylePaletteDef on v7) still round-trips.
+        let rename_msg = Msg::Rename {
+            site: 2,
+            name: "Alice".into(),
+        };
+        let compact_rename = encode_msg_compact_v8(&rename_msg);
+        assert_eq!(compact_rename[0], COMPACT_TAG_JSON);
+        assert!(matches!(
+            decode_msg_compact(&compact_rename),
+            Some(Msg::Rename { site: 2, ref name }) if name == "Alice"
+        ));
+
+        let mut s = crate::style::CellStyle::default();
+        s.bold = true;
+        let def_msg = Msg::StylePaletteDef { styles: vec![s.clone()] };
+        let mut compact_json_def = vec![COMPACT_TAG_JSON];
+        serde_json::to_writer(&mut compact_json_def, &def_msg).unwrap();
+        match decode_msg_compact(&compact_json_def) {
+            Some(Msg::StylePaletteDef { styles }) => assert_eq!(styles, vec![s]),
+            other => panic!("expected StylePaletteDef, got {other:?}"),
+        }
+
+        // 2. Small control message padded past its 64 KiB cap is rejected in both JSON and COMPACT_TAG_JSON.
+        let pad = " ".repeat(70 * 1024);
+        let bloated_bye = format!("{{\"t\":\"Bye\",\"site\":1{pad}}}");
+        assert_eq!(peek_json_msg_tag(bloated_bye.as_bytes()), Some("Bye"));
+        assert!(decode_msg_json_bounded(bloated_bye.as_bytes()).is_none());
+        let mut bloated_compact = Vec::with_capacity(1 + bloated_bye.len());
+        bloated_compact.push(COMPACT_TAG_JSON);
+        bloated_compact.extend_from_slice(bloated_bye.as_bytes());
+        assert!(decode_msg_compact(&bloated_compact).is_none());
+
+        // 3. Reordered keys (non-leading `"t"`) still work for tiny JSON, but reject oversized control JSON.
+        let reordered_ok = b"{\"site\":7,\"t\":\"Bye\"}";
+        assert!(matches!(
+            decode_msg_json_bounded(reordered_ok),
+            Some(Msg::Bye { site: 7 })
+        ));
+        let reordered_bloated = format!("{{\"site\":7{pad},\"t\":\"Bye\"}}");
+        assert!(decode_msg_json_bounded(reordered_bloated.as_bytes()).is_none());
+
+        // 4. Unknown future tags are capped at 256 KiB (never allowed up to 48 MiB).
+        assert_eq!(max_json_frame_bytes_for_tag("FutureNotify"), 256 * 1024);
+        assert_eq!(max_json_frame_bytes_for_tag("RoomTxCommitted"), 48 * 1024 * 1024);
+        assert_eq!(max_json_frame_bytes_for_tag("PivotSyncCommitted"), 32 * 1024 * 1024);
+        assert_eq!(max_json_frame_bytes_for_tag("CursorMsg"), 64 * 1024);
     }
 }

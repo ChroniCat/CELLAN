@@ -5274,6 +5274,7 @@ pub struct Net {
     host_watermark: Option<Arc<Mutex<HostWatermark>>>,
     host_snapshot_cache: Option<net_snapshot_cache::HostSnapshotCache>,
     host_relay_queue: Option<UpdateRelayQueue>,
+    host_decode_semaphore: Option<DecodeByteSemaphore>,
     host_max_clock: Option<Arc<AtomicU64>>,
     host_wake_addr: Option<std::net::SocketAddr>,
     state: Option<SharedGrid<Op>>,
@@ -6120,13 +6121,133 @@ enum WireFrame {
     Binary(Vec<u8>),
 }
 
+/// Cross-reader byte semaphore bounding concurrent large-frame decompression and
+/// JSON/compact decoding memory across all host reader threads (F33).
+const HOST_DECODE_SEMAPHORE_BYTES: usize = 128 * 1024 * 1024;
+const HOST_DECODE_SEMAPHORE_MIN_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct DecodeSemState {
+    in_use: usize,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct DecodeByteSemaphore {
+    max_bytes: usize,
+    min_bytes: usize,
+    state: Arc<(Mutex<DecodeSemState>, std::sync::Condvar)>,
+}
+
+struct DecodeBytePermit {
+    sem: Option<DecodeByteSemaphore>,
+    bytes: usize,
+}
+
+impl Drop for DecodeBytePermit {
+    fn drop(&mut self) {
+        if let Some(sem) = self.sem.take() {
+            let (lock, cvar) = &*sem.state;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.in_use = g.in_use.saturating_sub(self.bytes);
+            cvar.notify_all();
+        }
+    }
+}
+
+impl DecodeByteSemaphore {
+    fn new(max_bytes: usize, min_bytes: usize) -> Self {
+        Self {
+            max_bytes: max_bytes.max(1024),
+            min_bytes,
+            state: Arc::new((
+                Mutex::new(DecodeSemState::default()),
+                std::sync::Condvar::new(),
+            )),
+        }
+    }
+
+    fn close(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        cvar.notify_all();
+    }
+
+    #[cfg(test)]
+    fn in_use_bytes(&self) -> usize {
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_use
+    }
+
+    fn acquire(&self, est_bytes: usize, alive: &AtomicBool) -> Option<DecodeBytePermit> {
+        if est_bytes < self.min_bytes {
+            return Some(DecodeBytePermit {
+                sem: None,
+                bytes: 0,
+            });
+        }
+        let need = est_bytes.min(self.max_bytes);
+        let (lock, cvar) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !g.closed
+            && alive.load(Ordering::Acquire)
+            && g.in_use.saturating_add(need) > self.max_bytes
+        {
+            let (next_g, _) = cvar
+                .wait_timeout(g, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+        }
+        if g.closed || !alive.load(Ordering::Acquire) {
+            return None;
+        }
+        g.in_use = g.in_use.saturating_add(need);
+        Some(DecodeBytePermit {
+            sem: Some(self.clone()),
+            bytes: need,
+        })
+    }
+}
+
+fn wire_frame_decode_budget_bytes(frame: &WireFrame) -> usize {
+    match frame {
+        WireFrame::Text(line) => line.len().saturating_mul(4).min(HOST_DECODE_SEMAPHORE_BYTES),
+        WireFrame::Binary(body) => {
+            let compressed = body.first().is_some_and(|&f| {
+                (f & (sheetcore::wire::V3_FLAG_COMPRESSED | sheetcore::wire::V3_FLAG_LZ4)) != 0
+            });
+            let mult = if compressed { 8 } else { 2 };
+            body.len().saturating_mul(mult).min(HOST_DECODE_SEMAPHORE_BYTES)
+        }
+    }
+}
+
+#[inline]
+fn reserve_capped(buf: &mut Vec<u8>, additional: usize, max: usize) {
+    let needed = buf.len().saturating_add(additional);
+    if needed > buf.capacity() {
+        let target = buf
+            .capacity()
+            .saturating_mul(2)
+            .max(needed)
+            .max(256)
+            .min(max);
+        buf.reserve_exact(target.saturating_sub(buf.len()));
+    }
+}
+
 /// 首字节自识别读取一帧：
 /// - 首字节为 `BINARY_V3_MAGIC (0x02)` 且 `allow_binary == true` 时，按 `[0x02][4B LE len][body]` 读入 v3 二进制帧；
-/// - 否则按原有 v2 行分隔文本帧读取（`\n` 结束）。
-/// 读取端无需依赖切换时序即可同时支持 v2 与 v3，彻底消除协议切换边界竞态。
-fn read_wire_frame<R: BufRead>(
+/// - 否则在 `allow_text == true` 时按原有 v2 行分隔文本帧读取（`\n` 结束）；若已协商 v3 二进制模式（`allow_text == false`），
+///   首字节即拒绝 v2 文本帧，避免额外分配与 base64/JSON 放大（F33）。
+fn read_wire_frame_with_mode<R: BufRead>(
     r: &mut R,
     max: usize,
+    allow_text: bool,
     allow_binary: bool,
 ) -> std::io::Result<Option<WireFrame>> {
     let first = loop {
@@ -6155,17 +6276,44 @@ fn read_wire_frame<R: BufRead>(
             ));
         }
         let mut body = Vec::with_capacity(body_len.min(256 * 1024));
-        let mut limited = std::io::Read::take(&mut *r, body_len as u64);
-        let n = std::io::Read::read_to_end(&mut limited, &mut body)?;
-        if n != body_len {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "二进制报文截断",
-            ));
+        let mut remaining = body_len;
+        let mut chunk = [0u8; 32 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(chunk.len());
+            match std::io::Read::read(r, &mut chunk[..want]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "二进制报文截断",
+                    ));
+                }
+                Ok(n) => {
+                    reserve_capped(&mut body, n, body_len);
+                    body.extend_from_slice(&chunk[..n]);
+                    remaining -= n;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
         }
         return Ok(Some(WireFrame::Binary(body)));
     }
+    if !allow_text {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "协商二进制协议后不允许 v2 文本帧",
+        ));
+    }
     read_line_bounded(r, max).map(|opt| opt.map(WireFrame::Text))
+}
+
+#[cfg(test)]
+fn read_wire_frame<R: BufRead>(
+    r: &mut R,
+    max: usize,
+    allow_binary: bool,
+) -> std::io::Result<Option<WireFrame>> {
+    read_wire_frame_with_mode(r, max, true, allow_binary)
 }
 
 struct HostOutput {
@@ -6463,6 +6611,7 @@ fn read_line_bounded<R: BufRead>(r: &mut R, max: usize) -> std::io::Result<Optio
             if buf.len() + i > max {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "报文过长"));
             }
+            reserve_capped(&mut buf, i, max);
             buf.extend_from_slice(&avail[..i]);
             r.consume(i + 1);
             break;
@@ -6471,6 +6620,7 @@ fn read_line_bounded<R: BufRead>(r: &mut R, max: usize) -> std::io::Result<Optio
         if buf.len() + n > max {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "报文过长"));
         }
+        reserve_capped(&mut buf, n, max);
         buf.extend_from_slice(avail);
         r.consume(n);
     }
@@ -12752,6 +12902,9 @@ impl Net {
         if let Some(ref relay) = self.host_relay_queue {
             relay.stop();
         }
+        if let Some(ref decode_sem) = self.host_decode_semaphore {
+            decode_sem.close();
+        }
         if let Some(ref cache) = self.host_snapshot_cache {
             cache.clear();
         }
@@ -13225,6 +13378,11 @@ fn host_initialized(
     let host_snapshot_cache_for_self = host_snapshot_cache.clone();
     let host_relay_queue = UpdateRelayQueue::new();
     let host_relay_queue_for_self = host_relay_queue.clone();
+    let host_decode_semaphore = DecodeByteSemaphore::new(
+        HOST_DECODE_SEMAPHORE_BYTES,
+        HOST_DECODE_SEMAPHORE_MIN_BYTES,
+    );
+    let host_decode_semaphore_for_self = host_decode_semaphore.clone();
     #[cfg(test)]
     let host_sort_reply_timeout_ms =
         Arc::new(AtomicU64::new(HOST_SORT_REPLY_TIMEOUT.as_millis() as u64));
@@ -13523,6 +13681,7 @@ fn host_initialized(
         let global_outbound_budget_outer = global_outbound_budget.clone();
         let snapshot_cache_outer = host_snapshot_cache.clone();
         let relay_queue_outer = host_relay_queue.clone();
+        let decode_semaphore_outer = host_decode_semaphore.clone();
         #[cfg(test)]
         let host_sort_reply_timeout_outer = host_sort_reply_timeout_ms.clone();
         let roster = roster.clone();
@@ -13623,6 +13782,7 @@ fn host_initialized(
                 let global_outbound_budget = global_outbound_budget_outer.clone();
                 let snapshot_cache = snapshot_cache_outer.clone();
                 let relay_queue = relay_queue_outer.clone();
+                let decode_semaphore = decode_semaphore_outer.clone();
                 #[cfg(test)]
                 let host_sort_reply_timeout_ms = host_sort_reply_timeout_outer.clone();
                 let host_baseline = host_baseline_outer.clone();
@@ -14085,40 +14245,71 @@ fn host_initialized(
                     };
                     let mut fallback: Option<SortBatch> = None;
                     let mut hello_site: Option<u32> = None;
+                    let mut peer_binary_v3 = false;
                     let mut hello_conn_id: u64 = 0;
                     let mut saw_bye = false;
                     let mut reader = reader;
                     loop {
-                        let allow_binary = hello_site.is_some();
-                        let frame = if allow_binary {
-                            read_wire_frame(&mut reader, MAX_LINE, true)
+                        let frame = if hello_site.is_some() {
+                            read_wire_frame_with_mode(
+                                &mut reader,
+                                MAX_LINE,
+                                !peer_binary_v3,
+                                peer_binary_v3,
+                            )
                         } else {
                             let mut timed = crate::read_deadline::DeadlineReader::new(&mut reader, preauth_deadline);
-                            read_wire_frame(&mut timed, MAX_PREAUTH_LINE, false)
+                            read_wire_frame_with_mode(&mut timed, MAX_PREAUTH_LINE, true, false)
                         };
                         let Ok(Some(frame)) = frame else { break };
+                        let Some(decode_permit) = decode_semaphore
+                            .acquire(wire_frame_decode_budget_bytes(&frame), &alive_conn)
+                        else {
+                            break;
+                        };
                         let mut raw_json_line: Option<String> = None;
                         let decoded_msg: Option<Msg> = match frame {
-                            WireFrame::Text(line) => match sess.open(&line) {
-                                Some(plain) => {
-                                    let parsed = serde_json::from_str::<Msg>(&plain).ok();
-                                    raw_json_line = Some(plain);
-                                    parsed
-                                }
-                                None => {
-                                    if hello_site.is_none() {
-                                        let deny = serde_json::to_string(&Msg::Denied {
-                                            reason: "口令不正确或客户端不支持加密协作".into(),
-                                        }).unwrap();
-                                        let _ = tx.send(format!("{CTRL_RAW_LINE_PREFIX}{deny}"));
+                            WireFrame::Text(line) => {
+                                let opened = sess.open(&line);
+                                drop(line);
+                                match opened {
+                                    Some(plain) => {
+                                        let parsed = sheetcore::sync::decode_msg_json_bounded(
+                                            plain.as_bytes(),
+                                        );
+                                        if matches!(
+                                            parsed,
+                                            Some(Msg::UpdateSlice { ref raw_data, .. })
+                                                if raw_data.is_empty()
+                                        ) {
+                                            raw_json_line = Some(plain);
+                                        }
+                                        parsed
                                     }
-                                    break;
+                                    None => {
+                                        if hello_site.is_none() {
+                                            let deny = serde_json::to_string(&Msg::Denied {
+                                                reason: "口令不正确或客户端不支持加密协作".into(),
+                                            })
+                                            .unwrap();
+                                            let _ = tx.send(format!("{CTRL_RAW_LINE_PREFIX}{deny}"));
+                                        }
+                                        break;
+                                    }
                                 }
-                            },
+                            }
                             WireFrame::Binary(body) => match sess.open_binary_frame_owned(body) {
                                 Some(sheetcore::wire::DecodedWireFrame::Text(plain)) => {
-                                    let parsed = serde_json::from_str::<Msg>(&plain).ok();
-                                    raw_json_line = Some(plain);
+                                    let parsed = sheetcore::sync::decode_msg_json_bounded(
+                                        plain.as_bytes(),
+                                    );
+                                    if matches!(
+                                        parsed,
+                                        Some(Msg::UpdateSlice { ref raw_data, .. })
+                                            if raw_data.is_empty()
+                                    ) {
+                                        raw_json_line = Some(plain);
+                                    }
                                     parsed
                                 }
                                 Some(sheetcore::wire::DecodedWireFrame::Compact(bytes)) => {
@@ -14139,6 +14330,7 @@ fn host_initialized(
                                                 false,
                                             );
                                             let relay_target = target_tx.clone();
+                                            drop(decode_permit);
                                             let _ = relay_queue.try_relay_with(
                                                 to_s,
                                                 payload,
@@ -14158,6 +14350,7 @@ fn host_initialized(
                                 None => break,
                             },
                         };
+                        drop(decode_permit);
                         let Some(msg) = decoded_msg else { continue };
                         // 坐标、数量、时间戳越界的报文整条丢弃，不进宿主状态、不转发
                         if !msg.is_within_limits() {
@@ -14268,6 +14461,7 @@ fn host_initialized(
                                     compact_v3,
                                 );
                                 can_sort.store(caps.sort_permutation, Ordering::Release);
+                                peer_binary_v3 = caps.binary_v3;
                                 let use_compact_v3 = caps.uses_compact_v3();
                                 let use_lz4 = caps.supports_lz4_v3();
                                 let use_compact_v8 = caps.supports_compact_perf_v8();
@@ -16703,6 +16897,7 @@ fn host_initialized(
         host_watermark: Some(host_watermark_for_self),
         host_snapshot_cache: Some(host_snapshot_cache_for_self),
         host_relay_queue: Some(host_relay_queue_for_self),
+        host_decode_semaphore: Some(host_decode_semaphore_for_self),
         host_max_clock: Some(host_max_clock_for_self),
         host_wake_addr: Some(host_wake_addr),
         state: Some(state),
@@ -17933,6 +18128,7 @@ fn join_session(
                 let mut denied = false;
                 let mut host_closing: Option<(u32, String)> = None;
                 let mut got_welcome = false;
+                let mut negotiated_binary_v3 = false;
                 let mut axis_spans = false;
                 let mut in_initial_snapshot = false;
                 // 同一笔操作可能拆成多帧。收到实际水位时再按序号差值保护本机待确认的操作。
@@ -17976,15 +18172,23 @@ fn join_session(
                 let mut active_vote: Weak<Mutex<Option<Sender<bool>>>> = Weak::new();
                 let mut reader = reader;
                 loop {
-                    let allow_binary = got_welcome && recv_sess.is_some();
-                    let Ok(Some(frame)) = read_wire_frame(&mut reader, MAX_LINE, allow_binary) else { break };
+                    let allow_binary = got_welcome && recv_sess.is_some() && negotiated_binary_v3;
+                    let allow_text = !negotiated_binary_v3;
+                    let Ok(Some(frame)) = read_wire_frame_with_mode(
+                        &mut reader,
+                        MAX_LINE,
+                        allow_text,
+                        allow_binary,
+                    ) else {
+                        break;
+                    };
                     let mut plaintext_denied = false;
                     let msg: Option<Msg> = match frame {
                         WireFrame::Binary(body) => {
                             let Some(se) = recv_sess.as_mut() else { break };
                             match se.open_binary_frame_owned(body) {
                                 Some(sheetcore::wire::DecodedWireFrame::Text(plain)) => {
-                                    serde_json::from_str::<Msg>(&plain).ok()
+                                    sheetcore::sync::decode_msg_json_bounded(plain.as_bytes())
                                 }
                                 Some(sheetcore::wire::DecodedWireFrame::Compact(bytes)) => {
                                     sheetcore::sync::decode_msg_compact(&bytes)
@@ -17994,10 +18198,14 @@ fn join_session(
                         }
                         WireFrame::Text(line) => {
                             if let Some(se) = recv_sess.as_mut() {
-                                match se.open(&line) {
-                                    Some(plain) => serde_json::from_str::<Msg>(&plain).ok(),
-                                    None => match serde_json::from_str::<Msg>(&line) {
-                                        Ok(msg @ Msg::Denied { .. }) if !got_welcome => {
+                                let opened = se.open(&line);
+                                match opened {
+                                    Some(plain) => {
+                                        drop(line);
+                                        sheetcore::sync::decode_msg_json_bounded(plain.as_bytes())
+                                    }
+                                    None => match sheetcore::sync::decode_msg_json_bounded(line.as_bytes()) {
+                                        Some(msg @ Msg::Denied { .. }) if !got_welcome => {
                                             plaintext_denied = true;
                                             Some(msg)
                                         }
@@ -18005,8 +18213,8 @@ fn join_session(
                                     },
                                 }
                             } else {
-                                match serde_json::from_str::<Msg>(&line) {
-                                    Ok(msg @ (Msg::ChallengeSalt { .. } | Msg::Challenge { .. })) => Some(msg),
+                                match sheetcore::sync::decode_msg_json_bounded(line.as_bytes()) {
+                                    Some(msg @ (Msg::ChallengeSalt { .. } | Msg::Challenge { .. })) => Some(msg),
                                     _ => break,
                                 }
                             }
@@ -18338,6 +18546,7 @@ fn join_session(
                             *lock_unpoison(&protocol_upgrade_notice_for_reader) =
                                 upgrade_notice.clone();
                             got_welcome = true;
+                            negotiated_binary_v3 = caps.binary_v3;
                             in_initial_snapshot = true;
                             pending_snap_ops.clear();
                             snapshot_pal_styles.clear();
@@ -19297,6 +19506,7 @@ fn join_session(
         host_watermark: None,
         host_snapshot_cache: None,
         host_relay_queue: None,
+        host_decode_semaphore: None,
         host_max_clock: None,
         host_wake_addr: None,
         state: None,
@@ -21190,7 +21400,7 @@ mod integrity_tests {
         assert!(wm.op_seqs.get(&(0, 10, 0)).is_some());
     }
 
-    fn raw_client_handshake(
+    pub(super) fn raw_client_handshake(
         port: u16,
         site: u32,
         name: &str,
@@ -21260,7 +21470,7 @@ mod integrity_tests {
         (w, reader, sess, welcome_msg)
     }
 
-    fn read_decoded_frame(
+    pub(super) fn read_decoded_frame(
         reader: &mut BufReader<TcpStream>,
         sess: &mut sheetcore::wire::Session,
         allow_binary: bool,
@@ -27502,6 +27712,126 @@ mod perf_regression_tests {
                 Err(PeerPushError::Overflow)
             ),
             "stuck head frame older than 2*stall_timeout must overflow"
+        );
+    }
+
+    #[test]
+    fn f33_rejects_post_v3_text_frames_caps_read_buffer_and_bounds_concurrent_decode_semaphore() {
+        // 1. MAX_LINE stays >= 48 MiB (RoomTx compatibility) while post-v3 text frames are rejected immediately.
+        assert!(MAX_LINE >= 48 * 1024 * 1024);
+        let text_payload = b"{\"t\":\"Bye\",\"site\":1}\n";
+        let mut cursor = std::io::Cursor::new(text_payload.as_slice());
+        let Err(err) = read_wire_frame_with_mode(&mut cursor, MAX_LINE, false, true) else {
+            panic!("v2 text frame must be rejected once binary v3 is negotiated");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        // Rejects at first byte without consuming the payload.
+        assert_eq!(cursor.position(), 0);
+
+        // 2. Read buffer growth in read_line_bounded and binary read_wire_frame_with_mode never doubles past `max`.
+        let cap = 300 * 1024;
+        let mut line_bytes = vec![b'a'; cap];
+        line_bytes.push(b'\n');
+        let mut line_reader = std::io::BufReader::with_capacity(8 * 1024, std::io::Cursor::new(line_bytes));
+        let line = read_line_bounded(&mut line_reader, cap).unwrap().unwrap();
+        assert_eq!(line.len(), cap);
+        assert!(
+            line.capacity() <= cap,
+            "read_line_bounded must not double buffer past max={cap}, got cap={}",
+            line.capacity()
+        );
+
+        let body_len = 300 * 1024usize;
+        let mut bin_wire = Vec::with_capacity(5 + body_len);
+        bin_wire.push(sheetcore::wire::BINARY_V3_MAGIC);
+        bin_wire.extend_from_slice(&(body_len as u32).to_le_bytes());
+        bin_wire.resize(5 + body_len, b'b');
+        let mut bin_reader = std::io::BufReader::with_capacity(8 * 1024, std::io::Cursor::new(bin_wire));
+        let frame = read_wire_frame_with_mode(&mut bin_reader, body_len, false, true)
+            .unwrap()
+            .unwrap();
+        let WireFrame::Binary(body) = frame else {
+            panic!("expected binary frame");
+        };
+        assert_eq!(body.len(), body_len);
+        assert!(
+            body.capacity() <= body_len,
+            "binary frame reader must not double buffer past body_len={body_len}, got cap={}",
+            body.capacity()
+        );
+
+        // 3. Cross-reader DecodeByteSemaphore bypasses small frames lock-free and bounds concurrent large frames.
+        let alive = Arc::new(AtomicBool::new(true));
+        let sem = DecodeByteSemaphore::new(256 * 1024, 64 * 1024);
+        let small = sem.acquire(16 * 1024, &alive).expect("small frame bypass");
+        assert_eq!(sem.in_use_bytes(), 0);
+        drop(small);
+
+        let p1 = sem.acquire(200 * 1024, &alive).expect("first large permit");
+        assert_eq!(sem.in_use_bytes(), 200 * 1024);
+        let sem2 = sem.clone();
+        let alive2 = alive.clone();
+        let acquired_flag = Arc::new(AtomicBool::new(false));
+        let acquired_flag2 = acquired_flag.clone();
+        let waiter = std::thread::spawn(move || {
+            let p2 = sem2.acquire(200 * 1024, &alive2).expect("second large permit");
+            acquired_flag2.store(true, Ordering::Release);
+            drop(p2);
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !acquired_flag.load(Ordering::Acquire),
+            "second large decode must wait while first permit occupies global decode budget"
+        );
+        drop(p1);
+        waiter.join().unwrap();
+        assert!(acquired_flag.load(Ordering::Acquire));
+        assert_eq!(sem.in_use_bytes(), 0);
+
+        // 4. Live TCP loopback: a peer that negotiated binary_v3=true sending a v2 Text frame
+        //    is immediately disconnected by the host without applying the op.
+        let (host, port) = crate::net::host_for_test(1, "HostF33", "doc", "pw-f33");
+        let (mut w, mut r, mut sess, welcome) =
+            super::integrity_tests::raw_client_handshake(port, 7, "RogueV3", "pw-f33", "auth-f33", true);
+        assert!(matches!(welcome, Msg::Welcome { binary_v3: true, .. }));
+        assert!(wait_ev(&host, 4000, |e| matches!(e, NetEvent::PeerJoined(7, _, _))).is_some());
+        // Drain initial snapshot frame(s) so host reader is idle waiting on client frames.
+        let _ = super::integrity_tests::read_decoded_frame(&mut r, &mut sess, true);
+        let rogue_op = Op {
+            sheet: 0,
+            row: 9,
+            col: 9,
+            value: ValueWire::Number(999.0),
+            formula: None,
+            ts: 50,
+            site: 7,
+        };
+        let v2_line = sess.seal(&serde_json::to_string(&Msg::Op(rogue_op)).unwrap());
+        write_line(&mut w, &v2_line).unwrap();
+        let mut saw_rogue_op = false;
+        let mut saw_peer_left = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            match host.events.recv_timeout(Duration::from_millis(50)) {
+                Ok(NetEvent::Ops(ops)) if ops.iter().any(|o| o.row == 9 && o.col == 9) => {
+                    saw_rogue_op = true;
+                }
+                Ok(NetEvent::PeerLeft(7)) => {
+                    saw_peer_left = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            !saw_rogue_op,
+            "host must NOT apply v2 Text op after binary_v3 negotiation"
+        );
+        assert!(
+            saw_peer_left,
+            "host must disconnect peer that sends v2 Text frame after binary_v3 negotiation"
         );
     }
 }
