@@ -485,6 +485,7 @@ pub(crate) trait FramePipelineHost {
     fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)>;
     fn selection_stats_label_cached(&mut self, ctx: &egui::Context, mask: u8) -> (String, u64);
     fn set_zoom_interactive(&mut self, zoom: f32, ctx: &egui::Context);
+    fn zoom_to_selection(&mut self, ctx: &egui::Context);
     fn toggle_spotlight(&mut self);
     fn draw_audit_status_pill(&mut self, ui: &mut egui::Ui);
     fn draw_backup_status_pill(&mut self, ui: &mut egui::Ui);
@@ -1037,6 +1038,519 @@ fn draw_status_appearance_popover(
         close_status_appearance_popover(ctx);
         return false;
     }
+    true
+}
+
+/// 状态栏与缩放弹窗共用的标准预设缩放百分比（10%–400%）。
+pub(crate) const STATUS_ZOOM_PRESETS: [u16; 9] = [25, 50, 75, 100, 125, 150, 200, 300, 400];
+pub(crate) const ZOOM_MIN_PCT: u16 = 10;
+pub(crate) const ZOOM_MAX_PCT: u16 = 400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ZoomPercentParseError {
+    Empty,
+    Invalid,
+    OutOfRange,
+}
+
+/// 解析用户输入的缩放百分比（支持前后空白、尾随 `%`/`％`、全角数字/符号，范围 `10..=400`）。
+pub(crate) fn parse_zoom_percent(raw: &str) -> Result<u16, ZoomPercentParseError> {
+    let mut normalized = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '０'..='９' => char::from_u32('0' as u32 + (ch as u32 - '０' as u32)).unwrap_or(ch),
+            '．' | '。' => '.',
+            '＋' => '+',
+            '－' => '-',
+            '％' => '%',
+            _ => ch,
+        };
+        normalized.push(mapped);
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err(ZoomPercentParseError::Empty);
+    }
+    let body = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+    if body.is_empty() {
+        return Err(ZoomPercentParseError::Invalid);
+    }
+    let Ok(val) = body.parse::<f64>() else {
+        return Err(ZoomPercentParseError::Invalid);
+    };
+    if !val.is_finite() {
+        return Err(ZoomPercentParseError::Invalid);
+    }
+    if val < f64::from(ZOOM_MIN_PCT) || val > f64::from(ZOOM_MAX_PCT) {
+        return Err(ZoomPercentParseError::OutOfRange);
+    }
+    Ok((val.round() as u16).clamp(ZOOM_MIN_PCT, ZOOM_MAX_PCT))
+}
+
+#[derive(Clone, Debug)]
+struct StatusZoomPopoverState {
+    anchor: Rect,
+    doc_uid: u64,
+    sheet_idx: usize,
+    custom_buf: String,
+    focus_input: bool,
+    show_empty_error: bool,
+}
+
+fn zoom_popover_state_id() -> egui::Id {
+    egui::Id::new("cellan_status_zoom_popover_state")
+}
+
+fn zoom_popover_pass_id() -> egui::Id {
+    egui::Id::new("cellan_status_zoom_popover_pass")
+}
+
+pub(crate) fn zoom_popover_input_id() -> egui::Id {
+    egui::Id::new("status_zoom_custom_input")
+}
+
+pub(crate) fn status_zoom_popover_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<Option<StatusZoomPopoverState>>(zoom_popover_state_id())
+            .flatten()
+            .is_some()
+    })
+}
+
+pub(crate) fn close_status_zoom_popover(ctx: &egui::Context) {
+    let input_id = zoom_popover_input_id();
+    ctx.data_mut(|d| {
+        d.remove_temp::<Option<StatusZoomPopoverState>>(zoom_popover_state_id());
+    });
+    ui_kit::clear_popup_dismiss_pass(ctx, zoom_popover_pass_id());
+    if ctx.memory(|m| m.has_focus(input_id)) {
+        ctx.memory_mut(|m| m.surrender_focus(input_id));
+    }
+    ui_kit::clear_text_edit_widget_state(ctx, input_id);
+}
+
+fn toggle_status_zoom_popover(
+    ctx: &egui::Context,
+    anchor: Rect,
+    doc_uid: u64,
+    sheet_idx: usize,
+    cur_zoom: f32,
+    focus_input: bool,
+) {
+    if status_zoom_popover_open(ctx) {
+        close_status_zoom_popover(ctx);
+    } else {
+        let pct = (cur_zoom * 100.0)
+            .round()
+            .clamp(f32::from(ZOOM_MIN_PCT), f32::from(ZOOM_MAX_PCT)) as u16;
+        let input_id = zoom_popover_input_id();
+        ui_kit::clear_text_edit_widget_state(ctx, input_id);
+        ctx.data_mut(|d| {
+            d.insert_temp::<Option<StatusZoomPopoverState>>(
+                zoom_popover_state_id(),
+                Some(StatusZoomPopoverState {
+                    anchor,
+                    doc_uid,
+                    sheet_idx,
+                    custom_buf: pct.to_string(),
+                    focus_input,
+                    show_empty_error: false,
+                }),
+            );
+        });
+        ui_kit::clear_popup_dismiss_pass(ctx, zoom_popover_pass_id());
+        ctx.request_repaint();
+    }
+}
+
+fn draw_status_zoom_popover(
+    host: &mut impl FramePipelineHost,
+    ctx: &egui::Context,
+    pal: theme::ThemePalette,
+    live_anchor: Option<Rect>,
+) -> bool {
+    let Some(mut state) = ctx.data(|d| {
+        d.get_temp::<Option<StatusZoomPopoverState>>(zoom_popover_state_id())
+            .flatten()
+    }) else {
+        return false;
+    };
+
+    let (cur_doc_uid, cur_sheet_idx, cur_zoom, context_invalid) = {
+        let st = host.ctx_mut();
+        (
+            st.doc_uid,
+            *st.sheet_idx,
+            st.doc.view.zoom,
+            st.app.backstage || st.dialogs.cell_sheet.zoom_dlg.is_some(),
+        )
+    };
+    if context_invalid || cur_doc_uid != state.doc_uid || cur_sheet_idx != state.sheet_idx {
+        close_status_zoom_popover(ctx);
+        return false;
+    }
+
+    if let Some(live) = live_anchor {
+        state.anchor = live;
+    }
+
+    let cur_pass = ctx.cumulative_pass_nr();
+    let opened_pass = ctx.data_mut(|d| {
+        let v = d.get_temp::<u64>(zoom_popover_pass_id());
+        if v.is_none() {
+            d.insert_temp::<u64>(zoom_popover_pass_id(), cur_pass);
+        }
+        v
+    });
+    let can_dismiss_this_pass = opened_pass.is_some() && opened_pass != Some(cur_pass);
+
+    let input_id = zoom_popover_input_id();
+    let ctx_menu_was_open = ui_kit::any_text_edit_context_menu_open(ctx);
+    let ime_busy_before =
+        ui_kit::text_edit_ime_busy(ctx, input_id) || ui_kit::ime_event_in_frame(ctx);
+    if can_dismiss_this_pass
+        && !ctx_menu_was_open
+        && !ime_busy_before
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+    {
+        close_status_zoom_popover(ctx);
+        ctx.request_repaint();
+        return true;
+    }
+
+    let screen = ctx.screen_rect();
+    let pop_w = 244.0_f32.min((screen.width() - 16.0).max(204.0));
+    let pop_id = egui::Id::new("status_zoom_popover");
+    let enter = ui_kit::anim_enter(ctx, pop_id);
+    let right_x = state.anchor.right().clamp(
+        screen.left() + pop_w + 8.0,
+        (screen.right() - 8.0).max(screen.left() + pop_w + 8.0),
+    );
+    let bottom_y = (state.anchor.top() - 6.0 + (1.0 - enter) * 4.0).max(screen.top() + 36.0);
+    let is_hc = pal.theme == theme::AppTheme::HighContrast;
+    let cur_pct = (cur_zoom * 100.0)
+        .round()
+        .clamp(f32::from(ZOOM_MIN_PCT), f32::from(ZOOM_MAX_PCT)) as u16;
+    let tr = crate::i18n::pick;
+    let mut chosen_zoom: Option<f32> = None;
+    let mut fit_selection = false;
+
+    let area = egui::Area::new(pop_id)
+        .order(egui::Order::Foreground)
+        .pivot(Align2::RIGHT_BOTTOM)
+        .fixed_pos(egui::pos2(right_x, bottom_y))
+        .constrain_to(screen.shrink(6.0))
+        .show(ctx, |ui| {
+            ui_kit::popup_frame(ui.style())
+                .shadow(ui_kit::popup_shadow(pal))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(pop_w - 24.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+
+                    // 1. 顶部标题与 100% 快捷重置
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr("缩放比例", "Zoom"))
+                                .font(ui_kit::medium_in(ctx, 13.0))
+                                .color(pal.text),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if cur_pct != 100 {
+                                    let reset_resp = ui_kit::link_button(
+                                        ui,
+                                        tr("重置 100%", "Reset 100%"),
+                                    );
+                                    ui_kit::a11y_name(
+                                        &reset_resp,
+                                        tr("重置缩放为 100%", "Reset zoom to 100%"),
+                                        true,
+                                        None,
+                                    );
+                                    if reset_resp.clicked() {
+                                        chosen_zoom = Some(1.0);
+                                    }
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new("100%")
+                                            .font(FontId::monospace(11.0))
+                                            .color(pal.text_weak),
+                                    );
+                                }
+                            },
+                        );
+                    });
+
+                    ui.add_space(2.0);
+
+                    // 2. 快捷比例 3×3 网格（点击即生效并关闭）
+                    ui.label(
+                        egui::RichText::new(tr("快捷比例", "Presets"))
+                            .size(11.0)
+                            .color(pal.text_weak),
+                    );
+                    for row in STATUS_ZOOM_PRESETS.chunks(3) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let cell_w = ((ui.available_width() - 10.0) / 3.0).max(58.0);
+                            for &pct in row {
+                                let selected = cur_pct == pct;
+                                let lbl = format!("{pct}%");
+                                let (r, resp) = ui.allocate_exact_size(
+                                    Vec2::new(cell_w, 26.0),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let hov = ui_kit::anim_hover(
+                                    ctx,
+                                    resp.id.with("hov"),
+                                    !selected && resp.hovered(),
+                                );
+                                let (fill, border, ink) = if selected {
+                                    if is_hc {
+                                        (pal.accent, pal.accent, pal.on_accent())
+                                    } else {
+                                        (pal.accent_tint, pal.accent, pal.accent)
+                                    }
+                                } else {
+                                    (
+                                        ui_kit::lerp_color(
+                                            pal.surface_subtle(),
+                                            pal.hover,
+                                            hov,
+                                        ),
+                                        ui_kit::lerp_color(
+                                            pal.card_border,
+                                            pal.accent,
+                                            hov * 0.6,
+                                        ),
+                                        pal.text,
+                                    )
+                                };
+                                ui.painter().rect(
+                                    r,
+                                    6.0,
+                                    fill,
+                                    Stroke::new(
+                                        if selected { 1.25_f32 } else { 1.0_f32 },
+                                        border,
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    r.center(),
+                                    Align2::CENTER_CENTER,
+                                    &lbl,
+                                    FontId::monospace(11.0),
+                                    ink,
+                                );
+                                ui_kit::focus_ring(ui, &resp, r, 6.0);
+                                let a11y_lbl = if crate::i18n::is_en() {
+                                    format!("Zoom {pct}%")
+                                } else {
+                                    format!("缩放 {pct}%")
+                                };
+                                ui_kit::a11y_name(&resp, &a11y_lbl, true, Some(selected));
+                                if resp.clicked() {
+                                    chosen_zoom = Some(f32::from(pct) / 100.0);
+                                }
+                            }
+                        });
+                    }
+
+                    // 3. 缩放到选定区域
+                    {
+                        let (r, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 26.0),
+                            Sense::click(),
+                        );
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let hov = ui_kit::anim_hover(ctx, resp.id.with("hov"), resp.hovered());
+                        let fill = ui_kit::lerp_color(pal.surface_subtle(), pal.hover, hov);
+                        let border =
+                            ui_kit::lerp_color(pal.card_border, pal.accent, hov * 0.5);
+                        ui.painter().rect(
+                            r,
+                            6.0,
+                            fill,
+                            Stroke::new(1.0_f32, border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let ic_rect = Rect::from_center_size(
+                            egui::pos2(r.left() + 14.0, r.center().y),
+                            Vec2::splat(13.0),
+                        );
+                        ui_icons::draw_mono(ui.painter(), ic_rect, Icon::ZoomSelection, pal.text);
+                        ui.painter().text(
+                            egui::pos2(r.left() + 26.0, r.center().y),
+                            Align2::LEFT_CENTER,
+                            tr("缩放到选定区域", "Zoom to Selection"),
+                            FontId::proportional(11.0),
+                            pal.text,
+                        );
+                        ui_kit::focus_ring(ui, &resp, r, 6.0);
+                        ui_kit::a11y_name(
+                            &resp,
+                            tr("缩放到选定区域", "Zoom to Selection"),
+                            true,
+                            None,
+                        );
+                        if resp.clicked() {
+                            fit_selection = true;
+                        }
+                    }
+
+                    ui.add_space(2.0);
+                    ui.separator();
+
+                    // 4. 自定义缩放输入（10%–400%，支持回车与应用按钮）
+                    ui.label(
+                        egui::RichText::new(tr("自定义 (10%–400%)", "Custom (10%–400%)"))
+                            .size(11.0)
+                            .color(pal.text_weak),
+                    );
+                    let mut parsed = parse_zoom_percent(&state.custom_buf);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let apply_w = if crate::i18n::is_en() { 54.0 } else { 48.0 };
+                        let input_w = (ui.available_width() - apply_w - 22.0).max(76.0);
+                        let input_resp = ui_kit::singleline_edit_with_id(
+                            ui,
+                            input_id,
+                            &mut state.custom_buf,
+                            |te| {
+                                te.desired_width(input_w)
+                                    .hint_text("10–400")
+                                    .font(FontId::monospace(12.0))
+                            },
+                        );
+                        let _ = ctx.accesskit_node_builder(input_resp.id, |node| {
+                            node.set_label(
+                                tr("自定义缩放百分比", "Custom zoom percentage").to_string(),
+                            );
+                        });
+                        if state.focus_input {
+                            input_resp.request_focus();
+                            if let Some(mut te_state) =
+                                egui::TextEdit::load_state(ctx, input_resp.id)
+                            {
+                                te_state.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::two(
+                                        egui::text::CCursor::new(0),
+                                        egui::text::CCursor::new(
+                                            state.custom_buf.chars().count(),
+                                        ),
+                                    ),
+                                ));
+                                egui::TextEdit::store_state(ctx, input_resp.id, te_state);
+                            }
+                            state.focus_input = false;
+                        }
+                        if input_resp.has_focus() || ctx.memory(|m| m.has_focus(input_id)) {
+                            ctx.memory_mut(|m| {
+                                m.set_focus_lock_filter(
+                                    input_id,
+                                    egui::EventFilter {
+                                        horizontal_arrows: true,
+                                        escape: true,
+                                        ..Default::default()
+                                    },
+                                );
+                            });
+                        }
+                        if input_resp.changed() {
+                            state.show_empty_error = false;
+                        }
+                        parsed = parse_zoom_percent(&state.custom_buf);
+                        ui.label(
+                            egui::RichText::new("%")
+                                .font(FontId::monospace(12.0))
+                                .color(pal.text_weak),
+                        );
+                        let apply_resp = ui
+                            .add_enabled_ui(parsed.is_ok(), |ui| {
+                                ui_kit::compact_primary_button(ui, tr("应用", "Apply"))
+                            })
+                            .inner;
+                        let enter_submitted = ui_kit::text_edit_enter_submitted(ui, &input_resp);
+                        if apply_resp.clicked() || enter_submitted {
+                            match parsed {
+                                Ok(pct) => {
+                                    chosen_zoom = Some(f32::from(pct) / 100.0);
+                                }
+                                Err(_) => {
+                                    state.show_empty_error = true;
+                                    if enter_submitted {
+                                        input_resp.request_focus();
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    // 固定单行提示/校验槽位：避免输入中途触发高度抖动或底边裁切
+                    let (hint_msg, hint_col) = match parsed {
+                        Ok(_) => (
+                            tr("输入后按 Enter 应用", "Press Enter to apply"),
+                            pal.text_muted,
+                        ),
+                        Err(ZoomPercentParseError::Empty) if !state.show_empty_error => (
+                            tr("输入后按 Enter 应用", "Press Enter to apply"),
+                            pal.text_muted,
+                        ),
+                        Err(ZoomPercentParseError::OutOfRange) => (
+                            tr("范围需在 10%–400% 之间", "Must be between 10% and 400%"),
+                            pal.err_fg,
+                        ),
+                        Err(ZoomPercentParseError::Invalid | ZoomPercentParseError::Empty) => (
+                            tr("请输入 10–400 之间的数字", "Enter a number between 10 and 400"),
+                            pal.err_fg,
+                        ),
+                    };
+                    ui.label(egui::RichText::new(hint_msg).size(11.0).color(hint_col));
+                });
+        });
+
+    if let Some(z) = chosen_zoom {
+        host.set_zoom(z);
+        close_status_zoom_popover(ctx);
+        ctx.request_repaint();
+        return true;
+    }
+    if fit_selection {
+        host.zoom_to_selection(ctx);
+        close_status_zoom_popover(ctx);
+        ctx.request_repaint();
+        return true;
+    }
+
+    let ctx_menu_now = ctx_menu_was_open || ui_kit::any_text_edit_context_menu_open(ctx);
+    if can_dismiss_this_pass && !ctx_menu_now {
+        let pressed_any = ctx.input(|i| {
+            i.pointer.primary_pressed()
+                || i.pointer.secondary_pressed()
+                || i.pointer.button_pressed(egui::PointerButton::Middle)
+        });
+        if pressed_any
+            && let Some(p) = ctx.input(|i| i.pointer.interact_pos())
+            && !state.anchor.contains(p)
+            && !area.response.rect.contains(p)
+        {
+            close_status_zoom_popover(ctx);
+            ctx.request_repaint();
+            return false;
+        }
+    }
+
+    ctx.data_mut(|d| {
+        d.insert_temp::<Option<StatusZoomPopoverState>>(zoom_popover_state_id(), Some(state));
+    });
     true
 }
 
@@ -4709,6 +5223,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
     let mut stat_popup_payload: Option<(u8, StatNumberSep, StatusStatsSnapshot)> = None;
     let mut appearance_anchor: Option<Rect> = None;
     let mut spotlight_anchor: Option<Rect> = None;
+    let mut zoom_anchor: Option<Rect> = None;
     egui::TopBottomPanel::bottom("statusbar")
         .show_separator_line(false)
         .exact_height(if show_start {
@@ -4794,46 +5309,105 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     ui.add_space(8.0);
                     // 状态栏只有 22px 高：控件一律压到 18px，否则按钮会顶出面板底边
                     ui.spacing_mut().interact_size.y = 18.0;
-                    // 缩放百分比
-                    let cur_zoom = host.ctx().doc.view.zoom;
+                    // 缩放百分比（点击弹出预设/自定义缩放面板，右键快速重置为 100%）
+                    let (cur_zoom, zoom_doc_uid, zoom_sheet_idx, editing_now) = {
+                        let rd = host.ctx();
+                        (rd.doc.view.zoom, rd.doc_uid, rd.sheet_idx, rd.editing.is_some())
+                    };
                     let ztext = format!("{:.0}%", cur_zoom * 100.0);
-                    let (zr, zresp) = ui.allocate_exact_size(Vec2::new(44.0, 18.0), Sense::click());
-                    let z_hov = ui_kit::anim_hover(ui.ctx(), zresp.id.with("hov"), zresp.hovered());
+                    let zoom_pop_open = status_zoom_popover_open(ui.ctx());
+                    let (zr, zresp) = ui.allocate_exact_size(Vec2::new(52.0, 18.0), Sense::click());
+                    zoom_anchor = Some(zr);
+                    if zresp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let z_hov = ui_kit::anim_hover(
+                        ui.ctx(),
+                        zresp.id.with("hov"),
+                        zoom_pop_open || zresp.hovered(),
+                    );
                     let z_bg = if zresp.is_pointer_button_down_on() {
                         status_pal.pressed
+                    } else if zoom_pop_open {
+                        status_pal.accent_tint
                     } else {
                         ui_kit::lerp_color(Color32::TRANSPARENT, status_pal.hover_on_page, z_hov)
                     };
                     if z_bg != Color32::TRANSPARENT {
                         ui.painter().rect_filled(zr, 3.0, z_bg);
                     }
+                    let z_text_col = if zoom_pop_open {
+                        status_pal.accent
+                    } else {
+                        status_pal.text
+                    };
                     ui.painter().text(
-                        zr.center(),
+                        egui::pos2(zr.center().x - 4.0, zr.center().y),
                         Align2::CENTER_CENTER,
                         ztext,
                         FontId::monospace(11.0),
-                        status_pal.text,
+                        z_text_col,
                     );
+                    let z_caret_c = egui::pos2(zr.right() - 7.0, zr.center().y);
+                    let z_caret_dy = if zoom_pop_open { -1.5 } else { 1.5 };
+                    let z_caret_col = if zoom_pop_open {
+                        status_pal.accent
+                    } else if zresp.hovered() {
+                        status_pal.text
+                    } else {
+                        status_pal.text_weak
+                    };
+                    ui.painter().add(egui::Shape::line(
+                        vec![
+                            z_caret_c + Vec2::new(-2.5, -z_caret_dy * 0.5),
+                            z_caret_c + Vec2::new(0.0, z_caret_dy),
+                            z_caret_c + Vec2::new(2.5, -z_caret_dy * 0.5),
+                        ],
+                        Stroke::new(ui_kit::CARET_STROKE_W, z_caret_col),
+                    ));
                     ui_kit::focus_ring(ui, &zresp, zr, 3.0);
-                    if zresp
-                        .on_hover_text(crate::i18n::pick("点击回到 100%", "Click to reset zoom to 100%"))
-                        .clicked()
-                    {
+                    ui_kit::a11y_name(
+                        &zresp,
+                        crate::i18n::pick("缩放比例", "Zoom Level"),
+                        true,
+                        Some(zoom_pop_open),
+                    );
+                    let zresp = zresp.on_hover_text(crate::i18n::pick(
+                        "缩放比例（点击选择预设或自定义，右键重置为 100%）",
+                        "Zoom level (click for presets or custom, right-click to reset to 100%)",
+                    ));
+                    if zresp.clicked() {
+                        close_status_appearance_popover(ui.ctx());
+                        close_status_stats_popup(ui.ctx());
+                        crate::spotlight::close_popover(ui.ctx());
+                        toggle_status_zoom_popover(
+                            ui.ctx(),
+                            zr,
+                            zoom_doc_uid,
+                            zoom_sheet_idx,
+                            cur_zoom,
+                            !editing_now,
+                        );
+                    } else if zresp.secondary_clicked() {
+                        close_status_zoom_popover(ui.ctx());
                         host.set_zoom(1.0);
                     }
                     // 从右往左布局，让百分比紧邻缩放控件；超窄屏下折叠滑杆仅保留 - / % / +。
                     let z_now = host.ctx().doc.view.zoom;
                     if zoom_step_button(ui, true, z_now < 4.0).clicked() {
+                        close_status_zoom_popover(ui.ctx());
                         host.set_zoom(z_now + 0.1);
                     }
                     if bar.width() >= 680.0 && tools_rect.width() >= 560.0 {
                         let mut zoom = host.ctx().doc.view.zoom;
                         if zoom_bar(ui, &mut zoom) {
+                            close_status_zoom_popover(ui.ctx());
                             host.set_zoom_interactive(zoom, ui.ctx());
                         }
                     }
                     let z_now = host.ctx().doc.view.zoom;
                     if zoom_step_button(ui, false, z_now > 0.1).clicked() {
+                        close_status_zoom_popover(ui.ctx());
                         host.set_zoom(z_now - 0.1);
                     }
                     // 外观快捷浮窗触发按钮（带强调色圆点与清晰主题语义，点击展开快捷外观面板，右键一键循环主题）
@@ -4937,6 +5511,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     };
                     let theme_response = theme_response.on_hover_text(theme_tip);
                     if theme_response.clicked() {
+                        close_status_zoom_popover(ui.ctx());
                         crate::spotlight::close_popover(ui.ctx());
                         toggle_status_appearance_popover(ui.ctx(), tr_rect);
                     } else if theme_response.secondary_clicked() {
@@ -5197,6 +5772,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         host.toggle_spotlight();
                     } else if sb_resp.secondary_clicked() || arrow_resp.clicked() {
                         close_status_appearance_popover(ui.ctx());
+                        close_status_zoom_popover(ui.ctx());
                         crate::spotlight::toggle_popover(
                             ui.ctx(),
                             pill_r,
@@ -5730,6 +6306,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
     if show_start {
         close_status_stats_popup(ctx);
         close_status_appearance_popover(ctx);
+        close_status_zoom_popover(ctx);
         crate::spotlight::close_popover(ctx);
     } else if let Some((mut stat_mask, mut stat_sep, stat_snapshot)) = stat_popup_payload {
         let popup_active = draw_status_stats_popup(
@@ -5768,6 +6345,10 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
             &mut host.ctx_mut().app.prefs,
         );
         if spotlight_active {
+            host.ctx_mut().chrome.dialog_modal = true;
+        }
+        let zoom_active = draw_status_zoom_popover(host, ctx, status_pal, zoom_anchor);
+        if zoom_active {
             host.ctx_mut().chrome.dialog_modal = true;
         }
     }
@@ -7424,5 +8005,39 @@ mod tests {
 
         guest.leave_session();
         host.leave_session();
+    }
+
+    #[test]
+    fn parse_zoom_percent_accepts_presets_suffixes_fullwidth_and_rejects_invalid_or_out_of_range() {
+        assert_eq!(STATUS_ZOOM_PRESETS, [25, 50, 75, 100, 125, 150, 200, 300, 400]);
+        for &pct in &STATUS_ZOOM_PRESETS {
+            assert!((ZOOM_MIN_PCT..=ZOOM_MAX_PCT).contains(&pct));
+            assert_eq!(parse_zoom_percent(&format!("{pct}%")), Ok(pct));
+        }
+        assert_eq!(parse_zoom_percent("10"), Ok(10));
+        assert_eq!(parse_zoom_percent("400"), Ok(400));
+        assert_eq!(parse_zoom_percent(" 135 % "), Ok(135));
+        assert_eq!(parse_zoom_percent("１２５％"), Ok(125));
+        assert_eq!(parse_zoom_percent("＋８５．６％"), Ok(86));
+        assert_eq!(parse_zoom_percent("125.4"), Ok(125));
+        assert_eq!(parse_zoom_percent("10.0%"), Ok(10));
+        assert_eq!(parse_zoom_percent("400.0%"), Ok(400));
+
+        assert_eq!(parse_zoom_percent(""), Err(ZoomPercentParseError::Empty));
+        assert_eq!(parse_zoom_percent("   "), Err(ZoomPercentParseError::Empty));
+
+        assert_eq!(parse_zoom_percent("%"), Err(ZoomPercentParseError::Invalid));
+        assert_eq!(parse_zoom_percent("％"), Err(ZoomPercentParseError::Invalid));
+        assert_eq!(parse_zoom_percent("abc"), Err(ZoomPercentParseError::Invalid));
+        assert_eq!(parse_zoom_percent("125%%"), Err(ZoomPercentParseError::Invalid));
+        assert_eq!(parse_zoom_percent("NaN"), Err(ZoomPercentParseError::Invalid));
+        assert_eq!(parse_zoom_percent("inf"), Err(ZoomPercentParseError::Invalid));
+
+        assert_eq!(parse_zoom_percent("0"), Err(ZoomPercentParseError::OutOfRange));
+        assert_eq!(parse_zoom_percent("-50"), Err(ZoomPercentParseError::OutOfRange));
+        assert_eq!(parse_zoom_percent("9"), Err(ZoomPercentParseError::OutOfRange));
+        assert_eq!(parse_zoom_percent("9.9"), Err(ZoomPercentParseError::OutOfRange));
+        assert_eq!(parse_zoom_percent("400.1"), Err(ZoomPercentParseError::OutOfRange));
+        assert_eq!(parse_zoom_percent("500"), Err(ZoomPercentParseError::OutOfRange));
     }
 }

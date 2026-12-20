@@ -3347,7 +3347,7 @@ pub(crate) fn zoom_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
     let tr = crate::i18n::pick;
     let mut open = true;
     let mut ok = false;
-    ui_kit::window(egui_ctx, tr("缩放", "Zoom"), 268.0)
+    ui_kit::window(egui_ctx, tr("缩放", "Zoom"), 280.0)
         .open(&mut open)
         .resizable(false)
         .show(egui_ctx, |ui| {
@@ -3355,9 +3355,36 @@ pub(crate) fn zoom_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
             ui.spacing_mut().item_spacing.y = 8.0;
             ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui_kit::field(ui, tr("百分比", "Percent"), |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(
+                    egui::RichText::new(tr("快捷比例", "Presets"))
+                        .size(11.0)
+                        .color(pal.text_weak),
+                );
+                let cur_pct = (z * 100.0).round().clamp(10.0, 400.0) as u16;
+                for row in crate::frame_pipeline::STATUS_ZOOM_PRESETS.chunks(3) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let cell_w = ((ui.available_width() - 12.0) / 3.0).max(60.0);
+                        for &pct in row {
+                            let lbl = format!("{pct}%");
+                            let resp = ui
+                                .allocate_ui_with_layout(
+                                    egui::Vec2::new(cell_w, 26.0),
+                                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                    |ui| ui_kit::compact_toggle_button(ui, &lbl, cur_pct == pct),
+                                )
+                                .inner;
+                            if resp.clicked() {
+                                z = f32::from(pct) / 100.0;
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+                ui_kit::field(ui, tr("自定义 (%)", "Custom (%)"), |ui| {
                     let mut v = (z * 100.0).round() as f64;
-                    if ui_kit::spin(ui, &mut v, 10.0, 400.0, 5.0, 80.0) {
+                    if ui_kit::spin(ui, &mut v, 10.0, 400.0, 5.0, 88.0) {
                         z = v as f32 / 100.0;
                     }
                 });

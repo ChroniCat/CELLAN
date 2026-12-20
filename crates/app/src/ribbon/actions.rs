@@ -2350,6 +2350,7 @@ impl SheetApp {
             "ToggleSpotlight" => self.toggle_spotlight(),
             "SpotlightSettings" => {
                 crate::frame_pipeline::close_status_appearance_popover(ctx);
+                crate::frame_pipeline::close_status_zoom_popover(ctx);
                 let screen = ctx.screen_rect();
                 let anchor = egui::Rect::from_center_size(
                     egui::pos2(screen.center().x, screen.top() + crate::ui_kit::TITLE_H + crate::ui_kit::RIBBON_H),

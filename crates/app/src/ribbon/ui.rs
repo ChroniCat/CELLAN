@@ -976,6 +976,7 @@ fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui
             host.compact_run_action("ToggleSpotlight", row.ctx());
         } else if (spot_mr.secondary_clicked() || spot_ar.clicked()) && spot_st.enabled {
             crate::frame_pipeline::close_status_appearance_popover(row.ctx());
+            crate::frame_pipeline::close_status_zoom_popover(row.ctx());
             crate::spotlight::toggle_popover(
                 row.ctx(),
                 spot_mr.rect.union(spot_ar.rect),
@@ -2681,6 +2682,7 @@ fn split_a11y(
             app.chrome.ribbon_popup = None;
             app.chrome.color_popup = None;
             crate::frame_pipeline::close_status_appearance_popover(ui.ctx());
+            crate::frame_pipeline::close_status_zoom_popover(ui.ctx());
             let anchor = Rect::from_min_max(
                 egui::pos2(keytip_rect.left(), keytip_rect.top()),
                 egui::pos2(pos.x + 16.0, pos.y),

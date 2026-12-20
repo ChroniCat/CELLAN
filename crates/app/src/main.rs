@@ -16338,6 +16338,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         SheetApp::selection_stats_label_cached_with_area(self, ctx, mask)
     }
     fn set_zoom_interactive(&mut self, zoom: f32, ctx: &egui::Context) { SheetApp::set_zoom_interactive(self, zoom, ctx); }
+    fn zoom_to_selection(&mut self, ctx: &egui::Context) { self.ribbon_action("ZoomToSelection", ctx); }
     fn toggle_spotlight(&mut self) { SheetApp::toggle_spotlight(self); }
     fn draw_audit_status_pill(&mut self, ui: &mut egui::Ui) { SheetApp::draw_audit_status_pill(self, ui); }
     fn draw_backup_status_pill(&mut self, ui: &mut egui::Ui) { SheetApp::draw_backup_status_pill(self, ui); }

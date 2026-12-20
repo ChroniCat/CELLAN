@@ -1620,3 +1620,299 @@ fn spotlight_multi_row_multi_sel_custom_color_and_popover_e2e() {
     let _ = step(&mut app, vec![key_press_event(egui::Key::Escape)]);
     assert!(!spotlight::is_popover_open(&ctx));
 }
+
+#[test]
+fn status_bar_zoom_popover_presets_custom_input_fit_selection_and_guards_e2e() {
+    let _env = test_env::TestEnv::new("status-bar-zoom-popover-e2e");
+    let _guard = WinChromeTestGuard;
+    i18n::set_current_lang(i18n::AppLang::ZhCn);
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.app.prefs.theme = theme::AppTheme::Light as u8;
+    app.app.theme_applied = None;
+    app.wb.sheets.push(sheetcore::model::Sheet::new("Sheet2"));
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1360.0, 820.0));
+    let mut t = 1.0_f64;
+    let mut step = |app: &mut SheetApp, events: Vec<egui::Event>| {
+        t += 0.05;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, &mut frame),
+        )
+    };
+    let right_click = |pos: egui::Pos2| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+
+    // 1. Click status bar bottom-right zoom trigger ("缩放比例") -> opens popover & auto-focuses custom input.
+    let _ = step(&mut app, Vec::new());
+    let out_base = step(&mut app, Vec::new());
+    assert!(!frame_pipeline::status_zoom_popover_open(&ctx));
+    assert!(
+        collect_all_texts(&out_base)
+            .iter()
+            .any(|(s, fam, _)| s == "100%" && *fam == egui::FontFamily::Monospace),
+        "status bar zoom percentage must remain tabular Monospace"
+    );
+    let zoom_trigger = find_a11y_btn_center(&out_base, "缩放比例");
+    let _ = step(&mut app, click_events(zoom_trigger));
+    let out_pop = step(&mut app, Vec::new());
+    assert!(
+        frame_pipeline::status_zoom_popover_open(&ctx),
+        "clicking bottom-right zoom percentage must open zoom picker popover"
+    );
+    assert!(app.chrome.dialog_modal, "open zoom popover must block grid keys");
+    assert!(
+        ctx.memory(|m| m.has_focus(frame_pipeline::zoom_popover_input_id())),
+        "opening zoom popover while not editing a cell must auto-focus the custom zoom input"
+    );
+
+    // 2. Click preset "缩放 150%" -> applies 150%, closes popover, keeps selection intact.
+    let preset_150 = find_a11y_btn_center(&out_pop, "缩放 150%");
+    let _ = step(&mut app, click_events(preset_150));
+    let out_after_150 = step(&mut app, Vec::new());
+    assert!((app.doc.view.zoom - 1.5).abs() < 1e-4);
+    assert_eq!(app.wb.sheet(0).zoom_scale, 150);
+    assert!(!frame_pipeline::status_zoom_popover_open(&ctx));
+    assert!(!ctx.memory(|m| m.has_focus(frame_pipeline::zoom_popover_input_id())));
+    assert_eq!(app.sel, (0, 0));
+    assert!(
+        collect_all_texts(&out_after_150)
+            .iter()
+            .any(|(s, fam, _)| s == "150%" && *fam == egui::FontFamily::Monospace),
+        "status bar zoom readout must update to 150% in tabular Monospace"
+    );
+
+    // 3. Re-open popover -> immediately type "135" + Enter (select-all replaces "150", no Enter leak to grid).
+    let zoom_trigger = find_a11y_btn_center(&out_after_150, "缩放比例");
+    let _ = step(&mut app, click_events(zoom_trigger));
+    let _ = step(&mut app, Vec::new());
+    assert!(frame_pipeline::status_zoom_popover_open(&ctx));
+    let _ = step(&mut app, vec![egui::Event::Text("135".into())]);
+    let _ = step(&mut app, vec![key_press_event(egui::Key::Enter)]);
+    let _ = step(&mut app, Vec::new());
+    assert!(
+        (app.doc.view.zoom - 1.35).abs() < 1e-4,
+        "typing custom zoom 135 + Enter must apply 135%, got {}",
+        app.doc.view.zoom
+    );
+    assert_eq!(app.wb.sheet(0).zoom_scale, 135);
+    assert!(!frame_pipeline::status_zoom_popover_open(&ctx));
+    assert_eq!(app.sel, (0, 0), "Enter committing custom zoom must not advance grid selection");
+
+    // 4. Re-open popover -> full-width digits + percent suffix ("１７５％") + click Apply ("应用").
+    let _ = step(&mut app, click_events(zoom_trigger));
+    let _ = step(&mut app, Vec::new());
+    let _ = step(&mut app, vec![egui::Event::Text("１７５％".into())]);
+    let out_fw = step(&mut app, Vec::new());
+    let apply_btn = find_text_center(&out_fw, "应用").expect("Apply button must be visible");
+    let _ = step(&mut app, click_events(apply_btn));
+    let _ = step(&mut app, Vec::new());
+    assert!((app.doc.view.zoom - 1.75).abs() < 1e-4);
+    assert_eq!(app.wb.sheet(0).zoom_scale, 175);
+    assert!(!frame_pipeline::status_zoom_popover_open(&ctx));
+
+    // 5. Validation errors: out-of-range ("500") and non-numeric ("abc") show error and reject Enter.
+    let _ = step(&mut app, click_events(zoom_trigger));
+    let _ = step(&mut app, Vec::new());
+    let _ = step(&mut app, vec![egui::Event::Text("500".into())]);
+    let out_oob = step(&mut app, vec![key_press_event(egui::Key::Enter)]);
+    assert!(
+        frame_pipeline::status_zoom_popover_open(&ctx),
+        "out-of-range zoom 500 must not close popover on Enter"
+    );
+    assert!((app.doc.view.zoom - 1.75).abs() < 1e-4);
+    assert!(
+        find_text_center(&out_oob, "范围需在 10%–400% 之间").is_some(),
+        "out-of-range hint must be displayed; texts={:?}",
+        collect_all_texts(&out_oob)
+            .into_iter()
+            .map(|(s, _, _)| s)
+            .collect::<Vec<_>>()
+    );
+    // Select all & replace with "abc"
+    let _ = step(
+        &mut app,
+        vec![egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }],
+    );
+    let _ = step(&mut app, vec![egui::Event::Text("abc".into())]);
+    let out_nan = step(&mut app, vec![key_press_event(egui::Key::Enter)]);
+    assert!(frame_pipeline::status_zoom_popover_open(&ctx));
+    assert!((app.doc.view.zoom - 1.75).abs() < 1e-4);
+    assert!(
+        find_text_center(&out_nan, "请输入 10–400 之间的数字").is_some(),
+        "invalid number hint must be displayed"
+    );
+
+    // 6. IME composition guard: Preedit + Escape/Enter must not close or submit; Commit + Enter on same frame must not submit.
+    let _ = step(
+        &mut app,
+        vec![egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }],
+    );
+    let _ = step(
+        &mut app,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("120".into())),
+            key_press_event(egui::Key::Escape),
+        ],
+    );
+    assert!(
+        frame_pipeline::status_zoom_popover_open(&ctx),
+        "Escape during IME preedit must not dismiss zoom popover"
+    );
+    let _ = step(
+        &mut app,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("120".into())),
+            key_press_event(egui::Key::Enter),
+        ],
+    );
+    assert!(
+        frame_pipeline::status_zoom_popover_open(&ctx),
+        "Enter in same frame as IME commit must not prematurely submit zoom popover"
+    );
+    assert!((app.doc.view.zoom - 1.75).abs() < 1e-4);
+    let out_after_ime = step(&mut app, vec![key_press_event(egui::Key::Enter)]);
+    let _ = step(&mut app, Vec::new());
+    assert!(
+        (app.doc.view.zoom - 1.2).abs() < 1e-4,
+        "expected zoom 1.2 after post-IME Enter, got zoom={}, open={}, focused={}, texts={:?}",
+        app.doc.view.zoom,
+        frame_pipeline::status_zoom_popover_open(&ctx),
+        ctx.memory(|m| m.has_focus(frame_pipeline::zoom_popover_input_id())),
+        collect_all_texts(&out_after_ime)
+            .into_iter()
+            .map(|(s, _, _)| s)
+            .collect::<Vec<_>>()
+    );
+    assert!(!frame_pipeline::status_zoom_popover_open(&ctx));
+
+    // 7. Header "重置 100%" resets zoom to 100% and closes popover.
+    let _ = step(&mut app, click_events(zoom_trigger));
+    let out_reset_pop = step(&mut app, Vec::new());
+    let reset_btn = find_a11y_btn_center(&out_reset_pop, "重置缩放为 100%");
+    let _ = step(&mut app, click_events(reset_btn));
+    let _ = step(&mut app, Vec::new());
+    assert!((app.doc.view.zoom - 1.0).abs() < 1e-4);
+    assert!(!frame_pipeline::status_zoom_popover_open(&ctx));
+
+    // 8. "缩放到选定区域" fits A1:D4 and closes popover.
+    app.sel = (0, 0);
+    app.sel_end = (3, 3);
+    let _ = step(&mut app, Vec::new());
+    let _ = step(&mut app, click_events(zoom_trigger));
+    let out_fit_pop = step(&mut app, Vec::new());
+    let fit_btn = find_a11y_btn_center(&out_fit_pop, "缩放到选定区域");
+    let _ = step(&mut app, click_events(fit_btn));
+    let _ = step(&mut app, Vec::new());
+    assert!(
+        app.doc.view.zoom > 1.05 && app.doc.view.zoom <= 4.0,
+        "Zoom to Selection for A1:D4 must zoom in beyond 100%, got {}",
+        app.doc.view.zoom
+    );
+    assert!(!frame_pipeline::status_zoom_popover_open(&ctx));
+
+    // 9. Right-click bottom-right zoom trigger resets zoom to 100% immediately without opening popover.
+    let _ = step(&mut app, right_click(zoom_trigger));
+    let _ = step(&mut app, Vec::new());
+    assert!((app.doc.view.zoom - 1.0).abs() < 1e-4);
+    assert!(!frame_pipeline::status_zoom_popover_open(&ctx));
+
+    // 10. Mutual exclusion with status bar Theme popover & Escape dismissal.
+    let out_bar = step(&mut app, Vec::new());
+    let theme_trigger = find_a11y_btn_center(&out_bar, "切换主题");
+    let _ = step(&mut app, click_events(zoom_trigger));
+    let _ = step(&mut app, Vec::new());
+    assert!(frame_pipeline::status_zoom_popover_open(&ctx));
+    let _ = step(&mut app, click_events(theme_trigger));
+    let _ = step(&mut app, Vec::new());
+    assert!(!frame_pipeline::status_zoom_popover_open(&ctx));
+    assert!(frame_pipeline::status_appearance_popover_open(&ctx));
+    let _ = step(&mut app, click_events(zoom_trigger));
+    let _ = step(&mut app, Vec::new());
+    assert!(frame_pipeline::status_zoom_popover_open(&ctx));
+    assert!(!frame_pipeline::status_appearance_popover_open(&ctx));
+    let _ = step(&mut app, vec![key_press_event(egui::Key::Escape)]);
+    let _ = step(&mut app, Vec::new());
+    assert!(!frame_pipeline::status_zoom_popover_open(&ctx));
+
+    // 11. Switching sheet auto-closes zoom popover without leaking Sheet1's draft to Sheet2.
+    let _ = step(&mut app, click_events(zoom_trigger));
+    let _ = step(&mut app, Vec::new());
+    assert!(frame_pipeline::status_zoom_popover_open(&ctx));
+    assert!(app.switch_sheet_view(1));
+    let _ = step(&mut app, Vec::new());
+    assert!(
+        !frame_pipeline::status_zoom_popover_open(&ctx),
+        "switching worksheet must auto-close stale zoom popover"
+    );
+    assert!((app.doc.view.zoom - 1.0).abs() < 1e-4);
+
+    // 12. Ribbon ZoomDialog presets update draft and apply only on OK.
+    app.dialogs.cell_sheet.zoom_dlg = Some(1.0);
+    let _ = step(&mut app, Vec::new());
+    let out_dlg = step(&mut app, Vec::new());
+    let dlg_200 = find_a11y_btn_center(&out_dlg, "200%");
+    let _ = step(&mut app, click_events(dlg_200));
+    let out_dlg2 = step(&mut app, Vec::new());
+    assert_eq!(
+        app.dialogs.cell_sheet.zoom_dlg,
+        Some(2.0),
+        "clicking 200% preset in ZoomDialog must update draft to 2.0"
+    );
+    assert!((app.doc.view.zoom - 1.0).abs() < 1e-4, "selecting preset in modal ZoomDialog must stay draft until OK");
+    let ok_btn = find_text_center(&out_dlg2, "确定").expect("OK button visible in ZoomDialog");
+    let _ = step(&mut app, click_events(ok_btn));
+    let _ = step(&mut app, Vec::new());
+    assert!((app.doc.view.zoom - 2.0).abs() < 1e-4);
+    assert_eq!(app.wb.sheet(1).zoom_scale, 200);
+    assert!(app.dialogs.cell_sheet.zoom_dlg.is_none());
+
+    // 13. XLSX save & reopen roundtrip preserves custom zoom set via popover.
+    assert!(app.switch_sheet_view(0));
+    app.set_zoom(1.35);
+    let xlsx_path = _env.path("zoom-popover-roundtrip.xlsx");
+    sheetcore::xlsx::save(&xlsx_path, &app.wb).expect("save xlsx");
+    let reloaded = sheetcore::xlsx::load(&xlsx_path).expect("reload xlsx");
+    assert_eq!(reloaded.sheet(0).zoom_scale, 135);
+    assert_eq!(reloaded.sheet(1).zoom_scale, 200);
+}
