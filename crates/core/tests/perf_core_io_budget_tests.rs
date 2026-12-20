@@ -601,6 +601,7 @@ fn undo_dense_cow_batch_and_chain_d_87_op_session_roundtrip() {
                 revision_deltas: Default::default(),
                 touched_sheets: vec![0],
                 new_focus: None,
+                external_ref_changes: Vec::new(),
             },
             0,
         );

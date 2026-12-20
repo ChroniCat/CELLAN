@@ -56,6 +56,19 @@ use crate::{
     UpdateUiState, ViewAxesCache,
 };
 
+/// 单份受外部引用传播影响的下游工作簿可逆快照条目。
+pub(crate) struct DependentXlinkRollback {
+    pub(crate) dep_doc_uid: u64,
+    pub(crate) link_indices: Vec<usize>,
+    pub(crate) rollback: sheetcore::xlinks::ExternalRefRollback,
+}
+
+/// 源工作簿一次可撤销提交所对应的下游工作簿外部引用自动传播记录。
+pub(crate) struct SourceXlinkHistoryEntry {
+    pub(crate) src_entry_id: u64,
+    pub(crate) dependents: Vec<DependentXlinkRollback>,
+}
+
 /// 顶部文档标签页双击内联重命名会话（按稳定 `doc_uid` 绑定，避免切页/重排/关闭时误改其他工作簿）。
 #[derive(Clone, Debug)]
 pub(crate) struct DocTabRenameState {
@@ -625,6 +638,7 @@ pub(crate) struct AppRuntimeState {
     pub(crate) xlink_resolved: HashMap<(u64, usize), Option<PathBuf>>,
     pub(crate) xlink_tab_gens: HashMap<(u64, usize), crate::doc_io::xlinks::OpenTabSync>,
     pub(crate) xlink_tab_uids: HashMap<(u64, usize), u64>,
+    pub(crate) xlink_ref_history: HashMap<u64, VecDeque<SourceXlinkHistoryEntry>>,
     pub(crate) xlink_bg_rx: Option<crate::doc_io::xlinks::XlinkWatch>,
     pub(crate) xlinks_trusted_docs: HashSet<u64>,
     /// 异步打印/打印机枚举/宏/CSV导入回传通道

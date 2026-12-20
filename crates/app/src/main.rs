@@ -1739,6 +1739,10 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::open_data_dlg_with_col(self, tab, preferred_col);
     }
 
+    fn replay_external_ref_history(&mut self, source_entry_id: u64, redo: bool) {
+        SheetApp::replay_external_ref_history(self, source_entry_id, redo);
+    }
+
     fn commit_peer_eq_meta(
         &mut self,
         sheet: usize,
@@ -2060,6 +2064,14 @@ impl fill_ops::FillOpHost for SheetApp {
             broadcast_cells,
             broadcast_notes,
         )
+    }
+
+    fn propagate_external_ref_changes(
+        &mut self,
+        changes: &[sheetcore::xlinks::ExternalRefChange],
+        source_entry_id: Option<u64>,
+    ) {
+        SheetApp::propagate_external_ref_changes(self, changes, source_entry_id);
     }
 
     fn commit_fill_notes_tx(
@@ -2668,6 +2680,7 @@ impl SheetApp {
                 xlink_resolved: std::collections::HashMap::new(),
                 xlink_tab_gens: std::collections::HashMap::new(),
                 xlink_tab_uids: std::collections::HashMap::new(),
+                xlink_ref_history: std::collections::HashMap::new(),
                 xlink_bg_rx: None,
                 xlinks_trusted_docs: std::collections::HashSet::new(),
                 bg_print_rx: None,
@@ -18678,6 +18691,7 @@ impl doc_io::DocIoHost for SheetApp {
                 xlink_resolved: &mut self.app.xlink_resolved,
                 xlink_tab_gens: &mut self.app.xlink_tab_gens,
                 xlink_tab_uids: &mut self.app.xlink_tab_uids,
+                xlink_ref_history: &mut self.app.xlink_ref_history,
                 xlink_bg_rx: &mut self.app.xlink_bg_rx,
                 xlinks_trusted_docs: &mut self.app.xlinks_trusted_docs,
                 macro_run_rx: &mut self.app.macro_run_rx,

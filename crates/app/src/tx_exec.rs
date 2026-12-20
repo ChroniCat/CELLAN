@@ -674,6 +674,13 @@ impl SheetApp {
             opts.record_empty_structural_revision,
         );
 
+        if !effects.external_ref_changes.is_empty() {
+            self.propagate_external_ref_changes(
+                &effects.external_ref_changes,
+                (entry_id != 0).then_some(entry_id),
+            );
+        }
+
         if should_broadcast {
             self.broadcast_tx_collab_sync(&collab_sync, delivery);
         }
@@ -774,6 +781,233 @@ impl SheetApp {
                 self.enqueue_collab_sheet_meta(*si, kind.clone());
             }
         }
+    }
+
+    /// 将当前工作簿上发生的结构/工作表/移动变更自动传播到同窗口已打开、且外部链接指向本工作簿的所有下游工作簿。
+    pub(crate) fn propagate_external_ref_changes(
+        &mut self,
+        changes: &[sheetcore::xlinks::ExternalRefChange],
+        source_entry_id: Option<u64>,
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        let has_candidate = self.workspace.tabs.iter().enumerate().any(|(ti, tab)| {
+            ti != self.workspace.active_tab
+                && matches!(
+                    tab,
+                    crate::doc_session::TabSlot::Parked(doc)
+                        if doc.core.tasks.open_rx.is_none() && !doc.core.wb.links.is_empty()
+                )
+        });
+        if !has_candidate {
+            return;
+        }
+
+        let src_uid = self.doc_uid;
+        let src_path = self.wb.path.clone();
+        let src_open_path = self.tasks.open_path.clone();
+        let src_title = crate::collab_session::doc_title_with_remote(
+            &self.wb,
+            self.tasks.open_path.as_ref(),
+            self.net.as_ref(),
+            false,
+        );
+        let prev_polling = self.workspace.polling_parked_collab;
+
+        let mut targets: Vec<(usize, u64, Vec<usize>, Vec<usize>)> = Vec::new();
+        for (ti, tab) in self.workspace.tabs.iter().enumerate() {
+            if ti == self.workspace.active_tab {
+                continue;
+            }
+            let crate::doc_session::TabSlot::Parked(doc) = tab else {
+                continue;
+            };
+            if doc.core.tasks.open_rx.is_some() || doc.core.wb.links.is_empty() {
+                continue;
+            }
+            if doc.core.net.is_some()
+                && (doc.state.collab.room_lost
+                    || doc.state.collab.in_snapshot
+                    || !doc.state.collab.joined_doc)
+            {
+                continue;
+            }
+            let positions = crate::doc_io::xlinks::matching_link_positions_for_source(
+                doc.core.doc_uid,
+                doc.core.wb.path.as_deref(),
+                &doc.core.wb.links,
+                src_uid,
+                src_path.as_deref(),
+                src_open_path.as_deref(),
+                &src_title,
+                &self.app.xlink_tab_uids,
+                &self.app.xlink_resolved,
+            );
+            if !positions.is_empty() {
+                let link_indices = positions
+                    .iter()
+                    .filter_map(|&pos| doc.core.wb.links.get(pos).map(|l| l.index))
+                    .collect();
+                targets.push((ti, doc.core.doc_uid, positions, link_indices));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+
+        let mut dependents: Vec<crate::app_state::DependentXlinkRollback> = Vec::new();
+        for (ti, dep_uid, positions, link_indices) in targets {
+            let maybe_rb = self.with_parked_doc_shielded(ti, |dep_app| {
+                let in_room = dep_app.net.is_some();
+                let need_rb = source_entry_id.is_some() || in_room;
+                let mut apply_res = dep_app.wb.apply_external_ref_changes(
+                    &positions,
+                    changes,
+                    in_room,
+                    need_rb,
+                );
+                if !apply_res.changed {
+                    return None;
+                }
+                if in_room {
+                    let my_site = dep_app.net.as_ref().map_or(0, |n| n.site);
+                    let lock_conflict = apply_res.changed_cells.iter().any(|&(s, r, c)| {
+                        dep_app.doc.collab.locks.is_locked_by_other(s, r, c, my_site)
+                            || dep_app
+                                .net
+                                .as_ref()
+                                .is_some_and(|n| n.host_lock_conflict_cells(s, &[(r, c)]).is_some())
+                    });
+                    if lock_conflict {
+                        if let Some(ref mut rb) = apply_res.rollback {
+                            let _ = dep_app.wb.replay_external_ref_rollback(rb, false, false);
+                        }
+                        return None;
+                    }
+                }
+                for &lidx in &link_indices {
+                    dep_app.app.xlink_tab_gens.remove(&(dep_uid, lidx));
+                }
+                if let Some(cancel) = dep_app.doc.calc.bg_recalc_cancel.take() {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                dep_app.doc.calc.bg_recalc_rx = None;
+                dep_app.tasks.needs_full = true;
+                dep_app.finish_post_mutation_effects(&RecalcScope::None, true, true, false, None);
+                if prev_polling {
+                    dep_app.doc.calc.last_seen_coord_epoch =
+                        dep_app.wb.coord_epoch().wrapping_sub(1);
+                }
+                if in_room && !apply_res.changed_cells.is_empty() {
+                    dep_app.enqueue_collab_cell_ops(&apply_res.changed_cells);
+                }
+                source_entry_id.and_then(|_| {
+                    apply_res
+                        .rollback
+                        .map(|rollback| crate::app_state::DependentXlinkRollback {
+                            dep_doc_uid: dep_uid,
+                            link_indices: link_indices.clone(),
+                            rollback,
+                        })
+                })
+            });
+            if let Some(Some(dep_rb)) = maybe_rb {
+                dependents.push(dep_rb);
+            }
+        }
+
+        if let Some(src_entry_id) = source_entry_id
+            && !dependents.is_empty()
+        {
+            const MAX_XLINK_REF_HISTORY_PER_DOC: usize = 32;
+            let entries = self.app.xlink_ref_history.entry(src_uid).or_default();
+            entries.retain(|e| e.src_entry_id != src_entry_id);
+            while entries.len() >= MAX_XLINK_REF_HISTORY_PER_DOC {
+                entries.pop_front();
+            }
+            entries.push_back(crate::app_state::SourceXlinkHistoryEntry {
+                src_entry_id,
+                dependents,
+            });
+        }
+    }
+
+    /// 当源工作簿执行撤销或重做时，对称回放此前自动传播到下游打开工作簿的外部引用改写记录。
+    pub(crate) fn replay_external_ref_history(&mut self, source_entry_id: u64, redo: bool) {
+        let src_uid = self.doc_uid;
+        let extracted = self
+            .app
+            .xlink_ref_history
+            .get_mut(&src_uid)
+            .and_then(|entries| {
+                let pos = entries.iter().position(|e| e.src_entry_id == source_entry_id)?;
+                entries.remove(pos)
+            });
+        let Some(mut entry) = extracted else {
+            return;
+        };
+        let prev_polling = self.workspace.polling_parked_collab;
+        for dep in &mut entry.dependents {
+            let dep_uid = dep.dep_doc_uid;
+            let Some(ti) = self.workspace.tabs.iter().enumerate().position(|(i, tab)| {
+                i != self.workspace.active_tab
+                    && matches!(
+                        tab,
+                        crate::doc_session::TabSlot::Parked(doc)
+                            if doc.core.doc_uid == dep_uid
+                                && doc.core.tasks.open_rx.is_none()
+                                && !(doc.core.net.is_some()
+                                    && (doc.state.collab.room_lost
+                                        || doc.state.collab.in_snapshot
+                                        || !doc.state.collab.joined_doc))
+                    )
+            }) else {
+                continue;
+            };
+            let link_indices = dep.link_indices.clone();
+            let rb = &mut dep.rollback;
+            let _ = self.with_parked_doc_shielded(ti, |dep_app| {
+                let in_room = dep_app.net.is_some();
+                let (changed, changed_cells) =
+                    dep_app.wb.replay_external_ref_rollback(rb, redo, in_room);
+                if !changed {
+                    return;
+                }
+                if in_room {
+                    let my_site = dep_app.net.as_ref().map_or(0, |n| n.site);
+                    let lock_conflict = changed_cells.iter().any(|&(s, r, c)| {
+                        dep_app.doc.collab.locks.is_locked_by_other(s, r, c, my_site)
+                            || dep_app
+                                .net
+                                .as_ref()
+                                .is_some_and(|n| n.host_lock_conflict_cells(s, &[(r, c)]).is_some())
+                    });
+                    if lock_conflict {
+                        let _ = dep_app.wb.replay_external_ref_rollback(rb, !redo, false);
+                        return;
+                    }
+                }
+                for &lidx in &link_indices {
+                    dep_app.app.xlink_tab_gens.remove(&(dep_uid, lidx));
+                }
+                if let Some(cancel) = dep_app.doc.calc.bg_recalc_cancel.take() {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                dep_app.doc.calc.bg_recalc_rx = None;
+                dep_app.tasks.needs_full = true;
+                dep_app.finish_post_mutation_effects(&RecalcScope::None, true, true, false, None);
+                if prev_polling {
+                    dep_app.doc.calc.last_seen_coord_epoch =
+                        dep_app.wb.coord_epoch().wrapping_sub(1);
+                }
+                if in_room && !changed_cells.is_empty() {
+                    dep_app.enqueue_collab_cell_ops(&changed_cells);
+                }
+            });
+        }
+        let entries = self.app.xlink_ref_history.entry(src_uid).or_default();
+        entries.push_back(entry);
     }
 
     /// Idempotently apply a remote collaborative [`TxCollabPayload`] onto `self.wb`.

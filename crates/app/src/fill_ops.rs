@@ -59,6 +59,11 @@ pub(crate) trait FillOpHost {
 
     fn edit_blocked(&mut self) -> bool;
     fn commit_edit(&mut self);
+    fn propagate_external_ref_changes(
+        &mut self,
+        _changes: &[sheetcore::xlinks::ExternalRefChange],
+        _source_entry_id: Option<u64>,
+    ) {}
 
     fn rect_overlaps_any_pivot(&self, sheet_idx: usize, rect: (u32, u32, u32, u32)) -> bool;
     fn structural_partially_slices_pivot(
@@ -4082,7 +4087,7 @@ pub(crate) fn move_selection_with_history(
         return false;
     }
     let room_original = host.room_paste_original(true);
-    let (txn, move_note_edit, refs, names_changed, invalidate_render) = {
+    let (txn, move_note_edit, refs, names_changed, invalidate_render, ext_move_change) = {
         let ctx = host.ctx_mut();
         ctx.wb.styles = drag_palette;
         let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
@@ -4229,7 +4234,7 @@ pub(crate) fn move_selection_with_history(
                 invalidate_render = true;
             }
         }
-        (txn, move_note_edit, refs, names_changed, invalidate_render)
+        (txn, move_note_edit, refs, names_changed, invalidate_render, movement.to_external_ref_change())
     };
     if let Some(original) = room_original {
         let submitted = host.submit_room_drag(original, keys);
@@ -4272,6 +4277,9 @@ pub(crate) fn move_selection_with_history(
         &[],
         false,
     );
+    if let Some(entry_id) = committed {
+        host.propagate_external_ref_changes(&[ext_move_change], Some(entry_id));
+    }
     {
         let ctx = host.ctx_mut();
         *ctx.sel = (nr1, nc1);
@@ -4428,10 +4436,10 @@ pub(crate) fn shift_insert_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
         return;
     }
     // Source references before the insertion boundary can still change in the move.
-    let after = {
+    let (after, target_sheet_name) = {
         let ctx = host.ctx_mut();
         before.include_foreign_move_changes(&original, ctx.wb);
-        before.capture_after(ctx.wb)
+        (before.capture_after(ctx.wb), ctx.wb.sheet(idx).name.clone())
     };
     let label = if vertical { "插入行并移动" } else { "插入列并移动" };
     let (focus_row, focus_col) = old_selection.0;
@@ -4447,6 +4455,22 @@ pub(crate) fn shift_insert_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
             coord_changed: true,
             structural: true,
             touched_sheets: vec![idx],
+            external_ref_changes: vec![
+                sheetcore::xlinks::ExternalRefChange::from_structural(
+                    target_sheet_name.clone(),
+                    idx,
+                    &op,
+                ),
+                sheetcore::xlinks::ExternalRefChange::MoveRange {
+                    src_sheet: target_sheet_name.clone(),
+                    src_rect: (post_r, post_c, post_r + height - 1, post_c + width - 1),
+                    dst_sheet: target_sheet_name,
+                    dr: i64::from(dst_r1) - i64::from(post_r),
+                    dc: i64::from(dst_c1) - i64::from(post_c),
+                    rows: None,
+                    dest_rows: None,
+                },
+            ],
             ..Default::default()
         },
     );

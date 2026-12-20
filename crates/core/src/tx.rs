@@ -862,6 +862,7 @@ pub struct TxEffects {
     pub revision_deltas: Arc<Vec<CellDelta>>,
     pub touched_sheets: Vec<usize>,
     pub new_focus: Option<(usize, u32, u32)>,
+    pub external_ref_changes: Vec<crate::xlinks::ExternalRefChange>,
 }
 
 impl Default for TxEffects {
@@ -876,6 +877,7 @@ impl Default for TxEffects {
             revision_deltas: Default::default(),
             touched_sheets: Vec::new(),
             new_focus: None,
+            external_ref_changes: Vec::new(),
         }
     }
 }
@@ -1769,6 +1771,7 @@ impl TxCommit {
                 revision_deltas: deltas,
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes: Vec::new(),
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -1847,6 +1850,7 @@ impl TxCommit {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes: Vec::new(),
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -1876,6 +1880,7 @@ impl TxCommit {
                 revision_deltas: Default::default(),
                 touched_sheets: vec![sheet],
                 new_focus: None,
+                external_ref_changes: Vec::new(),
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -1905,6 +1910,7 @@ impl TxCommit {
                 revision_deltas: Default::default(),
                 touched_sheets: vec![sheet],
                 new_focus: None,
+                external_ref_changes: Vec::new(),
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -1977,6 +1983,7 @@ impl TxCommit {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes: Vec::new(),
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -3401,6 +3408,8 @@ impl WorkbookTx {
             n: 1,
         };
         let before = crate::undo::snapshot_structure(wb, sheet_idx, &earliest);
+        let target_sheet = wb.sheets[sheet_idx].name.clone();
+        let mut external_ref_changes = Vec::new();
         let (report, removed_rows) = match &intent {
             SubtotalIntent::Apply {
                 region,
@@ -3422,15 +3431,39 @@ impl WorkbookTx {
                     .iter()
                     .map(|&(lo, hi)| (hi - lo + 1) as usize)
                     .sum();
+                if !plan.delete_intervals.is_empty() {
+                    external_ref_changes.push(crate::xlinks::ExternalRefChange::DeleteRowIntervals {
+                        target_sheet: target_sheet.clone(),
+                        intervals: plan.delete_intervals,
+                        col_band: None,
+                    });
+                }
+                if !plan.insert_positions.is_empty() {
+                    external_ref_changes.push(crate::xlinks::ExternalRefChange::Transform {
+                        target_sheet,
+                        transform: CoordTransform::from_multi_insert(
+                            sheet_idx,
+                            Axis::Row,
+                            plan.insert_positions,
+                        ),
+                    });
+                }
                 (plan.report, removed)
             }
             SubtotalIntent::Remove { region, .. } => {
                 let before_levels = wb.sheets[sheet_idx].row_levels.clone();
-                let (removed, _) =
+                let (removed, delete_intervals) =
                     crate::subtotal::try_remove_subtotal_workbook_plan(wb, sheet_idx, *region)
                         .map_err(|_| TxError::Conflict(CellShiftConflict::Overflow))?;
                 if removed == 0 && wb.sheets[sheet_idx].row_levels == before_levels {
                     return Err(TxError::NoOp);
+                }
+                if !delete_intervals.is_empty() {
+                    external_ref_changes.push(crate::xlinks::ExternalRefChange::DeleteRowIntervals {
+                        target_sheet,
+                        intervals: delete_intervals,
+                        col_band: None,
+                    });
                 }
                 (crate::subtotal::SubtotalReport::default(), removed)
             }
@@ -3456,6 +3489,7 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes,
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -3590,6 +3624,7 @@ impl WorkbookTx {
             revision_deltas: Arc::clone(&deltas_arc),
             touched_sheets: vec![sheet],
             new_focus: None,
+            external_ref_changes: Vec::new(),
         };
         let delta = TxDelta::DataTable {
             sheet,
@@ -3634,6 +3669,10 @@ impl WorkbookTx {
                     || !s.spill_shapes.is_empty()
             });
         let needs_recalc = has_calc_before || has_calc_after;
+        let external_ref_changes =
+            crate::xlinks::ExternalRefChange::from_axis_structural_patch(&patch, forward)
+                .into_iter()
+                .collect();
         Ok(TxCommit {
             label,
             focus,
@@ -3659,6 +3698,7 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes,
             },
             delivery: TxDeliveryState::RemoteApplied,
             by_site: 0,
@@ -3696,6 +3736,10 @@ impl WorkbookTx {
                     || !s.spill_shapes.is_empty()
             });
         let needs_recalc = has_calc_before || has_calc_after;
+        let external_ref_changes =
+            crate::xlinks::ExternalRefChange::from_axis_structural_patch(ap, forward)
+                .into_iter()
+                .collect();
         Ok(TxCommit {
             label,
             focus,
@@ -3721,6 +3765,7 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes,
             },
             delivery: TxDeliveryState::RemoteApplied,
             by_site: 0,
@@ -3764,6 +3809,8 @@ impl WorkbookTx {
             .enumerate()
             .map(|(i, s)| (i, s.identity))
             .collect();
+        let external_ref_changes =
+            crate::xlinks::ExternalRefChange::from_sheet_tab_patch(&patch, true);
         Ok(TxCommit {
             label,
             focus,
@@ -3789,6 +3836,7 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus,
+                external_ref_changes,
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -3810,6 +3858,8 @@ impl WorkbookTx {
         if !patch.apply_committed(wb, forward) {
             return Err(TxError::CollabRejected);
         }
+        let external_ref_changes =
+            crate::xlinks::ExternalRefChange::from_subtotal_patch(&patch, forward);
         Ok(TxCommit {
             label,
             focus,
@@ -3831,6 +3881,7 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes,
             },
             delivery: TxDeliveryState::RemoteApplied,
             by_site: 0,
@@ -3852,6 +3903,8 @@ impl WorkbookTx {
         if !patch.apply_committed(wb, forward) {
             return Err(TxError::CollabRejected);
         }
+        let external_ref_changes =
+            crate::xlinks::ExternalRefChange::from_delete_band_rows_patch(patch, forward);
         Ok(TxCommit {
             label,
             focus,
@@ -3869,6 +3922,7 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets: patch.referenced_sheets(),
                 new_focus: None,
+                external_ref_changes,
             },
             delivery: TxDeliveryState::RemoteApplied,
             by_site: 0,
@@ -3917,6 +3971,7 @@ impl WorkbookTx {
                         revision_deltas: Arc::new(deltas),
                         touched_sheets,
                         new_focus: None,
+                        external_ref_changes: Vec::new(),
                     },
                     delivery: TxDeliveryState::RemoteApplied,
                     by_site: 0,
@@ -3969,6 +4024,7 @@ impl WorkbookTx {
                 revision_deltas: Arc::new(deltas),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes: Vec::new(),
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -3988,6 +4044,7 @@ impl WorkbookTx {
             at: patch.min_start_row(),
             n: patch.total_rows(),
         };
+        let target_sheet = wb.sheets[sheet_idx].name.clone();
         let before = crate::undo::snapshot_structure(wb, sheet_idx, &summary_op);
         crate::structural::delete_row_intervals_wb(wb, sheet_idx, patch.intervals());
         wb.dirty = true;
@@ -4011,6 +4068,11 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes: vec![crate::xlinks::ExternalRefChange::DeleteRowIntervals {
+                    target_sheet,
+                    intervals: patch.intervals().to_vec(),
+                    col_band: None,
+                }],
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -4025,6 +4087,7 @@ impl WorkbookTx {
         focus: (usize, u32, u32),
     ) -> Result<TxCommit, TxError> {
         let summary = crate::band_delete::summary_shift(&bands).ok_or(TxError::NoOp)?;
+        let target_sheet = wb.sheets[sheet_idx].name.clone();
         // Page-level snapshots keep undo independent of how many cells move.
         let before = crate::undo::snapshot_cell_shift(wb, sheet_idx, &summary);
         crate::band_delete::apply(wb, sheet_idx, &bands);
@@ -4033,6 +4096,15 @@ impl WorkbookTx {
         let touched_sheets = structure_touched_sheets(&before, wb, sheet_idx);
         let after = before.capture_after(wb);
         let history = StructureHistory::record(before, after);
+        let external_ref_changes = bands
+            .into_iter()
+            .filter(|b| !b.rows.is_empty())
+            .map(|b| crate::xlinks::ExternalRefChange::DeleteRowIntervals {
+                target_sheet: target_sheet.clone(),
+                intervals: b.rows,
+                col_band: Some(b.cols),
+            })
+            .collect();
         Ok(TxCommit {
             label,
             focus,
@@ -4049,6 +4121,7 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes,
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -4063,6 +4136,7 @@ impl WorkbookTx {
         label: String,
         focus: (usize, u32, u32),
     ) -> Result<TxCommit, TxError> {
+        let target_sheet = wb.sheets[sheet_idx].name.clone();
         let before = crate::undo::snapshot_structure(wb, sheet_idx, &op);
         crate::structural::apply_structural_wb(wb, sheet_idx, &op);
         let interned: Vec<(u32, u32, Option<Cell>, Option<u16>)> = writes
@@ -4104,6 +4178,11 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes: vec![crate::xlinks::ExternalRefChange::from_structural(
+                    target_sheet,
+                    sheet_idx,
+                    &op,
+                )],
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -4251,6 +4330,7 @@ impl WorkbookTx {
             src_sh.styles_dirty = true;
         }
 
+        let target_sheet = wb.sheets[sheet_idx].name.clone();
         wb.dirty = true;
         let detached_sources = before.detached_source(wb);
         let touched_sheets = structure_touched_sheets(&before, wb, sheet_idx);
@@ -4272,6 +4352,11 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes: vec![crate::xlinks::ExternalRefChange::from_structural(
+                    target_sheet,
+                    sheet_idx,
+                    &op,
+                )],
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -4288,6 +4373,7 @@ impl WorkbookTx {
         let coalesced =
             crate::structural::validate_delete_col_intervals_on_workbook(wb, sheet_idx, &intervals)
                 .map_err(|_| TxError::InvalidCellCoord)?;
+        let target_sheet = wb.sheets[sheet_idx].name.clone();
         let min_col = coalesced.first().map_or(0, |&(lo, _)| lo);
         let total_cols: u32 = coalesced
             .iter()
@@ -4319,6 +4405,10 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes: vec![crate::xlinks::ExternalRefChange::DeleteColIntervals {
+                    target_sheet,
+                    intervals: coalesced,
+                }],
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -4339,6 +4429,10 @@ impl WorkbookTx {
         if !patch.apply_committed(wb, true) {
             return Err(TxError::CollabRejected);
         }
+        let external_ref_changes =
+            crate::xlinks::ExternalRefChange::from_delete_row_intervals_patch(&patch)
+                .into_iter()
+                .collect();
         Ok(TxCommit {
             label,
             focus,
@@ -4360,6 +4454,7 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes,
             },
             delivery: TxDeliveryState::RemoteApplied,
             by_site: 0,
@@ -4463,6 +4558,7 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes: Vec::new(),
             },
             delivery: TxDeliveryState::RemoteApplied,
             by_site: 0,
@@ -4495,6 +4591,7 @@ impl WorkbookTx {
                 delete,
                 band: None,
             } => {
+                let target_sheet = wb.sheets[sheet_idx].name.clone();
                 let op = match (axis, delete) {
                     (Axis::Row, false) => Structural::InsertRows { at, n },
                     (Axis::Row, true) => Structural::DeleteRows { at, n },
@@ -4524,6 +4621,17 @@ impl WorkbookTx {
                         revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus: None,
+                        external_ref_changes: vec![crate::xlinks::ExternalRefChange::Transform {
+                            target_sheet,
+                            transform: CoordTransform::AxisShift {
+                                sheet_idx,
+                                axis,
+                                at,
+                                n,
+                                delete,
+                                band: None,
+                            },
+                        }],
                     },
                     delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
@@ -4536,6 +4644,7 @@ impl WorkbookTx {
                 n,
                 at,
             } => {
+                let target_sheet = wb.sheets[sheet_idx].name.clone();
                 let mv = AxisMove { axis, from, n, at };
                 let before = crate::undo::snapshot_axis_permute(wb, sheet_idx, mv);
                 wb.sheets[sheet_idx].move_axis_inner(mv, false);
@@ -4561,6 +4670,16 @@ impl WorkbookTx {
                         revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus: None,
+                        external_ref_changes: vec![crate::xlinks::ExternalRefChange::Transform {
+                            target_sheet,
+                            transform: CoordTransform::AxisPermute {
+                                sheet_idx,
+                                axis,
+                                from,
+                                n,
+                                at,
+                            },
+                        }],
                     },
                     delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
@@ -4571,6 +4690,7 @@ impl WorkbookTx {
                 axis,
                 mut positions,
             } => {
+                let target_sheet = wb.sheets[sheet_idx].name.clone();
                 positions.sort_unstable();
                 let first = positions[0];
                 let earliest = match axis {
@@ -4607,6 +4727,14 @@ impl WorkbookTx {
                         revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus: None,
+                        external_ref_changes: vec![crate::xlinks::ExternalRefChange::Transform {
+                            target_sheet,
+                            transform: CoordTransform::MultiInsert {
+                                sheet_idx,
+                                axis,
+                                positions,
+                            },
+                        }],
                     },
                     delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
@@ -4766,6 +4894,10 @@ impl WorkbookTx {
                 (RecalcScope::Cells(keys), false)
             };
 
+        let external_ref_changes = vec![crate::xlinks::ExternalRefChange::Transform {
+            target_sheet: wb.sheets[sheet_idx].name.clone(),
+            transform: CoordTransform::from_cell_shift(sheet_idx, &op),
+        }];
         if let Some(before) = before_meta.filter(|s| s.cell_shift_changed_metadata(wb)) {
             let (recalc, invalidate_deps) = cell_shift_recalc_scope(
                 &deltas,
@@ -4793,6 +4925,7 @@ impl WorkbookTx {
                     revision_deltas: Arc::new(deltas),
                     touched_sheets,
                     new_focus: None,
+                    external_ref_changes,
                 },
                 delivery: TxDeliveryState::LocalCommitted,
                 by_site: 0,
@@ -4835,6 +4968,7 @@ impl WorkbookTx {
                     revision_deltas: deltas,
                     touched_sheets,
                     new_focus: None,
+                    external_ref_changes,
                 },
                 delivery: TxDeliveryState::LocalCommitted,
                 by_site: 0,
@@ -4888,6 +5022,7 @@ impl WorkbookTx {
                         revision_deltas: Default::default(),
                         touched_sheets: vec![index],
                         new_focus: Some((index, 0, 0)),
+                        external_ref_changes: Vec::new(),
                     },
                     delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
@@ -4938,6 +5073,7 @@ impl WorkbookTx {
                         revision_deltas: Default::default(),
                         touched_sheets: (index..index + count).collect(),
                         new_focus: Some((index, 0, 0)),
+                        external_ref_changes: Vec::new(),
                     },
                     delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
@@ -4980,12 +5116,14 @@ impl WorkbookTx {
                         revision_deltas: Default::default(),
                         touched_sheets: vec![index],
                         new_focus: Some((index, 0, 0)),
+                        external_ref_changes: Vec::new(),
                     },
                     delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
                 })
             }
             SheetTabIntent::Delete { index } => {
+                let three_d_order: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
                 let Some(rec) = crate::sheet_ops::delete_with_history(wb, index) else {
                     return Err(if wb.sheets.len() <= 1 {
                         TxError::CannotDeleteLastSheet
@@ -4993,6 +5131,7 @@ impl WorkbookTx {
                         TxError::InvalidSheet
                     });
                 };
+                let old_name = rec.sheet.name.clone();
                 let identity = rec.sheet.identity;
                 let new_focus = if focus.0 == index {
                     Some((index.min(wb.sheets.len().saturating_sub(1)), 0, 0))
@@ -5038,6 +5177,10 @@ impl WorkbookTx {
                         revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus,
+                        external_ref_changes: vec![crate::xlinks::ExternalRefChange::DeleteSheet {
+                            old_name,
+                            three_d_order,
+                        }],
                     },
                     delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
@@ -5089,6 +5232,7 @@ impl WorkbookTx {
                         revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus,
+                        external_ref_changes: Vec::new(),
                     },
                     delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
@@ -5113,6 +5257,14 @@ impl WorkbookTx {
                         name: after.clone(),
                     }),
                 )];
+                let external_ref_changes = if !before.eq_ignore_ascii_case(&after) || before != after {
+                    vec![crate::xlinks::ExternalRefChange::RenameSheet {
+                        old_name: before.clone(),
+                        new_name: after.clone(),
+                    }]
+                } else {
+                    Vec::new()
+                };
                 Ok(TxCommit {
                     label,
                     focus,
@@ -5147,6 +5299,7 @@ impl WorkbookTx {
                         revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus: None,
+                        external_ref_changes,
                     },
                     delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
@@ -5195,6 +5348,7 @@ impl WorkbookTx {
                         revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus: Some((to, 0, 0)),
+                        external_ref_changes: Vec::new(),
                     },
                     delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
@@ -5268,6 +5422,7 @@ impl WorkbookTx {
                         revision_deltas: Default::default(),
                         touched_sheets: vec![index],
                         new_focus,
+                        external_ref_changes: Vec::new(),
                     },
                     delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
@@ -5309,6 +5464,8 @@ impl WorkbookTx {
                     .sheets
                     .get(patch.target_sheet().min(wb.sheets.len().saturating_sub(1)))
                     .map_or(0, |s| s.identity);
+                let external_ref_changes =
+                    crate::xlinks::ExternalRefChange::from_sheet_tab_patch(&patch, forward);
                 Ok(TxCommit {
                     label,
                     focus,
@@ -5334,6 +5491,7 @@ impl WorkbookTx {
                         revision_deltas: Default::default(),
                         touched_sheets,
                         new_focus,
+                        external_ref_changes,
                     },
                     delivery: TxDeliveryState::RemoteApplied,
                     by_site: 0,
@@ -5402,6 +5560,7 @@ impl WorkbookTx {
                 revision_deltas: Default::default(),
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes: Vec::new(),
             },
             delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
@@ -6103,6 +6262,7 @@ impl WorkbookTx {
                 revision_deltas: deltas,
                 touched_sheets,
                 new_focus: None,
+                external_ref_changes: Vec::new(),
             },
             delivery: TxDeliveryState::RemoteApplied,
             by_site: 0,

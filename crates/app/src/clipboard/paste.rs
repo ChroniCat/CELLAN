@@ -1728,7 +1728,7 @@ impl SheetApp {
             recalc,
             false,
         );
-        if committed.is_some() {
+        if let Some(entry_id) = committed {
             let mut inv = crate::grid_render_cache::RenderCacheInvalidation::for_paste(
                 carry_cf,
                 carry_dv,
@@ -1740,6 +1740,12 @@ impl SheetApp {
             }
             if !inv.is_empty() {
                 self.invalidate_render_caches_with(inv);
+            }
+            if let Some(movement) = &cut_move {
+                self.propagate_external_ref_changes(
+                    &[movement.to_external_ref_change()],
+                    Some(entry_id),
+                );
             }
         }
         if cut_src.is_some() {
