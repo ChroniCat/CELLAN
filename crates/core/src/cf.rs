@@ -727,7 +727,7 @@ pub struct Overlay {
     pub bold: bool,
     pub italic: bool,
     /// 条件格式里指定的字体名（dxf 的 <font>）
-    pub font: Option<String>,
+    pub font: Option<std::sync::Arc<str>>,
     /// 数据条：比例 0..1 与颜色（保持向后兼容）
     pub bar: Option<(f32, [u8; 3])>,
     /// 增强数据条：支持正负双向、零轴与隐藏数值
@@ -3008,7 +3008,7 @@ fn apply_dxf(cf: &CfSheet, idx: usize, out: &mut Overlay) {
         }
         if let Some(f) = &d.font {
             if out.font.is_none() {
-                out.font = Some(f.clone());
+                out.font = Some(std::sync::Arc::from(f.as_str()));
             }
         }
         if let Some(b) = &d.border {

@@ -1030,8 +1030,16 @@ impl SheetApp {
                     &before,
                     (si, sel_r1, sel_c1),
                     recalc,
-                    carry_dv || carry_cf || merge_edit.is_some(),
+                    false,
                 );
+                let inv = crate::grid_render_cache::RenderCacheInvalidation::for_paste(
+                    carry_cf,
+                    carry_dv,
+                    merge_edit.is_some(),
+                );
+                if !inv.is_empty() {
+                    self.invalidate_render_caches_with(inv);
+                }
                 crate::recalc_sched::dispose_large_value(before);
             } else if !touched_cells.is_empty() {
                 self.recalc_and_broadcast(&touched_cells);
@@ -1421,8 +1429,16 @@ impl SheetApp {
                 &before_sheet,
                 (si, r, c),
                 sheetcore::tx::RecalcScope::Full,
-                carry_cf || carry_dv || merge_edit.is_some(),
+                false,
             );
+            let inv = crate::grid_render_cache::RenderCacheInvalidation::for_paste(
+                carry_cf,
+                carry_dv,
+                merge_edit.is_some(),
+            );
+            if !inv.is_empty() {
+                self.invalidate_render_caches_with(inv);
+            }
             self.editor.last_paste = None;
             self.status = format!("已粘贴 {h} 行 × {w} 列");
             crate::recalc_sched::dispose_large_value(before_sheet);
@@ -1705,8 +1721,22 @@ impl SheetApp {
             move_refs,
             true,
             recalc,
-            carry_cf || carry_dv || has_merge,
+            false,
         );
+        if committed.is_some() {
+            let mut inv = crate::grid_render_cache::RenderCacheInvalidation::for_paste(
+                carry_cf,
+                carry_dv,
+                has_merge,
+            );
+            if names_changed {
+                inv |= crate::grid_render_cache::RenderCacheInvalidation::CF
+                    | crate::grid_render_cache::RenderCacheInvalidation::SHEET_LRU;
+            }
+            if !inv.is_empty() {
+                self.invalidate_render_caches_with(inv);
+            }
+        }
         if cut_src.is_some() {
             self.clear_internal_clip();
         }

@@ -6527,9 +6527,10 @@ impl SheetApp {
                 ..Default::default()
             },
             sheetcore::tx::RecalcScope::None,
-            true,
+            false,
             Vec::new(),
         );
+        self.invalidate_render_caches_with(crate::grid_render_cache::RenderCacheInvalidation::CF);
         if in_collab && !can_sync_cf {
             self.set_status_warn("当前协作会话版本较旧，暂不支持同步条件格式，本次修改仅保留在本机");
             self.set_notice(NoticeBanner {

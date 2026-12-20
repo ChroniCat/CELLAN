@@ -1362,7 +1362,12 @@ impl SheetApp {
         let mut cf_partial = false;
         let cf_map: std::sync::Arc<std::collections::HashMap<(u32, u32), sheetcore::cf::Overlay>> =
             if self.wb.sheet(si).cf.blocks.is_empty() {
-                std::sync::Arc::new(std::collections::HashMap::new())
+                static EMPTY_CF: std::sync::OnceLock<
+                    std::sync::Arc<std::collections::HashMap<(u32, u32), sheetcore::cf::Overlay>>,
+                > = std::sync::OnceLock::new();
+                EMPTY_CF
+                    .get_or_init(|| std::sync::Arc::new(std::collections::HashMap::new()))
+                    .clone()
             } else {
                 let cf_key = (
                     si, self.caches.cf_inputs.generation, self.wb.sheet(si).identity, first_row, body_rows.last().copied(), first_col, body_cols.last().copied(),
@@ -1455,20 +1460,77 @@ impl SheetApp {
                     cached.clone()
                 } else {
                     // Keep exactly one viewport of results, including cells where
-                    // no rule applied. A one-row scroll evaluates only the newly exposed strip;
-                    // if cells changed on the same frame as the scroll, recompute the viewport cleanly.
-                    let previous = if cf_cell_only_dirty {
-                        self.caches.cf_cache = None;
-                        None
-                    } else {
-                        self.caches.cf_cache.take().filter(|(key, _, _)| {
+                    // no rule applied. Reuse the previous frame's `Arc<HashMap>` and
+                    // `HashSet` in place (`Arc::make_mut` + `retain`) so scrolling across
+                    // rows/cols avoids per-frame container reallocations and `Overlay` clones
+                    // for still-visible cells; if cells changed on the same frame as the
+                    // scroll, clear and recompute the viewport cleanly.
+                    let raw_prev = self.caches.cf_cache.take();
+                    let prev_reusable = !cf_cell_only_dirty
+                        && raw_prev.as_ref().is_some_and(|(key, _, _)| {
                             (key.0, key.1, key.2) == (si, self.caches.cf_inputs.generation, self.wb.sheet(si).identity)
-                                && key.9.0 == rows.revision() && key.10.0 == cols.revision()
+                                && key.9.0 == rows.revision()
+                                && key.10.0 == cols.revision()
+                        });
+                    let resuming_partial = prev_reusable
+                        && raw_prev.as_ref().is_some_and(|(k, _, _)| k.6 == Some(u32::MAX));
+                    // 可见的合并格要使用锚点的格式，即使锚点位于隐藏区或视口边缘之外。
+                    let extra_anchors: Vec<(u32, u32)> = vis_merges
+                        .iter()
+                        .map(|&(r, c, _, _)| (r, c))
+                        .filter(|(r, c)| {
+                            (body_rows.binary_search(r).is_err() && frozen_rows.binary_search(r).is_err())
+                                || (body_cols.binary_search(c).is_err() && frozen_cols.binary_search(c).is_err())
                         })
+                        .collect();
+                    let visible_cap = (frozen_rows.len() + body_rows.len())
+                        .saturating_mul(frozen_cols.len() + body_cols.len())
+                        .saturating_add(extra_anchors.len());
+                    let (mut overlays_arc, mut evaluated) = match raw_prev {
+                        Some((_, mut prev_arc, mut prev_seen)) if prev_reusable => {
+                            let in_sorted = |slice: &[u32], v: u32| -> bool {
+                                let Some(&first) = slice.first() else {
+                                    return false;
+                                };
+                                let last = *slice.last().unwrap();
+                                if v < first || v > last {
+                                    return false;
+                                }
+                                if (last - first) as usize + 1 == slice.len() {
+                                    true
+                                } else {
+                                    slice.binary_search(&v).is_ok()
+                                }
+                            };
+                            prev_seen.retain(|&(r, c)| {
+                                ((in_sorted(&frozen_rows, r) || in_sorted(&body_rows, r))
+                                    && (in_sorted(&frozen_cols, c) || in_sorted(&body_cols, c)))
+                                    || extra_anchors.contains(&(r, c))
+                            });
+                            let prev_map = std::sync::Arc::make_mut(&mut prev_arc);
+                            prev_map.retain(|k, _| prev_seen.contains(k));
+                            (prev_arc, prev_seen)
+                        }
+                        Some((_, mut old_arc, mut old_seen)) => {
+                            let old_map = std::sync::Arc::make_mut(&mut old_arc);
+                            old_map.clear();
+                            old_seen.clear();
+                            const CF_CAP_TRIM: usize = 8_192;
+                            if old_map.capacity() > CF_CAP_TRIM {
+                                old_map.shrink_to(visible_cap.min(1024));
+                            }
+                            if old_seen.capacity() > CF_CAP_TRIM {
+                                old_seen.shrink_to(visible_cap.max(512));
+                            }
+                            (old_arc, old_seen)
+                        }
+                        None => (
+                            std::sync::Arc::new(std::collections::HashMap::with_capacity(
+                                visible_cap.min(1024),
+                            )),
+                            std::collections::HashSet::with_capacity(visible_cap),
+                        ),
                     };
-                    let resuming_partial = previous.as_ref().is_some_and(|(k, _, _)| k.6 == Some(u32::MAX));
-                    let mut overlays = std::collections::HashMap::new();
-                    let mut evaluated = std::collections::HashSet::new();
                     let mut row_rules: Option<sheetcore::cf::RowRules<'_>> = None;
                     let sheet = self.wb.sheet(si);
                     let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
@@ -1482,71 +1544,63 @@ impl SheetApp {
                     let cells = frozen_rows.iter().chain(&body_rows).flat_map(|&r| {
                         frozen_cols.iter().chain(&body_cols).map(move |&c| (r, c))
                     });
-                    // 可见的合并格要使用锚点的格式，即使锚点位于隐藏区或视口边缘之外。
-                    let extra_anchors = vis_merges.iter().map(|&(r, c, _, _)| (r, c)).filter(|(r, c)| {
-                        (body_rows.binary_search(r).is_err() && frozen_rows.binary_search(r).is_err())
-                            || (body_cols.binary_search(c).is_err() && frozen_cols.binary_search(c).is_err())
-                    });
-                    for (r, c) in cells.chain(extra_anchors) {
-                        if evaluated.contains(&(r, c)) { continue; }
-                        if let Some((_, values, _)) = previous.as_ref().filter(|(_, _, seen)| seen.contains(&(r, c))) {
-                            evaluated.insert((r, c));
-                            if let Some(ov) = values.get(&(r, c)) { overlays.insert((r, c), ov.clone()); }
-                            continue;
-                        }
-                        if cf_timed_out {
-                            continue;
-                        }
-                        if let Some(deadline) = cf_budget_deadline {
-                            if newly_evaluated > 0
-                                && (prev_ran_formula || newly_evaluated.is_multiple_of(8))
-                                && std::time::Instant::now() >= deadline
-                            {
-                                cf_timed_out = true;
+                    {
+                        let overlays = std::sync::Arc::make_mut(&mut overlays_arc);
+                        for (r, c) in cells.chain(extra_anchors.iter().copied()) {
+                            if evaluated.contains(&(r, c)) { continue; }
+                            if cf_timed_out {
                                 continue;
                             }
-                        }
-                        evaluated.insert((r, c));
-                        newly_evaluated += 1;
-                        prev_ran_formula = false;
-                        let rules = match &mut row_rules {
-                            Some(rules) if rules.row == r => rules,
-                            slot => slot.insert(self.caches.cf_inputs.index.row(&sheet.cf, r)),
-                        };
-                        let ov = rules.overlay_at_with_eval_gated(
-                            &self.caches.cf_stats,
-                            sheet,
-                            c,
-                            |f, r0, c0| {
-                                prev_ran_formula = true;
-                                formulas.shifted(f, r0, c0).ok().map(|node| {
-                                    let calc = calc.get_or_insert_with(|| {
-                                        sheetcore::formula::Calc::new(&self.wb)
-                                    });
-                                    match calc.eval_node_at(&node, si, (r, c)) {
-                                        sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
-                                        sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
-                                        sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
-                                        sheetcore::formula::FValue::Error(e) => sheetcore::Value::Error(e),
-                                        sheetcore::formula::FValue::Empty => sheetcore::Value::Empty,
-                                        sheetcore::formula::FValue::Array(a) => a.data.first().cloned().map(|v| match v {
+                            if let Some(deadline) = cf_budget_deadline {
+                                if newly_evaluated > 0
+                                    && (prev_ran_formula || newly_evaluated.is_multiple_of(8))
+                                    && std::time::Instant::now() >= deadline
+                                {
+                                    cf_timed_out = true;
+                                    continue;
+                                }
+                            }
+                            evaluated.insert((r, c));
+                            newly_evaluated += 1;
+                            prev_ran_formula = false;
+                            let rules = match &mut row_rules {
+                                Some(rules) if rules.row == r => rules,
+                                slot => slot.insert(self.caches.cf_inputs.index.row(&sheet.cf, r)),
+                            };
+                            let ov = rules.overlay_at_with_eval_gated(
+                                &self.caches.cf_stats,
+                                sheet,
+                                c,
+                                |f, r0, c0| {
+                                    prev_ran_formula = true;
+                                    formulas.shifted(f, r0, c0).ok().map(|node| {
+                                        let calc = calc.get_or_insert_with(|| {
+                                            sheetcore::formula::Calc::new(&self.wb)
+                                        });
+                                        match calc.eval_node_at(&node, si, (r, c)) {
                                             sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
                                             sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
                                             sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
                                             sheetcore::formula::FValue::Error(e) => sheetcore::Value::Error(e),
+                                            sheetcore::formula::FValue::Empty => sheetcore::Value::Empty,
+                                            sheetcore::formula::FValue::Array(a) => a.data.first().cloned().map(|v| match v {
+                                                sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
+                                                sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
+                                                sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
+                                                sheetcore::formula::FValue::Error(e) => sheetcore::Value::Error(e),
+                                                _ => sheetcore::Value::Empty,
+                                            }).unwrap_or(sheetcore::Value::Empty),
                                             _ => sheetcore::Value::Empty,
-                                        }).unwrap_or(sheetcore::Value::Empty),
-                                        _ => sheetcore::Value::Empty,
-                                    }
-                                })
-                            },
-                            allow_dup_fallback,
-                        );
-                        if !ov.is_empty() {
-                            overlays.insert((r, c), ov);
+                                        }
+                                    })
+                                },
+                                allow_dup_fallback,
+                            );
+                            if !ov.is_empty() {
+                                overlays.insert((r, c), ov);
+                            }
                         }
                     }
-                    let arc = std::sync::Arc::new(overlays);
                     // When budgeted scroll CF timed out mid-viewport, store a partial cache key
                     // (last body col sentinel = Some(u32::MAX)) so the next frame inherits all
                     // evaluated cells via `previous` and finishes the remaining strip smoothly.
@@ -1564,8 +1618,8 @@ impl SheetApp {
                     } else {
                         cf_key
                     };
-                    self.caches.cf_cache = Some((store_key, arc.clone(), evaluated));
-                    arc
+                    self.caches.cf_cache = Some((store_key, overlays_arc.clone(), evaluated));
+                    overlays_arc
                 }
             };
 
@@ -1849,9 +1903,20 @@ impl SheetApp {
                 .cf_inputs
                 .grid
                 .prune_distant_rows_or_defer(view_r1, view_r2, fy);
-            let mut extra_sparks = Vec::new();
-            let mut extra_icons = Vec::new();
-            let mut body_rec = grid_render_cache::BatchRecorder::default();
+            let mut extra_sparks = std::mem::take(&mut self.caches.cf_inputs.grid.viewport.extra_sparks);
+            extra_sparks.clear();
+            let mut extra_icons = std::mem::take(&mut self.caches.cf_inputs.grid.viewport.extra_icons);
+            extra_icons.clear();
+            let mut body_rec = grid_render_cache::BatchRecorder {
+                primary: None,
+                batches: {
+                    let mut b = std::mem::take(&mut self.caches.cf_inputs.grid.viewport.body_batches);
+                    b.clear();
+                    b
+                },
+                overlays: Vec::new(),
+            };
+            let mut scratch = std::mem::take(&mut self.caches.cf_inputs.grid.scratch);
             {
                 let rc = CellRenderCtx {
                     wb: &self.wb,
@@ -1877,8 +1942,10 @@ impl SheetApp {
                     preview_table_rect,
                 };
                 let mut fills_mesh = egui::Mesh::default();
-                let mut text_rec = grid_render_cache::BatchRecorder::default();
-                let mut border_builder = grid_render_cache::QuadrantBorderBuilder::default();
+                fills_mesh.vertices.reserve(scratch.last_fills_verts.min(16_384));
+                fills_mesh.indices.reserve(scratch.last_fills_indices.min(24_576));
+                let text_rec = &mut scratch.text_rec;
+                let border_builder = &mut scratch.border_builder;
 
                 for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
                     if (mr1 < first_row || mc1 < first_col || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0)
@@ -1900,8 +1967,8 @@ impl SheetApp {
                                 mr1,
                                 mc1,
                                 &mut fills_mesh,
-                                &mut text_rec,
-                                &mut border_builder,
+                                text_rec,
+                                border_builder,
                                 &mut extra_sparks,
                                 &mut extra_icons,
                             );
@@ -1917,7 +1984,7 @@ impl SheetApp {
                                 } else {
                                     rect
                                 };
-                                Self::record_filter_funnel_pal(&mut text_rec, body_clip, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
+                                Self::record_filter_funnel_pal(text_rec, body_clip, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
                             }
                         }
                     }
@@ -1941,7 +2008,7 @@ impl SheetApp {
                         if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(r, c) {
                             split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
                             if (r, c) != (mr1, mc1) {
-                                Self::record_merged_slave_borders(&rc, cell_rect, r, c, (mr1, mc1, mr2, mc2), &mut border_builder);
+                                Self::record_merged_slave_borders(&rc, cell_rect, r, c, (mr1, mc1, mr2, mc2), border_builder);
                                 if (c == mc1 || split_horiz)
                                     && let Some((fr1, fc1, _, fc2)) = filter_range
                                     && r == fr1
@@ -1954,7 +2021,7 @@ impl SheetApp {
                                         Rect::from_min_size(egui::pos2(x, y), Vec2::new(mw, rh))
                                     };
                                     Self::record_filter_funnel_pal(
-                                        &mut text_rec,
+                                        text_rec,
                                         body_clip,
                                         arrow_rect,
                                         filter_headers.is_active(r, c),
@@ -1975,15 +2042,15 @@ impl SheetApp {
                             r,
                             c,
                             &mut fills_mesh,
-                            &mut text_rec,
-                            &mut border_builder,
+                            text_rec,
+                            border_builder,
                             &mut extra_sparks,
                             &mut extra_icons,
                         );
                         if let Some((fr1, fc1, _, fc2)) = filter_range {
                             if r == fr1 && c >= fc1 && c <= fc2 {
                                 Self::record_filter_funnel_pal(
-                                    &mut text_rec,
+                                    text_rec,
                                     body_clip,
                                     if split_horiz { cell_rect } else { rect },
                                     filter_headers.is_active(r, c),
@@ -1993,13 +2060,17 @@ impl SheetApp {
                         }
                     }
                 }
+                let fills_verts = fills_mesh.vertices.len();
+                let fills_indices = fills_mesh.indices.len();
                 if !fills_mesh.is_empty() {
                     body_rec.push(body_clip, egui::Shape::mesh(fills_mesh));
                 }
-                text_rec.flush_into(&mut body_rec);
-                if let Some(bmesh) = border_builder.finish_with_palette(grid_pal) {
+                text_rec.flush_preserving_capacity(&mut body_rec);
+                if let Some(bmesh) = border_builder.finish_and_clear_with_palette(grid_pal) {
                     body_rec.push(body_clip, egui::Shape::Mesh(bmesh));
                 }
+                scratch.last_fills_verts = fills_verts;
+                scratch.last_fills_indices = fills_indices;
                 let tbl_border = grid_pal.canvas_ui_palette().accent;
                 let tbl_hdr_sep = if retained::is_dark_canvas(grid_pal) { grid_pal.card_border } else { grid_pal.grid_bg };
                 for t in &self.wb.sheet(si).tables {
@@ -2028,6 +2099,7 @@ impl SheetApp {
                     }
                 }
             }
+            self.caches.cf_inputs.grid.scratch = scratch;
             body_rec.replay_into(&painter);
             if has_live_preview {
                 self.caches.cf_inputs.grid.viewport.key = None;
@@ -2059,15 +2131,21 @@ impl SheetApp {
             if !viewport_hit && !cf_partial && !has_live_preview {
                 self.caches.cf_inputs.grid.viewport.key = Some(vp_key);
             }
+            let spark_ppp = painter.pixels_per_point();
             for i in 0..self.caches.cf_inputs.grid.viewport.extra_sparks.len() {
                 let (rect, clip, s_idx) = self.caches.cf_inputs.grid.viewport.extra_sparks[i];
-                if let Some(sp) = self.wb.sheet(si).sparklines.get(s_idx).cloned() {
-                    let vals = self
-                        .caches.cf_inputs
-                        .sparks
-                        .get_or_load(&self.wb, si, self.doc_gen, self.workspace.wb_epoch, &sp);
-                    let p = painter.with_clip_rect(clip);
-                    spark_view::draw_with_palette(&p, rect, &sp, &vals, grid_pal);
+                if let Some(sp) = self.wb.sheet(si).sparklines.get(s_idx) {
+                    let shapes = self.caches.cf_inputs.sparks.get_or_build_shapes(
+                        &self.wb,
+                        si,
+                        sp,
+                        rect,
+                        spark_ppp,
+                        grid_pal,
+                    );
+                    if !shapes.is_empty() {
+                        painter.with_clip_rect(clip).extend(shapes.iter().cloned());
+                    }
                 }
             }
             for (rect, clip, mark) in &self.caches.cf_inputs.grid.viewport.extra_icons {

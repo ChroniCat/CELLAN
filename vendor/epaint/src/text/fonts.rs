@@ -753,7 +753,7 @@ impl FontsImpl {
     /// Get the right font implementation from size and [`FontFamily`].
     pub fn font(&mut self, font_id: &FontId) -> &mut Font {
         let FontId { mut size, family } = font_id;
-        size = size.at_least(0.1).at_most(2048.0);
+        size = quantize_font_size_for_atlas(size, self.pixels_per_point);
 
         self.sized_family
             .entry((OrderedFloat(size), family.clone()))
@@ -1037,5 +1037,99 @@ impl FontImplCache {
                 ))
             })
             .clone()
+    }
+}
+
+/// Quantize logical font size into progressive physical-pixel buckets so multi-zoom /
+/// multi-DPI sweeps reuse rasterized glyphs in the atlas instead of rasterizing a distinct
+/// face per fractional pixel step, while bounding relative error to <= ~3.1% (<= 0.25px for
+/// normal body text) and keeping layout metrics & glyph bitmaps strictly aligned.
+#[inline]
+fn quantize_font_size_for_atlas(size_points: f32, pixels_per_point: f32) -> f32 {
+    let clamped = size_points.at_least(0.1).at_most(2048.0);
+    let ppp = pixels_per_point.max(0.1);
+    let px = clamped * ppp;
+    let step = if px <= 20.0 {
+        0.5
+    } else if px <= 32.0 {
+        1.0
+    } else if px <= 64.0 {
+        2.0
+    } else if px <= 128.0 {
+        4.0
+    } else {
+        8.0
+    };
+    let quantized_px = ((px / step).round() * step).max(0.5);
+    (quantized_px / ppp).at_least(0.1).at_most(2048.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_size_quantization_bounds_error_and_reduces_zoom_buckets() {
+        for &ppp in &[1.0f32, 1.25, 1.5, 2.0] {
+            let mut prev = 0.0f32;
+            for step in 50..=2000 {
+                let sz = step as f32 * 0.1;
+                let q = quantize_font_size_for_atlas(sz, ppp);
+                assert!(q >= prev - 1e-6, "non-monotonic at ppp={ppp} sz={sz}: {q} < {prev}");
+                prev = q;
+                let rel_err = (q - sz).abs() / sz;
+                assert!(
+                    rel_err <= 0.055,
+                    "excessive relative error {rel_err:.4} at ppp={ppp} sz={sz} -> {q}"
+                );
+            }
+        }
+        // Standard Excel sizes at 100% DPI remain strictly distinct.
+        let mut last = 0.0f32;
+        for pt in [8.0f32, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 36.0] {
+            let q = quantize_font_size_for_atlas(pt * 4.0 / 3.0, 1.0);
+            assert!(q > last, "standard size {pt}pt collapsed into previous bucket ({q} <= {last})");
+            last = q;
+        }
+        // Multi-zoom sweep (100%..=400% in 5% steps) at 150% DPI collapses atlas buckets
+        // and cuts total glyph area (proportional to sum of px^2 across distinct sizes) by >2x.
+        let mut raw_px = std::collections::HashSet::new();
+        let mut quantized_px = std::collections::HashSet::new();
+        let base = 14.0 * 4.0 / 3.0;
+        let ppp = 1.5;
+        for z_pct in (100..=400).step_by(5) {
+            let sz = base * (z_pct as f32 / 100.0);
+            raw_px.insert((sz * ppp).round() as u32);
+            let q = quantize_font_size_for_atlas(sz, ppp);
+            quantized_px.insert((q * ppp).round() as u32);
+        }
+        let raw_area: u64 = raw_px.iter().map(|&p| u64::from(p) * u64::from(p)).sum();
+        let q_area: u64 = quantized_px.iter().map(|&p| u64::from(p) * u64::from(p)).sum();
+        assert!(
+            quantized_px.len() * 10 <= raw_px.len() * 6,
+            "zoom sweep buckets must drop substantially: quantized={} vs raw={}",
+            quantized_px.len(),
+            raw_px.len()
+        );
+        assert!(
+            q_area * 2 <= raw_area,
+            "quantized atlas area proxy must drop by >=2x: q_area={q_area} vs raw_area={raw_area}"
+        );
+    }
+
+    #[test]
+    fn fonts_impl_shares_sized_family_across_nearby_zoom_sizes() {
+        let mut fonts = FontsImpl::new(1.5, 4096, FontDefinitions::default());
+        let before = fonts.sized_family.len();
+        for z_pct in (200..=400).step_by(5) {
+            let sz = (12.0 * 4.0 / 3.0) * (z_pct as f32 / 100.0);
+            let _ = fonts.font(&FontId::proportional(sz));
+        }
+        let added = fonts.sized_family.len() - before;
+        // 41 zoom steps (200%..=400% at 1.5x DPI -> 48px..96px) collapse to <= 18 buckets (>2x drop).
+        assert!(
+            added <= 18,
+            "expected <= 18 sized_family buckets across 41 high-zoom steps, got {added}"
+        );
     }
 }

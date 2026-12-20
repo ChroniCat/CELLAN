@@ -12,6 +12,78 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{mpsc, Arc};
 
 pub(crate) type MergeRect = (u32, u32, u32, u32);
+
+/// 细粒度渲染与布局缓存失效位标志（F40）：
+/// 区分条件格式、数据验证、合并单元格、布局轴/分页、图表与跨表 LRU，
+/// 避免局部元信息改动误清无关表的 `sheet_lru`、`charts`、`cell_galleys` 或 `view_axes_cache`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RenderCacheInvalidation(u8);
+
+impl RenderCacheInvalidation {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const CF: Self = Self(1 << 0);
+    pub(crate) const DV: Self = Self(1 << 1);
+    pub(crate) const MERGES: Self = Self(1 << 2);
+    pub(crate) const LAYOUT: Self = Self(1 << 3);
+    pub(crate) const CHARTS: Self = Self(1 << 4);
+    pub(crate) const SHEET_LRU: Self = Self(1 << 5);
+    pub(crate) const ALL: Self = Self(
+        Self::CF.0
+            | Self::DV.0
+            | Self::MERGES.0
+            | Self::LAYOUT.0
+            | Self::CHARTS.0
+            | Self::SHEET_LRU.0,
+    );
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub(crate) const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// 粘贴路径按实际携带的元数据组合最小失效位集（不误伤 `sheet_lru`、`charts`、`cell_galleys`）。
+    #[inline]
+    pub(crate) const fn for_paste(carry_cf: bool, carry_dv: bool, has_merge: bool) -> Self {
+        let mut bits = 0u8;
+        if carry_cf {
+            bits |= Self::CF.0;
+        }
+        if carry_dv {
+            bits |= Self::DV.0;
+        }
+        if has_merge {
+            bits |= Self::MERGES.0;
+        }
+        Self(bits)
+    }
+}
+
+impl std::ops::BitOr for RenderCacheInvalidation {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for RenderCacheInvalidation {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl From<bool> for RenderCacheInvalidation {
+    #[inline]
+    fn from(v: bool) -> Self {
+        if v { Self::ALL } else { Self::NONE }
+    }
+}
 pub(crate) type CfViewportCache = (
     (
         usize,
@@ -313,6 +385,16 @@ impl MergeCache {
         self.max_col
     }
 
+    /// 分页桶判定矩形是否与任一合并块相交（`O(pages_hit · log M_page + |tall|)`），
+    /// 供行跨度极大的探测（如整列合并的溢出判定）避免按 `sorted_by_top` 线性扫描。
+    #[inline]
+    pub fn any_overlap_paged(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        if self.sorted_by_top.is_empty() {
+            return false;
+        }
+        self.index.any_overlapping_rect(r1, c1, r2, c2)
+    }
+
     /// O(log M + k) 判定矩形 `[r1..=r2, c1..=c2]` 是否与任一合并块相交。
     pub fn has_overlap(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
         if self.sorted_by_top.is_empty() {
@@ -442,20 +524,154 @@ impl MergeCache {
 
 // ===== 迷你图数据点缓存（按 `(sheet_id, doc_gen, wb_epoch, cell_version)` 失效） =====
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SparkShapeKey {
+    rect_bits: [u32; 4],
+    ppp_bits: u32,
+    theme_tag: u8,
+    grid_bg: [u8; 4],
+    accent: [u8; 4],
+    default_text: [u8; 4],
+    kind: sheetcore::sparkline::SparkKind,
+    color: [u8; 3],
+    flags: u8,
+}
+
+impl SparkShapeKey {
+    #[inline]
+    fn new(
+        rect: Rect,
+        ppp: f32,
+        sp: &sheetcore::sparkline::Sparkline,
+        grid_pal: crate::theme::ThemePalette,
+    ) -> Self {
+        let flags = u8::from(sp.markers)
+            | (u8::from(sp.high) << 1)
+            | (u8::from(sp.low) << 2)
+            | (u8::from(sp.first) << 3)
+            | (u8::from(sp.last) << 4)
+            | (u8::from(sp.negative) << 5)
+            | (u8::from(sp.axis) << 6);
+        Self {
+            rect_bits: [
+                rect.min.x.to_bits(),
+                rect.min.y.to_bits(),
+                rect.max.x.to_bits(),
+                rect.max.y.to_bits(),
+            ],
+            ppp_bits: ppp.to_bits(),
+            theme_tag: (grid_pal.theme as u8) | (u8::from(grid_pal.is_dark_canvas()) << 7),
+            grid_bg: grid_pal.grid_bg.to_array(),
+            accent: grid_pal.accent.to_array(),
+            default_text: grid_pal.default_cell_text.to_array(),
+            kind: sp.kind,
+            color: sp.color,
+            flags,
+        }
+    }
+}
+
+struct SparkCacheEntry {
+    src_sheet_hint: Option<usize>,
+    src_ver: Option<(u64, CellVersion)>,
+    rect: (u32, u32, u32, u32),
+    empty: sheetcore::sparkline::EmptyAs,
+    series: Arc<crate::spark_view::CachedSparkSeries>,
+    shapes: Option<(SparkShapeKey, Arc<[Shape]>)>,
+}
+
 #[derive(Default)]
 pub(crate) struct SparkCache {
     sheet_id: Option<u64>,
-    values: HashMap<
-        (u32, u32),
-        (
-            Option<(u64, CellVersion)>,
-            (u32, u32, u32, u32),
-            Arc<[Option<f64>]>,
-        ),
-    >,
+    values: HashMap<(u32, u32), SparkCacheEntry>,
+    #[cfg(test)]
+    pub(crate) series_builds: u64,
+    #[cfg(test)]
+    pub(crate) shape_builds: u64,
 }
 
 impl SparkCache {
+    #[inline]
+    fn resolve_source<'a>(
+        wb: &'a Workbook,
+        sheet_idx: usize,
+        sp: &sheetcore::sparkline::Sparkline,
+        hint: Option<usize>,
+    ) -> (Option<usize>, Option<&'a Sheet>, Option<(u64, CellVersion)>) {
+        match sp.source_sheet.as_deref() {
+            Some(name) => {
+                if let Some(hi) = hint
+                    && let Some(s) = wb.sheets.get(hi)
+                    && s.name.eq_ignore_ascii_case(name)
+                {
+                    return (Some(hi), Some(s), Some((s.identity, s.cell_version().clone())));
+                }
+                if let Some((idx, s)) = wb
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| s.name.eq_ignore_ascii_case(name))
+                {
+                    (Some(idx), Some(s), Some((s.identity, s.cell_version().clone())))
+                } else {
+                    (None, None, None)
+                }
+            }
+            None => {
+                let s = wb.sheet(sheet_idx);
+                (Some(sheet_idx), Some(s), Some((s.identity, s.cell_version().clone())))
+            }
+        }
+    }
+
+    fn ensure_entry(
+        &mut self,
+        wb: &Workbook,
+        sheet_idx: usize,
+        sp: &sheetcore::sparkline::Sparkline,
+    ) -> &mut SparkCacheEntry {
+        let sh = wb.sheet(sheet_idx);
+        if self.sheet_id != Some(sh.identity) {
+            self.values.clear();
+            self.sheet_id = Some(sh.identity);
+        }
+        let key = (sp.r, sp.c);
+        let hint = self.values.get(&key).and_then(|e| e.src_sheet_hint);
+        let (resolved_idx, src_sheet, src_ver) = Self::resolve_source(wb, sheet_idx, sp, hint);
+        let hit = self.values.get(&key).is_some_and(|e| {
+            e.src_ver == src_ver && e.rect == sp.rect && e.empty == sp.empty
+        });
+        if hit {
+            let entry = self.values.get_mut(&key).unwrap();
+            entry.src_sheet_hint = resolved_idx;
+            return entry;
+        }
+        let raw: Arc<[Option<f64>]> = src_sheet
+            .map(|s| crate::spark_view::values_from_sheet(s, sp.rect))
+            .unwrap_or_default()
+            .into();
+        let series = Arc::new(crate::spark_view::build_series(raw, sp.empty));
+        #[cfg(test)]
+        {
+            self.series_builds = self.series_builds.wrapping_add(1);
+        }
+        if self.values.len() > 4096 {
+            self.values.clear();
+        }
+        self.values.insert(
+            key,
+            SparkCacheEntry {
+                src_sheet_hint: resolved_idx,
+                src_ver,
+                rect: sp.rect,
+                empty: sp.empty,
+                series,
+                shapes: None,
+            },
+        );
+        self.values.get_mut(&key).unwrap()
+    }
+
     pub fn get_or_load(
         &mut self,
         wb: &Workbook,
@@ -464,31 +680,49 @@ impl SparkCache {
         _wb_epoch: u64,
         sp: &sheetcore::sparkline::Sparkline,
     ) -> Arc<[Option<f64>]> {
-        let sh = wb.sheet(sheet_idx);
-        if self.sheet_id != Some(sh.identity) {
-            self.values.clear();
-            self.sheet_id = Some(sh.identity);
-        }
-        let src_ver = match sp.source_sheet.as_deref() {
-            Some(name) => wb
-                .sheets
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(name))
-                .map(|s| (s.identity, s.cell_version().clone())),
-            None => Some((sh.identity, sh.cell_version().clone())),
-        };
-        if let Some((cached_ver, cached_rect, v)) = self.values.get(&(sp.r, sp.c)) {
-            if *cached_ver == src_ver && *cached_rect == sp.rect {
-                return v.clone();
+        self.ensure_entry(wb, sheet_idx, sp).series.raw.clone()
+    }
+
+    /// 返回按数据源 `CellVersion`（含跨表）+ 单元格矩形 + 样式/主题门控的缓存迷你图图元，
+    /// 静止/悬停/光标闪烁帧直接 O(1) `Arc::clone`，滚动帧复用预处理点列零双 `Vec` 分配。
+    pub fn get_or_build_shapes(
+        &mut self,
+        wb: &Workbook,
+        sheet_idx: usize,
+        sp: &sheetcore::sparkline::Sparkline,
+        rect: Rect,
+        ppp: f32,
+        grid_pal: crate::theme::ThemePalette,
+    ) -> Arc<[Shape]> {
+        let shape_key = SparkShapeKey::new(rect, ppp, sp, grid_pal);
+        let mut rebuilt = false;
+        let result = {
+            let entry = self.ensure_entry(wb, sheet_idx, sp);
+            if let Some((cached_key, cached_shapes)) = &entry.shapes
+                && *cached_key == shape_key
+            {
+                cached_shapes.clone()
+            } else {
+                let built: Arc<[Shape]> = crate::spark_view::build_shapes_from_series(
+                    rect,
+                    ppp,
+                    sp,
+                    &entry.series,
+                    grid_pal,
+                )
+                .into();
+                entry.shapes = Some((shape_key, built.clone()));
+                rebuilt = true;
+                built
             }
+        };
+        #[cfg(test)]
+        if rebuilt {
+            self.shape_builds = self.shape_builds.wrapping_add(1);
         }
-        let raw: Arc<[Option<f64>]> = crate::spark_view::values(wb, sheet_idx, sp).into();
-        if self.values.len() > 4096 {
-            self.values.clear();
-        }
-        self.values
-            .insert((sp.r, sp.c), (src_ver, sp.rect, raw.clone()));
-        raw
+        #[cfg(not(test))]
+        let _ = rebuilt;
+        result
     }
 }
 
@@ -576,7 +810,11 @@ pub(crate) fn cf_overlay_eq(a: &cf::Overlay, b: &cf::Overlay) -> bool {
         && a.color == b.color
         && a.bold == b.bold
         && a.italic == b.italic
-        && a.font == b.font
+        && match (&a.font, &b.font) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y) || x == y,
+            _ => false,
+        }
         && match (a.bar, b.bar) {
             (None, None) => true,
             (Some((fa, ca)), Some((fb, cb))) => fa.to_bits() == fb.to_bits() && ca == cb,
@@ -805,6 +1043,37 @@ impl BatchRecorder {
         self.batches.push((clip, vec![shape]));
     }
 
+    #[inline]
+    pub fn push_drained(&mut self, clip: Rect, shapes: &mut Vec<Shape>) {
+        if clip.width() <= 0.0 || clip.height() <= 0.0 || shapes.is_empty() {
+            shapes.clear();
+            return;
+        }
+        if let Some((last_clip, list)) = self.batches.last_mut() {
+            if *last_clip == clip {
+                list.extend(shapes.drain(..));
+                return;
+            }
+        }
+        let mut moved = Vec::with_capacity(shapes.len());
+        moved.extend(shapes.drain(..));
+        self.batches.push((clip, moved));
+    }
+
+    #[inline]
+    pub fn push_vec(&mut self, clip: Rect, mut shapes: Vec<Shape>) {
+        if clip.width() <= 0.0 || clip.height() <= 0.0 || shapes.is_empty() {
+            return;
+        }
+        if let Some((last_clip, list)) = self.batches.last_mut() {
+            if *last_clip == clip {
+                list.append(&mut shapes);
+                return;
+            }
+        }
+        self.batches.push((clip, shapes));
+    }
+
     /// 录制象限内单元格文本/装饰图元：凡裁剪矩形等于 `quad_clip` 的图元全部归入同一 `primary` 合批桶，
     /// 彻底消除穿插溢出格导致的 DX12 Scissor DrawCall 乒乓切换。
     #[inline]
@@ -815,6 +1084,11 @@ impl BatchRecorder {
         if clip == quad_clip {
             match &mut self.primary {
                 Some((p_clip, list)) if *p_clip == quad_clip => {
+                    list.push(shape);
+                    return;
+                }
+                Some((p_clip, list)) if list.is_empty() => {
+                    *p_clip = quad_clip;
                     list.push(shape);
                     return;
                 }
@@ -842,22 +1116,24 @@ impl BatchRecorder {
         self.overlays.push((clip, vec![shape]));
     }
 
+    /// 将当前象限录制的图元合批写入 `out`，同时保留 `self` 的底层 `Vec` 容量供后续象限与滚动帧复用。
+    pub fn flush_preserving_capacity(&mut self, out: &mut BatchRecorder) {
+        if let Some((clip, shapes)) = &mut self.primary {
+            if !shapes.is_empty() {
+                out.push_drained(*clip, shapes);
+            }
+            *clip = Rect::NOTHING;
+        }
+        for (clip, shapes) in self.batches.drain(..) {
+            out.push_vec(clip, shapes);
+        }
+        for (clip, shapes) in self.overlays.drain(..) {
+            out.push_vec(clip, shapes);
+        }
+    }
+
     pub fn flush_into(&mut self, out: &mut BatchRecorder) {
-        if let Some((clip, shapes)) = self.primary.take() {
-            for s in shapes {
-                out.push(clip, s);
-            }
-        }
-        for (clip, shapes) in std::mem::take(&mut self.batches) {
-            for s in shapes {
-                out.push(clip, s);
-            }
-        }
-        for (clip, shapes) in std::mem::take(&mut self.overlays) {
-            for s in shapes {
-                out.push(clip, s);
-            }
-        }
+        self.flush_preserving_capacity(out);
     }
 
     pub fn replay_into(&self, painter: &egui::Painter) {
@@ -888,6 +1164,11 @@ pub(crate) struct QuadrantBorderBuilder {
     horiz: HashMap<i32, Vec<(i32, i32, Border)>>,
     // key: x_q -> Vec<(y1_q, y2_q, Border)>
     vert: HashMap<i32, Vec<(i32, i32, Border)>>,
+    /// Recycled empty axis segment `Vec` buffers reused across quadrants/scroll frames.
+    vec_pool: Vec<Vec<(i32, i32, Border)>>,
+    keys_scratch: Vec<i32>,
+    deduped_scratch: Vec<(i32, i32, Border)>,
+    pts_scratch: Vec<i32>,
 }
 
 impl QuadrantBorderBuilder {
@@ -908,28 +1189,44 @@ impl QuadrantBorderBuilder {
             Self::q(rect.bottom()),
         );
         if bd[0].style != 0 && b > t {
-            self.vert.entry(l).or_default().push((t, b, bd[0]));
+            self.vert
+                .entry(l)
+                .or_insert_with(|| self.vec_pool.pop().unwrap_or_default())
+                .push((t, b, bd[0]));
         }
         if bd[1].style != 0 && b > t {
-            self.vert.entry(r).or_default().push((t, b, bd[1]));
+            self.vert
+                .entry(r)
+                .or_insert_with(|| self.vec_pool.pop().unwrap_or_default())
+                .push((t, b, bd[1]));
         }
         if bd[2].style != 0 && r > l {
-            self.horiz.entry(t).or_default().push((l, r, bd[2]));
+            self.horiz
+                .entry(t)
+                .or_insert_with(|| self.vec_pool.pop().unwrap_or_default())
+                .push((l, r, bd[2]));
         }
         if bd[3].style != 0 && r > l {
-            self.horiz.entry(b).or_default().push((l, r, bd[3]));
+            self.horiz
+                .entry(b)
+                .or_insert_with(|| self.vec_pool.pop().unwrap_or_default())
+                .push((l, r, bd[3]));
         }
     }
 
     fn emit_axis_runs(
         lines: &mut HashMap<i32, Vec<(i32, i32, Border)>>,
+        keys: &mut Vec<i32>,
+        deduped: &mut Vec<(i32, i32, Border)>,
+        pts: &mut Vec<i32>,
         horizontal: bool,
         pal: crate::theme::ThemePalette,
         mesh: &mut Mesh,
     ) {
-        let mut keys: Vec<i32> = lines.keys().copied().collect();
+        keys.clear();
+        keys.extend(lines.keys().copied());
         keys.sort_unstable();
-        for fixed in keys {
+        for &fixed in keys.iter() {
             let Some(segs) = lines.get_mut(&fixed) else { continue };
             if segs.is_empty() {
                 continue;
@@ -937,7 +1234,7 @@ impl QuadrantBorderBuilder {
             // 按起点排序：对完全重合的共享边按 border_rank 去重；若存在部分重叠（如合并单元格跨多格相邻），
             // 切分为原子子区间并按 border_rank 裁决胜出样式，再对首尾相接且同样式的边延长合并。
             segs.sort_unstable_by_key(|s| (s.0, s.1));
-            let mut deduped: Vec<(i32, i32, Border)> = Vec::with_capacity(segs.len());
+            deduped.clear();
             let mut has_partial_overlap = false;
             for &(s0, s1, bd) in segs.iter() {
                 if let Some(last) = deduped.last_mut() {
@@ -967,8 +1264,8 @@ impl QuadrantBorderBuilder {
                 }
                 Self::append_seg(mesh, fixed, cur.0, cur.1, &cur.2, horizontal, pal);
             } else {
-                let mut pts: Vec<i32> = Vec::with_capacity(deduped.len() * 2);
-                for &(s0, s1, _) in &deduped {
+                pts.clear();
+                for &(s0, s1, _) in deduped.iter() {
                     pts.push(s0);
                     pts.push(s1);
                 }
@@ -981,7 +1278,7 @@ impl QuadrantBorderBuilder {
                         continue;
                     }
                     let mut best: Option<Border> = None;
-                    for &(s0, s1, bd) in &deduped {
+                    for &(s0, s1, bd) in deduped.iter() {
                         if s0 > p0 {
                             break;
                         }
@@ -1046,14 +1343,68 @@ impl QuadrantBorderBuilder {
     }
 
     pub fn finish_with_palette(mut self, pal: crate::theme::ThemePalette) -> Option<Arc<Mesh>> {
+        self.finish_and_clear_with_palette(pal)
+    }
+
+    /// 构建边框网格并清空当前状态，同时把各轴段的 `Vec` 与哈希表容量留作下个象限/滚动帧复用。
+    pub fn finish_and_clear_with_palette(
+        &mut self,
+        pal: crate::theme::ThemePalette,
+    ) -> Option<Arc<Mesh>> {
         if self.horiz.is_empty() && self.vert.is_empty() {
             return None;
         }
         let mut mesh = Mesh::default();
-        Self::emit_axis_runs(&mut self.horiz, true, pal, &mut mesh);
-        Self::emit_axis_runs(&mut self.vert, false, pal, &mut mesh);
+        Self::emit_axis_runs(
+            &mut self.horiz,
+            &mut self.keys_scratch,
+            &mut self.deduped_scratch,
+            &mut self.pts_scratch,
+            true,
+            pal,
+            &mut mesh,
+        );
+        Self::emit_axis_runs(
+            &mut self.vert,
+            &mut self.keys_scratch,
+            &mut self.deduped_scratch,
+            &mut self.pts_scratch,
+            false,
+            pal,
+            &mut mesh,
+        );
+        const MAX_POOL_VECS: usize = 512;
+        const MAX_POOL_VEC_CAP: usize = 256;
+        for (_, mut v) in self.horiz.drain() {
+            v.clear();
+            if self.vec_pool.len() < MAX_POOL_VECS && v.capacity() <= MAX_POOL_VEC_CAP {
+                self.vec_pool.push(v);
+            }
+        }
+        for (_, mut v) in self.vert.drain() {
+            v.clear();
+            if self.vec_pool.len() < MAX_POOL_VECS && v.capacity() <= MAX_POOL_VEC_CAP {
+                self.vec_pool.push(v);
+            }
+        }
+        if self.horiz.capacity() > 4_096 {
+            self.horiz.shrink_to(256);
+        }
+        if self.vert.capacity() > 4_096 {
+            self.vert.shrink_to(256);
+        }
         (!mesh.is_empty()).then(|| Arc::new(mesh))
     }
+}
+
+/// 跨象限与滚动帧复用的网格渲染临时构建器容量（F41）：
+/// 只复用 scratch 缓冲，绝不修改 `BatchRecorder::replay_into` 的只读契约以保护 Tier-2 缓存命中。
+#[derive(Default)]
+pub(crate) struct RenderScratch {
+    pub text_rec: BatchRecorder,
+    pub border_builder: QuadrantBorderBuilder,
+    pub last_fills_verts: usize,
+    pub last_fills_indices: usize,
 }
 
 #[derive(Default)]
@@ -1083,6 +1434,7 @@ pub(crate) struct RetainedGridCache {
     pub(crate) row_dirty_rev: HashMap<u32, u64>,
     spark_anchors: Option<HashMap<(u32, u32), usize>>,
     pub viewport: RetainedViewport,
+    pub(crate) scratch: RenderScratch,
     /// 拆分窗格 4 个象限各自的 Tier-2 整视口缓存槽位，避免同帧 4 象限互相覆盖导致 0% 命中率。
     split_viewports: [Option<RetainedViewport>; 4],
     /// 拆分窗格单帧绘制期间暂缓 `prune_distant_rows`，待全部可见象限绘制完成后按行带并集统一淘汰。
@@ -1108,6 +1460,14 @@ impl RetainedGridCache {
         for slot in &mut self.split_viewports {
             *slot = None;
         }
+    }
+
+    #[inline]
+    pub fn invalidate_row_neighbors(&mut self) {
+        self.pending_dirty_overflow = true;
+        self.pending_dirty_coords.clear();
+        self.pending_dirty_rows.clear();
+        self.invalidate_viewport();
     }
 
     #[inline]
@@ -1232,12 +1592,30 @@ impl RetainedGridCache {
         if row_dirty_rev.is_empty() {
             return true;
         }
+        // `row_dirty_rev` 上限 256 项：行跨度更大（整列合并）时改为遍历脏行表，避免逐行哈希查找。
+        let span = u64::from(r2.saturating_sub(r1)) + 1;
+        if span > row_dirty_rev.len() as u64 {
+            return !row_dirty_rev
+                .iter()
+                .any(|(&rr, &dirty_rev)| rr >= r1 && rr <= r2 && verified_rev < dirty_rev);
+        }
         for rr in r1..=r2 {
             if row_dirty_rev.get(&rr).is_some_and(|&dirty_rev| verified_rev < dirty_rev) {
                 return false;
             }
         }
         true
+    }
+
+    /// 行占用缓存在淘汰/清空后回收多余容量（hashbrown 不会自动缩容）。
+    #[inline]
+    fn shrink_row_occupied_cols(&mut self) {
+        const ROW_OCC_KEEP: usize = 1_024;
+        let len = self.row_occupied_cols.len();
+        if self.row_occupied_cols.capacity() > ROW_OCC_KEEP.max(len.saturating_mul(4)) {
+            self.row_occupied_cols
+                .shrink_to(ROW_OCC_KEEP.max(len.saturating_mul(2)));
+        }
     }
 
     pub fn spark_index(&mut self, sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
@@ -1263,6 +1641,7 @@ impl RetainedGridCache {
                 let cur_rev = self.content_rev;
                 if overflow {
                     self.row_occupied_cols.clear();
+                    self.shrink_row_occupied_cols();
                     self.row_dirty_rev.clear();
                     self.row_neighbors_dirty_rev = cur_rev;
                 } else {
@@ -1340,6 +1719,7 @@ impl RetainedGridCache {
                 }
             } else {
                 self.row_occupied_cols.clear();
+                self.shrink_row_occupied_cols();
                 self.row_dirty_rev.clear();
                 self.row_neighbors_dirty_rev = cur_rev;
             }
@@ -1352,6 +1732,7 @@ impl RetainedGridCache {
             self.cells.clear();
             self.rich_fps.clear();
             self.row_occupied_cols.clear();
+            self.shrink_row_occupied_cols();
             self.row_dirty_rev.clear();
             self.row_neighbors_dirty_rev = cur_rev;
             self.row_styles_dirty_rev = cur_rev;
@@ -1388,6 +1769,7 @@ impl RetainedGridCache {
             self.row_dirty_rev
                 .retain(|&r, _| r < frozen_fy || (r >= view_r1 && r <= view_r2));
         }
+        self.shrink_row_occupied_cols();
     }
 
     /// 拆分窗格多象限联合行带淘汰：保留所有可见象限（±128 行及冻结行）的并集，防止相差 >128 行的象限每帧互相驱逐。
@@ -1416,6 +1798,7 @@ impl RetainedGridCache {
             self.row_occupied_cols.retain(|&r, _| in_exact(r));
             self.row_dirty_rev.retain(|&r, _| in_exact(r));
         }
+        self.shrink_row_occupied_cols();
     }
 
     #[inline]
@@ -1946,6 +2329,8 @@ pub(super) struct Rules {
     pub(crate) chart_fp_computations: u64,
     #[cfg(test)]
     pub(crate) chart_screen_translations: u64,
+    #[cfg(test)]
+    pub(crate) chart_screen_inplace_reuses: u64,
     /// Bounded per-sheet render LRU keyed by globally unique `sheet.identity` so switching sheets
     /// and workbook tabs reuses `RuleIndex`, `CfStats`, `cf_cache`, `MergeCache`, `RetainedGridCache`,
     /// and `charts` in O(1) while strictly rejecting any mutation via `(doc_uid, coord_epoch, doc_gen, CellVersion)`.
@@ -1956,15 +2341,22 @@ pub(super) struct Rules {
     stash_restorable: bool,
     lru_wb_epoch: u64,
     sheet_lru: Vec<SheetRenderStash>,
-    /// Per-context row/column header text galley cache (keyed by `(is_col, index, color_u32)`).
+    /// Per-context split row/column header text galley caches (2-generation eviction so
+    /// vertical row scrolling never evicts column headers `A..Z` or causes whole-cache cliffs).
     header_galley_epoch: Option<(u32, u64, FontAtlasId)>,
-    header_galleys: HashMap<(bool, u32, u32), Arc<egui::Galley>>,
-    /// Per-atlas single-line cell text galley deduplication cache (keyed by exact text+font+color+italic+vert_align).
+    col_header_galleys: HashMap<(u32, u32), Arc<egui::Galley>>,
+    col_header_galleys_prev: HashMap<(u32, u32), Arc<egui::Galley>>,
+    row_header_galleys: HashMap<(u32, u32), Arc<egui::Galley>>,
+    row_header_galleys_prev: HashMap<(u32, u32), Arc<egui::Galley>>,
+    /// Per-atlas single-line cell text galley deduplication cache (2-generation eviction).
     cell_galley_epoch: Option<(u32, u64, FontAtlasId)>,
     cell_galleys: HashMap<u64, CellGalleyEntry>,
-    /// Per-header AccessKit label cache `(is_col, idx, selected) -> label` avoiding per-frame
-    /// `format!` / `col_label` churn across ~65 visible row/column headers when UIA is active.
-    header_a11y_labels: HashMap<(bool, u32, bool), Box<str>>,
+    cell_galleys_prev: HashMap<u64, CellGalleyEntry>,
+    /// Split row/column header AccessKit label caches `(idx, selected) -> label` (2-generation eviction).
+    col_header_a11y_labels: HashMap<(u32, bool), Box<str>>,
+    col_header_a11y_labels_prev: HashMap<(u32, bool), Box<str>>,
+    row_header_a11y_labels: HashMap<(u32, bool), Box<str>>,
+    row_header_a11y_labels_prev: HashMap<(u32, bool), Box<str>>,
     /// Cached active-cell & grid-summary AccessKit strings (reused across typing/blink frames).
     pub(crate) cell_a11y_cache: Option<CellA11yCache>,
     pub(crate) grid_a11y_cache: Option<GridA11yCache>,
@@ -2030,10 +2422,18 @@ impl Rules {
     }
 
     #[inline]
+    pub(crate) fn cancel_cf_worker_in_flight(&mut self) {
+        if let Some(w) = self.cf_worker.as_mut() {
+            w.in_flight = None;
+        }
+    }
+
+    #[inline]
     pub fn clear_sheet_lru(&mut self) {
         self.sheet_lru.clear();
         self.clear_charts_cache();
         self.cell_galleys.clear();
+        self.cell_galleys_prev.clear();
         self.cell_galley_epoch = None;
         if let Some(w) = self.cf_worker.as_mut() {
             w.in_flight = None;
@@ -2055,6 +2455,7 @@ impl Rules {
         // to a small viewport. Release oversized grids once, when switching sheets.
         if old_grid.cells.len() > SHEET_STASH_MAX_CELLS
             || old_grid.cells.capacity() > SHEET_STASH_MAX_CELLS * 2
+            || old_grid.row_occupied_cols.capacity() > SHEET_STASH_MAX_CELLS * 2
         {
             crate::recalc_sched::dispose_large_value(std::mem::take(&mut old_grid));
         }
@@ -2325,6 +2726,7 @@ impl Rules {
         });
         if !epoch_ok {
             self.cell_galleys.clear();
+            self.cell_galleys_prev.clear();
             self.cell_galley_epoch = Some((ppp_bits, fonts_gen, font_atlas.clone()));
         }
         if text.len() > 96 {
@@ -2350,16 +2752,31 @@ impl Rules {
         italic.hash(&mut h);
         vert_align.hash(&mut h);
         let key_hash = h.finish();
-        if let Some(entry) = self.cell_galleys.get(&key_hash) {
-            if entry.size_bits == size_bits
+        let entry_matches = |entry: &CellGalleyEntry| -> bool {
+            entry.size_bits == size_bits
                 && entry.color_bits == color_bits
                 && entry.italic == italic
                 && entry.vert_align == vert_align
                 && &*entry.text == text
                 && entry.family == font.family
-            {
-                return entry.galley.clone();
+        };
+        if let Some(entry) = self.cell_galleys.get(&key_hash)
+            && entry_matches(entry)
+        {
+            return entry.galley.clone();
+        }
+        const CELL_GALLEY_GEN_CAP: usize = CELL_GALLEY_CACHE_CAP / 2;
+        if let Some(entry) = self.cell_galleys_prev.get(&key_hash)
+            && entry_matches(entry)
+        {
+            let promoted = self.cell_galleys_prev.remove(&key_hash).unwrap();
+            let g = promoted.galley.clone();
+            if self.cell_galleys.len() >= CELL_GALLEY_GEN_CAP {
+                self.cell_galleys_prev.clear();
+                std::mem::swap(&mut self.cell_galleys, &mut self.cell_galleys_prev);
             }
+            self.cell_galleys.insert(key_hash, promoted);
+            return g;
         }
         let g = layout_cell_galley_direct(
             painter,
@@ -2371,8 +2788,9 @@ impl Rules {
             None,
             egui::Align::Min,
         );
-        if self.cell_galleys.len() >= CELL_GALLEY_CACHE_CAP {
-            self.cell_galleys.clear();
+        if self.cell_galleys.len() >= CELL_GALLEY_GEN_CAP {
+            self.cell_galleys_prev.clear();
+            std::mem::swap(&mut self.cell_galleys, &mut self.cell_galleys_prev);
         }
         self.cell_galleys.insert(
             key_hash,
@@ -2423,16 +2841,33 @@ impl Rules {
             e.0 == ppp_bits && e.1 == fonts_gen && e.2 == *font_atlas
         });
         if !epoch_ok {
-            self.header_galleys.clear();
+            self.col_header_galleys.clear();
+            self.col_header_galleys_prev.clear();
+            self.row_header_galleys.clear();
+            self.row_header_galleys_prev.clear();
             self.header_galley_epoch = Some((ppp_bits, fonts_gen, font_atlas.clone()));
         }
         let color_bits = u32::from_le_bytes(color.to_array());
-        let key = (is_col, idx, color_bits);
-        if let Some(g) = self.header_galleys.get(&key) {
+        let key = (idx, color_bits);
+        let (cur, prev, gen_cap) = if is_col {
+            (&mut self.col_header_galleys, &mut self.col_header_galleys_prev, 256usize)
+        } else {
+            (&mut self.row_header_galleys, &mut self.row_header_galleys_prev, 512usize)
+        };
+        if let Some(g) = cur.get(&key) {
             return g.clone();
         }
-        if self.header_galleys.len() >= 1024 {
-            self.header_galleys.clear();
+        if let Some(g) = prev.remove(&key) {
+            if cur.len() >= gen_cap {
+                prev.clear();
+                std::mem::swap(cur, prev);
+            }
+            cur.insert(key, g.clone());
+            return g;
+        }
+        if cur.len() >= gen_cap {
+            prev.clear();
+            std::mem::swap(cur, prev);
         }
         let text = if is_col {
             crate::col_label(idx)
@@ -2440,7 +2875,7 @@ impl Rules {
             (idx + 1).to_string()
         };
         let g = painter.layout_no_wrap(text, font.clone(), color);
-        self.header_galleys.insert(key, g.clone());
+        cur.insert(key, g.clone());
         g
     }
 
@@ -2448,15 +2883,16 @@ impl Rules {
     /// `format!` / `col_label` allocations when Windows UIA / AccessKit is active.
     #[inline]
     pub fn header_a11y_label(&mut self, is_col: bool, idx: u32, selected: bool) -> &str {
-        if self.header_a11y_labels.len() >= 1024
-            && !self.header_a11y_labels.contains_key(&(is_col, idx, selected))
-        {
-            self.header_a11y_labels.clear();
-        }
-        &**self
-            .header_a11y_labels
-            .entry((is_col, idx, selected))
-            .or_insert_with(|| {
+        let key = (idx, selected);
+        let (cur, prev, gen_cap) = if is_col {
+            (&mut self.col_header_a11y_labels, &mut self.col_header_a11y_labels_prev, 256usize)
+        } else {
+            (&mut self.row_header_a11y_labels, &mut self.row_header_a11y_labels_prev, 512usize)
+        };
+        if !cur.contains_key(&key) {
+            let entry = if let Some(promoted) = prev.remove(&key) {
+                promoted
+            } else {
                 let s = if is_col {
                     if selected {
                         format!("列 {}，已选中", crate::col_label(idx))
@@ -2469,7 +2905,14 @@ impl Rules {
                     format!("第 {} 行", idx + 1)
                 };
                 s.into_boxed_str()
-            })
+            };
+            if cur.len() >= gen_cap {
+                prev.clear();
+                std::mem::swap(cur, prev);
+            }
+            cur.insert(key, entry);
+        }
+        &cur[&key]
     }
 
     #[inline]
@@ -3028,6 +3471,7 @@ impl Rules {
         let delta = rect.min.to_vec2();
         let origin = [rect.min.x.to_bits(), rect.min.y.to_bits()];
         let mut translated_now = false;
+        let mut reused_in_place = false;
         let result = {
             let entry = self.ensure_chart_entry(
                 painter,
@@ -3043,10 +3487,40 @@ impl Rules {
             );
             if entry.local.is_empty() || delta == Vec2::ZERO {
                 entry.local.clone()
-            } else if let Some((cached_origin, cached_screen)) = &entry.screen
-                && *cached_origin == origin
-            {
-                cached_screen.clone()
+            } else if let Some((cached_origin, cached_screen)) = &mut entry.screen {
+                if *cached_origin == origin {
+                    cached_screen.clone()
+                } else if let Some(dst_slice) = Arc::get_mut(cached_screen)
+                    && dst_slice.len() == entry.local.len()
+                {
+                    // Previous frame released its screen handle (`strong_count == 1`):
+                    // rewrite screen shapes in place directly from immutable `entry.local`
+                    // so scrolling performs zero outer-slice and zero `Mesh` heap allocations
+                    // with zero floating-point drift. Inner `Shape::Mesh` still checks
+                    // `Arc::get_mut` per mesh so split panes drawing at two origins in the
+                    // same frame never clobber each other's painted meshes.
+                    for (dst, src) in dst_slice.iter_mut().zip(entry.local.iter()) {
+                        translate_shape_in_place(dst, src, delta);
+                    }
+                    *cached_origin = origin;
+                    reused_in_place = true;
+                    translated_now = true;
+                    cached_screen.clone()
+                } else {
+                    let translated: Arc<[Shape]> = entry
+                        .local
+                        .iter()
+                        .map(|s| {
+                            let mut s = s.clone();
+                            s.translate(delta);
+                            s
+                        })
+                        .collect();
+                    *cached_origin = origin;
+                    *cached_screen = translated.clone();
+                    translated_now = true;
+                    translated
+                }
             } else {
                 let translated: Arc<[Shape]> = entry
                     .local
@@ -3065,9 +3539,12 @@ impl Rules {
         #[cfg(test)]
         if translated_now {
             self.chart_screen_translations = self.chart_screen_translations.wrapping_add(1);
+            if reused_in_place {
+                self.chart_screen_inplace_reuses = self.chart_screen_inplace_reuses.wrapping_add(1);
+            }
         }
         #[cfg(not(test))]
-        let _ = translated_now;
+        let _ = (translated_now, reused_in_place);
         result
     }
 
@@ -3189,6 +3666,75 @@ fn pre_tessellate_chart_paths(ctx: &egui::Context, shapes: Vec<Shape>) -> Vec<Sh
     }
     flush_mesh(&mut pending_mesh, &mut out);
     out
+}
+
+/// 就地将 `src`（局部坐标基准）平移 `delta` 并写回 `dst`，避免滚动帧重复分配 `Mesh` / `Path` 缓冲与浮点漂移。
+/// 若某个 `Shape::Mesh` 仍被本帧其他绘制列表持有（如拆分窗格同帧绘制同一图表），`Arc::get_mut` 自动回退到独立克隆。
+fn translate_shape_in_place(dst: &mut Shape, src: &Shape, delta: Vec2) {
+    match (dst, src) {
+        (Shape::Noop, Shape::Noop) => {}
+        (Shape::Vec(dv), Shape::Vec(sv)) if dv.len() == sv.len() => {
+            for (d, s) in dv.iter_mut().zip(sv.iter()) {
+                translate_shape_in_place(d, s, delta);
+            }
+        }
+        (Shape::Circle(dc), Shape::Circle(sc)) => {
+            dc.center = sc.center + delta;
+        }
+        (Shape::Ellipse(de), Shape::Ellipse(se)) => {
+            de.center = se.center + delta;
+        }
+        (
+            Shape::LineSegment { points: dp, .. },
+            Shape::LineSegment { points: sp, .. },
+        ) => {
+            dp[0] = sp[0] + delta;
+            dp[1] = sp[1] + delta;
+        }
+        (Shape::Path(dp), Shape::Path(sp)) if dp.points.len() == sp.points.len() => {
+            for (d, s) in dp.points.iter_mut().zip(sp.points.iter()) {
+                *d = *s + delta;
+            }
+        }
+        (Shape::Rect(dr), Shape::Rect(sr)) => {
+            dr.rect = sr.rect.translate(delta);
+        }
+        (Shape::Text(dt), Shape::Text(st)) => {
+            dt.pos = st.pos + delta;
+        }
+        (Shape::Mesh(dm), Shape::Mesh(sm)) => {
+            if !Arc::ptr_eq(dm, sm)
+                && let Some(m) = Arc::get_mut(dm)
+                && m.vertices.len() == sm.vertices.len()
+            {
+                for (dv, sv) in m.vertices.iter_mut().zip(sm.vertices.iter()) {
+                    dv.pos = sv.pos + delta;
+                }
+            } else {
+                let mut cloned = (**sm).clone();
+                cloned.translate(delta);
+                *dm = Arc::new(cloned);
+            }
+        }
+        (Shape::QuadraticBezier(db), Shape::QuadraticBezier(sb)) => {
+            for (d, s) in db.points.iter_mut().zip(sb.points.iter()) {
+                *d = *s + delta;
+            }
+        }
+        (Shape::CubicBezier(db), Shape::CubicBezier(sb)) => {
+            for (d, s) in db.points.iter_mut().zip(sb.points.iter()) {
+                *d = *s + delta;
+            }
+        }
+        (Shape::Callback(dc), Shape::Callback(sc)) => {
+            dc.rect = sc.rect.translate(delta);
+        }
+        (dst_slot, src_ref) => {
+            let mut s = src_ref.clone();
+            s.translate(delta);
+            *dst_slot = s;
+        }
+    }
 }
 
 /// 把局部坐标系 `(0, 0, w, h)` 缓存的图表 `Shape` 平移到屏幕位置 `delta = rect.min.to_vec2()` 绘制。
@@ -3490,6 +4036,12 @@ pub(crate) fn error_marks_fingerprint(marks: &std::collections::HashSet<(u32, u3
 
 #[cfg(all(test, windows))]
 mod workbook_cycle_tests;
+
+#[cfg(test)]
+thread_local! {
+    /// 测试专用：`spill_column_blocked` 列探测次数（F03 工作量回归）。
+    pub(crate) static SPILL_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 mod tests {
@@ -4833,6 +5385,251 @@ mod tests {
             app.caches.cf_inputs.grid.cells.get(&(1, 1)).unwrap().style_id,
             sid,
             "re-styled cell must rebuild with new style_id"
+        );
+    }
+
+    /// F03 旧实现（逐行 `merges.at` + `row_has_cell`）的参照版本，仅用于等价性回归。
+    fn reference_spill_lr(
+        sh: &Sheet,
+        caches: &mut Rules,
+        r: u32,
+        c: u32,
+        align: egui::Align2,
+        zoom_scale: f32,
+    ) -> (f32, f32) {
+        let (mr1, mc1, mr2, mc2) = caches.merges.at(r, c).unwrap_or((r, c, r, c));
+        let blocked = |caches: &mut Rules, cc: u32| {
+            for rr in mr1..=mr2 {
+                if let Some((_, a, _, b)) = caches.merges.at(rr, cc) {
+                    if !(a == mc1 && b == mc2) {
+                        return true;
+                    }
+                }
+                if caches.grid.row_has_cell(sh, rr, cc) {
+                    return true;
+                }
+            }
+            false
+        };
+        let mut right = 0.0f32;
+        if align != egui::Align2::RIGHT_CENTER {
+            let max_col = mc2.saturating_add(64).min(16_383);
+            let mut cc = mc2 + 1;
+            while cc <= max_col && !sh.hidden_cols.contains(&cc) && !blocked(caches, cc) {
+                right += sh.cols.size(cc) * zoom_scale;
+                cc += 1;
+            }
+        }
+        let mut left = 0.0f32;
+        if align == egui::Align2::RIGHT_CENTER || align == egui::Align2::CENTER_CENTER {
+            let min_col = mc1.saturating_sub(64);
+            let mut cc = mc1;
+            while cc > min_col {
+                let prev = cc - 1;
+                if sh.hidden_cols.contains(&prev) || blocked(caches, prev) {
+                    break;
+                }
+                cc = prev;
+                left += sh.cols.size(cc) * zoom_scale;
+            }
+        }
+        (left, right)
+    }
+
+    #[test]
+    fn spill_sparse_probe_matches_row_scan_reference_on_mixed_merges_and_cells() {
+        let text = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = |m: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(m)) as u32
+        };
+        for round in 0..24 {
+            let mut sh = Sheet::new("spill");
+            // 若干单行与多行合并（含整列级大跨度），以及稀疏非空单元格。
+            let tall = 600 + next(3_000);
+            sh.merges.merge_range(2, 4, 2 + tall, 5);
+            for _ in 0..6 {
+                let r = next(400);
+                let c = 6 + next(40);
+                let h = next(3);
+                let w = next(2);
+                sh.merges.merge_range(r, c, r + h, c + w);
+            }
+            for _ in 0..(10 + round) {
+                let r = next(4_000);
+                let c = next(80);
+                if sh.merges.at(r, c).is_none() {
+                    sh.set(r, c, text("x"));
+                }
+            }
+            if round % 3 == 0 {
+                sh.hidden_cols.insert(30);
+            }
+            sh.set(2, 4, text("merged anchor long text"));
+            let mut fast = Rules::default();
+            fast.merges.ensure(&sh, 0, 0);
+            let mut slow = Rules::default();
+            slow.merges.ensure(&sh, 0, 0);
+            let anchors = [(2u32, 4u32), (0, 0), (5, 10), (100, 20), (300, 45)];
+            for &(r, c) in &anchors {
+                for align in [
+                    egui::Align2::LEFT_CENTER,
+                    egui::Align2::CENTER_CENTER,
+                    egui::Align2::RIGHT_CENTER,
+                ] {
+                    let got = SheetApp::compute_spill_lr(&sh, &mut fast, r, c, align, 1.25);
+                    let want = reference_spill_lr(&sh, &mut slow, r, c, align, 1.25);
+                    assert_eq!(got, want, "round {round} anchor ({r},{c}) align {align:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whole_column_merge_spill_probes_scale_with_columns_not_merged_rows() {
+        let _env = crate::test_env::TestEnv::new("f03-whole-column-merge-spill");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.merges.merge_range(0, 0, 1_048_575, 0);
+            sh.set(
+                0,
+                0,
+                Cell {
+                    value: Value::Text("整列合并单元格中的一段很长很长会向右溢出的财务说明文字".into()),
+                    formula: None,
+                },
+            );
+            sh.set(4, 6, Cell { value: Value::Number(1.0), formula: None });
+        }
+        let run_frame = |app: &mut crate::SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 500.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+        SPILL_PROBES.with(|n| n.set(0));
+        run_frame(&mut app);
+        let first_probes = SPILL_PROBES.with(|n| n.get());
+        let a1 = app.caches.cf_inputs.grid.cells.get(&(0, 0)).expect("A1 prepared");
+        let spill = match &a1.text {
+            PreparedText::Single { spill_lr, .. } => *spill_lr,
+            _ => panic!("expected Single galley for merged A1"),
+        };
+        // B..F 为空、G 列第 5 行有值：溢出恰好止于 F 列（与逐行扫描语义一致）。
+        let sh = app.wb.sheet(0);
+        let zoom_scale = app.doc.view.zoom.clamp(0.1, 4.0) * app.interaction.paint_scale;
+        let expect_right: f32 = (1..=5).map(|c| sh.cols.size(c) * zoom_scale).sum::<f32>();
+        assert!(
+            (spill.1 - expect_right).abs() < 1.0,
+            "merged A1 must spill into B..F only, got {:?}, expected {}",
+            spill,
+            expect_right
+        );
+        assert!(first_probes > 0 && first_probes <= 4_096, "probes {first_probes}");
+        assert!(
+            app.caches.cf_inputs.grid.row_occupied_cols.len() <= 4_096,
+            "row occupancy must stay O(visible rows), got {}",
+            app.caches.cf_inputs.grid.row_occupied_cols.len()
+        );
+
+        // 合并行范围内任一编辑都会让 A1 走 RefreshSpill：工作量仍须与合并行数无关。
+        app.wb
+            .sheet_mut(0)
+            .set(700_000, 3, Cell { value: Value::Number(2.0), formula: None });
+        app.caches.cf_inputs.grid.mark_cells_dirty([(700_000, 3)]);
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        SPILL_PROBES.with(|n| n.set(0));
+        run_frame(&mut app);
+        let edit_probes = SPILL_PROBES.with(|n| n.get());
+        assert!(edit_probes <= 4_096, "edit probes {edit_probes}");
+        assert!(app.caches.cf_inputs.grid.row_occupied_cols.len() <= 4_096);
+        let spill_after = match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            PreparedText::Single { spill_lr, .. } => *spill_lr,
+            _ => panic!("expected Single galley for merged A1"),
+        };
+        let expect_after: f32 = (1..=2)
+            .map(|c| app.wb.sheet(0).cols.size(c) * zoom_scale)
+            .sum::<f32>();
+        assert!(
+            (spill_after.1 - expect_after).abs() < 1.0,
+            "D700001 now blocks A1 spill at column D: got {:?}, expected {}",
+            spill_after,
+            expect_after
+        );
+    }
+
+    #[test]
+    fn row_neighbors_clean_handles_huge_merged_row_band_via_dirty_rows() {
+        let mut dirty = HashMap::new();
+        dirty.insert(900_000u32, 5u64);
+        assert!(!RetainedGridCache::is_row_neighbors_clean(0, 0, &dirty, 4, 0, 1_048_575, false));
+        assert!(RetainedGridCache::is_row_neighbors_clean(0, 0, &dirty, 5, 0, 1_048_575, false));
+        assert!(RetainedGridCache::is_row_neighbors_clean(0, 0, &dirty, 4, 0, 899_999, false));
+        assert!(!RetainedGridCache::is_row_neighbors_clean(0, 0, &dirty, 4, 899_999, 900_001, false));
+    }
+
+    #[test]
+    fn row_occupied_cols_shrinks_after_prune_and_stash_drops_oversized_grid() {
+        let mut grid = RetainedGridCache::default();
+        let dummy_cell = PreparedCell {
+            width_bits: 72.0f32.to_bits(),
+            height_bits: 18.0f32.to_bits(),
+            verified_rev: 1,
+            style_id: 0,
+            cf_overlay: None,
+            cell_snap: None,
+            has_link: false,
+            has_rich: false,
+            depends_on_row_neighbors: false,
+            bg_fill: None,
+            pattern: None,
+            cf_bar: None,
+            diagonal: None,
+            borders: [Border::default(); 4],
+            cf_icon: None,
+            accounting_line: None,
+            spark_idx: None,
+            has_cell_image: false,
+            text: PreparedText::Empty,
+        };
+        for r in 0..40_000u32 {
+            grid.row_occupied_cols.insert(r, Vec::new());
+            grid.cells.insert((r, 0), dummy_cell.clone());
+        }
+        grid.prune_distant_rows(100, 160, 0);
+        assert!(grid.row_occupied_cols.len() <= 400);
+        assert!(
+            grid.row_occupied_cols.capacity() <= 4_096,
+            "capacity must be released after prune, got {}",
+            grid.row_occupied_cols.capacity()
+        );
+
+        // Even when `cells` is empty, an oversized `row_occupied_cols` table must not enter `sheet_lru`.
+        let mut rules = Rules::default();
+        rules.active_sheet_id = Some(42);
+        rules.grid.row_occupied_cols = HashMap::with_capacity(SHEET_STASH_MAX_CELLS * 4);
+        assert!(rules.grid.row_occupied_cols.capacity() > SHEET_STASH_MAX_CELLS * 2);
+        let mut cf_stats = cf::CfStats::default();
+        let mut cf_cache = None;
+        rules.stash_active_sheet(&mut cf_stats, &mut cf_cache, 0);
+        let stashed = rules.sheet_lru.last().expect("sheet stashed");
+        assert_eq!(stashed.sheet_id, 42);
+        assert!(
+            stashed.grid.row_occupied_cols.capacity() <= SHEET_STASH_MAX_CELLS * 2,
+            "oversized row_occupied_cols must be disposed on stash, got {}",
+            stashed.grid.row_occupied_cols.capacity()
         );
     }
 
@@ -6210,6 +7007,191 @@ mod tests {
     }
 
     #[test]
+    fn chart_screen_cache_reuses_mesh_buffers_in_place_across_scroll_frames() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let fonts_gen = crate::system_fonts::generation();
+        let mut sh = Sheet::new("ChartScroll");
+        sh.charts.push(sheetcore::charts::Chart {
+            kind: sheetcore::charts::ChartKind::Line,
+            title: "Scroll Reuse".into(),
+            series: vec![sheetcore::charts::Series {
+                name: "S1".into(),
+                cats: (0..64).map(|i| format!("P{i}")).collect(),
+                vals: (0..64).map(|i| (i as f64 * 1.75).sin() * 100.0).collect(),
+                marker: sheetcore::charts::MarkerStyle::Diamond,
+                ..Default::default()
+            }],
+            legend: true,
+            legend_pos: "r".into(),
+            ..Default::default()
+        });
+        let mut rules = Rules::default();
+        let size = Vec2::new(420.0, 260.0);
+        let run_scroll = |rules: &mut Rules, origin: Pos2, keep_shapes: bool| -> (usize, Vec<usize>, Option<Arc<[Shape]>>) {
+            let mut slice_ptr = 0usize;
+            let mut mesh_ptrs = Vec::new();
+            let mut kept = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let painter = ui.painter();
+                    let rect = Rect::from_min_size(origin, size);
+                    let shapes = rules.chart_screen_shapes_for_surface(
+                        painter,
+                        &sh,
+                        1,
+                        0,
+                        fonts_gen,
+                        0,
+                        rect,
+                        &sh.charts[0],
+                        DateSystem::D1900,
+                        false,
+                    );
+                    slice_ptr = Arc::as_ptr(&shapes) as *const Shape as usize;
+                    for s in shapes.iter() {
+                        if let Shape::Mesh(m) = s {
+                            mesh_ptrs.push(Arc::as_ptr(m) as usize);
+                        }
+                    }
+                    painter.extend(shapes.iter().cloned());
+                    if keep_shapes {
+                        kept = Some(shapes);
+                    }
+                });
+            });
+            (slice_ptr, mesh_ptrs, kept)
+        };
+
+        // Frame 1: cold build + initial screen allocation.
+        let (ptr1, meshes1, _) = run_scroll(&mut rules, Pos2::new(20.0, 30.0), false);
+        assert!(!meshes1.is_empty(), "pre-tessellated chart must have Mesh shapes");
+        assert_eq!(rules.chart_screen_inplace_reuses, 0);
+
+        // Snapshot local vertices to verify zero mutation and zero drift.
+        let local_snap: Vec<Vec<Pos2>> = rules
+            .charts
+            .values()
+            .next()
+            .expect("cached chart")
+            .local
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Mesh(m) => Some(m.vertices.iter().map(|v| v.pos).collect()),
+                _ => None,
+            })
+            .collect();
+
+        // Frames 2..=20: consecutive scroll frames reuse the exact same Arc<[Shape]> and Arc<Mesh> buffers.
+        let mut last_origin = Pos2::new(20.0, 30.0);
+        for step in 1..20 {
+            last_origin = Pos2::new(20.0 + step as f32 * 13.25, 30.0 + step as f32 * 7.5);
+            let (ptr_n, meshes_n, _) = run_scroll(&mut rules, last_origin, false);
+            assert_eq!(ptr_n, ptr1, "scroll step {step} must reuse outer Arc<[Shape]> in place");
+            assert_eq!(meshes_n, meshes1, "scroll step {step} must reuse inner Arc<Mesh> buffers with zero allocation");
+        }
+        assert_eq!(rules.chart_screen_inplace_reuses, 19);
+
+        // Verify exact vertex coordinates (zero floating-point drift) and immutable `entry.local`.
+        let entry = rules.charts.values().next().expect("cached chart");
+        let delta = last_origin.to_vec2();
+        let mut mi = 0usize;
+        for (l, s) in entry.local.iter().zip(entry.screen.as_ref().unwrap().1.iter()) {
+            if let (Shape::Mesh(lm), Shape::Mesh(sm)) = (l, s) {
+                assert_eq!(lm.vertices.len(), local_snap[mi].len());
+                for (vi, (lv, sv)) in lm.vertices.iter().zip(sm.vertices.iter()).enumerate() {
+                    assert_eq!(lv.pos, local_snap[mi][vi], "entry.local must remain untouched");
+                    assert_eq!(sv.pos, lv.pos + delta, "zero float drift on vertex {vi}");
+                }
+                mi += 1;
+            }
+        }
+        assert_eq!(mi, local_snap.len());
+
+        // Split-pane safety: drawing the same chart at two different origins within ONE frame
+        // must detach the second mesh instead of clobbering the first pane's already-submitted mesh.
+        let local_first_mesh = rules
+            .charts
+            .values()
+            .next()
+            .unwrap()
+            .local
+            .iter()
+            .find_map(|s| match s {
+                Shape::Mesh(m) => Some(m.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+            ..Default::default()
+        };
+        let o_a = Pos2::new(10.0, 10.0);
+        let o_b = Pos2::new(310.0, 210.0);
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                let s_a = rules.chart_screen_shapes_for_surface(
+                    painter,
+                    &sh,
+                    1,
+                    0,
+                    fonts_gen,
+                    0,
+                    Rect::from_min_size(o_a, size),
+                    &sh.charts[0],
+                    DateSystem::D1900,
+                    false,
+                );
+                let first_mesh_a = s_a
+                    .iter()
+                    .find_map(|s| match s {
+                        Shape::Mesh(m) => Some(m.clone()),
+                        _ => None,
+                    })
+                    .unwrap();
+                let bounds_a_before = first_mesh_a.calc_bounds();
+                // Drop `s_a` (like `canvas.rs` does after `painter.extend`), keeping only the
+                // painted `first_mesh_a` clone alive as egui's paint list does during the frame.
+                drop(s_a);
+                let s_b = rules.chart_screen_shapes_for_surface(
+                    painter,
+                    &sh,
+                    1,
+                    0,
+                    fonts_gen,
+                    0,
+                    Rect::from_min_size(o_b, size),
+                    &sh.charts[0],
+                    DateSystem::D1900,
+                    false,
+                );
+                let first_mesh_b = s_b
+                    .iter()
+                    .find_map(|s| match s {
+                        Shape::Mesh(m) => Some(m.clone()),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(!Arc::ptr_eq(&first_mesh_a, &first_mesh_b), "in-frame split pane must detach mesh");
+                assert_eq!(first_mesh_a.calc_bounds(), bounds_a_before, "pane A mesh must not be clobbered");
+                assert_eq!(first_mesh_b.vertices.len(), local_first_mesh.vertices.len());
+                for (bv, lv) in first_mesh_b.vertices.iter().zip(local_first_mesh.vertices.iter()) {
+                    assert_eq!(
+                        bv.pos,
+                        lv.pos + o_b.to_vec2(),
+                        "pane B mesh must match its own origin with zero drift"
+                    );
+                }
+            });
+        });
+    }
+
+    #[test]
     fn chart_cache_stash_restore_drops_parked_screen_and_empty_sheet_clears_cache() {
         let _env = crate::test_env::TestEnv::new("chart-cache-stash-and-empty-cleanup");
         let ctx = egui::Context::default();
@@ -6614,5 +7596,482 @@ mod tests {
         assert!(applied, "async worker stats must apply after sync->async transition");
         assert_ne!(stats.visual_rev(), rev_after_sync);
         assert_eq!(bar_at_a5(&wb, &stats), 0.25);
+    }
+
+    #[test]
+    fn cf_viewport_cache_reuses_containers_and_arc_font_across_scroll() {
+        let _env = crate::test_env::TestEnv::new("f36-cf-viewport-reuse");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            for r in 0..80u32 {
+                sh.set(r, 0, Cell { value: Value::Number((r + 1) as f64 * 10.0), formula: None });
+            }
+            sh.cf.dxfs.push(cf::Dxf {
+                fill: Some([255, 220, 220]),
+                font: Some("宋体".into()),
+                bold: true,
+                ..Default::default()
+            });
+            sh.cf.blocks.push(cf::CfBlock {
+                ranges: vec![(0, 0, 80, 0)],
+                rules: vec![cf::CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: cf::CfKind::CellIs {
+                        op: cf::CfOp::Greater,
+                        a: "5".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                }],
+                pivot: false,
+            });
+        }
+        let run_frame = |app: &mut SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 420.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+
+        run_frame(&mut app);
+        let (arc_ptr_0, font_ptr_r5_0, cap_seen_0) = {
+            let (_, map_arc, seen) = app.caches.cf_cache.as_ref().expect("cf_cache populated");
+            assert!(map_arc.contains_key(&(0, 0)));
+            let f_ptr = map_arc
+                .get(&(5, 0))
+                .and_then(|ov| ov.font.as_ref())
+                .map(|a| Arc::as_ptr(a) as *const u8 as usize)
+                .expect("row 5 CF overlay carries Arc<str> font");
+            (Arc::as_ptr(map_arc) as usize, f_ptr, seen.capacity())
+        };
+
+        // Scroll down by 2 rows: cf_key changes, but containers and still-visible overlays are reused in place.
+        app.doc.view.scroll.y += 45.0;
+        run_frame(&mut app);
+        let (arc_ptr_1, font_ptr_r5_1, cap_seen_1) = {
+            let (_, map_arc, seen) = app.caches.cf_cache.as_ref().expect("cf_cache populated");
+            assert!(!map_arc.contains_key(&(0, 0)), "scrolled-out row 0 must be pruned");
+            assert!(!seen.contains(&(0, 0)), "scrolled-out row 0 must be pruned from seen set");
+            let f_ptr = map_arc
+                .get(&(5, 0))
+                .and_then(|ov| ov.font.as_ref())
+                .map(|a| Arc::as_ptr(a) as *const u8 as usize)
+                .expect("still-visible row 5 must keep overlay");
+            (Arc::as_ptr(map_arc) as usize, f_ptr, seen.capacity())
+        };
+        assert_eq!(arc_ptr_1, arc_ptr_0, "scroll must reuse cf_cache Arc<HashMap> in place");
+        assert_eq!(font_ptr_r5_1, font_ptr_r5_0, "still-visible row must keep exact Arc<str> font without re-cloning");
+        assert!(cap_seen_1 >= cap_seen_0 && cap_seen_1 <= cap_seen_0 * 2 + 64, "seen HashSet capacity reused");
+    }
+
+    #[test]
+    fn spark_cache_reuses_series_and_shapes_and_refreshes_on_cross_sheet_edit() {
+        let _env = crate::test_env::TestEnv::new("f38-spark-series-shapes-cache");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let mut src = Sheet::new("SparkData");
+        src.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        src.set(0, 1, Cell { value: Value::Number(40.0), formula: None });
+        src.set(0, 2, Cell { value: Value::Number(25.0), formula: None });
+        app.wb.sheets.push(src);
+        let sp = sheetcore::sparkline::Sparkline {
+            r: 0,
+            c: 0,
+            source_sheet: Some("SparkData".into()),
+            rect: (0, 0, 0, 2),
+            markers: true,
+            ..Default::default()
+        };
+        let r1 = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(72.0, 20.0));
+        let r2 = Rect::from_min_size(Pos2::new(10.0, 34.0), Vec2::new(72.0, 20.0));
+        let pal = crate::theme::palette();
+
+        // 1) Cold build builds series once and shapes once.
+        let s1 = app
+            .caches
+            .cf_inputs
+            .sparks
+            .get_or_build_shapes(&app.wb, 0, &sp, r1, 1.0, pal);
+        assert!(!s1.is_empty());
+        assert_eq!(app.caches.cf_inputs.sparks.series_builds, 1);
+        assert_eq!(app.caches.cf_inputs.sparks.shape_builds, 1);
+
+        // 2) Steady frame (hover / blink / Tier-2 hit): zero series rebuild, zero shape rebuild, exact Arc reuse.
+        let s2 = app
+            .caches
+            .cf_inputs
+            .sparks
+            .get_or_build_shapes(&app.wb, 0, &sp, r1, 1.0, pal);
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(app.caches.cf_inputs.sparks.series_builds, 1);
+        assert_eq!(app.caches.cf_inputs.sparks.shape_builds, 1);
+
+        // 3) Scroll frame (rect changes, data unchanged): reuses cached series, rebuilds shapes once.
+        let s3 = app
+            .caches
+            .cf_inputs
+            .sparks
+            .get_or_build_shapes(&app.wb, 0, &sp, r2, 1.0, pal);
+        assert!(!Arc::ptr_eq(&s2, &s3));
+        assert_eq!(app.caches.cf_inputs.sparks.series_builds, 1);
+        assert_eq!(app.caches.cf_inputs.sparks.shape_builds, 2);
+
+        // 4) Cross-sheet data edit on SparkData (sheet 0 untouched): MUST detect CellVersion change & refresh!
+        app.wb.sheets[1].set(0, 1, Cell { value: Value::Number(100.0), formula: None });
+        let s4 = app
+            .caches
+            .cf_inputs
+            .sparks
+            .get_or_build_shapes(&app.wb, 0, &sp, r2, 1.0, pal);
+        assert!(!Arc::ptr_eq(&s3, &s4), "cross-sheet edit must invalidate cached sparkline shapes");
+        assert_eq!(app.caches.cf_inputs.sparks.series_builds, 2);
+        assert_eq!(app.caches.cf_inputs.sparks.shape_builds, 3);
+    }
+
+    #[test]
+    fn header_and_cell_galley_caches_use_split_two_gen_eviction() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let fonts_gen = crate::system_fonts::generation();
+        let mut rules = Rules::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                let atlas = FontAtlasId::current(ctx);
+                let font = egui::FontId::proportional(12.0);
+                let col = Color32::BLACK;
+
+                // Populate column headers A..Z.
+                let col_a = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, true, 0, col);
+                let col_z = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, true, 25, col);
+
+                // Scroll through 1,500 row headers (past 512 generation threshold multiple times).
+                let mut row_510 = None;
+                for r in 0..512u32 {
+                    let g = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, false, r, col);
+                    if r == 510 {
+                        row_510 = Some(g);
+                    }
+                }
+                // Trigger 1st generation rotation (insert row 512): row 510 is still warm in `prev` and promotes cleanly!
+                let _ = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, false, 512, col);
+                let row_510_after = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, false, 510, col);
+                assert!(
+                    Arc::ptr_eq(row_510.as_ref().unwrap(), &row_510_after),
+                    "recent row header must promote from previous generation without re-layout"
+                );
+                for r in 513..1_500u32 {
+                    let _ = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, false, r, col);
+                }
+                // Column headers MUST remain completely untouched by row scrolling!
+                let col_a_after = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, true, 0, col);
+                let col_z_after = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, true, 25, col);
+                assert!(Arc::ptr_eq(&col_a, &col_a_after), "row scroll must not evict column header A");
+                assert!(Arc::ptr_eq(&col_z, &col_z_after), "row scroll must not evict column header Z");
+
+                // Cell galley 2-gen rotation preserves hot entry across the half-cap boundary.
+                let mut g_hot = None;
+                for i in 0..1_024u32 {
+                    let s = format!("cell-{i}");
+                    let g = rules.cell_galley_with_atlas(painter, fonts_gen, &atlas, &s, &font, col, false, 0);
+                    if i == 1_023 {
+                        g_hot = Some(g);
+                    }
+                }
+                // Trigger rotation with entry 1024, then re-query 1023 -> promoted with exact Arc reuse!
+                let _ = rules.cell_galley_with_atlas(painter, fonts_gen, &atlas, "cell-1024", &font, col, false, 0);
+                let g_hot_after = rules.cell_galley_with_atlas(painter, fonts_gen, &atlas, "cell-1023", &font, col, false, 0);
+                assert!(
+                    Arc::ptr_eq(g_hot.as_ref().unwrap(), &g_hot_after),
+                    "hot cell galley must survive generation rotation via warm prev map"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn f40_paste_with_cf_and_mutate_cf_preserve_unrelated_caches_and_refresh_grid() {
+        let _env = crate::test_env::TestEnv::new("f40-fine-grained-render-invalidation");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        crate::install_fonts(&ctx);
+        // Add Sheet2 so we can verify `sheet_lru` retains untouched Sheet2 across CF edits & CF pastes on Sheet1.
+        let mut sh2 = Sheet::new("Sheet2");
+        sh2.set(0, 0, Cell { value: Value::Text("保留的表2缓存".into()), formula: None });
+        app.wb.sheets.push(sh2);
+
+        // Add a chart and CF rule on Sheet1.
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Number(5.0), formula: None });
+            sh.charts.push(sheetcore::charts::Chart {
+                kind: sheetcore::charts::ChartKind::Line,
+                title: "KeepChart".into(),
+                series: vec![sheetcore::charts::Series {
+                    name: "S1".into(),
+                    cats: vec!["A".into(), "B".into()],
+                    vals: vec![1.0, 2.0],
+                    ..Default::default()
+                }],
+                anchor: (4, 4, 14, 9),
+                ..Default::default()
+            });
+            sh.cf.dxfs.push(cf::Dxf {
+                fill: Some([255, 180, 180]),
+                ..Default::default()
+            });
+            sh.cf.blocks.push(cf::CfBlock {
+                ranges: vec![(0, 0, 0, 0)],
+                rules: vec![cf::CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: cf::CfKind::CellIs {
+                        op: cf::CfOp::Greater,
+                        a: "50".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                }],
+                pivot: false,
+            });
+        }
+        let run_frame = |app: &mut SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+
+        // Warm Sheet2 into `sheet_lru`, then switch back to Sheet1 and warm charts + cell_galleys + view_axes.
+        app.sheet_idx = 1;
+        run_frame(&mut app);
+        app.sheet_idx = 0;
+        run_frame(&mut app);
+
+        assert!(!app.caches.cf_inputs.sheet_lru.is_empty(), "Sheet2 must be in sheet_lru");
+        assert!(app.caches.cf_inputs.has_charts_cache(), "Sheet1 chart must be cached");
+        assert!(!app.caches.cf_inputs.cell_galleys.is_empty(), "cell_galleys must be populated");
+        assert!(app.caches.view_axes_cache.borrow().is_some(), "view_axes_cache must be populated");
+        assert_eq!(
+            app.caches.cf_inputs.grid.cells.get(&(0, 0)).and_then(|c| c.cf_overlay.as_ref()).and_then(|o| o.fill),
+            Some([255, 180, 180])
+        );
+        app.caches.invalid_gen = 777;
+
+        // 1) Normal paste carrying CF from A1 to B1: must invalidate CF only, preserving sheet_lru / charts / cell_galleys / view_axes / invalid_gen.
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.clip_copy(false, &ctx);
+        app.sel = (0, 1);
+        app.sel_end = (0, 1);
+        app.clip_paste(false, None);
+
+        assert_eq!(app.caches.cf_stats_gen, u64::MAX, "CF paste must invalidate cf_stats_gen");
+        assert!(app.caches.cf_cache.is_none(), "CF paste must invalidate cf_cache");
+        assert_eq!(app.caches.invalid_gen, 777, "CF-only paste must NOT invalidate DV invalid_gen");
+        assert!(!app.caches.cf_inputs.sheet_lru.is_empty(), "CF paste must NOT clear unrelated sheet_lru");
+        assert!(app.caches.cf_inputs.has_charts_cache(), "CF paste must NOT clear charts cache");
+        assert!(!app.caches.cf_inputs.cell_galleys.is_empty(), "CF paste must NOT clear cell_galleys");
+        assert!(app.caches.view_axes_cache.borrow().is_some(), "CF paste must NOT clear view_axes_cache");
+
+        // Next frame renders B1 with the pasted CF fill!
+        run_frame(&mut app);
+        assert_eq!(
+            app.caches.cf_inputs.grid.cells.get(&(0, 1)).and_then(|c| c.cf_overlay.as_ref()).and_then(|o| o.fill),
+            Some([255, 180, 180]),
+            "pasted B1 must refresh and display CF fill on next frame"
+        );
+
+        // 2) Mutating a CF rule via `mutate_cf`: must invalidate CF & refresh grid on next frame,
+        //    without clearing sheet_lru / charts / cell_galleys / view_axes / invalid_gen.
+        app.caches.invalid_gen = 888;
+        let ok = app.mutate_cf("修改条件格式颜色", |cf| {
+            cf.dxfs[0].fill = Some([120, 220, 160]);
+            true
+        });
+        assert!(ok);
+        assert_eq!(app.caches.cf_stats_gen, u64::MAX, "mutate_cf must invalidate cf_stats_gen");
+        assert!(app.caches.cf_cache.is_none(), "mutate_cf must invalidate cf_cache");
+        assert_eq!(app.caches.invalid_gen, 888, "mutate_cf must NOT invalidate DV invalid_gen");
+        assert!(!app.caches.cf_inputs.sheet_lru.is_empty(), "mutate_cf must NOT clear sheet_lru");
+        assert!(app.caches.cf_inputs.has_charts_cache(), "mutate_cf must NOT clear charts cache");
+        assert!(!app.caches.cf_inputs.cell_galleys.is_empty(), "mutate_cf must NOT clear cell_galleys");
+        assert!(app.caches.view_axes_cache.borrow().is_some(), "mutate_cf must NOT clear view_axes_cache");
+
+        run_frame(&mut app);
+        assert_eq!(
+            app.caches.cf_inputs.grid.cells.get(&(0, 0)).and_then(|c| c.cf_overlay.as_ref()).and_then(|o| o.fill),
+            Some([120, 220, 160]),
+            "grid must render updated CF rule color after mutate_cf"
+        );
+
+        // 3) DV-only edit via `replace_validation_rule`: invalidates DV only, preserving CF / sheet_lru / charts / cell_galleys / view_axes.
+        let cf_gen_before_dv = app.caches.cf_stats_gen;
+        assert_ne!(cf_gen_before_dv, u64::MAX);
+        app.caches.invalid_gen = 999;
+        assert!(app.replace_validation_rule(
+            (2, 0, 2, 0),
+            Some(sheetcore::dv::DataValidation {
+                kind: sheetcore::dv::DvKind::List,
+                f1: "\"A,B\"".into(),
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(app.caches.invalid_gen, u64::MAX, "DV edit must invalidate invalid_gen");
+        assert_eq!(app.caches.cf_stats_gen, cf_gen_before_dv, "DV edit must NOT invalidate cf_stats_gen");
+        assert!(app.caches.cf_cache.is_some(), "DV edit must NOT clear cf_cache");
+        assert!(!app.caches.cf_inputs.sheet_lru.is_empty(), "DV edit must NOT clear sheet_lru");
+        assert!(app.caches.cf_inputs.has_charts_cache(), "DV edit must NOT clear charts cache");
+        assert!(!app.caches.cf_inputs.cell_galleys.is_empty(), "DV edit must NOT clear cell_galleys");
+        assert!(app.caches.view_axes_cache.borrow().is_some(), "DV edit must NOT clear view_axes_cache");
+    }
+
+    #[test]
+    fn f41_scratch_builders_reuse_capacity_and_tier2_replay_stays_non_empty() {
+        let _env = crate::test_env::TestEnv::new("f41-scratch-builders-and-tier2-replay");
+        // 1) Unit test: BatchRecorder preserves primary capacity on flush AND replay_into never clears batches.
+        let clip = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 200.0));
+        let mut scratch_rec = BatchRecorder::default();
+        let mut out_rec = BatchRecorder::default();
+        for i in 0..64 {
+            scratch_rec.push_quadrant(
+                clip,
+                clip,
+                Shape::rect_filled(
+                    Rect::from_min_size(Pos2::new(i as f32, 0.0), Vec2::splat(4.0)),
+                    0.0,
+                    Color32::RED,
+                ),
+            );
+        }
+        let cap_before = scratch_rec.primary.as_ref().unwrap().1.capacity();
+        scratch_rec.flush_preserving_capacity(&mut out_rec);
+        assert_eq!(out_rec.batches.len(), 1);
+        assert_eq!(out_rec.batches[0].1.len(), 64);
+        assert!(
+            scratch_rec.primary.as_ref().unwrap().1.capacity() >= cap_before,
+            "flush_preserving_capacity must retain primary Vec capacity"
+        );
+        // Push into a new clip on next quadrant -> reuses the exact same backing buffer without reallocating!
+        let clip2 = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(200.0, 200.0));
+        let ptr_before = scratch_rec.primary.as_ref().unwrap().1.as_ptr();
+        scratch_rec.push_quadrant(clip2, clip2, Shape::Noop);
+        assert_eq!(scratch_rec.primary.as_ref().unwrap().1.as_ptr(), ptr_before);
+        assert_eq!(scratch_rec.primary.as_ref().unwrap().0, clip2);
+
+        // 2) Unit test: QuadrantBorderBuilder recycles vec_pool and keeps map capacity across flushes.
+        let mut bb = QuadrantBorderBuilder::default();
+        let thin = [Border { style: 1, color: [0, 0, 0] }; 4];
+        let pal = crate::theme::palette();
+        for r in 0..20 {
+            bb.add_cell_borders(
+                Rect::from_min_size(Pos2::new(0.0, r as f32 * 20.0), Vec2::new(60.0, 20.0)),
+                &thin,
+            );
+        }
+        let m1 = bb.finish_and_clear_with_palette(pal).expect("border mesh 1");
+        assert!(!bb.vec_pool.is_empty(), "border builder must recycle segment vecs into pool");
+        assert!(bb.horiz.is_empty() && bb.vert.is_empty(), "maps must be cleared after finish");
+        let h_cap = bb.horiz.capacity();
+        for r in 0..20 {
+            bb.add_cell_borders(
+                Rect::from_min_size(Pos2::new(0.0, r as f32 * 20.0), Vec2::new(60.0, 20.0)),
+                &thin,
+            );
+        }
+        let m2 = bb.finish_and_clear_with_palette(pal).expect("border mesh 2");
+        assert_eq!(m1.vertices.len(), m2.vertices.len(), "reused border builder must emit identical mesh");
+        assert_eq!(bb.horiz.capacity(), h_cap, "horiz map capacity reused across quadrants");
+
+        // 3) Integration test: Tier-2 replay stays non-empty (no blank grid!) across body + frozen panes,
+        //    and scrolling reuses `grid.scratch` capacities.
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let bd_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            border: thin,
+            fill: Some([240, 245, 255]),
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.freeze = Some((1, 1));
+            for r in 0..30u32 {
+                for c in 0..6u32 {
+                    sh.set(r, c, Cell { value: Value::Text(format!("R{r}C{c}").into()), formula: None });
+                    sh.set_style(r, c, bd_sid);
+                }
+            }
+        }
+        let run_frame = |app: &mut SheetApp| -> usize {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 500.0))),
+                ..Default::default()
+            };
+            let full = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+            full.shapes.len()
+        };
+
+        let shapes_cold = run_frame(&mut app);
+        assert!(shapes_cold > 0);
+        assert!(!app.caches.cf_inputs.grid.viewport.body_batches.is_empty(), "body_batches must survive replay_into");
+        assert!(!app.caches.cf_inputs.grid.viewport.frozen_batches.is_empty(), "frozen_batches must survive replay_into");
+        assert!(app.caches.cf_inputs.grid.viewport.key.is_some());
+        let body_shapes_cached: usize = app
+            .caches
+            .cf_inputs
+            .grid
+            .viewport
+            .body_batches
+            .iter()
+            .map(|(_, v)| v.len())
+            .sum();
+        assert!(body_shapes_cached > 0);
+
+        // Steady frame -> Tier-2 viewport hit: MUST NOT be blank!
+        let shapes_hit = run_frame(&mut app);
+        assert!(
+            shapes_hit >= shapes_cold / 2 && shapes_hit > 0,
+            "Tier-2 hit frame must replay full shapes (cold={shapes_cold}, hit={shapes_hit})"
+        );
+        assert!(
+            !app.caches.cf_inputs.grid.viewport.body_batches.is_empty(),
+            "body_batches must stay intact across Tier-2 hits"
+        );
+
+        // Scroll frame -> rebuilds using warm scratch builders without dropping capacities.
+        app.doc.view.scroll.y += 40.0;
+        let shapes_scroll = run_frame(&mut app);
+        assert!(shapes_scroll > 0);
+        assert!(
+            app.caches
+                .cf_inputs
+                .grid
+                .scratch
+                .text_rec
+                .primary
+                .as_ref()
+                .is_some_and(|(_, v)| v.capacity() > 0),
+            "grid.scratch.text_rec must retain warm primary capacity after scroll"
+        );
+        assert!(
+            !app.caches.cf_inputs.grid.scratch.border_builder.vec_pool.is_empty(),
+            "grid.scratch.border_builder must retain warm vec_pool after scroll"
+        );
     }
 }

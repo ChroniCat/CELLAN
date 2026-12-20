@@ -909,20 +909,7 @@ impl SheetApp {
                 if sh.hidden_cols.contains(&cc) {
                     break;
                 }
-                let mut blocked = false;
-                for rr in mr1..=mr2 {
-                    if let Some((_, a, _, b)) = caches.merges.at(rr, cc) {
-                        if !(a == mc1 && b == mc2) {
-                            blocked = true;
-                            break;
-                        }
-                    }
-                    if caches.grid.row_has_cell(sh, rr, cc) {
-                        blocked = true;
-                        break;
-                    }
-                }
-                if blocked {
+                if Self::spill_column_blocked(sh, caches, mr1, mc1, mr2, mc2, cc) {
                     break;
                 }
                 right_extra += sh.cols.size(cc) * zoom_scale;
@@ -938,20 +925,7 @@ impl SheetApp {
                 if sh.hidden_cols.contains(&prev) {
                     break;
                 }
-                let mut blocked = false;
-                for rr in mr1..=mr2 {
-                    if let Some((_, a, _, b)) = caches.merges.at(rr, prev) {
-                        if !(a == mc1 && b == mc2) {
-                            blocked = true;
-                            break;
-                        }
-                    }
-                    if caches.grid.row_has_cell(sh, rr, prev) {
-                        blocked = true;
-                        break;
-                    }
-                }
-                if blocked {
+                if Self::spill_column_blocked(sh, caches, mr1, mc1, mr2, mc2, prev) {
                     break;
                 }
                 cc = prev;
@@ -959,6 +933,36 @@ impl SheetApp {
             }
         }
         (left_extra, right_extra)
+    }
+
+    /// 列 `cc` 在溢出源行带 `mr1..=mr2` 内是否阻挡文本溢出（任一行存在合并块或非空单元格）。
+    /// 单行（非合并或单行合并）沿用 `row_occupied_cols` 行缓存二分；多行合并改为稀疏探测：
+    /// 合并块走 `MergeIndex` 分页桶，单元格走 `iter_rect_views` 页位图跳过空 256 行页，
+    /// 不逐行填充 `row_occupied_cols`，整列合并 `A1:A1048576` 不再触发百万次查找与常驻行缓存。
+    #[inline]
+    pub(crate) fn spill_column_blocked(
+        sh: &sheetcore::Sheet,
+        caches: &mut grid_render_cache::Rules,
+        mr1: u32,
+        mc1: u32,
+        mr2: u32,
+        mc2: u32,
+        cc: u32,
+    ) -> bool {
+        #[cfg(test)]
+        grid_render_cache::SPILL_PROBES.with(|n| n.set(n.get() + 1));
+        if mr1 == mr2 {
+            if let Some((_, a, _, b)) = caches.merges.at(mr1, cc) {
+                if !(a == mc1 && b == mc2) {
+                    return true;
+                }
+            }
+            return caches.grid.row_has_cell(sh, mr1, cc);
+        }
+        // `cc` 位于 `[mc1, mc2]` 之外，任何覆盖 `cc` 的合并块的列跨度都不可能等于 `[mc1, mc2]`，
+        // 故与旧逐行 `merges.at` 判定等价于「行带内任一合并块与该列相交」。
+        caches.merges.any_overlap_paged(mr1, cc, mr2, cc)
+            || sh.iter_rect_views((mr1, cc, mr2, cc)).next().is_some()
     }
 
     #[inline]
