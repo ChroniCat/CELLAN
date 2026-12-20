@@ -519,7 +519,16 @@ fn rewrite_references(wb: &mut Workbook, sheet_idx: usize, map: &BandMap) {
             (dv.f1, dv.f2) = (f1, f2);
         }
         for chart in sheet.charts.iter_mut() {
+            let old_cat = (!chart.hidden_categories.is_empty())
+                .then(|| chart.primary_category_ref())
+                .flatten();
             sheet.charts_dirty |= chart.rewrite_refs_with(&rewrite);
+            if old_cat.is_some() {
+                sheet.charts_dirty |=
+                    chart.remap_hidden_categories_with(old_cat.as_ref(), &target, &own, |r, c| {
+                        map.map_rect((r, c, r, c)).map(|(nr, nc, _, _)| (nr, nc))
+                    });
+            }
         }
         for sp in sheet.sparklines.iter_mut() {
             let rect = norm_rect(sp.rect);

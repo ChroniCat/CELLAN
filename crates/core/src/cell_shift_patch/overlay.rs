@@ -1954,6 +1954,20 @@ impl CellShiftOverlay {
     }
 
     #[inline]
+    pub fn has_chart_filters(&self) -> bool {
+        self.sheets.iter().any(|sheet| {
+            sheet
+                .charts
+                .as_ref()
+                .is_some_and(|charts| charts.iter().any(PortableChart::uses_chart_filter))
+                || sheet
+                    .chart_refs
+                    .iter()
+                    .any(ChartRefsSnapshot::uses_chart_filter)
+        })
+    }
+
+    #[inline]
     pub fn uses_media_channel(&self) -> bool {
         self.picture_media_manifest.is_some()
     }

@@ -561,6 +561,7 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             style_wire_version: 0,
             axis_structural_version: 0,
+            chart_filter_version: 0,
             delta_sync: false,
             clock: 1,
             batch_ops: true,

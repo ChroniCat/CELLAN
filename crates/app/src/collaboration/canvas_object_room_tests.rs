@@ -1448,3 +1448,343 @@ fn collab_canvas_chart_filter_sync_undo_redo_and_xlsx_roundtrip() {
     guest.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn collab_chart_filter_capability_gate_blocks_mixed_version_and_late_legacy_join() {
+    let env = crate::test_env::TestEnv::new("collab-chart-filter-cap-gate");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let shared_path = env.path("chart_filter_gate.xlsx");
+    let mut seed_wb = make_chart_workbook();
+    let ch = sheetcore::chart_engine::build_smart_chart(
+        seed_wb.sheet(0),
+        &seed_wb.sheet(0).name,
+        (0, 0, 3, 1),
+        "营收趋势",
+        ChartKind::Column,
+        false,
+        Some(&seed_wb.styles),
+        seed_wb.date_system,
+    );
+    {
+        let sh = seed_wb.sheet_mut(0);
+        sh.charts.push(ch);
+        sh.charts_dirty = true;
+    }
+    sheetcore::xlsx::save_atomic(&shared_path, &seed_wb).unwrap();
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Host");
+    host.start_host();
+    let info = session_lock::read(&shared_path).expect("host lock card");
+    let mut guest = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Guest");
+    guest.join_lock(&info);
+    poll_until(&mut [&mut host, &mut guest], "modern guest joins", |p| {
+        p[1].doc.collab.joined_doc
+            && !p[1].doc.collab.in_snapshot
+            && p[0].net.as_ref().unwrap().supports_chart_filter_sync()
+            && p[1].net.as_ref().unwrap().supports_chart_filter_sync()
+    });
+
+    let addr = info.host.clone();
+    let pw = info.secret.clone();
+    let handshake_legacy_gen10 = move |site: u32| -> (std::net::TcpStream, serde_json::Value) {
+        let stream = std::net::TcpStream::connect(&addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut w = stream.try_clone().unwrap();
+        let mut r = BufReader::new(stream.try_clone().unwrap());
+        let mut ch_line = String::new();
+        r.read_line(&mut ch_line).unwrap();
+        let ch: serde_json::Value = serde_json::from_str(ch_line.trim()).unwrap();
+        let salt = sheetcore::wire::b64_decode(ch["salt"].as_str().unwrap()).unwrap();
+        let room_salt = sheetcore::wire::b64_decode(ch["room_salt"].as_str().unwrap()).unwrap();
+        let rk = sheetcore::wire::RoomKey::derive(&pw, &room_salt);
+        let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
+        // Gen 10 peer WITHOUT chart_filter_version (legacy peer that would silently strip chart filters).
+        let hello = json!({
+            "t": "Hello", "site": site, "name": format!("LegacyGen10-{site}"), "doc": "chart_filter_gate.xlsx",
+            "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("lg10-{site}"),
+            "protocol_gen": sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            "min_protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            "style_wire_version": sheetcore::sync::STYLE_WIRE_VERSION,
+            "axis_structural_version": sheetcore::sync::AXIS_STRUCTURAL_VERSION,
+            "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
+            "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
+            "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
+            "table_filter_sync": true, "sort_permutation": true, "palette_styles": true,
+            "binary_v3": false, "compact_v3": false
+        });
+        let mut sealed = sess.seal(&hello.to_string());
+        sealed.push('\n');
+        w.write_all(sealed.as_bytes()).unwrap();
+        w.flush().unwrap();
+        let mut resp_line = String::new();
+        r.read_line(&mut resp_line).unwrap();
+        let resp: serde_json::Value =
+            serde_json::from_str(&sess.open(resp_line.trim()).unwrap()).unwrap();
+        (stream, resp)
+    };
+
+    // 1. Legacy Gen 10 peer joins an unfiltered room cleanly and drops room-wide chart_filter_sync.
+    let jh = std::thread::spawn({
+        let f = handshake_legacy_gen10.clone();
+        move || f(30)
+    });
+    poll_until(&mut [&mut host, &mut guest], "wait legacy gen10 handshake", |_| jh.is_finished());
+    let (legacy_stream, welcome) = jh.join().unwrap();
+    assert_eq!(welcome["t"], "Welcome", "{welcome}");
+    assert!(
+        welcome.get("chart_filter_version").is_none(),
+        "Welcome to legacy peer must omit chart_filter_version: {welcome}"
+    );
+    poll_until(&mut [&mut host, &mut guest], "host gates chart_filter_sync with legacy peer online", |p| {
+        !p[0].net.as_ref().unwrap().supports_chart_filter_sync()
+    });
+
+    // 2. Host attempting to apply chart filter while legacy peer is online is refused cleanly.
+    let mut filter_draft = crate::chart_ui::ChartFilterDraft::from_chart(&host.wb.sheet(0).charts[0]);
+    filter_draft.set_cat_hidden(1, true);
+    assert!(
+        !host.apply_chart_filter_draft(0, &filter_draft),
+        "host must refuse chart filter while legacy peer is present"
+    );
+    assert!(host.wb.sheet(0).charts[0].hidden_categories.is_empty());
+
+    // 3. Modern guest submitting chart filter is rejected by Host without mutating or CAS divergence.
+    let mut g_draft = crate::chart_ui::ChartFilterDraft::from_chart(&guest.wb.sheet(0).charts[0]);
+    g_draft.set_cat_hidden(0, true);
+    assert!(guest.apply_chart_filter_draft(0, &g_draft));
+    poll_until(&mut [&mut host, &mut guest], "host rejects guest chart filter while legacy peer online", |p| {
+        !p[1].net.as_ref().unwrap().pending_structure() && p[1].status.contains("图表筛选")
+    });
+    assert!(host.wb.sheet(0).charts[0].hidden_categories.is_empty());
+    assert!(guest.wb.sheet(0).charts[0].hidden_categories.is_empty());
+
+    // 4. Plain unfiltered chart edits (title change) STILL work while legacy peer is online!
+    assert!(host.mutate_chart_at(0, "改图表标题", |c| {
+        c.title = "兼容标题".into();
+        true
+    }));
+    poll_until(&mut [&mut host, &mut guest], "unfiltered chart edit succeeds with legacy peer online", |p| {
+        p.iter().all(|a| a.wb.sheet(0).charts[0].title == "兼容标题")
+    });
+
+    // 5. Once legacy peer leaves, chart filter commits cleanly across modern peers.
+    drop(legacy_stream);
+    poll_until(&mut [&mut host, &mut guest], "host restores chart_filter_sync after legacy leaves", |p| {
+        p[0].net.as_ref().unwrap().supports_chart_filter_sync()
+    });
+    assert!(guest.apply_chart_filter_draft(0, &g_draft));
+    poll_until(&mut [&mut host, &mut guest], "chart filter converges after legacy peer left", |p| {
+        p.iter().all(|a| a.wb.sheet(0).charts[0].hidden_categories == vec![0])
+    });
+
+    // 6. Late-joining legacy peer is DENIED once chart filter has been used in the room!
+    let jh_late = std::thread::spawn({
+        let f = handshake_legacy_gen10.clone();
+        move || f(31)
+    });
+    poll_until(&mut [&mut host, &mut guest], "wait late legacy denial", |_| jh_late.is_finished());
+    let (_, denied) = jh_late.join().unwrap();
+    assert_eq!(denied["t"], "Denied", "{denied}");
+    assert!(
+        denied["reason"].as_str().unwrap_or("").contains("图表筛选"),
+        "expected chart filter upgrade denial, got {denied}"
+    );
+
+    guest.leave_session();
+    host.leave_session();
+
+    // 7. A fresh Host seeding a workbook that ALREADY has a filtered chart denies legacy join immediately.
+    let prefiltered_path = env.path("prefiltered_gate.xlsx");
+    let mut pre_wb = seed_wb.clone();
+    pre_wb.sheet_mut(0).charts[0].hidden_categories = vec![1];
+    pre_wb.sheet_mut(0).charts[0].content_dirty = true;
+    sheetcore::xlsx::save_atomic(&prefiltered_path, &pre_wb).unwrap();
+
+    let mut host2 = make_app_with_wb(sheetcore::xlsx::load(&prefiltered_path).unwrap(), "Host2");
+    host2.start_host();
+    let info2 = session_lock::read(&prefiltered_path).expect("host2 lock card");
+    let addr2 = info2.host.clone();
+    let pw2 = info2.secret.clone();
+    let jh_pre = std::thread::spawn(move || {
+        let stream = std::net::TcpStream::connect(&addr2).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut w = stream.try_clone().unwrap();
+        let mut r = BufReader::new(stream.try_clone().unwrap());
+        let mut ch_line = String::new();
+        r.read_line(&mut ch_line).unwrap();
+        let ch: serde_json::Value = serde_json::from_str(ch_line.trim()).unwrap();
+        let salt = sheetcore::wire::b64_decode(ch["salt"].as_str().unwrap()).unwrap();
+        let room_salt = sheetcore::wire::b64_decode(ch["room_salt"].as_str().unwrap()).unwrap();
+        let rk = sheetcore::wire::RoomKey::derive(&pw2, &room_salt);
+        let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
+        let hello = json!({
+            "t": "Hello", "site": 32, "name": "LegacyPre", "doc": "prefiltered_gate.xlsx",
+            "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": "lg-pre",
+            "protocol_gen": sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            "min_protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            "style_wire_version": sheetcore::sync::STYLE_WIRE_VERSION,
+            "axis_structural_version": sheetcore::sync::AXIS_STRUCTURAL_VERSION,
+            "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
+            "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
+            "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
+            "table_filter_sync": true, "sort_permutation": true, "palette_styles": true,
+            "binary_v3": false, "compact_v3": false
+        });
+        let mut sealed = sess.seal(&hello.to_string());
+        sealed.push('\n');
+        w.write_all(sealed.as_bytes()).unwrap();
+        w.flush().unwrap();
+        let mut resp_line = String::new();
+        r.read_line(&mut resp_line).unwrap();
+        serde_json::from_str::<serde_json::Value>(&sess.open(resp_line.trim()).unwrap()).unwrap()
+    });
+    poll_until(&mut [&mut host2], "wait prefiltered overlay denial", |_| jh_pre.is_finished());
+    let pre_denied = jh_pre.join().unwrap();
+    assert_eq!(pre_denied["t"], "Denied", "{pre_denied}");
+    assert!(
+        pre_denied["reason"].as_str().unwrap_or("").contains("图表筛选"),
+        "prefiltered workbook must deny legacy peer at intro: {pre_denied}"
+    );
+    host2.leave_session();
+}
+
+#[test]
+fn collab_chart_filter_async_ui_defers_draft_and_status_until_host_confirm() {
+    let env = crate::test_env::TestEnv::new("collab-chart-filter-async-ui");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+
+    let shared_path = env.path("chart_filter_async_ui.xlsx");
+    let mut seed_wb = make_chart_workbook();
+    let ch = sheetcore::chart_engine::build_smart_chart(
+        seed_wb.sheet(0),
+        &seed_wb.sheet(0).name,
+        (0, 0, 3, 1),
+        "异步筛选",
+        ChartKind::Line,
+        false,
+        Some(&seed_wb.styles),
+        seed_wb.date_system,
+    );
+    {
+        let sh = seed_wb.sheet_mut(0);
+        sh.charts.push(ch);
+        sh.charts_dirty = true;
+    }
+    sheetcore::xlsx::save_atomic(&shared_path, &seed_wb).unwrap();
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Host");
+    host.start_host();
+    let info = session_lock::read(&shared_path).expect("host lock card");
+    let mut guest = make_app_with_wb(sheetcore::xlsx::load(&shared_path).unwrap(), "Guest");
+    guest.join_lock(&info);
+    poll_until(&mut [&mut host, &mut guest], "guest joins async UI room", |p| {
+        p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot && p[1].wb.sheet(0).charts.len() == 1
+    });
+
+    // 1. Open filter popover on guest, edit draft, submit apply_chart_filter_draft.
+    guest.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
+    assert!(guest.open_or_toggle_chart_popover(
+        0,
+        crate::chart_view::ChartSidePopoverKind::Filter,
+        None
+    ));
+    let submitted_draft = {
+        let pop = guest.chart_studio.active_popover.as_mut().expect("popover open");
+        let crate::chart_ui::ChartPopoverBody::Filter(draft) = &mut pop.body else {
+            panic!("expected Filter popover body");
+        };
+        draft.set_cat_hidden(1, true);
+        draft.cat_name_mode = sheetcore::charts::ChartNameSource::None;
+        draft.clone()
+    };
+    let doc_gen_before = guest.doc_gen;
+    assert!(guest.apply_chart_filter_draft(0, &submitted_draft));
+
+    // IMMEDIATELY after async collab submit (before Host confirms):
+    assert_eq!(guest.doc_gen, doc_gen_before, "collab submit must not synchronously bump doc_gen");
+    assert!(
+        guest.wb.sheet(0).charts[0].hidden_categories.is_empty(),
+        "local chart must remain unmutated until Host confirms"
+    );
+    assert!(
+        guest.status.contains("正在同步"),
+        "collab apply must display syncing status instead of premature local success, got: {}",
+        guest.status
+    );
+    assert!(
+        !guest.status.contains("已应用"),
+        "collab apply must NOT claim local applied before Host confirmation: {}",
+        guest.status
+    );
+    {
+        let pop = guest.chart_studio.active_popover.as_ref().expect("popover stays open");
+        let crate::chart_ui::ChartPopoverBody::Filter(draft) = &pop.body else {
+            panic!("expected Filter body");
+        };
+        assert!(draft.hidden_categories.contains(&1), "pending draft must not be reset prematurely");
+    }
+
+    // Wait for Host confirmation; chart and open popover draft converge.
+    poll_until(&mut [&mut host, &mut guest], "apply confirms across room", |p| {
+        p.iter().all(|a| {
+            let c = &a.wb.sheet(0).charts[0];
+            c.hidden_categories == vec![1]
+                && c.cat_name_mode == sheetcore::charts::ChartNameSource::None
+        })
+    });
+
+    // 2. Switch popover tab to Names and call clear_chart_filter_at(0) in collab mode.
+    {
+        let pop = guest.chart_studio.active_popover.as_mut().expect("popover open");
+        let crate::chart_ui::ChartPopoverBody::Filter(draft) = &mut pop.body else {
+            panic!("expected Filter body");
+        };
+        draft.tab = 1; // Names tab
+    }
+    let gen_before_clear = guest.doc_gen;
+    assert!(guest.clear_chart_filter_at(0));
+
+    // IMMEDIATELY after async clear submit (before Host confirms):
+    assert_eq!(guest.doc_gen, gen_before_clear);
+    assert_eq!(
+        guest.wb.sheet(0).charts[0].hidden_categories,
+        vec![1],
+        "chart must stay filtered until Host confirms clear"
+    );
+    assert!(
+        guest.status.contains("正在同步清除"),
+        "collab clear must show syncing status instead of premature local cleared: {}",
+        guest.status
+    );
+    assert!(
+        !guest.status.contains("已清除图表筛选"),
+        "collab clear must NOT display false local cleared status: {}",
+        guest.status
+    );
+
+    // Wait for Host confirmation; reconcile_canvas_ui_after_remote_mutation rebuilds draft and preserves tab.
+    poll_until(&mut [&mut host, &mut guest], "clear confirms and updates open popover draft", |p| {
+        p.iter().all(|a| !a.wb.sheet(0).charts[0].has_any_filter())
+    });
+    {
+        let pop = guest.chart_studio.active_popover.as_ref().expect("popover still open");
+        let crate::chart_ui::ChartPopoverBody::Filter(draft) = &pop.body else {
+            panic!("expected Filter body");
+        };
+        assert!(
+            draft.hidden_categories.is_empty()
+                && draft.cat_name_mode == sheetcore::charts::ChartNameSource::Auto,
+            "open popover draft must rebuild from confirmed cleared chart"
+        );
+        assert_eq!(
+            draft.tab,
+            1,
+            "reconcile must preserve the active filter popover tab"
+        );
+    }
+
+    guest.leave_session();
+    host.leave_session();
+}

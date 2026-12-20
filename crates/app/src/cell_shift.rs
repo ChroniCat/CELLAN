@@ -2485,6 +2485,11 @@ impl SheetApp {
                 "协作主持人或房间成员版本较旧，请所有成员升级客户端后再编辑形状、图表或图片".into(),
             );
         }
+        if patch.needs_chart_filter_sync() && !net.supports_chart_filter_sync() {
+            return Err(
+                "协作主持人或房间成员版本较旧，请所有成员升级客户端后再使用图表筛选".into(),
+            );
+        }
         if patch.needs_peer_eq_gen6() && !net.supports_peer_eq_meta() {
             return Err(format!(
                 "协作主持人或房间成员版本较旧，请所有成员升级客户端后再执行{}",

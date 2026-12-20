@@ -48,7 +48,7 @@ pub const MAX_CANVAS_TX_PICTURE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_PICTURE_B64_BYTES: usize = MAX_CANVAS_PICTURE_BYTES.div_ceil(3) * 4 + 16;
 const MAX_TX_PICTURE_B64_BYTES: usize = MAX_CANVAS_TX_PICTURE_BYTES.div_ceil(3) * 4 + 1024;
 const MAX_CHART_SERIES: usize = 1_024;
-const MAX_CHART_POINTS_PER_SERIES: usize = 100_000;
+pub(crate) const MAX_CHART_POINTS_PER_SERIES: usize = 100_000;
 const MAX_CHART_REF_LINES: usize = 256;
 const MAX_CHART_TRENDLINES: usize = 64;
 const MAX_CHART_RAW_XML_ITEMS: usize = 4_096;
@@ -920,6 +920,14 @@ impl PortableChart {
         }
     }
 
+    /// True when this chart carries non-default chart-filter state (`hidden_categories`,
+    /// `series_name_mode`, or `cat_name_mode`) requiring `supports_chart_filter_sync()`.
+    pub fn uses_chart_filter(&self) -> bool {
+        !self.hidden_categories.is_empty()
+            || !self.series_name_mode.is_auto()
+            || !self.cat_name_mode.is_auto()
+    }
+
     pub fn valid(&self) -> bool {
         valid_rect(&self.anchor)
             && self.title.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
@@ -1028,6 +1036,11 @@ pub struct CanvasChartDiff {
 }
 
 impl CanvasChartDiff {
+    pub fn uses_chart_filter(&self) -> bool {
+        self.before.iter().any(PortableChart::uses_chart_filter)
+            || self.after.iter().any(PortableChart::uses_chart_filter)
+    }
+
     pub fn from_slices(
         before_charts: &[Chart],
         after_charts: &[Chart],
@@ -2332,6 +2345,12 @@ impl CanvasObjectsPatch {
 
     pub fn embed_cell_op(&self, forward: bool, site: u32, ts: u64) -> Option<Op> {
         self.cell_embed.as_ref().map(|e| e.to_op(forward, site, ts))
+    }
+
+    pub fn uses_chart_filter(&self) -> bool {
+        self.canvas_sheets
+            .iter()
+            .any(|s| s.charts.as_ref().is_some_and(CanvasChartDiff::uses_chart_filter))
     }
 
     pub fn affects_charts(&self, sheet: usize) -> bool {

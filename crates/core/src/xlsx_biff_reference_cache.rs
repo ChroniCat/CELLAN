@@ -230,6 +230,15 @@ fn fully_covered(book: &ExternalBook, filter: &BookFilter) -> bool {
     }) && (!filter.any_ref || !resolved.by_slot.is_empty())
 }
 
+/// Check CRN coverage for a BIFF8 workbook whose `wb.links` was already populated by `xls_read`
+/// from `SUPBOOK`/`XCT`/`CRN` records, without mutating `wb.links`.
+pub(super) fn covered_biff_reference_inputs(wb: &mut Workbook, stream: &[u8]) -> Vec<ExternalBook> {
+    let saved = std::mem::take(&mut wb.links);
+    let out = covered_reference_inputs(wb, stream);
+    wb.links = saved;
+    out
+}
+
 /// Supply formula inputs only when each static external cell has an explicit CRN
 /// value, including cells explicitly saved as blank. Nothing is attached to the caller.
 pub(super) fn covered_reference_inputs(wb: &mut Workbook, stream: &[u8]) -> Vec<ExternalBook> {

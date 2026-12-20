@@ -5222,6 +5222,7 @@ pub struct Net {
     table_image_sync_cap: Arc<AtomicBool>,
     pivot_sync_cap: Arc<AtomicBool>,
     inserted_borders_cap: Arc<AtomicBool>,
+    chart_filter_sync_cap: Arc<AtomicBool>,
     validation_sync_cap: Arc<AtomicBool>,
     table_filter_cap: Arc<AtomicBool>,
     media_channel_cap: Arc<AtomicBool>,
@@ -10523,6 +10524,15 @@ impl Net {
             self.inserted_borders_cap.load(Ordering::Acquire)
         }
     }
+    pub(crate) fn supports_chart_filter_sync(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_some_and(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_chart_filter_sync())
+            })
+        } else {
+            self.chart_filter_sync_cap.load(Ordering::Acquire)
+        }
+    }
     pub(crate) fn supports_dynamic_array_tx(&self) -> bool {
         if self.hosting {
             self.shift_host.as_ref().is_some_and(|host| {
@@ -14414,6 +14424,7 @@ fn host_initialized(
                                 min_protocol_gen,
                                 style_wire_version,
                                 axis_structural_version,
+                                chart_filter_version,
                                 base_hash: client_hash,
                                 cell_shifts,
                                 room_tx,
@@ -14467,6 +14478,7 @@ fn host_initialized(
                                     protocol_gen,
                                     style_wire_version,
                                     axis_structural_version,
+                                    chart_filter_version,
                                     reorder_tx,
                                     cell_shifts,
                                     sort_permutation,
@@ -14667,6 +14679,7 @@ fn host_initialized(
                                         min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                                         style_wire_version: caps.style_wire_version,
                                         axis_structural_version: caps.axis_structural_version,
+                                        chart_filter_version: caps.chart_filter_version,
                                         delta_sync: is_delta,
                                         clock: host_clock,
                                         batch_ops: true,
@@ -15315,6 +15328,7 @@ fn host_initialized(
                                     min_protocol_gen: eff_min,
                                     style_wire_version: caps.style_wire_version,
                                     axis_structural_version: caps.axis_structural_version,
+                                    chart_filter_version: caps.chart_filter_version,
                                     base_hash: String::new(),
                                     cell_shifts: caps.cell_shifts,
                                     room_tx: caps.room_tx,
@@ -16967,6 +16981,7 @@ fn host_initialized(
         table_image_sync_cap: Arc::new(AtomicBool::new(true)),
         pivot_sync_cap: Arc::new(AtomicBool::new(true)),
         inserted_borders_cap: Arc::new(AtomicBool::new(true)),
+        chart_filter_sync_cap: Arc::new(AtomicBool::new(true)),
         validation_sync_cap: Arc::new(AtomicBool::new(true)),
         table_filter_cap: Arc::new(AtomicBool::new(true)),
         media_channel_cap: Arc::new(AtomicBool::new(true)),
@@ -17593,6 +17608,8 @@ fn join_session(
     let validation_sync_cap = Arc::new(AtomicBool::new(false));
     let inserted_borders_cap = Arc::new(AtomicBool::new(false));
     let inserted_borders_cap_reader = inserted_borders_cap.clone();
+    let chart_filter_sync_cap = Arc::new(AtomicBool::new(false));
+    let chart_filter_sync_cap_reader = chart_filter_sync_cap.clone();
     let validation_sync_cap_reader = validation_sync_cap.clone();
     let table_filter_cap = Arc::new(AtomicBool::new(false));
     let table_filter_cap_reader = table_filter_cap.clone();
@@ -18339,6 +18356,7 @@ fn join_session(
                                 min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                                 style_wire_version: sheetcore::sync::STYLE_WIRE_VERSION,
                                 axis_structural_version: sheetcore::sync::AXIS_STRUCTURAL_VERSION,
+                                chart_filter_version: sheetcore::sync::CHART_FILTER_WIRE_VERSION,
                                 cell_shifts: true,
                                 room_tx: true,
                                 full_tx_overlay: true,
@@ -18389,6 +18407,7 @@ fn join_session(
                             min_protocol_gen,
                             style_wire_version,
                             axis_structural_version,
+                            chart_filter_version,
                             delta_sync,
                             clock,
                             batch_ops,
@@ -18438,6 +18457,7 @@ fn join_session(
                                 protocol_gen,
                                 style_wire_version,
                                 axis_structural_version,
+                                chart_filter_version,
                                 reorder_tx,
                                 cell_shifts,
                                 sort_permutation,
@@ -18555,6 +18575,7 @@ fn join_session(
                             table_image_sync_cap_reader.store(caps.table_image_sync, Ordering::Release);
                             pivot_sync_cap_reader.store(caps.pivot_sync, Ordering::Release);
                             inserted_borders_cap_reader.store(caps.supports_inserted_borders(), Ordering::Release);
+                            chart_filter_sync_cap_reader.store(caps.supports_chart_filter_sync(), Ordering::Release);
                             validation_sync_cap_reader.store(caps.validation_sync, Ordering::Release);
                             table_filter_cap_reader.store(caps.supports_table_filter_bundle(), Ordering::Release);
                             media_channel_cap_reader.store(caps.supports_media_channel(), Ordering::Release);
@@ -18843,6 +18864,7 @@ fn join_session(
                         }
                         Msg::RoomTxCommitted { site, id, phase, first_ts, seq, patch } => {
                             if patch.needs_inserted_border_sync() && !inserted_borders_cap_reader.load(Ordering::Acquire) { break; }
+                            if patch.needs_chart_filter_sync() && !chart_filter_sync_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
                             if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (patch.needs_validation_sync() && !validation_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
                             if seq > room_tx_seq {
@@ -18865,6 +18887,7 @@ fn join_session(
                         }
                         Msg::RoomTxReceipt { site: author, id, phase, first_ts, seq, patch } => {
                             if patch.needs_inserted_border_sync() && !inserted_borders_cap_reader.load(Ordering::Acquire) { break; }
+                            if patch.needs_chart_filter_sync() && !chart_filter_sync_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
                             if !in_initial_snapshot || author != site { break; }
                             let pending = lock_unpoison(&room_tx_pending_reader);
@@ -19573,7 +19596,7 @@ fn join_session(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, inserted_borders_cap, table_filter_cap, media_channel_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, inserted_borders_cap, chart_filter_sync_cap, table_filter_cap, media_channel_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         handle_id: NEXT_NET_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
         write_deny_count,
@@ -20168,6 +20191,7 @@ mod integrity_tests {
             min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             style_wire_version: 0,
             axis_structural_version: 0,
+            chart_filter_version: 0,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: false,
@@ -21458,6 +21482,7 @@ mod integrity_tests {
             min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             style_wire_version: 0,
             axis_structural_version: 0,
+            chart_filter_version: 0,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: false,
@@ -23597,6 +23622,7 @@ mod integrity_tests {
                     min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                     style_wire_version: 0,
                     axis_structural_version: 0,
+                    chart_filter_version: 0,
                     delta_sync: false,
                     clock: 1,
                     batch_ops: true,
@@ -23799,6 +23825,7 @@ mod integrity_tests {
                     min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                     style_wire_version: 0,
                     axis_structural_version: 0,
+                    chart_filter_version: 0,
                     delta_sync: false,
                     batch_ops: true,
                     cell_shifts: true,
@@ -25221,6 +25248,7 @@ mod integrity_tests {
                 min_protocol_gen,
                 style_wire_version: 0,
                 axis_structural_version: 0,
+                chart_filter_version: 0,
                 base_hash: String::new(),
                 cell_shifts: true,
                 room_tx: true,
@@ -26550,6 +26578,7 @@ mod integrity_tests {
                 min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                 style_wire_version: 0,
                 axis_structural_version: 0,
+                chart_filter_version: 0,
                 delta_sync: false,
                 clock: 1,
                 batch_ops: true,
@@ -27336,6 +27365,7 @@ mod perf_regression_tests {
             min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             style_wire_version: 0,
             axis_structural_version: 0,
+            chart_filter_version: 0,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: true,

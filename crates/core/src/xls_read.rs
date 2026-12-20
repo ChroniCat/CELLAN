@@ -50,6 +50,8 @@ const FILESHARING: u16 = 0x005B;
 const UNCALCED: u16 = 0x005E;
 const RECALCID: u16 = 0x01C1;
 const SUPBOOK: u16 = 0x01AE;
+const XCT_REC: u16 = 0x0059;
+const CRN_REC: u16 = 0x005A;
 const EXTERNSHEET: u16 = 0x0017;
 const EXTERNNAME: u16 = 0x0023;
 const NAME_REC: u16 = 0x0018;
@@ -403,8 +405,131 @@ pub(crate) fn biff_unmodeled_feature(id: u16, body: &[u8]) -> Option<&'static st
         crate::xls_layout::HEADERFOOTER if crate::xls_layout::has_unmodeled_header_footer(body) => {
             Some("首页或奇偶页不同页眉页脚")
         }
+        crate::xls_layout::SHEETPROTECTION => matches!(
+            crate::xls_layout::parse_sheet_protection(body),
+            crate::xls_layout::BiffSheetProtection::Unmodeled
+        )
+        .then_some("增强工作表保护"),
+        crate::xls_layout::RANGEPROTECTION => matches!(
+            crate::xls_layout::parse_range_protection(body),
+            crate::xls_layout::BiffRangeProtection::Unmodeled(_)
+        )
+        .then_some("工作表受保护区域"),
         0x0018 if !crate::xls_formula::is_passive_future_function_name(body) => Some("定义名称"),
         _ => None,
+    }
+}
+
+/// Decode a BIFF8 `CRN (0x005A)` cached external row record (MS-XLS §2.4.65 / §2.5.198 `SerAr`)
+/// into `ExternalCache` for `(sheet_slot, row, col)`.
+fn decode_biff_crn_into_cache(
+    payload: &[u8],
+    sheet_slot: usize,
+    cache: &mut crate::xlinks::ExternalCache,
+    u16_scratch: &mut Vec<u16>,
+) {
+    if payload.len() < 4 {
+        return;
+    }
+    let col_last = payload[0];
+    let col_first = payload[1];
+    let row = u32::from(u16le(payload, 2).unwrap());
+    if col_first > col_last {
+        return;
+    }
+    let mut off = 4usize;
+    for col in col_first..=col_last {
+        let Some(&tag) = payload.get(off) else {
+            break;
+        };
+        off += 1;
+        let val = match tag {
+            0 => {
+                if off + 8 > payload.len() {
+                    break;
+                }
+                off += 8;
+                Value::Empty
+            }
+            1 => {
+                let Some(slice) = payload.get(off..off + 8) else {
+                    break;
+                };
+                off += 8;
+                let n = f64::from_le_bytes(slice.try_into().unwrap());
+                if !n.is_finite() {
+                    break;
+                }
+                Value::Number(n)
+            }
+            2 => {
+                let (Some(cch), Some(&flags)) = (u16le(payload, off), payload.get(off + 2)) else {
+                    break;
+                };
+                off += 3;
+                let c_run = if (flags & 0x08) != 0 {
+                    let Some(n) = u16le(payload, off) else {
+                        break;
+                    };
+                    off += 2;
+                    usize::from(n)
+                } else {
+                    0
+                };
+                let cb_ext = if (flags & 0x04) != 0 {
+                    let Some(n) = u32le(payload, off) else {
+                        break;
+                    };
+                    off += 4;
+                    n as usize
+                } else {
+                    0
+                };
+                let wide = (flags & 0x01) != 0;
+                let Some(byte_len) = usize::from(cch).checked_mul(if wide { 2 } else { 1 }) else {
+                    break;
+                };
+                let Some(raw) = payload.get(off..off.saturating_add(byte_len)) else {
+                    break;
+                };
+                off += byte_len;
+                let text = if wide {
+                    decode_utf16le(raw, u16_scratch)
+                } else {
+                    decode_latin1(raw)
+                };
+                let Some(tail) = c_run.checked_mul(4).and_then(|v| v.checked_add(cb_ext)) else {
+                    break;
+                };
+                if off.saturating_add(tail) > payload.len() {
+                    break;
+                }
+                off += tail;
+                Value::Text(text.into())
+            }
+            4 => {
+                let Some(slice) = payload.get(off..off + 8) else {
+                    break;
+                };
+                off += 8;
+                if slice[0] > 1 {
+                    break;
+                }
+                Value::Bool(slice[0] != 0)
+            }
+            0x10 => {
+                let Some(slice) = payload.get(off..off + 8) else {
+                    break;
+                };
+                off += 8;
+                let Some(ek) = err_kind_from_biff(slice[0]) else {
+                    break;
+                };
+                Value::Error(ek)
+            }
+            _ => break,
+        };
+        cache.insert((sheet_slot, row, u32::from(col)), val);
     }
 }
 
@@ -1278,6 +1403,9 @@ fn parse_biff_worksheet_slot(
     let mut expected_drawing_follow: Option<u16> = None;
     let mut col_widths: Vec<(u32, f32)> = Vec::new();
     let mut row_heights: Vec<(u32, f32)> = Vec::new();
+    let mut default_row_px: Option<f32> = None;
+    let mut auto_row_heights: Vec<u32> = Vec::new();
+    let mut saw_sheet_protection = false;
     let mut hidden_cols: Vec<(u32, u32)> = Vec::new();
     let mut hidden_rows: Vec<u32> = Vec::new();
     let mut pending_string: Option<(u32, u32)> = None;
@@ -1395,6 +1523,16 @@ fn parse_biff_worksheet_slot(
             } else if typ == 0x001C {
                 if stream_depth != 1 || !is_modeled_note_record(body) {
                     missing.insert("批注");
+                }
+            } else if typ == crate::xls_layout::RANGEPROTECTION {
+                // Defer depth-1 RANGEPROTECTION validation until `assemble_continued` in the main dispatch.
+                if stream_depth != 1
+                    && !matches!(
+                        crate::xls_layout::parse_range_protection(body),
+                        crate::xls_layout::BiffRangeProtection::IgnoredOtherFeature
+                    )
+                {
+                    missing.insert("工作表受保护区域");
                 }
             } else if let Some(item) = biff_unmodeled_feature(typ, body) {
                 missing.insert(item);
@@ -1863,17 +2001,22 @@ fn parse_biff_worksheet_slot(
                     }
                 }
             }
+            crate::xls_layout::DEFAULTROWHEIGHT if body.len() >= 4 => {
+                default_row_px = crate::xls_layout::decode_default_row_height_px(body);
+            }
             ROW_REC if body.len() >= 8 => {
                 let r = u16le(body, 0).unwrap() as u32;
                 let grbit = u16le(body, 12).unwrap_or(0);
                 if grbit & 0x0020 != 0 {
                     hidden_rows.push(r);
                 }
-                let twips = u16le(body, 6).unwrap();
-                if twips != 0 && twips != 0x00FF {
-                    let px = crate::layout::pt_to_px(twips as f32 / 20.0);
-                    if (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
-                        row_heights.push((r, px));
+                let raw_miy_rw = u16le(body, 6).unwrap();
+                if let Some((px, is_auto)) =
+                    crate::xls_layout::decode_biff_row_height(raw_miy_rw, grbit, default_row_px)
+                {
+                    row_heights.push((r, px));
+                    if is_auto {
+                        auto_row_heights.push(r);
                     }
                 }
                 if body.len() >= 16 && grbit & 0x0080 != 0 {
@@ -1933,13 +2076,50 @@ fn parse_biff_worksheet_slot(
                     PASSWORD => prot.legacy = (n != 0).then_some(n),
                     OBJPROTECT => {
                         prot.objects = n != 0;
-                        prot.perms.edit_objects = n == 0;
+                        if !saw_sheet_protection {
+                            prot.perms.edit_objects = n == 0;
+                        }
                     }
                     _ => {
                         prot.scenarios = n != 0;
-                        prot.perms.edit_scenarios = n == 0;
+                        if !saw_sheet_protection {
+                            prot.perms.edit_scenarios = n == 0;
+                        }
                     }
                 }
+            }
+            crate::xls_layout::SHEETPROTECTION => {
+                if let crate::xls_layout::BiffSheetProtection::Modeled(perms) =
+                    crate::xls_layout::parse_sheet_protection(body)
+                {
+                    saw_sheet_protection = true;
+                    let prot = sh.protection.get_or_insert_with(|| {
+                        crate::protection::SheetProtection {
+                            sheet: false,
+                            objects: false,
+                            scenarios: false,
+                            ..Default::default()
+                        }
+                    });
+                    prot.perms = perms;
+                }
+            }
+            crate::xls_layout::RANGEPROTECTION => {
+                let (payload, after) = assemble_continued(stream, bs, len);
+                match crate::xls_layout::parse_range_protection(&payload) {
+                    crate::xls_layout::BiffRangeProtection::IgnoredOtherFeature => {}
+                    crate::xls_layout::BiffRangeProtection::Modeled(range) => {
+                        sh.protected_ranges.push(range);
+                    }
+                    crate::xls_layout::BiffRangeProtection::Unmodeled(maybe_range) => {
+                        if let Some(range) = maybe_range {
+                            sh.protected_ranges.push(range);
+                        }
+                        missing.insert("工作表受保护区域");
+                    }
+                }
+                p = after;
+                continue;
             }
             0x005D | 0x01B6 | CONTINUE | 0x001C => {
                 note_state.feed(typ, body);
@@ -2080,8 +2260,18 @@ fn parse_biff_worksheet_slot(
     if !col_widths.is_empty() {
         sh.cols.set_many(col_widths.into_iter());
     }
+    if let Some(def_px) = default_row_px
+        && (def_px - crate::layout::DEFAULT_ROW_H).abs() > 0.5
+    {
+        sh.rows.set_default(def_px);
+    }
     if !row_heights.is_empty() {
         sh.rows.set_many(row_heights.into_iter());
+    }
+    if !auto_row_heights.is_empty() {
+        sh.auto_row_heights = crate::layout::HiddenIndices::from_intervals(
+            auto_row_heights.into_iter().map(|r| (r, r)),
+        );
     }
     if !hidden_cols.is_empty() {
         sh.hidden_cols = crate::layout::HiddenIndices::from_intervals(hidden_cols.into_iter());
@@ -2106,7 +2296,7 @@ fn parse_biff_worksheet_slot(
         missing.insert("筛选条件");
     }
     let (decoded_cf, cf_all_modeled) =
-        crate::xls_cf::decode_sheet_cf(&stream[start..limit], palette, formula_ctx);
+        crate::xls_cf::decode_sheet_cf(&stream[start..limit], palette, theme_palette, formula_ctx);
     if !decoded_cf.blocks.is_empty() || decoded_cf.unknown_ext || decoded_cf.dxf_unsupported {
         sh.cf = decoded_cf;
     }
@@ -2381,6 +2571,9 @@ fn read_biff8_masked(
 
     let mut u16_scratch: Vec<u16> = Vec::with_capacity(256);
     let mut raw_names: Vec<(usize, Cow<'_, [u8]>)> = Vec::new();
+    let mut ext_links: Vec<crate::xlinks::ExternalBook> = Vec::new();
+    let mut cur_ext_link: Option<usize> = None;
+    let mut cur_xct: Option<(usize, usize, usize)> = None;
 
     // ---- Pass 1: Workbook Globals (0 .. first EOF) ----
     let mut i = 0usize;
@@ -2495,12 +2688,53 @@ fn read_biff8_masked(
                 }
             }
             SUPBOOK => {
+                cur_ext_link = None;
+                cur_xct = None;
                 let sb = parse_supbook(body);
-                if matches!(sb, DecodedSupBook::External { .. }) {
-                    // External book refs stay represented in formula text; preflight also marks external links.
+                if let DecodedSupBook::External { file, sheets } = &sb
+                    && !file.is_empty()
+                    && file != " "
+                {
+                    let idx = ext_links.len();
+                    ext_links.push(crate::xlinks::ExternalBook {
+                        index: idx + 1,
+                        part: String::new(),
+                        target: file.clone(),
+                        abs: None,
+                        sheets: sheets.clone(),
+                        defined_names: Vec::new(),
+                        cache: crate::xlinks::ExternalCache::new(),
+                        refreshed: false,
+                    });
+                    cur_ext_link = Some(idx);
                 }
                 formula_ctx.supbooks.push(sb);
                 formula_ctx.extern_names.push(Vec::new());
+            }
+            XCT_REC if body.len() >= 4 => {
+                let ccrn = u16le(body, 0).unwrap() as i16;
+                let itab = usize::from(u16le(body, 2).unwrap());
+                cur_xct = if ccrn > 0 {
+                    cur_ext_link.and_then(|bi| {
+                        (itab < ext_links[bi].sheets.len()).then_some((bi, itab, ccrn as usize))
+                    })
+                } else {
+                    None
+                };
+            }
+            CRN_REC => {
+                let (payload, after) = assemble_continued(stream, body_start, len);
+                if let Some((bi, sheet_slot, rem)) = cur_xct {
+                    decode_biff_crn_into_cache(
+                        &payload,
+                        sheet_slot,
+                        &mut ext_links[bi].cache,
+                        &mut u16_scratch,
+                    );
+                    cur_xct = (rem > 1).then_some((bi, sheet_slot, rem - 1));
+                }
+                i = after;
+                continue;
             }
             EXTERNNAME => {
                 if let Some(list) = formula_ctx.extern_names.last_mut() {
@@ -2550,7 +2784,8 @@ fn read_biff8_masked(
                     if let Some(pal) =
                         crate::xls_layout::parse_biff_theme_palette(stream, body_start, len)
                     {
-                        theme_palette = pal;
+                        theme_palette = pal.clone();
+                        style_builder.set_theme_palette(pal);
                     }
                 }
                 style_builder.feed_record(typ, body);
@@ -2583,6 +2818,7 @@ fn read_biff8_masked(
         || wb_protection.has_password())
     .then_some(wb_protection);
     wb.file_sharing = file_sharing;
+    wb.links = ext_links;
 
     let (xf_ids, resolved_fonts) = style_builder.finish_interned(&mut wb.styles);
     let mut sst_formats = HashMap::with_capacity(sst.formats.len());
@@ -3434,5 +3670,227 @@ mod tests {
             elapsed < std::time::Duration::from_millis(500),
             "O(N+M) interval sweep on 65,535 alternating rows took {elapsed:?} (expected < 500ms)"
         );
+    }
+
+    #[test]
+    fn biff8_protection_unmodeled_diagnostics_and_isffec2_ignored() {
+        use super::{biff_unmodeled_feature, try_load_biff8};
+        use crate::xls_layout::{RANGEPROTECTION, SHEETPROTECTION};
+
+        // 1. Modeled SHEETPROTECTION (0x0867, isf=2, valid perms) -> None
+        let modeled_sp = crate::xls_layout::encode_sheet_protection(&crate::protection::ProtPerms::default());
+        assert_eq!(biff_unmodeled_feature(SHEETPROTECTION, &modeled_sp), None);
+
+        // 2. ISFFEC2 ignored-errors FeatHdr (0x0867, isf=3) -> None (not misparsed as protection)
+        let mut isffec2 = vec![0u8; 23];
+        isffec2[0..2].copy_from_slice(&SHEETPROTECTION.to_le_bytes());
+        isffec2[12..14].copy_from_slice(&0x0003u16.to_le_bytes());
+        assert_eq!(biff_unmodeled_feature(SHEETPROTECTION, &isffec2), None);
+
+        // 3. Unmodeled SHEETPROTECTION with unknown high bit (0x0001_0000) -> diagnostic
+        let mut unmodeled_sp = modeled_sp.clone();
+        unmodeled_sp[19..23].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        assert_eq!(
+            biff_unmodeled_feature(SHEETPROTECTION, &unmodeled_sp),
+            Some("增强工作表保护")
+        );
+
+        // 4. Modeled RANGEPROTECTION (0x0868, isf=2, fSD=0) -> None
+        let pr = crate::protection::ProtectedRange {
+            title: "Editable".into(),
+            security_descriptor: String::new(),
+            sqref: vec![(0, 0, 2, 2)],
+            algorithm: String::new(),
+            hash: String::new(),
+            salt: String::new(),
+            spin: 0,
+            legacy: Some(0x1111),
+        };
+        let modeled_rp = crate::xls_layout::encode_range_protection(&pr).expect("encode range");
+        assert_eq!(biff_unmodeled_feature(RANGEPROTECTION, &modeled_rp), None);
+
+        // 5. Unmodeled RANGEPROTECTION with binary Windows security descriptor (fSD=1) -> diagnostic
+        let mut unmodeled_rp = modeled_rp.clone();
+        // Header(12) + isf(2) + reserved(5) + cref(2) + cbFeatData(4) + reserved(2) + 1*Ref8U(8) = 35;
+        // FeatProtection: isf(2) + fSD(4) at offset 35+2..35+6
+        unmodeled_rp[37..41].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            biff_unmodeled_feature(RANGEPROTECTION, &unmodeled_rp),
+            Some("工作表受保护区域")
+        );
+
+        // 6. Verify try_load_biff8 surfaces the unmodeled warning in LoadDiag while keeping modeled data.
+        let rec = |typ: u16, body: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(4 + body.len());
+            v.extend_from_slice(&typ.to_le_bytes());
+            v.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let mut bof_g = [0u8; 16];
+        bof_g[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_g[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+        let mut bof_s = [0u8; 16];
+        bof_s[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_s[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+        let mut stream = Vec::new();
+        stream.extend(rec(0x0809, &bof_g));
+        let bs_patch = stream.len() + 4;
+        let mut bs = Vec::new();
+        bs.extend_from_slice(&0u32.to_le_bytes());
+        bs.extend_from_slice(&0u16.to_le_bytes());
+        bs.push(2);
+        bs.push(0);
+        bs.extend_from_slice(b"S1");
+        stream.extend(rec(0x0085, &bs));
+        stream.extend(rec(0x000A, &[]));
+        let off = stream.len() as u32;
+        stream[bs_patch..bs_patch + 4].copy_from_slice(&off.to_le_bytes());
+        stream.extend(rec(0x0809, &bof_s));
+        stream.extend(rec(0x0012, &1u16.to_le_bytes())); // PROTECT = 1
+        stream.extend(rec(SHEETPROTECTION, &isffec2)); // must be ignored
+        stream.extend(rec(RANGEPROTECTION, &modeled_rp));
+        stream.extend(rec(RANGEPROTECTION, &unmodeled_rp));
+        stream.extend(rec(0x000A, &[]));
+
+        let loaded = try_load_biff8(std::path::Path::new("prot_diag.xls"), &stream, false, None)
+            .expect("try_load_biff8")
+            .expect("valid BIFF8");
+        assert!(
+            !loaded.workbook.sheets[0].protected_ranges.is_empty(),
+            "modeled range protection must be preserved"
+        );
+        assert!(
+            loaded.missing_features.iter().any(|p| p.contains("工作表受保护区域")),
+            "expected unmodeled range protection diagnostic, got {:?}",
+            loaded.missing_features
+        );
+    }
+
+    #[test]
+    fn biff8_supbook_xct_crn_populates_external_links_and_survives_recalc() {
+        use super::{CRN_REC, EXTERNSHEET, FORMULA, SUPBOOK, XCT_REC, try_load_biff8};
+        use crate::model::Value;
+
+        let rec = |typ: u16, body: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(4 + body.len());
+            v.extend_from_slice(&typ.to_le_bytes());
+            v.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let push_xl_str = |out: &mut Vec<u8>, s: &str| {
+            out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            out.push(0); // compressed 8-bit
+            out.extend_from_slice(s.as_bytes());
+        };
+
+        let mut bof_g = [0u8; 16];
+        bof_g[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_g[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+        let mut bof_s = [0u8; 16];
+        bof_s[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_s[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+
+        let mut stream = Vec::new();
+        stream.extend(rec(0x0809, &bof_g));
+
+        // BOUNDSHEET "Local"
+        let bs_patch = stream.len() + 4;
+        let mut bs = Vec::new();
+        bs.extend_from_slice(&0u32.to_le_bytes());
+        bs.extend_from_slice(&0u16.to_le_bytes());
+        bs.push(5);
+        bs.push(0);
+        bs.extend_from_slice(b"Local");
+        stream.extend(rec(0x0085, &bs));
+
+        // SUPBOOK #0: external workbook "rates.xls" with sheets ["Rates", "Meta"]
+        let mut sb = Vec::new();
+        sb.extend_from_slice(&2u16.to_le_bytes()); // ctab = 2
+        push_xl_str(&mut sb, "\x01rates.xls");
+        push_xl_str(&mut sb, "Rates");
+        push_xl_str(&mut sb, "Meta");
+        stream.extend(rec(SUPBOOK, &sb));
+
+        // XCT (0x0059): ccrn = 1, itab = 0 ("Rates")
+        let mut xct = Vec::new();
+        xct.extend_from_slice(&1u16.to_le_bytes());
+        xct.extend_from_slice(&0u16.to_le_bytes());
+        stream.extend(rec(XCT_REC, &xct));
+
+        // CRN (0x005A): row 0, cols 0..=4 -> Number(42.5), String("USD"), Bool(true), Err(#DIV/0!), Empty
+        let mut crn = Vec::new();
+        crn.push(4); // colLast = 4
+        crn.push(0); // colFirst = 0
+        crn.extend_from_slice(&0u16.to_le_bytes()); // rw = 0
+        // col 0: SerNum 42.5
+        crn.push(0x01);
+        crn.extend_from_slice(&42.5f64.to_le_bytes());
+        // col 1: SerStr "USD"
+        crn.push(0x02);
+        push_xl_str(&mut crn, "USD");
+        // col 2: SerBool true
+        crn.push(0x04);
+        crn.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+        // col 3: SerErr #DIV/0! (0x07)
+        crn.push(0x10);
+        crn.extend_from_slice(&[0x07, 0, 0, 0, 0, 0, 0, 0]);
+        // col 4: SerNil (empty)
+        crn.push(0x00);
+        crn.extend_from_slice(&[0u8; 8]);
+        stream.extend(rec(CRN_REC, &crn));
+
+        // EXTERNSHEET: 1 XTI pointing to supbook 0, sheet 0..=0 ("Rates")
+        let mut xti = Vec::new();
+        xti.extend_from_slice(&1u16.to_le_bytes()); // cXTI = 1
+        xti.extend_from_slice(&0u16.to_le_bytes()); // iSupBook = 0
+        xti.extend_from_slice(&0i16.to_le_bytes()); // itabFirst = 0
+        xti.extend_from_slice(&0i16.to_le_bytes()); // itabLast = 0
+        stream.extend(rec(EXTERNSHEET, &xti));
+        stream.extend(rec(0x000A, &[])); // Globals EOF
+
+        // Worksheet substream with formulas referencing '[rates.xls]Rates'!A1 * 2 and '[rates.xls]Rates'!B1
+        let off = stream.len() as u32;
+        stream[bs_patch..bs_patch + 4].copy_from_slice(&off.to_le_bytes());
+        stream.extend(rec(0x0809, &bof_s));
+
+        let make_formula = |row: u16, col: u16, cached_num: f64, rgce: &[u8]| -> Vec<u8> {
+            let mut f = Vec::new();
+            f.extend_from_slice(&row.to_le_bytes());
+            f.extend_from_slice(&col.to_le_bytes());
+            f.extend_from_slice(&0u16.to_le_bytes()); // ixfe
+            f.extend_from_slice(&cached_num.to_le_bytes()); // cached result
+            f.extend_from_slice(&0u16.to_le_bytes()); // grbit
+            f.extend_from_slice(&0u32.to_le_bytes()); // chn
+            f.extend_from_slice(&(rgce.len() as u16).to_le_bytes());
+            f.extend_from_slice(rgce);
+            rec(FORMULA, &f)
+        };
+        // A1: =[rates.xls]Rates!A1 * 2 -> PtgRef3d(0x5A, ixti=0, row=0, col=0) + PtgInt(0x1E, 2) + PtgMul(0x05)
+        let rgce_mul = [0x5Au8, 0, 0, 0, 0, 0, 0, 0x1E, 2, 0, 0x05];
+        stream.extend(make_formula(0, 0, 0.0, &rgce_mul));
+        // A2: =[rates.xls]Rates!B1 -> PtgRef3d(0x5A, ixti=0, row=0, col=1)
+        let rgce_str = [0x5Au8, 0, 0, 0, 0, 1, 0];
+        stream.extend(make_formula(1, 0, 0.0, &rgce_str));
+        stream.extend(rec(0x000A, &[]));
+
+        let loaded = try_load_biff8(std::path::Path::new("ext_cache.xls"), &stream, false, None)
+            .expect("try_load_biff8")
+            .expect("valid BIFF8");
+        let mut wb = loaded.workbook;
+        assert_eq!(wb.links.len(), 1, "SUPBOOK must populate wb.links");
+        assert_eq!(wb.links[0].target, "rates.xls");
+        assert_eq!(wb.links[0].sheets, vec!["Rates", "Meta"]);
+        assert_eq!(wb.links[0].cache.get(&(0, 0, 0)), Some(&Value::Number(42.5)));
+        assert_eq!(wb.links[0].cache.get(&(0, 0, 1)), Some(&Value::Text("USD".into())));
+        assert_eq!(wb.links[0].cache.get(&(0, 0, 2)), Some(&Value::Bool(true)));
+        assert_eq!(wb.links[0].cache.get(&(0, 0, 3)), Some(&Value::Error(crate::formula::ErrKind::Div0)));
+        assert_eq!(wb.links[0].cache.get(&(0, 0, 4)), Some(&Value::Empty));
+
+        // Recalculating offline must use CRN cached values instead of turning formulas into #REF!
+        crate::formula::recalc_all(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(85.0));
+        assert_eq!(wb.sheet(0).value(1, 0), Value::Text("USD".into()));
     }
 }

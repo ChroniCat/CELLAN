@@ -562,7 +562,11 @@ struct ParsedCfEx {
     color_overrides: Vec<(u16, [u8; 3])>,
 }
 
-fn parse_cfex_non_cf12(body: &[u8], palette: &[[u8; 3]; 64]) -> Option<ParsedCfEx> {
+fn parse_cfex_non_cf12(
+    body: &[u8],
+    palette: &[[u8; 3]; 64],
+    theme_palette: &[[u8; 3]],
+) -> Option<ParsedCfEx> {
     // FrtRefHeaderU(12) + fIsCF12(4) + CFExNonCF12 fixed(10) = 26 bytes
     if body.len() < 26 || u16le(body, 0) != Some(CFEX) {
         return None;
@@ -664,8 +668,21 @@ fn parse_cfex_non_cf12(body: &[u8], palette: &[[u8; 3]; 64]) -> Option<ParsedCfE
                             }
                         }
                         0 => {} // automatic
+                        3 => {
+                            let pal = if theme_palette.is_empty() {
+                                &crate::style_theme::DEFAULT_THEME_PALETTE[..]
+                            } else {
+                                theme_palette
+                            };
+                            if let Some(idx_u8) = u32le(prop, 8).and_then(|v| u8::try_from(v).ok())
+                                && let Some(&base) = pal.get(crate::style_theme::scheme_index(idx_u8))
+                            {
+                                color_overrides.push((prop_type, apply_tint(base)));
+                            } else {
+                                modeled = false;
+                            }
+                        }
                         _ => {
-                            // xclrType=3 (theme) 等无法在无 Theme 流时无损还原
                             modeled = false;
                         }
                     }
@@ -706,8 +723,12 @@ pub(crate) fn is_modeled_cf_record(tag: u16, body: &[u8]) -> bool {
     match tag {
         CONDFMT => parse_condfmt(body).is_some(),
         CF => parse_cf(body, &crate::xls_style::DEFAULT_PALETTE).is_some_and(|p| p.modeled),
-        CFEX => parse_cfex_non_cf12(body, &crate::xls_style::DEFAULT_PALETTE)
-            .is_some_and(|p| p.modeled),
+        CFEX => parse_cfex_non_cf12(
+            body,
+            &crate::xls_style::DEFAULT_PALETTE,
+            &crate::style_theme::DEFAULT_THEME_PALETTE,
+        )
+        .is_some_and(|p| p.modeled),
         CONDFMT12 | CF12 => false,
         _ => false,
     }
@@ -795,6 +816,7 @@ impl Collection {
 pub(crate) fn decode_sheet_cf(
     sheet_stream: &[u8],
     palette: &[[u8; 3]; 64],
+    theme_palette: &[[u8; 3]],
     formula_ctx: &DecodeContext,
 ) -> (CfSheet, bool) {
     let mut cf_sheet = CfSheet::default();
@@ -967,7 +989,7 @@ pub(crate) fn decode_sheet_cf(
                     cf_sheet.unknown_ext = true;
                     continue;
                 }
-                let Some(ext) = parse_cfex_non_cf12(body, palette) else {
+                let Some(ext) = parse_cfex_non_cf12(body, palette, theme_palette) else {
                     all_modeled = false;
                     continue;
                 };
@@ -1745,7 +1767,7 @@ mod tests {
                 scope_sheet: scope.map_or(0, |s| (s + 1) as u16),
             });
         }
-        let (decoded, all_modeled) = decode_sheet_cf(&stream, &palette, &ctx);
+        let (decoded, all_modeled) = decode_sheet_cf(&stream, &palette, &[], &ctx);
         assert!(all_modeled, "encoded CF stream must decode with all_modeled=true");
         (decoded, recs)
     }
@@ -1757,7 +1779,7 @@ mod tests {
         assert_eq!(sheets.len(), 4);
 
         // Sheet 0: 对账单 (3 CF rules)
-        let (s0_cf, s0_ok) = decode_sheet_cf(sheets[0].1, &palette, &ctx);
+        let (s0_cf, s0_ok) = decode_sheet_cf(sheets[0].1, &palette, &[], &ctx);
         assert!(s0_ok, "对账单 CF must be 100% modeled");
         assert!(!s0_cf.unknown_ext);
         assert_eq!(s0_cf.blocks.len(), 3);
@@ -1810,7 +1832,7 @@ mod tests {
         }
 
         // Sheet 1: 考勤表 (1 CF rule on D4:H11)
-        let (s1_cf, s1_ok) = decode_sheet_cf(sheets[1].1, &palette, &ctx);
+        let (s1_cf, s1_ok) = decode_sheet_cf(sheets[1].1, &palette, &[], &ctx);
         assert!(s1_ok, "考勤表 CF must be 100% modeled");
         assert_eq!(s1_cf.blocks.len(), 1);
         assert_eq!(s1_cf.blocks[0].ranges, vec![(3, 3, 10, 7)]);
@@ -1837,7 +1859,7 @@ mod tests {
     fn decodes_features_xls_and_flags_cf12_color_scale_unmodeled() {
         let stream = read_workbook_stream("tests/fixtures/qa01/formats/features.xls");
         let (palette, ctx, sheets) = extract_sheets(&stream);
-        let (cf, ok) = decode_sheet_cf(sheets[0].1, &palette, &ctx);
+        let (cf, ok) = decode_sheet_cf(sheets[0].1, &palette, &[], &ctx);
         assert!(!ok, "features.xls contains CF12 ColorScale so all_modeled must be false");
         assert!(cf.unknown_ext, "CF12 must set unknown_ext=true");
         assert_eq!(cf.blocks.len(), 1);
@@ -1856,7 +1878,7 @@ mod tests {
     fn decodes_metadata_xls_empty_dxf_with_stop_if_true() {
         let stream = read_workbook_stream("tests/fixtures/office-compat/metadata.xls");
         let (palette, ctx, sheets) = extract_sheets(&stream);
-        let (cf, ok) = decode_sheet_cf(sheets[0].1, &palette, &ctx);
+        let (cf, ok) = decode_sheet_cf(sheets[0].1, &palette, &[], &ctx);
         assert!(ok, "metadata.xls CF must be modeled");
         assert_eq!(cf.blocks.len(), 1);
         assert_eq!(cf.blocks[0].ranges, vec![(1, 0, 2, 0)]);
@@ -2308,7 +2330,7 @@ mod tests {
 
         let mut ctx = DecodeContext::default();
         ctx.sheets.push("Nested".into());
-        let (decoded, ok) = decode_sheet_cf(&stream, &crate::xls_style::DEFAULT_PALETTE, &ctx);
+        let (decoded, ok) = decode_sheet_cf(&stream, &crate::xls_style::DEFAULT_PALETTE, &[], &ctx);
         assert!(ok);
         assert_eq!(decoded, sh.cf);
     }
@@ -2395,7 +2417,7 @@ mod tests {
             .iter()
             .filter(|(t, _)| *t == CFEX)
             .map(|(_, b)| {
-                let e = parse_cfex_non_cf12(b, &crate::xls_style::DEFAULT_PALETTE).unwrap();
+                let e = parse_cfex_non_cf12(b, &crate::xls_style::DEFAULT_PALETTE, &[]).unwrap();
                 (e.nid, e.icf, e.priority, e.stop)
             })
             .collect();
@@ -2538,7 +2560,7 @@ mod tests {
 
         let mut ctx = DecodeContext::default();
         ctx.sheets = sheet_names;
-        let (decoded, ok) = decode_sheet_cf(&stream, &palette, &ctx);
+        let (decoded, ok) = decode_sheet_cf(&stream, &palette, &[], &ctx);
         assert!(ok, "emitted subset must be 100% spec-valid and modeled");
         assert_eq!(decoded.blocks.len(), 2);
         assert_eq!(decoded.blocks[0].ranges, vec![(0, 0, 5, 0)]);
@@ -2549,5 +2571,128 @@ mod tests {
         assert_eq!(decoded.blocks[1].rules.len(), 1);
         assert_eq!(decoded.blocks[1].rules[0].priority, 4);
         assert!(!decoded.blocks[1].rules[0].stop);
+    }
+
+    #[test]
+    fn biff8_cfex_resolves_theme_tint_with_custom_theme_palette() {
+        let mut custom_palette = vec![[0u8; 3]; 12];
+        // scheme_index(4)=4 (accent1), scheme_index(5)=5 (accent2), scheme_index(6)=6 (accent3)
+        custom_palette[4] = [0x10, 0x50, 0x90];
+        custom_palette[5] = [0xD0, 0x30, 0x20];
+        custom_palette[6] = [0x20, 0x90, 0x40];
+
+        let palette = crate::xls_style::DEFAULT_PALETTE;
+        let bbox = (0u32, 0u32, 3u32, 0u32);
+
+        // Minimal CONDFMT (0x01B0) for 1 rule on A1:A4 with nid=1
+        let mut condfmt = Vec::new();
+        condfmt.extend_from_slice(&1u16.to_le_bytes()); // ccf = 1
+        condfmt.extend_from_slice(&((1u16 << 1) | 1).to_le_bytes()); // nid = 1, fNeedRecalc = 1
+        push_ref8u(&mut condfmt, bbox);
+        condfmt.extend_from_slice(&1u16.to_le_bytes()); // sqref count = 1
+        push_ref8u(&mut condfmt, bbox);
+
+        // Minimal CF (0x01B1): cellIs > 10 with minimal dxfn (solid pattern + top thin border + font block)
+        let mut sh = Sheet::new("CFTheme");
+        let dxf_base = Dxf {
+            fill: Some([255, 0, 0]),
+            color: Some([0, 0, 0]),
+            border: Some(crate::cf::DxfBorder {
+                sides: [None, None, Some(("thin".into(), [0, 0, 0])), None],
+            }),
+            ..Default::default()
+        };
+        sh.cf.dxfs.push(dxf_base.clone());
+        let mut alloc = |rgb: [u8; 3]| -> u8 {
+            (8..64).find(|&i| palette[i] == rgb).unwrap_or(10) as u8
+        };
+        let (dxfn, _, has_dxf) = encode_dxfn(&dxf_base, &mut alloc).unwrap();
+        assert!(has_dxf);
+
+        // Formula `10`: PtgInt(0x1E) + 10u16
+        let f1 = [0x1Eu8, 10, 0];
+        let mut cf_body = Vec::new();
+        cf_body.push(1); // ct = cellIs
+        cf_body.push(5); // cp = greaterThan
+        cf_body.extend_from_slice(&(f1.len() as u16).to_le_bytes());
+        cf_body.extend_from_slice(&0u16.to_le_bytes());
+        cf_body.extend_from_slice(&dxfn);
+        cf_body.extend_from_slice(&f1);
+
+        // Hand-build CFEx (0x087B) with xclrType=3 (theme+tint) XFProps for fill, font, and top border.
+        let tint_fill: i16 = 13107; // +0.4
+        let tint_font: i16 = -8192; // -0.25
+        let tint_bdr: i16 = 0;
+        let build_cfex_theme = |props: &[(u16, u32, i16)]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&CFEX.to_le_bytes());
+            out.extend_from_slice(&0x0001u16.to_le_bytes());
+            push_ref8u(&mut out, bbox);
+            out.extend_from_slice(&0u32.to_le_bytes()); // fIsCF12 = 0
+            out.extend_from_slice(&1u16.to_le_bytes()); // nid = 1
+            out.extend_from_slice(&0u16.to_le_bytes()); // icf = 0
+            out.push(5); // cp = greaterThan
+            out.push(0); // template = cellIs
+            out.extend_from_slice(&1u16.to_le_bytes()); // priority = 1
+            out.push(0x01); // active, stop=false
+            out.push(1); // bHasDxf = 1
+            let xfprops_len = 8 + props.len() * 20;
+            out.extend_from_slice(&((dxfn.len() + xfprops_len) as u32).to_le_bytes());
+            out.extend_from_slice(&dxfn);
+            out.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00]);
+            out.extend_from_slice(&(props.len() as u16).to_le_bytes());
+            for &(prop_type, theme_idx, tint) in props {
+                out.extend_from_slice(&prop_type.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes()); // cb = 20
+                out.extend_from_slice(&3u16.to_le_bytes()); // xclrType = theme
+                out.extend_from_slice(&tint.to_le_bytes());
+                out.extend_from_slice(&theme_idx.to_le_bytes());
+                out.extend_from_slice(&[0u8; 8]);
+            }
+            out.push(16);
+            out.extend_from_slice(&[0u8; 16]);
+            out
+        };
+
+        let cfex_valid = build_cfex_theme(&[
+            (XFPROP_FILL_BG, 4, tint_fill),
+            (XFPROP_FONT_COLOR, 5, tint_font),
+            (XFPROP_BORD_TOP, 6, tint_bdr),
+        ]);
+        assert!(
+            is_modeled_cf_record(CFEX, &cfex_valid),
+            "CFEx with valid xclrType=3 theme+tint must be modeled"
+        );
+        let cfex_bad_idx = build_cfex_theme(&[(XFPROP_FILL_BG, 99, 0)]);
+        assert!(
+            !is_modeled_cf_record(CFEX, &cfex_bad_idx),
+            "CFEx with out-of-range theme index must report unmodeled"
+        );
+
+        let mut stream = Vec::new();
+        for (tag, body) in [(CONDFMT, &condfmt), (CF, &cf_body), (CFEX, &cfex_valid)] {
+            stream.extend_from_slice(&tag.to_le_bytes());
+            stream.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            stream.extend_from_slice(body);
+        }
+
+        let mut ctx = DecodeContext::default();
+        ctx.sheets = vec!["CFTheme".into()];
+        let (decoded, ok) = decode_sheet_cf(&stream, &palette, &custom_palette, &ctx);
+        assert!(ok, "CFEx theme+tint stream must decode cleanly");
+        let CfKind::CellIs { dxf, .. } = &decoded.blocks[0].rules[0].kind else {
+            panic!("expected CellIs rule");
+        };
+        let got = &decoded.dxfs[*dxf];
+        let want_fill = crate::style_theme::tint_rgb(custom_palette[4], f32::from(tint_fill) / 32767.0);
+        let want_font = crate::style_theme::tint_rgb(custom_palette[5], f32::from(tint_font) / 32767.0);
+        let want_bdr = custom_palette[6];
+        assert_eq!(got.fill, Some(want_fill), "CFEx theme+tint fill");
+        assert_eq!(got.color, Some(want_font), "CFEx theme+tint font");
+        assert_eq!(
+            got.border.as_ref().expect("border").sides[2].as_ref().map(|(_, c)| *c),
+            Some(want_bdr),
+            "CFEx theme top border"
+        );
     }
 }

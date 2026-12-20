@@ -1600,7 +1600,95 @@ impl Chart {
         h.finish()
     }
 
-    /// 插删行列后改写系列引用与 source_range
+    /// Primary category-indexing reference (`cat_ref` of first series that has one, else `val_ref`).
+    /// Returns `(series_idx, is_cat_ref, ref_str)`.
+    pub(crate) fn primary_category_ref(&self) -> Option<(usize, bool, String)> {
+        for (i, s) in self.series.iter().enumerate() {
+            if !s.cat_ref.is_empty() {
+                return Some((i, true, s.cat_ref.clone()));
+            }
+        }
+        for (i, s) in self.series.iter().enumerate() {
+            if !s.val_ref.is_empty() {
+                return Some((i, false, s.val_ref.clone()));
+            }
+        }
+        None
+    }
+
+    /// Remap and prune `hidden_categories` using the pre-rewrite primary category reference,
+    /// the post-rewrite reference now stored on `self`, and a coordinate mapping closure for
+    /// cells on `target_sheet`.
+    pub(crate) fn remap_hidden_categories_with(
+        &mut self,
+        old_cat: Option<&(usize, bool, String)>,
+        target_sheet: &str,
+        own_sheet: &str,
+        mut map_cell: impl FnMut(u32, u32) -> Option<(u32, u32)>,
+    ) -> bool {
+        if self.hidden_categories.is_empty() {
+            return false;
+        }
+        let Some(&(si, is_cat, ref old_ref)) = old_cat else {
+            return false;
+        };
+        let Some(old_areas) = parse_chart_ref_areas(old_ref, own_sheet) else {
+            return false;
+        };
+        if !old_areas
+            .iter()
+            .any(|(sh, _)| sh.eq_ignore_ascii_case(target_sheet))
+        {
+            return false;
+        }
+        let new_ref = self
+            .series
+            .get(si)
+            .map(|s| if is_cat { s.cat_ref.as_str() } else { s.val_ref.as_str() })
+            .unwrap_or("");
+        let new_areas = parse_chart_ref_areas(new_ref, own_sheet);
+        let new_areas = match new_areas {
+            Some(areas) => areas,
+            None => {
+                // Entire referenced range was invalidated (e.g. `#REF!`); prune hidden categories
+                // that belonged to `target_sheet`.
+                if new_ref.contains("#REF!") || new_ref.is_empty() {
+                    Vec::new()
+                } else {
+                    return false;
+                }
+            }
+        };
+
+        let mut next = Vec::with_capacity(self.hidden_categories.len());
+        for &idx in &self.hidden_categories {
+            let Some((sh_name, old_r, old_c)) = area_index_to_cell(&old_areas, idx) else {
+                continue;
+            };
+            let mapped = if sh_name.eq_ignore_ascii_case(target_sheet) {
+                map_cell(old_r, old_c)
+            } else {
+                Some((old_r, old_c))
+            };
+            let Some((new_r, new_c)) = mapped else {
+                continue;
+            };
+            if let Some(new_idx) = cell_to_area_index(&new_areas, sh_name, new_r, new_c) {
+                next.push(new_idx);
+            }
+        }
+        next.sort_unstable();
+        next.dedup();
+        if next != self.hidden_categories {
+            self.hidden_categories = next;
+            self.content_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 插删行列后改写系列引用与 source_range，并同步重映射/裁剪 `hidden_categories`
     pub fn rewrite_refs(&mut self, shift: &crate::refs::Shift) -> bool {
         self.rewrite_mapped_refs(&crate::refs::MappedShift {
             shift,
@@ -1609,17 +1697,35 @@ impl Chart {
     }
 
     pub(crate) fn rewrite_mapped_refs(&mut self, shift: &crate::refs::MappedShift) -> bool {
-        self.rewrite_refs_with(|r| crate::refs::rewrite_mapped(r, shift))
+        let old_cat = (!self.hidden_categories.is_empty()).then(|| self.primary_category_ref()).flatten();
+        let mut changed = self.rewrite_refs_with(|r| crate::refs::rewrite_mapped(r, shift));
+        if old_cat.is_some() {
+            let target = shift.target_sheet.as_str();
+            let own = shift.own_sheet.as_str();
+            changed |= self.remap_hidden_categories_with(old_cat.as_ref(), target, own, |r, c| {
+                map_cell_by_mapped_shift(shift, r, c)
+            });
+        }
+        changed
     }
 
-    /// 按统一坐标变换改写图表所有系列引用（含 `ref_fixes`）与 `source_range`。
+    /// 按统一坐标变换改写图表所有系列引用（含 `ref_fixes`）、`source_range` 与 `hidden_categories`。
     pub fn rewrite_with_transform(
         &mut self,
         transform: &crate::transform::CoordTransform,
         target_sheet: &str,
         own_sheet: &str,
     ) -> bool {
-        self.rewrite_refs_with(|r| transform.rewrite_formula(r, target_sheet, own_sheet))
+        let old_cat = (!self.hidden_categories.is_empty()).then(|| self.primary_category_ref()).flatten();
+        let mut changed =
+            self.rewrite_refs_with(|r| transform.rewrite_formula(r, target_sheet, own_sheet));
+        if old_cat.is_some() {
+            changed |=
+                self.remap_hidden_categories_with(old_cat.as_ref(), target_sheet, own_sheet, |r, c| {
+                    map_cell_by_transform(transform, r, c)
+                });
+        }
+        changed
     }
 
     pub(crate) fn rewrite_refs_with(&mut self, mut rewrite: impl FnMut(&str) -> String) -> bool {
@@ -1655,13 +1761,30 @@ pub fn load_charts(path: &Path, sheet_name: &str) -> Result<Vec<Chart>> {
         return Ok(Vec::new());
     };
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    load_charts_for_part(&mut zip, sheet_path, None)
+    let theme = load_theme_book_from_zip(&mut zip);
+    load_charts_for_part(&mut zip, sheet_path, None, Some(&theme))
+}
+
+fn load_theme_book_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> crate::style_theme::ThemeBook {
+    let theme_part = crate::style_theme::read_zip_text_ci(zip, "xl/_rels/workbook.xml.rels")
+        .and_then(|rels| crate::style_theme::parse_workbook_style_theme_rels(&rels).1);
+    let palette = crate::style_theme::read_theme_xml_from_zip(zip, theme_part.as_deref())
+        .map(|xml| crate::style_theme::parse_palette(&xml))
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| crate::style_theme::DEFAULT_THEME_PALETTE.to_vec());
+    crate::style_theme::ThemeBook {
+        palette,
+        ..Default::default()
+    }
 }
 
 fn load_charts_for_part<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     sheet_path: &str,
     drawing_cache: Option<&crate::xlsx::DrawingXmlCache>,
+    theme: Option<&crate::style_theme::ThemeBook>,
 ) -> Result<Vec<Chart>> {
     let dbg = std::env::var("SC_CHART_DBG").is_ok();
     let rels_path = match sheet_path.rsplit_once('/') {
@@ -1773,7 +1896,7 @@ fn load_charts_for_part<R: std::io::Read + std::io::Seek>(
         let mut ch = if is_ex {
             parse_chartex(&cx)
         } else {
-            parse_chart(&cx)
+            parse_chart_with_theme(&cx, theme)
         }
         .unwrap_or_else(|| Chart {
             kind: ChartKind::Unknown,
@@ -1816,7 +1939,8 @@ pub fn load_charts_all_in(
 ) -> Result<std::collections::HashMap<u32, crate::model::SharedList<Chart>>> {
     let targets = crate::patch::sheet_targets(path)?;
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    load_charts_all_from_zip(&mut zip, &targets, None, sheets, styles, sys)
+    let theme = load_theme_book_from_zip(&mut zip);
+    load_charts_all_from_zip(&mut zip, &targets, None, sheets, styles, Some(&theme), sys)
 }
 
 pub(crate) fn load_charts_all_from_zip<R: std::io::Read + std::io::Seek>(
@@ -1825,15 +1949,22 @@ pub(crate) fn load_charts_all_from_zip<R: std::io::Read + std::io::Seek>(
     drawing_cache: Option<&crate::xlsx::DrawingXmlCache>,
     sheets: &[Sheet],
     styles: Option<&crate::style::StyleTable>,
+    theme: Option<&crate::style_theme::ThemeBook>,
     sys: crate::model::DateSystem,
 ) -> Result<std::collections::HashMap<u32, crate::model::SharedList<Chart>>> {
+    let owned_theme = if theme.is_none_or(|t| t.palette.is_empty()) {
+        Some(load_theme_book_from_zip(zip))
+    } else {
+        None
+    };
+    let eff_theme = owned_theme.as_ref().or(theme);
     let mut out = std::collections::HashMap::new();
     for (idx, sheet) in sheets.iter().enumerate() {
         let name = &sheet.name;
         let Some(part) = targets.get(name) else {
             continue;
         };
-        let mut list = load_charts_for_part(zip, part, drawing_cache)
+        let mut list = load_charts_for_part(zip, part, drawing_cache, eff_theme)
             .map_err(|e| anyhow::anyhow!("读取工作表 {name} 的图表失败：{e:#}"))?;
         for chart in &mut list {
             resolve_series_in(chart, sheet, styles, sys);
@@ -2116,9 +2247,57 @@ fn capture_chart_fragment(node: roxmltree::Node<'_, '_>, xml: &str) -> Option<St
     Some(candidate)
 }
 
+fn resolve_sp_pr_color(
+    sp_pr: roxmltree::Node<'_, '_>,
+    xml: &str,
+    palette: &[[u8; 3]],
+) -> Option<[u8; 3]> {
+    let mut has_no_fill = false;
+    for child in sp_pr.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "solidFill" | "gradFill" => {
+                if let Some(rgb) =
+                    crate::textbox::resolve_drawing_color(&xml[child.range()], palette)
+                {
+                    return Some(rgb);
+                }
+            }
+            "noFill" => has_no_fill = true,
+            _ => {}
+        }
+    }
+    if let Some(ln) = sp_pr
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "ln")
+    {
+        let ln_no_fill = ln
+            .children()
+            .any(|n| n.is_element() && n.tag_name().name() == "noFill");
+        if !ln_no_fill {
+            for child in ln.children().filter(|n| n.is_element()) {
+                if matches!(child.tag_name().name(), "solidFill" | "gradFill")
+                    && let Some(rgb) =
+                        crate::textbox::resolve_drawing_color(&xml[child.range()], palette)
+                {
+                    return Some(rgb);
+                }
+            }
+            if let Some(rgb) = crate::textbox::resolve_drawing_color(&xml[ln.range()], palette) {
+                return Some(rgb);
+            }
+        }
+    }
+    if !has_no_fill {
+        crate::textbox::resolve_drawing_color(&xml[sp_pr.range()], palette)
+    } else {
+        None
+    }
+}
+
 /// 补读系列颜色/平滑/标记/线型/趋势线/误差线、`<c:dPt>`/`<c:dLbl>`/`<c:extLst>`、
 /// 双轴完整属性（含 `<c:dateAx>`），以及 CELLAN `<c:extLst>` 扩展配置
-fn post_fill(ch: &mut Chart, xml: &str) {
+fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::ThemeBook>) {
+    let theme_palette: &[[u8; 3]] = theme.map(|t| t.palette.as_slice()).unwrap_or(&[]);
     let parsed_doc = roxmltree::Document::parse(xml).ok();
 
     // 1. 逐个 <c:ser> 块补读样式、趋势线、误差线
@@ -2132,14 +2311,21 @@ fn post_fill(ch: &mut Chart, xml: &str) {
             .unwrap_or(chunk_rest.len());
         let chunk = &chunk_rest[..end];
         if let Some(s) = ch.series.get_mut(idx) {
-            if parsed_doc.is_none()
-                && let Some(cpos) = chunk.find("srgbClr val=\"")
-            {
-                let v = &chunk[cpos + 13..];
-                if let Some(q) = v.find('"') {
-                    if let Some(rgb) = parse_rgb_hex(&v[..q]) {
-                        s.color = Some(rgb);
-                    }
+            if parsed_doc.is_none() {
+                let color_seg = chunk
+                    .find("<c:spPr>")
+                    .or_else(|| chunk.find("<spPr>"))
+                    .map(|p| {
+                        let seg = &chunk[p..];
+                        let e = seg
+                            .find("</c:spPr>")
+                            .or_else(|| seg.find("</spPr>"))
+                            .unwrap_or(seg.len());
+                        &seg[..e]
+                    })
+                    .unwrap_or(chunk);
+                if let Some(rgb) = crate::textbox::resolve_drawing_color(color_seg, theme_palette) {
+                    s.color = Some(rgb);
                 }
             }
             if chunk.contains("smooth val=\"1\"") || chunk.contains("smooth val=\"true\"") {
@@ -2220,12 +2406,7 @@ fn post_fill(ch: &mut Chart, xml: &str) {
                 }
                 tl.show_equation = tbody.contains("dispEq val=\"1\"");
                 tl.show_r2 = tbody.contains("dispRSqr val=\"1\"");
-                if let Some(cpos) = tbody.find("srgbClr val=\"") {
-                    let v = &tbody[cpos + 13..];
-                    if let Some(q) = v.find('"') {
-                        tl.color = parse_rgb_hex(&v[..q]);
-                    }
-                }
+                tl.color = crate::textbox::resolve_drawing_color(tbody, theme_palette);
                 if let Some(dp) = tbody.find("prstDash val=\"") {
                     let v = &tbody[dp + 14..];
                     if let Some(q) = v.find('"') {
@@ -2288,16 +2469,24 @@ fn post_fill(ch: &mut Chart, xml: &str) {
             if let Some(sp_pr) = ser_node
                 .children()
                 .find(|n| n.is_element() && n.tag_name().name() == "spPr")
-                && let Some(rgb) = sp_pr
-                    .descendants()
-                    .find(|n| n.is_element() && n.tag_name().name() == "srgbClr")
-                    .and_then(|n| n.attribute("val"))
-                    .and_then(parse_rgb_hex)
+                && let Some(rgb) = resolve_sp_pr_color(sp_pr, xml, theme_palette)
             {
                 s.color = Some(rgb);
             }
+            let mut tl_idx = 0usize;
             for child in ser_node.children().filter(|n| n.is_element()) {
                 match child.tag_name().name() {
+                    "trendline" => {
+                        if let Some(tl) = s.trendlines.get_mut(tl_idx)
+                            && let Some(sp) = child
+                                .children()
+                                .find(|n| n.is_element() && n.tag_name().name() == "spPr")
+                            && let Some(rgb) = resolve_sp_pr_color(sp, xml, theme_palette)
+                        {
+                            tl.color = Some(rgb);
+                        }
+                        tl_idx += 1;
+                    }
                     "dPt" => {
                         if let Some(raw) = capture_chart_fragment(child, xml) {
                             s.raw_dpts.push(raw);
@@ -2310,12 +2499,7 @@ fn post_fill(ch: &mut Chart, xml: &str) {
                         let pt_rgb = child
                             .children()
                             .find(|n| n.is_element() && n.tag_name().name() == "spPr")
-                            .and_then(|sp| {
-                                sp.descendants()
-                                    .find(|n| n.is_element() && n.tag_name().name() == "srgbClr")
-                                    .and_then(|n| n.attribute("val"))
-                                    .and_then(parse_rgb_hex)
-                            });
+                            .and_then(|sp| resolve_sp_pr_color(sp, xml, theme_palette));
                         if let (Some(k), Some(rgb)) = (pt_idx, pt_rgb) {
                             s.point_colors.push((k, rgb));
                         }
@@ -2634,6 +2818,13 @@ fn parse_cellan_ext(ch: &mut Chart, xml: &str) {
 }
 
 pub fn parse_chart(xml: &str) -> Option<Chart> {
+    parse_chart_with_theme(xml, None)
+}
+
+pub fn parse_chart_with_theme(
+    xml: &str,
+    theme: Option<&crate::style_theme::ThemeBook>,
+) -> Option<Chart> {
     let mut kind: Option<ChartKind> = None;
     let mut pivot_source=String::new();
     let mut in_pivot_source=false;
@@ -3066,7 +3257,7 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
         },
         ..Chart::default()
     };
-    post_fill(&mut chart, xml);
+    post_fill(&mut chart, xml, theme);
     if !orders.is_sorted() {
         let mut ordered: Vec<_> = orders.into_iter().zip(chart.series).collect();
         ordered.sort_by_key(|(order, _)| *order);
@@ -3327,6 +3518,11 @@ pub fn refresh_chart_from_sheets(
             .iter()
             .any(|s| !s.vals.is_empty() || !s.cats.is_empty())
     {
+        if !chart.hidden_categories.is_empty() {
+            let cat_count = chart.category_count();
+            chart.normalize_filters();
+            chart.hidden_categories.retain(|&i| i < cat_count);
+        }
         return;
     }
     let strings = |r: &str, visible| {
@@ -3386,6 +3582,147 @@ pub fn refresh_chart_from_sheets(
             && let Some(nums) = numbers(&s.size_ref, vis_only)
         {
             s.sizes = nums;
+        }
+    }
+    if !chart.hidden_categories.is_empty() {
+        let cat_count = chart.category_count();
+        chart.normalize_filters();
+        chart.hidden_categories.retain(|&i| i < cat_count);
+    }
+}
+
+fn parse_chart_ref_areas(
+    reference: &str,
+    own_sheet: &str,
+) -> Option<Vec<(String, (u32, u32, u32, u32))>> {
+    let text = reference.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let text = text
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(text);
+    let mut quoted = false;
+    let mut start = 0usize;
+    let mut areas = Vec::new();
+    for (i, b) in text.bytes().chain(std::iter::once(b',')).enumerate() {
+        if b == b'\'' {
+            quoted = !quoted;
+        }
+        if b == b',' && !quoted {
+            let area = text[start..i].trim();
+            let (sh_opt, rect) = parse_ref_rect(area)?;
+            let sh = sh_opt.unwrap_or_else(|| own_sheet.to_string());
+            areas.push((sh, rect));
+            start = i + 1;
+        }
+    }
+    (!quoted && start == text.len() + 1 && !areas.is_empty()).then_some(areas)
+}
+
+fn area_index_to_cell<'a>(
+    areas: &'a [(String, (u32, u32, u32, u32))],
+    idx: usize,
+) -> Option<(&'a str, u32, u32)> {
+    let mut rem = idx;
+    for (sh, (r1, c1, r2, c2)) in areas {
+        let rows = (r2 - r1 + 1) as usize;
+        let cols = (c2 - c1 + 1) as usize;
+        let count = rows.checked_mul(cols)?;
+        if rem < count {
+            let dr = (rem / cols) as u32;
+            let dc = (rem % cols) as u32;
+            return Some((sh.as_str(), r1 + dr, c1 + dc));
+        }
+        rem -= count;
+    }
+    None
+}
+
+fn cell_to_area_index(
+    areas: &[(String, (u32, u32, u32, u32))],
+    sheet_name: &str,
+    r: u32,
+    c: u32,
+) -> Option<usize> {
+    let mut base = 0usize;
+    for (sh, (r1, c1, r2, c2)) in areas {
+        let rows = (r2 - r1 + 1) as usize;
+        let cols = (c2 - c1 + 1) as usize;
+        let count = rows.checked_mul(cols)?;
+        if sh.eq_ignore_ascii_case(sheet_name)
+            && (*r1..=*r2).contains(&r)
+            && (*c1..=*c2).contains(&c)
+        {
+            return Some(base + ((r - r1) as usize) * cols + ((c - c1) as usize));
+        }
+        base = base.checked_add(count)?;
+    }
+    None
+}
+
+fn map_cell_by_transform(
+    transform: &crate::transform::CoordTransform,
+    r: u32,
+    c: u32,
+) -> Option<(u32, u32)> {
+    match transform {
+        crate::transform::CoordTransform::AxisShift { axis, band, .. } => match axis {
+            crate::refs::Axis::Row => {
+                if band.is_some_and(|(lo, hi)| c < lo || c > hi) {
+                    Some((r, c))
+                } else {
+                    transform.map_index(r).map(|nr| (nr, c))
+                }
+            }
+            crate::refs::Axis::Col => {
+                if band.is_some_and(|(lo, hi)| r < lo || r > hi) {
+                    Some((r, c))
+                } else {
+                    transform.map_index(c).map(|nc| (r, nc))
+                }
+            }
+        },
+        crate::transform::CoordTransform::AxisPermute { axis, .. }
+        | crate::transform::CoordTransform::MultiInsert { axis, .. } => match axis {
+            crate::refs::Axis::Row => transform.map_index(r).map(|nr| (nr, c)),
+            crate::refs::Axis::Col => transform.map_index(c).map(|nc| (r, nc)),
+        },
+    }
+}
+
+fn map_cell_by_mapped_shift(
+    shift: &crate::refs::MappedShift<'_>,
+    r: u32,
+    c: u32,
+) -> Option<(u32, u32)> {
+    if let Some((dr, dc)) = shift.translate {
+        let nr = i64::from(r) + dr;
+        let nc = i64::from(c) + dc;
+        if nr < 0
+            || nc < 0
+            || nr >= i64::from(crate::sync::MAX_ROWS)
+            || nc >= i64::from(crate::sync::MAX_COLS)
+        {
+            return None;
+        }
+        return Some((nr as u32, nc as u32));
+    }
+    match shift.axis {
+        crate::refs::Axis::Row => {
+            if shift.col_filter.is_some_and(|(lo, hi)| c < lo || c > hi) {
+                Some((r, c))
+            } else {
+                shift.map_bounded(r).map(|nr| (nr, c))
+            }
+        }
+        crate::refs::Axis::Col => {
+            if shift.row_filter.is_some_and(|(lo, hi)| r < lo || r > hi) {
+                Some((r, c))
+            } else {
+                shift.map_bounded(c).map(|nc| (r, nc))
+            }
         }
     }
 }
@@ -3986,6 +4323,289 @@ mod tests {
         assert_eq!(rc.series_name_mode, ChartNameSource::None);
         assert_eq!(rc.cat_name_mode, ChartNameSource::Auto);
         assert_eq!(rc.series[0].cats.len(), 5, "raw source categories must stay intact on reopen");
+    }
+
+    #[test]
+    fn ooxml_chart_resolves_scheme_clr_and_transforms_on_series_dpt_and_trendline() {
+        let mut theme = crate::style_theme::ThemeBook::default();
+        // Standard 12-slot palette order: dk1, lt1, dk2, lt2, accent1..6, hlink, folHlink
+        theme.palette = vec![
+            [0x00, 0x00, 0x00],
+            [0xFF, 0xFF, 0xFF],
+            [0x1F, 0x29, 0x37],
+            [0xF3, 0xF4, 0xF6],
+            [0x20, 0x40, 0x80], // accent1
+            [0xC0, 0x40, 0x20], // accent2
+            [0x20, 0x80, 0x40], // accent3
+            [0x80, 0x40, 0xA0], // accent4
+            [0x30, 0x90, 0xB0], // accent5
+            [0xD0, 0x80, 0x10], // accent6
+            [0x00, 0x00, 0xFF],
+            [0x80, 0x00, 0x80],
+        ];
+
+        let chart_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <c:chart>
+    <c:plotArea>
+      <c:barChart>
+        <c:barDir val="col"/>
+        <c:ser>
+          <c:idx val="0"/><c:order val="0"/>
+          <c:tx><c:v>Revenue</c:v></c:tx>
+          <c:spPr>
+            <a:solidFill>
+              <a:schemeClr val="accent1">
+                <a:lumMod val="60000"/>
+                <a:lumOff val="40000"/>
+              </a:schemeClr>
+            </a:solidFill>
+          </c:spPr>
+          <c:dPt>
+            <c:idx val="1"/>
+            <c:spPr>
+              <a:solidFill>
+                <a:schemeClr val="accent2">
+                  <a:shade val="75000"/>
+                </a:schemeClr>
+              </a:solidFill>
+            </c:spPr>
+          </c:dPt>
+          <c:trendline>
+            <c:trendlineType val="linear"/>
+            <c:spPr>
+              <a:ln>
+                <a:solidFill>
+                  <a:schemeClr val="accent3">
+                    <a:tint val="50000"/>
+                  </a:schemeClr>
+                </a:solidFill>
+              </a:ln>
+            </c:spPr>
+          </c:trendline>
+          <c:cat><c:strLit><c:ptCount val="2"/><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt></c:strLit></c:cat>
+          <c:val><c:numLit><c:ptCount val="2"/><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numLit></c:val>
+        </c:ser>
+      </c:barChart>
+    </c:plotArea>
+  </c:chart>
+</c:chartSpace>"#;
+
+        let ch = parse_chart_with_theme(chart_xml, Some(&theme)).expect("parse chart with theme");
+        assert_eq!(ch.series.len(), 1);
+        let ser = &ch.series[0];
+
+        // Compare against DrawingML color resolver single source of truth.
+        let want_ser = crate::textbox::resolve_drawing_color(
+            r#"<a:schemeClr val="accent1"><a:lumMod val="60000"/><a:lumOff val="40000"/></a:schemeClr>"#,
+            &theme.palette,
+        )
+        .unwrap();
+        let want_dpt = crate::textbox::resolve_drawing_color(
+            r#"<a:schemeClr val="accent2"><a:shade val="75000"/></a:schemeClr>"#,
+            &theme.palette,
+        )
+        .unwrap();
+        let want_tl = crate::textbox::resolve_drawing_color(
+            r#"<a:schemeClr val="accent3"><a:tint val="50000"/></a:schemeClr>"#,
+            &theme.palette,
+        )
+        .unwrap();
+
+        assert_eq!(ser.color, Some(want_ser), "series fill must resolve schemeClr + lumMod/lumOff");
+        assert_eq!(
+            ser.point_colors.iter().find(|&&(i, _)| i == 1).map(|&(_, c)| c),
+            Some(want_dpt),
+            "c:dPt fill must resolve schemeClr + shade"
+        );
+        assert_eq!(
+            ser.trendlines.first().and_then(|t| t.color),
+            Some(want_tl),
+            "c:trendline stroke must resolve schemeClr + tint"
+        );
+
+        // End-to-end .xlsx load: patch custom theme1.xml + chart1.xml into a saved .xlsx and reload.
+        let mut wb = crate::model::Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, crate::model::Cell { value: crate::model::Value::Text("Q1".into()), ..Default::default() });
+            sh.set(0, 1, crate::model::Cell { value: crate::model::Value::Number(10.0), ..Default::default() });
+            sh.set(1, 0, crate::model::Cell { value: crate::model::Value::Text("Q2".into()), ..Default::default() });
+            sh.set(1, 1, crate::model::Cell { value: crate::model::Value::Number(20.0), ..Default::default() });
+            let mut c = ch.clone();
+            c.content_dirty = true;
+            sh.charts.push(c);
+            sh.charts_dirty = true;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theme_chart.xlsx");
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+
+        let custom_theme_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="CustomChartTheme">
+  <a:themeElements><a:clrScheme name="CustomChartTheme">
+    <a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+    <a:dk2><a:srgbClr val="1F2937"/></a:dk2><a:lt2><a:srgbClr val="F3F4F6"/></a:lt2>
+    <a:accent1><a:srgbClr val="204080"/></a:accent1><a:accent2><a:srgbClr val="C04020"/></a:accent2>
+    <a:accent3><a:srgbClr val="208040"/></a:accent3><a:accent4><a:srgbClr val="8040A0"/></a:accent4>
+    <a:accent5><a:srgbClr val="3090B0"/></a:accent5><a:accent6><a:srgbClr val="D08010"/></a:accent6>
+    <a:hlink><a:srgbClr val="0000FF"/></a:hlink><a:folHlink><a:srgbClr val="800080"/></a:folHlink>
+  </a:clrScheme></a:themeElements>
+</a:theme>"#;
+        crate::patch::append_entry(&path, "xl/theme/theme1.xml", custom_theme_xml.as_bytes()).unwrap();
+        crate::patch::append_entry(&path, "xl/charts/chart1.xml", chart_xml.as_bytes()).unwrap();
+
+        let reopened = crate::xlsx::load(&path).unwrap();
+        let rc = &reopened.sheet(0).charts[0];
+        assert_eq!(rc.series[0].color, Some(want_ser));
+        assert_eq!(
+            rc.series[0].point_colors.iter().find(|&&(i, _)| i == 1).map(|&(_, c)| c),
+            Some(want_dpt)
+        );
+        assert_eq!(rc.series[0].trendlines.first().and_then(|t| t.color), Some(want_tl));
+    }
+
+    #[test]
+    fn hidden_categories_remapped_across_row_col_structural_ops_batch_delete_undo_and_refresh_clamp() {
+        let mut wb = crate::model::Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.name = "Data".into();
+            sh.set(0, 0, crate::model::Cell { value: crate::model::Value::Text("Cat".into()), ..Default::default() });
+            sh.set(0, 1, crate::model::Cell { value: crate::model::Value::Text("Val".into()), ..Default::default() });
+            for i in 0..5u32 {
+                sh.set(i + 1, 0, crate::model::Cell { value: crate::model::Value::Text(format!("M{}", i + 1).into()), ..Default::default() });
+                sh.set(i + 1, 1, crate::model::Cell { value: crate::model::Value::Number(f64::from((i + 1) * 10)), ..Default::default() });
+            }
+            // Horizontal series on rows 9..=10, cols 1..=5 (B10:F10 cats, B11:F11 vals)
+            for i in 0..5u32 {
+                sh.set(9, i + 1, crate::model::Cell { value: crate::model::Value::Text(format!("H{}", i + 1).into()), ..Default::default() });
+                sh.set(10, i + 1, crate::model::Cell { value: crate::model::Value::Number(f64::from((i + 1) * 5)), ..Default::default() });
+            }
+        }
+        let mut v_chart = crate::chart_engine::build_smart_chart(
+            wb.sheet(0),
+            "Data",
+            (0, 0, 5, 1),
+            "Vertical",
+            ChartKind::Column,
+            false,
+            Some(&wb.styles),
+            wb.date_system,
+        );
+        // Categories are Data!$A$2:$A$6 (0-based rows 1..=5). Hide M2 (idx 1, row 2) and M4 (idx 3, row 4).
+        v_chart.hidden_categories = vec![1, 3];
+
+        let h_chart = Chart {
+            kind: ChartKind::Line,
+            title: "Horizontal".into(),
+            series: vec![Series {
+                name: "RowSeries".into(),
+                cat_ref: "'Data'!$B$10:$F$10".into(),
+                val_ref: "'Data'!$B$11:$F$11".into(),
+                cats: vec!["H1".into(), "H2".into(), "H3".into(), "H4".into(), "H5".into()],
+                vals: vec![5.0, 10.0, 15.0, 20.0, 25.0],
+                ..Series::default()
+            }],
+            hidden_categories: vec![0, 2, 4], // cols 1(B), 3(D), 5(F)
+            ..Chart::default()
+        };
+        wb.sheet_mut(0).charts.push(v_chart);
+        wb.sheet_mut(0).charts.push(h_chart);
+
+        let mut undo = crate::undo::UndoStack::new();
+        let run_structural = |wb: &mut crate::model::Workbook,
+                              undo: &mut crate::undo::UndoStack,
+                              op: crate::structural::Structural,
+                              label: &str| {
+            let inv = match op {
+                crate::structural::Structural::InsertRows { at, n } => {
+                    crate::structural::Structural::DeleteRows { at, n }
+                }
+                crate::structural::Structural::DeleteRows { at, n } => {
+                    crate::structural::Structural::InsertRows { at, n }
+                }
+                crate::structural::Structural::InsertCols { at, n } => {
+                    crate::structural::Structural::DeleteCols { at, n }
+                }
+                crate::structural::Structural::DeleteCols { at, n } => {
+                    crate::structural::Structural::InsertCols { at, n }
+                }
+            };
+            let before = crate::undo::snapshot_structure(wb, 0, &op);
+            crate::structural::apply_structural_wb(wb, 0, &op);
+            let after = crate::undo::snapshot_structure(wb, 0, &inv);
+            undo.push_structure(label, before, after, (0, 0, 0));
+        };
+
+        // 1. Insert 1 row BEFORE range (row 0): cat_ref shifts to A3:A7, hidden indices stay [1, 3].
+        run_structural(&mut wb, &mut undo, crate::structural::Structural::InsertRows { at: 0, n: 1 }, "insert before");
+        assert_eq!(wb.sheet(0).charts[0].hidden_categories, vec![1, 3]);
+
+        // 2. Insert 2 rows INSIDE vertical range (at row 3, between M1(row 2) and M2(row 3)):
+        //    M2 shifts from idx 1 -> 3, M4 shifts from idx 3 -> 5!
+        run_structural(&mut wb, &mut undo, crate::structural::Structural::InsertRows { at: 3, n: 2 }, "insert inside");
+        assert_eq!(wb.sheet(0).charts[0].hidden_categories, vec![3, 5]);
+
+        // 3. Delete row 5 (the shifted M2 at idx 3 -> row 2+3=5): M2 pruned, M4 shifts 5 -> 4!
+        run_structural(&mut wb, &mut undo, crate::structural::Structural::DeleteRows { at: 5, n: 1 }, "delete hidden row");
+        assert_eq!(wb.sheet(0).charts[0].hidden_categories, vec![4]);
+
+        // 4. Undo & Redo structural ops must restore hidden_categories identically!
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheet(0).charts[0].hidden_categories, vec![3, 5], "undo delete restores pruned index");
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheet(0).charts[0].hidden_categories, vec![1, 3], "undo insert restores pre-insert indices");
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheet(0).charts[0].hidden_categories, vec![3, 5], "redo insert remaps again");
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheet(0).charts[0].hidden_categories, vec![1, 3], "back to original state");
+
+        // 5. Horizontal chart: insert 1 col at col 2 (between H1 and H2) -> [0, 2, 4] becomes [0, 3, 5].
+        crate::structural::apply_structural_wb(&mut wb, 0, &crate::structural::Structural::InsertCols { at: 2, n: 1 });
+        assert_eq!(wb.sheet(0).charts[1].hidden_categories, vec![0, 3, 5]);
+        // Delete col 4 (H3, currently idx 3) -> pruned, idx 5 becomes 4 -> [0, 4].
+        crate::structural::apply_structural_wb(&mut wb, 0, &crate::structural::Structural::DeleteCols { at: 4, n: 1 });
+        assert_eq!(wb.sheet(0).charts[1].hidden_categories, vec![0, 4]);
+
+        // 6. Non-contiguous batch delete_row_intervals_wb on vertical chart (rows 1..=5, hidden [1, 3] = rows 2 & 4):
+        //    Delete row 1 (M1, visible) and row 4 (M4, hidden) in one batch!
+        //    Remaining rows: [M2(row2, hidden), M3(row3), M5(row5)] -> hidden_categories must become [0]!
+        let mut wb_batch = wb.clone();
+        crate::structural::delete_row_intervals_wb(&mut wb_batch, 0, &[(1, 1), (4, 4)]);
+        assert_eq!(
+            wb_batch.sheet(0).charts[0].hidden_categories,
+            vec![0],
+            "non-contiguous batch delete must remap & prune in one pass"
+        );
+
+        // 7. Partial column band_delete covering col 0..=1 rows (2,2): deletes M2 (hidden idx 1), M4 shifts 3 -> 2.
+        let mut wb_band = wb.clone();
+        let bands = vec![crate::band_delete::BandRowIntervals {
+            cols: (0, 1),
+            rows: vec![(2, 2)],
+        }];
+        crate::band_delete::apply(&mut wb_band, 0, &bands);
+        assert_eq!(
+            wb_band.sheet(0).charts[0].hidden_categories,
+            vec![2],
+            "band_delete covering cat_ref column must prune deleted category and shift later indices"
+        );
+
+        // 8. Deleting the entire cat_ref range turns ref to #REF! and clears hidden_categories.
+        let mut wb_wipe = wb.clone();
+        crate::structural::apply_structural_wb(&mut wb_wipe, 0, &crate::structural::Structural::DeleteRows { at: 1, n: 5 });
+        assert!(
+            wb_wipe.sheet(0).charts[0].hidden_categories.is_empty(),
+            "deleting entire category range must clear hidden_categories"
+        );
+
+        // 9. refresh_chart_from_sheets clamps stale out-of-range hidden_categories indices.
+        let mut ch_oob = wb.sheet(0).charts[0].clone();
+        ch_oob.hidden_categories = vec![0, 2, 10, 99];
+        refresh_chart_from_sheets(&mut ch_oob, &wb.sheets, 0, Some(&wb.styles), wb.date_system);
+        assert_eq!(ch_oob.hidden_categories, vec![0, 2], "refresh must clamp indices >= category_count");
     }
 }
 

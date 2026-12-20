@@ -952,10 +952,15 @@ pub struct ChartRefsSnapshot {
     pub part: String,
     pub source_range: String,
     pub series: Vec<ChartSeriesRefs>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_categories: Vec<usize>,
 }
 
 impl ChartRefsSnapshot {
     pub(crate) fn read(ch: &crate::charts::Chart) -> Self {
+        let mut hidden_categories = ch.hidden_categories.clone();
+        hidden_categories.sort_unstable();
+        hidden_categories.dedup();
         Self {
             part: ch.part.clone(),
             source_range: ch.source_range.clone(),
@@ -969,7 +974,12 @@ impl ChartRefsSnapshot {
                     size_ref: s.size_ref.clone(),
                 })
                 .collect(),
+            hidden_categories,
         }
+    }
+
+    pub(crate) fn uses_chart_filter(&self) -> bool {
+        !self.hidden_categories.is_empty()
     }
 
     pub(crate) fn valid(&self) -> bool {
@@ -977,11 +987,18 @@ impl ChartRefsSnapshot {
             && self.source_range.len() <= crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES
             && self.series.len() <= 4_096
             && self.series.iter().all(ChartSeriesRefs::valid)
+            && self.hidden_categories.len() <= crate::canvas_sync::MAX_CHART_POINTS_PER_SERIES
+            && self.hidden_categories.windows(2).all(|w| w[0] < w[1])
+            && self
+                .hidden_categories
+                .last()
+                .is_none_or(|&last| last < crate::sync::MAX_ROWS as usize)
     }
 
     pub(crate) fn matches_chart(&self, ch: &crate::charts::Chart) -> bool {
         self.part == ch.part
             && self.source_range == ch.source_range
+            && self.hidden_categories == ch.hidden_categories
             && self.series.len() == ch.series.len()
             && self.series.iter().zip(&ch.series).all(|(a, b)| {
                 a.name_ref == b.name_ref
@@ -998,6 +1015,11 @@ impl ChartRefsSnapshot {
         let mut changed = false;
         if ch.source_range != self.source_range {
             ch.source_range.clone_from(&self.source_range);
+            changed = true;
+        }
+        if ch.hidden_categories != self.hidden_categories {
+            ch.hidden_categories.clone_from(&self.hidden_categories);
+            ch.content_dirty = true;
             changed = true;
         }
         for (series, dest) in ch.series.iter_mut().zip(&self.series) {
@@ -1021,6 +1043,7 @@ impl ChartRefsSnapshot {
         std::mem::size_of::<Self>()
             + self.part.len()
             + self.source_range.len()
+            + self.hidden_categories.capacity() * std::mem::size_of::<usize>()
             + self.series.capacity() * std::mem::size_of::<ChartSeriesRefs>()
             + self
                 .series

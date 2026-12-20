@@ -1386,6 +1386,13 @@ fn sheet_stream_with_xf(
     }
     rmax = rmax.min(u16::MAX as u32);
     cmax = cmax.min(u8::MAX as u32);
+    if (sheet.rows.default_size() - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
+        let def_twips = (sheet.rows.default_size() * 15.0).round().clamp(20.0, 8190.0) as u16;
+        let mut drh = [0u8; 4];
+        drh[0..2].copy_from_slice(&1u16.to_le_bytes()); // fUnsynced = 1 (explicit default height)
+        drh[2..4].copy_from_slice(&def_twips.to_le_bytes());
+        rec(&mut out, crate::xls_layout::DEFAULTROWHEIGHT, &drh);
+    }
     {
         let s = begin_rec(&mut out, DIMENSIONS);
         push_u32(&mut out, 0);
@@ -1424,12 +1431,26 @@ fn sheet_stream_with_xf(
         push_u16(&mut out, r as u16);
         push_u16(&mut out, 0);
         push_u16(&mut out, (cmax + 1) as u16);
-        push_u16(&mut out, (h * 15.0).round().min(65535.0) as u16); // px → twips (px*15 = pt*20)
+        let is_custom = sheet.rows.custom_size_at(r).is_some();
+        let is_auto = sheet.auto_row_heights.contains(&r);
+        let f_unsynced = is_custom && !is_auto;
+        let mut twips = (h * 15.0).round().clamp(0.0, 32767.0) as u16; // px → twips (px*15 = pt*20)
+        if is_custom && is_auto && twips == 0x00FF {
+            twips = 0x0100;
+        }
+        let miy_rw = if is_custom { twips } else { 0x8000 | (twips & 0x7FFF) };
+        push_u16(&mut out, miy_rw);
         push_u16(&mut out, 0);
         push_u16(&mut out, 0);
         let hidden = sheet.hidden_rows_user.contains(&r) || sheet.hidden_rows.contains(&r);
         let style = sheet.row_styles.get(&r).copied();
-        push_u16(&mut out, 0x0140 | (u16::from(hidden) << 5) | (u16::from(style.is_some()) << 7));
+        push_u16(
+            &mut out,
+            0x0100
+                | (u16::from(f_unsynced) << 6)
+                | (u16::from(hidden) << 5)
+                | (u16::from(style.is_some()) << 7),
+        );
         push_u16(&mut out, style.map(&mut *cell_xf).unwrap_or(0x0F));
         end_rec(&mut out, s);
     }
@@ -2029,16 +2050,29 @@ fn sheet_stream_with_xf(
     if !table_tail.is_empty() {
         out.extend_from_slice(table_tail);
     }
+    if let Some(rgb) = sheet.tab_color {
+        rec(&mut out, crate::xls_layout::SHEETEXT, &crate::xls_layout::encode_sheetext_tab_color(rgb));
+    }
     // Excel 自己把 PROTECT/PASSWORD 放在工作表流末尾（EOF 之前）；放前面会被判损坏。
     if let Some(p) = sheet.protection.as_ref().filter(|p| p.sheet) {
         // BIFF8 与 Excel 实测都只写 fLocked=1；对象/方案保护是另外的记录，
-        // 这里不冒充支持，避免给 Excel 一个自相矛盾的保护组合。
+        // 细粒度保护权限写入 SHEETPROTECTION (0x0867)。
         let grbit = 0x0001u16;
         rec(&mut out, PROTECT, &w16(grbit));
         rec(&mut out,0x0063,&w16(p.objects as u16));
         rec(&mut out,0x00dd,&w16(p.scenarios as u16));
         if let Some(h) = p.legacy {
             rec(&mut out, PASSWORD, &w16(h));
+        }
+        rec(
+            &mut out,
+            crate::xls_layout::SHEETPROTECTION,
+            &crate::xls_layout::encode_sheet_protection(&p.perms),
+        );
+    }
+    for pr in &sheet.protected_ranges {
+        if let Some(body) = crate::xls_layout::encode_range_protection(pr) {
+            rec(&mut out, crate::xls_layout::RANGEPROTECTION, &body);
         }
     }
 
@@ -2249,6 +2283,13 @@ fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
     if has_over_breaks {
         warns.push("超出 .xls 行列范围（65536 行 / 256 列）的手动分页符将被省略".into());
     }
+    if wb.sheets.iter().any(|sh| {
+        sh.protected_ranges
+            .iter()
+            .any(|pr| crate::xls_layout::encode_range_protection(pr).is_none())
+    }) {
+        warns.push("部分含 SHA-512 密码、Windows 权限描述符或超限坐标的受保护区域无法写入旧版 .xls".into());
+    }
     if wb.audit.log.is_some() {
         warns.push("不可篡改审计记录无法写入旧版 .xls，另存后将丢失审计链（如需保留请另存为 .xlsx）".into());
     }
@@ -2312,8 +2353,14 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
     let cipher=crate::crypto::biff::WriteCipher::for_workbook(wb)?;
     if wb.protection.as_ref().is_some_and(|p| !p.hash.is_empty() || !p.algorithm.is_empty())
         || wb.file_sharing.as_ref().is_some_and(|p| !p.verifier.algorithm.is_empty() || !p.verifier.hash.is_empty())
-        || wb.sheets.iter().any(|s| !s.protected_ranges.is_empty()
-            || s.protection.as_ref().is_some_and(|p| !p.hash.is_empty() || !p.algorithm.is_empty())) {
+        || wb.sheets.iter().any(|s| {
+            s.protected_ranges
+                .iter()
+                .any(|pr| crate::xls_layout::encode_range_protection(pr).is_none())
+                || s.protection
+                    .as_ref()
+                    .is_some_and(|p| !p.hash.is_empty() || !p.algorithm.is_empty())
+        }) {
         bail!("旧版 XLS 无法保留此工作簿的现代密码或允许编辑的区域，请另存为 XLSX");
     }
     if wb.has_vba {
@@ -3672,5 +3719,181 @@ mod tests {
         let err2 = write(&dir.path().join("oob_rows.xls"), &wb2).unwrap_err();
         assert!(t1.elapsed() < std::time::Duration::from_millis(100));
         assert!(format!("{err2:#}").contains("65536"), "{err2:#}");
+    }
+
+    #[test]
+    fn biff8_write_and_native_diff_preserve_auto_row_heights_and_default_row_height() {
+        use crate::model::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auto_rows.xls");
+
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.name = "Wrap".into();
+            sh.rows.set_default(24.0); // 18pt = 360 twips
+            sh.set(0, 0, Cell { value: Value::Text("Default".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("Wrapped Auto".into()), formula: None });
+            sh.rows.set(1, 42.0);
+            sh.auto_row_heights.insert(1);
+            sh.set(2, 0, Cell { value: Value::Text("Manual Tall".into()), formula: None });
+            sh.rows.set(2, 48.0);
+            sh.hidden_rows_user.insert(3);
+            sh.set(4, 0, Cell { value: Value::Text("Later Auto".into()), formula: None });
+        }
+        write(&path, &wb).expect("write auto_rows.xls");
+
+        // Inspect raw ROW records inside the written BIFF8 Workbook stream.
+        let raw_stream = crate::cfb::read_workbook_stream_file(&path).expect("Workbook stream");
+        let mut saw_row1 = None;
+        let mut saw_row2 = None;
+        let mut saw_row3 = None;
+        let mut pos = 0usize;
+        let mut bof_count = 0usize;
+        while pos + 4 <= raw_stream.len() {
+            let typ = u16::from_le_bytes([raw_stream[pos], raw_stream[pos + 1]]);
+            let len = u16::from_le_bytes([raw_stream[pos + 2], raw_stream[pos + 3]]) as usize;
+            let body = &raw_stream[pos + 4..(pos + 4 + len).min(raw_stream.len())];
+            if typ == 0x0809 {
+                bof_count += 1;
+            } else if bof_count == 2 && typ == 0x0208 && body.len() >= 14 {
+                let rw = u16::from_le_bytes([body[0], body[1]]);
+                let miy_rw = u16::from_le_bytes([body[6], body[7]]);
+                let grbit = u16::from_le_bytes([body[12], body[13]]);
+                match rw {
+                    1 => saw_row1 = Some((miy_rw, grbit)),
+                    2 => saw_row2 = Some((miy_rw, grbit)),
+                    3 => saw_row3 = Some((miy_rw, grbit)),
+                    _ => {}
+                }
+            }
+            pos += 4 + len;
+        }
+        let (r1_h, r1_g) = saw_row1.expect("ROW 1 emitted");
+        assert_eq!(r1_h & 0x8000, 0, "auto row 1 has explicit height without fDefault");
+        assert_eq!(r1_g & 0x0040, 0, "auto row 1 must have fUnsynced=0");
+        let (r2_h, r2_g) = saw_row2.expect("ROW 2 emitted");
+        assert_eq!(r2_h & 0x8000, 0, "manual row 2 has explicit height");
+        assert_ne!(r2_g & 0x0040, 0, "manual row 2 must have fUnsynced=1");
+        let (r3_h, r3_g) = saw_row3.expect("ROW 3 emitted");
+        assert_ne!(r3_h & 0x8000, 0, "hidden default-height row 3 must set fDefault");
+        assert_eq!(r3_g & 0x0040, 0, "hidden default-height row 3 must have fUnsynced=0");
+
+        // Reload and verify auto_row_heights + default_row_height fidelity.
+        let mut loaded = crate::xlsx::load(&path).expect("reload auto_rows.xls");
+        {
+            let sh = loaded.sheet(0);
+            assert!((sh.rows.default_size() - 24.0).abs() < 0.5);
+            assert!((sh.rows.size(1) - 42.0).abs() < 0.8);
+            assert!(sh.auto_row_heights.contains(&1), "auto row 1 must round-trip as auto");
+            assert!((sh.rows.size(2) - 48.0).abs() < 0.8);
+            assert!(!sh.auto_row_heights.contains(&2), "manual row 2 must stay manual");
+            assert!((sh.rows.size(3) - 24.0).abs() < 0.5);
+            assert!(sh.hidden_rows_user.contains(&3));
+        }
+
+        // Flip row 1 from auto to manual (same height!) and mark row 4 auto; incremental save must persist both.
+        loaded.sheet_mut(0).auto_row_heights.remove(&1);
+        loaded.sheet_mut(0).rows.set(4, 46.0);
+        loaded.sheet_mut(0).auto_row_heights.insert(4);
+        loaded.sheet_mut(0).layout_dirty = true;
+        loaded.dirty = true;
+        crate::xlsx::save_atomic(&path, &loaded).expect("incremental native save");
+
+        let re = crate::xlsx::load(&path).expect("reload after incremental save");
+        let rsh = re.sheet(0);
+        assert!((rsh.rows.size(1) - 42.0).abs() < 0.8);
+        assert!(!rsh.auto_row_heights.contains(&1), "row 1 must now be manual (fUnsynced=1)");
+        assert!((rsh.rows.size(4) - 46.0).abs() < 0.8);
+        assert!(rsh.auto_row_heights.contains(&4), "row 4 must persist as auto (fUnsynced=0)");
+    }
+
+    #[test]
+    fn biff8_roundtrip_sheet_protection_range_protection_and_tab_color() {
+        use crate::model::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prot_tab.xls");
+
+        let mut wb = Workbook::new_blank();
+        let mut perms = crate::protection::ProtPerms::default();
+        perms.select_locked = true;
+        perms.select_unlocked = false;
+        perms.format_cells = true;
+        perms.format_columns = false;
+        perms.format_rows = true;
+        perms.insert_columns = true;
+        perms.insert_rows = false;
+        perms.insert_links = true;
+        perms.delete_columns = false;
+        perms.delete_rows = true;
+        perms.sort = true;
+        perms.auto_filter = true;
+        perms.pivot_tables = true;
+        perms.edit_objects = false;
+        perms.edit_scenarios = true;
+
+        let prot = crate::protection::SheetProtection {
+            sheet: true,
+            objects: true,
+            scenarios: false,
+            legacy: Some(0xABCD),
+            perms,
+            ..Default::default()
+        };
+        let range_a = crate::protection::ProtectedRange {
+            title: "财务录入区".into(),
+            security_descriptor: String::new(),
+            sqref: vec![(1, 0, 5, 2), (7, 0, 9, 2)],
+            algorithm: String::new(),
+            hash: String::new(),
+            salt: String::new(),
+            spin: 0,
+            legacy: Some(0x1234),
+        };
+        let range_b = crate::protection::ProtectedRange {
+            title: "OpenNotes".into(),
+            security_descriptor: String::new(),
+            sqref: vec![(0, 4, 2, 5)],
+            algorithm: String::new(),
+            hash: String::new(),
+            salt: String::new(),
+            spin: 0,
+            legacy: None,
+        };
+        {
+            let sh = wb.sheet_mut(0);
+            sh.name = "Protected".into();
+            sh.tab_color = Some([0x1F, 0x7A, 0xE0]);
+            sh.protection = Some(prot.clone());
+            sh.protected_ranges = vec![range_a.clone(), range_b.clone()];
+            sh.set(0, 0, Cell { value: Value::Number(99.0), formula: None });
+        }
+
+        write(&path, &wb).expect("write prot_tab.xls");
+        let (re, diag) = crate::xlsx::load_diag(&path).expect("reload prot_tab.xls");
+        assert!(!diag.has_fatal(), "fatal load diagnostics: {:?}", diag.problems);
+        assert!(
+            diag.problems
+                .iter()
+                .all(|p| !p.fatal && p.what == "BIFF8 原包写回"),
+            "modeled protection + tab_color must not emit unmodeled warnings: {:?}",
+            diag.problems
+        );
+
+        let rsh = re.sheet(0);
+        assert_eq!(rsh.tab_color, Some([0x1F, 0x7A, 0xE0]));
+        let rprot = rsh.protection.as_ref().expect("SheetProtection must round-trip");
+        assert!(rprot.sheet);
+        assert_eq!(rprot.legacy, Some(0xABCD));
+        assert_eq!(rprot.perms, perms, "all 15 ProtPerms flags must round-trip via SHEETPROTECTION");
+        assert_eq!(rsh.protected_ranges.len(), 2);
+        assert_eq!(rsh.protected_ranges[0], range_a);
+        assert_eq!(rsh.protected_ranges[1], range_b);
+
+        // Verify xls_layout::read parity on the same stream.
+        let layout = crate::xls_layout::read(&path).expect("xls_layout::read");
+        assert_eq!(layout.sheets[0].tab_color, Some([0x1F, 0x7A, 0xE0]));
+        assert_eq!(layout.sheets[0].protection.as_ref().unwrap().perms, perms);
+        assert_eq!(layout.sheets[0].protected_ranges, vec![range_a, range_b]);
     }
 }

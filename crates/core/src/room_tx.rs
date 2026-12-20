@@ -2242,6 +2242,28 @@ impl RoomTxPatch {
         matches!(self, Self::CanvasObjects(_))
     }
 
+    /// True when this patch carries non-default chart-filter state (`hidden_categories`,
+    /// `series_name_mode`, or `cat_name_mode`), gated on `chart_filter_version >= 1`.
+    pub fn needs_chart_filter_sync(&self) -> bool {
+        match self {
+            Self::CanvasObjects(p) => p.uses_chart_filter(),
+            Self::CellShift(p) => p
+                .charts
+                .iter()
+                .any(|c| c.before.uses_chart_filter() || c.after.uses_chart_filter()),
+            Self::AxisStructural(p) => p
+                .undo
+                .charts
+                .iter()
+                .any(|(_, _, s, _)| s.uses_chart_filter()),
+            Self::DeleteBandRows(p) => p
+                .undo
+                .as_ref()
+                .is_some_and(|u| u.charts.iter().any(|(_, _, s, _)| s.uses_chart_filter())),
+            _ => false,
+        }
+    }
+
     /// True for Gen 6 peer-equality transaction patches (`Table`, `DeleteRowIntervals`,
     /// `AxisStructural`, `Subtotal`), gated on Protocol Gen 6 (`PROTOCOL_GEN_PEER_EQ_META`).
     pub fn needs_peer_eq_gen6(&self) -> bool {

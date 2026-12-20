@@ -237,7 +237,13 @@ fn preserved_biff_reference_opens_offline_with_its_saved_result() {
     sheetcore::xlsx::save_atomic(&path, &retained).unwrap();
     let (mut app, ctx) = start_open(&path);
     settle(&mut app, &ctx, &path);
-    assert!(!app.doc.load.show_load_diag && app.wb.links.is_empty());
+    assert!(!app.doc.load.show_load_diag);
+    assert_eq!(app.wb.links.len(), 1);
+    assert_eq!(app.wb.links[0].cache.get(&(0, 0, 0)), Some(&Value::Number(42.0)));
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(42.0));
+    assert_eq!(app.wb.sheets[0].value(0, 3), Value::Number(57.25));
+    // Subsequent full recalculation must reuse cached external values rather than turning into #REF!.
+    sheetcore::formula::recalc_all(&mut app.wb);
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(42.0));
     assert_eq!(app.wb.sheets[0].value(0, 3), Value::Number(57.25));
 }

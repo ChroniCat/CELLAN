@@ -910,6 +910,7 @@ fn pivot_collab_legacy_host_without_pivot_sync_degrades_gracefully_and_tab_hygie
                 min_protocol_gen: 1,
                 style_wire_version: 0,
                 axis_structural_version: 0,
+                chart_filter_version: 0,
                 delta_sync: false,
                 clock: 1,
                 batch_ops: true,
