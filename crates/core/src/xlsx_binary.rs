@@ -26,6 +26,7 @@ fn load_one_sheet<R: std::io::Read + std::io::Seek>(
     smeta: &format::XlsbSheetMeta,
     style_ids: &[u16],
     sst: &[crate::model::CellText],
+    palette: &[[u8; 3]],
     control: Option<&LoadControl>,
 ) -> Result<(Sheet, bool)> {
     if control.is_some_and(LoadControl::is_cancelled) {
@@ -37,7 +38,7 @@ fn load_one_sheet<R: std::io::Read + std::io::Seek>(
         let entry = zip.by_name(&smeta.part).with_context(|| {
             format!("缺少 XLSB 工作表部件 {}", smeta.part)
         })?;
-        format::load_sheet_from_stream(entry, &mut sh, style_ids, sst)?
+        format::load_sheet_from_stream(entry, &mut sh, style_ids, sst, palette)?
     };
     if !raw_links.is_empty() {
         let rels = if raw_links.iter().any(|l| l.rid.is_some()) {
@@ -92,7 +93,13 @@ pub(super) fn load_xlsb_from_bytes(
     wb.compatibility_version = meta.compatibility_version;
     wb.sheets.clear();
 
-    let style_ids = format::read_styles(&mut zip, meta.style_part.as_deref(), &mut wb)?;
+    let theme_palette = format::theme_palette_with_part(&mut zip, meta.theme_part.as_deref());
+    let style_ids = format::read_styles_with_palette(
+        &mut zip,
+        meta.style_part.as_deref(),
+        &theme_palette,
+        &mut wb,
+    )?;
     let sst = format::read_shared_strings(&mut zip, meta.sst_part.as_deref(), false)?;
 
     let sheet_count = meta.sheets.len();
@@ -108,7 +115,8 @@ pub(super) fn load_xlsb_from_bytes(
 
     if helper_count == 0 {
         for smeta in &meta.sheets {
-            let (sh, has_formulas) = load_one_sheet(&mut zip, smeta, &style_ids, &sst, control)?;
+            let (sh, has_formulas) =
+                load_one_sheet(&mut zip, smeta, &style_ids, &sst, &theme_palette, control)?;
             wb.sheets.push(sh);
             sheet_has_formulas.push(has_formulas);
         }
@@ -125,6 +133,7 @@ pub(super) fn load_xlsb_from_bytes(
         let meta_sheets = &meta.sheets;
         let style_ids_ref = &style_ids;
         let sst_ref = &sst;
+        let palette_ref = &theme_palette;
         let slots_ref = &slots;
         let next_ref = &next_idx;
         let stop_ref = &stop;
@@ -156,6 +165,7 @@ pub(super) fn load_xlsb_from_bytes(
                     &meta_sheets[idx],
                     style_ids_ref,
                     sst_ref,
+                    palette_ref,
                     control,
                 );
                 if res.is_err() {

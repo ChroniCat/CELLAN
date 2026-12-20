@@ -52,6 +52,9 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
         if let Some(percent) = sz.zoom_scale {
             sheet.zoom_scale = percent;
         }
+        if sz.tab_color.is_some() {
+            sheet.tab_color = sz.tab_color;
+        }
         sheet.page = sz.page.clone();
         for (address,link) in &sz.links {sheet.hyperlinks.insert(*address, link.clone());}
         sheet.protection = sz.protection.clone().filter(|p|p.sheet || p.objects || p.scenarios);
@@ -1182,11 +1185,14 @@ fn load_rust_inner<'a>(
         for name in zip.file_names() {
             if name == "xl/vbaProject.bin" {
                 vba = true;
-            } else if name == "xl/styles.xml" {
+            } else if name.eq_ignore_ascii_case("xl/styles.xml") {
                 styles = true;
             } else if name == "docProps/custom.xml" || name == "xl/sheetcore/sources.xml" {
                 custom_props = true;
-            } else if name.starts_with("xl/theme/") {
+            } else if name.starts_with("xl/theme/")
+                || name.to_ascii_lowercase().starts_with("xl/theme/")
+                || name.to_ascii_lowercase().starts_with("theme/")
+            {
                 theme = true;
             } else if name.contains("worksheets/_rels/") {
                 sheet_rels = true;
@@ -10741,6 +10747,160 @@ mod tests {
         save(&path, &wb).expect("third save");
         let back = load(&path).expect("reload2");
         assert_eq!(back.sheets[0].tab_color, None);
+    }
+
+    #[test]
+    fn wps_theme_indexed_and_tinted_tab_colors_load_and_roundtrip() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wps_tab_colors.xlsx");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+
+        zw.start_file("[Content_Types].xml", opts).unwrap();
+        zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/Theme/CustomTheme.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet4.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet5.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet6.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#).unwrap();
+
+        zw.start_file("_rels/.rels", opts).unwrap();
+        zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#).unwrap();
+
+        zw.start_file("xl/workbook.xml", opts).unwrap();
+        zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="ThemeBase" sheetId="1" r:id="rId1"/>
+    <sheet name="ThemeTint" sheetId="2" r:id="rId2"/>
+    <sheet name="IndexedCustom" sheetId="3" r:id="rId3"/>
+    <sheet name="RgbTint" sheetId="4" r:id="rId4"/>
+    <sheet name="AutoNone" sheetId="5" r:id="rId5"/>
+    <sheet name="SysIndexed" sheetId="6" r:id="rId6"/>
+  </sheets>
+</workbook>"#).unwrap();
+
+        zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+        zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet4.xml"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet5.xml"/>
+  <Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet6.xml"/>
+  <Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId8" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="Theme/CustomTheme.xml"/>
+</Relationships>"#).unwrap();
+
+        zw.start_file("xl/Theme/CustomTheme.xml", opts).unwrap();
+        zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="WPSCustom">
+  <a:themeElements>
+    <a:clrScheme name="WPSCustom">
+      <a:dk1><a:srgbClr val="101010"/></a:dk1>
+      <a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="12AB34"/></a:accent1>
+      <a:accent2><a:srgbClr val="E05A2B"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="4472C4"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#).unwrap();
+
+        let mut idx_xml = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
+  <colors><indexedColors>"#);
+        for i in 0..16 {
+            if i == 10 {
+                idx_xml.push_str(r#"<rgbColor rgb="0033CC99"/>"#);
+            } else {
+                idx_xml.push_str(r#"<rgbColor rgb="00000000"/>"#);
+            }
+        }
+        idx_xml.push_str("</indexedColors></colors></styleSheet>");
+        zw.start_file("xl/styles.xml", opts).unwrap();
+        zw.write_all(idx_xml.as_bytes()).unwrap();
+
+        let sheet_tags = [
+            (1, r#"<tabColor theme="4"/>"#),
+            (2, r#"<tabColor theme="5" tint="0.4"/>"#),
+            (3, r#"<tabColor indexed="10"/>"#),
+            (4, r#"<tabColor rgb="FFFF0000" tint="-0.25"/>"#),
+            (5, r#"<tabColor auto="1"/>"#),
+            (6, r#"<tabColor indexed="64"/>"#),
+        ];
+        for (i, tc) in sheet_tags {
+            zw.start_file(format!("xl/worksheets/sheet{i}.xml"), opts).unwrap();
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr>{tc}</sheetPr><sheetData><row r="1"><c r="A1"><v>{i}</v></c></row></sheetData></worksheet>"#
+            );
+            zw.write_all(xml.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+
+        let expected_tint = crate::style_theme::tint_rgb([0xE0, 0x5A, 0x2B], 0.4);
+        let expected_rgb_tint = crate::style_theme::tint_rgb([0xFF, 0x00, 0x00], -0.25);
+
+        let mut wb = load(&path).expect("load WPS theme/indexed tabColor workbook");
+        assert_eq!(wb.sheets[0].tab_color, Some([0x12, 0xAB, 0x34]));
+        assert_eq!(wb.sheets[1].tab_color, Some(expected_tint));
+        assert_eq!(wb.sheets[2].tab_color, Some([0x33, 0xCC, 0x99]));
+        assert_eq!(wb.sheets[3].tab_color, Some(expected_rgb_tint));
+        assert_eq!(wb.sheets[4].tab_color, None);
+        assert_eq!(wb.sheets[5].tab_color, None);
+        assert!(wb.sheets.iter().all(|s| !s.tab_color_dirty));
+
+        let lay_map = crate::merges::load_layout(&path).expect("load_layout");
+        assert_eq!(lay_map["ThemeBase"].tab_color, Some([0x12, 0xAB, 0x34]));
+        assert_eq!(lay_map["ThemeTint"].tab_color, Some(expected_tint));
+        assert_eq!(lay_map["IndexedCustom"].tab_color, Some([0x33, 0xCC, 0x99]));
+
+        // Unrelated cell edit must keep original <tabColor theme="4"/> untouched on disk
+        wb.sheets[0].set(0, 1, Cell { value: Value::Number(42.0), formula: None });
+        save(&path, &wb).expect("save unrelated edit");
+        let s1_xml = String::from_utf8(crate::fixups::read_part_file(&path, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        assert!(s1_xml.contains(r#"<tabColor theme="4"/>"#), "original theme tabColor should remain untouched: {s1_xml}");
+        let reopened = load(&path).expect("reload after unrelated edit");
+        assert_eq!(reopened.sheets[0].tab_color, Some([0x12, 0xAB, 0x34]));
+        assert_eq!(reopened.sheets[1].tab_color, Some(expected_tint));
+        assert_eq!(reopened.sheets[2].tab_color, Some([0x33, 0xCC, 0x99]));
+
+        // Explicit edit & clear replace/strip theme tabColor cleanly
+        let mut wb = reopened;
+        wb.sheets[0].tab_color = None;
+        wb.sheets[0].tab_color_dirty = true;
+        wb.sheets[1].tab_color = Some([0xC0, 0x00, 0x00]);
+        wb.sheets[1].tab_color_dirty = true;
+        save(&path, &wb).expect("save tabColor edits");
+        let after = load(&path).expect("reload after tabColor edits");
+        assert_eq!(after.sheets[0].tab_color, None);
+        assert_eq!(after.sheets[1].tab_color, Some([0xC0, 0x00, 0x00]));
+        assert_eq!(after.sheets[2].tab_color, Some([0x33, 0xCC, 0x99]));
     }
 
     #[test]

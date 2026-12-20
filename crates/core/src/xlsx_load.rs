@@ -1321,25 +1321,37 @@ impl ParsedStylesBook {
 pub(super) fn parse_styles_from_zip<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
 ) -> Result<ParsedStylesBook> {
-    let theme_xml = if let Some(idx) = zip.index_for_name("xl/theme/theme1.xml") {
-        zip.by_index(idx).ok().and_then(|mut f| {
-            crate::fixups::read_zip_entry_string_limited(&mut f, crate::fixups::MAX_META_PART_BYTES).ok()
+    parse_styles_from_zip_with_parts(zip, None, None)
+}
+
+fn parse_styles_from_zip_with_parts<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    styles_part: Option<&str>,
+    theme_part: Option<&str>,
+) -> Result<ParsedStylesBook> {
+    let theme_xml = crate::style_theme::read_theme_xml_from_zip(zip, theme_part);
+    let resolved_styles = styles_part
+        .and_then(|part| {
+            if zip.index_for_name(part).is_some() {
+                Some(part.to_owned())
+            } else {
+                zip.file_names()
+                    .find(|n| n.eq_ignore_ascii_case(part))
+                    .map(str::to_owned)
+            }
         })
-    } else {
-        let alt_name = zip
-            .file_names()
-            .find(|n| n.starts_with("xl/theme/") && n.ends_with(".xml"))
-            .map(str::to_owned);
-        alt_name.and_then(|name| {
-            zip.by_name(&name).ok().and_then(|mut f| {
-                crate::fixups::read_zip_entry_string_limited(&mut f, crate::fixups::MAX_META_PART_BYTES).ok()
-            })
-        })
-    };
-    let styles_xml = if zip.index_for_name("xl/styles.xml").is_some() {
-        xml_part(zip, "xl/styles.xml")?
-    } else {
-        String::new()
+        .or_else(|| {
+            if zip.index_for_name("xl/styles.xml").is_some() {
+                Some("xl/styles.xml".to_owned())
+            } else {
+                zip.file_names()
+                    .find(|n| n.eq_ignore_ascii_case("xl/styles.xml"))
+                    .map(str::to_owned)
+            }
+        });
+    let styles_xml = match resolved_styles.as_deref() {
+        Some(part) => xml_part(zip, part)?,
+        None => String::new(),
     };
     ParsedStylesBook::parse_xml(&styles_xml, theme_xml.as_deref())
 }
@@ -1463,8 +1475,10 @@ pub(super) fn header<R: Read + Seek>(
         return Ok(None);
     };
 
-    // Parse workbook.xml.rels -> relationship Id -> Type
+    // Parse workbook.xml.rels -> relationship Id -> Type, plus styles/theme targets
     let mut rel_types: HashMap<String, String> = HashMap::new();
+    let mut styles_part: Option<String> = None;
+    let mut theme_part: Option<String> = None;
     {
         let mut r = Reader::from_str(rels_str);
         loop {
@@ -1474,16 +1488,31 @@ pub(super) fn header<R: Read + Seek>(
                 {
                     let mut id = None;
                     let mut typ = None;
+                    let mut target = None;
                     let mut external = false;
                     for a in e.attributes().flatten() {
                         match local_attr_name(a.key.as_ref()) {
                             "Id" => id = Some(a.value.into_owned()),
                             "Type" => typ = Some(a.value.into_owned()),
+                            "Target" => target = Some(crate::model::xml_unescape(&a.value)),
                             "TargetMode" => external = a.value.eq_ignore_ascii_case("External"),
                             _ => {}
                         }
                     }
                     if !external {
+                        if let (Some(typ_ref), Some(target)) = (typ.as_deref(), target.as_deref()) {
+                            if styles_part.is_none() && typ_ref.ends_with("/styles") {
+                                styles_part = Some(crate::fixups::resolve_target(
+                                    "xl/_rels/workbook.xml.rels",
+                                    target,
+                                ));
+                            } else if theme_part.is_none() && typ_ref.ends_with("/theme") {
+                                theme_part = Some(crate::fixups::resolve_target(
+                                    "xl/_rels/workbook.xml.rels",
+                                    target,
+                                ));
+                            }
+                        }
                         if let (Some(id), Some(typ)) = (id, typ) {
                             rel_types.insert(id, typ);
                         }
@@ -1549,7 +1578,8 @@ pub(super) fn header<R: Read + Seek>(
         return Ok(None);
     }
 
-    let parsed_styles = parse_styles_from_zip(src)?;
+    let parsed_styles =
+        parse_styles_from_zip_with_parts(src, styles_part.as_deref(), theme_part.as_deref())?;
     let dynamic = if rels_str.contains("sheetMetadata") {
         dynamic_indices_generic(src, rels_str)?
     } else {
@@ -2952,7 +2982,13 @@ pub(super) fn worksheets<'a>(
                             loaded.sheet.spilled.extend(tails);
                         }
                     }
-                    let mut layout = crate::merges::sheet_layout(&shell, dxfs, dxf_ext);
+                    let mut layout = crate::merges::sheet_layout_with_palettes(
+                        &shell,
+                        dxfs,
+                        dxf_ext,
+                        &style_lookup.parsed.theme_palette,
+                        &style_lookup.parsed.indexed_palette,
+                    );
                     loaded.row_layout.apply_to(&mut layout);
                     loaded.layout = Some(layout);
                     loaded.sheet.page = crate::page::parse_page_setup(&shell);

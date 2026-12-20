@@ -227,6 +227,7 @@ pub(super) struct XlsbBookMeta {
     pub sheets: Vec<XlsbSheetMeta>,
     pub style_part: Option<String>,
     pub sst_part: Option<String>,
+    pub theme_part: Option<String>,
     pub is_1904: bool,
     pub precision_as_displayed: bool,
     pub compatibility_version: u32,
@@ -343,22 +344,16 @@ fn styles(data: impl Read, palette: &[[u8; 3]], wb: &mut Workbook) -> Result<Vec
 
 /// Read theme palette directly from an already-open `ZipArchive` without reopening the file
 /// or calling `zip.by_index(i)`.
+#[cfg(test)]
 pub(super) fn theme_palette<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Vec<[u8; 3]> {
-    let read_str = |z: &mut zip::ZipArchive<R>, name: &str| -> Option<String> {
-        let mut s = String::new();
-        BufReader::with_capacity(STREAM_BUF_CAP, z.by_name(name).ok()?)
-            .read_to_string(&mut s)
-            .ok()?;
-        Some(s)
-    };
-    let theme_xml = read_str(zip, "xl/theme/theme1.xml").or_else(|| {
-        let alt = zip
-            .file_names()
-            .find(|n| n.starts_with("xl/theme/") && n.ends_with(".xml"))
-            .map(str::to_owned)?;
-        read_str(zip, &alt)
-    });
-    if let Some(xml) = theme_xml {
+    theme_palette_with_part(zip, None)
+}
+
+pub(super) fn theme_palette_with_part<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    theme_part: Option<&str>,
+) -> Vec<[u8; 3]> {
+    if let Some(xml) = crate::style_theme::read_theme_xml_from_zip(zip, theme_part) {
         let palette = crate::style_theme::parse_palette(&xml);
         if !palette.is_empty() {
             return palette;
@@ -367,16 +362,16 @@ pub(super) fn theme_palette<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Vec
     crate::style_theme::DEFAULT_THEME_PALETTE.to_vec()
 }
 
-pub(super) fn read_styles<R: Read + Seek>(
+pub(super) fn read_styles_with_palette<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     style_part: Option<&str>,
+    palette: &[[u8; 3]],
     wb: &mut Workbook,
 ) -> Result<Vec<u16>> {
     let Some(part) = style_part else {
         return Ok(Vec::new());
     };
-    let palette = theme_palette(zip);
-    styles(zip.by_name(part)?, &palette, wb)
+    styles(zip.by_name(part)?, palette, wb)
 }
 
 pub(super) fn read_shared_strings<R: Read + Seek>(
@@ -458,12 +453,17 @@ pub(super) fn load_sheet_from_stream(
     sh: &mut Sheet,
     ids: &[u16],
     sst: &[CellText],
+    palette: &[[u8; 3]],
 ) -> Result<(bool, Vec<crate::hyperlinks::RawLink>)> {
     let mut row = u32::MAX;
     let mut merges = Vec::new();
     let mut raw_links = Vec::new();
     let mut has_formulas = false;
     records(data, |id, b| match id {
+        0x0093 if b.len() >= 11 => {
+            // BrtWsProp: 3 bytes flags followed by 8-byte BrtColor (`brtcolorTab`).
+            sh.tab_color = color(&b[3..11], palette);
+        }
         0 if b.len() >= 4 => {
             let next_row = dword(b, 0);
             if next_row < 1_048_576 {
@@ -544,7 +544,7 @@ pub(super) fn load_sheet_from_stream(
 
 fn read_rels<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
-) -> Result<(HashMap<String, String>, Option<String>, Option<String>)> {
+) -> Result<(HashMap<String, String>, Option<String>, Option<String>, Option<String>)> {
     let mut rels = String::new();
     BufReader::with_capacity(STREAM_BUF_CAP, zip.by_name("xl/_rels/workbook.bin.rels")?)
         .read_to_string(&mut rels)?;
@@ -552,6 +552,7 @@ fn read_rels<R: Read + Seek>(
     let mut targets = HashMap::new();
     let mut style_part = None;
     let mut sst_part = None;
+    let mut theme_part = None;
     for n in doc.root_element().children().filter(|n| {
         n.is_element()
             && n.tag_name().name() == "Relationship"
@@ -569,6 +570,8 @@ fn read_rels<R: Read + Seek>(
             style_part = Some(part);
         } else if typ.ends_with("/sharedStrings") {
             sst_part = Some(part);
+        } else if typ.ends_with("/theme") {
+            theme_part = Some(part);
         } else if typ.ends_with("/worksheet") {
             targets.insert(rid.to_owned(), part);
         }
@@ -576,7 +579,7 @@ fn read_rels<R: Read + Seek>(
     if sst_part.is_none() && zip.index_for_name("xl/sharedStrings.bin").is_some() {
         sst_part = Some("xl/sharedStrings.bin".to_owned());
     }
-    Ok((targets, style_part, sst_part))
+    Ok((targets, style_part, sst_part, theme_part))
 }
 
 fn parse_book_records<R: BufRead>(
@@ -584,6 +587,7 @@ fn parse_book_records<R: BufRead>(
     targets: &HashMap<String, String>,
     style_part: Option<String>,
     sst_part: Option<String>,
+    theme_part: Option<String>,
 ) -> Result<XlsbBookMeta> {
     let mut sheets = Vec::new();
     let mut is_1904 = false;
@@ -619,6 +623,7 @@ fn parse_book_records<R: BufRead>(
         sheets,
         style_part,
         sst_part,
+        theme_part,
         is_1904,
         precision_as_displayed,
         compatibility_version,
@@ -628,9 +633,9 @@ fn parse_book_records<R: BufRead>(
 pub(super) fn read_book_meta<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
 ) -> Result<XlsbBookMeta> {
-    let (targets, style_part, sst_part) = read_rels(zip)?;
+    let (targets, style_part, sst_part, theme_part) = read_rels(zip)?;
     let reader = BufReader::with_capacity(STREAM_BUF_CAP, zip.by_name("xl/workbook.bin")?);
-    parse_book_records(reader, &targets, style_part, sst_part)
+    parse_book_records(reader, &targets, style_part, sst_part, theme_part)
 }
 
 /// Resolve worksheet name -> ZIP part map reusing an already-decompressed `xl/workbook.bin` buffer.
@@ -638,8 +643,8 @@ pub(super) fn sheet_parts_from_book<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     book_bytes: &[u8],
 ) -> Result<HashMap<String, String>> {
-    let (targets, style_part, sst_part) = read_rels(zip)?;
-    let meta = parse_book_records(book_bytes, &targets, style_part, sst_part)?;
+    let (targets, style_part, sst_part, theme_part) = read_rels(zip)?;
+    let meta = parse_book_records(book_bytes, &targets, style_part, sst_part, theme_part)?;
     Ok(meta.sheets.into_iter().map(|s| (s.name, s.part)).collect())
 }
 
@@ -819,5 +824,78 @@ mod tests {
         assert_eq!((parsed_int.r, parsed_int.c), (2, 0));
         assert_eq!(parsed_int.rid, None);
         assert_eq!(parsed_int.location.as_deref(), Some("Sheet2!C5"));
+    }
+
+    #[test]
+    fn xlsb_load_decodes_brt_ws_prop_tab_color_rgb_theme_indexed_and_auto() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/real.xlsb");
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("tab_color.xlsb");
+        let base_sheet = crate::fixups::read_part_file(&fixture, "xl/worksheets/sheet1.bin").unwrap();
+
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&fixture).unwrap()).unwrap();
+        let palette = super::theme_palette(&mut zip);
+
+        // Locate BrtWsProp (0x0093 -> varint bytes [0x93, 0x01]) inside sheet1.bin
+        let mut pos = 0usize;
+        let mut wsprop_color_off = None;
+        while pos < base_sheet.len() {
+            let first = base_sheet[pos];
+            pos += 1;
+            let mut id = u16::from(first & 127);
+            if first & 128 != 0 {
+                id |= u16::from(base_sheet[pos] & 127) << 7;
+                pos += 1;
+            }
+            let mut len = 0usize;
+            for i in 0..4 {
+                let b = base_sheet[pos];
+                pos += 1;
+                len |= usize::from(b & 127) << (7 * i);
+                if b < 128 {
+                    break;
+                }
+            }
+            if id == 0x0093 {
+                assert!(len >= 11);
+                wsprop_color_off = Some(pos + 3);
+                break;
+            }
+            pos += len;
+        }
+        let color_off = wsprop_color_off.expect("real.xlsb sheet1.bin must contain BrtWsProp");
+
+        // 1) Original auto color -> None
+        let (orig_wb, _) = super::super::load_xlsb(&fixture, false, None).unwrap();
+        assert_eq!(orig_wb.sheets[0].tab_color, None);
+
+        let tint_i16: i16 = 13107;
+        let tint_bytes = tint_i16.to_le_bytes();
+        let expected_theme = crate::style_theme::tint_rgb(
+            palette[crate::style_theme::scheme_index(4)],
+            tint_i16 as f32 / 32767.0,
+        );
+
+        let cases: [([u8; 8], Option<[u8; 3]>); 4] = [
+            // Auto
+            ([0x00, 64, 0, 0, 0, 0, 0, 0], None),
+            // RGB #92D050
+            ([0x05, 0, 0, 0, 0x92, 0xD0, 0x50, 0xFF], Some([0x92, 0xD0, 0x50])),
+            // Theme 4 + tint
+            ([0x06, 4, tint_bytes[0], tint_bytes[1], 0, 0, 0, 0], Some(expected_theme)),
+            // Indexed 10 (Red)
+            ([0x02, 10, 0, 0, 0, 0, 0, 0], Some([255, 0, 0])),
+        ];
+
+        for (brt_color, want) in cases {
+            std::fs::copy(&fixture, &path).unwrap();
+            let mut sheet_bin = base_sheet.clone();
+            sheet_bin[color_off..color_off + 8].copy_from_slice(&brt_color);
+            crate::patch::append_entry(&path, "xl/worksheets/sheet1.bin", &sheet_bin).unwrap();
+            let (wb, _) = super::super::load_xlsb(&path, false, None).unwrap();
+            assert_eq!(wb.sheets[0].tab_color, want, "BrtColor={brt_color:02X?}");
+            assert!(!wb.sheets[0].tab_color_dirty);
+        }
     }
 }

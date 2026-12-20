@@ -29,13 +29,26 @@ pub struct XfResolved {
 }
 
 /// 一份工作簿的主题与颜色解析信息：调色板 + 每个 cellXfs 的主题引用与实算颜色 + 每张表每格的 xf 序号
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ThemeBook {
     pub palette: Vec<[u8; 3]>,
+    pub indexed_palette: [[u8; 3]; 64],
     pub xfs: Vec<XfTheme>,
     pub resolved: Vec<XfResolved>,
     /// 工作表部件名 → (行,列) → cellXfs 序号
     pub cells: HashMap<String, HashMap<(u32, u32), u16>>,
+}
+
+impl Default for ThemeBook {
+    fn default() -> Self {
+        Self {
+            palette: Vec::new(),
+            indexed_palette: DEFAULT_INDEXED_PALETTE,
+            xfs: Vec::new(),
+            resolved: Vec::new(),
+            cells: HashMap::new(),
+        }
+    }
 }
 
 /// Office 默认主题 12 色（当工作簿未内嵌 theme1.xml 时的标准回退：dk1, lt1, dk2, lt2, accent1..6, hlink, folHlink）
@@ -68,7 +81,7 @@ pub(crate) const DEFAULT_INDEXED_PALETTE: [[u8; 3]; 64] = [
     [128, 0, 128],   [128, 0, 0],     [0, 128, 128],   [0, 0, 255],
     [0, 204, 255],   [204, 255, 255], [204, 255, 204], [255, 255, 153],
     [153, 204, 255], [255, 153, 204], [204, 153, 255], [255, 204, 153],
-    [51, 102, 255],  [51, 204, 204],  [153, 204, 0],   [255, 255, 0],
+    [51, 102, 255],  [51, 204, 204],  [153, 204, 0],   [255, 204, 0],
     [255, 153, 0],   [255, 102, 0],   [102, 102, 153], [150, 150, 150],
     [0, 51, 102],    [51, 153, 102],  [0, 51, 0],      [51, 51, 0],
     [153, 51, 0],    [153, 51, 102],  [51, 51, 153],   [51, 51, 51],
@@ -82,11 +95,107 @@ fn read_zip_str<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
 ) -> Option<String> {
-    use std::io::Read;
     let mut f = zip.by_name(name).ok()?;
-    let mut s = String::new();
-    f.read_to_string(&mut s).ok()?;
-    Some(s)
+    crate::fixups::read_zip_entry_string_limited(&mut f, crate::fixups::MAX_META_PART_BYTES).ok()
+}
+
+pub(crate) fn read_zip_text_ci<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Option<String> {
+    if let Some(s) = read_zip_str(zip, name) {
+        return Some(s);
+    }
+    let matched = zip
+        .file_names()
+        .find(|n| n.eq_ignore_ascii_case(name))
+        .map(str::to_owned)?;
+    read_zip_str(zip, &matched)
+}
+
+pub(crate) fn parse_workbook_style_theme_rels(rels_xml: &str) -> (Option<String>, Option<String>) {
+    let mut styles_part = None;
+    let mut theme_part = None;
+    let mut r = Reader::from_str(rels_xml);
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if local_name(e.name().as_ref()) == "Relationship" =>
+            {
+                let mut typ = None;
+                let mut target = None;
+                let mut external = false;
+                for a in e.attributes().flatten() {
+                    let k = local_name(a.key.as_ref());
+                    let v = crate::model::xml_unescape(&a.value.to_string());
+                    match k {
+                        "Type" => typ = Some(v),
+                        "Target" => target = Some(v),
+                        "TargetMode" => external = v.eq_ignore_ascii_case("External"),
+                        _ => {}
+                    }
+                }
+                if external {
+                    continue;
+                }
+                if let (Some(typ), Some(target)) = (typ, target) {
+                    if styles_part.is_none() && typ.ends_with("/styles") {
+                        styles_part = Some(crate::fixups::resolve_target(
+                            "xl/_rels/workbook.xml.rels",
+                            &target,
+                        ));
+                    } else if theme_part.is_none() && typ.ends_with("/theme") {
+                        theme_part = Some(crate::fixups::resolve_target(
+                            "xl/_rels/workbook.xml.rels",
+                            &target,
+                        ));
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    (styles_part, theme_part)
+}
+
+pub(crate) fn read_theme_xml_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    rels_theme_part: Option<&str>,
+) -> Option<String> {
+    if let Some(part) = rels_theme_part
+        && let Some(xml) = read_zip_text_ci(zip, part)
+    {
+        return Some(xml);
+    }
+    if let Some(xml) = read_zip_text_ci(zip, "xl/theme/theme1.xml") {
+        return Some(xml);
+    }
+    let alt_xl = zip
+        .file_names()
+        .find(|n| {
+            let low = n.to_ascii_lowercase();
+            low.starts_with("xl/theme/") && low.ends_with(".xml") && !low.ends_with("thememanager.xml")
+        })
+        .map(str::to_owned);
+    if let Some(name) = alt_xl
+        && let Some(xml) = read_zip_str(zip, &name)
+    {
+        return Some(xml);
+    }
+    if let Some(xml) = read_zip_text_ci(zip, "theme/theme/theme1.xml") {
+        return Some(xml);
+    }
+    let alt_any = zip
+        .file_names()
+        .find(|n| {
+            let low = n.to_ascii_lowercase();
+            (low.starts_with("theme/") || low.contains("/theme/"))
+                && low.ends_with(".xml")
+                && !low.ends_with("thememanager.xml")
+        })
+        .map(str::to_owned);
+    alt_any.and_then(|name| read_zip_str(zip, &name))
 }
 
 /// 解析 xl/styles.xml + xl/theme/*.xml，并读取每张表的 `s=` 序号
@@ -105,20 +214,21 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
     sheet_parts: &[String],
 ) -> ThemeBook {
     let mut out = ThemeBook::default();
-    let theme_xml = read_zip_str(zip, "xl/theme/theme1.xml").or_else(|| {
-        let alt_name = zip
-            .file_names()
-            .find(|n| n.starts_with("xl/theme/") && n.ends_with(".xml"))
-            .map(str::to_owned)?;
-        read_zip_str(zip, &alt_name)
-    });
-    if let Some(theme) = theme_xml {
+    let (styles_part, theme_part) = read_zip_text_ci(zip, "xl/_rels/workbook.xml.rels")
+        .map(|rels| parse_workbook_style_theme_rels(&rels))
+        .unwrap_or((None, None));
+    if let Some(theme) = read_theme_xml_from_zip(zip, theme_part.as_deref()) {
         out.palette = parse_palette(&theme);
     }
     if out.palette.is_empty() {
         out.palette = DEFAULT_THEME_PALETTE.to_vec();
     }
-    if let Some(styles) = read_zip_str(zip, "xl/styles.xml") {
+    let styles_xml = styles_part
+        .as_deref()
+        .and_then(|p| read_zip_text_ci(zip, p))
+        .or_else(|| read_zip_text_ci(zip, "xl/styles.xml"));
+    if let Some(styles) = styles_xml {
+        out.indexed_palette = parse_indexed_palette(&styles);
         let (xfs, resolved) = parse_styles_with_palette(&styles, &out.palette);
         out.xfs = xfs;
         out.resolved = resolved;
@@ -247,14 +357,19 @@ fn parse_color_tag(
     palette: &[[u8; 3]],
     indexed_palette: &[[u8; 3]; 64],
 ) -> ParsedColor {
+    let mut auto_attr = false;
     let mut rgb_attr: Option<String> = None;
     let mut theme_attr: Option<u8> = None;
     let mut indexed_attr: Option<u32> = None;
     let mut tint: f32 = 0.0;
     for a in e.attributes().flatten() {
         let k = local_name(a.key.as_ref());
-        let v = a.value.to_string();
+        let v = crate::model::xml_unescape(&a.value.to_string());
         match k {
+            "auto" => {
+                let t = v.trim();
+                auto_attr = t == "1" || t.eq_ignore_ascii_case("true");
+            }
             "rgb" => rgb_attr = Some(v),
             "theme" => {
                 if let Ok(n) = v.trim().parse::<u32>() {
@@ -267,29 +382,34 @@ fn parse_color_tag(
                 }
             }
             "tint" => {
-                if let Ok(f) = v.trim().parse::<f32>() {
-                    tint = f;
+                if let Ok(f) = v.trim().parse::<f32>()
+                    && f.is_finite()
+                {
+                    tint = f.clamp(-1.0, 1.0);
                 }
             }
             _ => {}
         }
     }
-    let theme = theme_attr.map(|idx| ThemeRef { idx, tint });
-    let rgb = if let Some(t) = theme {
-        palette
-            .get(scheme_index(t.idx))
-            .map(|base| tint_rgb(*base, t.tint))
-    } else if let Some(hex) = rgb_attr.as_deref().and_then(hex6) {
-        Some(tint_rgb(hex, tint))
-    } else if let Some(idx) = indexed_attr {
-        if (idx as usize) < indexed_palette.len() {
-            Some(tint_rgb(indexed_palette[idx as usize], tint))
-        } else {
-            None
-        }
+    if auto_attr && theme_attr.is_none() && rgb_attr.is_none() && indexed_attr.is_none() {
+        return ParsedColor::default();
+    }
+    let pal = if palette.is_empty() {
+        &DEFAULT_THEME_PALETTE[..]
     } else {
-        None
+        palette
     };
+    let theme = theme_attr.map(|idx| ThemeRef { idx, tint });
+    let rgb = theme
+        .and_then(|t| pal.get(scheme_index(t.idx)).map(|base| tint_rgb(*base, t.tint)))
+        .or_else(|| rgb_attr.as_deref().and_then(hex6).map(|hex| tint_rgb(hex, tint)))
+        .or_else(|| {
+            indexed_attr.and_then(|idx| {
+                indexed_palette
+                    .get(idx as usize)
+                    .map(|base| tint_rgb(*base, tint))
+            })
+        });
     ParsedColor { theme, rgb }
 }
 
