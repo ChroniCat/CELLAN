@@ -1132,3 +1132,212 @@ fn page_layout_and_page_break_preview_do_not_map_page_canvas_scroll_through_row_
         assert_eq!(app.sel, (1_500, 0));
     }
 }
+
+#[test]
+fn cross_feature_filter_jump_tightens_scrollbar_and_blank_col_delete_preserves_axes() {
+    let _env = crate::test_env::TestEnv::new("filter-scroll-bounds-synergy");
+    crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    let mut app = make_app(&ctx);
+    // Use a narrow horizontal viewport (560px < 10 cols * 72px = 720px) so horizontal scrolling
+    // and post-delete horizontal reclaim are both actively exercised alongside vertical filtering.
+    app.interaction.last_view = egui::vec2(560.0, 600.0);
+
+    // 10,000 data rows x 10 cols (A1:J10001), frozen header row 0, every 5th row = MATCH (2,000 rows),
+    // plus trailing whitespace ghost cells far out at row 10,500 / col 50.
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.freeze = Some((1, 0));
+        for c in 0..10u32 {
+            sh.set(0, c, cell_text(&format!("Col{}", c + 1)));
+        }
+        for i in 1..=10_000u32 {
+            sh.set(i, 0, cell_text(if i % 5 == 0 { "MATCH" } else { "OTHER" }));
+            sh.set(i, 1, cell_num(i as f64));
+            sh.set(i, 9, cell_num((i * 10) as f64));
+        }
+        // Ghost whitespace cells far beyond real data must NOT inflate visual scroll bounds.
+        sh.set(10_500, 50, cell_text("   \t "));
+        sh.set(10_600, 60, cell_text(""));
+        sh.filter = Some(Filter::new(0, 0, 10_000, 9));
+    }
+
+    let view_w = (app.interaction.last_view.x - crate::HEAD_W).max(1.0);
+    let view_h = (app.interaction.last_view.y - crate::HEAD_H).max(1.0);
+
+    // Pre-filter: verify tight visual bounds ignore ghost whitespace, and scroll down to row 8,000.
+    let vb_before = crate::grid::scroll_bounds::compute_sheet_visual_bounds(&app.wb, 0, None);
+    assert_eq!((vb_before.max_row, vb_before.max_col), (10_000, 9));
+    let (cols_before, rows_before) = app.view_axes();
+    let frozen_h_before = rows_before.pos(1);
+    let vbounds_before = crate::grid::scroll_bounds::compute_vertical_scroll_bounds(
+        &rows_before,
+        vb_before,
+        (0, 0),
+        (0, 0),
+        view_h,
+        frozen_h_before,
+        0.0,
+    );
+    let hbounds_before = crate::grid::scroll_bounds::compute_horizontal_scroll_bounds(
+        &cols_before,
+        vb_before,
+        (0, 0),
+        (0, 0),
+        view_w,
+        0.0,
+        0.0,
+    );
+    assert!(
+        hbounds_before.content_total < cols_before.pos(13),
+        "10-col sheet must stay tight despite col 50/60 ghost whitespace: got {}",
+        hbounds_before.content_total
+    );
+
+    // Scroll to row 8,000, breach wheel soft-stop, and put active cell on hidden-to-be row 8,001.
+    app.doc.view.scroll = egui::vec2(180.0, rows_before.pos(8_000) - frozen_h_before);
+    app.interaction.scroll_target = Some(egui::vec2(180.0, rows_before.pos(8_200)));
+    app.interaction.wheel_soft_stop.y.breached = true;
+    app.interaction.wheel_soft_stop.y.last_scroll_px = Some(vbounds_before.content_max_scroll + 300.0);
+    app.interaction.wheel_soft_stop.y.last_content_max = Some(vbounds_before.content_max_scroll);
+    app.sel = (8_001, 1);
+    app.sel_end = (8_001, 1);
+
+    // 1. Apply filter down to 2,000 rows: viewport jumps to top AND vertical scrollbar tightens ~5x!
+    apply_popup_search_enter(&mut app, &ctx, (0, 0, 10_000, 9), 0, "MATCH");
+    assert_eq!(app.wb.sheet(0).hidden_rows.len(), 8_000);
+    assert_eq!(app.doc.view.scroll.y, 0.0, "filter apply must jump to top of filtered results");
+    assert_eq!(app.doc.view.scroll.x, 180.0, "filter apply must preserve scroll.x");
+    assert!(app.interaction.scroll_target.is_none());
+    assert_eq!(app.sel, (5, 1), "hidden active cell must relocate to first matching row");
+
+    let (cols_filt, rows_filt) = app.view_axes();
+    let frozen_h_filt = rows_filt.pos(1);
+    let vb_filt = crate::grid::scroll_bounds::compute_sheet_visual_bounds(&app.wb, 0, None);
+    let vbounds_filt = crate::grid::scroll_bounds::compute_vertical_scroll_bounds(
+        &rows_filt,
+        vb_filt,
+        app.sel,
+        app.sel_end,
+        view_h,
+        frozen_h_filt,
+        app.doc.view.scroll.y,
+    );
+    let frac_before = vbounds_before.body_view / vbounds_before.scrollbar_total;
+    let frac_filt = vbounds_filt.body_view / vbounds_filt.scrollbar_total;
+    let ratio = frac_filt / frac_before;
+    assert!(
+        (4.8..=5.2).contains(&ratio),
+        "filtering 10k->2k must immediately tighten vertical thumb ~5x, got ratio={ratio:.2}"
+    );
+
+    // Filtered vertical drag tooltip at row 500 (100th visible match) reports accurate filtered count.
+    let prefix = crate::grid::scroll_bounds::HiddenPrefixIndex::from_hidden(&app.wb.sheet(0).hidden_rows);
+    let tip = crate::grid::scroll_bounds::format_vertical_drag_tooltip(
+        app.wb.sheet(0),
+        &rows_filt,
+        frozen_h_filt,
+        1,
+        rows_filt.pos(500) - frozen_h_filt,
+        vb_filt,
+        Some(&prefix),
+        false,
+    );
+    assert_eq!(tip, "第 100 / 2,000 条（行 501）");
+
+    // Wheel soft-stop must re-arm at the tightened filtered boundary even though it was breached before.
+    let stopped_y = crate::grid::scroll_bounds::apply_wheel_soft_boundary(
+        vbounds_filt.content_max_scroll,
+        200.0,
+        vbounds_filt.content_max_scroll,
+        vbounds_filt.hard_max_scroll,
+        true,
+        2.0,
+        &mut app.interaction.wheel_soft_stop.y,
+    );
+    assert_eq!(
+        stopped_y, vbounds_filt.content_max_scroll,
+        "wheel soft-stop must re-arm after filter tightens vertical content_max_scroll"
+    );
+
+    // 2. While filtered, select K:XFD and scroll far right into blank void: neither axis blows up,
+    //    and deleting K:XFD immediately reclaims horizontal scroll without disturbing vertical filter state!
+    app.sel = (0, 10);
+    app.sel_end = (sheetcore::sync::MAX_ROWS - 1, sheetcore::sync::MAX_COLS - 1);
+    app.doc.view.scroll.x = 3_200.0;
+    let h_sel_k_xfd = crate::grid::scroll_bounds::compute_horizontal_scroll_bounds(
+        &cols_filt,
+        vb_filt,
+        app.sel,
+        app.sel_end,
+        view_w,
+        0.0,
+        0.0,
+    );
+    let v_sel_k_xfd = crate::grid::scroll_bounds::compute_vertical_scroll_bounds(
+        &rows_filt,
+        vb_filt,
+        app.sel,
+        app.sel_end,
+        view_h,
+        frozen_h_filt,
+        app.doc.view.scroll.y,
+    );
+    assert!(
+        (h_sel_k_xfd.scrollbar_total - hbounds_before.scrollbar_total).abs() < 1.0,
+        "selecting K:XFD must not explode horizontal scrollbar"
+    );
+    assert!(
+        (v_sel_k_xfd.scrollbar_total - vbounds_filt.scrollbar_total).abs() < 1.0,
+        "selecting K:XFD must not explode filtered vertical scrollbar"
+    );
+
+    crate::structural_ops::structural(
+        &mut app,
+        sheetcore::structural::Structural::DeleteCols {
+            at: 10,
+            n: sheetcore::sync::MAX_COLS - 10,
+        },
+    );
+    assert!(app.sel.1 <= 9 && app.sel_end.1 <= 9);
+    assert!(
+        app.doc.view.scroll.x <= hbounds_before.content_max_scroll + 1.0,
+        "deleting K:XFD must immediately reclaim horizontal scroll, got {}",
+        app.doc.view.scroll.x
+    );
+    assert_eq!(app.doc.view.scroll.y, 0.0, "deleting blank cols must not disrupt vertical filter scroll");
+    assert_eq!(app.wb.sheet(0).hidden_rows.len(), 8_000, "filtered rows remain intact");
+
+    // 3. Clear filter -> right-click cell filter at row 5,000 anchors in place AND tightens vertical scrollbar ~5x!
+    assert!(app.clear_filter_criteria());
+    assert!(app.wb.sheet(0).hidden_rows.is_empty());
+    let (_, rows_unfilt) = app.view_axes();
+    let frozen_h_unfilt = rows_unfilt.pos(1);
+    let target_rel_y = 220.0_f32;
+    app.doc.view.scroll = egui::vec2(50.0, rows_unfilt.pos(5_000) - frozen_h_unfilt - target_rel_y);
+    app.sel = (5_000, 0);
+    app.sel_end = (5_000, 0);
+    app.filter_by_cell_value();
+
+    let (_, rows_cell_filt) = app.view_axes();
+    let frozen_h_cf = rows_cell_filt.pos(1);
+    let new_rel_y = rows_cell_filt.pos(5_000) - frozen_h_cf - app.doc.view.scroll.y;
+    assert!(
+        (new_rel_y - target_rel_y).abs() < 0.05,
+        "right-click cell filter must anchor row 5000 at {target_rel_y}, got {new_rel_y}"
+    );
+    let vbounds_cf = crate::grid::scroll_bounds::compute_vertical_scroll_bounds(
+        &rows_cell_filt,
+        crate::grid::scroll_bounds::compute_sheet_visual_bounds(&app.wb, 0, None),
+        app.sel,
+        app.sel_end,
+        view_h,
+        frozen_h_cf,
+        app.doc.view.scroll.y,
+    );
+    assert!(
+        (vbounds_cf.content_total - vbounds_filt.content_total).abs() < 1.0,
+        "right-click cell filter must simultaneously tighten vertical scrollbar extent"
+    );
+}
