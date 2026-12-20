@@ -2113,7 +2113,18 @@ fn serialize_page_canonical(
     count
 }
 
-type StateHashCacheKey = (bool, [u8; 32], Vec<crate::store::CellVersion>);
+/// V2 页级 Merkle 状态根前缀（与旧版 64 字符十六进制 V1 顺序 SHA-256 严格区分，零歧义）
+const STATE_HASH_V2_PREFIX: &str = "v2:";
+const STATE_HASH_KIND_V1: u8 = 0;
+const STATE_HASH_KIND_V1_LOSSY: u8 = 1;
+const STATE_HASH_KIND_V2: u8 = 2;
+
+#[inline]
+pub fn is_v2_state_hash(h: &str) -> bool {
+    h.starts_with(STATE_HASH_V2_PREFIX)
+}
+
+type StateHashCacheKey = (u8, [u8; 32], Vec<crate::store::CellVersion>);
 
 fn state_hash_cache() -> &'static std::sync::Mutex<std::collections::VecDeque<(StateHashCacheKey, String)>> {
     static CACHE: std::sync::OnceLock<
@@ -2179,11 +2190,16 @@ fn workbook_meta_fingerprint(wb: &Workbook) -> [u8; 32] {
 
 fn workbook_state_hash_inner(wb: &Workbook, legacy_v1_lossy: bool) -> String {
     let total_pages: usize = wb.sheets.iter().map(|s| s.cells().page_count()).sum();
+    let kind = if legacy_v1_lossy {
+        STATE_HASH_KIND_V1_LOSSY
+    } else {
+        STATE_HASH_KIND_V1
+    };
     let cache_key = if total_pages >= 4 {
         // Revision numbers are local to a store. Retain lineage as well so
         // independently loaded or divergently edited snapshots cannot alias.
         let versions = wb.sheets.iter().map(|s| s.cell_version().clone()).collect();
-        let key = (legacy_v1_lossy, workbook_meta_fingerprint(wb), versions);
+        let key = (kind, workbook_meta_fingerprint(wb), versions);
         if let Ok(guard) = state_hash_cache().lock() {
             if let Some((_, hit)) = guard.iter().find(|(k, _)| *k == key) {
                 return hit.clone();
@@ -2336,6 +2352,184 @@ fn workbook_state_hash_inner(wb: &Workbook, legacy_v1_lossy: bool) -> String {
     digest
 }
 
+fn compute_page_hash_v2(
+    pi: u32,
+    page: &crate::store::Page,
+    buf: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> ([u8; 32], u64) {
+    buf.clear();
+    let cnt = serialize_page_canonical(pi, page, false, buf, scratch);
+    let digest: [u8; 32] = if cnt == 0 {
+        [0u8; 32]
+    } else {
+        let mut ph = Sha256::new();
+        ph.update(b"CELLAN-WB-PAGE-V2\n");
+        ph.update(pi.to_le_bytes());
+        ph.update(buf.as_slice());
+        ph.update(cnt.to_le_bytes());
+        ph.finalize().into()
+    };
+    page.audit_v2_cache.set_for_page(pi, digest, cnt);
+    (digest, cnt)
+}
+
+/// V2 页级 Merkle 工作簿状态根：每张表对非空 256 行数据页独立计算叶摘要并缓存在 CoW `Page` 上，
+/// 单格修改仅重算脏页（其余未改页 O(1) 复用 `Page::audit_v2_cache`），冷加载仍走线程池并行。
+fn workbook_state_hash_v2_inner(
+    wb: &Workbook,
+    misses_out: Option<&std::sync::atomic::AtomicUsize>,
+) -> String {
+    let total_pages: usize = wb.sheets.iter().map(|s| s.cells().page_count()).sum();
+    let cache_key = if total_pages >= 4 {
+        let versions = wb.sheets.iter().map(|s| s.cell_version().clone()).collect();
+        let key = (STATE_HASH_KIND_V2, workbook_meta_fingerprint(wb), versions);
+        if let Ok(guard) = state_hash_cache().lock() {
+            if let Some((_, hit)) = guard.iter().find(|(k, _)| *k == key) {
+                return hit.clone();
+            }
+        }
+        Some(key)
+    } else {
+        None
+    };
+
+    let mut h = Sha256::new();
+    h.update(b"CELLAN-WB-STATE-V2\n");
+    h.update(if wb.date_system.is_1904() { b"D1904" } else { b"D1900" });
+
+    match &wb.protection {
+        Some(p) => {
+            h.update([1u8, u8::from(p.lock_structure), u8::from(p.lock_windows)]);
+            write_str(&mut h, &p.hash);
+            h.update(p.legacy.unwrap_or(0).to_le_bytes());
+        }
+        None => h.update([0u8]),
+    }
+
+    let mut names: Vec<(&str, i32, &str)> = wb
+        .names
+        .iter()
+        .filter(|(n, _, _)| !n.starts_with("_sc_") && !n.eq_ignore_ascii_case("_xlnm._FilterDatabase"))
+        .map(|(n, scope, f)| {
+            (
+                n.as_str(),
+                scope.map(|i| i as i32).unwrap_or(-1),
+                canonical_defined_name_formula(f),
+            )
+        })
+        .collect();
+    names.sort_unstable();
+    h.update((names.len() as u32).to_le_bytes());
+    for (n, scope, f) in names {
+        write_str(&mut h, n);
+        h.update(scope.to_le_bytes());
+        write_str(&mut h, f);
+    }
+
+    let max_threads = crate::formula::pool::max_workers().min(8);
+    let mut single_buf = Vec::new();
+    let mut single_scratch = Vec::new();
+
+    h.update((wb.sheets.len() as u32).to_le_bytes());
+    for sheet in &wb.sheets {
+        write_str(&mut h, &sheet.name);
+        h.update([u8::from(sheet.hidden), u8::from(sheet.very_hidden)]);
+        match &sheet.protection {
+            Some(sp) => {
+                h.update([1u8]);
+                write_str(&mut h, &sp.hash);
+                h.update(sp.legacy.unwrap_or(0).to_le_bytes());
+            }
+            None => h.update([0u8]),
+        }
+
+        let mut merges: Vec<(u32, u32, u32, u32)> = sheet.merges.iter().copied().collect();
+        merges.sort_unstable();
+        h.update((merges.len() as u32).to_le_bytes());
+        for (r1, c1, r2, c2) in merges {
+            h.update(r1.to_le_bytes());
+            h.update(c1.to_le_bytes());
+            h.update(r2.to_le_bytes());
+            h.update(c2.to_le_bytes());
+        }
+
+        let pages: Vec<(u32, &Arc<crate::store::Page>)> = sheet.cells().iter_pages().collect();
+        let mut results: Vec<([u8; 32], u64)> = vec![([0u8; 32], 0u64); pages.len()];
+        let mut misses: Vec<usize> = Vec::new();
+
+        for (idx, &(pi, page)) in pages.iter().enumerate() {
+            if let Some(hit) = page.audit_v2_cache.get_for_page(pi) {
+                results[idx] = hit;
+            } else {
+                misses.push(idx);
+            }
+        }
+        if let Some(counter) = misses_out {
+            counter.fetch_add(misses.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+
+        if misses.len() < 16 || max_threads <= 1 {
+            if !misses.is_empty() && single_buf.capacity() == 0 {
+                single_buf.reserve(64 * 1024);
+            }
+            for &idx in &misses {
+                let (pi, page) = pages[idx];
+                results[idx] = compute_page_hash_v2(pi, page, &mut single_buf, &mut single_scratch);
+            }
+        } else {
+            let workers = max_threads.min(misses.len() / 4).max(2);
+            let miss_out: Vec<std::sync::Mutex<([u8; 32], u64)>> =
+                (0..misses.len()).map(|_| std::sync::Mutex::new(([0u8; 32], 0u64))).collect();
+            let next_i = std::sync::atomic::AtomicUsize::new(0);
+            let misses_ref = &misses;
+            let pages_ref = &pages;
+            let out_ref = &miss_out;
+            crate::formula::pool::run_parallel(workers, |_| {
+                let mut buf = Vec::with_capacity(32 * 1024);
+                let mut scratch = Vec::new();
+                loop {
+                    let mi = next_i.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if mi >= misses_ref.len() {
+                        break;
+                    }
+                    let (pi, page) = pages_ref[misses_ref[mi]];
+                    let res = compute_page_hash_v2(pi, page, &mut buf, &mut scratch);
+                    *out_ref[mi].lock().unwrap_or_else(|e| e.into_inner()) = res;
+                }
+            });
+            for (mi, &idx) in misses.iter().enumerate() {
+                results[idx] = *miss_out[mi].lock().unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        let mut non_empty_pages = 0u64;
+        let mut total_cells = 0u64;
+        for (&(pi, _), &(digest, cnt)) in pages.iter().zip(results.iter()) {
+            if cnt > 0 {
+                h.update(pi.to_le_bytes());
+                h.update(cnt.to_le_bytes());
+                h.update(digest);
+                non_empty_pages += 1;
+                total_cells += cnt;
+            }
+        }
+        h.update(non_empty_pages.to_le_bytes());
+        h.update(total_cells.to_le_bytes());
+    }
+
+    let digest = format!("{STATE_HASH_V2_PREFIX}{}", hex_encode(&h.finalize()));
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = state_hash_cache().lock() {
+            if guard.len() >= 4 {
+                guard.pop_front();
+            }
+            guard.push_back((key, digest.clone()));
+        }
+    }
+    digest
+}
+
 /// 尝试从原磁盘路径加载未加密工作簿并核对其审计链头 `(doc_id, head_seq, expected_hash)`，
 /// 核验一致时将各工作表运行时 `Sheet.identity` 对齐到 `target` 以便后续 CoW 净差按逻辑表匹配。
 pub fn load_verified_recovery_baseline(
@@ -2353,7 +2547,7 @@ pub fn load_verified_recovery_baseline(
         .log
         .as_ref()
         .is_some_and(|l| l.doc_id == log.doc_id && l.head_seq() == log.head_seq());
-    if !same_doc || workbook_state_hash(&orig_wb) != expected_hash {
+    if !same_doc || !workbook_state_hash_matches(&orig_wb, expected_hash) {
         return None;
     }
     for osh in &mut orig_wb.sheets {
@@ -2410,7 +2604,21 @@ fn audit_snap_from_cell_view_v1_legacy(v: CellView<'_>) -> AuditSnap {
 }
 
 pub fn workbook_state_hash(wb: &Workbook) -> String {
+    workbook_state_hash_v2_inner(wb, None)
+}
+
+/// 旧版 V1 扁平顺序状态哈希（用于向后兼容验签历史 V1 文件）。
+pub fn workbook_state_hash_v1(wb: &Workbook) -> String {
     workbook_state_hash_inner(wb, false)
+}
+
+/// 按 `expected` 的版本前缀自动分发 V2 页级 Merkle 或 V1 顺序状态哈希并比对。
+pub fn workbook_state_hash_matches(wb: &Workbook, expected: &str) -> bool {
+    if is_v2_state_hash(expected) {
+        workbook_state_hash(wb) == expected
+    } else {
+        workbook_state_hash_v1(wb) == expected
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4100,7 +4308,10 @@ impl AuditLog {
 
     /// 全量密码学校验：哈希链 + ECDSA P-256 签名 + Rollup 锚点 + 协作联署 + 时钟顺序 + 工作簿业务状态根
     pub fn verify_against_workbook(&self, wb: &Workbook) -> AuditVerification {
-        let current_state_hash = workbook_state_hash(wb);
+        let current_state_hash = match self.head_state_hash() {
+            Some(exp) if !is_v2_state_hash(exp) => workbook_state_hash_v1(wb),
+            _ => workbook_state_hash(wb),
+        };
         let embedded_bytes = self.encoded_compact_len().unwrap_or(0);
         let strict = self.is_strict_tamper_alert();
         let mut res = AuditVerification {
@@ -7833,13 +8044,13 @@ mod tests {
         }
         let parallel_hash = workbook_state_hash(&wb);
 
-        // Compute the exact serial reference digest using `serialize_page_canonical` directly.
+        // Compute the exact serial V2 reference digest using `serialize_page_canonical` directly.
         let mut h = Sha256::new();
         let write_str = |h: &mut Sha256, s: &str| {
             h.update((s.len() as u32).to_le_bytes());
             h.update(s.as_bytes());
         };
-        h.update(b"CELLAN-WB-STATE-V1\n");
+        h.update(b"CELLAN-WB-STATE-V2\n");
         h.update(if wb.date_system.is_1904() { b"D1904" } else { b"D1900" });
         h.update([0u8]); // no workbook protection
         h.update(0u32.to_le_bytes()); // no defined names
@@ -7850,17 +8061,51 @@ mod tests {
         h.update(0u32.to_le_bytes()); // no merges
         let mut buf = Vec::new();
         let mut scratch = Vec::new();
+        let mut non_empty_pages = 0u64;
         let mut cnt = 0u64;
         for (pi, page) in sh.cells().iter_pages() {
             buf.clear();
-            cnt += serialize_page_canonical(pi, page, false, &mut buf, &mut scratch);
-            if !buf.is_empty() {
-                h.update(&buf);
+            let pcnt = serialize_page_canonical(pi, page, false, &mut buf, &mut scratch);
+            if pcnt > 0 {
+                let mut ph = Sha256::new();
+                ph.update(b"CELLAN-WB-PAGE-V2\n");
+                ph.update(pi.to_le_bytes());
+                ph.update(&buf);
+                ph.update(pcnt.to_le_bytes());
+                let pd: [u8; 32] = ph.finalize().into();
+                h.update(pi.to_le_bytes());
+                h.update(pcnt.to_le_bytes());
+                h.update(pd);
+                non_empty_pages += 1;
+                cnt += pcnt;
             }
         }
+        h.update(non_empty_pages.to_le_bytes());
         h.update(cnt.to_le_bytes());
-        let serial_hash = hex_encode(&h.finalize());
+        let serial_hash = format!("{STATE_HASH_V2_PREFIX}{}", hex_encode(&h.finalize()));
         assert_eq!(parallel_hash, serial_hash);
+
+        // Also keep V1 parallel-vs-serial equivalence verified for legacy files.
+        let parallel_v1 = workbook_state_hash_v1(&wb);
+        let mut h1 = Sha256::new();
+        h1.update(b"CELLAN-WB-STATE-V1\n");
+        h1.update(if wb.date_system.is_1904() { b"D1904" } else { b"D1900" });
+        h1.update([0u8]);
+        h1.update(0u32.to_le_bytes());
+        h1.update((wb.sheets.len() as u32).to_le_bytes());
+        write_str(&mut h1, &sh.name);
+        h1.update([u8::from(sh.hidden), u8::from(sh.very_hidden), 0u8]);
+        h1.update(0u32.to_le_bytes());
+        let mut cnt1 = 0u64;
+        for (pi, page) in sh.cells().iter_pages() {
+            buf.clear();
+            cnt1 += serialize_page_canonical(pi, page, false, &mut buf, &mut scratch);
+            if !buf.is_empty() {
+                h1.update(&buf);
+            }
+        }
+        h1.update(cnt1.to_le_bytes());
+        assert_eq!(parallel_v1, hex_encode(&h1.finalize()));
     }
 
     #[test]
@@ -8180,5 +8425,95 @@ mod tests {
         assert_eq!(decoded.rollups, shared.rollups);
         assert_eq!(decoded.blame, shared.blame);
         assert!(decoded.last_compacted.is_none());
+    }
+
+    #[test]
+    fn workbook_state_hash_v2_page_merkle_cache_reuses_unchanged_pages_and_verifies_v1_legacy() {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            for p in 0..40u32 {
+                let r = p * 256 + 3;
+                sh.set(r, 0, Cell { value: Value::Number(p as f64 * 10.0), formula: None });
+                sh.set(r, 1, Cell { value: Value::Text(format!("p-{p}").into()), formula: None });
+            }
+        }
+
+        // 1. Cold hash computes all 40 pages.
+        let m1 = std::sync::atomic::AtomicUsize::new(0);
+        let h1 = workbook_state_hash_v2_inner(&wb, Some(&m1));
+        assert!(is_v2_state_hash(&h1));
+        assert_eq!(m1.load(std::sync::atomic::Ordering::Relaxed), 40);
+
+        // 2. Single-cell edit on page 5 invalidates ONLY page 5 (1 page serialized, 39 reused!).
+        let baseline = wb.clone();
+        wb.sheets[0].set(5 * 256 + 3, 0, Cell { value: Value::Number(9999.0), formula: None });
+        let m2 = std::sync::atomic::AtomicUsize::new(0);
+        let h2 = workbook_state_hash_v2_inner(&wb, Some(&m2));
+        assert_ne!(h1, h2);
+        assert_eq!(
+            m2.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "single-cell edit must serialize only the 1 dirty page"
+        );
+
+        // 3. Untouched CoW baseline clone shares page caches (0 misses even on state_hash_cache miss).
+        let mut baseline_copy = baseline.clone();
+        baseline_copy.sheets[0].name = "RenamedSheet".into(); // bypass top-level state_hash_cache
+        let m_base = std::sync::atomic::AtomicUsize::new(0);
+        let _ = workbook_state_hash_v2_inner(&baseline_copy, Some(&m_base));
+        assert_eq!(
+            m_base.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "metadata-only rename must reuse all 40 cached page digests"
+        );
+
+        // 4. Empty-page canonical invariance: setting and clearing a distant page restores h2.
+        wb.sheets[0].set(55 * 256, 0, Cell { value: Value::Text("tmp".into()), formula: None });
+        assert_ne!(workbook_state_hash(&wb), h2);
+        wb.sheets[0].set(55 * 256, 0, Cell { value: Value::Text("".into()), formula: None });
+        assert_eq!(workbook_state_hash(&wb), h2, "empty-text page must hash identically to absent page");
+
+        // 5. Save and reload .xlsx produces the exact same V2 state hash.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2-merkle.xlsx");
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        let reloaded = crate::xlsx::load(&path).unwrap();
+        assert_eq!(workbook_state_hash(&reloaded), h2);
+
+        // 6. Legacy V1 AuditLog verifies cleanly and still catches tampering.
+        let kp = generate_keypair().unwrap();
+        let alice = test_author("张三", &kp);
+        let mut v1_log = AuditLog::enable(&wb, alice.clone(), &kp, 1_700_000_000_000).unwrap();
+        let v1_hash = workbook_state_hash_v1(&wb);
+        assert!(!is_v2_state_hash(&v1_hash));
+        {
+            let c0 = Arc::make_mut(&mut v1_log.commits[0]);
+            c0.state_hash = v1_hash.clone();
+            let digest = c0.compute_hash(&v1_log.doc_id);
+            c0.commit_hash = hex_encode(&digest);
+            c0.sig_hex = kp.sign_digest(&digest).unwrap();
+        }
+        assert!(workbook_state_hash_matches(&wb, &v1_hash));
+        let v_ok = v1_log.verify_against_workbook(&wb);
+        assert_eq!(v_ok.severity, AuditSeverity::Verified, "{:?}", v_ok.issues);
+        assert_eq!(v_ok.current_state_hash, v1_hash);
+
+        let mut tampered_wb = wb.clone();
+        tampered_wb.sheets[0].set(0 * 256 + 3, 0, Cell { value: Value::Number(12345.0), formula: None });
+        assert!(!workbook_state_hash_matches(&tampered_wb, &v1_hash));
+        let v_bad = v1_log.verify_against_workbook(&tampered_wb);
+        assert!(v_bad.issues.iter().any(|i| i.kind == AuditIssueKind::ExternalModification));
+
+        // 7. Page shift (insert 256 rows -> moves Arc<Page> verbatim to pi+1) invalidates cached pi.
+        let mut shifted = wb.clone();
+        let mut cleared = crate::model::CellJournal::default();
+        shifted.sheets[0].cells.remap_axis(true, 0, |r| r.checked_add(256), &mut cleared);
+        let h_shifted_cached = workbook_state_hash(&shifted);
+        let dir2 = tempfile::tempdir().unwrap();
+        let path2 = dir2.path().join("v2-shifted.xlsx");
+        crate::xlsx::save_atomic(&path2, &shifted).unwrap();
+        let reloaded_shifted = crate::xlsx::load(&path2).unwrap();
+        assert_eq!(h_shifted_cached, workbook_state_hash(&reloaded_shifted));
     }
 }

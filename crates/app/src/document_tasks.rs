@@ -2411,6 +2411,10 @@ impl DocumentTasks {
                 }
                 if let Some(existing_log) = snapshot.audit.log.as_ref() {
                     let rollups_before = existing_log.rollups.len();
+                    let existing_head_hash = existing_log.head_state_hash().map(str::to_string);
+                    let existing_is_v1 = existing_head_hash
+                        .as_deref()
+                        .is_some_and(|h| !sheetcore::audit::is_v2_state_hash(h));
                     let committed_cell_authors_id = ctx.cell_attributions.id();
                     let cur_state_hash = precomputed_cur_state_hash.unwrap_or_else(|| {
                         #[cfg(test)]
@@ -2420,7 +2424,13 @@ impl DocumentTasks {
                         );
                         sheetcore::audit::workbook_state_hash(&snapshot)
                     });
-                    let state_changed = existing_log.head_state_hash() != Some(cur_state_hash.as_str());
+                    let state_changed = if existing_is_v1 {
+                        existing_head_hash.as_deref().is_none_or(|exp| {
+                            !sheetcore::audit::workbook_state_hash_matches(&snapshot, exp)
+                        })
+                    } else {
+                        existing_head_hash.as_deref() != Some(cur_state_hash.as_str())
+                    };
                     let upgrade_strict = ctx.upgrade_to_strict && !existing_log.is_strict_tamper_alert();
                     let mut bulk_ops = ctx.bulk_ops;
                     if upgrade_strict {
@@ -2542,18 +2552,27 @@ impl DocumentTasks {
                         .log
                         .as_ref()
                         .is_some_and(|l| l.rollups.len() > rollups_before);
-                    let head_matches = snapshot
+                    let final_head_hash = snapshot
                         .audit
                         .log
                         .as_ref()
-                        .and_then(|l| l.head_state_hash())
-                        == Some(cur_state_hash.as_str());
+                        .and_then(|l| l.head_state_hash());
+                    let head_matches = final_head_hash == Some(cur_state_hash.as_str())
+                        || (existing_is_v1
+                            && !state_changed
+                            && final_head_hash == existing_head_hash.as_deref());
                     let clean_state_hash = (ctx.prior_clean_verified
                         && co_signers_empty
                         && !had_gap_before
                         && effective_gap.is_none()
                         && head_matches)
-                        .then_some(cur_state_hash);
+                        .then(|| {
+                            if final_head_hash == Some(cur_state_hash.as_str()) {
+                                cur_state_hash
+                            } else {
+                                final_head_hash.unwrap_or(cur_state_hash.as_str()).to_string()
+                            }
+                        });
                     audit_saved_meta = Some(AuditSavePendingMeta {
                         committed_bulk_seq: ctx.committed_bulk_seq,
                         committed_structural_seq: ctx.committed_structural_seq,

@@ -11343,6 +11343,43 @@ impl ColSlab {
     }
 }
 
+/// Per-page cached V2 audit Merkle leaf `(page_idx, sha256, canonical_cell_count)`.
+/// Inline footprint is 16 bytes (`OnceLock<Box<...>>`), zero heap allocation unless audited.
+/// Automatically cleared on `Clone` (`Arc::make_mut` / `unwrap_or_clone`) and on every in-place mutation.
+#[derive(Default)]
+pub(crate) struct PageAuditV2Cache(std::sync::OnceLock<Box<(u32, [u8; 32], u64)>>);
+
+impl PageAuditV2Cache {
+    #[inline]
+    pub(crate) fn get_for_page(&self, pi: u32) -> Option<([u8; 32], u64)> {
+        let entry = self.0.get()?;
+        (entry.0 == pi).then_some((entry.1, entry.2))
+    }
+
+    #[inline]
+    pub(crate) fn set_for_page(&self, pi: u32, digest: [u8; 32], cell_count: u64) {
+        let _ = self.0.set(Box::new((pi, digest, cell_count)));
+    }
+
+    #[inline]
+    pub(crate) fn invalidate(&mut self) {
+        self.0.take();
+    }
+}
+
+impl Clone for PageAuditV2Cache {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for PageAuditV2Cache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PageAuditV2Cache(..)")
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Page {
     /// Unrestricted cell mutation may introduce a qualified reference. Merely
@@ -11355,6 +11392,8 @@ pub(crate) struct Page {
     pub(crate) row_mask: [u64; 4],
     /// 紧凑页列目录（低列宽 `<256` 定长直达，远端列自动切换 64 列块位图 + `POPCNT` rank）。
     pub(crate) cols: PageCols<ColSlab>,
+    /// V2 审计页级 Merkle 哈希缓存（未启用审计时零堆分配，修改本页时自动失效）。
+    pub(crate) audit_v2_cache: PageAuditV2Cache,
 }
 
 impl Page {
@@ -11592,7 +11631,7 @@ impl Store {
 
     #[inline]
     fn page_mut_or_insert(&mut self, pi: u32) -> &mut Page {
-        if pi < DIRECT_PAGE_LIMIT {
+        let page = if pi < DIRECT_PAGE_LIMIT {
             let idx = pi as usize;
             if self.pages.len() <= idx {
                 self.pages.resize(idx + 1, None);
@@ -11604,18 +11643,22 @@ impl Store {
             let map = self.far_pages.get_or_insert_with(|| Box::new(BTreeMap::new()));
             let arc = map.entry(pi).or_insert_with(|| Arc::new(Page::default()));
             Arc::make_mut(arc)
-        }
+        };
+        page.audit_v2_cache.invalidate();
+        page
     }
 
     #[inline]
     fn page_mut_existing(&mut self, pi: u32) -> Option<&mut Page> {
-        if pi < DIRECT_PAGE_LIMIT {
+        let page = if pi < DIRECT_PAGE_LIMIT {
             let arc = self.pages.get_mut(pi as usize)?.as_mut()?;
-            Some(Arc::make_mut(arc))
+            Arc::make_mut(arc)
         } else {
             let arc = self.far_pages.as_mut()?.get_mut(&pi)?;
-            Some(Arc::make_mut(arc))
-        }
+            Arc::make_mut(arc)
+        };
+        page.audit_v2_cache.invalidate();
+        Some(page)
     }
 
     #[inline]
@@ -12036,6 +12079,9 @@ impl Store {
         }
         let is_formula = slot.has_formula_at(ro);
         let became_blank = Arc::make_mut(slot).set_formula_cache(ro, value);
+        if !is_formula || became_blank {
+            page.audit_v2_cache.invalidate();
+        }
         if became_blank {
             if slot.is_empty() {
                 page.cols.remove(c);
@@ -13542,6 +13588,7 @@ impl Store {
                     continue;
                 }
                 let mut page = Arc::unwrap_or_clone(page_arc);
+                page.audit_v2_cache.invalidate();
                 let old_entries = std::mem::take(&mut page.cols).into_entries();
                 let mut new_cols = PageCols::default();
                 for (c, slab) in old_entries {
@@ -14324,6 +14371,7 @@ impl Store {
                             n_rows: page_n_rows,
                             row_mask: page_row_mask,
                             cols: page_cols,
+                            audit_v2_cache: PageAuditV2Cache::default(),
                         }),
                         page_cells,
                     )
@@ -15400,6 +15448,7 @@ impl Store {
                 });
                 if page_changed {
                     page.may_have_qualified_formula = any_qual;
+                    page.audit_v2_cache.invalidate();
                 }
                 (page_changed, None)
             } else {
@@ -15733,6 +15782,7 @@ impl Store {
                 });
                 if page_changed {
                     page.may_have_qualified_formula = any_qual;
+                    page.audit_v2_cache.invalidate();
                 }
                 (page_changed, None)
             } else {
@@ -16001,6 +16051,7 @@ impl Store {
                         n_rows,
                         row_mask,
                         cols,
+                        audit_v2_cache: PageAuditV2Cache::default(),
                     }),
                 );
             } else {
@@ -17194,6 +17245,7 @@ impl ActivePage {
                 n_rows: self.n_rows,
                 row_mask: self.row_mask,
                 cols,
+                audit_v2_cache: PageAuditV2Cache::default(),
             }),
             cell_count: self.cell_count,
             formula_count: self.formula_count,

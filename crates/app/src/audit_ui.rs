@@ -1769,8 +1769,14 @@ impl SheetApp {
                     let (baseline, external_gap_hash) = if let Some(orig_base) = recovered_base {
                         (Arc::new(orig_base), None)
                     } else {
-                        let gap = (expected_hash.as_deref() != Some(cur_hash.as_str()))
-                            .then_some(cur_hash);
+                        let matches = expected_hash.as_deref().is_some_and(|exp| {
+                            if sheetcore::audit::is_v2_state_hash(exp) {
+                                exp == cur_hash.as_str()
+                            } else {
+                                sheetcore::audit::workbook_state_hash_matches(&wb_snap, exp)
+                            }
+                        });
+                        let gap = (!matches).then_some(cur_hash);
                         (Arc::new(wb_snap), gap)
                     };
                     let _ = tx.send(crate::document_tasks::AuditRecoveryAsyncResult {
@@ -1809,7 +1815,14 @@ impl SheetApp {
         // 2. 无法取得原已签名基线：以当前恢复草稿作为后续编辑基线；若与上次签名状态不同，显式钉下恢复缺口
         self.doc.audit.audit_state.baseline = Some(Arc::new(self.wb.clone()));
         let ver = sheetcore::audit::verify_workbook_audit(&self.wb);
-        if expected_hash.as_deref() != Some(cur_hash.as_str()) {
+        let hash_matches = expected_hash.as_deref().is_some_and(|exp| {
+            if sheetcore::audit::is_v2_state_hash(exp) {
+                exp == cur_hash.as_str()
+            } else {
+                sheetcore::audit::workbook_state_hash_matches(&self.wb, exp)
+            }
+        });
+        if !hash_matches {
             self.doc.audit.audit_state.pending_external_gap = Some(cur_hash);
             let author = self.my_audit_author().unwrap_or_else(|| AuditAuthor {
                 display_name: self.app.my_name.clone(),
