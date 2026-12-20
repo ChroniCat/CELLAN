@@ -1955,6 +1955,7 @@ fn strings<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Strings> {
 #[derive(Default)]
 pub(super) struct RowLayout {
     pub row_heights: Vec<(u32, f32)>,
+    pub auto_row_heights: Vec<u32>,
     pub hidden_rows: Vec<u32>,
     pub row_levels: Vec<(u32, u8)>,
     pub row_xfs: Vec<(u32, u32)>,
@@ -1963,6 +1964,7 @@ pub(super) struct RowLayout {
 impl RowLayout {
     pub(super) fn extend(&mut self, other: Self) {
         self.row_heights.extend(other.row_heights);
+        self.auto_row_heights.extend(other.auto_row_heights);
         self.hidden_rows.extend(other.hidden_rows);
         self.row_levels.extend(other.row_levels);
         self.row_xfs.extend(other.row_xfs);
@@ -1970,6 +1972,7 @@ impl RowLayout {
 
     fn apply_to(&mut self, layout: &mut crate::merges::SheetLayout) {
         layout.row_heights.append(&mut self.row_heights);
+        layout.auto_row_heights.append(&mut self.auto_row_heights);
         layout.hidden_rows.append(&mut self.hidden_rows);
         layout.row_levels.append(&mut self.row_levels);
         layout.row_xfs.append(&mut self.row_xfs);
@@ -2389,6 +2392,7 @@ fn parse_with_interner(
         &mut f,
         None,
         0,
+        None,
         text_interner,
     )?;
     expand_shared(dst, f)?;
@@ -2410,6 +2414,7 @@ fn parse_section(
     f: &mut Formulas,
     mut batch_out: Option<(&mut RowCells, &mut RowStyles)>,
     first_row: u32,
+    default_row_ht_hint: Option<f32>,
     mut text_interner: Option<&mut stream::FastTextInterner<'_>>,
 ) -> Result<String> {
     let mut r = Reader::from_str(xml);
@@ -2418,6 +2423,10 @@ fn parse_section(
     let mut in_data = fragment;
     let mut local_col_has_xf: Vec<bool> = Vec::new();
     let mut row_has_xf = false;
+    let mut default_row_ht = default_row_ht_hint.unwrap_or(15.0f32);
+    let mut default_row_px: Option<f32> = default_row_ht_hint
+        .filter(|&ht| ht > 0.0 && (ht - 15.0).abs() > 0.05)
+        .map(crate::layout::pt_to_px);
     let expected_root = match typ {
         calamine::SheetType::WorkSheet => "worksheet",
         calamine::SheetType::ChartSheet => "chartsheet",
@@ -2453,6 +2462,28 @@ fn parse_section(
                     depth += 1;
                 }
                 match tag.as_ref() {
+                    "sheetFormatPr" if !in_data => {
+                        let mut zero_height = false;
+                        for a in e.attributes().flatten() {
+                            match a.key.as_ref() {
+                                "zeroHeight" if matches!(a.value.as_ref(), "1" | "true") => {
+                                    zero_height = true;
+                                }
+                                "defaultRowHeight" => {
+                                    if let Ok(pt) = a.value.parse::<f32>()
+                                        && pt > 0.0
+                                    {
+                                        default_row_ht = pt;
+                                        default_row_px = Some(crate::layout::pt_to_px(pt));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if zero_height {
+                            default_row_ht = 0.0;
+                        }
+                    }
                     "col" if !in_data => {
                         let mut min = 0u32;
                         let mut max = 0u32;
@@ -2520,10 +2551,20 @@ fn parse_section(
                         if hidden {
                             dst.row_layout.hidden_rows.push(pos.0);
                         }
-                        if ht > 0.0 && custom_ht {
+                        if ht > 0.0 {
                             let px = crate::layout::pt_to_px(ht);
-                            if (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
+                            let def_px = default_row_px.unwrap_or(crate::layout::DEFAULT_ROW_H);
+                            if custom_ht {
+                                if (px - def_px).abs() > 0.5
+                                    || (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5
+                                {
+                                    dst.row_layout.row_heights.push((pos.0, px));
+                                }
+                            } else if (ht - default_row_ht).abs() > 0.05
+                                && (px - def_px).abs() > 0.5
+                            {
                                 dst.row_layout.row_heights.push((pos.0, px));
+                                dst.row_layout.auto_row_heights.push(pos.0);
                             }
                         }
                         dst.sheet.source_needs_dom_repair |= !explicit_row;

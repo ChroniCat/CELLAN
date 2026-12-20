@@ -1183,14 +1183,11 @@ impl SheetApp {
                     self.request_silent_bg_recalc();
                 }
             }
-            // 自动换行单元格输入多行/长文本（或公式重算后得到多行/长文本）时按实际显示结果撑高行高；
-            // 须在重算完成后先核验本次编辑格确实需要折行撑高，避免公式源码文本或同行未编辑格误撑高当前行。
-            if !ed.buf.is_empty() {
-                let (wr, wc) = if is_cse { (cse_r1, cse_c1) } else { (r, c) };
-                if self.wrap_needed_row_height(wr, Some(wc)).is_some() {
-                    self.autofit_row_for_wrap(wr);
-                }
-            }
+            // 自动换行单元格输入/缩短/清空多行文本（或公式重算后得到多行/缩短文本）时同步自动行高，
+            // 挂接到本次编辑的 Undo 条目以实现一步撤销，并避免同行未编辑格误撑高当前行。
+            let (wr, wc) = if is_cse { (cse_r1, cse_c1) } else { (r, c) };
+            let undo_id = self.undo.top_undo_id();
+            let _ = self.sync_edited_cells_for_wrap(&[(wr, wc)], None, undo_id);
         }
         if wrote {
             if let Some((dr, dc)) = advance {
@@ -1823,8 +1820,6 @@ impl SheetApp {
             String::new()
         };
         let mut formulas = sheetcore::refs::FillFormulas::default();
-        let mut wrap_rows: std::collections::BTreeMap<u32, Vec<u32>> =
-            std::collections::BTreeMap::new();
         if !possible_rich {
             let any_text_fmt_style = if is_formula {
                 let sh_ref = self.wb.sheet(si);
@@ -1866,12 +1861,6 @@ impl SheetApp {
                     writes.push(sheetcore::tx::CellWrite::cell(r, c, cell));
                 } else {
                     let (val, st_upd) = parse_literal(self, r, c);
-                    if multiline && (wrap_rows.len() < 256 || wrap_rows.contains_key(&r)) {
-                        let cols = wrap_rows.entry(r).or_default();
-                        if cols.len() < 64 {
-                            cols.push(c);
-                        }
-                    }
                     writes.push(sheetcore::tx::CellWrite {
                         row: r,
                         col: c,
@@ -1896,14 +1885,8 @@ impl SheetApp {
                 self.restore_edit_origin_markers();
                 return false;
             }
-            for (wr, cols) in wrap_rows {
-                if cols
-                    .into_iter()
-                    .any(|wc| self.wrap_needed_row_height(wr, Some(wc)).is_some())
-                {
-                    self.autofit_row_for_wrap(wr);
-                }
-            }
+            let undo_id = self.undo.top_undo_id();
+            let _ = self.sync_edited_cells_for_wrap(&keys, None, undo_id);
             self.caches.cf_inputs.grid.mark_cells_dirty(keys.iter().copied());
             self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
             if has_ext_formula {
@@ -1940,12 +1923,6 @@ impl SheetApp {
                 self.wb.sheet_mut(si).set(r, c, cell);
             } else {
                 let (val, st_upd) = parse_literal(self, r, c);
-                if multiline && (wrap_rows.len() < 256 || wrap_rows.contains_key(&r)) {
-                    let cols = wrap_rows.entry(r).or_default();
-                    if cols.len() < 64 {
-                        cols.push(c);
-                    }
-                }
                 self.wb.sheet_mut(si).set(r, c, Cell { value: val, formula: None });
                 if let Some((sid, st)) = st_upd {
                     self.wb.sheet_mut(si).set_style(r, c, sid);
@@ -2016,14 +1993,8 @@ impl SheetApp {
         {
             let _ = self.certify_delegated_edit(!touched.is_empty());
         }
-        for (wr, cols) in wrap_rows {
-            if cols
-                .into_iter()
-                .any(|wc| self.wrap_needed_row_height(wr, Some(wc)).is_some())
-            {
-                self.autofit_row_for_wrap(wr);
-            }
-        }
+        let undo_id = self.undo.top_undo_id();
+        let _ = self.sync_edited_cells_for_wrap(&keys, None, undo_id);
         self.status = format!("已按 Ctrl+Enter 填满 {} 个单元格", keys.len());
         true
     }
@@ -2986,14 +2957,14 @@ mod wrap_autofit_tests {
         app.wb.sheet_mut(0).set_style(9, 0, wrap_sid);
         app.wb.sheet_mut(0).set(
             12,
-            2,
+            4,
             Cell {
                 value: Value::Text("隐藏列里极长文本\n第二行\n第三行\n第四行".into()),
                 formula: None,
             },
         );
-        app.wb.sheet_mut(0).set_style(12, 2, wrap_sid);
-        app.wb.sheet_mut(0).hidden_cols.insert(2);
+        app.wb.sheet_mut(0).set_style(12, 4, wrap_sid);
+        app.wb.sheet_mut(0).hidden_cols.insert(4);
         app.wb.sheet_mut(0).set(
             12,
             0,
@@ -3013,6 +2984,17 @@ mod wrap_autofit_tests {
                 app.wb.sheet(0).rows.size(check_r)
             );
         }
+        // Hiding a column inside the 4-col horizontal merge shrinks its visible width below
+        // the 17-char CJK line width (~249px > 3*72-12=204px), so wrap autofit must expand row 8.
+        app.wb.sheet_mut(0).hidden_cols.insert(2);
+        app.sel = (8, 0);
+        app.sel_end = (8, 0);
+        app.autofit_sel_rows_for_wrap();
+        assert!(
+            app.wb.sheet(0).rows.size(8) > default_h + 10.0,
+            "horizontal merge narrowed by hidden inner col must expand row 8, got {}",
+            app.wb.sheet(0).rows.size(8)
+        );
     }
 }
 

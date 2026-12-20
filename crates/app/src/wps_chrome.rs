@@ -6032,13 +6032,25 @@ impl crate::ribbon::ui::CompactRibbonHost for SheetApp {
         if self.apply_inline_font_name(font.clone()) {
             return;
         }
-        self.apply_style(move |s| s.font = font.clone());
+        let before_id = self.undo.top_undo_id();
+        if crate::cell_edit_ops::apply_style_uniform(self, move |s| s.font = font.clone()) {
+            let after_id = self.undo.top_undo_id();
+            if after_id != before_id {
+                self.sync_sel_rows_for_wrap(true, true, None, after_id);
+            }
+        }
     }
 
     fn compact_set_font_size(&mut self, size: f32) {
         if self.apply_inline_font_size(size) {
             return;
         }
-        self.apply_style(move |s| s.size = size);
+        let before_id = self.undo.top_undo_id();
+        if crate::cell_edit_ops::apply_style_uniform(self, move |s| s.size = size) {
+            let after_id = self.undo.top_undo_id();
+            if after_id != before_id {
+                self.sync_sel_rows_for_wrap(true, true, None, after_id);
+            }
+        }
     }
 }

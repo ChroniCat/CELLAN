@@ -146,6 +146,12 @@ pub(crate) trait CellStyleHost {
     fn fast_recalc_cells(&mut self, keys: &[(usize, u32, u32)]);
     fn set_repeat_action(&mut self, act: RepeatAction);
     fn mark_last_edit(&mut self);
+    fn sync_wrap_rows_after_style_edit(
+        &mut self,
+        _undo_id: Option<u64>,
+        _allow_grow: bool,
+        _allow_shrink: bool,
+    ) {}
 }
 
 // ============================================================================
@@ -811,14 +817,25 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
             if want_color { s.color = st.color; }
             if want_halign { s.halign = st.halign; }
             if want_valign { s.valign = st.valign; }
-            if want_wrap { s.wrap = st.wrap; }
-            if want_shrink { s.shrink_to_fit = st.shrink_to_fit; }
+            if want_wrap {
+                s.wrap = st.wrap;
+                if st.wrap && !want_shrink {
+                    s.shrink_to_fit = false;
+                }
+            }
+            if want_shrink {
+                s.shrink_to_fit = st.shrink_to_fit;
+                if st.shrink_to_fit && !want_wrap {
+                    s.wrap = false;
+                }
+            }
             if want_indent { s.indent = st.indent; }
             if want_format { s.format = format.clone(); }
             if want_locked { s.locked = st.locked; }
             if want_hidden { s.hidden = st.hidden; }
             fill_edit.apply_to(s);
         };
+        let before_id = host.ctx_mut().undo.top_undo_id();
         let applied = if !any_border_edge {
             apply_style_cached(host, apply_non_edge)
         } else {
@@ -839,6 +856,12 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
         };
         if !applied {
             return;
+        }
+        let after_id = host.ctx_mut().undo.top_undo_id();
+        if after_id != before_id && (want_wrap || want_size || want_bold || want_indent || want_font) {
+            let allow_grow = (want_wrap && st.wrap) || want_size || want_bold || want_indent || want_font;
+            let allow_shrink = (want_wrap && !st.wrap) || want_size || want_bold || want_indent || want_font;
+            host.sync_wrap_rows_after_style_edit(after_id, allow_grow, allow_shrink);
         }
         *host.ctx_mut().status = "已应用格式".into();
     } else {

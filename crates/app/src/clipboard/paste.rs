@@ -1423,7 +1423,7 @@ impl SheetApp {
             if !sample.is_empty() {
                 self.record_revision_sample(label, &sample, changed);
             }
-            self.commit_cow_batch_tx(
+            let committed = self.commit_cow_batch_tx(
                 label,
                 si,
                 &before_sheet,
@@ -1431,6 +1431,11 @@ impl SheetApp {
                 sheetcore::tx::RecalcScope::Full,
                 false,
             );
+            if committed.is_some() && h > 0 && w > 0 {
+                let r2 = r.saturating_add(h.saturating_sub(1) as u32);
+                let c2 = c.saturating_add(w.saturating_sub(1) as u32);
+                self.sync_rect_for_wrap((r, c, r2, c2), committed);
+            }
             let inv = crate::grid_render_cache::RenderCacheInvalidation::for_paste(
                 carry_cf,
                 carry_dv,
@@ -1748,6 +1753,11 @@ impl SheetApp {
                 self.mark_note_undo_edit_record_metadata_synced(ne, &paste_rec_cov_before);
             }
             let _ = self.certify_delegated_edit(!touched.is_empty());
+        }
+        if committed.is_some() && h > 0 && w > 0 {
+            let r2 = r.saturating_add(h.saturating_sub(1) as u32);
+            let c2 = c.saturating_add(w.saturating_sub(1) as u32);
+            self.sync_rect_for_wrap((r, c, r2, c2), committed);
         }
         self.editor.last_paste = badge;
         self.status = format!("已粘贴 {h} 行 × {w} 列");

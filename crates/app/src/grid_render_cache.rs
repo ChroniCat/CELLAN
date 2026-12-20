@@ -2181,14 +2181,33 @@ struct CellGalleyEntry {
 pub(crate) fn layout_cell_galley_direct(
     painter: &egui::Painter,
     text: String,
-    mut font: egui::FontId,
+    font: egui::FontId,
     color: Color32,
     italic: bool,
     vert_align: u8,
     max_w: Option<f32>,
     halign: egui::Align,
 ) -> Arc<egui::Galley> {
-    if !italic && vert_align == 0 && max_w.is_none() {
+    layout_cell_galley_decorated(
+        painter, text, font, color, italic, vert_align, max_w, halign, false, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn layout_cell_galley_decorated(
+    painter: &egui::Painter,
+    text: String,
+    mut font: egui::FontId,
+    color: Color32,
+    italic: bool,
+    vert_align: u8,
+    max_w: Option<f32>,
+    halign: egui::Align,
+    underline: bool,
+    strikethrough: bool,
+) -> Arc<egui::Galley> {
+    if !italic && vert_align == 0 && max_w.is_none() && !underline && !strikethrough {
         return painter.layout_no_wrap(text, font, color);
     }
     if vert_align != 0 {
@@ -2204,6 +2223,16 @@ pub(crate) fn layout_cell_galley_direct(
             font_id: font,
             color,
             italics: italic,
+            underline: if underline {
+                egui::Stroke::new(1.0_f32, color)
+            } else {
+                egui::Stroke::NONE
+            },
+            strikethrough: if strikethrough {
+                egui::Stroke::new(1.0_f32, color)
+            } else {
+                egui::Stroke::NONE
+            },
             valign: match vert_align {
                 1 => egui::Align::TOP,
                 2 => egui::Align::BOTTOM,

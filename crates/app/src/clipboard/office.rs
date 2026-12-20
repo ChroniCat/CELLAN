@@ -501,7 +501,7 @@ impl SheetApp {
         // Constants are precedents too. Replacing a formula also removes its old edges.
         if let Some(before_sheet) = before_cow {
             self.commit_cross_book_links(xmlss_links, before_links, was_shared_links);
-            self.commit_cow_batch_tx(
+            let committed = self.commit_cow_batch_tx(
                 "从 Excel 粘贴",
                 si,
                 &before_sheet,
@@ -509,6 +509,9 @@ impl SheetApp {
                 sheetcore::tx::RecalcScope::Full,
                 merge_edit.is_some(),
             );
+            if committed.is_some() {
+                self.sync_rect_for_wrap(target_rect, committed);
+            }
             crate::recalc_sched::dispose_large_value(before_sheet);
         } else {
             let paste_delegated_eligible = self.tasks.saving.is_none()
@@ -529,8 +532,12 @@ impl SheetApp {
             if self.undo.top_undo_id() != before_id && !touched.is_empty() {
                 self.broadcast_cells(&touched);
             }
-            if self.undo.top_undo_id() != before_id && paste_delegated_eligible {
+            let after_id = self.undo.top_undo_id();
+            if after_id != before_id && paste_delegated_eligible {
                 let _ = self.certify_delegated_edit(!touched.is_empty());
+            }
+            if after_id != before_id {
+                self.sync_rect_for_wrap(target_rect, after_id);
             }
         }
         self.editor.last_paste = None;

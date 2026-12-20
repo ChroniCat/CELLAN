@@ -514,10 +514,29 @@ const HISTORY_PAYLOAD_BUDGET: usize = 256 * 1024 * 1024;
 
 static NEXT_ENTRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Single row height delta (with auto-height ownership tracking) attached to a cell/style undo entry
+/// so Wrap Text / editing / pasting undoes both content/style and automatic row-height adjustment in one step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowHeightChange {
+    pub row: u32,
+    pub before: Option<f32>,
+    pub after: Option<f32>,
+    pub before_auto: bool,
+    pub after_auto: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RowHeightSidecar {
+    sheet: usize,
+    sheet_id: u64,
+    changes: Vec<RowHeightChange>,
+}
+
 struct EntryStamp {
     added_images: Option<Box<crate::cell_images::Assets>>,
     link_source: Option<Box<crate::external::Source>>,
     move_refs: Option<Box<MoveReferences>>,
+    row_heights: Option<Box<RowHeightSidecar>>,
     sort_created: Option<u64>,
     sort_replay: Option<(u64, bool, Option<u64>)>,
     id: u64,
@@ -525,7 +544,7 @@ struct EntryStamp {
 }
 
 fn next_entry(payload_bytes: usize) -> EntryStamp {
-    EntryStamp { added_images: None, link_source: None, move_refs: None, sort_created: None, sort_replay: None, id: NEXT_ENTRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed), payload_bytes }
+    EntryStamp { added_images: None, link_source: None, move_refs: None, row_heights: None, sort_created: None, sort_replay: None, id: NEXT_ENTRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed), payload_bytes }
 }
 
 impl EntryStamp {
@@ -557,6 +576,37 @@ impl EntryStamp {
                 wb.sources.retain(|s| s.name != src.name);
             }
         }
+    }
+
+    fn replay_row_heights(
+        &self,
+        wb: &mut Workbook,
+        redo: bool,
+    ) -> Option<(usize, crate::sync::SheetMetaKind)> {
+        let sidecar = self.row_heights.as_deref()?;
+        let sh = wb.sheets.get_mut(sidecar.sheet)?;
+        if sh.identity != sidecar.sheet_id || sidecar.changes.is_empty() {
+            return None;
+        }
+        let def = sh.rows.default_size();
+        let mut items = Vec::with_capacity(sidecar.changes.len());
+        for ch in &sidecar.changes {
+            let target = if redo { ch.after } else { ch.before };
+            let h = target.unwrap_or(def);
+            items.push((ch.row, h));
+        }
+        sh.rows.set_many(items.iter().copied());
+        for ch in &sidecar.changes {
+            let target_auto = if redo { ch.after_auto } else { ch.before_auto };
+            if target_auto && sh.rows.custom_size_at(ch.row).is_some() {
+                sh.auto_row_heights.insert(ch.row);
+            } else {
+                sh.auto_row_heights.remove(&ch.row);
+            }
+        }
+        sh.layout_dirty = true;
+        sh.bump_display_style_revision();
+        Some((sidecar.sheet, crate::sync::SheetMetaKind::RowHeights(items)))
     }
 }
 
@@ -1436,6 +1486,8 @@ pub struct MetaEdit {
     pub page_breaks: Option<(bool, Vec<u32>, Vec<u32>)>,
     pub col_widths: Vec<(u32, Option<f32>, Option<f32>)>,
     pub row_heights: Vec<(u32, Option<f32>, Option<f32>)>,
+    /// Optional per-row `auto_row_heights` ownership before/after for reversible manual <-> auto transitions.
+    pub row_height_auto: Vec<(u32, bool, bool)>,
     pub hidden_rows_user: Vec<(u32, bool, bool)>,
     pub hidden_cols: Vec<(u32, bool, bool)>,
     pub notes: Vec<((u32, u32), Option<crate::notes::Note>, Option<crate::notes::Note>)>,
@@ -1565,6 +1617,7 @@ impl MetaEdit {
     pub fn is_empty(&self) -> bool {
         self.page_breaks.is_none() && self.col_widths.is_empty()
             && self.row_heights.is_empty()
+            && self.row_height_auto.is_empty()
             && self.hidden_rows_user.is_empty()
             && self.hidden_cols.is_empty()
             && self.notes.is_empty()
@@ -1636,11 +1689,25 @@ impl MetaEdit {
                 let target = if redo { after } else { before };
                 let h = target.unwrap_or(def);
                 sh.rows.set(r, h);
+                if sh.rows.custom_size_at(r).is_none() {
+                    sh.auto_row_heights.remove(&r);
+                }
                 items.push((r, h));
             }
             sh.layout_dirty = true;
             sh.bump_display_style_revision();
             syncs.push((self.sheet, SheetMetaKind::RowHeights(items)));
+        }
+        if !self.row_height_auto.is_empty() {
+            for &(r, before_auto, after_auto) in &self.row_height_auto {
+                let auto = if redo { after_auto } else { before_auto };
+                if auto && sh.rows.custom_size_at(r).is_some() {
+                    sh.auto_row_heights.insert(r);
+                } else {
+                    sh.auto_row_heights.remove(&r);
+                }
+            }
+            sh.layout_dirty = true;
         }
         if !self.hidden_rows_user.is_empty() {
             let mut items = Vec::with_capacity(self.hidden_rows_user.len());
@@ -3003,6 +3070,7 @@ impl Entry {
     fn simple_cells(&self) -> Option<Box<dyn Iterator<Item = (usize, u32, u32)> + '_>> {
         if self.stamp().link_source.is_some() { return None; }
         if self.stamp().move_refs.is_some() { return None; }
+        if self.stamp().row_heights.is_some() { return None; }
         match self {
             Self::Cells(_, a, _, None, None) if a.snap_before.is_none() && a.snap_after.is_none()
                 && a.merges.is_none() && a.shapes.is_none() && a.pictures.is_none()
@@ -9130,7 +9198,7 @@ fn target_matches(a: &Sheet, b: &Sheet) -> bool {
         && a.col_styles == b.col_styles && a.row_styles == b.row_styles
         && sheet_styles_match(a, b)
         && a.cf == b.cf && a.dv == b.dv && a.freeze == b.freeze
-        && a.filter == b.filter && a.hidden_rows == b.hidden_rows && a.hidden_rows_user == b.hidden_rows_user
+        && a.filter == b.filter && a.hidden_rows == b.hidden_rows && a.hidden_rows_user == b.hidden_rows_user && a.auto_row_heights == b.auto_row_heights
         && a.hidden_cols == b.hidden_cols && a.scenarios == b.scenarios && a.scenario_settings == b.scenario_settings && a.ignored_errors == b.ignored_errors
         && a.outline_summary_below == b.outline_summary_below && a.outline_summary_right == b.outline_summary_right
         && a.outline_symbols == b.outline_symbols && a.row_levels == b.row_levels && a.col_levels == b.col_levels
@@ -9511,6 +9579,7 @@ fn restore_structure(
     // including when the intermediate structural change was already saved.
     target.layout_dirty |= current.layout_dirty || target.rows != current.rows || target.cols != current.cols
         || target.hidden_rows != current.hidden_rows || target.hidden_rows_user != current.hidden_rows_user
+        || target.auto_row_heights != current.auto_row_heights
         || target.hidden_cols != current.hidden_cols || target.row_levels != current.row_levels
         || target.col_levels != current.col_levels;
     target.pictures_dirty |= current.pictures_dirty || target.pictures != current.pictures;
@@ -10276,6 +10345,61 @@ impl UndoStack {
                 if *id == transaction => Some(stamp.id),
             _ => None,
         })
+    }
+
+    /// Attach automatic row-height changes (e.g. from Wrap Text toggle, multi-line typing, or paste)
+    /// to a freshly committed history entry so Undo/Redo reverts both the edit and row heights together.
+    pub fn attach_row_heights(
+        &mut self,
+        entry_id: u64,
+        sheet: usize,
+        sheet_id: u64,
+        changes: Vec<RowHeightChange>,
+    ) -> bool {
+        if changes.is_empty() {
+            return false;
+        }
+        let Some(entry) = self.done.last_mut() else {
+            return false;
+        };
+        if entry.id() != entry_id {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        if changes.iter().any(|ch| {
+            ch.row >= crate::sync::MAX_ROWS
+                || !seen.insert(ch.row)
+                || ch.before.into_iter().chain(ch.after).any(|h| !h.is_finite() || h < 0.0)
+        }) {
+            return false;
+        }
+        let stamp = entry.stamp_mut();
+        match &mut stamp.row_heights {
+            Some(existing) if existing.sheet == sheet && existing.sheet_id == sheet_id => {
+                let extra = changes.len() * size_of::<RowHeightChange>();
+                for ch in changes {
+                    if let Some(prev) = existing.changes.iter_mut().find(|p| p.row == ch.row) {
+                        prev.after = ch.after;
+                        prev.after_auto = ch.after_auto;
+                    } else {
+                        existing.changes.push(ch);
+                    }
+                }
+                stamp.payload_bytes += extra;
+            }
+            Some(_) => return false,
+            None => {
+                stamp.payload_bytes += size_of::<RowHeightSidecar>()
+                    + changes.capacity() * size_of::<RowHeightChange>();
+                stamp.row_heights = Some(Box::new(RowHeightSidecar {
+                    sheet,
+                    sheet_id,
+                    changes,
+                }));
+            }
+        }
+        self.trim_history(HISTORY_PAYLOAD_BUDGET);
+        true
     }
 
     /// Attach changed source-column widths to the freshly recorded paste. A stale
@@ -11575,6 +11699,9 @@ impl UndoStack {
                 if result.skipped == 0 && !result.merge_conflict {
                     entry.stamp().replay_link(wb, false);
                     entry.stamp().replay_image(wb, false);
+                    if let Some(meta) = entry.stamp().replay_row_heights(wb, false) {
+                        self.last_meta_sync.push(meta);
+                    }
                 } else {
                     entry.stamp_mut().link_source = None;
                 }
@@ -11693,6 +11820,9 @@ impl UndoStack {
                 if result.skipped == 0 && !result.merge_conflict {
                     entry.stamp().replay_link(wb, true);
                     entry.stamp().replay_image(wb, true);
+                    if let Some(meta) = entry.stamp().replay_row_heights(wb, true) {
+                        self.last_meta_sync.push(meta);
+                    }
                 } else {
                     entry.stamp_mut().link_source = None;
                 }
@@ -16700,6 +16830,84 @@ mod array_edit_tests {
             wb.sheets[0].notes.get(&CellRef::new(0, 5)),
             Some(&note_after),
             "surviving Sheet 0 note must replay even after promoted Sheet 1 is deleted"
+        );
+    }
+
+    #[test]
+    fn row_height_sidecar_single_step_undo_redo_and_meta_sync() {
+        let mut wb = Workbook::new_blank();
+        let sheet_id = wb.sheets[0].identity;
+        let def_h = wb.sheets[0].rows.default_size();
+        // Row 3 starts as an auto-grown row at 44px; row 2 starts at default height.
+        let _ = wb.apply_row_height_changes(0, &[(3, 44.0, true)]);
+        assert!(wb.sheets[0].auto_row_heights.contains(&3));
+
+        // Record a single cell edit action and attach row height grow (row 2) + shrink (row 3).
+        let after_cell = Cell { value: Value::Text("line1\nline2".into()), formula: None };
+        wb.sheets[0].set(2, 0, after_cell.clone());
+        let deltas = vec![CellDelta {
+            dynamic: None,
+            sheet: 0,
+            row: 2,
+            col: 0,
+            before: Cell::default(),
+            after: after_cell,
+            before_style: 0,
+            after_style: 0,
+        }];
+        let mut undo = UndoStack::new();
+        undo.push(Action {
+            label: "自动换行编辑".into(),
+            deltas,
+            focus: (0, 2, 0),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            shapes: None,
+            pictures: None,
+            merges: None,
+            refresh_sizes: None,
+        });
+        let entry_id = undo.top_undo_id().expect("entry id");
+        let changes = wb.apply_row_height_changes(0, &[(2, 42.0, true), (3, def_h, true)]);
+        assert_eq!(changes.len(), 2);
+        assert!(undo.attach_row_heights(entry_id, 0, sheet_id, changes));
+        assert_eq!(undo.depth(), (1, 0), "sidecar must keep history at 1 single undo step");
+        assert!((wb.sheets[0].rows.size(2) - 42.0).abs() < 0.01);
+        assert!(wb.sheets[0].auto_row_heights.contains(&2));
+        assert!((wb.sheets[0].rows.size(3) - def_h).abs() < 0.01);
+        assert!(!wb.sheets[0].auto_row_heights.contains(&3));
+
+        // Undo restores cell value AND both row heights + auto ownership AND emits RowHeights sync.
+        wb.sheets[0].layout_dirty = false;
+        let applied = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo");
+        assert_eq!(applied.skipped, 0);
+        assert_eq!(wb.sheets[0].value(2, 0), Value::Empty);
+        assert!((wb.sheets[0].rows.size(2) - def_h).abs() < 0.01);
+        assert!(!wb.sheets[0].auto_row_heights.contains(&2));
+        assert!((wb.sheets[0].rows.size(3) - 44.0).abs() < 0.01);
+        assert!(wb.sheets[0].auto_row_heights.contains(&3));
+        assert!(wb.sheets[0].layout_dirty);
+        let syncs = undo.take_meta_sync();
+        assert!(
+            syncs.iter().any(|(si, kind)| *si == 0 && matches!(kind, crate::sync::SheetMetaKind::RowHeights(v) if v.len() == 2)),
+            "undo must emit RowHeights meta sync, got {syncs:?}"
+        );
+
+        // Redo re-applies cell value AND both row heights + auto ownership + RowHeights sync.
+        wb.sheets[0].layout_dirty = false;
+        let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo");
+        assert_eq!(redone.skipped, 0);
+        assert_eq!(wb.sheets[0].value(2, 0), Value::Text("line1\nline2".into()));
+        assert!((wb.sheets[0].rows.size(2) - 42.0).abs() < 0.01);
+        assert!(wb.sheets[0].auto_row_heights.contains(&2));
+        assert!((wb.sheets[0].rows.size(3) - def_h).abs() < 0.01);
+        assert!(!wb.sheets[0].auto_row_heights.contains(&3));
+        assert!(wb.sheets[0].layout_dirty);
+        let syncs = undo.take_meta_sync();
+        assert!(
+            syncs.iter().any(|(si, kind)| *si == 0 && matches!(kind, crate::sync::SheetMetaKind::RowHeights(v) if v.len() == 2)),
+            "redo must emit RowHeights meta sync, got {syncs:?}"
         );
     }
 }

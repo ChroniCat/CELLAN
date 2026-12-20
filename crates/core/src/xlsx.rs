@@ -1830,6 +1830,14 @@ fn load_rust_inner_opts<'a>(
                 }
                 sheet.cols.set_many(lay.col_widths.iter().map(|(c, w)| (*c, *w)));
                 sheet.rows.set_many(lay.row_heights.iter().map(|(r, h)| (*r, *h)));
+                if !lay.auto_row_heights.is_empty() {
+                    sheet.auto_row_heights = lay
+                        .auto_row_heights
+                        .iter()
+                        .copied()
+                        .filter(|r| sheet.rows.custom_size_at(*r).is_some())
+                        .collect();
+                }
                 if !lay.hidden_cols.is_empty() {
                     sheet.hidden_cols = lay.hidden_cols.iter().copied().collect();
                 }
@@ -7184,6 +7192,14 @@ fn try_load_ooxml_from_memory(
                 }
                 sheet.cols.set_many(lay.col_widths.iter().map(|(c, w)| (*c, *w)));
                 sheet.rows.set_many(lay.row_heights.iter().map(|(r, h)| (*r, *h)));
+                if !lay.auto_row_heights.is_empty() {
+                    sheet.auto_row_heights = lay
+                        .auto_row_heights
+                        .iter()
+                        .copied()
+                        .filter(|r| sheet.rows.custom_size_at(*r).is_some())
+                        .collect();
+                }
                 if !lay.hidden_cols.is_empty() {
                     sheet.hidden_cols = lay.hidden_cols.iter().copied().collect();
                 }

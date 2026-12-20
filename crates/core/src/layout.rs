@@ -2831,7 +2831,7 @@ impl Axis {
     }
 
     #[inline]
-    fn custom_size_at(&self, i: u32) -> Option<f32> {
+    pub fn custom_size_at(&self, i: u32) -> Option<f32> {
         let k = self.spans.partition_point(|s| s.start <= i);
         (k > 0 && i <= self.spans[k - 1].end).then(|| self.spans[k - 1].size)
     }

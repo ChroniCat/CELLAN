@@ -324,10 +324,11 @@ impl SheetApp {
                 }
                 let align = cell_text_align(st.halign, &cell.value);
                 let pane_clip = if dumping { Rect::EVERYTHING } else { painter.clip_rect() };
-                let insets = CellTextInsets::new(
+                let insets = CellTextInsets::new_scaled(
                     st,
                     has_filter_button_at(sh, &self.caches.cf_inputs.merges, r, c),
                     ov.and_then(|o| o.icon.as_ref()).is_some(),
+                    self.doc.view.zoom * self.interaction.paint_scale,
                 );
                 let CellTextInsets { icon_shift, right_pad, indent_px } = insets;
                 let usable_left = rect.min.x + insets.left();
@@ -521,13 +522,28 @@ impl SheetApp {
                         ));
                     }
                     clipped.galley(egui::pos2(x, y), galley, color);
-                } else if multiline && !st.vertical_text {
+                } else if multiline && !st.vertical_text && st.rotation == 0 {
                     let max_w = (rect.width() - insets.horizontal()).max(8.0);
-                    let galley = Self::layout_cell_galley(
-                        painter, txt.clone(), font.clone(), color, italic, st.vert_align,
-                        Some(max_w), egui::Align::Min,
+                    let job_halign = match align {
+                        Align2::CENTER_CENTER => egui::Align::Center,
+                        Align2::RIGHT_CENTER => egui::Align::Max,
+                        _ => egui::Align::Min,
+                    };
+                    let has_underline = st.underline && !st.accounting_underline;
+                    let galley = grid_render_cache::layout_cell_galley_decorated(
+                        painter,
+                        txt.clone(),
+                        font.clone(),
+                        color,
+                        italic,
+                        st.vert_align,
+                        Some(max_w),
+                        job_halign,
+                        has_underline,
+                        st.strikethrough,
                     );
                     let h = galley.size().y;
+                    let grect = galley.rect;
                     let top = if st.valign == 1 {
                         rect.min.y + 3.0
                     } else if st.valign == 3 {
@@ -537,39 +553,31 @@ impl SheetApp {
                     };
                     let x = match align {
                         Align2::CENTER_CENTER => {
-                            let raw = center_x - galley.size().x / 2.0;
-                            if icon_shift > 0.0 { raw.max(usable_left) } else { raw }
+                            let raw = center_x - (grect.min.x + grect.width() * 0.5);
+                            if icon_shift > 0.0 { raw.max(usable_left - grect.min.x) } else { raw }
                         }
-                        Align2::RIGHT_CENTER => rect.max.x - right_pad - galley.size().x,
-                        _ => usable_left + indent_px,
+                        Align2::RIGHT_CENTER => rect.max.x - right_pad - grect.max.x,
+                        _ => usable_left + indent_px - grect.min.x,
                     };
-                    let fits = !dumping && !st.underline && !st.strikethrough &&
-                        text_cell_rect.shrink(1.0).contains_rect(galley.mesh_bounds.translate(egui::vec2(x, top)));
+                    let fits = !dumping
+                        && !(has_underline && st.double_underline)
+                        && text_cell_rect
+                            .shrink(1.0)
+                            .contains_rect(galley.mesh_bounds.translate(egui::vec2(x, top)));
                     let clip = if fits { painter.clip_rect() } else { text_cell_rect.intersect(painter.clip_rect()) };
                     let clipped = painter.with_clip_rect(clip);
-                    let uw = galley.size().x;
-                    let uh = galley.size().y;
                     clipped.galley(egui::pos2(x, top), galley.clone(), color);
-                    if st.underline && !st.accounting_underline {
-                        let uy = top + uh - 1.0;
-                        clipped.line_segment(
-                            [egui::pos2(x, uy), egui::pos2(x + uw, uy)],
-                            Stroke::new(1.0_f32, color),
-                        );
-                        if st.double_underline {
-                            let uy2 = uy + 2.0;
+                    if has_underline && st.double_underline {
+                        for row in &galley.rows {
+                            if row.glyphs.is_empty() {
+                                continue;
+                            }
+                            let uy2 = top + row.rect.max.y + 1.5;
                             clipped.line_segment(
-                                [egui::pos2(x, uy2), egui::pos2(x + uw, uy2)],
+                                [egui::pos2(x + row.rect.min.x, uy2), egui::pos2(x + row.rect.max.x, uy2)],
                                 Stroke::new(1.0_f32, color),
                             );
                         }
-                    }
-                    if st.strikethrough {
-                        let sy = top + uh * 0.52;
-                        clipped.line_segment(
-                            [egui::pos2(x, sy), egui::pos2(x + uw, sy)],
-                            Stroke::new(1.0_f32, color),
-                        );
                     }
                 } else {
                     // 缩小字体填充（shrink_to_fit）与窄列数值 ### 提示

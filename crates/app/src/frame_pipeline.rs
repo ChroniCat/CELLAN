@@ -554,7 +554,11 @@ pub(crate) fn run_frame(
     let _cell_cursor_guard = CellCursorFrameGuard(ctx);
 
     // 阶段 1：帧首主题/窗口几何、撤销压缩与后台异步任务轮询
-    host.ctx_mut().doc.collab.outbox.begin_frame_window();
+    {
+        let fctx = host.ctx_mut();
+        fctx.caches.ui_ctx = Some(ctx.clone());
+        fctx.doc.collab.outbox.begin_frame_window();
+    }
     let mut trace = crate::slow_frame::Frame::begin();
     let frame_start = update_phase1_frame_init_and_async_polls(host, ctx);
     poll_background_tasks(host, ctx, &mut trace.phases);

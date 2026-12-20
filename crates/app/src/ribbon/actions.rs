@@ -1053,7 +1053,13 @@ impl SheetApp {
                 }
                 let cur = self.current_style();
                 let s2 = (cur.size + 1.0).min(72.0);
-                self.apply_style(move |s| s.size = s2);
+                let before_id = self.undo.top_undo_id();
+                if crate::cell_edit_ops::apply_style_uniform(self, move |s| s.size = s2) {
+                    let after_id = self.undo.top_undo_id();
+                    if after_id != before_id {
+                        self.sync_sel_rows_for_wrap(true, true, Some(ctx), after_id);
+                    }
+                }
             }
             "ShrinkFont" | "FontShrink" => {
                 if self.apply_inline_grow_shrink_font(-1.0) {
@@ -1061,14 +1067,26 @@ impl SheetApp {
                 }
                 let cur = self.current_style();
                 let s2 = (cur.size - 1.0).max(6.0);
-                self.apply_style(move |s| s.size = s2);
+                let before_id = self.undo.top_undo_id();
+                if crate::cell_edit_ops::apply_style_uniform(self, move |s| s.size = s2) {
+                    let after_id = self.undo.top_undo_id();
+                    if after_id != before_id {
+                        self.sync_sel_rows_for_wrap(true, true, Some(ctx), after_id);
+                    }
+                }
             }
             "Bold" => {
                 if self.apply_inline_toggle_flag(crate::rich_edit::InlineFlag::Bold) {
                     return;
                 }
                 let v = !self.current_style().bold;
-                self.apply_style(move |s| s.bold = v);
+                let before_id = self.undo.top_undo_id();
+                if crate::cell_edit_ops::apply_style_uniform(self, move |s| s.bold = v) {
+                    let after_id = self.undo.top_undo_id();
+                    if after_id != before_id {
+                        self.sync_sel_rows_for_wrap(true, true, Some(ctx), after_id);
+                    }
+                }
                 self.set_repeat_action(crate::RepeatAction::RibbonCmd("Bold".into()));
             }
             "Italic" => {
@@ -1151,20 +1169,44 @@ impl SheetApp {
                 self.set_repeat_action(crate::RepeatAction::RibbonCmd("AlignRight".into()));
             }
             "DecreaseIndent" => {
-                self.apply_style(|s| s.indent = s.indent.saturating_sub(1));
+                let before_id = self.undo.top_undo_id();
+                if crate::cell_edit_ops::apply_style_uniform(self, |s| {
+                    s.indent = s.indent.saturating_sub(1);
+                }) {
+                    let after_id = self.undo.top_undo_id();
+                    if after_id != before_id {
+                        self.sync_sel_rows_for_wrap(true, true, Some(ctx), after_id);
+                    }
+                }
                 self.set_repeat_action(crate::RepeatAction::RibbonCmd("DecreaseIndent".into()));
             }
             "IncreaseIndent" => {
-                self.apply_style(|s| s.indent = (s.indent + 1).min(15));
+                let before_id = self.undo.top_undo_id();
+                if crate::cell_edit_ops::apply_style_uniform(self, |s| {
+                    s.indent = (s.indent + 1).min(15);
+                }) {
+                    let after_id = self.undo.top_undo_id();
+                    if after_id != before_id {
+                        self.sync_sel_rows_for_wrap(true, true, Some(ctx), after_id);
+                    }
+                }
                 self.set_repeat_action(crate::RepeatAction::RibbonCmd("IncreaseIndent".into()));
             }
             "WrapText" => {
                 let v = !self.current_style().wrap;
-                self.apply_style(move |s| s.wrap = v);
-                if v {
-                    self.autofit_sel_rows_for_wrap();
+                let before_id = self.undo.top_undo_id();
+                if crate::cell_edit_ops::apply_style_uniform(self, move |s| {
+                    s.wrap = v;
+                    if v {
+                        s.shrink_to_fit = false;
+                    }
+                }) {
+                    let after_id = self.undo.top_undo_id();
+                    if after_id != before_id {
+                        self.sync_sel_rows_for_wrap(v, !v, Some(ctx), after_id);
+                    }
+                    self.set_repeat_action(crate::RepeatAction::ToggleWrap);
                 }
-                self.set_repeat_action(crate::RepeatAction::ToggleWrap);
             }
             "MergeCenter" => {
                 let was_merged = self.ctl_state("MergeCenter").checked;

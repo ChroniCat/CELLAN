@@ -44,10 +44,20 @@ impl CellTextInsets {
     }
 
     pub(crate) fn new(st: &sheetcore::style::CellStyle, has_filter: bool, has_icon: bool) -> Self {
+        Self::new_scaled(st, has_filter, has_icon, 1.0)
+    }
+
+    pub(crate) fn new_scaled(
+        st: &sheetcore::style::CellStyle,
+        has_filter: bool,
+        has_icon: bool,
+        zoom_scale: f32,
+    ) -> Self {
+        let font_sz = if st.size > 0.0 { st.size } else { 11.0 };
         Self {
             icon_shift: if has_icon { 18.0 } else { 0.0 },
             right_pad: Self::PAD + Self::filter_extra(has_filter),
-            indent_px: st.indent as f32 * st.size * (4.0 / 3.0) * 2.0,
+            indent_px: st.indent as f32 * font_sz * (4.0 / 3.0) * 2.0 * zoom_scale.max(0.1),
         }
     }
 

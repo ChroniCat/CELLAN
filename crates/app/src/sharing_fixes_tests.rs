@@ -2708,3 +2708,85 @@ fn host_reports_office_editor_and_takes_over_after_it_closes() {
     assert!(host.doc.collab.office_editor.is_none());
     office_writer(&path).unwrap();
 }
+
+#[test]
+fn wrap_text_collab_single_undo_and_host_receipt_coverage() {
+    let env = crate::test_env::TestEnv::new("wrap-text-collab-single-undo");
+    let mut wb = book(10.0);
+    {
+        let sh = wb.sheet_mut(0);
+        sh.set(
+            2,
+            0,
+            Cell {
+                value: Value::Text("协作端点击自动换行应一步撤销并同步行高至宿主端".into()),
+                formula: None,
+            },
+        );
+    }
+    let (_path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "wrap-collab.xlsx", wb);
+    let ctx = egui::Context::default();
+    let before_h = guest.wb.sheet(0).rows.size(2);
+
+    // 1) Guest clicks Ribbon WrapText ON -> grows row 2 in 1 Undo step and stays covered.
+    guest.sel = (2, 0);
+    guest.sel_end = (2, 0);
+    guest.ribbon_action("WrapText", &ctx);
+    let grown_h = guest.wb.sheet(0).rows.size(2);
+    assert!(grown_h > before_h + 15.0, "guest WrapText ON must expand row 2, got {grown_h}");
+    assert_eq!(guest.undo.depth(), (1, 0), "guest WrapText ON must be 1 single Undo step");
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "guest WrapText ON with attached row heights must stay receipt-covered"
+    );
+
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host receives wrap style and grown row height",
+        |p| {
+            let hsh = p[0].wb.sheet(0);
+            p[0].wb.styles.get(hsh.style_of(2, 0)).wrap && (hsh.rows.size(2) - grown_h).abs() < 0.5
+        },
+    );
+
+    // 2) Guest single Ctrl+Z reverts BOTH wrap style AND row height on both Guest and Host.
+    assert!(guest.apply_undo(false));
+    assert!(!guest.wb.styles.get(guest.wb.sheet(0).style_of(2, 0)).wrap);
+    assert!(
+        (guest.wb.sheet(0).rows.size(2) - before_h).abs() < 0.01,
+        "undo must restore row 2 to {before_h}, got {}",
+        guest.wb.sheet(0).rows.size(2)
+    );
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "guest single Undo of WrapText must stay receipt-covered"
+    );
+
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host receives undone wrap style and restored row height",
+        |p| {
+            let hsh = p[0].wb.sheet(0);
+            !p[0].wb.styles.get(hsh.style_of(2, 0)).wrap
+                && (hsh.rows.size(2) - before_h).abs() < 0.5
+        },
+    );
+
+    // 3) Guest Redo re-applies both wrap style and row height, then delegated save succeeds.
+    assert!(guest.apply_undo(true));
+    assert!((guest.wb.sheet(0).rows.size(2) - grown_h).abs() < 0.01);
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "guest Redo of WrapText must stay receipt-covered"
+    );
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host receives redone wrap row height",
+        |p| (p[0].wb.sheet(0).rows.size(2) - grown_h).abs() < 0.5,
+    );
+    drive_guest_delegated_save(&mut host, &mut guest, "wrap-collab-save");
+}

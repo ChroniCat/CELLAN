@@ -519,6 +519,17 @@ impl SheetApp {
             sh.layout_dirty = true;
             (diffs, unhide_diffs)
         };
+        let changed_cols: Vec<u32> = if columns {
+            diffs.iter().map(|&(c, _, _)| c).collect()
+        } else {
+            Vec::new()
+        };
+        let auto_diffs = if !columns && !diffs.is_empty() {
+            self.wb
+                .set_rows_auto_height(si, diffs.iter().map(|&(r, _, _)| r), false)
+        } else {
+            Vec::new()
+        };
         if self.net.is_some() {
             let mut synced = layout_ok_before;
             if !unhide_diffs.is_empty() {
@@ -554,13 +565,14 @@ impl SheetApp {
             )
         } else {
             edit.row_heights = diffs;
+            edit.row_height_auto = auto_diffs;
             edit.hidden_rows_user = unhide_diffs;
             (
                 if unhiding { "取消隐藏行" } else { label },
                 (si, anchor, self.sel.1),
             )
         };
-        self.commit_meta_tx(
+        let entry_id = self.commit_meta_tx(
             tx_label,
             focus,
             edit,
@@ -570,6 +582,9 @@ impl SheetApp {
         );
         if was_shared_only && self.is_delegated_collab_client() {
             self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+        }
+        if columns && !changed_cols.is_empty() {
+            self.sync_wrap_rows_for_cols(&changed_cols, None, (entry_id > 0).then_some(entry_id));
         }
         if unhiding {
             self.status = if columns {

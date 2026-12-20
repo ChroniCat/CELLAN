@@ -1079,6 +1079,7 @@ impl Sheet {
         if rows {
             self.layout_dirty |= permute_hidden(&mut self.hidden_rows);
             self.layout_dirty |= permute_hidden(&mut self.hidden_rows_user);
+            self.layout_dirty |= permute_hidden(&mut self.auto_row_heights);
         } else {
             self.layout_dirty |= permute_hidden(&mut self.hidden_cols);
         }
@@ -2600,6 +2601,7 @@ impl Sheet {
         if rows {
             move_hidden(&mut self.hidden_rows);
             move_hidden(&mut self.hidden_rows_user);
+            move_hidden(&mut self.auto_row_heights);
         } else {
             move_hidden(&mut self.hidden_cols);
         }
@@ -4204,6 +4206,7 @@ impl Sheet {
         }
         self.layout_dirty |= self.hidden_rows.shift_delete_intervals(&del_map.intervals);
         self.layout_dirty |= self.hidden_rows_user.shift_delete_intervals(&del_map.intervals);
+        self.layout_dirty |= self.auto_row_heights.shift_delete_intervals(&del_map.intervals);
 
         if !self.row_levels.is_empty() && self.row_levels.keys().any(|&r| r >= min_at) {
             self.row_levels = std::mem::take(&mut self.row_levels)

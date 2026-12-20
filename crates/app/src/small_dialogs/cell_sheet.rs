@@ -110,6 +110,10 @@ pub(crate) trait CellSheetHost {
         label: &str,
         kind: sheetcore::sync::SheetMetaKind,
     ) -> Result<bool, String>;
+    fn top_undo_id(&self) -> Option<u64> {
+        None
+    }
+    fn sync_wrap_rows_for_cols(&mut self, _cols: &[u32], _attach_to_undo: Option<u64>) {}
 }
 
 // ============================================================================
@@ -3576,10 +3580,19 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                         }
                     }
                     sh.layout_dirty = true;
-                    let meta_opt = if !diffs.is_empty() || !unhide_rows.is_empty() {
+                    let auto_diffs = ctx.wb.clear_auto_row_heights_in_ranges(
+                        si,
+                        targets.intervals(),
+                        200_000,
+                    );
+                    let meta_opt = if !diffs.is_empty()
+                        || !unhide_rows.is_empty()
+                        || !auto_diffs.is_empty()
+                    {
                         Some(sheetcore::undo::MetaEdit {
                             sheet: si,
                             row_heights: diffs,
+                            row_height_auto: auto_diffs,
                             hidden_rows_user: unhide_rows,
                             ..Default::default()
                         })
@@ -3599,7 +3612,12 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
             let Some(result) = outcome else { return; };
             result
         };
+        let mut resized_cols: Vec<u32> = Vec::new();
+        let mut col_undo_id: Option<u64> = None;
         if let Some(edit) = meta_opt {
+            if is_col {
+                resized_cols = edit.col_widths.iter().map(|&(c, _, _)| c).collect();
+            }
             let mut updates = Vec::new();
             if host.ctx_mut().net.is_some() {
                 use sheetcore::sync::SheetMetaKind;
@@ -3617,6 +3635,7 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                     updates.push(if is_col { SheetMetaKind::ColWidths(items) } else { SheetMetaKind::RowHeights(items) });
                 }
             }
+            let before_id = host.top_undo_id();
             host.commit_meta_tx(
                 prot_label,
                 (si, sel.0, sel.1),
@@ -3625,6 +3644,10 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                 false,
                 Vec::new(),
             );
+            let after_id = host.top_undo_id();
+            if after_id != before_id {
+                col_undo_id = after_id;
+            }
             if !updates.is_empty() {
                 let mut synced = layout_ok_before;
                 for kind in updates {
@@ -3636,6 +3659,9 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
         if was_shared_only && host.is_delegated_collab_client() {
             let ctx = host.ctx_mut();
             ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+        }
+        if is_col && !resized_cols.is_empty() {
+            host.sync_wrap_rows_for_cols(&resized_cols, col_undo_id);
         }
         open = false;
     }

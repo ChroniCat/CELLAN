@@ -2845,6 +2845,7 @@ mod tests {
                     stats_worker: None,
                     img_cache: crate::ImgCache::default(),
                     image_links: Default::default(),
+                    ui_ctx: None,
                 },
                 error_badge_open: false,
                 last_edit: None,

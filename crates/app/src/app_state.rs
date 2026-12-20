@@ -1535,6 +1535,8 @@ pub(crate) struct RenderCacheState {
     pub(crate) stats_worker: Option<StatsWorker>,
     pub(crate) img_cache: ImgCache,
     pub(crate) image_links: cell_images::ImageLinks,
+    /// 最近一帧的 `egui::Context`（供自动换行行高测算复用真实字形度量）。
+    pub(crate) ui_ctx: Option<egui::Context>,
 }
 
 impl RenderCacheState {
