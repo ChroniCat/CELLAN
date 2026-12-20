@@ -212,21 +212,40 @@ fn whitespace_repair_preserves_ids_and_only_cleans_eligible_cells() {
     let env = TestEnv::new("whitespace-repair-selection");
     let mut app = app();
     let sh = app.wb.sheet_mut(0);
-    for (row, text) in [" 00123", "　 ", " =1+1", "  ignored ", "  rich "].into_iter().enumerate() {
+    for (row, text) in [" 00123", "　 ", " =1+1", "  ignored ", "  rich ", "  华东  ", "   "]
+        .into_iter()
+        .enumerate()
+    {
         sh.set(row as u32, 0, literal(Value::text(text)));
     }
     sh.ignored_errors.insert((3, 0));
     sh.rich.insert((4, 0), vec![RichRun { bold: true, ..RichRun::plain("  rich ") }]);
+    sh.rich.insert(
+        (5, 0),
+        vec![
+            RichRun::plain("  "),
+            RichRun { bold: true, ..RichRun::plain("华") },
+            RichRun { color: Some([200, 20, 20]), ..RichRun::plain("东  ") },
+        ],
+    );
+    sh.rich.insert((6, 0), vec![RichRun { italic: true, ..RichRun::plain("   ") }]);
+    // Formula cells referencing trimmed rich/plain cells must recalculate cleanly.
+    sh.set(4, 1, formula("=LEN(A5)"));
+    sh.set(5, 1, formula("=IF(A6=\"华东\",\"OK\",\"NO\")"));
+    app.recalc_all_and_deps_adaptive();
+    assert_eq!(app.wb.sheet(0).value(4, 1), Value::Number(7.0));
+    assert_eq!(app.wb.sheet(0).value(5, 1), Value::text("NO"));
+
     app.sel = (0, 0);
-    app.sel_end = (4, 0);
-    app.interaction.nav_rect = Some((0, 0, 4, 0));
-    app.doc.view.extra_sel = vec![(1, 0, 4, 0)];
+    app.sel_end = (6, 0);
+    app.interaction.nav_rect = Some((0, 0, 6, 0));
+    app.doc.view.extra_sel = vec![(1, 0, 6, 0)];
     app.focus_error_cell(0, 0);
     assert_eq!(app.sel_rects(), vec![(0, 0, 0, 0)]);
     assert!(app.trim_error_whitespace());
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::text("00123"));
     assert_eq!(app.wb.sheet(0).value(1, 0), Value::text("　 "));
-    app.sel_end = (4, 0);
+    app.sel_end = (6, 0);
     assert!(app.trim_error_whitespace());
     let verify = |wb: &Workbook| {
         let sh = wb.sheet(0);
@@ -235,8 +254,20 @@ fn whitespace_repair_preserves_ids_and_only_cleans_eligible_cells() {
         assert_eq!(sh.value(2, 0), Value::text("=1+1"));
         assert!(sh.formula_of(2, 0).is_none());
         assert_eq!(sh.value(3, 0), Value::text("  ignored "));
-        assert_eq!(sh.value(4, 0), Value::text("  rich "));
+        assert_eq!(sh.value(4, 0), Value::text("rich"));
+        assert_eq!(sh.rich[&(4, 0)].len(), 1);
+        assert_eq!(sh.rich[&(4, 0)][0].text, "rich");
         assert!(sh.rich[&(4, 0)][0].bold);
+        assert_eq!(sh.value(5, 0), Value::text("华东"));
+        assert_eq!(sh.rich[&(5, 0)].len(), 2);
+        assert_eq!(sh.rich[&(5, 0)][0].text, "华");
+        assert!(sh.rich[&(5, 0)][0].bold);
+        assert_eq!(sh.rich[&(5, 0)][1].text, "东");
+        assert_eq!(sh.rich[&(5, 0)][1].color, Some([200, 20, 20]));
+        assert!(sh.value(6, 0).is_empty());
+        assert!(!sh.rich.contains_key(&(6, 0)));
+        assert_eq!(sh.value(4, 1), Value::Number(4.0));
+        assert_eq!(sh.value(5, 1), Value::text("OK"));
     };
     verify(&app.wb);
     let path = env.path("cleaned.xlsx");
@@ -245,6 +276,91 @@ fn whitespace_repair_preserves_ids_and_only_cleans_eligible_cells() {
     assert!(app.apply_undo(false));
     assert_eq!(app.wb.sheet(0).value(1, 0), Value::text("　 "));
     assert_eq!(app.wb.sheet(0).value(2, 0), Value::text(" =1+1"));
+    assert_eq!(app.wb.sheet(0).value(4, 0), Value::text("  rich "));
+    assert_eq!(app.wb.sheet(0).rich[&(4, 0)][0].text, "  rich ");
+    assert!(app.wb.sheet(0).rich[&(4, 0)][0].bold);
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::text("  华东  "));
+    assert_eq!(app.wb.sheet(0).rich[&(5, 0)].len(), 3);
+    assert_eq!(app.wb.sheet(0).value(6, 0), Value::text("   "));
+    assert!(app.wb.sheet(0).rich[&(6, 0)][0].italic);
+    assert_eq!(app.wb.sheet(0).value(4, 1), Value::Number(7.0));
+    assert_eq!(app.wb.sheet(0).value(5, 1), Value::text("NO"));
+    assert!(app.apply_undo(true));
+    verify(&app.wb);
+}
+
+#[test]
+fn whitespace_repair_rich_text_and_biff_source_with_formulas_and_tcp_collab() {
+    let env = TestEnv::new("whitespace-repair-rich-tcp");
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 0, literal(Value::text("  华东  ")));
+        sh.rich.insert(
+            (0, 0),
+            vec![
+                RichRun::plain("  "),
+                RichRun { bold: true, ..RichRun::plain("华") },
+                RichRun { color: Some([20, 110, 220]), ..RichRun::plain("东  ") },
+            ],
+        );
+        sh.set(1, 0, literal(Value::text(" 00123 ")));
+        sh.set(2, 0, literal(Value::text("  忽略  ")));
+        sh.ignored_errors.insert((2, 0));
+        sh.set(0, 1, formula("=LEN(A1)"));
+        sh.set(1, 1, formula("=IF(A1=\"华东\",100,0)"));
+        sheetcore::formula::recalc_all(wb);
+    });
+
+    host.sel = (0, 0);
+    host.sel_end = (2, 0);
+
+    // 1) Guest cell lock rejects the rich+plain trim atomically with zero mutation.
+    let locked = |h: &SheetApp| {
+        h.lock_holder_on(0, 0, 0).is_some()
+            || h.net
+                .as_ref()
+                .and_then(|n| n.host_lock_conflict_cells(0, &[(0, 0)]))
+                .is_some()
+    };
+    guest.net.as_ref().unwrap().request_lock(0, 0, 0, "Guest");
+    until(&mut host, &mut guest, |h, _| locked(h));
+    assert_unchanged(&mut host, SheetApp::trim_selected_error_whitespace, false);
+    guest.net.as_ref().unwrap().release_lock(0, 0, 0);
+    until(&mut host, &mut guest, |h, _| !locked(h));
+
+    // 2) Trim commits over RoomTxPatch::ConditionalPaste and converges on both peers.
+    let is_trimmed = |wb: &Workbook| {
+        let sh = wb.sheet(0);
+        sh.value(0, 0) == Value::text("华东")
+            && sh.rich.get(&(0, 0)).is_some_and(|r| {
+                r.len() == 2
+                    && r[0].text == "华"
+                    && r[0].bold
+                    && r[1].text == "东"
+                    && r[1].color == Some([20, 110, 220])
+            })
+            && sh.value(1, 0) == Value::text("00123")
+            && sh.value(2, 0) == Value::text("  忽略  ")
+            && sh.value(0, 1) == Value::Number(2.0)
+            && sh.value(1, 1) == Value::Number(100.0)
+    };
+    let is_original = |wb: &Workbook| {
+        let sh = wb.sheet(0);
+        sh.value(0, 0) == Value::text("  华东  ")
+            && sh.rich.get(&(0, 0)).is_some_and(|r| r.len() == 3 && r[1].bold)
+            && sh.value(1, 0) == Value::text(" 00123 ")
+            && sh.value(2, 0) == Value::text("  忽略  ")
+            && sh.value(0, 1) == Value::Number(6.0)
+            && sh.value(1, 1) == Value::Number(0.0)
+    };
+    assert!(host.trim_selected_error_whitespace(), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| is_trimmed(&h.wb) && is_trimmed(&g.wb));
+
+    // 3) Undo and Redo replay both text and rich runs identically on host and guest.
+    assert!(host.apply_undo(false), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| is_original(&h.wb) && is_original(&g.wb));
+    assert!(host.apply_undo(true), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| is_trimmed(&h.wb) && is_trimmed(&g.wb));
 }
 
 #[test]

@@ -94,6 +94,179 @@ fn typed_space_number_shows_badge_and_one_click_repairs_selection() {
 }
 
 #[test]
+fn error_badge_trim_is_enabled_and_works_for_rich_biff_and_formula_referenced_cells() {
+    use sheetcore::errors::IssueKind;
+    use sheetcore::richtext::RichRun;
+    let _env = crate::test_env::TestEnv::new("badge-trim-rich-and-formulas");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+
+    // Seed multiple cells with leading/trailing spaces:
+    // - A1 (active cell): rich-text runs + referenced by formulas B1, B2, B3
+    // - A2: single-run uniform rich text matching common Excel/WPS <r><rPr> exports
+    // - A3: plain text with leading/trailing spaces
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::text("  华东  "), formula: None });
+        sh.rich.insert(
+            (0, 0),
+            vec![
+                RichRun::plain("  "),
+                RichRun { bold: true, ..RichRun::plain("华") },
+                RichRun { color: Some([180, 30, 30]), ..RichRun::plain("东  ") },
+            ],
+        );
+        sh.set(1, 0, Cell { value: Value::text(" 00123 "), formula: None });
+        sh.rich.insert(
+            (1, 0),
+            vec![RichRun { font: Some("宋体".into()), size: Some(11.0), ..RichRun::plain(" 00123 ") }],
+        );
+        sh.set(2, 0, Cell { value: Value::text("  华南  "), formula: None });
+        sh.set(0, 1, Cell { value: Value::Empty, formula: Some("=LEN(A1)".into()) });
+        sh.set(1, 1, Cell { value: Value::Empty, formula: Some("=IF(A1=\"华东\",\"MATCH\",\"NO\")".into()) });
+        sh.set(2, 1, Cell { value: Value::Empty, formula: Some("=SUMIF(A1:A3,\"华东\",C1:C3)".into()) });
+        sh.set(0, 2, Cell { value: Value::Number(100.0), formula: None });
+        sh.set(2, 2, Cell { value: Value::Number(50.0), formula: None });
+    }
+    app.recalc_all_and_deps_adaptive();
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(6.0));
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::text("NO"));
+    assert_eq!(app.wb.sheet(0).value(2, 1), Value::Number(0.0));
+
+    // Select A1:A3 so A1 (rich-text + formula-referenced) is the active cell.
+    app.sel = (0, 0);
+    app.sel_end = (2, 0);
+    assert_eq!(app.issue_at_cell(0, 0), Some(IssueKind::SurroundingWhitespace));
+    let mut output = run_app_frame(&mut app, &ctx, vec![]);
+    for _ in 0..50 {
+        if app.caches.error_marks.contains(&(0, 0)) {
+            output = run_app_frame(&mut app, &ctx, vec![]);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        output = run_app_frame(&mut app, &ctx, vec![]);
+    }
+    assert!(app.caches.error_marks.contains(&(0, 0)));
+
+    fn locate(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        fn center(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label =>
+                    Some(t.pos + t.galley.size() * 0.5),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| center(s, label)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|s| center(&s.shape, label))
+            .unwrap_or_else(|| panic!("missing visible action {label}"))
+    }
+    let click = |app: &mut SheetApp, pos| {
+        run_app_frame(app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            run_app_frame(app, &ctx, vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        run_app_frame(app, &ctx, vec![]);
+        run_app_frame(app, &ctx, vec![])
+    };
+
+    let menu = click(&mut app, locate(&output, "!"));
+    assert!(app.chrome.error_badge_open);
+    let action = crate::i18n::pick("清除前后空字符串", "Trim Whitespace");
+    // Clicking the action must actually execute (not be grayed out / disabled).
+    click(&mut app, locate(&menu, action));
+    assert!(!app.chrome.error_badge_open);
+    let sh = app.wb.sheet(0);
+    assert_eq!(sh.value(0, 0), Value::text("华东"));
+    assert_eq!(sh.rich[&(0, 0)].len(), 2);
+    assert!(sh.rich[&(0, 0)][0].bold && sh.rich[&(0, 0)][0].text == "华");
+    assert_eq!(sh.rich[&(0, 0)][1].color, Some([180, 30, 30]));
+    assert_eq!(sh.rich[&(0, 0)][1].text, "东");
+    assert_eq!(sh.value(1, 0), Value::text("00123"));
+    assert_eq!(sh.value(2, 0), Value::text("华南"));
+    assert_eq!(sh.value(0, 1), Value::Number(2.0));
+    assert_eq!(sh.value(1, 1), Value::text("MATCH"));
+    assert_eq!(sh.value(2, 1), Value::Number(100.0));
+    assert_eq!(app.issue_at_cell(0, 0), None);
+    assert_eq!(app.issue_at_cell(1, 0), Some(IssueKind::NumberAsText));
+    assert_eq!(app.issue_at_cell(2, 0), None);
+
+    // Undo restores all trimmed cells, rich runs, and dependent formula results.
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::text("  华东  "));
+    assert_eq!(app.wb.sheet(0).rich[&(0, 0)].len(), 3);
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(6.0));
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::text("NO"));
+    assert_eq!(app.wb.sheet(0).value(2, 1), Value::Number(0.0));
+
+    // Also verify a real .xls BIFF8 source-character cell (`has_source_character_data == true`)
+    // is enabled and trimmable through the exact same `!` error badge popup.
+    let xls_path = _env.path("biff-source-space.xls");
+    let mut biff_seed = sheetcore::Workbook::new_blank();
+    biff_seed.sheets[0].set(0, 0, Cell { value: Value::text("  日本  "), formula: None });
+    biff_seed.sheets[0].rich.insert(
+        (0, 0),
+        vec![
+            RichRun::plain("  日"),
+            RichRun { underline: true, font: Some("Arial".into()), ..RichRun::plain("本  ") },
+        ],
+    );
+    sheetcore::xls_write::write(&xls_path, &biff_seed).unwrap();
+    let mut raw_xls = std::fs::read(&xls_path).unwrap();
+    let needles: &[(&[u8], u8)] = &[
+        (b"\x05\x00Arial", 21),
+        (b"\x05\x01A\0r\0i\0a\0l\0", 26),
+    ];
+    let mut patched = false;
+    for &(needle, rec_len) in needles {
+        for at in 18..raw_xls.len().saturating_sub(needle.len()) {
+            if &raw_xls[at..at + needle.len()] == needle
+                && raw_xls[at - 18..at - 14] == [0x31, 0x00, rec_len, 0x00]
+                && raw_xls[at - 4] == 1
+            {
+                raw_xls[at - 4] = 2; // ulsDouble (unmodeled BIFF8 font attribute)
+                patched = true;
+            }
+        }
+    }
+    assert!(patched, "expected underlined Arial FONT record in generated .xls");
+    std::fs::write(&xls_path, raw_xls).unwrap();
+    let biff_wb = sheetcore::xlsx::load(&xls_path).unwrap();
+    assert!(biff_wb.sheet(0).has_source_character_data(0, 0));
+
+    app.wb = biff_wb;
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.chrome.error_badge_open = false;
+    app.caches.diagnostics.reset_marks();
+    assert_eq!(app.issue_at_cell(0, 0), Some(IssueKind::SurroundingWhitespace));
+    let mut biff_out = run_app_frame(&mut app, &ctx, vec![]);
+    for _ in 0..50 {
+        if app.caches.error_marks.contains(&(0, 0)) {
+            biff_out = run_app_frame(&mut app, &ctx, vec![]);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        biff_out = run_app_frame(&mut app, &ctx, vec![]);
+    }
+    assert!(app.caches.error_marks.contains(&(0, 0)));
+    let biff_menu = click(&mut app, locate(&biff_out, "!"));
+    assert!(app.chrome.error_badge_open);
+    click(&mut app, locate(&biff_menu, action));
+    assert!(!app.chrome.error_badge_open);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::text("日本"));
+    assert!(app.wb.sheet(0).has_source_character_data(0, 0));
+    let saved_xls = _env.path("biff-source-trimmed.xls");
+    sheetcore::xlsx::save_atomic(&saved_xls, &app.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&saved_xls).unwrap();
+    assert_eq!(reopened.sheet(0).value(0, 0), Value::text("日本"));
+    assert!(reopened.sheet(0).has_source_character_data(0, 0));
+}
+
+#[test]
 fn grid_formula_bar_and_ctrl_enter_preserve_authored_edge_spaces() {
     let _env = crate::test_env::TestEnv::new("edge-spaces-edit-commit");
     let ctx = egui::Context::default();

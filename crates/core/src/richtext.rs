@@ -155,6 +155,78 @@ pub fn runs_text(runs: &[RichRun]) -> String {
     runs.iter().map(|r| r.text.as_str()).collect()
 }
 
+/// Slice rich-text runs to the UTF-8 byte range `[start_byte, end_byte)` of `text`.
+/// Returns `None` if `runs` does not concatenate to `text` or the byte bounds are invalid.
+pub fn slice_runs_bytes(
+    runs: &[RichRun],
+    text: &str,
+    start_byte: usize,
+    end_byte: usize,
+) -> Option<Vec<RichRun>> {
+    if start_byte > end_byte
+        || end_byte > text.len()
+        || !text.is_char_boundary(start_byte)
+        || !text.is_char_boundary(end_byte)
+    {
+        return None;
+    }
+    let mut remaining = text;
+    for run in runs {
+        remaining = remaining.strip_prefix(run.text.as_str())?;
+    }
+    if !remaining.is_empty() {
+        return None;
+    }
+    if start_byte == end_byte {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity(runs.len());
+    let mut cursor = 0usize;
+    for run in runs {
+        let run_start = cursor;
+        let run_end = cursor + run.text.len();
+        cursor = run_end;
+        let lo = run_start.max(start_byte);
+        let hi = run_end.min(end_byte);
+        if lo < hi {
+            let piece = &run.text[(lo - run_start)..(hi - run_start)];
+            out.push(RichRun {
+                text: piece.to_owned(),
+                font: run.font.clone(),
+                size: run.size,
+                bold: run.bold,
+                italic: run.italic,
+                underline: run.underline,
+                strikethrough: run.strikethrough,
+                vert_align: run.vert_align,
+                color: run.color,
+            });
+        }
+    }
+    Some(out)
+}
+
+/// Trim leading and trailing whitespace from rich-text runs while preserving character-level
+/// formatting on the remaining text. Returns `None` when the trimmed text is empty or every
+/// remaining run resolves identically to the owning cell's base style.
+pub fn trim_runs_whitespace(
+    runs: &[RichRun],
+    text: &str,
+    style: &crate::style::CellStyle,
+) -> Option<Vec<RichRun>> {
+    let start = text.len() - text.trim_start().len();
+    let end = text.trim_end().len();
+    if start >= end {
+        return None;
+    }
+    let out = slice_runs_bytes(runs, text, start, end)?;
+    if out.is_empty() || out.iter().all(RichRun::is_plain) || runs_match_cell_style(&out, style) {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -797,5 +869,52 @@ mod range_tests {
         assert!(runs[1].bold);
         assert_eq!(runs[2].text, "ef");
         assert!(!runs[2].bold);
+    }
+
+    #[test]
+    fn slice_runs_bytes_and_trim_runs_whitespace_preserve_character_styles() {
+        let default_style = crate::style::CellStyle::default_dark();
+        let text = " \u{3000}华🌱东\u{00a0} ";
+        let runs = vec![
+            RichRun::plain(" \u{3000}"),
+            RichRun {
+                bold: true,
+                ..RichRun::plain("华🌱")
+            },
+            RichRun {
+                color: Some([200, 20, 20]),
+                ..RichRun::plain("东\u{00a0} ")
+            },
+        ];
+        let trimmed = trim_runs_whitespace(&runs, text, &default_style).unwrap();
+        assert_eq!(runs_text(&trimmed), "华🌱东");
+        assert_eq!(trimmed.len(), 2);
+        assert!(trimmed[0].bold && trimmed[0].text == "华🌱");
+        assert_eq!(trimmed[1].color, Some([200, 20, 20]));
+        assert_eq!(trimmed[1].text, "东");
+
+        // Uniform single-run matching the owning cell's base style collapses to None.
+        let mut styled = default_style.clone();
+        styled.font = "宋体".into();
+        styled.size = 11.0;
+        let redundant = vec![RichRun {
+            font: Some("宋体".into()),
+            size: Some(11.0),
+            ..RichRun::plain("  科目  ")
+        }];
+        assert!(trim_runs_whitespace(&redundant, "  科目  ", &styled).is_none());
+        // Against a cell style with a different font, the run's explicit font is preserved.
+        let kept = trim_runs_whitespace(&redundant, "  科目  ", &default_style).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text, "科目");
+        assert_eq!(kept[0].font.as_deref(), Some("宋体"));
+
+        // Whitespace-only rich text and mismatched runs return None without panicking.
+        let only_ws = vec![RichRun {
+            bold: true,
+            ..RichRun::plain(" \u{3000} ")
+        }];
+        assert!(trim_runs_whitespace(&only_ws, " \u{3000} ", &default_style).is_none());
+        assert!(trim_runs_whitespace(&runs, "different", &default_style).is_none());
     }
 }

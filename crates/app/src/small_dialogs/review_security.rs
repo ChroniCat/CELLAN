@@ -1114,16 +1114,6 @@ pub(crate) fn issue_at_cell(
     sheetcore::errors::issue_at_with_rules(wb, sheet_idx, r, c, ec.rules())
 }
 
-fn can_trim_active_text(ctx: &ReviewSecurityCtx<'_>) -> bool {
-    let sheet = ctx.wb.sheet(*ctx.sheet_idx);
-    let (row, col) = *ctx.sel;
-    !sheet.rich.contains_key(&(row, col)) && !sheet.has_source_character_data(row, col)
-}
-
-fn rich_text_trim_hint() -> &'static str {
-    crate::i18n::pick("请在编辑栏中清理带字符格式的文本", "Edit formatted text in the formula bar")
-}
-
 fn issue_kind_detail(kind: sheetcore::errors::IssueKind) -> &'static str {
     if !crate::i18n::is_en() {
         return kind.detail();
@@ -1422,9 +1412,8 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                         if issue_at_cell(ctx.wb, *ctx.sheet_idx, ctx.ec, ctx.sel.0, ctx.sel.1)
                             .is_some_and(|kind| kind.is_whitespace())
-                            && ui.add_enabled_ui(can_trim_active_text(&ctx), |ui| {
-                                ui_kit::compact_button(ui, tr("清除所选区域前后空格", "Trim Selected Whitespace"))
-                            }).inner.on_disabled_hover_text(rich_text_trim_hint()).clicked()
+                            && ui_kit::compact_button(ui, tr("清除所选区域前后空格", "Trim Selected Whitespace"))
+                                .clicked()
                         {
                             trim_spaces = true;
                         }
@@ -1588,13 +1577,13 @@ pub(crate) fn draw_error_badge<H: ReviewSecurityHost>(
 ) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    let (kind, is_open, can_trim) = {
+    let (kind, is_open) = {
         let ctx = host.ctx_mut();
         let Some(kind) = issue_at_cell(ctx.wb, *ctx.sheet_idx, ctx.ec, ctx.sel.0, ctx.sel.1) else {
             *ctx.error_badge_open = false;
             return;
         };
-        (kind, *ctx.error_badge_open, can_trim_active_text(&ctx))
+        (kind, *ctx.error_badge_open)
     };
     let screen = egui_ctx.screen_rect();
     let btn_pos = egui::pos2(
@@ -1659,12 +1648,11 @@ pub(crate) fn draw_error_badge<H: ReviewSecurityHost>(
                 );
                 ui.separator();
                 if kind.is_whitespace()
-                    && ui_kit::popup_item(ui, tr("清除前后空字符串", "Trim Whitespace"), can_trim, item_w)
-                        .on_hover_text(if can_trim {
-                            tr("清除所选文本两端的空白，保留编号和前导零", "Trim the selected text and preserve leading zeros")
-                        } else {
-                            rich_text_trim_hint()
-                        })
+                    && ui_kit::popup_item(ui, tr("清除前后空字符串", "Trim Whitespace"), true, item_w)
+                        .on_hover_text(tr(
+                            "清除所选文本两端的空白，保留编号、前导零与字符格式",
+                            "Trim the selected text while preserving leading zeros and character formatting",
+                        ))
                         .clicked()
                 {
                     act = 4;

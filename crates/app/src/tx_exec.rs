@@ -73,6 +73,7 @@ pub(crate) struct PreparedEdit {
     guard: CommitGuard,
     intent: CellBatchIntent,
     strip_rich: bool,
+    rich_updates: Vec<(u32, u32, Option<Vec<sheetcore::richtext::RichRun>>)>,
 }
 
 /// Multi-sheet anti-drift guard captured when a Find & Replace scan begins
@@ -313,13 +314,12 @@ impl SheetApp {
     fn transform_selection_literals(
         &mut self,
         label: &str,
-        skip_ignored: bool,
         change: impl Fn(&sheetcore::Value) -> Result<Option<sheetcore::Value>, EditError>,
     ) -> EditResult {
         let writes = self.selection_writes(|sh, r, c, _| {
             let Some(input) = sh.authored_input(r, c) else { return Ok(None) };
-            if (skip_ignored && sh.ignored_errors.contains(&(r, c)))
-                || input.formula.is_some() || sh.rich.contains_key(&(r, c))
+            if input.formula.is_some()
+                || sh.rich.contains_key(&(r, c))
                 || sh.has_source_character_data(r, c)
             {
                 return Ok(None);
@@ -336,18 +336,65 @@ impl SheetApp {
 
     pub(crate) fn trim_selected_error_whitespace(&mut self) -> bool {
         let label = crate::i18n::pick("清除前后空字符串", "Trim Whitespace");
-        let result = self.transform_selection_literals(label, true, |value| {
-            let sheetcore::Value::Text(text) = value else { return Ok(None) };
-            let trimmed = text.trim();
-            if trimmed.len() == text.len() {
+        let mut rich_updates: Vec<(u32, u32, Option<Vec<sheetcore::richtext::RichRun>>)> = Vec::new();
+        let writes = match self.selection_writes(|sh, r, c, _| {
+            if sh.ignored_errors.contains(&(r, c)) {
                 return Ok(None);
             }
-            Ok(Some(if trimmed.is_empty() {
-                sheetcore::Value::Empty
-            } else {
-                sheetcore::Value::text(trimmed)
-            }))
-        });
+            let style = self.wb.styles.get(sh.style_of(r, c));
+            let Some((next_cell, next_rich)) = sh.plan_trim_whitespace_cell(r, c, style) else {
+                return Ok(None);
+            };
+            if next_rich.is_some() || sh.rich.contains_key(&(r, c)) {
+                rich_updates.push((r, c, next_rich));
+            }
+            Ok(Some(CellWrite::cell(r, c, next_cell)))
+        }) {
+            Ok(writes) => writes,
+            Err(err) => return self.report_selection_edit(label, Err(err)),
+        };
+        let Some(first) = writes.first() else {
+            return self.report_selection_edit(label, Ok(0));
+        };
+        let focus = (self.sheet_idx, first.row, first.col);
+        let count = writes.len();
+        let intent = CellBatchIntent::new(self.sheet_idx, writes);
+        if rich_updates.is_empty() {
+            let result = self
+                .execute_cell_batch_edit(intent, label, focus)
+                .map(|outcome| if outcome.entry_id == 0 { 0 } else { count })
+                .map_err(EditError::from);
+            return self.report_selection_edit(label, result);
+        }
+        let mut prepared = match self.prepare_cell_batch_edit(intent, label) {
+            Ok(prepared) => prepared,
+            Err(err) => return self.report_selection_edit(label, Err(err.into())),
+        };
+        if self.net.is_some() || self.doc.collab.room_lost {
+            if let Err(err) = prepared.guard.verify(self) {
+                return self.report_selection_edit(label, Err(err.into()));
+            }
+            let mut draft = self.wb.clone();
+            let commit = match WorkbookTx::execute_cell_batch_with_rich(
+                &mut draft,
+                prepared.intent,
+                &rich_updates,
+                label,
+                focus,
+            ) {
+                Ok(commit) => commit,
+                Err(err) => return self.report_selection_edit(label, Err(err.into())),
+            };
+            if commit.is_noop() {
+                return self.report_selection_edit(label, Ok(0));
+            }
+            return self.submit_room_paste_draft(draft, false, true);
+        }
+        prepared.rich_updates = rich_updates;
+        let result = self
+            .commit_prepared_edit(prepared, Some(label.into()), focus, false, false)
+            .map(|outcome| if outcome.entry_id == 0 { 0 } else { count })
+            .map_err(EditError::from);
         self.report_selection_edit(label, result)
     }
 
@@ -2398,7 +2445,12 @@ impl SheetApp {
             }
             self.preflight_access(&req, label)?;
         }
-        Ok(PreparedEdit { guard, intent, strip_rich })
+        Ok(PreparedEdit {
+            guard,
+            intent,
+            strip_rich,
+            rich_updates: Vec::new(),
+        })
     }
 
     /// Prepare a single-sheet [`CellBatchIntent`] against live workbook permissions and locks,
@@ -2949,6 +3001,11 @@ impl SheetApp {
             .unwrap_or((false, false, false));
         let tx_intent = if batch.strip_rich {
             TxIntent::CellBatchStripRich(batch.intent)
+        } else if !batch.rich_updates.is_empty() {
+            TxIntent::CellBatchRich {
+                batch: batch.intent,
+                rich: batch.rich_updates,
+            }
         } else {
             TxIntent::CellBatch(batch.intent)
         };
@@ -3813,7 +3870,7 @@ impl SheetApp {
 
 impl SelectionEditHost for SheetApp {
     fn transform_plain_text(&mut self, label: &str, f: fn(&str) -> String) -> EditResult {
-        self.transform_selection_literals(label, false, |value| match value {
+        self.transform_selection_literals(label, |value| match value {
             sheetcore::Value::Text(text) => {
                 let next = f(text);
                 if next.encode_utf16().count() > 32_767 {
@@ -3826,7 +3883,7 @@ impl SelectionEditHost for SheetApp {
     }
 
     fn transform_numbers(&mut self, label: &str, f: impl Fn(f64) -> f64) -> EditResult {
-        self.transform_selection_literals(label, false, |value| {
+        self.transform_selection_literals(label, |value| {
             let sheetcore::Value::Number(n) = value else { return Ok(None) };
             let next = f(*n);
             if !next.is_finite() {

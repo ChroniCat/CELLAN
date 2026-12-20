@@ -1330,3 +1330,180 @@ fn duplicate_offset_format_runs_load_cleanly_and_roundtrip_without_diagnostics()
         bad_res.missing_features
     );
 }
+
+#[test]
+fn trim_whitespace_preserves_biff8_fonts_phonetics_and_drops_blank_ext_rst_roundtrip() {
+    use sheetcore::tx::{CellBatchIntent, CellWrite, WorkbookTx};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trim-biff-source.xls");
+    let mut book = Workbook::new_blank();
+    let sh = &mut book.sheets[0];
+    sh.set(0, 0, cell(Value::Text("  日本  ".into())));
+    sh.set(1, 0, cell(Value::Text("  日本  ".into())));
+    sh.set(2, 0, cell(Value::Text("  华东  ".into())));
+    sh.set(3, 0, cell(Value::Text("   ".into())));
+    let under_run = RichRun {
+        underline: true,
+        font: Some("Arial".into()),
+        ..RichRun::plain("本  ")
+    };
+    sh.rich.insert((0, 0), vec![RichRun::plain("  日"), under_run.clone()]);
+    sh.rich.insert((1, 0), vec![RichRun::plain("  日"), under_run.clone()]);
+    sh.rich.insert((2, 0), vec![RichRun { text: "  华东  ".into(), ..under_run.clone() }]);
+    sh.rich.insert((3, 0), vec![RichRun { text: "   ".into(), ..under_run }]);
+    xls_write::write(&path, &book).unwrap();
+
+    // Patch SST so:
+    // - SST[0]: "  日本  " with unmodeled ulsDouble font on offset 3 ("本  ")
+    // - SST[1]: "  日本  " with explicit ExtRst phonetic guides (日@2 -> に, 本@3 -> ほん)
+    // - SST[2]: "  华东  " with Excel's 16-byte blank phonetic header (runs=0, chars=0)
+    // - SST[3]: "   " with Excel's 16-byte blank phonetic header
+    let mut bytes = workbook_stream(&path);
+    let orig_sst = first(&bytes, SST).1.to_vec();
+    let mut cur = &orig_sst[8..];
+    let cch0 = read_word(&mut cur);
+    let flags0 = take(&mut cur, 1)[0];
+    let nruns0 = read_word(&mut cur);
+    assert_eq!(nruns0, 1);
+    let _chars0 = take(&mut cur, cch0 * (1 + usize::from(flags0 & 1)));
+    let _off0 = read_word(&mut cur);
+    let ifnt_double = read_word(&mut cur) as u16;
+    let slot = usize::from(ifnt_double) - usize::from(ifnt_double >= 5);
+    let font_at = records(&bytes).filter(|r| r.1 == FONT).nth(slot).unwrap().0 + 4;
+    bytes[font_at + 10] = 2; // ulsDouble (unmodeled BIFF8 attribute)
+
+    fn push_wide_sst(out: &mut Vec<u8>, text: &str, runs: &[(u16, u16)], ext: Option<&[u8]>) {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut flags = 0x01u8; // fHighByte (UTF-16LE)
+        if !runs.is_empty() {
+            flags |= 0x08;
+        }
+        if ext.is_some() {
+            flags |= 0x04;
+        }
+        out.extend((units.len() as u16).to_le_bytes());
+        out.push(flags);
+        if !runs.is_empty() {
+            out.extend((runs.len() as u16).to_le_bytes());
+        }
+        if let Some(ext) = ext {
+            out.extend((ext.len() as u32).to_le_bytes());
+        }
+        for u in units {
+            out.extend(u.to_le_bytes());
+        }
+        for &(off, f) in runs {
+            out.extend(off.to_le_bytes());
+            out.extend(f.to_le_bytes());
+        }
+        if let Some(ext) = ext {
+            out.extend_from_slice(ext);
+        }
+    }
+
+    let mut phonetic_ext = Vec::new();
+    for w in [1u16, 28, ifnt_double, 0x37, 2, 3, 3] {
+        phonetic_ext.extend(w.to_le_bytes());
+    }
+    for w in "にほん".encode_utf16().chain([0, 2, 1, 1, 3, 1]) {
+        phonetic_ext.extend(w.to_le_bytes());
+    }
+    let blank_ext: Vec<u8> = [1u16, 12, ifnt_double, 0x37, 0, 0, 0, 0]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+
+    let mut new_sst = Vec::new();
+    new_sst.extend(4u32.to_le_bytes());
+    new_sst.extend(4u32.to_le_bytes());
+    push_wide_sst(&mut new_sst, "  日本  ", &[(3, ifnt_double)], None);
+    push_wide_sst(&mut new_sst, "  日本  ", &[], Some(&phonetic_ext));
+    push_wide_sst(&mut new_sst, "  华东  ", &[], Some(&blank_ext));
+    push_wide_sst(&mut new_sst, "   ", &[], Some(&blank_ext));
+    replace_record(&mut bytes, SST, SST, &new_sst);
+    // Point LABELSST rows 0..4 to SST indices 0..4.
+    let mut row_idx = 0u32;
+    let label_positions: Vec<usize> = records(&bytes)
+        .filter(|&(_, tag, _)| tag == LABELSST)
+        .map(|(at, _, _)| at)
+        .collect();
+    assert_eq!(label_positions.len(), 4);
+    for at in label_positions {
+        bytes[at + 4 + 6..at + 4 + 10].copy_from_slice(&row_idx.to_le_bytes());
+        row_idx += 1;
+    }
+    store_stream(&path, &bytes);
+
+    let original_texts = texts(&path, 0);
+    let (mut wb, diag) = xlsx::load_diag(&path).unwrap();
+    assert!(!diag.has_fatal(), "{}", diag.summary());
+    for row in 0..4 {
+        assert!(
+            wb.sheets[0].has_source_character_data(row, 0),
+            "row {row} should carry source BiffText before trim"
+        );
+    }
+
+    // Plan and commit trim across all four BIFF8 cells in one transaction.
+    let mut writes = Vec::new();
+    let mut rich_updates = Vec::new();
+    for row in 0..4 {
+        let style = wb.styles.get(wb.sheets[0].style_of(row, 0));
+        let (next_cell, next_rich) = wb.sheets[0]
+            .plan_trim_whitespace_cell(row, 0, style)
+            .expect("whitespace BIFF8 cell must be trimmable");
+        if next_rich.is_some() || wb.sheets[0].rich.contains_key(&(row, 0)) {
+            rich_updates.push((row, 0, next_rich));
+        }
+        writes.push(CellWrite::cell(row, 0, next_cell));
+    }
+    let commit = WorkbookTx::execute_cell_batch_with_rich(
+        &mut wb,
+        CellBatchIntent::new(0, writes),
+        &rich_updates,
+        "清除前后空字符串",
+        (0, 0, 0),
+    )
+    .unwrap();
+    let mut history = undo::UndoStack::new();
+    assert!(history.push_tx(commit) > 0);
+
+    let trimmed_path = dir.path().join("trimmed.xls");
+    xlsx::save_atomic(&trimmed_path, &wb).unwrap();
+    let trimmed_texts = texts(&trimmed_path, 0);
+    // A1: "日本" with exact ulsDouble font shifted to UTF-16 offset 1 ("本").
+    assert_eq!(trimmed_texts[&(0, 0)].value, "日本");
+    assert_eq!(trimmed_texts[&(0, 0)].styles, vec![(0, false), (2, false)]);
+    // A2: "日本" with shifted phonetic guides (日@0 -> に, 本@1 -> ほん).
+    assert_eq!(trimmed_texts[&(1, 0)].value, "日本");
+    let ph_saved = trimmed_texts[&(1, 0)].phonetic.as_ref().expect("phonetics preserved");
+    assert_eq!(word(&ph_saved.0, 22), 0);
+    assert_eq!(word(&ph_saved.0, 28), 1);
+    // A3: "华东" with blank 16-byte ExtRst cleanly dropped.
+    assert_eq!(trimmed_texts[&(2, 0)].value, "华东");
+    assert!(trimmed_texts[&(2, 0)].phonetic.is_none());
+    // A4: whitespace-only cell becomes blank.
+    assert!(!trimmed_texts.contains_key(&(3, 0)));
+
+    let reopened = xlsx::load(&trimmed_path).unwrap();
+    assert_eq!(reopened.sheets[0].value(0, 0), Value::text("日本"));
+    assert!(reopened.sheets[0].has_source_character_data(0, 0));
+    assert_eq!(reopened.sheets[0].value(1, 0), Value::text("日本"));
+    assert!(reopened.sheets[0].has_source_character_data(1, 0));
+    assert_eq!(reopened.sheets[0].value(2, 0), Value::text("华东"));
+    assert!(!reopened.sheets[0].has_source_character_data(2, 0));
+    assert!(reopened.sheets[0].value(3, 0).is_empty());
+
+    // Undo restores all four cells, original fonts, and original phonetic offsets.
+    history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+    let undo_path = dir.path().join("undone.xls");
+    xlsx::save_atomic(&undo_path, &wb).unwrap();
+    assert_eq!(texts(&undo_path, 0), original_texts);
+
+    // Redo reapplies trimmed state identically.
+    history.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+    let redo_path = dir.path().join("redone.xls");
+    xlsx::save_atomic(&redo_path, &wb).unwrap();
+    assert_eq!(texts(&redo_path, 0), trimmed_texts);
+}
