@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use sheetcore::refs::CrossBookQualifierTarget;
 use sheetcore::xlinks::ExternalBook;
 
-use crate::doc_io::xlinks::{normalize_path_lexical, paths_match_for_xlink, xlink_file_targets};
+use crate::doc_io::xlinks::{
+    fill_missing_link_targets, normalize_path_lexical, paths_match_for_xlink, xlink_file_targets,
+};
 use crate::doc_session::TabSlot;
 use crate::office_clipboard::delayed::{CrossBookSourceMeta, Range};
 
@@ -82,33 +84,13 @@ fn candidate_path_for_external(
     if let Some(p) = resolved_hint {
         return Some(normalize_path_lexical(p));
     }
+    let base = wb_path.and_then(Path::parent);
     if let Some(a) = link.abs.as_deref()
-        && let Some(p) = url::Url::parse(a)
-            .ok()
-            .and_then(|u| u.to_file_path().ok())
-            .or_else(|| {
-                let p = Path::new(a);
-                p.is_absolute().then(|| p.to_path_buf())
-            })
+        && let Some(p) = sheetcore::xlinks::target_to_path(a, None)
     {
         return Some(normalize_path_lexical(&p));
     }
-    let raw = link.target.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Ok(u) = url::Url::parse(raw)
-        && let Ok(p) = u.to_file_path()
-    {
-        return Some(normalize_path_lexical(&p));
-    }
-    let tp = Path::new(raw);
-    if tp.is_absolute() {
-        return Some(normalize_path_lexical(tp));
-    }
-    wb_path
-        .and_then(Path::parent)
-        .map(|dir| normalize_path_lexical(&dir.join(tp)))
+    sheetcore::xlinks::target_to_path(&link.target, base).map(|p| normalize_path_lexical(&p))
 }
 
 #[derive(Clone)]
@@ -243,12 +225,7 @@ impl LinkStager {
                 let norm = normalize_path_lexical(p);
                 self.dst_resolved.insert(idx, norm.clone());
                 self.new_resolved.push((idx, norm));
-                if self.links[li].abs.is_none() || self.links[li].target == "未命名" {
-                    if let Some((target, abs)) = xlink_file_targets(self.dst_path.as_deref(), p) {
-                        self.links[li].target = target;
-                        self.links[li].abs = Some(abs);
-                    }
-                }
+                fill_missing_link_targets(&mut self.links[li], self.dst_path.as_deref(), p);
             }
             self.src_book_target_idx = Some(idx);
             self.touched_links = true;
@@ -445,13 +422,7 @@ impl LinkStager {
                     let norm = normalize_path_lexical(p);
                     self.dst_resolved.insert(idx, norm.clone());
                     self.new_resolved.push((idx, norm));
-                    if self.links[li].abs.is_none() || self.links[li].target == "未命名" {
-                        if let Some((target, abs)) = xlink_file_targets(self.dst_path.as_deref(), p)
-                        {
-                            self.links[li].target = target;
-                            self.links[li].abs = Some(abs);
-                        }
-                    }
+                    fill_missing_link_targets(&mut self.links[li], self.dst_path.as_deref(), p);
                 }
             }
             self.touched_links = true;
@@ -501,7 +472,7 @@ impl LinkStager {
             self.links.push(ExternalBook {
                 index: new_idx,
                 part: String::new(),
-                target: fname,
+                target: sheetcore::xlinks::encode_ooxml_relative_segment(&fname),
                 ..Default::default()
             });
             self.touched_links = true;

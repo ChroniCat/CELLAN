@@ -281,21 +281,99 @@ fn has_any_open_tab_source(host: &impl DocIoHost) -> bool {
 }
 
 
-/// 收集可用于自动匹配外部链接源文件的候选路径（同窗口已打开标签页 + 最近打开记录）。
+fn strip_verbatim_prefix(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return std::borrow::Cow::Owned(PathBuf::from(format!(r"\\{rest}")));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return std::borrow::Cow::Owned(PathBuf::from(rest));
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+fn path_is_inside_dir(path: &Path, dir: &Path) -> bool {
+    let p = strip_verbatim_prefix(path);
+    let d = strip_verbatim_prefix(dir);
+    if p.starts_with(d.as_ref()) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let mut pc = p.components();
+        for dc in d.components() {
+            let Some(next) = pc.next() else {
+                return false;
+            };
+            if !sheetcore::path_norm::eq_nfc_case_insensitive(
+                &next.as_os_str().to_string_lossy(),
+                &dc.as_os_str().to_string_lossy(),
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 生成符合 OOXML / Excel / WPS 规范的外部工作簿关系目标（RFC 3987 IRI）：
+/// 非 ASCII 字符保持 UTF-8 原文，仅对 URI 保留/不安全 ASCII 字符做 `%XX` 转义。
 pub(crate) fn xlink_file_targets(
     workbook: Option<&Path>,
     source: &Path,
 ) -> Option<(String, String)> {
-    let absolute = url::Url::from_file_path(source).ok()?;
-    let relative = workbook
+    let clean_source = strip_verbatim_prefix(source);
+    let absolute_url = url::Url::from_file_path(clean_source.as_ref()).ok()?;
+    let relative_url = workbook
         .and_then(Path::parent)
-        .filter(|parent| source.starts_with(parent))
-        .and_then(|parent| url::Url::from_directory_path(parent).ok())
-        .and_then(|base| base.make_relative(&absolute));
-    Some((
-        relative.unwrap_or_else(|| absolute.to_string()),
-        absolute.to_string(),
-    ))
+        .filter(|parent| path_is_inside_dir(clean_source.as_ref(), parent))
+        .and_then(|parent| {
+            let clean_parent = strip_verbatim_prefix(parent);
+            url::Url::from_directory_path(clean_parent.as_ref()).ok()
+        })
+        .and_then(|base| base.make_relative(&absolute_url));
+    let absolute = sheetcore::xlinks::normalize_ooxml_file_target(absolute_url.as_str()).into_owned();
+    let target = relative_url
+        .map(|rel| sheetcore::xlinks::normalize_ooxml_file_target(&rel).into_owned())
+        .unwrap_or_else(|| absolute.clone());
+    Some((target, absolute))
+}
+
+/// 仅在外部链接尚无有效来源路径时补全 `target`/`abs`，绝不覆写已从 WPS/Excel 包导入的有效 `target`
+/// （同时对历史版本遗留的非 ASCII `%E8%B4%A7` 百分号编码自动做 IRI 自愈）。
+pub(crate) fn fill_missing_link_targets(
+    link: &mut sheetcore::xlinks::ExternalBook,
+    wb_path: Option<&Path>,
+    source: &Path,
+) {
+    let trimmed = link.target.trim();
+    let needs_target = trimmed.is_empty()
+        || trimmed == "未命名"
+        || (link.part.is_empty() && link.abs.is_none());
+    let needs_abs = link.abs.is_none();
+    if needs_target || needs_abs {
+        if let Some((target, abs)) = xlink_file_targets(wb_path, source) {
+            if needs_target {
+                link.target = target;
+            } else {
+                let normalized = sheetcore::xlinks::normalize_ooxml_file_target(&link.target);
+                if normalized.as_ref() != link.target {
+                    link.target = normalized.into_owned();
+                }
+            }
+            if needs_abs || needs_target {
+                link.abs = Some(abs);
+            }
+        }
+    }
 }
 
 pub(crate) fn xlink_hint_paths(host: &impl DocIoHost) -> Vec<PathBuf> {
@@ -378,34 +456,13 @@ fn candidate_link_path_parts(
     {
         return Some(p.clone());
     }
-    if let Some(a) = link.abs.as_deref() {
-        if let Some(p) = url::Url::parse(a)
-            .ok()
-            .and_then(|u| u.to_file_path().ok())
-            .or_else(|| {
-                let p = Path::new(a);
-                p.is_absolute().then(|| p.to_path_buf())
-            })
-        {
-            return Some(normalize_path_lexical(&p));
-        }
-    }
-    let raw_target = link.target.trim();
-    if raw_target.is_empty() {
-        return None;
-    }
-    if let Ok(u) = url::Url::parse(raw_target)
-        && let Ok(p) = u.to_file_path()
+    let base = wb_path.and_then(Path::parent);
+    if let Some(a) = link.abs.as_deref()
+        && let Some(p) = sheetcore::xlinks::target_to_path(a, None)
     {
         return Some(normalize_path_lexical(&p));
     }
-    let target_path = Path::new(raw_target);
-    if target_path.is_absolute() {
-        return Some(normalize_path_lexical(target_path));
-    }
-    wb_path
-        .and_then(Path::parent)
-        .map(|dir| normalize_path_lexical(&dir.join(target_path)))
+    sheetcore::xlinks::target_to_path(&link.target, base).map(|p| normalize_path_lexical(&p))
 }
 
 fn find_open_tab_for_link_parts(
@@ -537,12 +594,7 @@ fn sync_open_sources(
         a.xlink_tab_uids.insert((uid, link_idx), src_doc.core.doc_uid);
         if let Some(ref p) = src_doc.core.wb.path {
             a.xlink_resolved.insert((uid, link_idx), Some(p.clone()));
-            if c.wb.links[li].abs.is_none() || c.wb.links[li].target == "未命名" {
-                if let Some((target, abs)) = xlink_file_targets(wb_path.as_deref(), p) {
-                    c.wb.links[li].target = target;
-                    c.wb.links[li].abs = Some(abs);
-                }
-            }
+            fill_missing_link_targets(&mut c.wb.links[li], wb_path.as_deref(), p);
         }
         let link = &mut c.wb.links[li];
         if !bf.any_ref {
@@ -563,6 +615,8 @@ fn sync_open_sources(
                 stamp.source_uid = src_doc.core.doc_uid;
                 stamp.state = None;
             }
+            stamp.target.clone_from(&link.target);
+            stamp.abs.clone_from(&link.abs);
             sheetcore::xlinks::sync_open_link(link, &src_doc.core.wb, bf, &mut stamp.state)
         } else {
             sheetcore::xlinks::sync_link_from_workbook_filtered(link, &src_doc.core.wb, Some(bf))
@@ -718,12 +772,7 @@ pub(crate) fn register_external_books_for_formula(
                 }
                 if let Some(ref p) = src_doc.core.wb.path {
                     a.xlink_resolved.insert((uid, link_idx), Some(p.clone()));
-                    if c.wb.links[li].abs.is_none() || c.wb.links[li].target == "未命名" {
-                        if let Some((target, abs)) = xlink_file_targets(wb_path.as_deref(), p) {
-                            c.wb.links[li].target = target;
-                            c.wb.links[li].abs = Some(abs);
-                        }
-                    }
+                    fill_missing_link_targets(&mut c.wb.links[li], wb_path.as_deref(), p);
                 }
             }
             continue;
@@ -770,7 +819,7 @@ pub(crate) fn register_external_books_for_formula(
             }
             c.wb.links.push(sheetcore::xlinks::ExternalBook {
                 index: new_idx,
-                target: fname,
+                target: sheetcore::xlinks::encode_ooxml_relative_segment(&fname),
                 ..Default::default()
             });
             added += 1;
