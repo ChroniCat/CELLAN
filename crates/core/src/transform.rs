@@ -118,6 +118,7 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
         merges,
         cols,
         rows,
+        auto_row_heights,
         styles,
         col_styles,
         row_styles,
@@ -230,6 +231,8 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
     assert_field_participant(cols, CoordParticipant::LayoutAndPage);
     assert_field_policy(rows, FieldCoordPolicy::CoordBound);
     assert_field_participant(rows, CoordParticipant::LayoutAndPage);
+    assert_field_policy(auto_row_heights, FieldCoordPolicy::CoordBound);
+    assert_field_participant(auto_row_heights, CoordParticipant::LayoutAndPage);
     assert_field_policy(styles, FieldCoordPolicy::CoordBound);
     assert_field_participant(styles, CoordParticipant::CellsAndStyles);
     assert_field_policy(col_styles, FieldCoordPolicy::CoordBound);

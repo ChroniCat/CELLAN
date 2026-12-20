@@ -17,6 +17,8 @@ pub struct SheetLayout {
     pub col_default: Option<f32>,
     /// 行号（0-based）→ 像素高
     pub row_heights: Vec<(u32, f32)>,
+    /// 行高来自未显式标记 `customHeight="1"` 的非默认 `ht`（如 Excel/WPS 自动换行自动撑高的行）
+    pub auto_row_heights: Vec<u32>,
     /// `<sheetFormatPr defaultRowHeight="14.25">` → 像素（Excel/WPS 的整表默认行高）
     pub row_default: Option<f32>,
     /// 隐藏的列（0-based）
@@ -257,6 +259,7 @@ pub(crate) fn parse_layout_with_filter_range(
     let mut freeze_y = 0u32;
     let mut freeze_x = 0u32;
     let mut saw_pane = false;
+    let mut default_row_ht = 15.0f32;
     let mut r = Reader::from_str(xml);
     loop {
         match r.read_event() {
@@ -296,10 +299,20 @@ pub(crate) fn parse_layout_with_filter_range(
                     if hidden && idx >= 1 {
                         out.hidden_rows.push(idx - 1);
                     }
-                    if idx >= 1 && ht > 0.0 && custom {
+                    if idx >= 1 && ht > 0.0 {
                         let px = crate::layout::pt_to_px(ht);
-                        if (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
+                        let default_px = out.row_default.unwrap_or(crate::layout::DEFAULT_ROW_H);
+                        if custom {
+                            if (px - default_px).abs() > 0.5
+                                || (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5
+                            {
+                                out.row_heights.push((idx - 1, px));
+                            }
+                        } else if (ht - default_row_ht).abs() > 0.05
+                            && (px - default_px).abs() > 0.5
+                        {
                             out.row_heights.push((idx - 1, px));
+                            out.auto_row_heights.push(idx - 1);
                         }
                     }
                 } else if name.ends_with("mergeCell") {
@@ -438,15 +451,25 @@ pub(crate) fn parse_layout_with_filter_range(
                         }
                     }
                 } else if name == "sheetFormatPr" {
+                    let mut zero_height = false;
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref().ends_with("defaultRowHeight") {
+                        if a.key.as_ref().ends_with("zeroHeight") {
+                            let v = attr_cow(a.value.as_ref());
+                            if v == "1" || v == "true" {
+                                zero_height = true;
+                            }
+                        } else if a.key.as_ref().ends_with("defaultRowHeight") {
                             let v = attr_cow(a.value.as_ref());
                             if let Ok(pt) = v.parse::<f32>() {
                                 if pt > 0.0 {
+                                    default_row_ht = pt;
                                     out.row_default = Some(crate::layout::pt_to_px(pt));
                                 }
                             }
                         }
+                    }
+                    if zero_height {
+                        default_row_ht = 0.0;
                     }
                 } else if name.ends_with("ignoredError") {
                     for a in e.attributes().flatten() {

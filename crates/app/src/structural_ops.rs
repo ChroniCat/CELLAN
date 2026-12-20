@@ -710,26 +710,41 @@ pub(crate) fn apply_row_heights_undoable(
     updates: Vec<(u32, f32)>,
     status_msg: String,
 ) {
+    apply_row_heights_undoable_mode(host, updates, status_msg, false);
+}
+
+pub(crate) fn apply_row_heights_undoable_auto(
+    host: &mut impl StructuralOpsHost,
+    updates: Vec<(u32, f32)>,
+    status_msg: String,
+) {
+    apply_row_heights_undoable_mode(host, updates, status_msg, true);
+}
+
+fn apply_row_heights_undoable_mode(
+    host: &mut impl StructuralOpsHost,
+    updates: Vec<(u32, f32)>,
+    status_msg: String,
+    auto_height: bool,
+) {
     if host.prot_denied(ProtOp::FormatRows, "调整行高") {
         return;
     }
     if updates.is_empty() {
         return;
     }
-    let (idx, filtered_updates, meta_diffs, layout_clean) = {
+    let (idx, filtered_updates, layout_clean) = {
         let ctx = host.ctx_mut();
         let idx = *ctx.sheet_idx;
         let has_net = ctx.net.is_some();
         let mut filtered_updates: Vec<(u32, f32)> = Vec::new();
-        let mut meta_diffs: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
         let sh = ctx.wb.sheet(idx);
         for (r, h) in updates {
             let before = sh.rows.size(r);
-            if (before - h).abs() > 0.01 {
+            let before_auto = sh.auto_row_heights.contains(&r);
+            let target_auto = auto_height && (h - sh.rows.default_size()).abs() >= 0.01;
+            if (before - h).abs() > 0.01 || before_auto != target_auto {
                 filtered_updates.push((r, h));
-                if !has_net {
-                    meta_diffs.push((r, Some(before), Some(h)));
-                }
             }
         }
         if filtered_updates.is_empty() {
@@ -740,7 +755,7 @@ pub(crate) fn apply_row_heights_undoable(
             *ctx.status = "协作模式下单次最多调整 100,000 行行高，请缩小选区后分批操作".into();
             return;
         }
-        (idx, filtered_updates, meta_diffs, !sh.layout_dirty)
+        (idx, filtered_updates, !sh.layout_dirty)
     };
     let layout_ok_before = layout_clean || {
         let ctx = host.ctx_mut();
@@ -750,18 +765,47 @@ pub(crate) fn apply_row_heights_undoable(
     };
     let was_shared_only = host.only_shared_cell_edits();
     let delegated = host.is_delegated_collab_client();
-    let (sel, net_synced) = {
+    let (sel, meta_diffs, auto_diffs, net_synced) = {
         let ctx = host.ctx_mut();
-        {
-            let sh = ctx.wb.sheet_mut(idx);
-            sh.rows.set_many(filtered_updates.iter().copied());
-            sh.layout_dirty = true;
-        }
+        let def_h = ctx.wb.sheet(idx).rows.default_size();
+        let plan: Vec<(u32, f32, bool)> = filtered_updates
+            .iter()
+            .map(|&(r, h)| (r, h, auto_height))
+            .collect();
+        let changes = ctx.wb.apply_row_height_changes(idx, &plan);
         let sel = *ctx.sel;
+        let has_net = ctx.net.is_some();
+        let mut meta_diffs: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
+        let mut auto_diffs: Vec<(u32, bool, bool)> = Vec::new();
+        let mut wire_updates: Vec<(u32, f32)> = Vec::with_capacity(changes.len());
+        for ch in &changes {
+            let after_h = ch.after.unwrap_or(def_h);
+            let before_h = ch.before.unwrap_or(def_h);
+            if (after_h - before_h).abs() > 0.01 {
+                wire_updates.push((ch.row, after_h));
+            }
+            if !has_net {
+                if (after_h - before_h).abs() > 0.01 {
+                    meta_diffs.push((ch.row, ch.before, ch.after));
+                }
+                if ch.before_auto != ch.after_auto {
+                    auto_diffs.push((ch.row, ch.before_auto, ch.after_auto));
+                }
+            }
+        }
         let net_synced = ctx.net.map(|net| {
-            ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, idx, SheetMetaKind::RowHeights(filtered_updates))
+            if wire_updates.is_empty() {
+                true
+            } else {
+                ctx.collab.send_ordered_sheet_meta(
+                    ctx.doc_uid,
+                    net,
+                    idx,
+                    SheetMetaKind::RowHeights(wire_updates),
+                )
+            }
         });
-        (sel, net_synced)
+        (sel, meta_diffs, auto_diffs, net_synced)
     };
     if let Some(synced) = net_synced {
         host.mark_sheet_layout_synced(idx, synced && layout_ok_before);
@@ -770,10 +814,11 @@ pub(crate) fn apply_row_heights_undoable(
             ..Default::default()
         };
         host.apply_tx_effects("自动调整行高", &effects);
-    } else {
+    } else if !meta_diffs.is_empty() || !auto_diffs.is_empty() {
         let edit = MetaEdit {
             sheet: idx,
             row_heights: meta_diffs,
+            row_height_auto: auto_diffs,
             ..Default::default()
         };
         host.commit_meta_tx(

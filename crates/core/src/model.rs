@@ -1729,6 +1729,8 @@ pub struct Sheet {
     pub cols: crate::layout::Axis,
     /// 行高
     pub rows: crate::layout::Axis,
+    /// 由自动换行/自适应行高自动设置的行集合（区别于用户手动设定的固定行高 `customHeight="1"`）
+    pub auto_row_heights: crate::layout::HiddenIndices,
     /// 有样式的单元格 → 样式表索引（只存有样式的格子，稀疏）
     pub styles: crate::store::CellStyles,
     /// 整列默认样式（列区间 -> 样式表索引，CoW 区间压缩）
@@ -1977,6 +1979,7 @@ impl Sheet {
             filter: None,
             hidden_rows: Default::default(),
             hidden_rows_user: Default::default(),
+            auto_row_heights: Default::default(),
             hidden_cols: Default::default(),
             layout_dirty: false,
             scenarios: Vec::new(),
@@ -3210,7 +3213,31 @@ impl Sheet {
         snapshot.hidden_rows_user = self.hidden_rows_user.clone();
         snapshot.cols = self.cols.clone();
         snapshot.rows = self.rows.clone();
+        snapshot.auto_row_heights = self.auto_row_heights.clone();
         snapshot
+    }
+
+    /// 该行当前是否处于「自动行高」状态（尚未被用户手动固定行高）：
+    /// - 行高为工作表默认值，或虽高于默认值但标记为自动换行/自适应撑高。
+    #[inline]
+    pub fn is_row_auto_height(&self, r: u32) -> bool {
+        self.rows.custom_size_at(r).is_none() || self.auto_row_heights.contains(&r)
+    }
+
+    /// 设置由自动换行/自适应计算出的行高，并同步维护 `auto_row_heights` 标记。
+    pub fn set_auto_row_height(&mut self, r: u32, h: f32) {
+        self.rows.set(r, h);
+        if self.rows.custom_size_at(r).is_some() {
+            self.auto_row_heights.insert(r);
+        } else {
+            self.auto_row_heights.remove(&r);
+        }
+    }
+
+    /// 设置用户手动指定的固定行高，清除 `auto_row_heights` 标记。
+    pub fn set_manual_row_height(&mut self, r: u32, h: f32) {
+        self.rows.set(r, h);
+        self.auto_row_heights.remove(&r);
     }
 
     /// Inputs used by selection statistics. Cell contents share their COW column
@@ -5882,6 +5909,135 @@ impl Workbook {
         {
             sh.pictures = next;
         }
+    }
+
+    /// 批量应用行高及自动行高归属变更（供自动换行、自适应行高、列宽联动与手动调高复用），
+    /// 同步维护 `rows`、`auto_row_heights`、`layout_dirty` 与 `display_style_revision`，
+    /// 返回可接入 `UndoStack::attach_row_heights` 或 `MetaEdit` 的有序变更记录。
+    pub fn apply_row_height_changes(
+        &mut self,
+        sheet: usize,
+        updates: &[(u32, f32, bool)],
+    ) -> Vec<crate::undo::RowHeightChange> {
+        let Some(sh) = self.sheets.get_mut(sheet) else {
+            return Vec::new();
+        };
+        if updates.is_empty() {
+            return Vec::new();
+        }
+        let def = sh.rows.default_size();
+        let mut out = Vec::with_capacity(updates.len());
+        let mut height_batch: Vec<(u32, f32)> = Vec::with_capacity(updates.len());
+        let mut seen = std::collections::HashSet::with_capacity(updates.len());
+        for &(r, target_h, target_auto) in updates {
+            if r >= crate::sync::MAX_ROWS || !seen.insert(r) {
+                continue;
+            }
+            let before_opt = sh.rows.custom_size_at(r);
+            let before_h = before_opt.unwrap_or(def);
+            let before_auto = sh.auto_row_heights.contains(&r);
+            let h = target_h.clamp(4.0, 409.0);
+            let after_is_def = (h - def).abs() < 0.01;
+            let after_opt = (!after_is_def).then_some(h);
+            let after_auto = target_auto && after_opt.is_some();
+            if (h - before_h).abs() <= 0.01 && before_auto == after_auto {
+                continue;
+            }
+            height_batch.push((r, if after_is_def { def } else { h }));
+            if after_auto {
+                sh.auto_row_heights.insert(r);
+            } else {
+                sh.auto_row_heights.remove(&r);
+            }
+            out.push(crate::undo::RowHeightChange {
+                row: r,
+                before: before_opt,
+                after: after_opt,
+                before_auto,
+                after_auto,
+            });
+        }
+        if !height_batch.is_empty() {
+            sh.rows.set_many(height_batch);
+        }
+        if !out.is_empty() {
+            sh.layout_dirty = true;
+            sh.bump_display_style_revision();
+        }
+        out
+    }
+
+    /// 批量设置指定行的自动行高归属标记，返回 `(row, before_auto, after_auto)` 变更列表以供 `MetaEdit::row_height_auto` 撤销/重做。
+    pub fn set_rows_auto_height(
+        &mut self,
+        sheet: usize,
+        rows: impl IntoIterator<Item = u32>,
+        auto: bool,
+    ) -> Vec<(u32, bool, bool)> {
+        let Some(sh) = self.sheets.get_mut(sheet) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for r in rows {
+            if r >= crate::sync::MAX_ROWS {
+                continue;
+            }
+            let before = sh.auto_row_heights.contains(&r);
+            let after = auto && sh.rows.custom_size_at(r).is_some();
+            if before == after {
+                continue;
+            }
+            if after {
+                sh.auto_row_heights.insert(r);
+            } else {
+                sh.auto_row_heights.remove(&r);
+            }
+            out.push((r, before, after));
+        }
+        out
+    }
+
+    /// 清除指定闭区间内所有行的自动行高标记（供“行高”对话框等大范围手动设定复用），
+    /// 仅返回实际从自动变为手动的行（在 `record_limit` 内记录撤销差异，避免整表百万行爆内存）。
+    pub fn clear_auto_row_heights_in_ranges(
+        &mut self,
+        sheet: usize,
+        ranges: &[(u32, u32)],
+        record_limit: usize,
+    ) -> Vec<(u32, bool, bool)> {
+        let Some(sh) = self.sheets.get_mut(sheet) else {
+            return Vec::new();
+        };
+        if sh.auto_row_heights.is_empty() {
+            return Vec::new();
+        }
+        let mut diffs = Vec::new();
+        for &(lo, hi) in ranges {
+            if lo > hi {
+                continue;
+            }
+            if diffs.len() < record_limit {
+                for &(a, b) in sh.auto_row_heights.intervals() {
+                    if b < lo {
+                        continue;
+                    }
+                    if a > hi {
+                        break;
+                    }
+                    for r in a.max(lo)..=b.min(hi) {
+                        diffs.push((r, true, false));
+                        if diffs.len() >= record_limit {
+                            break;
+                        }
+                    }
+                    if diffs.len() >= record_limit {
+                        break;
+                    }
+                }
+            }
+            sh.auto_row_heights.remove_range(lo, hi);
+        }
+        diffs
     }
 
     /// Lightweight COW snapshot for background AutoFilter metadata/cascading workers when

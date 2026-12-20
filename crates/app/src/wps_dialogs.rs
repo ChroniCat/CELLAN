@@ -3074,8 +3074,32 @@ impl SheetApp {
 
                                         crate::dlg_cell_label(ui, tr("文本控制", "Text Control"));
                                         ui.horizontal_wrapped(|ui| {
+                                            let prev_wrap = self.dialogs.format.fmt_state.wrap;
+                                            let prev_wrap_touched = self.dialogs.format.fmt_touched.wrap;
                                             format_checkbox(ui, tr("自动换行", "Wrap text"), &mut self.dialogs.format.fmt_state.wrap, wrap_mixed, &mut self.dialogs.format.fmt_touched.wrap);
-                                            format_checkbox(ui, tr("缩小字体填充", "Shrink to fit"), &mut self.dialogs.format.fmt_state.shrink_to_fit, shrink_mixed, &mut self.dialogs.format.fmt_touched.shrink_to_fit);
+                                            if self.dialogs.format.fmt_state.wrap
+                                                && (!prev_wrap
+                                                    || (self.dialogs.format.fmt_touched.wrap && !prev_wrap_touched))
+                                                && (self.dialogs.format.fmt_state.shrink_to_fit || shrink_mixed)
+                                            {
+                                                self.dialogs.format.fmt_state.shrink_to_fit = false;
+                                                self.dialogs.format.fmt_touched.shrink_to_fit = true;
+                                            }
+                                            let wrap_active = self.dialogs.format.fmt_state.wrap
+                                                && (!wrap_mixed || self.dialogs.format.fmt_touched.wrap);
+                                            let prev_shrink = self.dialogs.format.fmt_state.shrink_to_fit;
+                                            let prev_shrink_touched = self.dialogs.format.fmt_touched.shrink_to_fit;
+                                            ui.add_enabled_ui(!wrap_active, |ui| {
+                                                format_checkbox(ui, tr("缩小字体填充", "Shrink to fit"), &mut self.dialogs.format.fmt_state.shrink_to_fit, shrink_mixed, &mut self.dialogs.format.fmt_touched.shrink_to_fit);
+                                            });
+                                            if self.dialogs.format.fmt_state.shrink_to_fit
+                                                && (!prev_shrink
+                                                    || (self.dialogs.format.fmt_touched.shrink_to_fit && !prev_shrink_touched))
+                                                && (self.dialogs.format.fmt_state.wrap || wrap_mixed)
+                                            {
+                                                self.dialogs.format.fmt_state.wrap = false;
+                                                self.dialogs.format.fmt_touched.wrap = true;
+                                            }
                                         });
                                         ui.end_row();
 

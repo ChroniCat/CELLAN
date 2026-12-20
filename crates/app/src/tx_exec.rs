@@ -895,6 +895,7 @@ impl SheetApp {
             page_breaks,
             col_widths,
             row_heights,
+            row_height_auto: _,
             hidden_rows_user,
             hidden_cols,
             notes,

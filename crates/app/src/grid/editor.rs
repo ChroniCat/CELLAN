@@ -124,6 +124,7 @@ struct GridEditorSizeCache {
     sh_bits: u32,
     max_avail_w_bits: u32,
     multiline: bool,
+    wrap_to_cell: bool,
     font_scale_bits: u32,
     fonts_gen: u64,
     style_fp: u64,
@@ -749,6 +750,8 @@ impl SheetApp {
                         }
                     } else if !multiline && ed.buf.contains('\n') {
                         ctx.request_discard("grid_edit_multiline");
+                    } else if multiline && out.galley.size().y + 6.0 > rect.height() + 0.5 {
+                        ctx.request_discard("grid_edit_grow_h");
                     }
                     // 公式引用集合发生变化时同帧刷新网格彩色引用框（grid/mod.rs 在编辑器前绘制）
                     if ed.buf.starts_with('=') {
@@ -1421,7 +1424,19 @@ impl SheetApp {
     ) -> (Rect, FontId, bool) {
         let font = self.grid_editor_font();
         let edit_fs = font.size;
-        let multiline = force_multiline || buf.contains('\n');
+        let (er, ec) = self
+            .editor
+            .edit_sel
+            .filter(|_| self.is_on_edit_origin())
+            .unwrap_or(self.sel);
+        let cell_wrap = !buf.starts_with('=')
+            && self
+                .wb
+                .styles
+                .get(self.wb.sheet(self.sheet_idx).style_of(er, ec))
+                .wrap;
+        let explicit_multiline = force_multiline || buf.contains('\n');
+        let multiline = explicit_multiline || cell_wrap;
         let f_bits = edit_fs.to_bits();
         let has_rich = !buf.starts_with('=')
             && self
@@ -1452,6 +1467,7 @@ impl SheetApp {
                         && c.sh_bits == sh_bits
                         && c.max_avail_w_bits == max_avail_w_bits
                         && c.multiline == multiline
+                        && c.wrap_to_cell == cell_wrap
                         && c.font_scale_bits == font_scale_bits
                         && c.fonts_gen == fonts_gen
                         && c.rich_fp == rich_fp
@@ -1484,46 +1500,59 @@ impl SheetApp {
             );
             job.wrap.max_width = f32::INFINITY;
             let raw_size = ctx.fonts(|f| f.layout_job(job.clone()).size());
-            let w = (raw_size.x + 16.0).max(sw).min(max_avail_w);
+            let w = if cell_wrap {
+                sw.max(24.0).min(max_avail_w)
+            } else {
+                (raw_size.x + 16.0).max(sw).min(max_avail_w)
+            };
             let h = if multiline {
                 job.wrap.max_width = (w - 9.5).max(16.0);
                 let wrapped = ctx.fonts(|f| f.layout_job(job).size());
-                sh.max(wrapped.y + 6.0).max(34.0)
+                let min_h = if explicit_multiline { sh.max(34.0) } else { sh };
+                min_h.max(wrapped.y + 6.0).max((edit_fs + 3.0).ceil())
             } else {
                 sh.max((raw_size.y + 4.0).ceil()).max((edit_fs + 3.0).ceil())
             };
             (w, h)
         } else {
-            let cached_w = self
-                .editing
-                .as_ref()
-                .and_then(|ed| {
-                    ed.cached_max_line_w
-                        .borrow()
-                        .as_ref()
-                        .filter(|(t, fb, _)| *fb == f_bits && t == buf)
-                        .map(|&(_, _, w)| w)
+            let w = if cell_wrap {
+                sw.max(24.0).min(max_avail_w)
+            } else {
+                let cached_w = self
+                    .editing
+                    .as_ref()
+                    .and_then(|ed| {
+                        ed.cached_max_line_w
+                            .borrow()
+                            .as_ref()
+                            .filter(|(t, fb, _)| *fb == f_bits && t == buf)
+                            .map(|&(_, _, w)| w)
+                    });
+                let text_w = cached_w.unwrap_or_else(|| {
+                    let measured = ctx.fonts(|f| {
+                        buf.split('\n')
+                            .map(|line| {
+                                f.layout_no_wrap(line.to_string(), font.clone(), theme::palette().text)
+                                    .size()
+                                    .x
+                            })
+                            .fold(0.0f32, f32::max)
+                    });
+                    if let Some(ed) = self.editing.as_ref() {
+                        *ed.cached_max_line_w.borrow_mut() = Some((buf.to_owned(), f_bits, measured));
+                    }
+                    measured
                 });
-            let text_w = cached_w.unwrap_or_else(|| {
-                let measured = ctx.fonts(|f| {
-                    buf.split('\n')
-                        .map(|line| {
-                            f.layout_no_wrap(line.to_string(), font.clone(), theme::palette().text)
-                                .size()
-                                .x
-                        })
-                        .fold(0.0f32, f32::max)
-                });
-                if let Some(ed) = self.editing.as_ref() {
-                    *ed.cached_max_line_w.borrow_mut() = Some((buf.to_owned(), f_bits, measured));
-                }
-                measured
-            });
-            let w = (text_w + 16.0).max(sw).min(max_avail_w);
+                (text_w + 16.0).max(sw).min(max_avail_w)
+            };
             let lines = buf.split('\n').count().max(1) as f32;
             let h = if multiline {
                 let line_h = (edit_fs * 1.28).max(16.0);
-                let min_multi_h = sh.max(line_h * lines + 6.0).max(34.0);
+                let min_multi_h = if explicit_multiline {
+                    sh.max(line_h * lines + 6.0).max(34.0)
+                } else {
+                    sh.max((edit_fs + 3.0).ceil())
+                };
                 let wrap_w = (w - 9.5).max(16.0);
                 let wrapped_h = ctx.fonts(|f| {
                     f.layout(buf.to_string(), font.clone(), theme::palette().text, wrap_w)
@@ -1549,6 +1578,7 @@ impl SheetApp {
                     sh_bits,
                     max_avail_w_bits,
                     multiline,
+                    wrap_to_cell: cell_wrap,
                     font_scale_bits,
                     fonts_gen,
                     style_fp,
@@ -1722,5 +1752,73 @@ mod tests {
         assert!(app.wb.sheet(0).get(cell.0, cell.1).is_none());
         assert_eq!(app.undo.depth(), history);
         crate::clipboard::clear_test_clipboard();
+    }
+
+    #[test]
+    fn wrap_cell_inline_editor_locks_width_and_expands_vertically_except_formulas() {
+        let _env = crate::test_env::TestEnv::new("wrap-inline-editor-rect");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let wrap_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            wrap: true,
+            ..Default::default()
+        });
+        app.wb.sheet_mut(0).set_style(1, 1, wrap_sid);
+        let draw = |app: &mut SheetApp, events| grid_frame(app, &ctx, events);
+        let editor_rect = || {
+            ctx.data(|d| d.get_temp::<Option<GridEditorRectCache>>(grid_editor_rect_cache_id()))
+                .flatten()
+                .expect("grid editor rect")
+                .rect
+        };
+        let col_w = app.wb.sheet(0).cols.size(1);
+        let row_h = app.wb.sheet(0).rows.size(1);
+
+        // 1) Short 1-line wrapped plain text: width stays locked to cell width, height stays compact.
+        app.sel = (1, 1);
+        app.sel_end = (1, 1);
+        app.begin_edit(Some("短".into()));
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let short_rect = editor_rect();
+        assert!(
+            (short_rect.width() - col_w).abs() <= 2.0,
+            "wrapped editor width must lock to cell col width {col_w}, got {}",
+            short_rect.width()
+        );
+        assert!(
+            short_rect.height() <= row_h + 6.0,
+            "1-line wrapped editor must stay compact near {row_h}, got {}",
+            short_rect.height()
+        );
+
+        // 2) Long wrapped plain text: width stays locked to cell width, height expands downward.
+        app.editing.as_mut().unwrap().buf =
+            "这是一段在自动换行单元格内直接输入的较长文本用于验证行内编辑器按列宽折行向下增高".into();
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let long_rect = editor_rect();
+        assert!(
+            (long_rect.width() - col_w).abs() <= 2.0,
+            "long wrapped plain text must NOT stretch horizontally past {col_w}, got {}",
+            long_rect.width()
+        );
+        assert!(
+            long_rect.height() > short_rect.height() + 18.0,
+            "long wrapped plain text must expand vertically, short={} long={}",
+            short_rect.height(),
+            long_rect.height()
+        );
+
+        // 3) Formula inside a wrapped cell still expands horizontally rightward for readability.
+        app.editing.as_mut().unwrap().buf = "=SUM(A1:A100)+AVERAGE(B1:B100)+MAX(C1:C100)".into();
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let formula_rect = editor_rect();
+        assert!(
+            formula_rect.width() > col_w + 60.0,
+            "formula in wrapped cell must expand rightward past {col_w}, got {}",
+            formula_rect.width()
+        );
     }
 }

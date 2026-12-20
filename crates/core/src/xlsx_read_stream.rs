@@ -1474,10 +1474,20 @@ fn try_fast_decode_row(
     if hidden {
         row_layout.hidden_rows.push(r_idx);
     }
-    if ht > 0.0 && custom_ht {
+    if ht > 0.0 {
         let px = crate::layout::pt_to_px(ht);
-        if (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
+        let def_px = if default_row_ht > 0.0 && (default_row_ht - 15.0).abs() > 0.05 {
+            crate::layout::pt_to_px(default_row_ht)
+        } else {
+            crate::layout::DEFAULT_ROW_H
+        };
+        if custom_ht {
+            if (px - def_px).abs() > 0.5 || (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
+                row_layout.row_heights.push((r_idx, px));
+            }
+        } else if row_not_clean && (px - def_px).abs() > 0.5 {
             row_layout.row_heights.push((r_idx, px));
+            row_layout.auto_row_heights.push(r_idx);
         }
     }
     if row_empty {
@@ -2113,6 +2123,7 @@ impl Rows {
                 scratch.row_non_canon.clear();
                 let saved_lens = (
                     row_layout.row_heights.len(),
+                    row_layout.auto_row_heights.len(),
                     row_layout.hidden_rows.len(),
                     row_layout.row_levels.len(),
                     row_layout.row_xfs.len(),
@@ -2188,10 +2199,11 @@ impl Rows {
                         scratch.row_styles.clear();
                         scratch.row_non_canon.clear();
                         row_layout.row_heights.truncate(saved_lens.0);
-                        row_layout.hidden_rows.truncate(saved_lens.1);
-                        row_layout.row_levels.truncate(saved_lens.2);
-                        row_layout.row_xfs.truncate(saved_lens.3);
-                        shared.children.truncate(saved_lens.4);
+                        row_layout.auto_row_heights.truncate(saved_lens.1);
+                        row_layout.hidden_rows.truncate(saved_lens.2);
+                        row_layout.row_levels.truncate(saved_lens.3);
+                        row_layout.row_xfs.truncate(saved_lens.4);
+                        shared.children.truncate(saved_lens.5);
                         let row_xml = std::str::from_utf8(row_slice)?;
                         let row_shell = parse_section(
                             row_xml,
@@ -2204,6 +2216,7 @@ impl Rows {
                             &mut shared,
                             Some((&mut scratch.row_cells, &mut scratch.row_styles)),
                             chunk.first_row,
+                            Some(default_row_ht),
                             Some(text_interner),
                         )?;
                         shell.push_str(&row_shell);
@@ -2268,6 +2281,7 @@ impl Rows {
                 &mut shared,
                 Some((&mut scratch.row_cells, &mut scratch.row_styles)),
                 chunk.first_row,
+                Some(default_row_ht),
                 Some(text_interner),
             )?;
             for ((r, c), parsed) in scratch.row_cells.drain(..) {

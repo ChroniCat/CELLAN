@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, ops::Range};
 #[derive(Clone, Debug)]
 pub(crate) struct Baseline {
     rows: Axis,
+    auto_row_heights: HiddenIndices,
     cols: Axis,
     hidden: HiddenIndices,
     manual: HiddenIndices,
@@ -23,6 +24,7 @@ impl Baseline {
     pub(crate) fn capture(s: &Sheet) -> Self {
         Self {
             rows: s.rows.clone(),
+            auto_row_heights: s.auto_row_heights.clone(),
             cols: s.cols.clone(),
             hidden: s.hidden_rows.clone(),
             manual: s.hidden_rows_user.clone(),
@@ -36,6 +38,8 @@ impl Baseline {
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Change {
     pub(crate) size: Option<Option<f32>>,
+    /// For row `size = Some(Some(px))`: `Some(false)` omits `customHeight="1"` (auto wrap height).
+    pub(crate) custom_height: Option<bool>,
     pub(crate) hidden: Option<bool>,
     pub(crate) level: Option<u8>,
     pub(crate) style: Option<Option<u16>>,
@@ -54,9 +58,15 @@ impl Change {
                 }
             });
             out.push((if row { "ht" } else { "width" }, value));
+            let custom_val = if row {
+                size.filter(|_| self.custom_height.unwrap_or(true))
+                    .map(|_| "1".into())
+            } else {
+                size.map(|_| "1".into())
+            };
             out.push((
                 if row { "customHeight" } else { "customWidth" },
-                size.map(|_| "1".into()),
+                custom_val,
             ));
         }
         if let Some(hidden) = self.hidden {
@@ -103,7 +113,11 @@ impl Changes {
                 continue;
             }
             for r in sp.start..=sp.end {
-                out.rows.entry(r).or_default().size = Some(Some(sp.size));
+                let entry = out.rows.entry(r).or_default();
+                entry.size = Some(Some(sp.size));
+                if s.auto_row_heights.contains(&r) {
+                    entry.custom_height = Some(false);
+                }
             }
         }
         for sp in s.cols.spans() {
@@ -204,10 +218,33 @@ impl Changes {
                 };
                 if let Some(size) = size {
                     for r in lo..=hi {
-                        out.rows.entry(r).or_default().size = Some(size);
+                        let entry = out.rows.entry(r).or_default();
+                        entry.size = Some(size);
+                        if size.is_some() && s.auto_row_heights.contains(&r) {
+                            entry.custom_height = Some(false);
+                        }
                     }
                 }
             });
+        }
+        if old.auto_row_heights.revision() != s.auto_row_heights.revision() {
+            for (lo, hi) in old
+                .auto_row_heights
+                .symmetric_difference_intervals(&s.auto_row_heights)
+            {
+                if lo == 0 && hi >= MAX_ROW {
+                    continue;
+                }
+                for r in lo..=hi {
+                    if let Some(h) = s.rows.custom_size_at(r) {
+                        let entry = out.rows.entry(r).or_default();
+                        if entry.size.is_none() {
+                            entry.size = Some(Some(h));
+                        }
+                        entry.custom_height = Some(!s.auto_row_heights.contains(&r));
+                    }
+                }
+            }
         }
         // Hidden rows: diff the interval sets via O(intervals) sweep instead of probing every hidden
         // row (filters or manual hide can cover ~1M rows). Never use `symmetric_difference_intervals`

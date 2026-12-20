@@ -5274,6 +5274,7 @@ fn write_row_open_tag(
     prefix: &str,
     r: u32,
     ht: Option<f32>,
+    ht_custom: bool,
     hidden: bool,
     row_xf: Option<u16>,
     row_lv: Option<u8>,
@@ -5292,7 +5293,11 @@ fn write_row_open_tag(
     if let Some(px) = ht {
         buf.extend_from_slice(b" ht=\"");
         push_pt_2dec(buf, px);
-        buf.extend_from_slice(b"\" customHeight=\"1\"");
+        if ht_custom {
+            buf.extend_from_slice(b"\" customHeight=\"1\"");
+        } else {
+            buf.push(b'"');
+        }
     }
     if hidden {
         buf.extend_from_slice(b" hidden=\"1\"");
@@ -5549,12 +5554,13 @@ fn write_band_rows_streaming(
                 }
             }
 
+            let ht_custom = ht.is_some() && !sheet.auto_row_heights.contains(&r);
             if row_entries_buf.is_empty() {
                 if ht.is_some() || hidden || row_xf.is_some() || row_lv.is_some_and(|l| l > 0) {
-                    write_row_open_tag(buf, prefix, r, ht, hidden, row_xf, row_lv, true);
+                    write_row_open_tag(buf, prefix, r, ht, ht_custom, hidden, row_xf, row_lv, true);
                 }
             } else {
-                write_row_open_tag(buf, prefix, r, ht, hidden, row_xf, row_lv, false);
+                write_row_open_tag(buf, prefix, r, ht, ht_custom, hidden, row_xf, row_lv, false);
                 for (key, cell_opt, explicit) in row_entries_buf.drain(..) {
                     if let Some(cell) = cell_opt {
                         let xf = xf_for(key, explicit, row_style, base_page, nc_page)?;

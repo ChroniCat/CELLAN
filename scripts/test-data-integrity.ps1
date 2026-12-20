@@ -575,7 +575,9 @@ try {
         "xlsx::fresh::tests::f25_fresh_sst_skips_copy_when_all_needed_exist_and_appends_only_missing",
         "xlsx::tests::encrypted_workbook_consecutive_saves_skip_full_kdf_and_invalidate_on_password_change",
         "xlsx::tests::verification_reload_skips_open_retain_but_document_load_keeps_it",
-        "xlsx::tests::xls_open_with_native_source_skips_speculative_retain_and_plain_xls_still_retains")
+        "xlsx::tests::xls_open_with_native_source_skips_speculative_retain_and_plain_xls_still_retains",
+        "undo::array_edit_tests::row_height_sidecar_single_step_undo_redo_and_meta_sync",
+        "xlsx::delta::tests::auto_row_heights_roundtrip_ooxml_fresh_delta_and_structural_shift")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",
@@ -1995,7 +1997,11 @@ try {
         "collab_outbox::tests::f32_enforce_capacity_reports_overflow_without_silently_dropping_distinct_ops",
         "collaboration::session::collab_outbox_session_tests::f32_outbox_overflow_transitions_explicitly_to_offline_local_mode_without_losing_edits",
         "net::perf_regression_tests::f33_rejects_post_v3_text_frames_caps_read_buffer_and_bounds_concurrent_decode_semaphore",
-        "net::net_snapshot_cache::tests::f34_slow_leader_never_stalls_concurrent_follower_and_drains_remaining_in_order")
+        "net::net_snapshot_cache::tests::f34_slow_leader_never_stalls_concurrent_follower_and_drains_remaining_in_order",
+        "autofit::tests::wrap_text_full_lifecycle_triggers_single_undo_shrink_and_protection",
+        "document_tests::sharing_fixes_tests::wrap_text_collab_single_undo_and_host_receipt_coverage",
+        "grid::editor::tests::wrap_cell_inline_editor_locks_width_and_expands_vertically_except_formulas",
+        "grid::retained::tests::multiline_wrap_decorations_alignment_clip_and_rotation_guard")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

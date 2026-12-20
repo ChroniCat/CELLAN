@@ -7660,4 +7660,127 @@ mod tests {
             t0.elapsed()
         );
     }
+
+    #[test]
+    fn auto_row_heights_roundtrip_ooxml_fresh_delta_and_structural_shift() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("auto-wrap-heights.xlsx");
+        let fresh_out = dir.path().join("auto-wrap-heights-fresh.xlsx");
+
+        // Seed with an Excel-style uncustom wrapped row (r=2, ht="42", no customHeight)
+        // and a manually sized row (r=3, ht="36" customHeight="1").
+        let mut seed = Workbook::new_blank();
+        let wrap_sid = seed.styles.intern(crate::style::CellStyle {
+            wrap: true,
+            ..Default::default()
+        });
+        seed.sheets[0].set(1, 0, Cell { value: Value::Text("自动换行\n两行文本".into()), formula: None });
+        seed.sheets[0].set_style(1, 0, wrap_sid);
+        seed.sheets[0].set(2, 0, Cell { value: Value::Text("手动行高".into()), formula: None });
+        save(&src, &seed).unwrap();
+        let part = crate::patch::sheet_targets(&src).unwrap()["Sheet1"].clone();
+        let orig_xml = {
+            let f = std::fs::File::open(&src).unwrap();
+            let mut z = zip::ZipArchive::new(f).unwrap();
+            let mut s = String::new();
+            z.by_name(&part).unwrap().read_to_string(&mut s).unwrap();
+            s
+        };
+        let patched_xml = orig_xml
+            .replace(r#"<row r="2">"#, r#"<row r="2" ht="42">"#)
+            .replace(r#"<row r="3">"#, r#"<row r="3" ht="36" customHeight="1">"#);
+        crate::fixups::write_parts(&src, &[(part.clone(), patched_xml.into_bytes())]).unwrap();
+
+        let (mut wb, diag) = load_diag(&src).unwrap();
+        assert!(diag.is_complete());
+        assert!(
+            (wb.sheets[0].rows.size(1) - 56.0).abs() < 0.2,
+            "uncustom ht=42pt must load as ~56px, got {}",
+            wb.sheets[0].rows.size(1)
+        );
+        assert!(
+            wb.sheets[0].is_row_auto_height(1) && wb.sheets[0].auto_row_heights.contains(&1),
+            "uncustom non-default row height must be marked auto"
+        );
+        assert!(
+            (wb.sheets[0].rows.size(2) - 48.0).abs() < 0.2,
+            "customHeight=1 ht=36pt must load as ~48px, got {}",
+            wb.sheets[0].rows.size(2)
+        );
+        assert!(
+            !wb.sheets[0].is_row_auto_height(2) && !wb.sheets[0].auto_row_heights.contains(&2),
+            "customHeight=1 row must stay manual"
+        );
+
+        // Apply one auto-wrap row height on row 4 (Excel r="5") and one manual height on row 5 (Excel r="6").
+        let changes = wb.apply_row_height_changes(0, &[(4, 45.0, true), (5, 50.0, false)]);
+        assert_eq!(changes.len(), 2);
+        wb.sheets[0].set(4, 0, Cell { value: Value::Text("新增自动行高".into()), formula: None });
+        wb.sheets[0].set(5, 0, Cell { value: Value::Text("新增手动行高".into()), formula: None });
+
+        // 1) Delta save preserves auto vs customHeight="1" distinction.
+        let _ = save_atomic_with_receipt(&src, &wb).unwrap();
+        let delta_xml = {
+            let f = std::fs::File::open(&src).unwrap();
+            let mut z = zip::ZipArchive::new(f).unwrap();
+            let mut s = String::new();
+            z.by_name(&part).unwrap().read_to_string(&mut s).unwrap();
+            s
+        };
+        let row_tag = |xml: &str, r_one_based: u32| -> String {
+            let needle = format!(r#"<row r="{r_one_based}""#);
+            let start = xml.find(&needle).unwrap_or_else(|| panic!("missing {needle} in {xml}"));
+            let end = xml[start..].find('>').unwrap() + start + 1;
+            xml[start..end].to_string()
+        };
+        assert!(row_tag(&delta_xml, 2).contains("ht=") && !row_tag(&delta_xml, 2).contains("customHeight"));
+        assert!(row_tag(&delta_xml, 3).contains("ht=") && row_tag(&delta_xml, 3).contains(r#"customHeight="1""#));
+        assert!(row_tag(&delta_xml, 5).contains("ht=") && !row_tag(&delta_xml, 5).contains("customHeight"));
+        assert!(row_tag(&delta_xml, 6).contains("ht=") && row_tag(&delta_xml, 6).contains(r#"customHeight="1""#));
+
+        // 2) Fresh save writes the exact same customHeight distinction.
+        save(&fresh_out, &wb).unwrap();
+        let fresh_part = crate::patch::sheet_targets(&fresh_out).unwrap()["Sheet1"].clone();
+        let fresh_xml = {
+            let f = std::fs::File::open(&fresh_out).unwrap();
+            let mut z = zip::ZipArchive::new(f).unwrap();
+            let mut s = String::new();
+            z.by_name(&fresh_part).unwrap().read_to_string(&mut s).unwrap();
+            s
+        };
+        assert!(row_tag(&fresh_xml, 2).contains("ht=") && !row_tag(&fresh_xml, 2).contains("customHeight"));
+        assert!(row_tag(&fresh_xml, 3).contains("ht=") && row_tag(&fresh_xml, 3).contains(r#"customHeight="1""#));
+        assert!(row_tag(&fresh_xml, 5).contains("ht=") && !row_tag(&fresh_xml, 5).contains("customHeight"));
+        assert!(row_tag(&fresh_xml, 6).contains("ht=") && row_tag(&fresh_xml, 6).contains(r#"customHeight="1""#));
+
+        // 3) Reload both files and verify height + auto ownership match 1:1.
+        for path in [&src, &fresh_out] {
+            let (reopened, rdiag) = load_diag(path).unwrap();
+            assert!(rdiag.is_complete());
+            let sh = &reopened.sheets[0];
+            assert!((sh.rows.size(1) - 56.0).abs() < 0.2 && sh.auto_row_heights.contains(&1));
+            assert!((sh.rows.size(2) - 48.0).abs() < 0.2 && !sh.auto_row_heights.contains(&2));
+            assert!((sh.rows.size(4) - 45.0).abs() < 0.2 && sh.auto_row_heights.contains(&4));
+            assert!((sh.rows.size(5) - 50.0).abs() < 0.2 && !sh.auto_row_heights.contains(&5));
+        }
+
+        // 4) Structural insert/delete rows shifts auto_row_heights along with row heights.
+        crate::structural::apply_structural_wb(
+            &mut wb,
+            0,
+            &crate::structural::Structural::InsertRows { at: 2, n: 3 },
+        );
+        assert!(wb.sheets[0].auto_row_heights.contains(&1), "row above insert stays at 1");
+        assert!(!wb.sheets[0].auto_row_heights.contains(&4));
+        assert!(wb.sheets[0].auto_row_heights.contains(&7), "row 4 shifts to 7 after inserting 3 rows at 2");
+        assert!(!wb.sheets[0].auto_row_heights.contains(&8), "manual row 5->8 stays manual");
+        crate::structural::apply_structural_wb(
+            &mut wb,
+            0,
+            &crate::structural::Structural::DeleteRows { at: 2, n: 3 },
+        );
+        assert!(wb.sheets[0].auto_row_heights.contains(&1));
+        assert!(wb.sheets[0].auto_row_heights.contains(&4), "row 7 shifts back to 4");
+        assert!(!wb.sheets[0].auto_row_heights.contains(&7));
+    }
 }

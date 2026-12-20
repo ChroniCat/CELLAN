@@ -1487,10 +1487,11 @@ impl SheetApp {
                     Align2::RIGHT_CENTER => egui::Align::Max,
                     _ => egui::Align::Min,
                 };
-                let insets = CellTextInsets::new(
+                let insets = CellTextInsets::new_scaled(
                     &st,
                     has_filter_button_at(sh, &caches.merges, r, c),
                     ov.and_then(|o| o.icon.as_ref()).is_some(),
+                    zoom_scale,
                 );
                 let CellTextInsets { icon_shift, right_pad, indent_px } = insets;
                 let usable_left = insets.left();
@@ -1757,9 +1758,9 @@ impl SheetApp {
                         underline: underline_code,
                         strikethrough: st.strikethrough,
                     }
-                } else if multiline && !st.vertical_text {
+                } else if multiline && !st.vertical_text && st.rotation == 0 {
                     let max_w = (w_rect - insets.horizontal()).max(8.0);
-                    let galley = Self::layout_cell_galley(
+                    let galley = grid_render_cache::layout_cell_galley_decorated(
                         rc.painter,
                         txt,
                         font,
@@ -1768,6 +1769,8 @@ impl SheetApp {
                         st.vert_align,
                         Some(max_w),
                         job_halign,
+                        underline_code > 0,
+                        st.strikethrough,
                     );
                     let gh = galley.size().y;
                     let grect = galley.rect;
@@ -1786,16 +1789,17 @@ impl SheetApp {
                         Align2::RIGHT_CENTER => w_rect - right_pad - grect.max.x,
                         _ => usable_left + indent_px - grect.min.x,
                     };
-                    let fits = underline_code == 0
-                        && !st.strikethrough
+                    let fits = underline_code != 2
                         && fit_bounds.contains_rect(galley.mesh_bounds.translate(egui::vec2(x, top)));
                     grid_render_cache::PreparedText::Multiline {
                         galley,
                         offset: egui::vec2(x, top),
                         color,
                         fits,
-                        underline: underline_code,
-                        strikethrough: st.strikethrough,
+                        // Single underline and strikethrough are tessellated per-row inside the galley;
+                        // only double underline needs a second per-row stroke in the paint pass.
+                        underline: if underline_code == 2 { 2 } else { 0 },
+                        strikethrough: false,
                     }
                 } else {
                     let mut eff_font = font;
@@ -2422,10 +2426,12 @@ impl SheetApp {
                 strikethrough,
             } => {
                 let pos = rect.min + *offset;
-                let gsize = galley.size();
+                let gbounds = galley.rect.union(galley.mesh_bounds).translate(pos.to_vec2());
                 let raw_clip = if *fits { quad_clip } else { text_cell_rect.intersect(quad_clip) };
                 let tclip = if raw_clip != quad_clip
-                    && raw_clip.contains_rect(Rect::from_min_size(pos, gsize))
+                    && *underline == 0
+                    && !*strikethrough
+                    && raw_clip.contains_rect(gbounds)
                 {
                     quad_clip
                 } else {
@@ -2436,39 +2442,48 @@ impl SheetApp {
                     tclip,
                     egui::Shape::galley(pos, galley.clone(), *color),
                 );
-                let uw = gsize.x;
-                let uh = gsize.y;
-                if *underline > 0 {
-                    let uy = pos.y + uh - 1.0;
-                    text_rec.push_quadrant(
-                        quad_clip,
-                        tclip,
-                        egui::Shape::line_segment(
-                            [egui::pos2(pos.x, uy), egui::pos2(pos.x + uw, uy)],
-                            Stroke::new(1.0_f32, *color),
-                        ),
-                    );
-                    if *underline == 2 {
-                        text_rec.push_quadrant(
-                            quad_clip,
-                            tclip,
-                            egui::Shape::line_segment(
-                                [egui::pos2(pos.x, uy + 2.0), egui::pos2(pos.x + uw, uy + 2.0)],
-                                Stroke::new(1.0_f32, *color),
-                            ),
-                        );
+                if *underline > 0 || *strikethrough {
+                    for row in &galley.rows {
+                        if row.glyphs.is_empty() {
+                            continue;
+                        }
+                        let x1 = pos.x + row.rect.min.x;
+                        let x2 = pos.x + row.rect.max.x;
+                        if *underline == 1 {
+                            let uy = pos.y + row.rect.max.y - 1.0;
+                            text_rec.push_quadrant(
+                                quad_clip,
+                                tclip,
+                                egui::Shape::line_segment(
+                                    [egui::pos2(x1, uy), egui::pos2(x2, uy)],
+                                    Stroke::new(1.0_f32, *color),
+                                ),
+                            );
+                        } else if *underline == 2 {
+                            // First line is already tessellated per-row by TextFormat::underline;
+                            // draw the matching second stroke 2px lower per visual line.
+                            let uy2 = pos.y + row.rect.max.y + 1.5;
+                            text_rec.push_quadrant(
+                                quad_clip,
+                                tclip,
+                                egui::Shape::line_segment(
+                                    [egui::pos2(x1, uy2), egui::pos2(x2, uy2)],
+                                    Stroke::new(1.0_f32, *color),
+                                ),
+                            );
+                        }
+                        if *strikethrough {
+                            let sy = pos.y + row.rect.center().y;
+                            text_rec.push_quadrant(
+                                quad_clip,
+                                tclip,
+                                egui::Shape::line_segment(
+                                    [egui::pos2(x1, sy), egui::pos2(x2, sy)],
+                                    Stroke::new(1.0_f32, *color),
+                                ),
+                            );
+                        }
                     }
-                }
-                if *strikethrough {
-                    let sy = pos.y + uh * 0.52;
-                    text_rec.push_quadrant(
-                        quad_clip,
-                        tclip,
-                        egui::Shape::line_segment(
-                            [egui::pos2(pos.x, sy), egui::pos2(pos.x + uw, sy)],
-                            Stroke::new(1.0_f32, *color),
-                        ),
-                    );
                 }
             }
             grid_render_cache::PreparedText::Rich {
@@ -2482,7 +2497,7 @@ impl SheetApp {
                 multiline,
             } => {
                 let pos = rect.min + *offset;
-                let gsize = galley.size();
+                let gbounds = galley.rect.union(galley.mesh_bounds).translate(pos.to_vec2());
                 let raw_clip = if *fits {
                     quad_clip
                 } else if !*multiline && rc.text_spill {
@@ -2491,7 +2506,9 @@ impl SheetApp {
                     text_cell_rect.intersect(quad_clip)
                 };
                 let tclip = if raw_clip != quad_clip
-                    && raw_clip.contains_rect(Rect::from_min_size(pos, gsize))
+                    && *underline == 0
+                    && !*strikethrough
+                    && raw_clip.contains_rect(gbounds)
                 {
                     quad_clip
                 } else {
@@ -2502,39 +2519,48 @@ impl SheetApp {
                     tclip,
                     egui::Shape::galley(pos, galley.clone(), *color),
                 );
-                let uw = gsize.x;
-                let uh = gsize.y;
-                if *underline > 0 {
-                    let uy = pos.y + uh - 1.0;
-                    text_rec.push_quadrant(
-                        quad_clip,
-                        tclip,
-                        egui::Shape::line_segment(
-                            [egui::pos2(pos.x, uy), egui::pos2(pos.x + uw, uy)],
-                            Stroke::new(1.0_f32, *color),
-                        ),
-                    );
-                    if *underline == 2 {
-                        text_rec.push_quadrant(
-                            quad_clip,
-                            tclip,
-                            egui::Shape::line_segment(
-                                [egui::pos2(pos.x, uy + 2.0), egui::pos2(pos.x + uw, uy + 2.0)],
-                                Stroke::new(1.0_f32, *color),
-                            ),
-                        );
+                if *underline > 0 || *strikethrough {
+                    for placed in &galley.rows {
+                        let rr = placed.rect.translate(pos.to_vec2());
+                        if rr.width() <= 0.0 {
+                            continue;
+                        }
+                        if *underline > 0 {
+                            let uy = rr.max.y - 1.0;
+                            text_rec.push_quadrant(
+                                quad_clip,
+                                tclip,
+                                egui::Shape::line_segment(
+                                    [egui::pos2(rr.min.x, uy), egui::pos2(rr.max.x, uy)],
+                                    Stroke::new(1.0_f32, *color),
+                                ),
+                            );
+                            if *underline == 2 {
+                                text_rec.push_quadrant(
+                                    quad_clip,
+                                    tclip,
+                                    egui::Shape::line_segment(
+                                        [
+                                            egui::pos2(rr.min.x, uy + 2.0),
+                                            egui::pos2(rr.max.x, uy + 2.0),
+                                        ],
+                                        Stroke::new(1.0_f32, *color),
+                                    ),
+                                );
+                            }
+                        }
+                        if *strikethrough {
+                            let sy = rr.min.y + rr.height() * 0.52;
+                            text_rec.push_quadrant(
+                                quad_clip,
+                                tclip,
+                                egui::Shape::line_segment(
+                                    [egui::pos2(rr.min.x, sy), egui::pos2(rr.max.x, sy)],
+                                    Stroke::new(1.0_f32, *color),
+                                ),
+                            );
+                        }
                     }
-                }
-                if *strikethrough {
-                    let sy = pos.y + uh * 0.52;
-                    text_rec.push_quadrant(
-                        quad_clip,
-                        tclip,
-                        egui::Shape::line_segment(
-                            [egui::pos2(pos.x, sy), egui::pos2(pos.x + uw, sy)],
-                            Stroke::new(1.0_f32, *color),
-                        ),
-                    );
                 }
             }
             grid_render_cache::PreparedText::Accounting {
@@ -3082,5 +3108,71 @@ mod tests {
                 (Color32::from_rgb(vivid_user[0], vivid_user[1], vivid_user[2]), false)
             );
         }
+    }
+
+    #[test]
+    fn multiline_wrap_decorations_alignment_clip_and_rotation_guard() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        let painter = ctx.layer_painter(egui::LayerId::background());
+
+        // 1) Wrapped galley with underline + strikethrough + RIGHT alignment:
+        //    - Every wrapped row gets TextFormat underline/strikethrough.
+        //    - `galley.rect.min.x < 0` for Align::RIGHT so `pos.x + row.rect.min.x..pos.x + row.rect.max.x`
+        //      stays inside the cell instead of projecting rightward past `pos.x`.
+        let galley = grid_render_cache::layout_cell_galley_decorated(
+            &painter,
+            "Alpha Beta Gamma Delta Epsilon Zeta".into(),
+            egui::FontId::proportional(14.0),
+            Color32::BLACK,
+            false,
+            0,
+            Some(70.0),
+            egui::Align::RIGHT,
+            true,
+            true,
+        );
+        assert!(galley.rows.len() >= 2, "must wrap into multiple lines");
+        assert!(galley.rect.min.x < -1.0, "right-aligned galley.rect.min.x must be negative, got {:?}", galley.rect);
+        for sec in &galley.job.sections {
+            assert!(sec.format.underline.width > 0.0, "per-line underline must be set in TextFormat");
+            assert!(sec.format.strikethrough.width > 0.0, "per-line strikethrough must be set in TextFormat");
+        }
+        let w_rect = 82.0f32;
+        let right_pad = 6.0f32;
+        let grect = galley.rect;
+        let x = w_rect - right_pad - grect.max.x;
+        let text_bounds = grect.translate(egui::vec2(x, 2.0));
+        assert!(
+            text_bounds.min.x >= 0.0 && text_bounds.max.x <= w_rect - right_pad + 1.0,
+            "right-aligned visible text rect must align cleanly to right edge, got {text_bounds:?}"
+        );
+        let full_bounds = grect.union(galley.mesh_bounds).translate(egui::vec2(x, 2.0));
+        assert!(
+            full_bounds.contains_rect(text_bounds),
+            "clip bounds must enclose both logical text rect and tessellated decoration mesh, got {full_bounds:?}"
+        );
+        for row in &galley.rows {
+            if !row.glyphs.is_empty() {
+                let x1 = x + row.rect.min.x;
+                let x2 = x + row.rect.max.x;
+                assert!(
+                    x1 >= 0.0 && x2 <= w_rect - right_pad + 1.0 && x2 > x1,
+                    "per-row double-underline coords [{x1}, {x2}] must align inside cell [0, {}]",
+                    w_rect - right_pad
+                );
+            }
+        }
+
+        // 2) CellTextInsets::new_scaled scales indent_px with zoom_scale.
+        let mut st = sheetcore::style::CellStyle::default();
+        st.indent = 2;
+        st.size = 11.0;
+        let i1 = CellTextInsets::new_scaled(&st, false, false, 1.0);
+        let i2 = CellTextInsets::new_scaled(&st, false, false, 2.0);
+        let ih = CellTextInsets::new_scaled(&st, false, false, 0.5);
+        assert!((i2.indent_px - i1.indent_px * 2.0).abs() < 0.01);
+        assert!((ih.indent_px - i1.indent_px * 0.5).abs() < 0.01);
     }
 }

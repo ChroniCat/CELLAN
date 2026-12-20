@@ -2838,6 +2838,7 @@ impl SheetApp {
                 stats_worker: None,
                 img_cache: ImgCache::default(),
                 image_links: Default::default(),
+                ui_ctx: Some(ctx.clone()),
             },
             probes: ProbeState {
                 reveal_probe_selection: false,
@@ -5724,6 +5725,14 @@ impl SheetApp {
 
     pub(crate) fn apply_row_heights_undoable(&mut self, updates: Vec<(u32, f32)>, status_msg: String) {
         structural_ops::apply_row_heights_undoable(self, updates, status_msg);
+    }
+
+    pub(crate) fn apply_row_heights_undoable_auto(
+        &mut self,
+        updates: Vec<(u32, f32)>,
+        status_msg: String,
+    ) {
+        structural_ops::apply_row_heights_undoable_auto(self, updates, status_msg);
     }
 
     // ===== 数据工具 =====
@@ -9704,24 +9713,39 @@ impl SheetApp {
         self.auto_func_wps(func);
     }
 
+    fn after_clear_wrap_shrink(&mut self, before_id: Option<u64>) {
+        let after_id = self.undo.top_undo_id();
+        if after_id != before_id && !self.wb.sheet(self.sheet_idx).auto_row_heights.is_empty() {
+            self.sync_sel_rows_for_wrap(false, true, None, after_id);
+        }
+    }
+
     /// 只清内容，保留格式/批注（Excel「清除内容」）
     fn clear_values(&mut self) {
+        let before_id = self.undo.top_undo_id();
         fill_ops::clear_values(self);
+        self.after_clear_wrap_shrink(before_id);
     }
 
     /// 清除格式（保留内容）
     fn clear_formats(&mut self) {
+        let before_id = self.undo.top_undo_id();
         fill_ops::clear_formats(self);
+        self.after_clear_wrap_shrink(before_id);
     }
 
     /// 清除全部（内容 + 格式），一次事务、一步撤销
     fn clear_all(&mut self) {
+        let before_id = self.undo.top_undo_id();
         fill_ops::clear_all(self);
+        self.after_clear_wrap_shrink(before_id);
     }
 
     /// 统一的 ClearContents/ClearFormats/ClearAll 命令：整列/整行/全表走 O(sparse) 路径避免爆内存
     fn clear_rects(&mut self, part: ClearPart) {
+        let before_id = self.undo.top_undo_id();
         fill_ops::clear_rects(self, part);
+        self.after_clear_wrap_shrink(before_id);
     }
 
     /// 单元格样式库的 5 个预设（真写入 CellStyle）
@@ -10183,6 +10207,15 @@ impl cell_edit_ops::CellStyleHost for SheetApp {
 
     fn mark_last_edit(&mut self) {
         self.tasks.last_edit = Some(std::time::Instant::now());
+    }
+
+    fn sync_wrap_rows_after_style_edit(
+        &mut self,
+        undo_id: Option<u64>,
+        allow_grow: bool,
+        allow_shrink: bool,
+    ) {
+        self.sync_sel_rows_for_wrap(allow_grow, allow_shrink, None, undo_id);
     }
 }
 
@@ -16950,6 +16983,12 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
         kind: sheetcore::sync::SheetMetaKind,
     ) -> Result<bool, String> {
         SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
+    }
+    fn top_undo_id(&self) -> Option<u64> {
+        self.undo.top_undo_id()
+    }
+    fn sync_wrap_rows_for_cols(&mut self, cols: &[u32], attach_to_undo: Option<u64>) {
+        SheetApp::sync_wrap_rows_for_cols(self, cols, None, attach_to_undo);
     }
 }
 
