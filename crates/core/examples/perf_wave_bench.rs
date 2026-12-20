@@ -822,12 +822,94 @@ fn bench_xls_read_write_30k_x5() {
     );
 }
 
+/// Stack-only CPU frequency warmup (zero heap allocations so `cell_memory_1m_num.rss_delta_mb` stays exact).
+fn warmup_cpu_clock() {
+    let mut acc = 1.000_001_f64;
+    for i in 1..=200_000u32 {
+        acc = (acc * 1.000_000_1 + (i as f64) * 1e-7).fract() + 1.0;
+    }
+    black_box(acc);
+}
+
+/// Independent subsystem warmup (F66): primes date formatting, merge/CF caches, parallel sort/collate,
+/// formula worker pool / dependency builder, and OOXML zip/IO paths before timed core benchmarks.
+fn warmup_core_subsystems() {
+    // 1) Date formatter
+    let mut fmt_len = 0usize;
+    for i in 0..500usize {
+        fmt_len += format_value(&Value::Number(45292.25 + (i as f64) * 0.01), "yyyy-mm-dd hh:mm:ss").len();
+    }
+    black_box(fmt_len);
+
+    // 2) Merges + CfStats + CompactSort + formula worker pool + Deps
+    let rows = 2_000u32;
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = wb.sheet_mut(0);
+        for r in 0..rows {
+            sh.set(r, 0, Cell { value: Value::Text(format!("W-{:04}", rows - r).into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number((r % 64) as f64), formula: None });
+            sh.set(
+                r,
+                2,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=IF(B{}>0, B{}*2+1, 0)", r + 1, r + 1).into()),
+                },
+            );
+        }
+        sh.set(0, 3, Cell { value: Value::Empty, formula: Some(format!("=SUMIFS($B$1:$B${rows},$A$1:$A${rows},\"W-0001\")").into()) });
+        sh.set(1, 3, Cell { value: Value::Empty, formula: Some(format!("=COUNTIF($B$1:$B${rows},\"0\")").into()) });
+        sh.cf = CfSheet {
+            blocks: vec![CfBlock {
+                ranges: vec![(0, 1, rows - 1, 1)],
+                rules: vec![CfRule {
+                    kind: CfKind::Scale {
+                        points: vec![(Cfvo::min(), [248, 105, 107]), (Cfvo::max(), [99, 190, 123])],
+                    },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            }],
+            ..Default::default()
+        };
+    }
+    let mut m = Merges::new();
+    m.merge_ranges((0..200u32).map(|r| (r * 2, 4u32, r * 2, 5u32)));
+    black_box(m.at(10, 4).is_some());
+
+    let mut cf_stats = CfStats::default();
+    refresh_stats(wb.sheet(0), &mut cf_stats);
+    black_box(cf_stats.ranges.len());
+
+    formula::recalc_all_force(&mut wb);
+    let deps = Deps::build_after_recalc(&wb);
+    black_box(deps.requires_full_recalc());
+
+    if let Ok(Some(plan)) = CompactSort::plan(wb.sheet(0), 0, (0, 0, rows - 1, 2), 0, true, false) {
+        let mut copy = wb.sheet(0).clone();
+        black_box(plan.apply_to_sheet(&mut copy));
+    }
+
+    // 3) OOXML save/load warmup
+    if let Ok(dir) = tempfile::tempdir() {
+        let path = dir.path().join("warmup.xlsx");
+        if sheetcore::xlsx::save_atomic_with_receipt(&path, &wb).is_ok() {
+            if let Ok(loaded) = sheetcore::xlsx::load(&path) {
+                black_box(loaded.sheet(0).len());
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let filter = args
         .windows(2)
         .find(|w| w[0] == "--filter")
         .map(|w| w[1].as_str());
+    let no_warmup = args.iter().any(|a| a == "--no-warmup");
 
     let benches: &[(&str, fn())] = &[
         ("cell_memory_1m_num", bench_cell_memory_1m_num),
@@ -851,9 +933,22 @@ fn main() {
         ("xls_read_write_30k_x5", bench_xls_read_write_30k_x5),
     ];
 
+    let mut subsystems_warmed = false;
+    if !no_warmup {
+        warmup_cpu_clock();
+        if !should_run(filter, "cell_memory_1m_num") {
+            warmup_core_subsystems();
+            subsystems_warmed = true;
+        }
+    }
+
     for &(name, f) in benches {
         if should_run(filter, name) {
             f();
+            if !no_warmup && !subsystems_warmed && name == "cell_memory_1m_num" {
+                warmup_core_subsystems();
+                subsystems_warmed = true;
+            }
         }
     }
 }
