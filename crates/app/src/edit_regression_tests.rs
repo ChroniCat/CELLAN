@@ -2121,6 +2121,11 @@ fn wps_aligned_whole_column_k_sort_filter_and_horizontal_merge_arrows() {
         Some(10),
         "K2 筛选箭头必须可点击并打开 K 列筛选面板"
     );
+    assert_eq!(
+        (app.sel, app.sel_end),
+        ((0, 10), (max_row, 10)),
+        "点击 K2 筛选箭头不得篡改原有整列 K 选区"
+    );
     app.dialogs.data.filter_popup = None;
 
     // 1b. K2:K6 单列筛选下拉菜单里触发排序：默认仅以当前选区或扩展选区按「排序提醒」工作
@@ -2145,6 +2150,9 @@ fn wps_aligned_whole_column_k_sort_filter_and_horizontal_merge_arrows() {
         panic!("K2:K6 单列筛选应检测到左右相邻数据列");
     }
 
+    // 恢复第 1 步的整列 K 选区（do_undo 会把选区收拢至单格 focus K1）后再点「筛选」关闭筛选
+    app.sel = (0, 10);
+    app.sel_end = (max_row, 10);
     app.ribbon_action("Filter", &ctx);
     assert!(app.wb.sheet(0).filter.is_none(), "再次点筛选应关闭筛选");
 

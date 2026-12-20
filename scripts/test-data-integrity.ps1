@@ -1995,7 +1995,9 @@ try {
         "collab_outbox::tests::f32_enforce_capacity_reports_overflow_without_silently_dropping_distinct_ops",
         "collaboration::session::collab_outbox_session_tests::f32_outbox_overflow_transitions_explicitly_to_offline_local_mode_without_losing_edits",
         "net::perf_regression_tests::f33_rejects_post_v3_text_frames_caps_read_buffer_and_bounds_concurrent_decode_semaphore",
-        "net::net_snapshot_cache::tests::f34_slow_leader_never_stalls_concurrent_follower_and_drains_remaining_in_order")
+        "net::net_snapshot_cache::tests::f34_slow_leader_never_stalls_concurrent_follower_and_drains_remaining_in_order",
+        "interaction_contract_tests::filter_arrow_click_preserves_selection_through_filter_clear_and_enter_return",
+        "interaction_contract_tests::filter_arrow_guards_multisel_drag_dblclick_hyperlink_editing_painter_and_formula_pick")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

@@ -1490,6 +1490,14 @@ impl SheetApp {
                         }
                         self.dialogs.data.filter_popup = Some(st);
                         ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    } else if panel.response.clicked_elsewhere() {
+                        let pass = ctx.cumulative_pass_nr();
+                        ctx.data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::new(crate::grid::FILTER_POPUP_DISMISSED_CLICK_KEY),
+                                (pass, range, col),
+                            );
+                        });
                     }
                     return;
                 }
@@ -2836,6 +2844,13 @@ impl SheetApp {
                     && !open_top
                 {
                     cancel = true;
+                    let pass = ctx.cumulative_pass_nr();
+                    ctx.data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::new(crate::grid::FILTER_POPUP_DISMISSED_CLICK_KEY),
+                            (pass, range, col),
+                        );
+                    });
                 }
             }
         }

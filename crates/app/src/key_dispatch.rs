@@ -18,6 +18,7 @@ pub(crate) struct KeyDispatchContext {
     pub(crate) profile_open: bool,
     pub(crate) about_open: bool,
     pub(crate) help_open: bool,
+    pub(crate) filter_popup_open: bool,
     pub(crate) pivot_grid_filter_open: bool,
     pub(crate) palette_open: bool,
     pub(crate) find_open: bool,
@@ -257,6 +258,8 @@ pub(crate) fn classify_pre_modal(
             && !ctx.find_open
             && !ctx.dialog_modal
             && !ctx.ai_open
+            && !ctx.filter_popup_open
+            && !ctx.pivot_grid_filter_open
         {
             PreModalAction::SurrenderFocusForGridTab
         } else {
@@ -313,6 +316,7 @@ pub(crate) fn is_modal_blocked(ctx: &KeyDispatchContext) -> bool {
         || ctx.profile_open
         || ctx.about_open
         || ctx.help_open
+        || ctx.filter_popup_open
         || ctx.pivot_grid_filter_open
 }
 
@@ -1136,6 +1140,23 @@ mod tests {
             classify_pre_modal(&focused_find, &snap_key(egui::Modifiers::NONE, Key::Tab)).action,
             PreModalAction::YieldToFocusedWidget
         );
+        for filter_ctx in [
+            KeyDispatchContext {
+                wants_keyboard_input: true,
+                filter_popup_open: true,
+                ..base
+            },
+            KeyDispatchContext {
+                wants_keyboard_input: true,
+                pivot_grid_filter_open: true,
+                ..base
+            },
+        ] {
+            assert_eq!(
+                classify_pre_modal(&filter_ctx, &snap_key(egui::Modifiers::NONE, Key::Tab)).action,
+                PreModalAction::YieldToFocusedWidget
+            );
+        }
     }
 
     #[test]
@@ -1171,6 +1192,10 @@ mod tests {
         assert!(!is_modal_blocked(&KeyDispatchContext::default()));
         assert!(is_modal_blocked(&KeyDispatchContext {
             fmt_dlg: true,
+            ..KeyDispatchContext::default()
+        }));
+        assert!(is_modal_blocked(&KeyDispatchContext {
+            filter_popup_open: true,
             ..KeyDispatchContext::default()
         }));
         assert!(is_modal_blocked(&KeyDispatchContext {

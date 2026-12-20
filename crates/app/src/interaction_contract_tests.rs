@@ -4002,3 +4002,517 @@ fn ctrl_shift_arrow_up_reaches_top_after_filter_focus_drag_press_and_ime() {
         fx.app.sel_end
     );
 }
+
+#[test]
+fn filter_arrow_click_preserves_selection_through_filter_clear_and_enter_return() {
+    let _env = crate::test_env::TestEnv::new("filter-arrow-preserves-sel-enter-return");
+    let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+    for freeze in [Some((1, 0)), None] {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.prefs.name_onboarded = true;
+        app.app.autosave = false;
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.freeze = freeze;
+            sh.set(0, 0, cell_text("分类"));
+            sh.set(0, 1, cell_text("项目"));
+            sh.set(0, 2, cell_text("金额"));
+            for r in 1..=200u32 {
+                let cat = if r <= 5 { "Group-A" } else { "Group-B" };
+                sh.set(r, 0, cell_text(cat));
+                sh.set(r, 1, cell_text(&format!("Item-{r:03}")));
+                sh.set(r, 2, cell_num(f64::from(r) * 10.0));
+            }
+            sh.filter = Some(Filter::new(0, 0, 200, 2));
+        }
+
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 1.0_f64;
+        let mut step = |app: &mut SheetApp, events: Vec<egui::Event>, modifiers: Modifiers| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                modifiers,
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame))
+        };
+
+        let _ = step(&mut app, vec![], Modifiers::NONE);
+        let _ = step(&mut app, vec![], Modifiers::NONE);
+        app.sel = (150, 2);
+        app.sel_end = (150, 2);
+        app.ensure_visible();
+        let _ = step(&mut app, vec![], Modifiers::NONE);
+        let _ = step(&mut app, vec![], Modifiers::NONE);
+        let initial_scroll_y = app.doc.view.scroll.y;
+        assert!(
+            initial_scroll_y > 1000.0,
+            "定位 C151 后应滚至第 151 行附近，实际 scroll.y={initial_scroll_y} ({freeze:?})"
+        );
+        if freeze.is_none() {
+            // 未冻结表头时滚回顶部点表头筛选，单元格定位仍在 C151
+            app.doc.view.scroll.y = 0.0;
+            let _ = step(&mut app, vec![], Modifiers::NONE);
+            let _ = step(&mut app, vec![], Modifiers::NONE);
+        }
+
+        let arrow_pos = |app: &SheetApp, col: u32| -> Pos2 {
+            let snap = app
+                .interaction
+                .last_grid_hit
+                .as_ref()
+                .expect("full frame must record last_grid_hit");
+            let (cols, rows) = app.view_axes();
+            let (fr, fc) = app.wb.sheet(app.sheet_idx).freeze.unwrap_or((0, 0));
+            let scroll = app.doc.view.scroll;
+            let cell_origin = snap.rect.min + snap.header;
+            let x = cell_origin.x + cols.pos(col + 1) - 8.0 - if col >= fc { scroll.x } else { 0.0 };
+            let y = cell_origin.y + rows.pos(0) + rows.size(0) * 0.5 - if 0 >= fr { scroll.y } else { 0.0 };
+            egui::pos2(x, y)
+        };
+        let a1_arrow = arrow_pos(&app, 0);
+        let b1_arrow = arrow_pos(&app, 1);
+
+        let find_popup_text = |out: &egui::FullOutput, needle: &str| -> Rect {
+            let popup_rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("filter_dd")))
+                .expect("filter_dd area must exist");
+            collect_text_rects(&out.shapes)
+                .into_iter()
+                .find_map(|(t, r)| (t == needle && popup_rect.contains(r.center())).then_some(r))
+                .or_else(|| {
+                    find_a11y_rect(out, needle).filter(|r| popup_rect.contains(r.center()))
+                })
+                .unwrap_or_else(|| {
+                    panic!("筛选弹窗 {popup_rect:?} 内应显示控件「{needle}」")
+                })
+        };
+
+        let wait_popup_ready = |app: &mut SheetApp,
+                                step: &mut dyn FnMut(&mut SheetApp, Vec<egui::Event>, Modifiers) -> egui::FullOutput|
+         -> egui::FullOutput {
+            let start = Instant::now();
+            loop {
+                let _ = step(app, vec![], Modifiers::NONE);
+                let ready = app
+                    .dialogs
+                    .data
+                    .filter_popup
+                    .as_ref()
+                    .is_some_and(|p| p.loading.is_none() && p.meta.is_some());
+                if ready {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+            let mut prev = None;
+            let mut out = step(app, vec![], Modifiers::NONE);
+            for _ in 0..15 {
+                out = step(app, vec![], Modifiers::NONE);
+                let cur = ctx.memory(|m| m.area_rect(egui::Id::new("filter_dd")));
+                if cur.is_some() && cur == prev {
+                    break;
+                }
+                prev = cur;
+            }
+            out
+        };
+
+        let click_with_jitter = |app: &mut SheetApp,
+                                 step: &mut dyn FnMut(&mut SheetApp, Vec<egui::Event>, Modifiers) -> egui::FullOutput,
+                                 pos: Pos2,
+                                 delta: Vec2| {
+            let _ = step(app, vec![egui::Event::PointerMoved(pos)], Modifiers::NONE);
+            let _ = step(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }],
+                Modifiers::NONE,
+            );
+            assert_eq!(
+                (app.sel, app.sel_end),
+                ((150, 2), (150, 2)),
+                "按下表头筛选箭头瞬间不得改变单元格定位 ({freeze:?})"
+            );
+            let rel = pos + delta;
+            let _ = step(app, vec![egui::Event::PointerMoved(rel)], Modifiers::NONE);
+            let _ = step(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos: rel,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                Modifiers::NONE,
+            );
+        };
+
+        // 1) 点 A1 筛选箭头（带 2px 微抖）：打开 A 列筛选面板，且活动格始终留在 C151
+        click_with_jitter(&mut app, &mut step, a1_arrow, Vec2::new(2.0, 1.0));
+        assert_eq!(
+            app.dialogs.data.filter_popup.as_ref().map(|p| p.col),
+            Some(0),
+            "点 A1 筛选箭头应打开 A 列筛选面板 ({freeze:?})"
+        );
+        assert_eq!(
+            (app.sel, app.sel_end),
+            ((150, 2), (150, 2)),
+            "打开筛选面板后活动格不得跳到表头 A1 ({freeze:?})"
+        );
+        let out = wait_popup_ready(&mut app, &mut step);
+
+        // 2) 弹窗开启时勾选列表项使搜索框失焦后，按方向键与 Enter 不得穿透到底层网格改写 sel
+        let group_b_pos = find_popup_text(&out, "Group-B").center();
+        click_with_jitter(&mut app, &mut step, group_b_pos, Vec2::ZERO);
+        assert!(app.dialogs.data.filter_popup.is_some());
+        let _ = step(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::ArrowDown,
+                physical_key: Some(Key::ArrowDown),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        let _ = step(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: Some(Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        assert_eq!(
+            (app.sel, app.sel_end),
+            ((150, 2), (150, 2)),
+            "筛选弹窗打开时按键不得穿透移动单元格 ({freeze:?})"
+        );
+
+        // 3) 弹窗开着时直接点 B1 筛选箭头切列、再点 B1 筛选箭头收起，全程保持 C151
+        click_with_jitter(&mut app, &mut step, b1_arrow, Vec2::ZERO);
+        assert_eq!(
+            app.dialogs.data.filter_popup.as_ref().map(|p| p.col),
+            Some(1),
+            "直接点击另一列筛选箭头应切换至 B 列筛选 ({freeze:?})"
+        );
+        assert_eq!((app.sel, app.sel_end), ((150, 2), (150, 2)));
+        let _ = wait_popup_ready(&mut app, &mut step);
+        click_with_jitter(&mut app, &mut step, b1_arrow, Vec2::ZERO);
+        assert!(
+            app.dialogs.data.filter_popup.is_none(),
+            "再次点击同一列筛选箭头应平滑收起面板 ({freeze:?})"
+        );
+        assert_eq!((app.sel, app.sel_end), ((150, 2), (150, 2)));
+
+        // 4) 重新点 A1 筛选箭头 -> 取消勾选 Group-B（仅保留 Group-A，隐藏第 151 行）-> 点「确定」
+        click_with_jitter(&mut app, &mut step, a1_arrow, Vec2::ZERO);
+        let out = wait_popup_ready(&mut app, &mut step);
+        let group_b_pos = find_popup_text(&out, "Group-B").center();
+        click_with_jitter(&mut app, &mut step, group_b_pos, Vec2::ZERO);
+        let out = step(&mut app, vec![], Modifiers::NONE);
+        let ok_pos = find_popup_text(&out, "确定").center();
+        click_with_jitter(&mut app, &mut step, ok_pos, Vec2::ZERO);
+        assert!(app.dialogs.data.filter_popup.is_none());
+        assert!(
+            app.wb.sheet(0).hidden_rows.contains(&150),
+            "筛选 Group-A 后 C151 所在行应被筛选隐藏 ({freeze:?})"
+        );
+        assert_eq!(
+            (app.sel, app.sel_end),
+            ((150, 2), (150, 2)),
+            "应用筛选后单元格定位必须保留在原 C151 ({freeze:?})"
+        );
+        // 模拟用户在顶部查看筛选结果（仅剩前 5 行），此时视口位于顶部而活动格仍在 C151
+        app.doc.view.scroll.y = 0.0;
+        let _ = step(&mut app, vec![], Modifiers::NONE);
+        assert!(
+            app.doc.view.scroll.y < 100.0,
+            "查看筛选结果时视口应处于顶部区域，实际 scroll.y={} ({freeze:?})",
+            app.doc.view.scroll.y
+        );
+
+        // 5) 看完筛选结果后再点 A1 筛选箭头 -> 点「从“分类”中清除筛选器」取消筛选
+        let a1_arrow_now = arrow_pos(&app, 0);
+        click_with_jitter(&mut app, &mut step, a1_arrow_now, Vec2::ZERO);
+        assert_eq!((app.sel, app.sel_end), ((150, 2), (150, 2)));
+        let out = wait_popup_ready(&mut app, &mut step);
+        let clear_pos = find_popup_text(&out, "从“分类”中清除筛选器").center();
+        click_with_jitter(&mut app, &mut step, clear_pos, Vec2::ZERO);
+        assert!(app.dialogs.data.filter_popup.is_none());
+        assert!(
+            app.wb.sheet(0).hidden_rows.is_empty(),
+            "清除筛选后所有行应恢复可见 ({freeze:?})"
+        );
+        assert_eq!(
+            (app.sel, app.sel_end),
+            ((150, 2), (150, 2)),
+            "取消筛选后单元格定位仍应保留在 C151 ({freeze:?})"
+        );
+        assert!(
+            !ctx.wants_keyboard_input(),
+            "清除筛选关闭弹窗后必须立即释放键盘焦点 ({freeze:?})"
+        );
+
+        // 6) 取消筛选后按 Enter：回到 C151 附近（下移一格至 C152）且视口自动滚回该处
+        let _ = step(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: Some(Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        assert_eq!(
+            (app.sel, app.sel_end),
+            ((151, 2), (151, 2)),
+            "取消筛选后按 Enter 应从原定位 C151 下移至 C152 ({freeze:?})"
+        );
+        assert!(
+            app.doc.view.scroll.y > 1000.0,
+            "按 Enter 后视口必须自动滚回 C152 附近，实际 scroll.y={} ({freeze:?})",
+            app.doc.view.scroll.y
+        );
+    }
+}
+
+#[test]
+fn filter_arrow_guards_multisel_drag_dblclick_hyperlink_editing_painter_and_formula_pick() {
+    let _env = crate::test_env::TestEnv::new("filter-arrow-edge-guards");
+    let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    ctx.enable_accesskit();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.app.prefs.name_onboarded = true;
+    app.app.autosave = false;
+    app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, cell_text("分类"));
+        sh.set(0, 1, cell_text("链接表头"));
+        sh.set(0, 2, cell_text("备注"));
+        sh.hyperlinks.insert(
+            (0, 1),
+            sheetcore::hyperlinks::Hyperlink {
+                external: false,
+                target: String::new(),
+                location: "Sheet2!A1".into(),
+                ..Default::default()
+            },
+        );
+        for r in 1..=30u32 {
+            sh.set(r, 0, cell_text(if r % 2 == 0 { "A" } else { "B" }));
+            sh.set(r, 1, cell_text(&format!("V{r}")));
+            sh.set(r, 2, cell_num(f64::from(r)));
+        }
+        sh.filter = Some(Filter::new(0, 0, 30, 2));
+        // 同表右侧再建一个 Excel Table 验证表格筛选箭头同样保选区
+        sh.tables.push(sheetcore::table::Table {
+            name: "T1".into(),
+            range: (0, 4, 5, 4),
+            columns: vec!["表列".into()],
+            filter: Some(Box::new(Filter::new(0, 4, 5, 4))),
+            ..Default::default()
+        });
+        sh.set(0, 4, cell_text("表列"));
+        sh.set(1, 4, cell_text("X"));
+    }
+
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut time = 1.0_f64;
+    let mut step = |app: &mut SheetApp, events: Vec<egui::Event>, modifiers: Modifiers| {
+        time += 0.05;
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(time),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame))
+    };
+    let _ = step(&mut app, vec![], Modifiers::NONE);
+    let _ = step(&mut app, vec![], Modifiers::NONE);
+
+    let arrow_pos = |app: &SheetApp, col: u32| -> Pos2 {
+        let snap = app.interaction.last_grid_hit.as_ref().unwrap();
+        let (cols, rows) = app.view_axes();
+        let cell_origin = snap.rect.min + snap.header;
+        egui::pos2(
+            cell_origin.x + cols.pos(col + 1) - 8.0,
+            cell_origin.y + rows.pos(0) + rows.size(0) * 0.5,
+        )
+    };
+    let a1_arrow = arrow_pos(&app, 0);
+    let b1_arrow = arrow_pos(&app, 1);
+    let e1_arrow = arrow_pos(&app, 4);
+
+    let click_mod = |app: &mut SheetApp,
+                     step: &mut dyn FnMut(&mut SheetApp, Vec<egui::Event>, Modifiers) -> egui::FullOutput,
+                     pos: Pos2,
+                     mods: Modifiers| {
+        let _ = step(app, vec![egui::Event::PointerMoved(pos)], mods);
+        for pressed in [true, false] {
+            let _ = step(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: mods,
+                }],
+                mods,
+            );
+        }
+    };
+
+    // 1) 多选区 + 修饰键（普通 / Ctrl / Shift）点筛选箭头与表格筛选箭头均保留完整选区
+    app.sel = (10, 1);
+    app.sel_end = (12, 2);
+    app.doc.view.extra_sel = vec![(15, 0, 16, 1)];
+    app.doc.view.bump_extra_sel_rev();
+    for (pos, mods, want_col) in [
+        (a1_arrow, Modifiers::NONE, 0),
+        (a1_arrow, Modifiers::CTRL, 0),
+        (a1_arrow, Modifiers::SHIFT, 0),
+        (e1_arrow, Modifiers::NONE, 4),
+    ] {
+        app.dialogs.data.filter_popup = None;
+        click_mod(&mut app, &mut step, pos, mods);
+        assert_eq!(app.dialogs.data.filter_popup.as_ref().map(|p| p.col), Some(want_col));
+        assert_eq!(app.sel, (10, 1), "mods={mods:?}");
+        assert_eq!(app.sel_end, (12, 2), "mods={mods:?}");
+        assert_eq!(app.doc.view.extra_sel, vec![(15, 0, 16, 1)], "mods={mods:?}");
+    }
+    app.dialogs.data.filter_popup = None;
+
+    // 2) 表头自带超链接时点筛选箭头：只弹筛选，不跳转 Sheet2 也不改选区
+    click_mod(&mut app, &mut step, b1_arrow, Modifiers::NONE);
+    assert_eq!(app.sheet_idx, 0, "点带超链接表头的筛选箭头不得触发超链接跳转");
+    assert_eq!(app.dialogs.data.filter_popup.as_ref().map(|p| p.col), Some(1));
+    assert_eq!((app.sel, app.sel_end), ((10, 1), (12, 2)));
+    app.dialogs.data.filter_popup = None;
+
+    // 3) 快速双击筛选箭头不得进入表头原地编辑，也不改选区
+    click_mod(&mut app, &mut step, a1_arrow, Modifiers::NONE);
+    click_mod(&mut app, &mut step, a1_arrow, Modifiers::NONE);
+    assert!(app.editing.is_none(), "连续快速双击筛选箭头不得触发单元格编辑");
+    assert_eq!((app.sel, app.sel_end), ((10, 1), (12, 2)));
+    app.dialogs.data.filter_popup = None;
+
+    // 4) 从筛选箭头按下并大幅拖出释放：不得误触发拖选扩选，也不弹筛选
+    let _ = step(&mut app, vec![egui::Event::PointerMoved(a1_arrow)], Modifiers::NONE);
+    let _ = step(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: a1_arrow,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    let far = a1_arrow + Vec2::new(60.0, 50.0);
+    let _ = step(&mut app, vec![egui::Event::PointerMoved(far)], Modifiers::NONE);
+    let _ = step(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: far,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert!(app.dialogs.data.filter_popup.is_none());
+    assert_eq!((app.sel, app.sel_end), ((10, 1), (12, 2)));
+    assert_eq!(app.doc.view.extra_sel, vec![(15, 0, 16, 1)]);
+
+    // 5) 选中表头单元格本身（B1）时，其筛选箭头仍可正常点开（不被选区边框/填充柄劫持）
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    app.doc.view.extra_sel.clear();
+    app.doc.view.bump_extra_sel_rev();
+    let _ = step(&mut app, vec![], Modifiers::NONE);
+    click_mod(&mut app, &mut step, b1_arrow, Modifiers::NONE);
+    assert_eq!(app.dialogs.data.filter_popup.as_ref().map(|p| p.col), Some(1));
+    assert_eq!((app.sel, app.sel_end), ((0, 1), (0, 1)));
+    app.dialogs.data.filter_popup = None;
+
+    // 6) 普通格内编辑中点筛选箭头：先提交当前格草稿、保留当前格定位，再打开筛选
+    app.sel = (10, 2);
+    app.sel_end = (10, 2);
+    app.begin_edit(Some("999".into()));
+    let _ = step(&mut app, vec![], Modifiers::NONE);
+    click_mod(&mut app, &mut step, a1_arrow, Modifiers::NONE);
+    assert!(app.editing.is_none(), "普通编辑态点筛选箭头应先提交草稿");
+    assert_eq!(app.wb.sheet(0).value(10, 2), Value::Number(999.0));
+    assert_eq!((app.sel, app.sel_end), ((10, 2), (10, 2)));
+    assert_eq!(app.dialogs.data.filter_popup.as_ref().map(|p| p.col), Some(0));
+    app.dialogs.data.filter_popup = None;
+
+    // 7) 公式拾取引用态点表头右缘：应插入引用而非弹出筛选
+    app.sel = (11, 2);
+    app.sel_end = (11, 2);
+    app.begin_edit(Some("=SUM(".into()));
+    let _ = step(&mut app, vec![], Modifiers::NONE);
+    click_mod(&mut app, &mut step, a1_arrow, Modifiers::NONE);
+    assert!(
+        app.dialogs.data.filter_popup.is_none(),
+        "公式引用拾取态不得被筛选箭头劫持弹出菜单"
+    );
+    assert!(
+        app.editing
+            .as_ref()
+            .is_some_and(|ed| ed.buf.contains("A1")),
+        "公式引用拾取态点击 A1 应正常插入引用，实际 editing={:?}",
+        app.editing.as_ref().map(|ed| ed.buf.as_str())
+    );
+    app.cancel_edit();
+
+    // 8) 格式刷激活时点表头：正常刷格式而非弹出筛选
+    let bold_sid = app.wb.styles.intern(CellStyle {
+        bold: true,
+        ..Default::default()
+    });
+    app.wb.sheet_mut(0).set_style(10, 2, bold_sid);
+    app.sel = (10, 2);
+    app.sel_end = (10, 2);
+    app.ribbon_action("FormatPainter", &ctx);
+    let _ = step(&mut app, vec![], Modifiers::NONE);
+    click_mod(&mut app, &mut step, a1_arrow, Modifiers::NONE);
+    assert!(
+        app.dialogs.data.filter_popup.is_none(),
+        "格式刷激活时点表头应刷格式而非弹筛选"
+    );
+    assert!(
+        app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).bold,
+        "格式刷点击 A1 后应将加粗样式应用到 A1"
+    );
+}

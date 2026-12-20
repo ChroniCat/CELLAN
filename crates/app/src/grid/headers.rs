@@ -1492,6 +1492,16 @@ impl GridLines<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FilterArrowHit {
+    pub(super) range: CellRect,
+    pub(super) header: u32,
+    pub(super) target_col: u32,
+    pub(super) cell_rect: Rect,
+    pub(super) button: Rect,
+    pub(super) pane_clip: Rect,
+}
+
 impl SheetApp {
     pub(super) fn filter_button(rect: Rect) -> Rect {
         Rect::from_center_size(egui::pos2(rect.right()-8.,rect.center().y),Vec2::splat(14.))
@@ -1511,31 +1521,78 @@ impl SheetApp {
         mc2 > mc1 && (mc1 < fc1 || mc2 > fc2)
     }
 
-    pub(super) fn handle_filter_arrow(&mut self, ctx: &egui::Context, surface: &GridSurface,
-        headers: &FilterHeaders) {
-        if headers.ranges.is_empty() { return; }
-        if surface.readonly || self.chrome.dialog_modal { return; }
-        let clicked = surface.response.clicked();
-        let pos = if clicked {
-            surface.response.interact_pointer_pos()
-        } else if surface.response.hovered() {
-            surface.response.hover_pos()
-        } else {
-            None
-        };
-        let Some(pos) = pos else { return };
+    pub(super) fn filter_arrow_interactive(
+        &self,
+        ui: &egui::Ui,
+        surface: &GridSurface,
+        headers: &FilterHeaders,
+    ) -> bool {
+        if headers.ranges.is_empty()
+            || surface.readonly
+            || self.chrome.dialog_modal
+            || self.chrome.palette_open
+            || self.chrome.file_menu_open
+            || self.clipboard.format_painter.is_some()
+            || self.editor.wiz_pick.is_some()
+        {
+            return false;
+        }
+        let ctrl_held = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        !self.can_mouse_pick_formula_ref(ctrl_held)
+    }
+
+    pub(super) fn hit_filter_arrow_at(
+        &self,
+        ui: &egui::Ui,
+        ctx: &egui::Context,
+        surface: &GridSurface,
+        headers: &FilterHeaders,
+        tb_rects: &[(usize, Rect)],
+        editor_hit_rect: Option<Rect>,
+        pos: egui::Pos2,
+    ) -> Option<FilterArrowHit> {
+        if !self.filter_arrow_interactive(ui, surface, headers) {
+            return None;
+        }
         let view = surface.view;
-        if pos.x < view.x.header_end || pos.y < view.y.header_end { return; }
+        if !surface.response.rect.contains(pos)
+            || pos.x < view.x.header_end
+            || pos.y < view.y.header_end
+        {
+            return None;
+        }
+        let over_overlay = self.interaction.ctx_rects.iter().any(|r| r.contains(pos))
+            || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(pos))
+            || ui_kit::pointer_over_floating_window(ctx, pos)
+            || (self.editing.is_some() && pointer_over_formula_help(ctx, pos))
+            || self
+                .editing
+                .as_ref()
+                .and_then(|ed| ed.selection_format_rect)
+                .is_some_and(|r| r.contains(pos))
+            || ctx
+                .layer_id_at(pos)
+                .is_some_and(|lid| lid.order > ui.layer_id().order);
+        if over_overlay
+            || editor_hit_rect.is_some_and(|r| r.contains(pos))
+            || self.pointer_over_canvas_object(view, tb_rects, pos)
+        {
+            return None;
+        }
         let (r, c) = (view.y.index_at(pos.y), view.x.index_at(pos.x));
         let (r1, c1, r2, c2) = self.caches.cf_inputs.merges.at(r, c).unwrap_or((r, c, r, c));
-        let Some(range) = headers.in_merge(r1, c, r2) else { return };
+        let range = headers.in_merge(r1, c, r2)?;
         let header = range.0;
         let split_horiz = Self::filter_splits_horiz_merge(c1, c2, Some(range));
         let target_col = if split_horiz { c } else { c1 };
         // Use the anchor visible in the hit pane. Split panes can display the
         // same column twice at different scroll offsets.
-        let start = |axis:&geometry::PaneAxis<'_>, index, pixel| {
-            if axis.frozen_index > 0 && pixel < axis.body_start { axis.frozen(index) } else { axis.body(index) }
+        let start = |axis: &geometry::PaneAxis<'_>, index, pixel| {
+            if axis.frozen_index > 0 && pixel < axis.body_start {
+                axis.frozen(index)
+            } else {
+                axis.body(index)
+            }
         };
         let (arrow_y, arrow_h) = if r1 < header || split_horiz {
             (start(&view.y, header, pos.y), view.y.axis.size(header))
@@ -1547,11 +1604,11 @@ impl SheetApp {
         } else {
             (start(&view.x, c1, pos.x), view.x.axis.pos(c2 + 1) - view.x.axis.pos(c1))
         };
-        let rect = Rect::from_min_size(
+        let cell_rect = Rect::from_min_size(
             egui::pos2(arrow_x, arrow_y),
             egui::vec2(arrow_w, arrow_h),
         );
-        let button = Self::filter_button(rect);
+        let button = Self::filter_button(cell_rect);
         let (cx0, cx1) = if view.x.frozen_index > 0 && pos.x < view.x.body_start {
             (view.x.header_end, view.x.body_start)
         } else {
@@ -1564,20 +1621,88 @@ impl SheetApp {
         };
         let pane_clip = Rect::from_min_max(egui::pos2(cx0, cy0), egui::pos2(cx1, cy1))
             .intersect(surface.painter.clip_rect());
-        if button.intersect(pane_clip).contains(pos) {
-            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            let pane_painter = surface.painter.with_clip_rect(pane_clip);
-            let active = headers.is_active(header, target_col);
-            let grid_pal = self.effective_grid_palette();
-            Self::draw_filter_funnel_styled_pal(&pane_painter, rect, active, true, grid_pal);
-            if clicked {
-                self.dialogs.data.filter_popup = FilterPopup::open_for_range_in_workbook(
-                    &self.wb, self.sheet_idx, self.doc_gen,
-                    range, target_col,
-                    egui::pos2(button.left(),button.bottom()+1.),Some(ctx.clone()),
-                );
-            }
+        if !button.intersect(pane_clip).contains(pos) {
+            return None;
         }
+        Some(FilterArrowHit {
+            range,
+            header,
+            target_col,
+            cell_rect,
+            button,
+            pane_clip,
+        })
+    }
+
+    pub(super) fn paint_hovered_filter_arrow(
+        &self,
+        ui: &egui::Ui,
+        ctx: &egui::Context,
+        surface: &GridSurface,
+        headers: &FilterHeaders,
+        tb_rects: &[(usize, Rect)],
+        editor_hit_rect: Option<Rect>,
+    ) {
+        if !surface.response.hovered()
+            || self.interaction.grid_press.is_some()
+            || self.interaction.col_drag.is_some()
+            || self.interaction.row_drag.is_some()
+            || self.interaction.cell_move.is_some()
+            || self.interaction.cell_move_armed.is_some()
+            || self.interaction.fill_drag.is_some()
+            || self.interaction.chart_drag.is_some()
+            || self.interaction.pic_drag.is_some()
+            || self.interaction.tb_drag.is_some()
+            || self.interaction.header_move.is_some()
+        {
+            return;
+        }
+        let Some(pos) = surface.response.hover_pos() else {
+            return;
+        };
+        let Some(hit) = self.hit_filter_arrow_at(
+            ui,
+            ctx,
+            surface,
+            headers,
+            tb_rects,
+            editor_hit_rect,
+            pos,
+        ) else {
+            return;
+        };
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        let pane_painter = surface.painter.with_clip_rect(hit.pane_clip);
+        let active = headers.is_active(hit.header, hit.target_col);
+        let grid_pal = self.effective_grid_palette();
+        Self::draw_filter_funnel_styled_pal(&pane_painter, hit.cell_rect, active, true, grid_pal);
+    }
+
+    pub(super) fn open_filter_arrow_from_click(&mut self, ctx: &egui::Context, hit: FilterArrowHit) {
+        let dismissed_id = egui::Id::new(FILTER_POPUP_DISMISSED_CLICK_KEY);
+        let pass = ctx.cumulative_pass_nr();
+        let dismissed_same = ctx.data_mut(|d| {
+            let prev = d.get_temp::<(u64, CellRect, u32)>(dismissed_id);
+            if prev.is_some_and(|(p, _, _)| p != pass) {
+                d.remove::<(u64, CellRect, u32)>(dismissed_id);
+            }
+            prev == Some((pass, hit.range, hit.target_col))
+        });
+        if dismissed_same {
+            ctx.data_mut(|d| d.remove::<(u64, CellRect, u32)>(dismissed_id));
+            ctx.request_repaint();
+            return;
+        }
+        self.dialogs.data.filter_popup = FilterPopup::open_for_range_in_workbook(
+            &self.wb,
+            self.sheet_idx,
+            self.doc_gen,
+            hit.range,
+            hit.target_col,
+            egui::pos2(hit.button.left(), hit.button.bottom() + 1.0),
+            Some(ctx.clone()),
+        );
+        ctx.request_repaint();
     }
 
     fn toggle_outline_group(&mut self, rows: bool, first: u32, last: u32) {
