@@ -58,7 +58,7 @@ impl OpenIoWorker {
     pub(super) fn start(hash: impl FnOnce() -> String + Send + 'static) -> Self {
         let (done, ready) = std::sync::mpsc::channel();
         let (next, jobs) = std::sync::mpsc::channel::<Box<dyn FnOnce(String) + Send>>();
-        let handle = std::thread::spawn(move || {
+        let handle = crate::bg_gate::spawn_named("cellan-open-formulas", move || {
             let hash = hash();
             // Even if the parser stopped waiting, it may have queued a late delivery.
             let _ = done.send(hash.clone());
@@ -506,7 +506,7 @@ pub(super) fn finish_open_with_aux_xlinks(
         let cancel = cancel.clone();
         match cfg.worker.take() {
             Some(worker) => worker.submit(cfg, wb_aux, cancel),
-            None => std::thread::spawn(move || run_open_aux(cfg, wb_aux, &cancel)),
+            None => crate::bg_gate::spawn_named("cellan-open-formulas", move || run_open_aux(cfg, wb_aux, &cancel)),
         }
     }));
 

@@ -725,7 +725,7 @@ impl SheetApp {
             );
             self.editor.last_paste = None;
             self.status = format!("已粘贴 {h} 行 × {w} 列");
-            std::thread::spawn(move || drop(before_sheet));
+            crate::recalc_sched::dispose_large_value(before_sheet);
             return;
         }
         let sparse_entries = match range.sparse_entries_with_limit(
@@ -876,7 +876,7 @@ impl SheetApp {
             );
             self.editor.last_paste = None;
             self.status = format!("已粘贴 {h} 行 × {w} 列");
-            std::thread::spawn(move || drop(before_sheet));
+            crate::recalc_sched::dispose_large_value(before_sheet);
             return;
         }
         let cut_keys = if clip_cut {
@@ -1740,7 +1740,7 @@ impl SheetApp {
                 sheetcore::tx::RecalcScope::Full,
                 merge_edit.is_some(),
             );
-            std::thread::spawn(move || drop(before_sheet));
+            crate::recalc_sched::dispose_large_value(before_sheet);
         } else {
             let paste_delegated_eligible = self.tasks.saving.is_none()
                 && self.is_delegated_or_live_remote_guest()

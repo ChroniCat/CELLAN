@@ -420,7 +420,7 @@ impl FilterLabels {
             let styles = rd.wb.styles.clone();
             let worker = cache.clone();
             let wake = ctx.clone();
-            std::thread::spawn(move || {
+            crate::bg_gate::spawn_named("cellan-frame-pipeline-status-feedback", move || {
                 worker.load(&sheet, &styles);
                 drop(permit);
                 wake.request_repaint();

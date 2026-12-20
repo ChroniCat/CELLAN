@@ -348,7 +348,7 @@ impl MetadataWorker {
             let (tx, rx) = std::sync::mpsc::sync_channel::<PathBuf>(MAX);
             let (result, results) = std::sync::mpsc::channel();
             let wake = self.wake.clone();
-            std::thread::spawn(move || {
+            crate::bg_gate::spawn_named("cellan-recent", move || {
                 for path in rx {
                     let (size, time) = describe_path(&path);
                     if result.send((path, size, time)).is_err() { break }
@@ -502,7 +502,7 @@ pub fn prune_missing_manual_async(
     wake: Option<eframe::egui::Context>,
 ) -> std::sync::mpsc::Receiver<usize> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    crate::bg_gate::spawn_named("cellan-recent", move || {
         let removed = prune_missing_manual();
         let _ = tx.send(removed);
         if let Some(ctx) = wake {

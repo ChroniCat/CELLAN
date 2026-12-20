@@ -3052,7 +3052,7 @@ impl SheetApp {
                 );
             }
             self.set_repeat_action(crate::RepeatAction::FillUp);
-            std::thread::spawn(move || drop(before_sheet));
+            crate::recalc_sched::dispose_large_value(before_sheet);
             self.status = format!("已用底行向上填充 {}-{} 行", r1 + 1, r2 + 1);
             return;
         }
@@ -3298,7 +3298,7 @@ impl SheetApp {
                 );
             }
             self.set_repeat_action(crate::RepeatAction::FillLeft);
-            std::thread::spawn(move || drop(before_sheet));
+            crate::recalc_sched::dispose_large_value(before_sheet);
             self.status = format!("已用最右列向左填充至 {} 列", col_label(c1));
             return;
         }
@@ -3766,7 +3766,7 @@ impl SheetApp {
                 self.wb.dirty = true;
                 self.doc_gen = self.doc_gen.wrapping_add(1);
             }
-            std::thread::spawn(move || drop(before_sheet));
+            crate::recalc_sched::dispose_large_value(before_sheet);
             self.sel_end = (r2, c2);
             self.status = if crate::i18n::is_en() {
                 format!("Filled series ({written} cells)")

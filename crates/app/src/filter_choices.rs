@@ -1919,7 +1919,7 @@ impl FilterPopup {
                 let wake_bg = wake.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let (meta_tx, meta_rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
+                crate::bg_gate::spawn_named("cellan-filter-choices", move || {
                     let other = snap_filter.without_col(col);
                     let (list_opt, meta) = if let Some((ref book, si)) = snap_wb {
                         let sh = book.sheet(si);
@@ -2048,7 +2048,7 @@ impl FilterPopup {
                 let styles = styles.clone();
                 let cancel = popup.cancel_load.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
+                crate::bg_gate::spawn_named("cellan-filter-choices", move || {
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
@@ -2206,7 +2206,7 @@ impl FilterPopup {
             self.loading = None;
         } else {
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            crate::bg_gate::spawn_named("cellan-filter-choices", move || {
                 if let Some(mut list) = prepare() {
                     list.wake = wake.clone();
                     if tx.send(list).is_ok() {

@@ -1425,7 +1425,7 @@ impl SheetApp {
                 let m = d.model.clone();
                 let (tx, rx) = mpsc::channel();
                 let repaint = ctx.clone();
-                std::thread::spawn(move || {
+                crate::bg_gate::spawn_named("cellan-solver", move || {
                     let _ = tx.send(solve(wb, si, m));
                     repaint.request_repaint();
                 });

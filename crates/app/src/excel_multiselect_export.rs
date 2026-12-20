@@ -62,7 +62,7 @@ impl SheetApp {
         let (tx, rx) = mpsc::channel();
         self.tasks.multiselect_export = Some(rx);
         self.status = "正在生成 Excel 多选副本…".into();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-excel-multiselect-export", move || {
             let result = sheetcore::excel_multiselect_file::export(&snapshot, &path)
                 .map(|count| (path, count))
                 .map_err(|e| format!("{e:#}"));

@@ -1088,7 +1088,7 @@ fn probe_socks_parallel(socks: Vec<std::net::SocketAddr>) -> ParallelProbeOutcom
     let (tx, rx) = std::sync::mpsc::channel();
     for sock in uniq {
         let tx = tx.clone();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-session-lock", move || {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let _ = tx.send(probe_single_sock(&sock));
         });

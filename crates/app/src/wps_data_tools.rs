@@ -493,7 +493,7 @@ impl SheetApp {
                 let needs_recalc = !wb_snap.calc_manual
                     && (wb_snap.calc_pending || self.tasks.has_pending_calculation(false));
                 let (tx, rx) = mpsc::channel();
-                std::thread::spawn(move || {
+                crate::bg_gate::spawn_named("cellan-wps-data-tools", move || {
                     let res = wps_data::merge_workbooks_with_external_files(
                         wb_snap,
                         &title,

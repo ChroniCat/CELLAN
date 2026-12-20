@@ -88,7 +88,7 @@ impl<T: Send + 'static> SplitJob<T> {
         let ctl = Arc::new(SplitControl::default());
         let (tx, rx) = mpsc::channel();
         let worker = ctl.clone();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-wps-data-tools-split", move || {
             let _ = tx.send(work(&worker).map_err(|e| format!("{e:#}")));
         });
         Self { ctl, rx, since: Instant::now() }

@@ -145,7 +145,7 @@ impl FileTree {
     pub fn new() -> Self {
         let (tx, rx) = channel();
         let (quick_tx, quick_rx) = channel();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-files", move || {
             let _ = quick_tx.send(home_quick());
         });
         // 不能在这里探测盘符（断开的网络盘会卡住首帧），先列字母，读取全在后台
@@ -212,7 +212,7 @@ impl FileTree {
             let requests = requests.clone();
             let results = self.tx.clone();
             let wake = ctx.clone();
-            std::thread::spawn(move || loop {
+            crate::bg_gate::spawn_named("cellan-files", move || loop {
                 let next = requests.lock().unwrap().recv();
                 let Ok(path) = next else { break };
                 let entries = read_dir_entries(&path);

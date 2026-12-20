@@ -918,7 +918,7 @@ impl SheetApp {
                 if let Some((dr, dc)) = advance {
                     self.advance_active(dr, dc);
                 }
-                std::thread::spawn(move || drop(before_sheet));
+                crate::recalc_sched::dispose_large_value(before_sheet);
                 return true;
             }
             for &si in &extra_sheets {

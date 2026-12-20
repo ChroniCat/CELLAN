@@ -182,36 +182,58 @@ fn face_index(data: &[u8], want: &str) -> Option<u32> {
     if n > 0 { Some(0) } else { None }
 }
 
+/// 按文件名缓存的 `&'static` 字节表。每个文件名有独立的槽锁：同一文件的并发首次 miss
+/// 只会有一个线程执行加载，其余线程等待并复用同一份映射，避免重复 `MapViewOfFile`
+/// 或重复 `Box::leak` 出永不释放的副本；不同文件之间不互相阻塞。加载失败不写入缓存，
+/// 之后仍可重试（与旧实现一致）。
+#[derive(Default)]
+struct StaticBytesCache {
+    slots: Mutex<HashMap<&'static str, std::sync::Arc<Mutex<Option<&'static [u8]>>>>>,
+}
+
+impl StaticBytesCache {
+    fn get_or_load(
+        &self,
+        key: &'static str,
+        load: impl FnOnce() -> Option<&'static [u8]>,
+    ) -> Option<&'static [u8]> {
+        let slot = {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            std::sync::Arc::clone(slots.entry(key).or_default())
+        };
+        let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bytes) = *cached {
+            return Some(bytes);
+        }
+        let bytes = load()?;
+        *cached = Some(bytes);
+        Some(bytes)
+    }
+}
+
 // epaint retains borrowed bytes for the lifetime of its font faces. Cache by
 // filename so aliases, TTC faces and the UI fallback all share one mapping/allocation.
 pub(super) fn file_bytes(file: &'static str) -> Option<&'static [u8]> {
-    static FILES: OnceLock<Mutex<HashMap<&'static str, &'static [u8]>>> = OnceLock::new();
-    let table = FILES.get_or_init(Default::default);
-    if let Ok(files) = table.lock() {
-        if let Some(&bytes) = files.get(file) {
-            return Some(bytes);
-        }
-    }
+    static FILES: OnceLock<StaticBytesCache> = OnceLock::new();
+    FILES
+        .get_or_init(Default::default)
+        .get_or_load(file, || load_font_file(file))
+}
+
+fn load_font_file(file: &'static str) -> Option<&'static [u8]> {
     let path = fonts_dir().join(file);
     #[cfg(windows)]
     let mapped = map_file_readonly(&path);
     #[cfg(not(windows))]
     let mapped: Option<&'static [u8]> = None;
 
-    let bytes: &'static [u8] = match mapped {
-        Some(s) => s,
+    match mapped {
+        Some(s) => Some(s),
         None => {
             let raw = std::fs::read(&path).ok()?;
-            Box::leak(raw.into_boxed_slice())
+            Some(Box::leak(raw.into_boxed_slice()))
         }
-    };
-    if let Ok(mut files) = table.lock() {
-        if let Some(&existing) = files.get(file) {
-            return Some(existing);
-        }
-        files.insert(file, bytes);
     }
-    Some(bytes)
 }
 
 /// Windows 原生中文字体（`msyh.ttc` / `msyhbd.ttc`）与系统衬线字体（`simsun.ttc` / `simsunb.ttf` / `georgia.ttf` / `georgiab.ttf`）
@@ -966,7 +988,7 @@ pub(crate) fn request_default_workbook_fonts_async(ctx: &egui::Context) {
 pub(super) fn async_loader() -> &'static std::sync::mpsc::Sender<LoaderMsg> {
     ASYNC_LOADER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<LoaderMsg>();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-system-fonts", move || {
             while let Ok(msg) = rx.recv() {
                 let mut prewarm_queue: Vec<(String, std::sync::Arc<FontData>)> = Vec::new();
                 let mut ui_cjk_wakes: Vec<egui::Context> = Vec::new();
@@ -1196,6 +1218,56 @@ pub fn apply(fonts: &mut egui::FontDefinitions) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_bytes_cache_concurrent_first_miss_loads_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        static BYTES: [u8; 4] = [1, 2, 3, 4];
+        let cache = Arc::new(StaticBytesCache::default());
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cache
+                        .get_or_load("same.ttc", || {
+                            LOADS.fetch_add(1, Ordering::SeqCst);
+                            // 拉宽旧实现的 TOCTOU 窗口；断言只看加载次数，不看耗时。
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            Some(&BYTES[..])
+                        })
+                        .map(|b| b.as_ptr() as usize)
+                })
+            })
+            .collect();
+        let ptrs: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(LOADS.load(Ordering::SeqCst), 1, "同一文件并发首次 miss 只能加载一次");
+        assert!(ptrs.iter().all(|p| *p == Some(BYTES.as_ptr() as usize)));
+    }
+
+    #[test]
+    fn static_bytes_cache_does_not_cache_failed_load() {
+        static BYTES: [u8; 2] = [9, 9];
+        let cache = StaticBytesCache::default();
+        assert_eq!(cache.get_or_load("missing.ttf", || None), None);
+        let mut loaded = 0;
+        let got = cache.get_or_load("missing.ttf", || {
+            loaded += 1;
+            Some(&BYTES[..])
+        });
+        assert_eq!(got.map(<[u8]>::as_ptr), Some(BYTES.as_ptr()));
+        assert_eq!(loaded, 1, "加载失败不应被缓存，后续调用须重试");
+        assert_eq!(
+            cache.get_or_load("missing.ttf", || panic!("命中缓存后不应再加载")),
+            Some(&BYTES[..])
+        );
+    }
 
     #[test]
     fn resolves_common_chinese_and_latin_fonts() {

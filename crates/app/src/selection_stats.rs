@@ -1018,7 +1018,7 @@ impl StatsWorker {
         ));
         let (tx, rx) = std::sync::mpsc::channel::<(u64, StatsAcc)>();
         let q = queue.clone();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-selection-stats", move || {
             let (lock, cvar) = &*q;
             loop {
                 let item = {

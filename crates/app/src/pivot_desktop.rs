@@ -355,7 +355,7 @@ impl SheetApp {
         };
         let (tx, rx) = mpsc::channel();
         state.pending = Some(rx);
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-pivot-desktop", move || {
             let outcome =
                 sheetcore::pivot_parse::external::desktop_snapshot(&wb, |src, stage, password| {
                     args.run(src, stage, password)

@@ -1492,7 +1492,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                         host.set_repeat_action(RepeatAction::FillRight);
                     }
                 }
-                std::thread::spawn(move || drop(before_sheet));
+                crate::recalc_sched::dispose_large_value(before_sheet);
                 *host.ctx_mut().status = format!("已从 {} 列向右填充", col_label(src_col));
                 return;
             }
@@ -2140,7 +2140,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 });
             }
         }
-        std::thread::spawn(move || drop(before_sheet));
+        crate::recalc_sched::dispose_large_value(before_sheet);
         *host.ctx_mut().status = if down {
             format!("已用首行填充 {}-{} 行", r1 + 1, r2 + 1)
         } else {
@@ -3283,7 +3283,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             host.set_repeat_action(RepeatAction::Clear(part));
             *host.ctx_mut().status = format!("已{what}");
         }
-        std::thread::spawn(move || drop(before_sheet));
+        crate::recalc_sched::dispose_large_value(before_sheet);
         return;
     }
 

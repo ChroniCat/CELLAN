@@ -60,7 +60,7 @@ impl HistoryPanel {
         self.task = Some(rx);
         self.message.clear();
         self.message_is_error = false;
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-version-history", move || {
             let result = run().map_err(|e| format!("{e:#}"));
             let _ = tx.send(result);
             wake.request_repaint();

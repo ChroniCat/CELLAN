@@ -70,7 +70,7 @@ impl ImageLinks {
             let (send, recv) = mpsc::channel();
             self.pending.insert(key.clone(), recv);
             let ctx = ctx.clone();
-            std::thread::spawn(move || {
+            crate::bg_gate::spawn_named("cellan-cell-images", move || {
                 let image = download_image(&key.1)
                     .and_then(|data| make_asset(data, String::new()))
                     .map_err(|e| e.to_string());

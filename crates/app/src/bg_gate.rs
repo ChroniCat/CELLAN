@@ -7,6 +7,20 @@
 
 use sheetcore::Workbook;
 
+/// Spawn a named `cellan-*` background thread so crash dumps, profilers and debuggers can
+/// attribute it. Failure semantics match `std::thread::spawn` (panics if the OS refuses to
+/// create the thread), so converted call sites keep their existing behavior.
+pub(crate) fn spawn_named<F, T>(name: &str, f: F) -> std::thread::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(f)
+        .expect("failed to spawn thread")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CoordGate {
     pub doc_uid: u64,
@@ -154,5 +168,49 @@ mod tests {
             assert!(g_wb.is_stale(doc, &wb), "{op} must advance coord_epoch");
             assert!(g_sh.is_stale(doc, &wb), "{op} must invalidate sheet gate");
         }
+    }
+
+    #[test]
+    fn spawn_named_threads_carry_cellan_name() {
+        let name = super::spawn_named("cellan-test-named", || {
+            std::thread::current().name().map(str::to_owned)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(name.as_deref(), Some("cellan-test-named"));
+    }
+
+    /// Large values dropped off the UI thread must go through
+    /// `recalc_sched::dispose_large_value` (bounded worker + heap collect),
+    /// not an unnamed thread per drop. Remaining entries are owned by other
+    /// modules and may only shrink.
+    #[test]
+    fn bare_spawn_drop_must_use_dispose_large_value() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let allowed: &[(&str, usize)] = &[("csv_import.rs", 4), ("recalc_sched.rs", 1)];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        let needle = ["thread::spawn(move || ", "drop("].concat();
+        let mut violations = Vec::new();
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap_or_default();
+            let n = text.matches(needle.as_str()).count();
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            let cap = allowed.iter().find(|(a, _)| *a == name).map_or(0, |(_, c)| *c);
+            if n > cap {
+                violations.push(format!("{} ({n} > {cap})", f.display()));
+            }
+        }
+        assert!(violations.is_empty(), "use dispose_large_value: {violations:?}");
     }
 }

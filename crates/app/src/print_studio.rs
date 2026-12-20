@@ -1175,7 +1175,7 @@ impl SheetApp {
             "正在通过原生矢量驱动提交打印任务…"
         }
         .into();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-print-studio", move || {
             let _ = tx.send(run_print());
         });
     }

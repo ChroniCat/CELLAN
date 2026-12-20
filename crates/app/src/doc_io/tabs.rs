@@ -413,7 +413,7 @@ pub(crate) fn spawn_update_check(
     a.update_ui.next_check = Some(Instant::now() + Duration::from_secs(300));
     let (tx, rx) = std::sync::mpsc::channel();
     a.update_ui.rx = Some(rx);
-    std::thread::spawn(move || {
+    crate::bg_gate::spawn_named("cellan-doc-io-tabs", move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             update::probe_all_sources,
         ))
@@ -475,7 +475,7 @@ pub(crate) fn start_update_install(host: &mut impl DocIoHost, ctx: &egui::Contex
     let wake = ctx.clone();
     let ver = avail.manifest.version.clone();
     *c.status = format!("正在下载并校验 v{ver} 更新包…");
-    std::thread::spawn(move || {
+    crate::bg_gate::spawn_named("cellan-doc-io-tabs", move || {
         let tx_prog = tx.clone();
         let wake_prog = wake.clone();
         let mut last_pct = 0u64;
@@ -692,7 +692,7 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
             let force_probe = debug_flags::is_set("SC_UPDATE_CHECK");
             if force_probe || auto_probe {
                 *a.update_done = true;
-                std::thread::spawn(|| {
+                crate::bg_gate::spawn_named("cellan-doc-io-tabs", || {
                     update::cleanup_old_exe();
                     sheetcore::xlsx::cleanup_stale_workbook_temp_dirs();
                     cleanup_stale_macro_temp_files();
@@ -2623,6 +2623,7 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
             .retain(|&(doc, _), src| doc != closing_uid && *src != closing_uid);
         a.xlinks_trusted_docs.remove(&closing_uid);
     }
+    crate::collaboration::discard_pending_join_probe(closing_uid);
     let (is_active, only_one) = {
         let (c, _) = host.io_ref();
         (idx == c.workspace.active_tab, c.workspace.tabs.len() == 1)

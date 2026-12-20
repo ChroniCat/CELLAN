@@ -216,7 +216,7 @@ impl Drop for Replacement {
         if let Some(review) = self.review.take()
             && review.plan.hits >= ASYNC_REPLACE_THRESHOLD
         {
-            std::thread::spawn(move || drop(review));
+            crate::recalc_sched::dispose_large_value(review);
         }
     }
 }
@@ -641,7 +641,7 @@ impl SheetApp {
                 let (tx, rx) = mpsc::sync_channel(0);
                 self.find_jobs.find_scan.as_mut().unwrap().worker = Some(rx);
                 self.status = "正在准备全部替换，可点“取消”…".into();
-                std::thread::spawn(move || { if let Some(plan) = prepare() { let _ = tx.send(plan); } });
+                crate::bg_gate::spawn_named("cellan-find-navigation", move || { if let Some(plan) = prepare() { let _ = tx.send(plan); } });
                 return;
             }
             prepare().unwrap()
@@ -674,13 +674,13 @@ impl SheetApp {
                 if ownership_changed || style_changed
                 {
                     self.find_jobs.find_scan.as_mut().unwrap().worker = None;
-                    std::thread::spawn(move || drop(plan));
+                    crate::recalc_sched::dispose_large_value(plan);
                     return;
                 }
                 let Some(skip) = live.rebase_replacement(plan.before.sheet(si), prepared, keys,
                     !self.find.in_formula, &self.wb.styles, &plan.before.styles) else {
                     self.find_jobs.find_scan.as_mut().unwrap().worker = None;
-                    std::thread::spawn(move || drop(plan));
+                    crate::recalc_sched::dispose_large_value(plan);
                     return;
                 };
                 if !skip.is_empty() {
@@ -697,7 +697,7 @@ impl SheetApp {
                 // Rebuild compressed history or the exact formula preview off-thread.
                 // The original hit set and command-time values remain authoritative.
                 self.find_jobs.find_scan.as_mut().unwrap().worker = None;
-                std::thread::spawn(move || drop(plan));
+                crate::recalc_sched::dispose_large_value(plan);
                 return;
             }
             let deltas = plan.history.as_mut().unwrap().skip_sorted_cells(&conflicts);
@@ -1068,7 +1068,7 @@ impl SheetApp {
             } else {
                 let (tx, rx) = mpsc::channel();
                 let cancel = nav.cancel.clone();
-                std::thread::spawn(move || {
+                crate::bg_gate::spawn_named("cellan-find-navigation", move || {
                     let _ = tx.send(query.all(&snapshot, &cancel));
                 });
                 nav.receiver = Some(rx);

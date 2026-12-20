@@ -327,7 +327,7 @@ impl SheetApp {
                                 let mb = approx_bytes as f64 / (1024.0 * 1024.0);
                                 let tx = self.begin_background_paste_payload(values_only, None);
                                 self.status = format!("正在后台解析剪贴板文本（{mb:.1} MB）…");
-                                std::thread::spawn(move || {
+                                crate::bg_gate::spawn_named("cellan-clipboard-paste", move || {
                                     let decoded = String::from_utf16_lossy(&words);
                                     let res = Self::parse_tsv_checked(
                                         &decoded,
@@ -481,7 +481,7 @@ impl SheetApp {
                 let mb = t.len() as f64 / (1024.0 * 1024.0);
                 let tx = self.begin_background_paste_payload(values_only, None);
                 self.status = format!("正在后台解析剪贴板文本（{mb:.1} MB）…");
-                std::thread::spawn(move || {
+                crate::bg_gate::spawn_named("cellan-clipboard-paste", move || {
                     let res = Self::parse_tsv_checked(&t, MAX_TSV_INPUT_BYTES, MAX_TSV_PARSE_CELLS)
                         .map(super::sparse::BackgroundPastePayload::Tsv);
                     let _ = tx.send(res);
@@ -1032,7 +1032,7 @@ impl SheetApp {
                     recalc,
                     carry_dv || carry_cf || merge_edit.is_some(),
                 );
-                std::thread::spawn(move || drop(before));
+                crate::recalc_sched::dispose_large_value(before);
             } else if !touched_cells.is_empty() {
                 self.recalc_and_broadcast(&touched_cells);
             }
@@ -1425,7 +1425,7 @@ impl SheetApp {
             );
             self.editor.last_paste = None;
             self.status = format!("已粘贴 {h} 行 × {w} 列");
-            std::thread::spawn(move || drop(before_sheet));
+            crate::recalc_sched::dispose_large_value(before_sheet);
             return;
         }
         let mut last_rules = self.last_paste_rules(use_internal && cut_src.is_none(),(clip_base_h,clip_base_w));
@@ -1742,7 +1742,7 @@ impl SheetApp {
             let mb = frag.len() as f64 / (1024.0 * 1024.0);
             let tx = self.begin_background_paste_payload(false, None);
             self.status = format!("正在后台解析剪贴板 HTML 数据（{mb:.1} MB）…");
-            std::thread::spawn(move || {
+            crate::bg_gate::spawn_named("cellan-clipboard-paste", move || {
                 let res = match office_clipboard::parse_raw_html_checked(&raw) {
                     Some(Ok(block)) => Ok(super::sparse::BackgroundPastePayload::Html(block)),
                     Some(Err(limit)) => {
@@ -1835,7 +1835,7 @@ impl SheetApp {
                     let mb = raw.len() as f64 / (1024.0 * 1024.0);
                     let tx = self.begin_background_paste_payload(values_only, None);
                     self.status = format!("正在后台解析剪贴板数据（{mb:.1} MB）…");
-                    std::thread::spawn(move || {
+                    crate::bg_gate::spawn_named("cellan-clipboard-paste", move || {
                         let res = match office_clipboard::parse_raw_xmlss_checked(&raw, values_only) {
                             office_clipboard::XmlssRawParse::Sparse(sparse) => {
                                 Ok(super::sparse::BackgroundPastePayload::Xmlss(sparse))

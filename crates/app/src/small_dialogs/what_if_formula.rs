@@ -491,7 +491,7 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                     )
                     .into();
                     let wake = egui_ctx.clone();
-                    std::thread::spawn(move || {
+                    crate::bg_gate::spawn_named("cellan-small-dialogs-what-if-formula", move || {
                         let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
                         let deps_bg = match shared_deps {
                             Some(d) => Arc::new(d.fork_isolated()),
@@ -1245,7 +1245,7 @@ pub(crate) fn build_scenario_summary_with_ctx<H: WhatIfFormulaHost>(
             tr("正在后台计算方案摘要…", "Calculating Scenario Summary in background...").into();
         *ctx.status = ctx.what_if.scen_msg.clone();
         let wake = wake_ctx.clone();
-        std::thread::spawn(move || {
+        crate::bg_gate::spawn_named("cellan-small-dialogs-what-if-formula", move || {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let rows = sheetcore::scenarios::evaluate_summary_rows(
                 &wb_bg,
@@ -1655,7 +1655,7 @@ pub(crate) fn data_table_run_with_ctx<H: WhatIfFormulaHost>(
         tr("正在后台计算模拟运算表…", "Calculating Data Table in background...").into();
     *ctx.status = ctx.what_if.dtable_msg.clone();
     let wake = wake_ctx.clone();
-    std::thread::spawn(move || {
+    crate::bg_gate::spawn_named("cellan-small-dialogs-what-if-formula", move || {
         let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
         let cells = sheetcore::formula::compute_data_table_snapshot(
             &wb_bg,

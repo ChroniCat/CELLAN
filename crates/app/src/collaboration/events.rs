@@ -3261,7 +3261,7 @@ impl SheetApp {
                     eprintln!("[net] peer joined: {name}#{site}");
                     self.doc.collab.fw_blocked_peer = None;
                     if let Some(p) = self.wb.path.clone() {
-                        std::thread::spawn(move || {
+                        crate::bg_gate::spawn_named("cellan-collaboration-events", move || {
                             session_lock::clear_join_blocked_hint(&p);
                         });
                     }
@@ -3562,7 +3562,7 @@ impl SheetApp {
                         if !is_refused {
                             if let Some(p) = self.wb.path.clone() {
                                 let me_hint = self.app.my_name.clone();
-                                std::thread::spawn(move || {
+                                crate::bg_gate::spawn_named("cellan-collaboration-events", move || {
                                     session_lock::write_join_blocked_hint(&p, &me_hint);
                                 });
                             }
@@ -4076,7 +4076,7 @@ impl SheetApp {
                     }
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.app.update_ui.rx = Some(rx);
-                    std::thread::spawn(move || {
+                    crate::bg_gate::spawn_named("cellan-collaboration-events", move || {
                         let result = match update::install_in_place(&verified_exe) {
                             Ok(_) => UpdateWorkerMsg::InstalledInPlace { version },
                             Err(e) => UpdateWorkerMsg::Failed(e),
