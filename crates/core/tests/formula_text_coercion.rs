@@ -185,7 +185,7 @@ fn search_requires_a_starting_character_and_join_checks_utf16_length() {
     ] {
         assert_eq!(
             eval_formula(&wb, 0, expr),
-            FValue::Error(ErrKind::Calc),
+            FValue::Error(ErrKind::Value),
             "{expr}"
         );
     }

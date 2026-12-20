@@ -1377,9 +1377,10 @@ impl LookupMap {
                 }
             }
             WildShape::General => {
+                let pat_norm = super::functions::prepare_wildcard_pat(pat);
                 for (k, first, last) in sorted.iter() {
                     let cand = if reverse { *last } else { *first } as usize;
-                    if could_improve(best, cand) && super::functions::wildcard_match_ci(pat, k) {
+                    if could_improve(best, cand) && super::functions::wildcard_match_ci(&pat_norm, k) {
                         best = Some(cand);
                     }
                 }

@@ -424,3 +424,154 @@ fn regex_jit_multithreaded_concurrent_matching_redos_and_edge_cases() {
         );
     }
 }
+
+/// F01: text-growing formulas stop at Excel's 32,767 UTF-16 unit cell limit with `#VALUE!`
+/// instead of doubling until an allocation failure aborts the process.
+#[test]
+fn text_building_chains_and_functions_stop_at_cell_limit_with_value_error() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, txt("x"));
+    wb.sheets[0].set(0, 1, txt("x"));
+    wb.sheets[0].set(0, 2, txt("x"));
+    wb.sheets[0].set(0, 3, txt("x"));
+    wb.sheets[0].set(0, 4, txt("\""));
+    wb.sheets[0].set(0, 5, txt("x"));
+    wb.sheets[0].set(0, 6, txt("😀"));
+    for r in 1..40u32 {
+        for (c, f) in [
+            (0, format!("=A{r}&A{r}")),
+            (1, format!("=CONCATENATE(B{r},B{r})")),
+            (2, format!(r#"=SUBSTITUTE(C{r},"x","xx")"#)),
+            (3, format!("=REPLACE(D{r},1,0,D{r})")),
+            (4, format!("=VALUETOTEXT(E{r},1)")),
+            (5, format!("=REPLACEB(F{r},1,0,F{r})")),
+            (6, format!("=G{r}&G{r}")),
+        ] {
+            set_formula(&mut wb.sheets[0], r, c, &f, FValue::Empty);
+        }
+    }
+    recalc_all_force(&mut wb);
+    for c in [0u32, 1, 2, 3, 5] {
+        // Row r (0-based) holds 2^r characters: 2^15 = 32,768 is the first one over the limit.
+        assert!(matches!(wb.sheets[0].value(14, c), Value::Text(ref t) if t.len() == 16_384), "col {c}");
+        for r in 15..40u32 {
+            assert_eq!(wb.sheets[0].value(r, c), Value::Error(ErrKind::Value), "row {r} col {c}");
+        }
+    }
+    // Col 6 starts with 2-unit emoji: row 13 holds 2^13 emojis = 16,384 UTF-16 units; row 14 is 32,768 -> #VALUE!.
+    assert!(matches!(wb.sheets[0].value(13, 6), Value::Text(ref t) if t.encode_utf16().count() == 16_384));
+    for r in 14..40u32 {
+        assert_eq!(wb.sheets[0].value(r, 6), Value::Error(ErrKind::Value), "emoji row {r}");
+    }
+    // Col 4 (`VALUETOTEXT(...,1)`): len(r) = 3 * 2^r - 2; row 13 is 24,574, row 14 would be 49,150 -> #VALUE!.
+    // Row 15 turns #VALUE! back into the literal text "#VALUE!" (Excel semantics) without panicking.
+    assert!(matches!(wb.sheets[0].value(13, 4), Value::Text(ref t) if t.len() == 24_574));
+    assert_eq!(wb.sheets[0].value(14, 4), Value::Error(ErrKind::Value));
+    assert_eq!(wb.sheets[0].value(15, 4), Value::Text("#VALUE!".into()));
+
+    let value = |wb: &Workbook, expr: &str| eval_formula(wb, 0, expr);
+    let len = |wb: &Workbook, expr: &str| eval_formula(wb, 0, &format!("=LEN({expr})"));
+    for version in [1u32, 2u32] {
+        wb.compatibility_version = version;
+        for (fits, expected_v1_len, over) in [
+            (r#"REPT("a",32766)&"b""#, 32_767.0, r#"REPT("a",32767)&"b""#),
+            (r#"REPT("甲",32766)&"乙""#, 32_767.0, r#"REPT("甲",32767)&"乙""#),
+            (r#"REPT("😀",16383)&"a""#, 32_767.0, r#"REPT("😀",16383)&"ab""#),
+            (r#"CONCATENATE(REPT("甲",32000),REPT("a",767))"#, 32_767.0, r#"CONCATENATE(REPT("甲",32000),REPT("a",768))"#),
+            (r#"CONCAT(REPT("甲",32767))"#, 32_767.0, r#"CONCAT(REPT("甲",32767),"乙")"#),
+            (r#"TEXTJOIN("-",TRUE,REPT("a",32765),"b")"#, 32_767.0, r#"TEXTJOIN("-",TRUE,REPT("a",32766),"b")"#),
+            (r#"TEXTJOIN("",FALSE,REPT("😀",16000),REPT("😀",383),"a")"#, 32_767.0, r#"TEXTJOIN("",FALSE,REPT("😀",16000),REPT("😀",384))"#),
+            (r#"REPT("😀",16383)"#, 32_766.0, r#"REPT("😀",16384)"#),
+            (r#"REPT("甲",32767)"#, 32_767.0, r#"REPT("甲",32768)"#),
+            (r#"SUBSTITUTE(REPT("甲",16383),"甲","乙乙")&"a""#, 32_767.0, r#"SUBSTITUTE(REPT("甲",16384),"甲","乙乙")"#),
+            (r#"SUBSTITUTE(REPT("a",32766),"a","bc",5)"#, 32_767.0, r#"SUBSTITUTE(REPT("a",32767),"a","bc",5)"#),
+            (r#"REPLACE(REPT("甲",32766),3,0,"乙")"#, 32_767.0, r#"REPLACE(REPT("甲",32767),3,0,"乙")"#),
+            (r#"REPLACE(REPT("甲",32767),3,2,"乙乙")"#, 32_767.0, r#"REPLACE(REPT("甲",32767),3,1,"乙乙")"#),
+            (r#"REPLACEB(REPT("a",32766),1,0,"b")"#, 32_767.0, r#"REPLACEB(REPT("a",32767),1,0,"b")"#),
+            (r#"REPLACEB(REPT("甲",32766),1,0,"乙")"#, 32_767.0, r#"REPLACEB(REPT("甲",32767),1,0,"乙")"#),
+            (r#"REPLACEB(REPT("甲",32767),1,2,"乙")"#, 32_767.0, r#"REPLACEB(REPT("甲",32767),1,2,"乙丙")"#),
+            (r#"VALUETOTEXT(REPT("a",32765),1)"#, 32_767.0, r#"VALUETOTEXT(REPT("a",32766),1)"#),
+            (r#"ARRAYTOTEXT({"甲","乙","丙"}&REPT("a",10920))"#, 32_767.0, r#"ARRAYTOTEXT({"甲","乙","丙"}&REPT("a",10921))"#),
+            (r#"ARRAYTOTEXT({"甲","乙"}&REPT("a",16379),1)"#, 32_767.0, r#"ARRAYTOTEXT({"甲","乙"}&REPT("a",16380),1)"#),
+        ] {
+            // Version 1 counts LEN in UTF-16 units; version 2 counts characters.
+            if version == 1 {
+                assert_eq!(len(&wb, fits), FValue::number(expected_v1_len), "v{version} {fits}");
+            } else {
+                assert!(matches!(value(&wb, &format!("={fits}")), FValue::Text(_)), "v{version} {fits}");
+            }
+            assert_eq!(value(&wb, &format!("={over}")), FValue::Error(ErrKind::Value), "v{version} {over}");
+        }
+    }
+}
+
+/// F18: wildcard lookup/criteria/database functions preserve case-insensitive matching
+/// for uppercase patterns and Greek final-sigma (`Σ` <-> `ς`) across linear and indexed paths.
+#[test]
+fn wildcard_lookups_countif_and_db_preserve_sigma_and_uppercase_semantics() {
+    let mut wb = Workbook::new_blank();
+    let sh = &mut wb.sheets[0];
+
+    // Header row for D* database tests on A1:B101 (100 data rows triggers indexed lookup span >= 64).
+    sh.set(0, 0, txt("Key"));
+    sh.set(0, 1, txt("Val"));
+    for r in 1..=100u32 {
+        sh.set(r, 0, txt(&format!("filler_{r}")));
+        sh.set(r, 1, Cell { value: Value::Number(r as f64), formula: None });
+    }
+    // Place special targets both in early (linear small slice A2:B10) and late (indexed A2:B101) rows.
+    sh.set(2, 0, txt("σοφος_first"));
+    sh.set(2, 1, Cell { value: Value::Number(10.0), formula: None });
+    sh.set(3, 0, txt("ΣΟΦΟΣ"));
+    sh.set(3, 1, Cell { value: Value::Number(20.0), formula: None });
+    sh.set(4, 0, txt("äöü_item"));
+    sh.set(4, 1, Cell { value: Value::Number(30.0), formula: None });
+    sh.set(5, 0, txt("σοφος*"));
+    sh.set(5, 1, Cell { value: Value::Number(40.0), formula: None });
+    sh.set(6, 0, txt("alpha_mid_end"));
+    sh.set(6, 1, Cell { value: Value::Number(50.0), formula: None });
+    sh.set(80, 0, txt("σοφος_last"));
+    sh.set(80, 1, Cell { value: Value::Number(800.0), formula: None });
+    sh.set(81, 0, txt("ΣΟΦΟΣ_END"));
+    sh.set(81, 1, Cell { value: Value::Number(810.0), formula: None });
+    sh.set(82, 0, txt("москва_2026"));
+    sh.set(82, 1, Cell { value: Value::Number(820.0), formula: None });
+
+    // Criteria tables for DSUM/DCOUNT on D1:D2 (Sigma prefix) and E1:E2 (uppercase Unicode prefix).
+    sh.set(0, 3, txt("Key"));
+    sh.set(1, 3, txt("ΣΟΦΟΣ"));
+    sh.set(0, 4, txt("Key"));
+    sh.set(1, 4, txt("ÄÖÜ"));
+
+    // Small linear slice (A2:B10) — exercises linear loops in XLOOKUP/XMATCH/VLOOKUP/MATCH.
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ΣΟΦΟΣ*",A2:A10,B2:B10,"miss",2,1)"#), FValue::number(10.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ΣΟΦΟΣ*",A2:A10,B2:B10,"miss",2,-1)"#), FValue::number(40.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ΣΟΦΟΣ~*",A2:A10,B2:B10,"miss",2,1)"#), FValue::number(40.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XMATCH("*ς",A2:A10,2,1)"#), FValue::number(3.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ÄÖÜ*",A2:A10,B2:B10,"miss",2,1)"#), FValue::number(30.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ALPHA*END",A2:A10,B2:B10,"miss",2,1)"#), FValue::number(50.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=VLOOKUP("ΣΟΦΟΣ*",A2:B10,2,FALSE)"#), FValue::number(10.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=VLOOKUP("ΣΟΦΟΣ~*",A2:B10,2,FALSE)"#), FValue::number(40.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=VLOOKUP("ÄÖÜ*",A2:B10,2,FALSE)"#), FValue::number(30.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=MATCH("Σ?ΦΟΣ",A2:A10,0)"#), FValue::number(3.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=MATCH("ALPHA*END",A2:A10,0)"#), FValue::number(6.0));
+
+    // Large indexed slice (A2:B101, span >= 64) — exercises `find_wildcard_fast` & `LookupMap::find_wildcard`.
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ΣΟΦΟΣ*",A2:A101,B2:B101,"miss",2,1)"#), FValue::number(10.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("ΣΟΦΟΣ*",A2:A101,B2:B101,"miss",2,-1)"#), FValue::number(810.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=XLOOKUP("*ΟΣ_LAST",A2:A101,B2:B101,"miss",2,1)"#), FValue::number(800.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=VLOOKUP("ΣΟΦΟΣ*END",A2:B101,2,FALSE)"#), FValue::number(810.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=VLOOKUP("МОСКВА*2026",A2:B101,2,FALSE)"#), FValue::number(820.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=MATCH("Σ?ΦΟΣ",A2:A101,0)"#), FValue::number(3.0));
+
+    // COUNTIF / SUMIF with Greek sigma and uppercase patterns.
+    assert_eq!(eval_formula(&wb, 0, r#"=COUNTIF(A2:A101,"ΣΟΦΟΣ*")"#), FValue::number(5.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=SUMIF(A2:A101,"ΣΟΦΟΣ*",B2:B101)"#), FValue::number(1680.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=COUNTIF(A2:A101,"*ΟΣ")"#), FValue::number(1.0));
+    assert_eq!(eval_formula(&wb, 0, r#"=COUNTIF(A2:A101,"МОСКВА*")"#), FValue::number(1.0));
+
+    // DCOUNT / DSUM (`CompiledDbMatcher`) with Greek sigma and uppercase prefix criteria.
+    assert_eq!(eval_formula(&wb, 0, "=DCOUNT(A1:B101,2,D1:D2)"), FValue::number(5.0));
+    assert_eq!(eval_formula(&wb, 0, "=DSUM(A1:B101,2,D1:D2)"), FValue::number(1680.0));
+    assert_eq!(eval_formula(&wb, 0, "=DSUM(A1:B101,2,E1:E2)"), FValue::number(30.0));
+}

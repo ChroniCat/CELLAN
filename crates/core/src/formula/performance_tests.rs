@@ -570,12 +570,52 @@ fn deep_range_of_independent_formulas_is_materialized_in_linear_reads() {
 fn range_cache_hit_promotes_the_entry() {
     let wb = Workbook::new_blank();
     let mut calc = Calc::new(&wb);
-    let keys = [(0, 0, 0, 2, 0), (0, 1, 0, 2, 0)];
-    for key in keys {
-        calc.cache_put(key, Default::default());
-    }
+    let keys = [(0, 0, 0, 2, 0), (0, 1, 0, 2, 0), (0, 2, 0, 2, 0)];
+    let two = std::sync::Arc::new(vec![FValue::Empty; 2]);
+    calc.cache_put_with_limit(keys[0], two.clone(), 4);
+    calc.cache_put_with_limit(keys[1], two.clone(), 4);
     calc.cache_get(keys[0]).unwrap();
-    assert_eq!(calc.cache_order.first().unwrap().1, keys[1]);
+    // O(1) hit promotion updates last_used without duplicating heap entries.
+    assert!(calc.range_cache[&keys[0]].1 > calc.range_cache[&keys[1]].1);
+    assert_eq!(calc.cache_order.len(), calc.range_cache.len());
+    // Overflowing the budget lazily re-heaps `keys[0]` and evicts the older `keys[1]`.
+    calc.cache_put_with_limit(keys[2], two, 4);
+    assert!(calc.range_cache.contains_key(&keys[0]));
+    assert!(!calc.range_cache.contains_key(&keys[1]));
+    assert!(calc.range_cache.contains_key(&keys[2]));
+    assert_eq!(calc.cache_order.len(), calc.range_cache.len());
+}
+
+/// F16: sustained churn across thousands of small ranges keeps exact LRU promotion
+/// and bounded lazy-heap size (`cache_order.len() == range_cache.len()`), avoiding O(n²) scans.
+#[test]
+fn range_cache_lazy_heap_churn_preserves_lru_and_bounds_heap() {
+    let wb = Workbook::new_blank();
+    let mut calc = Calc::new(&wb);
+    let ten = std::sync::Arc::new(vec![FValue::Empty; 10]);
+    let limit = 10_000; // 1,000 entries of 10 values each
+    let hot_count = 50i64;
+    for c in 0..hot_count {
+        calc.cache_put_with_limit((0, 0, c, 9, c), ten.clone(), limit);
+    }
+    for i in hot_count..10_000i64 {
+        if i % 500 == 0 {
+            for c in 0..hot_count {
+                assert!(calc.cache_get((0, 0, c, 9, c)).is_some());
+            }
+        }
+        calc.cache_put_with_limit((0, 0, i, 9, i), ten.clone(), limit);
+    }
+    for c in 0..hot_count {
+        assert!(
+            calc.range_cache.contains_key(&(0, 0, c, 9, c)),
+            "promoted hot range col {c} was unexpectedly evicted"
+        );
+    }
+    let exact_vals: usize = calc.range_cache.values().map(|(v, _)| v.len()).sum();
+    assert_eq!(calc.cache_vals, exact_vals);
+    assert!(calc.cache_vals <= limit);
+    assert_eq!(calc.cache_order.len(), calc.range_cache.len());
 }
 
 #[test]
@@ -3657,4 +3697,152 @@ fn cross_track_parallel_arrays_byrow_filter_xlookup_chinese_search_subtotal_and_
     recalc_dirty(&mut open_wb, &open_deps, &seeds);
     assert_eq!(open_wb.sheets[2].value(0, 0), oracle.sheets[2].value(0, 0));
     assert_eq!(open_wb.sheets[2].value(1, 0), oracle.sheets[2].value(1, 0));
+}
+
+/// F15: `SharedCalcCaches` caches 1M–4M multi-column ranges, keeps same-shard large ranges
+/// without thrashing, and evicts per-entry under a unified cross-shard element budget.
+#[test]
+fn shared_calc_caches_range_budget_and_per_entry_eviction() {
+    let shared = SharedCalcCaches::default();
+
+    // 1. A 1.2M-element multi-column range (previously rejected by SHARD_VAL_CAP = 1,048,576)
+    //    enters SharedCalcCaches and is shared across Calc instances by Arc pointer identity.
+    let big_key: RangeKey = (0, 0, 0, 599_999, 1);
+    let big_vals = std::sync::Arc::new(vec![FValue::Empty; 1_200_000]);
+    shared.put_range(big_key, &big_vals);
+    let got = shared.get_range(big_key).expect("1.2M multi-col range must be cached");
+    assert!(std::sync::Arc::ptr_eq(&big_vals, &got));
+
+    // 2. Two 600k-element columns hashing to the same shard coexist (previously wiped each other).
+    let shard0 = SharedCalcCaches::shard_idx(&(0usize, 0i64, 0i64, 599_999i64, 0i64));
+    let mut same_shard_keys = Vec::new();
+    for col in 0i64..1000 {
+        let k: RangeKey = (0, 0, col, 599_999, col);
+        if SharedCalcCaches::shard_idx(&k) == shard0 {
+            same_shard_keys.push(k);
+            if same_shard_keys.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(same_shard_keys.len(), 2);
+    let col_a = std::sync::Arc::new(vec![FValue::Empty; 600_000]);
+    let col_b = std::sync::Arc::new(vec![FValue::Empty; 600_000]);
+    shared.put_range(same_shard_keys[0], &col_a);
+    shared.put_range(same_shard_keys[1], &col_b);
+    assert!(shared.get_range(same_shard_keys[0]).is_some(), "first 600k col evicted by sibling");
+    assert!(shared.get_range(same_shard_keys[1]).is_some(), "second 600k col missing");
+
+    // 3. Unified cross-shard budget evicts cold entries per-entry while preserving hot entries
+    //    and keeping `total_range_vals` exact across inserts, invalidations, and clear_all.
+    let budgeted = SharedCalcCaches::with_range_budget(400, 1_000);
+    let mut keys = Vec::new();
+    for c in 0i64..10 {
+        let k: RangeKey = (0, 0, c, 99, c);
+        budgeted.put_range(k, &std::sync::Arc::new(vec![FValue::Empty; 100]));
+        keys.push(k);
+    }
+    // Mark first two entries hot via get_range.
+    assert!(budgeted.get_range(keys[0]).is_some());
+    assert!(budgeted.get_range(keys[1]).is_some());
+    // Insert a 300-element range -> must evict cold entries per-entry, not clear everything.
+    let extra_k: RangeKey = (0, 0, 50, 299, 50);
+    budgeted.put_range(extra_k, &std::sync::Arc::new(vec![FValue::Empty; 300]));
+    assert!(budgeted.get_range(extra_k).is_some());
+    let surviving_initial = keys.iter().filter(|&&k| budgeted.get_range(k).is_some()).count();
+    assert!(
+        surviving_initial >= 4,
+        "expected per-entry eviction to keep warm entries, only {surviving_initial} survived"
+    );
+    let shard_sum: usize = budgeted
+        .shards
+        .iter()
+        .map(|s| s.read().unwrap().range_vals)
+        .sum();
+    assert_eq!(
+        budgeted
+            .total_range_vals
+            .load(std::sync::atomic::Ordering::Relaxed),
+        shard_sum
+    );
+    assert!(shard_sum <= 1_000);
+
+    // Invalidate one column and verify accounting remains exact.
+    budgeted.invalidate_cells(&[(0, 0, 50)]);
+    assert!(budgeted.get_range(extra_k).is_none());
+    let after_inv: usize = budgeted
+        .shards
+        .iter()
+        .map(|s| s.read().unwrap().range_vals)
+        .sum();
+    assert_eq!(
+        budgeted
+            .total_range_vals
+            .load(std::sync::atomic::Ordering::Relaxed),
+        after_inv
+    );
+    budgeted.clear_all();
+    assert_eq!(
+        budgeted
+            .total_range_vals
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+
+    // 4. Count-bounded shard maps (`sorted_nums`) evict oldest entry instead of wiping the shard.
+    let target_shard = SharedCalcCaches::shard_idx(&(0usize, 0i64, 0i64, 1i64, 0i64));
+    let mut same_shard = Vec::new();
+    for col in 0i64..10_000 {
+        let k: RangeKey = (0, 0, col, 1, col);
+        if SharedCalcCaches::shard_idx(&k) == target_shard {
+            same_shard.push(k);
+            if same_shard.len() == 65 {
+                break;
+            }
+        }
+    }
+    assert_eq!(same_shard.len(), 65);
+    for &k in &same_shard {
+        budgeted.put_sorted_nums(k, None);
+    }
+    assert!(budgeted.get_sorted_nums(same_shard[0]).is_none(), "oldest should be evicted");
+    assert!(
+        same_shard[1..].iter().all(|&k| budgeted.get_sorted_nums(k).is_some()),
+        "all 63 newer entries must remain cached (no whole-shard clear)"
+    );
+}
+
+/// F18: `wildcard_match_ci` uses independent `Cow`s for Greek `'Σ'` and keeps full
+/// case-insensitive semantics for un-lowercased uppercase patterns.
+#[test]
+fn wildcard_match_ci_sigma_and_uppercase_patterns() {
+    use std::borrow::Cow;
+
+    // `prepare_wildcard_pat` borrows when no 'Σ' is present and owns lowered text when 'Σ' is present.
+    assert!(matches!(functions::prepare_wildcard_pat("ABC*DEF"), Cow::Borrowed("ABC*DEF")));
+    assert!(matches!(functions::prepare_wildcard_pat("ÄÖÜ*"), Cow::Borrowed("ÄÖÜ*")));
+    let sigma_pat = functions::prepare_wildcard_pat("ΣΟΦΟΣ*");
+    assert!(matches!(sigma_pat, Cow::Owned(_)));
+    assert_eq!(sigma_pat.as_ref(), "σοφος*");
+
+    // 'Σ' only in pattern, only in text, and in both: final-sigma context preserved.
+    assert!(functions::wildcard_match_ci("ΣΟΦΟΣ*", "σοφος_123"));
+    assert!(functions::wildcard_match_ci("*ΟΣ", "σοφος"));
+    assert!(functions::wildcard_match_ci("σοφος", "ΣΟΦΟΣ"));
+    assert!(functions::wildcard_match_ci("*ς", "ΣΟΦΟΣ"));
+    assert!(functions::wildcard_match_ci("Σ?ΦΟΣ", "ΣΟΦΟΣ"));
+    assert!(functions::wildcard_match_ci("*ΟΣ", "ΣΟΦΟΣ"));
+    assert!(!functions::wildcard_match_ci("ΣΟΦΟΣ", "σοφοσ"));
+
+    // Un-lowercased uppercase ASCII and Unicode patterns still match case-insensitively.
+    assert!(functions::wildcard_match_ci("ABC*DEF", "abc_123_def"));
+    assert!(functions::wildcard_match_ci("ΜΗΛ*", "μηλο"));
+    assert!(functions::wildcard_match_ci("ÄÖÜ?ß", "äöüXß"));
+    assert!(functions::wildcard_match_ci("МОСКВА*2026", "москва_q1_2026"));
+
+    // Escaped wildcards with 'Σ' and uppercase letters.
+    assert!(functions::wildcard_match_ci("ΣΟΦΟΣ~*", "σοφος*"));
+    assert!(!functions::wildcard_match_ci("ΣΟΦΟΣ~*", "σοφος123"));
+    assert!(functions::wildcard_match_ci("ABC~?DEF", "abc?def"));
+    assert!(!functions::wildcard_match_ci("ABC~?DEF", "abcXdef"));
 }

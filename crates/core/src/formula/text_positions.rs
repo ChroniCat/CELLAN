@@ -96,6 +96,31 @@ impl TextPositions {
         from_units(&units)
     }
 
+    /// UTF-16 length of `replace(text, offset, count, new)` without building it.
+    pub fn replace_utf16_len(
+        &self,
+        text: &CellText,
+        offset: usize,
+        count: usize,
+        new: &CellText,
+    ) -> usize {
+        let total = text.utf16_len();
+        let removed = if self.utf16 || text.is_ascii() {
+            let start = offset.min(total);
+            start.saturating_add(count).min(total) - start
+        } else if let Some(units) = text.unpaired_units() {
+            // Same per-position units as `units`/`from_units`: a lone surrogate is one unit.
+            char::decode_utf16(units.iter().copied())
+                .skip(offset)
+                .take(count)
+                .map(|u| u.map_or(1, char::len_utf16))
+                .sum()
+        } else {
+            text.chars().skip(offset).take(count).map(char::len_utf16).sum()
+        };
+        (total - removed).saturating_add(new.utf16_len())
+    }
+
     pub fn find(
         &self,
         text: &CellText,

@@ -57,13 +57,20 @@ impl<'a> ByteText<'a> {
         }
     }
 
-    pub fn replace(&self, at: usize, count: usize, replacement: &CellText) -> CellText {
+    pub fn replace(&self, at: usize, count: usize, replacement: &CellText) -> Option<CellText> {
         match &self.0 {
             ByteTextInner::Ascii(text) => {
                 if replacement.unpaired_units().is_none() {
                     let start = at.min(text.len());
                     let end = start.saturating_add(count).min(text.len());
-                    return join_replace(text, start, end, replacement);
+                    let kept = text.len() - (end - start);
+                    let bytes = kept.checked_add(replacement.len())?;
+                    if !crate::cell_text::within_cell_text_limit(bytes, || {
+                        kept.saturating_add(replacement.utf16_len())
+                    }) {
+                        return None;
+                    }
+                    return Some(join_replace(text, start, end, replacement));
                 }
                 WideByteText::new(text).replace(at, count, replacement)
             }
@@ -169,23 +176,54 @@ impl<'a> WideByteText<'a> {
         CellText::from_utf16(result)
     }
 
-    fn replace(&self, at: usize, count: usize, replacement: &CellText) -> CellText {
+    fn slice_utf16_len(&self, start: usize, count: usize) -> usize {
+        let i = self.offsets.partition_point(|&offset| offset < start);
+        if i == self.offsets.len() {
+            return 0;
+        }
+        let mut len = usize::from(self.offsets[i] != start);
+        let end = start.saturating_add(count).min(self.len());
+        if end >= self.offsets[i] {
+            let j = self.offsets.partition_point(|&offset| offset < end);
+            len += j - i;
+        }
+        len
+    }
+
+    fn replace(&self, at: usize, count: usize, replacement: &CellText) -> Option<CellText> {
         let i = self.offsets.partition_point(|&p| p < at);
+        let repl_units = replacement.utf16_len();
         if i >= self.units.len() {
-            let mut out = self.units.to_vec();
+            let total = self.units.len().checked_add(repl_units)?;
+            if total > crate::cell_text::CELL_TEXT_MAX_UTF16 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(&self.units);
             out.extend_from_slice(&replacement.utf16());
-            return CellText::from_utf16(out);
+            return Some(CellText::from_utf16(out));
+        }
+        let keep_suffix = count != 0 || self.offsets[i] == at;
+        let prefix_len = self.slice_utf16_len(0, at);
+        let suffix_len = if keep_suffix {
+            self.slice_utf16_len(at.saturating_add(count), usize::MAX)
+        } else {
+            0
+        };
+        let total = prefix_len.checked_add(repl_units)?.checked_add(suffix_len)?;
+        if total > crate::cell_text::CELL_TEXT_MAX_UTF16 {
+            return None;
         }
         let prefix = self.slice(0, at);
         let mut out = prefix.utf16().into_owned();
         out.extend_from_slice(&replacement.utf16());
         // An insertion in the trailing half of a two-position character
         // terminates the remaining text on native Excel. At a boundary it doesn't.
-        if count != 0 || self.offsets[i] == at {
+        if keep_suffix {
             let suffix = self.slice(at.saturating_add(count), usize::MAX);
             out.extend_from_slice(&suffix.utf16());
         }
-        CellText::from_utf16(out)
+        Some(CellText::from_utf16(out))
     }
 
     fn find(&self, needle: &CellText, start: usize, wildcard: bool) -> Option<usize> {

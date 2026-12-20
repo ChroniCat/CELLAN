@@ -70,6 +70,7 @@ pub(crate) fn worker_idle_hook() -> Option<fn()> {
 #[inline]
 pub(crate) fn invoke_worker_idle_hook() {
     crate::model::clear_short_str_tls();
+    super::compiled::clear_tls();
     if let Some(hook) = worker_idle_hook() {
         hook();
     }
@@ -81,18 +82,20 @@ pub(crate) fn collect_epoch() -> u64 {
 }
 
 /// Nudge idle persistent core pool workers (`formula` and `data`) that have executed
-/// work to invoke the registered heap cleanup hook once (e.g. `mi_collect(true)`) so
-/// cross-thread frees dropped on another worker/disposal thread are reclaimed promptly.
+/// work to clear thread-local caches and invoke the registered heap cleanup hook once
+/// (e.g. `mi_collect(true)`) so cross-thread frees dropped on another worker/disposal
+/// thread are reclaimed promptly.
 pub(crate) fn request_worker_heap_collect() {
-    if WORKER_IDLE_HOOK.get().is_none() {
-        return;
-    }
+    super::compiled::clear_tls();
+    super::compiled::trim_global_cache_cold();
     COLLECT_EPOCH.fetch_add(1, Ordering::AcqRel);
     if let Some(shared) = POOL_SHARED.get() {
         let _q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         shared.wake_cv.notify_all();
     }
-    crate::sort_filter::data_pool::wake_for_collect();
+    if WORKER_IDLE_HOOK.get().is_some() {
+        crate::sort_filter::data_pool::wake_for_collect();
+    }
 }
 
 fn set_worker_below_normal_priority() {
@@ -152,18 +155,14 @@ fn worker_loop(shared: Arc<PoolShared>) {
                 }
                 let cur_epoch = collect_epoch();
                 if ever_ran_work && seen_epoch != cur_epoch {
-                    if let Some(hook) = worker_idle_hook() {
-                        drop(q);
-                        crate::model::clear_short_str_tls();
-                        hook();
-                        seen_epoch = cur_epoch;
-                        ran_work = false;
-                        q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        continue;
-                    }
+                    drop(q);
+                    invoke_worker_idle_hook();
                     seen_epoch = cur_epoch;
+                    ran_work = false;
+                    q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    continue;
                 }
-                if ran_work && let Some(hook) = worker_idle_hook() {
+                if ran_work {
                     let (next_q, wait_res) = shared
                         .wake_cv
                         .wait_timeout(q, std::time::Duration::from_millis(250))
@@ -177,8 +176,7 @@ fn worker_loop(shared: Arc<PoolShared>) {
                         if !has_claimable {
                             let epoch_now = collect_epoch();
                             drop(q);
-                            crate::model::clear_short_str_tls();
-                            hook();
+                            invoke_worker_idle_hook();
                             seen_epoch = epoch_now;
                             ran_work = false;
                             q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -407,5 +405,33 @@ mod tests {
                 "expected request_worker_heap_collect() to invoke idle hook on pool workers"
             );
         }
+    }
+
+    /// F17: verify formula pool workers invoke `invoke_worker_idle_hook()` -> `compiled::clear_tls()`
+    /// rather than bypassing it, releasing `Weak<str>` slots pinned in worker `PTR_CACHE`.
+    #[test]
+    fn formula_pool_workers_clear_compiled_tls_on_collect() {
+        let shared_a: Arc<str> = Arc::from("=IF(E1>0,E1+6421,0)");
+        let _shared_b = Arc::clone(&shared_a);
+        let next = AtomicUsize::new(0);
+        run_parallel(max_workers().min(4).max(2), |_| {
+            while next.fetch_add(1, Ordering::Relaxed) < 128 {
+                let _ = super::super::compiled::with_eval_arc(&shared_a, 1, 4, |_, _, _, _| ());
+            }
+        });
+        assert!(
+            Arc::weak_count(&shared_a) > 0,
+            "expected formula pool workers to cache Weak<str> in compiled PTR_CACHE"
+        );
+        request_worker_heap_collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while Arc::weak_count(&shared_a) > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            Arc::weak_count(&shared_a),
+            0,
+            "expected formula pool workers to release compiled TLS Weak<str> refs on collect"
+        );
     }
 }
