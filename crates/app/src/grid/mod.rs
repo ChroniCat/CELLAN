@@ -1356,7 +1356,12 @@ impl SheetApp {
         let mut cf_partial = false;
         let cf_map: std::sync::Arc<std::collections::HashMap<(u32, u32), sheetcore::cf::Overlay>> =
             if self.wb.sheet(si).cf.blocks.is_empty() {
-                std::sync::Arc::new(std::collections::HashMap::new())
+                static EMPTY_CF: std::sync::OnceLock<
+                    std::sync::Arc<std::collections::HashMap<(u32, u32), sheetcore::cf::Overlay>>,
+                > = std::sync::OnceLock::new();
+                EMPTY_CF
+                    .get_or_init(|| std::sync::Arc::new(std::collections::HashMap::new()))
+                    .clone()
             } else {
                 let cf_key = (
                     si, self.caches.cf_inputs.generation, self.wb.sheet(si).identity, first_row, body_rows.last().copied(), first_col, body_cols.last().copied(),
@@ -1449,20 +1454,77 @@ impl SheetApp {
                     cached.clone()
                 } else {
                     // Keep exactly one viewport of results, including cells where
-                    // no rule applied. A one-row scroll evaluates only the newly exposed strip;
-                    // if cells changed on the same frame as the scroll, recompute the viewport cleanly.
-                    let previous = if cf_cell_only_dirty {
-                        self.caches.cf_cache = None;
-                        None
-                    } else {
-                        self.caches.cf_cache.take().filter(|(key, _, _)| {
+                    // no rule applied. Reuse the previous frame's `Arc<HashMap>` and
+                    // `HashSet` in place (`Arc::make_mut` + `retain`) so scrolling across
+                    // rows/cols avoids per-frame container reallocations and `Overlay` clones
+                    // for still-visible cells; if cells changed on the same frame as the
+                    // scroll, clear and recompute the viewport cleanly.
+                    let raw_prev = self.caches.cf_cache.take();
+                    let prev_reusable = !cf_cell_only_dirty
+                        && raw_prev.as_ref().is_some_and(|(key, _, _)| {
                             (key.0, key.1, key.2) == (si, self.caches.cf_inputs.generation, self.wb.sheet(si).identity)
-                                && key.9.0 == rows.revision() && key.10.0 == cols.revision()
+                                && key.9.0 == rows.revision()
+                                && key.10.0 == cols.revision()
+                        });
+                    let resuming_partial = prev_reusable
+                        && raw_prev.as_ref().is_some_and(|(k, _, _)| k.6 == Some(u32::MAX));
+                    // 可见的合并格要使用锚点的格式，即使锚点位于隐藏区或视口边缘之外。
+                    let extra_anchors: Vec<(u32, u32)> = vis_merges
+                        .iter()
+                        .map(|&(r, c, _, _)| (r, c))
+                        .filter(|(r, c)| {
+                            (body_rows.binary_search(r).is_err() && frozen_rows.binary_search(r).is_err())
+                                || (body_cols.binary_search(c).is_err() && frozen_cols.binary_search(c).is_err())
                         })
+                        .collect();
+                    let visible_cap = (frozen_rows.len() + body_rows.len())
+                        .saturating_mul(frozen_cols.len() + body_cols.len())
+                        .saturating_add(extra_anchors.len());
+                    let (mut overlays_arc, mut evaluated) = match raw_prev {
+                        Some((_, mut prev_arc, mut prev_seen)) if prev_reusable => {
+                            let in_sorted = |slice: &[u32], v: u32| -> bool {
+                                let Some(&first) = slice.first() else {
+                                    return false;
+                                };
+                                let last = *slice.last().unwrap();
+                                if v < first || v > last {
+                                    return false;
+                                }
+                                if (last - first) as usize + 1 == slice.len() {
+                                    true
+                                } else {
+                                    slice.binary_search(&v).is_ok()
+                                }
+                            };
+                            prev_seen.retain(|&(r, c)| {
+                                ((in_sorted(&frozen_rows, r) || in_sorted(&body_rows, r))
+                                    && (in_sorted(&frozen_cols, c) || in_sorted(&body_cols, c)))
+                                    || extra_anchors.contains(&(r, c))
+                            });
+                            let prev_map = std::sync::Arc::make_mut(&mut prev_arc);
+                            prev_map.retain(|k, _| prev_seen.contains(k));
+                            (prev_arc, prev_seen)
+                        }
+                        Some((_, mut old_arc, mut old_seen)) => {
+                            let old_map = std::sync::Arc::make_mut(&mut old_arc);
+                            old_map.clear();
+                            old_seen.clear();
+                            const CF_CAP_TRIM: usize = 8_192;
+                            if old_map.capacity() > CF_CAP_TRIM {
+                                old_map.shrink_to(visible_cap.min(1024));
+                            }
+                            if old_seen.capacity() > CF_CAP_TRIM {
+                                old_seen.shrink_to(visible_cap.max(512));
+                            }
+                            (old_arc, old_seen)
+                        }
+                        None => (
+                            std::sync::Arc::new(std::collections::HashMap::with_capacity(
+                                visible_cap.min(1024),
+                            )),
+                            std::collections::HashSet::with_capacity(visible_cap),
+                        ),
                     };
-                    let resuming_partial = previous.as_ref().is_some_and(|(k, _, _)| k.6 == Some(u32::MAX));
-                    let mut overlays = std::collections::HashMap::new();
-                    let mut evaluated = std::collections::HashSet::new();
                     let mut row_rules: Option<sheetcore::cf::RowRules<'_>> = None;
                     let sheet = self.wb.sheet(si);
                     let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
@@ -1476,71 +1538,63 @@ impl SheetApp {
                     let cells = frozen_rows.iter().chain(&body_rows).flat_map(|&r| {
                         frozen_cols.iter().chain(&body_cols).map(move |&c| (r, c))
                     });
-                    // 可见的合并格要使用锚点的格式，即使锚点位于隐藏区或视口边缘之外。
-                    let extra_anchors = vis_merges.iter().map(|&(r, c, _, _)| (r, c)).filter(|(r, c)| {
-                        (body_rows.binary_search(r).is_err() && frozen_rows.binary_search(r).is_err())
-                            || (body_cols.binary_search(c).is_err() && frozen_cols.binary_search(c).is_err())
-                    });
-                    for (r, c) in cells.chain(extra_anchors) {
-                        if evaluated.contains(&(r, c)) { continue; }
-                        if let Some((_, values, _)) = previous.as_ref().filter(|(_, _, seen)| seen.contains(&(r, c))) {
-                            evaluated.insert((r, c));
-                            if let Some(ov) = values.get(&(r, c)) { overlays.insert((r, c), ov.clone()); }
-                            continue;
-                        }
-                        if cf_timed_out {
-                            continue;
-                        }
-                        if let Some(deadline) = cf_budget_deadline {
-                            if newly_evaluated > 0
-                                && (prev_ran_formula || newly_evaluated.is_multiple_of(8))
-                                && std::time::Instant::now() >= deadline
-                            {
-                                cf_timed_out = true;
+                    {
+                        let overlays = std::sync::Arc::make_mut(&mut overlays_arc);
+                        for (r, c) in cells.chain(extra_anchors.iter().copied()) {
+                            if evaluated.contains(&(r, c)) { continue; }
+                            if cf_timed_out {
                                 continue;
                             }
-                        }
-                        evaluated.insert((r, c));
-                        newly_evaluated += 1;
-                        prev_ran_formula = false;
-                        let rules = match &mut row_rules {
-                            Some(rules) if rules.row == r => rules,
-                            slot => slot.insert(self.caches.cf_inputs.index.row(&sheet.cf, r)),
-                        };
-                        let ov = rules.overlay_at_with_eval_gated(
-                            &self.caches.cf_stats,
-                            sheet,
-                            c,
-                            |f, r0, c0| {
-                                prev_ran_formula = true;
-                                formulas.shifted(f, r0, c0).ok().map(|node| {
-                                    let calc = calc.get_or_insert_with(|| {
-                                        sheetcore::formula::Calc::new(&self.wb)
-                                    });
-                                    match calc.eval_node_at(&node, si, (r, c)) {
-                                        sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
-                                        sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
-                                        sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
-                                        sheetcore::formula::FValue::Error(e) => sheetcore::Value::Error(e),
-                                        sheetcore::formula::FValue::Empty => sheetcore::Value::Empty,
-                                        sheetcore::formula::FValue::Array(a) => a.data.first().cloned().map(|v| match v {
+                            if let Some(deadline) = cf_budget_deadline {
+                                if newly_evaluated > 0
+                                    && (prev_ran_formula || newly_evaluated.is_multiple_of(8))
+                                    && std::time::Instant::now() >= deadline
+                                {
+                                    cf_timed_out = true;
+                                    continue;
+                                }
+                            }
+                            evaluated.insert((r, c));
+                            newly_evaluated += 1;
+                            prev_ran_formula = false;
+                            let rules = match &mut row_rules {
+                                Some(rules) if rules.row == r => rules,
+                                slot => slot.insert(self.caches.cf_inputs.index.row(&sheet.cf, r)),
+                            };
+                            let ov = rules.overlay_at_with_eval_gated(
+                                &self.caches.cf_stats,
+                                sheet,
+                                c,
+                                |f, r0, c0| {
+                                    prev_ran_formula = true;
+                                    formulas.shifted(f, r0, c0).ok().map(|node| {
+                                        let calc = calc.get_or_insert_with(|| {
+                                            sheetcore::formula::Calc::new(&self.wb)
+                                        });
+                                        match calc.eval_node_at(&node, si, (r, c)) {
                                             sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
                                             sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
                                             sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
                                             sheetcore::formula::FValue::Error(e) => sheetcore::Value::Error(e),
+                                            sheetcore::formula::FValue::Empty => sheetcore::Value::Empty,
+                                            sheetcore::formula::FValue::Array(a) => a.data.first().cloned().map(|v| match v {
+                                                sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
+                                                sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
+                                                sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
+                                                sheetcore::formula::FValue::Error(e) => sheetcore::Value::Error(e),
+                                                _ => sheetcore::Value::Empty,
+                                            }).unwrap_or(sheetcore::Value::Empty),
                                             _ => sheetcore::Value::Empty,
-                                        }).unwrap_or(sheetcore::Value::Empty),
-                                        _ => sheetcore::Value::Empty,
-                                    }
-                                })
-                            },
-                            allow_dup_fallback,
-                        );
-                        if !ov.is_empty() {
-                            overlays.insert((r, c), ov);
+                                        }
+                                    })
+                                },
+                                allow_dup_fallback,
+                            );
+                            if !ov.is_empty() {
+                                overlays.insert((r, c), ov);
+                            }
                         }
                     }
-                    let arc = std::sync::Arc::new(overlays);
                     // When budgeted scroll CF timed out mid-viewport, store a partial cache key
                     // (last body col sentinel = Some(u32::MAX)) so the next frame inherits all
                     // evaluated cells via `previous` and finishes the remaining strip smoothly.
@@ -1558,8 +1612,8 @@ impl SheetApp {
                     } else {
                         cf_key
                     };
-                    self.caches.cf_cache = Some((store_key, arc.clone(), evaluated));
-                    arc
+                    self.caches.cf_cache = Some((store_key, overlays_arc.clone(), evaluated));
+                    overlays_arc
                 }
             };
 

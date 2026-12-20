@@ -586,7 +586,11 @@ pub(crate) fn cf_overlay_eq(a: &cf::Overlay, b: &cf::Overlay) -> bool {
         && a.color == b.color
         && a.bold == b.bold
         && a.italic == b.italic
-        && a.font == b.font
+        && match (&a.font, &b.font) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y) || x == y,
+            _ => false,
+        }
         && match (a.bar, b.bar) {
             (None, None) => true,
             (Some((fa, ca)), Some((fb, cb))) => fa.to_bits() == fb.to_bits() && ca == cb,
@@ -7188,5 +7192,77 @@ mod tests {
         assert!(applied, "async worker stats must apply after sync->async transition");
         assert_ne!(stats.visual_rev(), rev_after_sync);
         assert_eq!(bar_at_a5(&wb, &stats), 0.25);
+    }
+
+    #[test]
+    fn cf_viewport_cache_reuses_containers_and_arc_font_across_scroll() {
+        let _env = crate::test_env::TestEnv::new("f36-cf-viewport-reuse");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            for r in 0..80u32 {
+                sh.set(r, 0, Cell { value: Value::Number((r + 1) as f64 * 10.0), formula: None });
+            }
+            sh.cf.dxfs.push(cf::Dxf {
+                fill: Some([255, 220, 220]),
+                font: Some("宋体".into()),
+                bold: true,
+                ..Default::default()
+            });
+            sh.cf.blocks.push(cf::CfBlock {
+                ranges: vec![(0, 0, 80, 0)],
+                rules: vec![cf::CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: cf::CfKind::CellIs {
+                        op: cf::CfOp::Greater,
+                        a: "5".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                }],
+                pivot: false,
+            });
+        }
+        let run_frame = |app: &mut SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 420.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+
+        run_frame(&mut app);
+        let (arc_ptr_0, font_ptr_r5_0, cap_seen_0) = {
+            let (_, map_arc, seen) = app.caches.cf_cache.as_ref().expect("cf_cache populated");
+            assert!(map_arc.contains_key(&(0, 0)));
+            let f_ptr = map_arc
+                .get(&(5, 0))
+                .and_then(|ov| ov.font.as_ref())
+                .map(|a| Arc::as_ptr(a) as *const u8 as usize)
+                .expect("row 5 CF overlay carries Arc<str> font");
+            (Arc::as_ptr(map_arc) as usize, f_ptr, seen.capacity())
+        };
+
+        // Scroll down by 2 rows: cf_key changes, but containers and still-visible overlays are reused in place.
+        app.doc.view.scroll.y += 45.0;
+        run_frame(&mut app);
+        let (arc_ptr_1, font_ptr_r5_1, cap_seen_1) = {
+            let (_, map_arc, seen) = app.caches.cf_cache.as_ref().expect("cf_cache populated");
+            assert!(!map_arc.contains_key(&(0, 0)), "scrolled-out row 0 must be pruned");
+            assert!(!seen.contains(&(0, 0)), "scrolled-out row 0 must be pruned from seen set");
+            let f_ptr = map_arc
+                .get(&(5, 0))
+                .and_then(|ov| ov.font.as_ref())
+                .map(|a| Arc::as_ptr(a) as *const u8 as usize)
+                .expect("still-visible row 5 must keep overlay");
+            (Arc::as_ptr(map_arc) as usize, f_ptr, seen.capacity())
+        };
+        assert_eq!(arc_ptr_1, arc_ptr_0, "scroll must reuse cf_cache Arc<HashMap> in place");
+        assert_eq!(font_ptr_r5_1, font_ptr_r5_0, "still-visible row must keep exact Arc<str> font without re-cloning");
+        assert!(cap_seen_1 >= cap_seen_0 && cap_seen_1 <= cap_seen_0 * 2 + 64, "seen HashSet capacity reused");
     }
 }
