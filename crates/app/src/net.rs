@@ -5534,6 +5534,20 @@ enum IntroFrame {
     Compact(Vec<u8>),
 }
 
+#[inline]
+fn try_send_intro_prepared(
+    tx: &std::sync::mpsc::SyncSender<IntroFrame>,
+    chunk: Arc<sheetcore::wire::PreparedPayload>,
+) -> net_snapshot_cache::TryEmitOutcome {
+    match tx.try_send(IntroFrame::Prepared(chunk)) {
+        Ok(()) => net_snapshot_cache::TryEmitOutcome::Sent,
+        Err(std::sync::mpsc::TrySendError::Full(_)) => net_snapshot_cache::TryEmitOutcome::Full,
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            net_snapshot_cache::TryEmitOutcome::Disconnected
+        }
+    }
+}
+
 enum WireFrame {
     Text(String),
     Binary(Vec<u8>),
@@ -13876,7 +13890,7 @@ fn host_initialized(
                                                 rev: wm_snapshot.axis_styles_rev,
                                                 profile: snapshot_profile,
                                             };
-                                            if !snapshot_cache.stream_or_build(
+                                            if !snapshot_cache.stream_or_build_with_try_leader(
                                                 axis_key,
                                                 |emit| {
                                                     let sheets =
@@ -13888,6 +13902,7 @@ fn host_initialized(
                                                         emit,
                                                     );
                                                 },
+                                                |chunk| try_send_intro_prepared(&tx, chunk),
                                                 |chunk| tx.send(IntroFrame::Prepared(chunk)).is_ok(),
                                             ) {
                                                 break;
@@ -14180,7 +14195,7 @@ fn host_initialized(
                                         rev: wm_snapshot.styles_rev,
                                         profile: snapshot_profile,
                                     };
-                                    if !snapshot_cache.stream_or_build(
+                                    if !snapshot_cache.stream_or_build_with_try_leader(
                                         styles_key,
                                         |emit| {
                                             net_snapshot_cache::build_snapshot_styles_chunks(
@@ -14190,6 +14205,7 @@ fn host_initialized(
                                                 emit,
                                             );
                                         },
+                                        |chunk| try_send_intro_prepared(&tx, chunk),
                                         |chunk| tx.send(IntroFrame::Prepared(chunk)).is_ok(),
                                     ) {
                                         break;
@@ -14200,7 +14216,7 @@ fn host_initialized(
                                         rev: wm_snapshot.merges_rev,
                                         profile: snapshot_profile,
                                     };
-                                    if !snapshot_cache.stream_or_build(
+                                    if !snapshot_cache.stream_or_build_with_try_leader(
                                         merges_key,
                                         |emit| {
                                             net_snapshot_cache::build_snapshot_merges_chunks(
@@ -14209,6 +14225,7 @@ fn host_initialized(
                                                 emit,
                                             );
                                         },
+                                        |chunk| try_send_intro_prepared(&tx, chunk),
                                         |chunk| tx.send(IntroFrame::Prepared(chunk)).is_ok(),
                                     ) {
                                         break;
@@ -14227,7 +14244,7 @@ fn host_initialized(
                                         rev: wm_snapshot.cells_rev,
                                         profile: snapshot_profile,
                                     };
-                                    if !snapshot_cache.stream_or_build(
+                                    if !snapshot_cache.stream_or_build_with_try_leader(
                                         cells_key,
                                         |emit| {
                                             net_snapshot_cache::build_snapshot_cells_chunks(
@@ -14238,6 +14255,7 @@ fn host_initialized(
                                                 emit,
                                             );
                                         },
+                                        |chunk| try_send_intro_prepared(&tx, chunk),
                                         |chunk| tx.send(IntroFrame::Prepared(chunk)).is_ok(),
                                     ) {
                                         break;

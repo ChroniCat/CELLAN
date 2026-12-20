@@ -338,6 +338,14 @@ enum LookupOutcome {
     Lead(Arc<InFlightChunks>),
 }
 
+/// Outcome of a non-blocking chunk delivery attempt during leader snapshot construction (F34).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TryEmitOutcome {
+    Sent,
+    Full,
+    Disconnected,
+}
+
 impl HostSnapshotCache {
     pub(crate) fn new() -> Self {
         Self {
@@ -358,6 +366,7 @@ impl HostSnapshotCache {
     /// Returns `false` if `on_chunk` aborted early (or if an in-flight leader panicked).
     /// If the leader's own `on_chunk` returns `false`, the leader still completes `build_fn`
     /// and notifies all waiting followers via RAII so followers never hang.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn stream_or_build<F, S>(
         &self,
         key: SnapshotCacheKey,
@@ -367,6 +376,56 @@ impl HostSnapshotCache {
     where
         F: FnOnce(&mut dyn FnMut(Arc<PreparedPayload>)),
         S: FnMut(Arc<PreparedPayload>) -> bool,
+    {
+        self.stream_or_build_inner(key, build_fn, |chunk, _nonblocking| {
+            if on_chunk(chunk) {
+                TryEmitOutcome::Sent
+            } else {
+                TryEmitOutcome::Disconnected
+            }
+        })
+    }
+
+    /// Variant of [`Self::stream_or_build`] for bounded intro channels (F34):
+    /// - During `build_fn`, the leader only calls non-blocking `try_on_leader_chunk` and
+    ///   tracks `leader_sent_idx`. Once the leader's channel fills (`TryEmitOutcome::Full`),
+    ///   `build_fn` keeps producing and waking followers at full speed without blocking on
+    ///   the leader's TCP write rate.
+    /// - After `build_fn` finishes and both cache/flight locks are released, the leader
+    ///   drains `chunks[leader_sent_idx..]` via blocking `on_chunk`.
+    /// - Cache hits and followers directly use `on_chunk`.
+    pub(crate) fn stream_or_build_with_try_leader<F, T, S>(
+        &self,
+        key: SnapshotCacheKey,
+        build_fn: F,
+        mut try_on_leader_chunk: T,
+        mut on_chunk: S,
+    ) -> bool
+    where
+        F: FnOnce(&mut dyn FnMut(Arc<PreparedPayload>)),
+        T: FnMut(Arc<PreparedPayload>) -> TryEmitOutcome,
+        S: FnMut(Arc<PreparedPayload>) -> bool,
+    {
+        self.stream_or_build_inner(key, build_fn, |chunk, nonblocking| {
+            if nonblocking {
+                try_on_leader_chunk(chunk)
+            } else if on_chunk(chunk) {
+                TryEmitOutcome::Sent
+            } else {
+                TryEmitOutcome::Disconnected
+            }
+        })
+    }
+
+    fn stream_or_build_inner<F, E>(
+        &self,
+        key: SnapshotCacheKey,
+        build_fn: F,
+        mut emit_chunk: E,
+    ) -> bool
+    where
+        F: FnOnce(&mut dyn FnMut(Arc<PreparedPayload>)),
+        E: FnMut(Arc<PreparedPayload>, bool) -> TryEmitOutcome,
     {
         let now = Instant::now();
         let outcome = {
@@ -392,7 +451,7 @@ impl HostSnapshotCache {
         match outcome {
             LookupOutcome::Hit(chunks) => {
                 for chunk in chunks.iter() {
-                    if !on_chunk(Arc::clone(chunk)) {
+                    if emit_chunk(Arc::clone(chunk), false) != TryEmitOutcome::Sent {
                         return false;
                     }
                 }
@@ -414,7 +473,7 @@ impl HostSnapshotCache {
                         (batch, st.finished, st.aborted)
                     };
                     for chunk in batch {
-                        if !on_chunk(chunk) {
+                        if emit_chunk(chunk, false) != TryEmitOutcome::Sent {
                             return false;
                         }
                     }
@@ -434,6 +493,8 @@ impl HostSnapshotCache {
                     completed: false,
                 };
                 let mut leader_alive = true;
+                let mut leader_backpressured = false;
+                let mut leader_sent_idx = 0usize;
                 {
                     let mut emit = |chunk: Arc<PreparedPayload>| {
                         let chunk_bytes = chunk.payload_len();
@@ -443,13 +504,23 @@ impl HostSnapshotCache {
                             st.bytes = st.bytes.saturating_add(chunk_bytes);
                             flight.cvar.notify_all();
                         }
-                        if leader_alive && !on_chunk(chunk) {
-                            leader_alive = false;
+                        if leader_alive && !leader_backpressured {
+                            match emit_chunk(chunk, true) {
+                                TryEmitOutcome::Sent => {
+                                    leader_sent_idx += 1;
+                                }
+                                TryEmitOutcome::Full => {
+                                    leader_backpressured = true;
+                                }
+                                TryEmitOutcome::Disconnected => {
+                                    leader_alive = false;
+                                }
+                            }
                         }
                     };
                     build_fn(&mut emit);
                 }
-                {
+                let leader_tail: Option<Vec<Arc<PreparedPayload>>> = {
                     let mut cache_state = lock_unpoison(&self.inner);
                     let still_current = cache_state
                         .in_flight
@@ -458,19 +529,30 @@ impl HostSnapshotCache {
                     if still_current {
                         cache_state.in_flight.remove(&key);
                     }
-                    let cacheable = {
+                    let (cacheable, tail) = {
                         let mut st = lock_unpoison(&flight.state);
                         st.finished = true;
                         flight.cvar.notify_all();
                         leader_guard.completed = true;
-                        if still_current && st.bytes <= cache_state.max_bytes {
+                        let cacheable = if still_current && st.bytes <= cache_state.max_bytes {
                             Some((Arc::from(st.chunks.as_slice()), st.bytes))
                         } else {
                             None
-                        }
+                        };
+                        let tail = (leader_alive && leader_sent_idx < st.chunks.len())
+                            .then(|| st.chunks[leader_sent_idx..].to_vec());
+                        (cacheable, tail)
                     };
                     if let Some((chunks, bytes)) = cacheable {
                         cache_state.insert_completed_locked(key, chunks, bytes, Instant::now());
+                    }
+                    tail
+                };
+                if let Some(tail) = leader_tail {
+                    for chunk in tail {
+                        if emit_chunk(chunk, false) != TryEmitOutcome::Sent {
+                            return false;
+                        }
                     }
                 }
                 leader_alive
@@ -1914,5 +1996,93 @@ mod tests {
             }
             assert_eq!(decoded.as_slice(), small_merges);
         }
+    }
+
+    #[test]
+    fn f34_slow_leader_never_stalls_concurrent_follower_and_drains_remaining_in_order() {
+        let cache = HostSnapshotCache::new();
+        let key = SnapshotCacheKey {
+            kind: SnapshotKind::Cells,
+            seed_gen: 77,
+            rev: 1,
+            profile: SnapshotProfile::CompactV8Lz4,
+        };
+        let total_chunks = 12usize;
+        // Bounded channel of size 2 simulates a slow leader whose intro channel fills immediately.
+        let (leader_tx, leader_rx) = std::sync::mpsc::sync_channel::<Arc<PreparedPayload>>(2);
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (follower_joined_tx, follower_joined_rx) = std::sync::mpsc::channel::<()>();
+        let build_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let c_leader = cache.clone();
+        let bc = Arc::clone(&build_calls);
+        let leader_handle = std::thread::spawn(move || {
+            c_leader.stream_or_build_with_try_leader(
+                key,
+                |emit| {
+                    bc.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    let _ = started_tx.send(());
+                    let _ = follower_joined_rx.recv();
+                    for i in 0..total_chunks {
+                        let line = format!("{{\"t\":\"Watermark\",\"seq\":{i}}}");
+                        emit(sheetcore::wire::prepare_payload(&line, false));
+                    }
+                },
+                |chunk| match leader_tx.try_send(chunk) {
+                    Ok(()) => TryEmitOutcome::Sent,
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => TryEmitOutcome::Full,
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                        TryEmitOutcome::Disconnected
+                    }
+                },
+                |chunk| leader_tx.send(chunk).is_ok(),
+            )
+        });
+
+        started_rx.recv().unwrap();
+        let c_follower = cache.clone();
+        let (follower_done_tx, follower_done_rx) = std::sync::mpsc::channel::<Vec<u64>>();
+        let follower_handle = std::thread::spawn(move || {
+            let mut seqs = Vec::new();
+            let ok = c_follower.stream_or_build_with_try_leader(
+                key,
+                |_| panic!("follower must never run build_fn"),
+                |_| unreachable!("follower uses on_chunk"),
+                |chunk| {
+                    if let Msg::Watermark { seq, .. } = decode_prepared_msg(&chunk) {
+                        seqs.push(seq);
+                    }
+                    true
+                },
+            );
+            assert!(ok);
+            let _ = follower_done_tx.send(seqs);
+        });
+        // Give follower a moment to register on `in_flight`, then let build_fn proceed.
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = follower_joined_tx.send(());
+
+        // CRITICAL F34 ASSERTION: follower MUST finish receiving ALL 12 chunks BEFORE we ever
+        // read a single item from `leader_rx` (whose capacity is only 2)!
+        let follower_seqs = follower_done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("follower must NOT stall on a backpressured leader");
+        assert_eq!(follower_seqs, (0..total_chunks as u64).collect::<Vec<_>>());
+        follower_handle.join().unwrap();
+
+        // Now drain `leader_rx` and verify the leader receives all 12 chunks in exact FIFO order
+        // (chunks 0..2 streamed eagerly via try_send, chunks 2..12 drained after build_fn).
+        let mut leader_seqs = Vec::new();
+        while let Ok(chunk) = leader_rx.recv() {
+            if let Msg::Watermark { seq, .. } = decode_prepared_msg(&chunk) {
+                leader_seqs.push(seq);
+            }
+            if leader_seqs.len() == total_chunks {
+                break;
+            }
+        }
+        assert!(leader_handle.join().unwrap());
+        assert_eq!(leader_seqs, (0..total_chunks as u64).collect::<Vec<_>>());
+        assert_eq!(build_calls.load(std::sync::atomic::Ordering::Acquire), 1);
     }
 }
