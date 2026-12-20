@@ -393,6 +393,100 @@ pub(crate) struct FramePipelineCtx<'a> {
     pub(crate) probes: &'a mut ProbeState,
 }
 
+/// 名称框下拉列表条目目标：直接按作用域/公式或工作簿表格跳转，绝不跌落到新建定义名称。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NameBoxPick {
+    DefinedName {
+        name: String,
+        scope: Option<usize>,
+        body: String,
+    },
+    Table {
+        sheet: usize,
+        name: String,
+        range: (u32, u32, u32, u32),
+    },
+}
+
+impl NameBoxPick {
+    pub(crate) fn display_name(&self) -> &str {
+        match self {
+            Self::DefinedName { name, .. } => name.as_str(),
+            Self::Table { name, .. } => name.as_str(),
+        }
+    }
+}
+
+/// 收集当前工作表在名称框下拉中可见的条目：
+/// - 工作簿全局名称 + 当前表局部名称（同名的本表局部名称优先遮蔽全局名称，跳过其他表私有局部名称与规划求解隐藏名称）；
+/// - 工作簿中全部结构化表格（`sh.tables`）。
+pub(crate) fn visible_name_box_entries(
+    wb: &sheetcore::Workbook,
+    sheet_idx: usize,
+) -> Vec<(String, NameBoxPick)> {
+    let mut entries: Vec<(String, NameBoxPick)> = Vec::new();
+    let local_names: Vec<&str> = wb
+        .names
+        .iter()
+        .filter(|(n, scope, _)| {
+            *scope == Some(sheet_idx) && !sheetcore::Workbook::is_solver_hidden_name(n, *scope)
+        })
+        .map(|(n, _, _)| n.as_str())
+        .collect();
+    for (n, scope, body) in &wb.names {
+        if sheetcore::Workbook::is_solver_hidden_name(n, *scope) {
+            continue;
+        }
+        match *scope {
+            Some(si) if si == sheet_idx => {
+                entries.push((
+                    format!("{n}   ={body}"),
+                    NameBoxPick::DefinedName {
+                        name: n.clone(),
+                        scope: *scope,
+                        body: body.clone(),
+                    },
+                ));
+            }
+            None => {
+                if local_names.iter().any(|ln| ln.eq_ignore_ascii_case(n)) {
+                    continue;
+                }
+                entries.push((
+                    format!("{n}   ={body}"),
+                    NameBoxPick::DefinedName {
+                        name: n.clone(),
+                        scope: None,
+                        body: body.clone(),
+                    },
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    for (si, sh) in wb.sheets.iter().enumerate() {
+        for tb in &sh.tables {
+            let (r1, c1, r2, c2) = tb.range;
+            let label = format!(
+                "{}   ({}!{}:{})",
+                tb.name,
+                sh.name,
+                cell_name(r1, c1),
+                cell_name(r2, c2),
+            );
+            entries.push((
+                label,
+                NameBoxPick::Table {
+                    sheet: si,
+                    name: tb.name.clone(),
+                    range: tb.range,
+                },
+            ));
+        }
+    }
+    entries
+}
+
 /// 帧流水线窄接口宿主门面（薄适配层位于 `main.rs`，本模块零 `SheetApp` 引用）。
 pub(crate) trait FramePipelineHost {
     fn commit_probe_cell(&mut self, r: u32, c: u32, cell: Cell) -> bool;
@@ -458,6 +552,7 @@ pub(crate) trait FramePipelineHost {
     fn matching_defined_name_for_sel(&self) -> Option<String>;
     fn sel_rect(&self) -> (u32, u32, u32, u32);
     fn goto_name(&mut self);
+    fn goto_name_box_pick(&mut self, pick: NameBoxPick);
     fn is_on_edit_origin(&self) -> bool;
     fn lock_holder(&self, row: u32, col: u32) -> Option<String>;
     fn format_cell_edit_text(&self, r: u32, c: u32) -> String;
@@ -4125,16 +4220,16 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 }
                 if host.ctx().editor.name_dropdown {
                     let mut close = false;
-                    let mut pick: Option<String> = None;
+                    let mut pick: Option<NameBoxPick> = None;
                     let pop_pos = egui::pos2(nb.left(), nb.bottom() + 2.0);
+                    let entries = visible_name_box_entries(&host.ctx().wb, host.ctx().sheet_idx);
                     let area = egui::Area::new(egui::Id::new("name_list"))
                         .fixed_pos(pop_pos)
                         .order(egui::Order::Foreground)
                         .show(ctx, |ui| {
                             ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                                 ui.set_min_width(190.0);
-                                let names = &host.ctx().wb.names;
-                                if names.is_empty() {
+                                if entries.is_empty() {
                                     ui.label(
                                         egui::RichText::new(crate::i18n::pick("尚未定义名称", "No defined names"))
                                             .size(11.0)
@@ -4146,13 +4241,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                         .id_salt("name_box_dropdown_scroll")
                                         .max_height(260.0)
                                         .auto_shrink([false, true])
-                                        .show_rows(ui, 24.0, names.len(), |ui, row_range| {
+                                        .show_rows(ui, 24.0, entries.len(), |ui, row_range| {
                                             for idx in row_range {
-                                                let (n, _, body) = &names[idx];
-                                                if ui_kit::popup_item(ui, &format!("{n}   ={body}"), true, 178.0)
-                                                    .clicked()
-                                                {
-                                                    pick = Some(n.clone());
+                                                let (label, target) = &entries[idx];
+                                                if ui_kit::popup_item(ui, label, true, 178.0).clicked() {
+                                                    pick = Some(target.clone());
                                                 }
                                             }
                                         });
@@ -4165,13 +4258,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             .input(|i| i.pointer.interact_pos())
                             .map(|p| area.response.rect.contains(p))
                             .unwrap_or(false);
-                    if let Some(n) = pick {
+                    if let Some(target) = pick {
                         {
                             let st = host.ctx_mut();
-                            st.editor.name_buf = n;
+                            st.editor.name_buf = target.display_name().to_string();
                             st.editor.name_dropdown = false;
                         }
-                        host.goto_name();
+                        host.goto_name_box_pick(target);
                         close = true;
                     }
                     if outside || ctx.input(|i| i.key_pressed(Key::Escape)) {

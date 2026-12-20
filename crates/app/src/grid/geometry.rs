@@ -688,6 +688,7 @@ pub(crate) const CELL_MOVE_COMMIT_DIST_PX: f32 = 10.0;
 pub(super) struct SelectionHitZones {
     pub(super) valid: bool,
     pub(super) clip: Rect,
+    pub(super) sel_rect: Rect,
     pub(super) fill_handle_visual: Option<Rect>,
     pub(super) fill_handle_hit: Option<Rect>,
     border_outer: Rect,
@@ -711,6 +712,7 @@ impl SelectionHitZones {
             return Self {
                 valid: false,
                 clip,
+                sel_rect,
                 fill_handle_visual: None,
                 fill_handle_hit: None,
                 border_outer: Rect::NOTHING,
@@ -753,6 +755,7 @@ impl SelectionHitZones {
         Self {
             valid: true,
             clip,
+            sel_rect,
             fill_handle_visual,
             fill_handle_hit,
             border_outer,

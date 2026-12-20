@@ -674,22 +674,65 @@ pub(crate) fn cancel_format_dialog(format_dlg: &mut FormatDialogState) {
     format_dlg.fmt_dlg = false;
 }
 
+/// 格式对话框（Ctrl+1）一次确认所提交的差异补丁，供 F4 重复使用。
+#[derive(Clone)]
+pub(crate) struct FormatDialogRepeat {
+    pub(crate) st: FmtState,
+    pub(crate) orig: FmtState,
+    pub(crate) touched: FmtTouched,
+    pub(crate) edited: [bool; 8],
+    pub(crate) lines: [sheetcore::style::Border; 8],
+    pub(crate) pen: sheetcore::style::Border,
+}
+
+impl std::fmt::Debug for FormatDialogRepeat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FormatDialogRepeat")
+            .field("format", &self.st.format)
+            .field("font", &self.st.font)
+            .field("size", &self.st.size)
+            .field("bold", &self.st.bold)
+            .field("italic", &self.st.italic)
+            .finish_non_exhaustive()
+    }
+}
+
 /// 提交格式对话框：只覆盖用户改过的字段；未改直接确定不产生事务。
 pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
-    let (st, orig, touched, edited, mut lines, pen) = {
+    let patch = {
         let ctx = host.ctx_mut();
-        (
-            ctx.format_dlg.fmt_state.clone(),
-            ctx.format_dlg.fmt_orig.clone(),
-            ctx.format_dlg.fmt_touched.clone(),
-            ctx.format_dlg.fmt_line_edits,
-            ctx.format_dlg.fmt_lines,
-            sheetcore::style::Border {
+        FormatDialogRepeat {
+            st: ctx.format_dlg.fmt_state.clone(),
+            orig: ctx.format_dlg.fmt_orig.clone(),
+            touched: ctx.format_dlg.fmt_touched.clone(),
+            edited: ctx.format_dlg.fmt_line_edits,
+            lines: ctx.format_dlg.fmt_lines,
+            pen: sheetcore::style::Border {
                 style: ctx.format_dlg.fmt_border_style,
                 color: ctx.format_dlg.fmt_border_color,
             },
-        )
+        }
     };
+    if !apply_format_dialog_patch(host, &patch) {
+        return;
+    }
+    host.ctx_mut().format_dlg.rich_edit_mode = false;
+    host.ctx_mut().format_dlg.fmt_dlg = false;
+    commit_fmt_merge(host);
+}
+
+/// 将格式对话框的增量补丁应用到当前选区（供 `apply_format_dialog` 与 F4 重复共用）。
+/// 返回 `false` 表示权限/锁门禁拒绝应用，对话框应保持打开。
+pub(crate) fn apply_format_dialog_patch(
+    host: &mut impl CellStyleHost,
+    patch: &FormatDialogRepeat,
+) -> bool {
+    let st = &patch.st;
+    let orig = &patch.orig;
+    let touched = &patch.touched;
+    let edited = patch.edited;
+    let mut lines = patch.lines;
+    let pen = patch.pen;
     let border_changed = st.border != orig.border || touched.border.iter().any(|x| *x);
     let want_font = st.font != orig.font || touched.font;
     let want_bold = st.bold != orig.bold || touched.bold;
@@ -770,6 +813,24 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
         }
         let font = st.font.clone();
         let format = st.format.clone();
+        let bold = st.bold;
+        let italic = st.italic;
+        let underline = st.underline;
+        let accounting_underline = st.accounting_underline;
+        let double_underline = st.double_underline;
+        let vertical_text = st.vertical_text;
+        let strikethrough = st.strikethrough;
+        let vert_align = st.vert_align;
+        let rotation = st.rotation;
+        let size = st.size;
+        let color = st.color;
+        let halign = st.halign;
+        let valign = st.valign;
+        let wrap = st.wrap;
+        let shrink_to_fit = st.shrink_to_fit;
+        let indent = st.indent;
+        let locked = st.locked;
+        let hidden = st.hidden;
         let any_border_edge =
             side_changed.iter().any(|&x| x) || inside_v_changed || inside_h_changed;
         let apply_non_edge = move |s: &mut sheetcore::style::CellStyle| {
@@ -804,35 +865,35 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
                 }
             }
             if want_font { s.font = font.clone(); }
-            if want_bold { s.bold = st.bold; }
-            if want_italic { s.italic = st.italic; }
-            if want_underline { s.underline = st.underline; }
-            if want_accounting_u { s.accounting_underline = st.accounting_underline; }
-            if want_double_u { s.double_underline = st.double_underline; }
-            if want_vertical { s.vertical_text = st.vertical_text; }
-            if want_strike { s.strikethrough = st.strikethrough; }
-            if want_vert_align { s.vert_align = st.vert_align; }
-            if want_rotation { s.rotation = st.rotation; }
-            if want_size { s.size = st.size; }
-            if want_color { s.color = st.color; }
-            if want_halign { s.halign = st.halign; }
-            if want_valign { s.valign = st.valign; }
+            if want_bold { s.bold = bold; }
+            if want_italic { s.italic = italic; }
+            if want_underline { s.underline = underline; }
+            if want_accounting_u { s.accounting_underline = accounting_underline; }
+            if want_double_u { s.double_underline = double_underline; }
+            if want_vertical { s.vertical_text = vertical_text; }
+            if want_strike { s.strikethrough = strikethrough; }
+            if want_vert_align { s.vert_align = vert_align; }
+            if want_rotation { s.rotation = rotation; }
+            if want_size { s.size = size; }
+            if want_color { s.color = color; }
+            if want_halign { s.halign = halign; }
+            if want_valign { s.valign = valign; }
             if want_wrap {
-                s.wrap = st.wrap;
-                if st.wrap && !want_shrink {
+                s.wrap = wrap;
+                if wrap && !want_shrink {
                     s.shrink_to_fit = false;
                 }
             }
             if want_shrink {
-                s.shrink_to_fit = st.shrink_to_fit;
-                if st.shrink_to_fit && !want_wrap {
+                s.shrink_to_fit = shrink_to_fit;
+                if shrink_to_fit && !want_wrap {
                     s.wrap = false;
                 }
             }
-            if want_indent { s.indent = st.indent; }
+            if want_indent { s.indent = indent; }
             if want_format { s.format = format.clone(); }
-            if want_locked { s.locked = st.locked; }
-            if want_hidden { s.hidden = st.hidden; }
+            if want_locked { s.locked = locked; }
+            if want_hidden { s.hidden = hidden; }
             fill_edit.apply_to(s);
         };
         let before_id = host.ctx_mut().undo.top_undo_id();
@@ -855,21 +916,20 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
             })
         };
         if !applied {
-            return;
+            return false;
         }
         let after_id = host.ctx_mut().undo.top_undo_id();
         if after_id != before_id && (want_wrap || want_size || want_bold || want_indent || want_font) {
-            let allow_grow = (want_wrap && st.wrap) || want_size || want_bold || want_indent || want_font;
-            let allow_shrink = (want_wrap && !st.wrap) || want_size || want_bold || want_indent || want_font;
+            let allow_grow = (want_wrap && wrap) || want_size || want_bold || want_indent || want_font;
+            let allow_shrink = (want_wrap && !wrap) || want_size || want_bold || want_indent || want_font;
             host.sync_wrap_rows_after_style_edit(after_id, allow_grow, allow_shrink);
         }
+        host.set_repeat_action(RepeatAction::FormatDialog(Box::new(patch.clone())));
         *host.ctx_mut().status = "已应用格式".into();
     } else {
         *host.ctx_mut().status = "格式未修改".into();
     }
-    host.ctx_mut().format_dlg.rich_edit_mode = false;
-    host.ctx_mut().format_dlg.fmt_dlg = false;
-    commit_fmt_merge(host);
+    true
 }
 
 // ============================================================================
@@ -2058,7 +2118,10 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
             ctx.selected_sheets
                 .iter()
                 .copied()
-                .filter(|&osi| osi != si && osi < ctx.wb.sheets.len())
+                .filter(|&osi| {
+                    osi != si
+                        && ctx.wb.sheets.get(osi).is_some_and(|sh| !sh.is_hidden())
+                })
                 .collect()
         } else {
             Vec::new()

@@ -394,10 +394,11 @@ fn cat1_backspace_edits_immediately_and_autosum_probes_left() {
         modifiers: egui::Modifiers::NONE,
     };
     wps_frame(&mut app, &ctx, vec![bksp], egui::Modifiers::NONE);
-    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty, "Backspace 应清除原值");
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("旧文本".into()), "Backspace 仅进入空编辑草稿，提交前不得预清除原值");
     assert!(app.editing.is_some(), "Backspace 后应立刻进入编辑态");
     assert_eq!(app.editing.as_ref().unwrap().buf, "");
-    app.editing = None;
+    app.commit_edit(None);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty, "提交空白编辑后原值应被清空");
 
     // AutoSum left-probe: B1=10, C1=20, D1 empty (nothing above) -> =SUM(B1:C1) in edit preview
     app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(10.0), formula: None });

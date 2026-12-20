@@ -1726,10 +1726,19 @@ impl SheetApp {
             self.ribbon_action(&a, ctx);
         }
         if let Some(f) = set_font {
+            let gen_before = self.doc_gen;
+            let repeat_font = f.clone();
             self.apply_style(move |s| s.font = f.clone());
+            if self.doc_gen != gen_before {
+                self.set_repeat_action(crate::RepeatAction::FontName(repeat_font));
+            }
         }
         if let Some(sz) = set_size {
+            let gen_before = self.doc_gen;
             self.apply_style(move |s| s.size = sz);
+            if self.doc_gen != gen_before {
+                self.set_repeat_action(crate::RepeatAction::FontSize(sz));
+            }
         }
         if apply_fill_direct {
             self.apply_fill_color(Some(self.clipboard.last_fill_color));
