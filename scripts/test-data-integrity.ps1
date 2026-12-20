@@ -1625,6 +1625,8 @@ try {
         "aesthetics_settings_tests::status_bar_quick_appearance_popover_live_switches_all_controls",
         "aesthetics_settings_tests::wave2_home_templates_compact_find_bar_and_resize_hud_integration",
         "aesthetics_settings_tests::spotlight_multi_row_multi_sel_custom_color_and_popover_e2e",
+        "aesthetics_settings_tests::status_bar_zoom_popover_presets_custom_input_fit_selection_and_guards_e2e",
+        "frame_pipeline::tests::parse_zoom_percent_accepts_presets_suffixes_fullwidth_and_rejects_invalid_or_out_of_range",
         "spotlight::tests::spotlight_multi_row_selection_highlights_every_selected_row_without_double_alpha",
         "spotlight::tests::spotlight_modes_rows_cols_and_2d_block_selection",
         "spotlight::tests::spotlight_multi_area_and_5000_fragmented_extra_sel_disjoint_and_viewport_culled",
