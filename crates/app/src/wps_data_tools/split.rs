@@ -127,6 +127,8 @@ struct Source {
 struct PlanKey {
     sheet: u64,
     revision: u64,
+    hidden_rows_rev: u64,
+    hidden_rows_user_rev: u64,
     request: SplitRequest,
 }
 
@@ -145,7 +147,7 @@ struct Preview {
 pub(super) struct SplitPanel {
     pub source: u64,
     active: (u32, u32),
-    info: Option<((u64, u64, Option<Option<u32>>), Option<Source>)>,
+    info: Option<((u64, u64, u64, u64, Option<Option<u32>>), Option<Source>)>,
     /// `None` 自动识别；`Some(None)` 没有表头
     pub header: Option<Option<u32>>,
     pub by_rows: bool,
@@ -218,7 +220,13 @@ impl SplitPanel {
             self.info = None;
             return;
         };
-        let stamp = (sh.identity, sh.cell_revision(), self.header);
+        let stamp = (
+            sh.identity,
+            sh.cell_revision(),
+            sh.hidden_rows.revision(),
+            sh.hidden_rows_user.revision(),
+            self.header,
+        );
         if self.info.as_ref().is_some_and(|(old, _)| *old == stamp) {
             return;
         }
@@ -264,6 +272,8 @@ impl SplitPanel {
         Some(PlanKey {
             sheet: sh.identity,
             revision: sh.cell_revision(),
+            hidden_rows_rev: sh.hidden_rows.revision(),
+            hidden_rows_user_rev: sh.hidden_rows_user.revision(),
             request: SplitRequest {
                 layout: source.layout,
                 by: if self.by_rows {

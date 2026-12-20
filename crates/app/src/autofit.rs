@@ -1101,7 +1101,8 @@ impl SheetApp {
         }
         if merged.len() == 1 && merged[0].0 == merged[0].1 {
             let r = merged[0].0;
-            if !self.wb.sheet(self.sheet_idx).hidden_rows.contains(&r) {
+            let sh = self.wb.sheet(self.sheet_idx);
+            if !sh.hidden_rows.contains(&r) && !sh.hidden_rows_user.contains(&r) {
                 self.autofit_row(ctx, r);
             }
             return;
@@ -1112,8 +1113,10 @@ impl SheetApp {
         }
         {
             let sh = self.wb.sheet(self.sheet_idx);
-            if !sh.hidden_rows.is_empty() {
-                updates.retain(|&(row, _)| !sh.hidden_rows.contains(&row));
+            if !sh.hidden_rows.is_empty() || !sh.hidden_rows_user.is_empty() {
+                updates.retain(|&(row, _)| {
+                    !sh.hidden_rows.contains(&row) && !sh.hidden_rows_user.contains(&row)
+                });
             }
         }
         if updates.is_empty() {
@@ -1171,10 +1174,22 @@ impl SheetApp {
             return;
         }
         if merged.len() == 1 && merged[0].0 == merged[0].1 {
-            self.autofit_col(ctx, merged[0].0);
+            let col = merged[0].0;
+            if !self.wb.sheet(self.sheet_idx).hidden_cols.contains(&col) {
+                self.autofit_col(ctx, col);
+            }
             return;
         }
-        let updates = self.compute_autofit_col_ranges(ctx, &merged);
+        let mut updates = self.compute_autofit_col_ranges(ctx, &merged);
+        {
+            let sh = self.wb.sheet(self.sheet_idx);
+            if !sh.hidden_cols.is_empty() {
+                updates.retain(|&(col, _)| !sh.hidden_cols.contains(&col));
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
         let first_c = merged.first().map_or(0, |r| r.0);
         let last_c = merged.last().map_or(0, |r| r.1);
         let msg = if merged.len() == 1 {
@@ -1184,7 +1199,7 @@ impl SheetApp {
                 cell_name(0, last_c).trim_end_matches('1')
             )
         } else {
-            format!("已自适应 {} 列宽", total_cols)
+            format!("已自适应 {} 列宽", updates.len())
         };
         let changed_cols: Vec<u32> = {
             let sh = self.wb.sheet(self.sheet_idx);
@@ -1282,6 +1297,7 @@ impl SheetApp {
                 .collect();
         let shared_style_bounds = &shared_style_bounds;
         let multi_col_merges = &multi_col_merges;
+        let has_hidden_rows = !sh.hidden_rows.is_empty() || !sh.hidden_rows_user.is_empty();
 
         let scan_ranges = |band_r1: u32,
                            band_r2: u32,
@@ -1300,6 +1316,11 @@ impl SheetApp {
                         continue;
                     }
                     let (r, col) = (key.row, key.col);
+                    if has_hidden_rows
+                        && (sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r))
+                    {
+                        continue;
+                    }
                     // Excel 的 AutoFit 跳过跨多列合并格；仅跨行的单列纵向合并（mc1 == mc2）仍由本列承担宽度。
                     if !multi_col_merges.is_empty() && r >= mc_min_r && r <= mc_max_r {
                         let is_multi_col = if multi_col_merges.len() <= 8 {

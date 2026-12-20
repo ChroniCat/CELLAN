@@ -478,6 +478,76 @@ impl Choices {
         Some(list)
     }
 
+    fn prepare_styled(
+        column: FilterColumn,
+        styles: &sheetcore::style::StyleTable,
+        sys: sheetcore::model::DateSystem,
+        allows: Option<&HashSet<String>>,
+        changes: &HashMap<String, bool>,
+        bulk_draft: Option<BulkDraft>,
+        cancel: &AtomicBool,
+    ) -> Option<Self> {
+        let (values, numeric) = column.choices_with_counts_styled_while(styles, sys, || {
+            !cancel.load(Ordering::Relaxed)
+        })?;
+        let mut list = Self {
+            numeric,
+            items: Vec::with_capacity(values.len()),
+            labels: Vec::with_capacity(values.len()),
+            counts: Vec::with_capacity(values.len()),
+            folded_spans: Vec::with_capacity(values.len()),
+            label_folded_spans: Vec::with_capacity(values.len()),
+            all_shown: true,
+            bulk_draft,
+            ..Self::default()
+        };
+        let allows_matcher = allows.map(sheetcore::sort_filter::AllowsMatcher::new);
+        for (i, (raw, lbl, cnt)) in values.into_iter().enumerate() {
+            if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let initial = || allows_matcher.as_ref().is_none_or(|m| m.matches_str(&raw));
+            let checked = draft_choice(changes, &raw).unwrap_or_else(|| {
+                bulk_draft.map_or_else(initial, |draft| draft.checked(cnt, initial))
+            });
+            list.checked += usize::from(checked);
+            let cnt64 = u64::from(cnt);
+            list.total_rows += cnt64;
+            if checked {
+                list.checked_rows_total += cnt64;
+            }
+            if raw.is_ascii() {
+                list.folded_spans.push((u32::MAX, 0));
+            } else {
+                let start = list.folded_arena.len() as u32;
+                for ch in raw.chars().flat_map(|c| c.to_lowercase()) {
+                    list.folded_arena.push(ch);
+                }
+                let len = list.folded_arena.len() as u32 - start;
+                list.folded_spans.push((start, len));
+            }
+            if lbl.is_empty() || lbl == raw {
+                list.label_folded_spans.push((u32::MAX, 0));
+            } else if lbl.is_ascii() {
+                list.label_folded_spans.push((u32::MAX - 1, 0));
+            } else {
+                let start = list.folded_arena.len() as u32;
+                for ch in lbl.chars().flat_map(|c| c.to_lowercase()) {
+                    list.folded_arena.push(ch);
+                }
+                let len = list.folded_arena.len() as u32 - start;
+                list.label_folded_spans.push((start, len));
+            }
+            list.labels.push(lbl);
+            list.counts.push(cnt);
+            list.items.push((raw, checked));
+        }
+        list.shown_rows = list.total_rows;
+        list.checked_total = list.checked;
+        list.checked_rows_in_shown = list.checked_rows_total;
+        Some(list)
+    }
+
     fn search(&mut self, text: &str) {
         if self.query == text {
             return;
@@ -1672,6 +1742,29 @@ impl FilterPopup {
             .map(|table| table.name.as_str())
     }
 
+    fn overlapping_active_siblings(sheet: &Sheet, range: (u32, u32, u32, u32)) -> Vec<Filter> {
+        sheet
+            .filters()
+            .filter(|sib| {
+                sib.range != range
+                    && sib.has_any_active()
+                    && sib.range.2 > range.0
+                    && sib.range.0 < range.2
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn has_other_active_filter(sheet: &Sheet, filter: &Filter, col: u32) -> bool {
+        filter.has_active_except_col(col)
+            || sheet.filters().any(|sib| {
+                sib.range != filter.range
+                    && sib.has_any_active()
+                    && sib.range.2 > filter.range.0
+                    && sib.range.0 < filter.range.2
+            })
+    }
+
     pub(super) fn open(sheet: &Sheet, doc_gen: u64, col: u32, anchor: egui::Pos2) -> Option<Self> {
         Self::open_with_ctx(sheet, doc_gen, col, anchor, None)
     }
@@ -1773,7 +1866,7 @@ impl FilterPopup {
             date_mode: false,
             color_open: false,
             use_cascading: range.2.saturating_sub(range.0) <= 100_000
-                || filter.has_active_except_col(col),
+                || Self::has_other_active_filter(sheet, filter, col),
         };
         popup.prepare_styled_choices_in(sheet, filter, styles, sys, wb);
         Some(popup)
@@ -1889,7 +1982,30 @@ impl FilterPopup {
 
             if range.2.saturating_sub(range.0) > 2048 && wake.is_some() {
                 use sheetcore::sort_filter::CfColorSnapshotMode;
-                let cf_mode = sheetcore::sort_filter::cf_color_filter_snapshot_mode(sheet, filter, col);
+                let sibling_filters = Self::overlapping_active_siblings(sheet, range);
+                let merge_cf_mode = |a: CfColorSnapshotMode, b: CfColorSnapshotMode| match (a, b) {
+                    (CfColorSnapshotMode::WorkbookCf, _) | (_, CfColorSnapshotMode::WorkbookCf) => {
+                        CfColorSnapshotMode::WorkbookCf
+                    }
+                    (CfColorSnapshotMode::SheetCf, _) | (_, CfColorSnapshotMode::SheetCf) => {
+                        CfColorSnapshotMode::SheetCf
+                    }
+                    _ => CfColorSnapshotMode::None,
+                };
+                let mut cf_mode =
+                    sheetcore::sort_filter::cf_color_filter_snapshot_mode(sheet, filter, col);
+                for sib in &sibling_filters {
+                    if !sib.color_filters.is_empty() || !sib.multi_color_filters.is_empty() {
+                        cf_mode = merge_cf_mode(
+                            cf_mode,
+                            sheetcore::sort_filter::cf_color_filter_snapshot_mode(
+                                sheet,
+                                sib,
+                                sib.range.1,
+                            ),
+                        );
+                    }
+                }
                 let snap_wb = match (cf_mode, wb) {
                     (CfColorSnapshotMode::WorkbookCf, Some((book, si))) => {
                         Some((book.filter_cf_snapshot(si), si))
@@ -1923,11 +2039,20 @@ impl FilterPopup {
                     let other = snap_filter.without_col(col);
                     let (list_opt, meta) = if let Some((ref book, si)) = snap_wb {
                         let sh = book.sheet(si);
-                        let other_hidden = if other.has_any_active() {
-                            Some(other.hidden_row_intervals_in_workbook(book, si))
-                        } else {
-                            None
-                        };
+                        let mut hidden_intervals: Vec<(u32, u32)> = Vec::new();
+                        if other.has_any_active() {
+                            hidden_intervals.extend_from_slice(
+                                other.hidden_row_intervals_in_workbook(book, si).intervals(),
+                            );
+                        }
+                        for sib in &sibling_filters {
+                            hidden_intervals.extend_from_slice(
+                                sib.hidden_row_intervals_in_workbook(book, si).intervals(),
+                            );
+                        }
+                        let other_hidden = (!hidden_intervals.is_empty()).then(|| {
+                            sheetcore::layout::HiddenIndices::from_intervals(hidden_intervals)
+                        });
                         std::thread::scope(|s| {
                             let h_meta = s.spawn(|| {
                                 sheetcore::sort_filter::collect_column_dates_and_colors_with_hidden_in_workbook(
@@ -1953,11 +2078,23 @@ impl FilterPopup {
                             (list, meta)
                         })
                     } else if let Some(ref sh) = snap_sheet {
-                        let other_hidden = if other.has_any_active() {
-                            Some(other.hidden_row_intervals_with_styles(sh, &snap_styles, sys))
-                        } else {
-                            None
-                        };
+                        let mut hidden_intervals: Vec<(u32, u32)> = Vec::new();
+                        if other.has_any_active() {
+                            hidden_intervals.extend_from_slice(
+                                other
+                                    .hidden_row_intervals_with_styles(sh, &snap_styles, sys)
+                                    .intervals(),
+                            );
+                        }
+                        for sib in &sibling_filters {
+                            hidden_intervals.extend_from_slice(
+                                sib.hidden_row_intervals_with_styles(sh, &snap_styles, sys)
+                                    .intervals(),
+                            );
+                        }
+                        let other_hidden = (!hidden_intervals.is_empty()).then(|| {
+                            sheetcore::layout::HiddenIndices::from_intervals(hidden_intervals)
+                        });
                         std::thread::scope(|s| {
                             let h_meta = s.spawn(|| {
                                 sheetcore::sort_filter::collect_column_dates_and_colors_with_hidden(
@@ -1999,14 +2136,13 @@ impl FilterPopup {
                 popup.loading = Some(rx);
                 popup.meta_loading = Some(meta_rx);
             } else {
-                let other = filter.without_col(col);
-                let other_hidden = if other.has_any_active() {
-                    Some(match wb {
-                        Some((book, si)) => other.hidden_row_intervals_in_workbook(book, si),
-                        None => other.hidden_row_intervals_with_styles(sheet, styles, sys),
-                    })
-                } else {
-                    None
+                let other_hidden = match wb {
+                    Some((book, si)) => sheetcore::sort_filter::other_active_filter_hidden_in_workbook(
+                        book, si, filter, col,
+                    ),
+                    None => sheetcore::sort_filter::other_active_filter_hidden_with_styles(
+                        sheet, styles, sys, filter, col,
+                    ),
                 };
                 if let Some(mut list) = build_cascading(
                     sheet,
@@ -2024,7 +2160,7 @@ impl FilterPopup {
                 }
             }
         } else {
-            popup.prepare_choices();
+            popup.prepare_choices_styled(styles, sys);
             // 保留单列页快照快路径，整列日期与颜色统计同样在后台完成。
             if let Some(ctx) = wake {
                 use sheetcore::sort_filter::CfColorSnapshotMode;
@@ -2169,8 +2305,8 @@ impl FilterPopup {
         self.source.2 = doc_gen;
         let updated = FilterColumn::new(sheet, range, self.col);
         let allowed = filter.allows.get(&self.col);
-        // 级联列表依赖其他列的单元格、样式和筛选条件，不能只比较当前列的页。
-        let other_active = filter.has_active_except_col(self.col);
+        // 级联列表依赖其他列及其他同表活跃筛选的单元格、样式和条件，不能只比较当前列的页。
+        let other_active = Self::has_other_active_filter(sheet, filter, self.col);
         if !self.use_cascading
             && !other_active
             && sheet.cf.blocks.is_empty()
@@ -2208,6 +2344,59 @@ impl FilterPopup {
             let (tx, rx) = std::sync::mpsc::channel();
             crate::bg_gate::spawn_named("cellan-filter-choices", move || {
                 if let Some(mut list) = prepare() {
+                    list.wake = wake.clone();
+                    if tx.send(list).is_ok() {
+                        if let Some(ctx) = wake {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            });
+            self.loading = Some(rx);
+        }
+    }
+    fn prepare_choices_styled(
+        &mut self,
+        styles: &sheetcore::style::StyleTable,
+        sys: sheetcore::model::DateSystem,
+    ) {
+        self.cancel_load.store(true, Ordering::Relaxed);
+        self.cancel_load = Arc::default();
+        let column = self.column_snapshot.clone();
+        let allows = self.initial_allows.clone();
+        let changes = self.changed_choices.clone();
+        let bulk_draft = self.list.bulk_draft;
+        let wake = self.list.wake.clone();
+        let cancel = self.cancel_load.clone();
+        let range = self.source.3;
+        if range.2.saturating_sub(range.0) <= 2048 || wake.is_none() {
+            if let Some(mut list) = Choices::prepare_styled(
+                column,
+                styles,
+                sys,
+                allows.as_deref(),
+                &changes,
+                bulk_draft,
+                &cancel,
+            ) {
+                list.wake = wake;
+                list.preserve_ui_state(&self.list);
+                self.list = list;
+            }
+            self.loading = None;
+        } else {
+            let styles = styles.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            crate::bg_gate::spawn_named("cellan-filter-choices", move || {
+                if let Some(mut list) = Choices::prepare_styled(
+                    column,
+                    &styles,
+                    sys,
+                    allows.as_deref(),
+                    &changes,
+                    bulk_draft,
+                    &cancel,
+                ) {
                     list.wake = wake.clone();
                     if tx.send(list).is_ok() {
                         if let Some(ctx) = wake {
@@ -2704,21 +2893,23 @@ mod tests {
             ["yes", "1", "yes", "north"],
             ["no", "2", "yes", "south"],
             ["yes", "3", "no", "north"],
+            ["yes", "4", "yes", "east"],
         ].into_iter().enumerate() {
             for (c, text) in row.into_iter().enumerate() {
                 sh.set(r as u32, c as u32, Cell { value: Value::Text(text.into()), formula: None });
             }
         }
-        let mut left = Filter::new(0, 0, 3, 1);
+        let mut left = Filter::new(0, 0, 4, 1);
         left.allows.insert(0, ["yes".to_string()].into_iter().collect());
-        let mut right = Filter::new(0, 2, 3, 3);
+        let mut right = Filter::new(0, 2, 4, 3);
         right.allows.insert(2, ["yes".to_string()].into_iter().collect());
         add_filter_table(sh, "Left", left.clone());
         add_filter_table(sh, "Right", right.clone());
         app.recalc_filter_hidden();
         let before = app.wb.sheet(0).hidden_rows.clone();
-        assert!(before.contains(&2) && before.contains(&3) && !before.contains(&1));
+        assert!(before.contains(&2) && before.contains(&3) && !before.contains(&1) && !before.contains(&4));
         // Keep the active selection in the other table while committing the popup.
+        // Sibling active filter on Left hides row 2 ("south"), so Right's dropdown excludes "south".
         app.sel = (0, 0);
         app.dialogs.data.filter_popup = FilterPopup::open_for_range(
             app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen,
@@ -2726,7 +2917,7 @@ mod tests {
         );
         let list = &app.dialogs.data.filter_popup.as_ref().unwrap().list;
         assert_eq!(list.total_rows, 2);
-        assert_eq!(list.items, vec![("north".to_string(), true), ("south".to_string(), true)]);
+        assert_eq!(list.items, vec![("east".to_string(), true), ("north".to_string(), true)]);
         assert_eq!(list.counts, vec![1, 1]);
         let run = |app: &mut SheetApp, events| {
             let input = egui::RawInput {
@@ -2738,7 +2929,7 @@ mod tests {
         };
         run(&mut app, vec![]);
         run(&mut app, vec![]);
-        run(&mut app, vec![egui::Event::Text("south".into())]);
+        run(&mut app, vec![egui::Event::Text("east".into())]);
         run(&mut app, vec![egui::Event::Key {
             key: egui::Key::Enter, physical_key: None, pressed: true,
             repeat: false, modifiers: egui::Modifiers::NONE,
@@ -2748,8 +2939,8 @@ mod tests {
         assert_eq!(sh.filter_for_range(left.range), Some(&left));
         let applied = sh.filter_for_range(right.range).unwrap();
         assert_eq!(applied.allows.get(&2), right.allows.get(&2));
-        assert!(applied.allows[&3].contains("south") && !applied.allows[&3].contains("north"));
-        assert!((1..=3).all(|r| sh.hidden_rows.contains(&r)));
+        assert!(applied.allows[&3].contains("east") && !applied.allows[&3].contains("north"));
+        assert!((1..=3).all(|r| sh.hidden_rows.contains(&r)) && !sh.hidden_rows.contains(&4));
         assert!(app.apply_undo(false));
         let sh = app.wb.sheet(0);
         assert_eq!(sh.filter_for_range(left.range), Some(&left));
@@ -3299,7 +3490,7 @@ mod tests {
             .zip(&st.list.counts)
             .map(|((k, _), &c)| (k.as_str(), c))
             .collect();
-        assert_eq!(pairs, vec![("", 2), ("18362.4", 1), ("20000", 3)]);
+        assert_eq!(pairs, vec![("", 2), ("18,362.40", 1), ("20,000.00", 3)]);
 
         // 渲染并校验无障碍树中的复选框标签带有同类项计数
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
@@ -3375,7 +3566,7 @@ mod tests {
             .zip(&st.list.counts)
             .map(|((k, _), &c)| (k.as_str(), c))
             .collect();
-        assert_eq!(casc_pairs, vec![("", 1), ("18362.4", 1), ("20000", 2)]);
+        assert_eq!(casc_pairs, vec![("", 1), ("18,362.40", 1), ("20,000.00", 2)]);
 
         // 3. 日期列（同样受客户="A"级联）：2025年共 4 行（1月 3 行、2月 1 行）
         app.dialogs.data.filter_popup = FilterPopup::open_with_styles(

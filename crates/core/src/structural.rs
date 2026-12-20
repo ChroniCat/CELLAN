@@ -2113,9 +2113,12 @@ impl Sheet {
         }
         let rows = shift.axis == crate::refs::Axis::Row;
         if rows {
+            let has_sibling_table_filter = self.tables.iter().any(|t| t.filter.is_some());
             if shift.delete && f.range.0 >= shift.at && f.range.0 < shift.at.saturating_add(shift.n) {
                 self.filter = None;
-                self.hidden_rows.clear();
+                if !has_sibling_table_filter {
+                    self.hidden_rows.clear();
+                }
                 self.filter_dirty = true;
                 self.layout_dirty = true;
                 return;
@@ -2127,7 +2130,9 @@ impl Sheet {
                 }
             } else {
                 self.filter = None;
-                self.hidden_rows.clear();
+                if !has_sibling_table_filter {
+                    self.hidden_rows.clear();
+                }
                 self.filter_dirty = true;
                 self.layout_dirty = true;
             }
@@ -2186,8 +2191,11 @@ impl Sheet {
                 self.filter_dirty = true;
             }
         } else {
+            let has_sibling_table_filter = self.tables.iter().any(|t| t.filter.is_some());
             self.filter = None;
-            self.hidden_rows.clear();
+            if !has_sibling_table_filter {
+                self.hidden_rows.clear();
+            }
             self.filter_dirty = true;
             self.layout_dirty = true;
         }
@@ -3188,18 +3196,24 @@ fn apply_structural_wb_inner(
         return;
     }
     let Some(sheet) = wb.sheets.get_mut(sheet_idx) else { return; };
-    // shift_filter removes a deleted column's criteria. Remember whether the
-    // worksheet filter lost a condition, including an explicit empty allow-list.
+    // Remember whether any worksheet or table filter existed or lost a column criterion
+    // before remapping, and whether an in-place Advanced Filter was active.
+    let filters_before = sheet.filters().count();
     let removed_criterion = matches!(*op, Structural::DeleteCols { at, n }
-        if sheet.ordinary_filter().is_some_and(|f| {
+        if sheet.filters().any(|f| {
             (at..at.saturating_add(n).min(crate::sync::MAX_COLS)).any(|col| f.has_col(col))
         }));
+    let had_adv = sheet.has_in_place_advanced_filter(&wb.styles, wb.date_system);
     // Column shifts leave row coordinates intact. An in-place Advanced Filter
     // shares its row mask with table filters, including any overlapping rows.
     // Detect it before remapping, while the old table criteria still apply.
-    let explicit_rows = (matches!(*op, Structural::InsertCols { .. } | Structural::DeleteCols { .. })
-        && sheet.has_in_place_advanced_filter(&wb.styles, wb.date_system))
-        .then(|| sheet.hidden_rows.clone());
+    let explicit_col_adv = (had_adv
+        && matches!(*op, Structural::InsertCols { .. } | Structural::DeleteCols { .. }))
+    .then(|| {
+        let before_hidden = sheet.hidden_rows.clone();
+        let before_filtered = sheet.filtered_rows(&wb.styles, wb.date_system);
+        (before_hidden, before_filtered)
+    });
     let borders = inherit_borders.then(|| InsertedBorders::plan(sheet, &wb.styles, op)).flatten();
     let mut deferred_fills = if let Structural::InsertRows { at, n } = *op {
         if with_table_fills {
@@ -3219,16 +3233,51 @@ fn apply_structural_wb_inner(
         borders.apply(sheet, &mut wb.styles);
     }
     tx.apply_workbook_references(wb);
-    if removed_criterion {
-        wb.reapply_sheet_filters(sheet_idx);
-    } else if let Some(rows) = explicit_rows
-        && rows != wb.sheets[sheet_idx].hidden_rows
-    {
+    let dropped_filter = wb.sheets[sheet_idx].filters().count() < filters_before;
+    if !had_adv && (removed_criterion || dropped_filter) {
+        let hidden = wb.filtered_rows_for_sheet(sheet_idx);
         let sheet = &mut wb.sheets[sheet_idx];
-        sheet.hidden_rows = crate::layout::HiddenIndices::from_intervals(
-            rows.intervals().iter().chain(sheet.hidden_rows.intervals()).copied(),
-        );
-        sheet.filter_dirty = true;
+        if sheet.hidden_rows != hidden {
+            sheet.hidden_rows = hidden;
+            sheet.filter_dirty = true;
+            sheet.layout_dirty = true;
+        }
+    } else if let Some((before_hidden, before_filtered)) = explicit_col_adv {
+        let preserved = if removed_criterion || dropped_filter {
+            let mut adv_only_ivs = Vec::with_capacity(before_hidden.intervals().len());
+            for &(lo, hi) in before_hidden.intervals() {
+                adv_only_ivs.extend(before_filtered.complement_in(lo, hi));
+            }
+            let surviving = wb.filtered_rows_for_sheet(sheet_idx);
+            if adv_only_ivs.is_empty() && !dropped_filter {
+                crate::layout::HiddenIndices::from_intervals(
+                    before_hidden
+                        .intervals()
+                        .iter()
+                        .chain(surviving.intervals())
+                        .copied(),
+                )
+            } else {
+                adv_only_ivs.extend_from_slice(surviving.intervals());
+                crate::layout::HiddenIndices::from_intervals(adv_only_ivs)
+            }
+        } else {
+            crate::layout::HiddenIndices::from_intervals(
+                before_hidden
+                    .intervals()
+                    .iter()
+                    .chain(wb.sheets[sheet_idx].hidden_rows.intervals())
+                    .copied(),
+            )
+        };
+        let sheet = &mut wb.sheets[sheet_idx];
+        if sheet.hidden_rows != preserved {
+            sheet.hidden_rows = preserved;
+            sheet.filter_dirty = true;
+        }
+    }
+    if wb.sheets[sheet_idx].hidden_rows.is_empty() {
+        wb.sheets[sheet_idx].in_place_advanced_filter = false;
     }
     if !deferred_fills.is_empty() {
         if inherit_borders {
@@ -3988,10 +4037,14 @@ impl Sheet {
                 crate::scenarios::shift_references(self, &ms);
             }
         }
+        self.separate_table_filter();
         if let Some(f) = &mut self.filter {
+            let has_sibling_table_filter = self.tables.iter().any(|t| t.filter.is_some());
             if del_map.map(f.range.0).is_none() {
                 self.filter = None;
-                self.hidden_rows.clear();
+                if !has_sibling_table_filter {
+                    self.hidden_rows.clear();
+                }
                 self.filter_dirty = true;
                 self.layout_dirty = true;
             } else if let Some(moved) = del_map.map_range(f.range.0, f.range.2) {
@@ -4001,7 +4054,9 @@ impl Sheet {
                 }
             } else {
                 self.filter = None;
-                self.hidden_rows.clear();
+                if !has_sibling_table_filter {
+                    self.hidden_rows.clear();
+                }
                 self.filter_dirty = true;
                 self.layout_dirty = true;
             }
@@ -4252,8 +4307,25 @@ pub fn delete_row_intervals_wb(
     let Some(target_name) = wb.sheets.get(sheet_idx).map(|s| s.name.clone()) else {
         return;
     };
+    let had_adv = wb.has_in_place_advanced_filter(sheet_idx);
+    let filters_before = wb.sheets[sheet_idx].filters().count();
     wb.sheets[sheet_idx].delete_row_intervals(&del_map.intervals);
-    wb.refresh_table_filter_rows(sheet_idx);
+    if !had_adv {
+        if wb.sheets[sheet_idx].filters().count() < filters_before {
+            let hidden = wb.filtered_rows_for_sheet(sheet_idx);
+            let sh = &mut wb.sheets[sheet_idx];
+            if sh.hidden_rows != hidden {
+                sh.hidden_rows = hidden;
+                sh.filter_dirty = true;
+                sh.layout_dirty = true;
+            }
+        } else {
+            wb.refresh_table_filter_rows_unchecked(sheet_idx);
+        }
+    }
+    if wb.sheets[sheet_idx].hidden_rows.is_empty() {
+        wb.sheets[sheet_idx].in_place_advanced_filter = false;
+    }
     if wb.biff8_source.is_some() {
         for &(lo, hi) in del_map.intervals.iter().rev() {
             wb.biff8_row_ops.push(crate::model::BiffRowOp::DeleteRows {
@@ -5196,5 +5268,169 @@ mod wave5_structural_tests {
         apply_structural_wb(&mut wb2, 0, &Structural::InsertRows { at: 7, n: 1 });
         assert_eq!(wb2.sheet(0).tables[0].range, (0, 0, 6, 1));
         assert_eq!(wb2.sheet(0).dv[0].ranges, vec![(1, 1, 5, 1)]);
+    }
+
+    #[test]
+    fn delete_rows_and_cols_dropping_one_filter_preserves_sibling_table_and_adv_filter() {
+        use crate::sort_filter::Filter;
+        use crate::table::Table;
+
+        let make_text = |s: &str| Cell {
+            value: Value::Text(s.into()),
+            formula: None,
+        };
+        let make_num = |n: f64| Cell {
+            value: Value::Number(n),
+            formula: None,
+        };
+
+        // 1. DeleteCols dropping Left table preserves Right table's active filter & hidden_rows.
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            for (r, (a, b)) in [("L", "X"), ("keep", "1"), ("drop", "2"), ("keep", "3")]
+                .into_iter()
+                .enumerate()
+            {
+                sh.set(r as u32, 0, make_text(a));
+                sh.set(r as u32, 1, make_text(b));
+            }
+            for (r, (a, b)) in [("R", "Y"), ("ok", "1"), ("ok", "2"), ("hide", "3")]
+                .into_iter()
+                .enumerate()
+            {
+                sh.set(r as u32, 3, make_text(a));
+                sh.set(r as u32, 4, make_text(b));
+            }
+            let mut f_left = Filter::new(0, 0, 3, 1);
+            f_left.allows.insert(0, ["keep".to_string()].into_iter().collect());
+            let mut f_right = Filter::new(0, 3, 3, 4);
+            f_right.allows.insert(3, ["ok".to_string()].into_iter().collect());
+            sh.tables.push(Table {
+                name: "Left".into(),
+                display: "Left".into(),
+                range: (0, 0, 3, 1),
+                header_row: true,
+                columns: vec!["L".into(), "X".into()],
+                filter: Some(Box::new(f_left)),
+                ..Default::default()
+            });
+            sh.tables.push(Table {
+                name: "Right".into(),
+                display: "Right".into(),
+                range: (0, 3, 3, 4),
+                header_row: true,
+                columns: vec!["R".into(), "Y".into()],
+                filter: Some(Box::new(f_right)),
+                ..Default::default()
+            });
+        }
+        {
+            let h = wb.filtered_rows_for_sheet(0);
+            wb.sheet_mut(0).hidden_rows = h;
+            assert!(wb.sheet(0).hidden_rows.contains(&2) && wb.sheet(0).hidden_rows.contains(&3));
+        }
+        apply_structural_wb(&mut wb, 0, &Structural::DeleteCols { at: 0, n: 2 });
+        {
+            let sh = wb.sheet(0);
+            assert_eq!(sh.tables.len(), 1);
+            assert_eq!(sh.tables[0].name, "Right");
+            assert_eq!(sh.tables[0].range, (0, 1, 3, 2));
+            assert!(!sh.hidden_rows.contains(&2), "dropped Left filter row must unhide");
+            assert!(sh.hidden_rows.contains(&3), "surviving Right filter row must stay hidden");
+        }
+
+        // 2. DeleteRows & delete_row_intervals dropping Top table preserves Bot table's shifted filter hidden_rows.
+        let make_stacked = || {
+            let mut wb = Workbook::new_blank();
+            {
+                let sh = wb.sheet_mut(0);
+                sh.set(0, 0, make_text("T"));
+                sh.set(1, 0, make_text("keep"));
+                sh.set(2, 0, make_text("drop"));
+                sh.set(4, 0, make_text("B"));
+                sh.set(5, 0, make_text("ok"));
+                sh.set(6, 0, make_text("hide"));
+                sh.set(7, 0, make_text("ok"));
+                let mut f_top = Filter::new(0, 0, 2, 0);
+                f_top.allows.insert(0, ["keep".to_string()].into_iter().collect());
+                let mut f_bot = Filter::new(4, 0, 7, 0);
+                f_bot.allows.insert(0, ["ok".to_string()].into_iter().collect());
+                sh.tables.push(Table {
+                    name: "Top".into(),
+                    display: "Top".into(),
+                    range: (0, 0, 2, 0),
+                    header_row: true,
+                    columns: vec!["T".into()],
+                    filter: Some(Box::new(f_top)),
+                    ..Default::default()
+                });
+                sh.tables.push(Table {
+                    name: "Bot".into(),
+                    display: "Bot".into(),
+                    range: (4, 0, 7, 0),
+                    header_row: true,
+                    columns: vec!["B".into()],
+                    filter: Some(Box::new(f_bot)),
+                    ..Default::default()
+                });
+            }
+            let h = wb.filtered_rows_for_sheet(0);
+            wb.sheet_mut(0).hidden_rows = h;
+            assert!(wb.sheet(0).hidden_rows.contains(&2) && wb.sheet(0).hidden_rows.contains(&6));
+            wb
+        };
+        let mut wb_del_rows = make_stacked();
+        apply_structural_wb(&mut wb_del_rows, 0, &Structural::DeleteRows { at: 0, n: 3 });
+        assert_eq!(wb_del_rows.sheet(0).tables.len(), 1);
+        assert_eq!(wb_del_rows.sheet(0).tables[0].range, (1, 0, 4, 0));
+        assert!(
+            wb_del_rows.sheet(0).hidden_rows.contains(&3),
+            "Bot shifted row 6->3 must stay hidden after DeleteRows drops Top"
+        );
+        assert!(!wb_del_rows.sheet(0).hidden_rows.contains(&2));
+
+        let mut wb_del_iv = make_stacked();
+        delete_row_intervals_wb(&mut wb_del_iv, 0, &[(0, 2)]);
+        assert_eq!(wb_del_iv.sheet(0).tables.len(), 1);
+        assert_eq!(wb_del_iv.sheet(0).tables[0].range, (1, 0, 4, 0));
+        assert!(
+            wb_del_iv.sheet(0).hidden_rows.contains(&3),
+            "Bot shifted row 6->3 must stay hidden after delete_row_intervals_wb drops Top"
+        );
+
+        // 3. DeleteCols dropping a table while In-Place Advanced Filter is active preserves adv filter hidden_rows.
+        let mut wb_adv = Workbook::new_blank();
+        {
+            let sh = wb_adv.sheet_mut(0);
+            sh.set(0, 0, make_text("T"));
+            sh.set(1, 0, make_text("a"));
+            sh.set(2, 0, make_text("b"));
+            sh.tables.push(Table {
+                name: "Side".into(),
+                display: "Side".into(),
+                range: (0, 0, 2, 0),
+                header_row: true,
+                columns: vec!["T".into()],
+                filter: Some(Box::new(Filter::new(0, 0, 2, 0))),
+                ..Default::default()
+            });
+            sh.set(0, 3, make_text("Val"));
+            sh.set(1, 3, make_num(10.0));
+            sh.set(2, 3, make_num(50.0));
+            sh.set(0, 5, make_text("Val"));
+            sh.set(1, 5, make_text(">20"));
+        }
+        wb_adv
+            .run_in_place_advanced_filter(0, (0, 3, 2, 3), Some((0, 5, 1, 5)), false)
+            .unwrap();
+        assert!(wb_adv.has_in_place_advanced_filter(0));
+        assert!(wb_adv.sheet(0).hidden_rows.contains(&1));
+        apply_structural_wb(&mut wb_adv, 0, &Structural::DeleteCols { at: 0, n: 1 });
+        assert!(wb_adv.sheet(0).tables.is_empty());
+        assert!(
+            wb_adv.sheet(0).hidden_rows.contains(&1),
+            "active in-place advanced filter row must survive DeleteCols dropping unrelated table"
+        );
     }
 }

@@ -3046,11 +3046,41 @@ fn active_drag_name_box_label(
         return None;
     }
     let (primary_down, any_down) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.any_down()));
+    let sh = rd.wb.sheet(rd.sheet_idx);
+    let cached_axes = rd
+        .caches
+        .view_axes_cache
+        .borrow()
+        .as_ref()
+        .and_then(|c| c.matching_axes(sh));
+    let vis_rows = |lo: u32, hi: u32| -> u32 {
+        if let Some((_, ref r_axis)) = cached_axes {
+            return crate::grid::cached_axis_visible_count(ctx, r_axis, lo, hi, "sel_hud_vis_r");
+        }
+        if sh.hidden_rows.is_empty() && sh.hidden_rows_user.is_empty() {
+            return crate::grid::cached_axis_visible_count(ctx, &sh.rows, lo, hi, "sel_hud_vis_r");
+        }
+        let mut r_axis = sh.rows.clone();
+        r_axis.hide_hidden(&sh.hidden_rows);
+        r_axis.hide_hidden(&sh.hidden_rows_user);
+        crate::grid::cached_axis_visible_count(ctx, &r_axis, lo, hi, "sel_hud_vis_r")
+    };
+    let vis_cols = |lo: u32, hi: u32| -> u32 {
+        if let Some((ref c_axis, _)) = cached_axes {
+            return crate::grid::cached_axis_visible_count(ctx, c_axis, lo, hi, "sel_hud_vis_c");
+        }
+        if sh.hidden_cols.is_empty() {
+            return crate::grid::cached_axis_visible_count(ctx, &sh.cols, lo, hi, "sel_hud_vis_c");
+        }
+        let mut c_axis = sh.cols.clone();
+        c_axis.hide_hidden(&sh.hidden_cols);
+        crate::grid::cached_axis_visible_count(ctx, &c_axis, lo, hi, "sel_hud_vis_c")
+    };
     if let Some(drag) = rd.interaction.header_sel_drag.as_ref() {
         if any_down && drag.deselect.is_none() {
             return Some(if drag.is_row {
                 crate::grid::format_name_box_drag_dim(
-                    sel_rect.2 - sel_rect.0 + 1,
+                    vis_rows(sel_rect.0, sel_rect.2),
                     0,
                     true,
                     false,
@@ -3058,7 +3088,7 @@ fn active_drag_name_box_label(
             } else {
                 crate::grid::format_name_box_drag_dim(
                     0,
-                    sel_rect.3 - sel_rect.1 + 1,
+                    vis_cols(sel_rect.1, sel_rect.3),
                     false,
                     true,
                 )
@@ -3072,19 +3102,19 @@ fn active_drag_name_box_label(
     if let Some((dir, rr, cc)) = rd.interaction.fill_drag {
         let (sr1, sc1, sr2, sc2) = expand_single_merge_for_name_box(rd, sel_rect);
         if dir == 0 && (rr > sr2 || rr < sr1) {
-            let rows = if rr > sr2 { rr - sr1 + 1 } else { sr2 - rr + 1 };
+            let (r_lo, r_hi) = if rr > sr2 { (sr1, rr) } else { (rr, sr2) };
             return Some(crate::grid::format_name_box_drag_dim(
-                rows,
-                sc2 - sc1 + 1,
+                vis_rows(r_lo, r_hi),
+                vis_cols(sc1, sc2),
                 false,
                 false,
             ));
         }
         if dir == 1 && (cc > sc2 || cc < sc1) {
-            let cols = if cc > sc2 { cc - sc1 + 1 } else { sc2 - cc + 1 };
+            let (c_lo, c_hi) = if cc > sc2 { (sc1, cc) } else { (cc, sc2) };
             return Some(crate::grid::format_name_box_drag_dim(
-                sr2 - sr1 + 1,
-                cols,
+                vis_rows(sr1, sr2),
+                vis_cols(c_lo, c_hi),
                 false,
                 false,
             ));
@@ -3096,7 +3126,7 @@ fn active_drag_name_box_label(
     {
         if c1 == 0 && c2 >= sheetcore::sync::MAX_COLS - 1 {
             return Some(crate::grid::format_name_box_drag_dim(
-                r2 - r1 + 1,
+                vis_rows(r1, r2),
                 0,
                 true,
                 false,
@@ -3105,15 +3135,15 @@ fn active_drag_name_box_label(
         if r1 == 0 && r2 >= sheetcore::sync::MAX_ROWS - 1 {
             return Some(crate::grid::format_name_box_drag_dim(
                 0,
-                c2 - c1 + 1,
+                vis_cols(c1, c2),
                 false,
                 true,
             ));
         }
         if r2 > r1 || c2 > c1 {
             return Some(crate::grid::format_name_box_drag_dim(
-                r2 - r1 + 1,
-                c2 - c1 + 1,
+                vis_rows(r1, r2),
+                vis_cols(c1, c2),
                 false,
                 false,
             ));
@@ -3141,8 +3171,8 @@ fn active_drag_name_box_label(
             };
             if !same_as_anchor {
                 return Some(crate::grid::format_name_box_drag_dim(
-                    rect.2 - rect.0 + 1,
-                    rect.3 - rect.1 + 1,
+                    vis_rows(rect.0, rect.2),
+                    vis_cols(rect.1, rect.3),
                     false,
                     false,
                 ));

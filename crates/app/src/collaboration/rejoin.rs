@@ -892,17 +892,27 @@ impl SheetApp {
                 }
             }
             SheetMetaKind::HiddenRows(items) => {
+                let mut vis_changed = false;
                 if let Some(sh) = self.wb.sheets.get_mut(sheet) {
                     for (r, hide) in items {
                         if hide {
-                            sh.hidden_rows_user.insert(r);
+                            vis_changed |= sh.hidden_rows_user.insert(r);
                         } else {
-                            sh.hidden_rows_user.remove(&r);
+                            vis_changed |= sh.hidden_rows_user.remove(&r);
                         }
                     }
                     sh.layout_dirty = true;
                     layout_synced = true;
                     changed = true;
+                }
+                if vis_changed && !snapshot {
+                    self.mark_sheet_layout_synced(sheet, layout_ok_before);
+                    let scope = self.visibility_scope_for_sheet(sheet);
+                    self.finish_post_mutation_effects(&scope, false, true, false, None);
+                    if !hosting && shared_cells_only {
+                        self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                    }
+                    return;
                 }
             }
             SheetMetaKind::HiddenCols(items) => {
@@ -1103,12 +1113,30 @@ impl SheetApp {
                 }
             }
             SheetMetaKind::TableFilter { name, range, after, .. } => {
-                if let Some(sh) = self.wb.sheets.get_mut(sheet)
-                    && sh.set_table_filter(&name, range, after.as_deref().map(|f| f.to_filter()))
-                {
-                    sh.bump_display_style_revision();
-                    self.recalc_filter_hidden_on(sheet);
+                if let Some(vis_changed) = self.wb.apply_table_filter_wire(
+                    sheet,
+                    &name,
+                    range,
+                    after.as_deref(),
+                ) {
                     self.mark_table_filter_synced(sheet, &name, range);
+                    if let Some((anchor, range_hint)) = remote_filter_anchor.take() {
+                        crate::structural_ops::reanchor_viewport_after_filter_change(
+                            self,
+                            anchor,
+                            range_hint,
+                            false,
+                        );
+                    }
+                    if vis_changed && !snapshot {
+                        self.mark_sheet_layout_synced(sheet, layout_ok_before);
+                        let scope = self.visibility_scope_for_sheet(sheet);
+                        self.finish_post_mutation_effects(&scope, false, true, false, None);
+                        if !hosting && shared_cells_only {
+                            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                        }
+                        return;
+                    }
                     layout_synced = true;
                     changed = true;
                 }
@@ -1140,23 +1168,27 @@ impl SheetApp {
                 }
             }
             SheetMetaKind::AutoFilter { range } => {
-                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
-                    // A legacy worksheet filter frame has no criteria or table name.
-                    // Keep the criteria belonging to any table using the primary slot.
-                    sh.separate_table_filter();
-                    if !sh.tables.iter().any(|t| range.is_some() && t.filter_range() == range) {
-                        sh.filter = range.map(|(r1, c1, r2, c2)| {
-                            sheetcore::sort_filter::Filter::new(r1, c1, r2, c2)
-                        });
-                    }
-                    sh.filter_dirty = true;
-                    sh.layout_dirty = true;
-                    self.recalc_filter_hidden_on(sheet);
-                    changed = true;
-                }
-                if changed {
+                if let Some(vis_changed) = self.wb.apply_legacy_autofilter_wire(sheet, range) {
                     self.mark_sheet_filter_synced(sheet);
+                    if let Some((anchor, range_hint)) = remote_filter_anchor.take() {
+                        crate::structural_ops::reanchor_viewport_after_filter_change(
+                            self,
+                            anchor,
+                            range_hint,
+                            false,
+                        );
+                    }
+                    if vis_changed && !snapshot {
+                        self.mark_sheet_layout_synced(sheet, layout_ok_before);
+                        let scope = self.visibility_scope_for_sheet(sheet);
+                        self.finish_post_mutation_effects(&scope, false, true, false, None);
+                        if !hosting && shared_cells_only {
+                            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                        }
+                        return;
+                    }
                     layout_synced = true;
+                    changed = true;
                 }
             }
             SheetMetaKind::SheetTab(tab) => match tab {

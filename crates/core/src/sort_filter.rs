@@ -2921,6 +2921,112 @@ impl<'a> AllowsMatcher<'a> {
             Value::Number(n) => self.matches_f64(*n),
         }
     }
+
+    #[inline]
+    pub fn matches_styled_value(
+        &self,
+        v: &Value,
+        sid: u16,
+        styles: &crate::style::StyleTable,
+        sys: crate::model::DateSystem,
+    ) -> bool {
+        match v {
+            Value::Empty => self.allows_empty,
+            Value::Text(t) if t.is_empty() => self.allows_empty,
+            _ => {
+                let fmt = &styles.get(sid).format;
+                if is_general_format(fmt) {
+                    self.matches_value(v)
+                } else {
+                    let formatted = crate::style::format_value_in(sys, v, fmt);
+                    self.matches_str(&formatted)
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_general_format(fmt: &str) -> bool {
+    fmt.is_empty() || crate::style::is_general_format_code(fmt)
+}
+
+/// Single source of truth for Excel-compatible AutoFilter formatted display keys:
+/// empty / `""` -> `""`; General/empty format -> `Value::display()`;
+/// styled values -> `format_value_in(sys, v, fmt)`.
+#[inline]
+pub fn cell_filter_display_key(
+    v: &Value,
+    sid: u16,
+    styles: &crate::style::StyleTable,
+    sys: crate::model::DateSystem,
+) -> String {
+    match v {
+        Value::Empty => String::new(),
+        Value::Text(s) if s.is_empty() => String::new(),
+        _ => {
+            let fmt = &styles.get(sid).format;
+            if is_general_format(fmt) {
+                v.display()
+            } else {
+                crate::style::format_value_in(sys, v, fmt)
+            }
+        }
+    }
+}
+
+fn col_has_non_general_style(
+    sheet: &Sheet,
+    col: u32,
+    p_lo: u32,
+    p_hi: u32,
+    styles: &crate::style::StyleTable,
+) -> bool {
+    if styles.len() <= 1 {
+        return false;
+    }
+    let col_fb = sheet.col_styles.get(&col).copied().unwrap_or(0);
+    if !is_general_format(&styles.get(col_fb).format) {
+        return true;
+    }
+    if !sheet.row_styles.is_empty() {
+        let min_r = p_lo.saturating_mul(crate::store::PAGE_ROWS);
+        let max_r = p_hi
+            .saturating_add(1)
+            .saturating_mul(crate::store::PAGE_ROWS)
+            .saturating_sub(1);
+        for sp in sheet.row_styles.spans() {
+            if sp.end < min_r {
+                continue;
+            }
+            if sp.start > max_r {
+                break;
+            }
+            if !is_general_format(&styles.get(sp.style_id).format) {
+                return true;
+            }
+        }
+    }
+    for pi in p_lo..=p_hi {
+        if let Some(sc) = sheet.styles.page_col(pi, col) {
+            match sc.as_ref() {
+                crate::store::StyleColumn::Uniform(sid) => {
+                    if !is_general_format(&styles.get(*sid).format) {
+                        return true;
+                    }
+                }
+                crate::store::StyleColumn::Sparse { ids, .. } => {
+                    if ids
+                        .iter()
+                        .any(|&sid| !is_general_format(&styles.get(sid).format))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// 单列数据区合并单元格索引：把位于表头行下方的数据区合并从格 `(r, col)`
@@ -3437,13 +3543,62 @@ impl Filter {
         }
     }
 
+    /// Returns `true` when any active `allows` column in this filter contains a cell/row/column
+    /// with a non-General number format, requiring style-aware formatted-display evaluation.
+    pub fn allows_need_styles(&self, sheet: &Sheet, styles: &crate::style::StyleTable) -> bool {
+        if self.allows.is_empty() || styles.len() <= 1 {
+            return false;
+        }
+        let (r1, c1, r2_raw, c2) = self.range;
+        if r1 >= r2_raw {
+            return false;
+        }
+        let r2 = effective_filter_last_row(sheet, r1, r2_raw);
+        if r1 >= r2 {
+            return false;
+        }
+        let first = r1 + 1;
+        let p_lo = first / crate::store::PAGE_ROWS;
+        let p_hi = r2 / crate::store::PAGE_ROWS;
+        for &col in self.allows.keys() {
+            if col < c1 || col > c2 {
+                continue;
+            }
+            if col_has_non_general_style(sheet, col, p_lo, p_hi, styles) {
+                return true;
+            }
+            if !sheet.merges.is_empty() {
+                let cm = ColMergeIndex::for_col(sheet, r1, r2, col);
+                if cm.spans().iter().any(|&(mr1, _, mc1)| {
+                    !is_general_format(&styles.get(sheet.style_of(mr1, mc1)).format)
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Compute hidden rows directly as coalesced intervals (`HiddenIndices`),
     /// using page-level columnar slab evaluation (`DictText` dictionary-level evaluation,
     /// direct `ColSlab::Numbers` `f64` matching via `AllowsMatcher::matches_f64` /
     /// `CompiledCriterion::matches_f64`, and 256-row bitmask short-circuiting).
     /// Automatically resolves data merges (`mr1 > r1`) to their anchor
     /// with zero overhead when `sheet.merges.is_empty()`.
-    fn hidden_row_intervals_skip(&self, sheet: &Sheet, skip_allows_cols: Option<&HashSet<u32>>) -> crate::layout::HiddenIndices {
+    fn hidden_row_intervals_skip(
+        &self,
+        sheet: &Sheet,
+        skip_allows_cols: Option<&HashSet<u32>>,
+    ) -> crate::layout::HiddenIndices {
+        self.hidden_row_intervals_skip_styled(sheet, None, skip_allows_cols)
+    }
+
+    fn hidden_row_intervals_skip_styled(
+        &self,
+        sheet: &Sheet,
+        styled_ctx: Option<(&crate::style::StyleTable, crate::model::DateSystem)>,
+        skip_allows_cols: Option<&HashSet<u32>>,
+    ) -> crate::layout::HiddenIndices {
         let (r1, c1, r2_raw, c2) = self.range;
         if (self.allows.is_empty() && self.criteria.is_empty()) || r1 >= r2_raw {
             return crate::layout::HiddenIndices::default();
@@ -3467,12 +3622,17 @@ impl Filter {
         }
 
         let first = r1 + 1;
+        let p_lo = first / crate::store::PAGE_ROWS;
+        let p_hi = r2 / crate::store::PAGE_ROWS;
         struct ColRule<'a> {
             col: u32,
             allows: Option<AllowsMatcher<'a>>,
             crit: Option<CompiledCriterion>,
             empty_ok: bool,
             merges: ColMergeIndex,
+            needs_style: bool,
+            col_fb: u16,
+            num_fmt_cache: FxHashMap<(u64, u16), bool>,
         }
         impl<'a> ColRule<'a> {
             #[inline]
@@ -3503,6 +3663,66 @@ impl Filter {
                 }
                 true
             }
+
+            #[inline]
+            fn passes_styled(
+                &self,
+                v: &Value,
+                sid: u16,
+                styles: &crate::style::StyleTable,
+                sys: crate::model::DateSystem,
+            ) -> bool {
+                if matches!(v, Value::Empty) {
+                    return self.empty_ok;
+                }
+                if let Some(allows) = &self.allows
+                    && !allows.matches_styled_value(v, sid, styles, sys)
+                {
+                    return false;
+                }
+                if let Some(crit) = &self.crit {
+                    return crit.matches_value(v);
+                }
+                true
+            }
+
+            #[inline]
+            fn passes_f64_styled(
+                &mut self,
+                n: f64,
+                sid: u16,
+                styles: &crate::style::StyleTable,
+                sys: crate::model::DateSystem,
+            ) -> bool {
+                if let Some(allows) = &self.allows {
+                    let fmt = &styles.get(sid).format;
+                    if is_general_format(fmt) {
+                        if !allows.matches_f64(n) {
+                            return false;
+                        }
+                    } else {
+                        let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
+                        let ok = if let Some(&hit) = self.num_fmt_cache.get(&(nb, sid)) {
+                            hit
+                        } else {
+                            let formatted =
+                                crate::style::format_value_in(sys, &Value::Number(n), fmt);
+                            let res = allows.matches_str(&formatted);
+                            if self.num_fmt_cache.len() < 4096 {
+                                self.num_fmt_cache.insert((nb, sid), res);
+                            }
+                            res
+                        };
+                        if !ok {
+                            return false;
+                        }
+                    }
+                }
+                if let Some(crit) = &self.crit {
+                    return crit.matches_f64(n);
+                }
+                true
+            }
         }
 
         let mut rules: Vec<ColRule<'_>> = col_ids
@@ -3517,12 +3737,23 @@ impl Filter {
                 let empty_ok = allows.as_ref().is_none_or(|a| a.allows_empty())
                     && crit.as_ref().is_none_or(|c| c.matches_str(""));
                 let merges = ColMergeIndex::for_col(sheet, r1, r2, col);
+                let needs_style = allows.is_some()
+                    && styled_ctx.is_some_and(|(styles, _)| {
+                        col_has_non_general_style(sheet, col, p_lo, p_hi, styles)
+                            || merges.spans().iter().any(|&(mr1, _, mc1)| {
+                                !is_general_format(&styles.get(sheet.style_of(mr1, mc1)).format)
+                            })
+                    });
+                let col_fb = sheet.col_styles.get(&col).copied().unwrap_or(0);
                 ColRule {
                     col,
                     allows,
                     crit,
                     empty_ok,
                     merges,
+                    needs_style,
+                    col_fb,
+                    num_fmt_cache: FxHashMap::default(),
                 }
             })
             .collect();
@@ -3532,7 +3763,14 @@ impl Filter {
             for r in first..=r2 {
                 let keep = rules.iter().all(|rule| {
                     let (er, ec) = rule.merges.resolve(r, rule.col);
-                    rule.passes(sheet.value_ref(er, ec).as_ref())
+                    let val = sheet.value_ref(er, ec);
+                    if rule.needs_style
+                        && let Some((styles, sys)) = styled_ctx
+                    {
+                        rule.passes_styled(val.as_ref(), sheet.style_of(er, ec), styles, sys)
+                    } else {
+                        rule.passes(val.as_ref())
+                    }
                 });
                 if !keep {
                     push_interval(&mut intervals, r, r);
@@ -3544,13 +3782,12 @@ impl Filter {
         // Put `!empty_ok` rules first so empty/sparse pages short-circuit immediately.
         rules.sort_by_key(|r| r.empty_ok);
 
-        let p_lo = first / crate::store::PAGE_ROWS;
-        let p_hi = r2 / crate::store::PAGE_ROWS;
         let n_pages = (p_hi - p_lo + 1) as usize;
         let col_slabs: Vec<Vec<Option<&crate::store::ColSlab>>> = rules
             .iter()
             .map(|rule| sheet.cells().col_page_slices(rule.col, p_lo, p_hi))
             .collect();
+        let has_row_styles = !sheet.row_styles.is_empty();
 
         let mut intervals: Vec<(u32, u32)> = Vec::new();
         for page_idx in 0..n_pages {
@@ -3561,7 +3798,20 @@ impl Filter {
             let span_mask = page_span_mask(lo, hi);
             let mut keep_mask = span_mask;
 
-            for (ri, rule) in rules.iter().enumerate() {
+            for (ri, rule) in rules.iter_mut().enumerate() {
+                let style_info = if rule.needs_style {
+                    styled_ctx.map(|(styles, sys)| {
+                        let sc = sheet.styles.page_col(pi, rule.col);
+                        let uniform_sid = match sc.map(std::sync::Arc::as_ref) {
+                            Some(crate::store::StyleColumn::Uniform(sid)) => Some(*sid),
+                            None if !has_row_styles => Some(rule.col_fb),
+                            _ => None,
+                        };
+                        (styles, sys, sc, uniform_sid, rule.col_fb)
+                    })
+                } else {
+                    None
+                };
                 match col_slabs[ri][page_idx] {
                     None => {
                         if !rule.empty_ok {
@@ -3575,46 +3825,154 @@ impl Filter {
                                 keep_mask[w] &= ns.present[w];
                             }
                         }
-                        for w in 0..4 {
-                            let mut bits = keep_mask[w] & ns.present[w];
-                            while bits != 0 {
-                                let tz = bits.trailing_zeros() as usize;
-                                bits &= bits - 1;
-                                if !rule.passes_f64(ns.get_present(w * 64 + tz)) {
-                                    keep_mask[w] &= !(1u64 << tz);
+                        if let Some((styles, sys, sc, uniform_sid, col_fb)) = style_info {
+                            for w in 0..4 {
+                                let mut bits = keep_mask[w] & ns.present[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let r_off = w * 64 + tz;
+                                    let sid = uniform_sid.unwrap_or_else(|| {
+                                        sc.and_then(|c| c.get(r_off as u32).copied())
+                                            .or_else(|| {
+                                                has_row_styles
+                                                    .then(|| {
+                                                        sheet
+                                                            .row_styles
+                                                            .get(&(base + r_off as u32))
+                                                            .copied()
+                                                    })
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(col_fb)
+                                    });
+                                    if !rule.passes_f64_styled(
+                                        ns.get_present(r_off),
+                                        sid,
+                                        styles,
+                                        sys,
+                                    ) {
+                                        keep_mask[w] &= !(1u64 << tz);
+                                    }
+                                }
+                            }
+                        } else {
+                            for w in 0..4 {
+                                let mut bits = keep_mask[w] & ns.present[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    if !rule.passes_f64(ns.get_present(w * 64 + tz)) {
+                                        keep_mask[w] &= !(1u64 << tz);
+                                    }
                                 }
                             }
                         }
                     }
                     Some(crate::store::ColSlab::Values(vs)) => {
                         if let Some((codes, dict)) = vs.dict_text() {
-                            let mut dict_pass = [false; crate::store::DICT_TEXT_TABLE_LEN];
-                            dict_pass[0] = rule.empty_ok;
-                            let mut any_pass = rule.empty_ok;
-                            let mut all_pass = rule.empty_ok;
-                            for (code, val) in dict.iter().enumerate().skip(1) {
-                                let ok = rule.passes(val);
-                                dict_pass[code] = ok;
-                                any_pass |= ok;
-                                all_pass &= ok;
-                            }
-                            if !any_pass {
-                                keep_mask = [0; 4];
-                                break;
-                            }
-                            if all_pass {
-                                continue;
-                            }
-                            let clen = codes.len();
-                            for w in 0..4 {
-                                let mut bits = keep_mask[w];
-                                while bits != 0 {
-                                    let tz = bits.trailing_zeros() as usize;
-                                    bits &= bits - 1;
-                                    let r_off = w * 64 + tz;
-                                    let code = if r_off < clen { codes[r_off] as usize } else { 0 };
-                                    if !dict_pass[code] {
-                                        keep_mask[w] &= !(1u64 << tz);
+                            if let Some((styles, sys, sc, uniform_sid, col_fb)) = style_info {
+                                if let Some(sid) = uniform_sid {
+                                    let mut dict_pass = [false; crate::store::DICT_TEXT_TABLE_LEN];
+                                    dict_pass[0] = rule.empty_ok;
+                                    let mut any_pass = rule.empty_ok;
+                                    let mut all_pass = rule.empty_ok;
+                                    for (code, val) in dict.iter().enumerate().skip(1) {
+                                        let ok = rule.passes_styled(val, sid, styles, sys);
+                                        dict_pass[code] = ok;
+                                        any_pass |= ok;
+                                        all_pass &= ok;
+                                    }
+                                    if !any_pass {
+                                        keep_mask = [0; 4];
+                                        break;
+                                    }
+                                    if all_pass {
+                                        continue;
+                                    }
+                                    let clen = codes.len();
+                                    for w in 0..4 {
+                                        let mut bits = keep_mask[w];
+                                        while bits != 0 {
+                                            let tz = bits.trailing_zeros() as usize;
+                                            bits &= bits - 1;
+                                            let r_off = w * 64 + tz;
+                                            let code = if r_off < clen {
+                                                codes[r_off] as usize
+                                            } else {
+                                                0
+                                            };
+                                            if !dict_pass[code] {
+                                                keep_mask[w] &= !(1u64 << tz);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let clen = codes.len();
+                                    for w in 0..4 {
+                                        let mut bits = keep_mask[w];
+                                        while bits != 0 {
+                                            let tz = bits.trailing_zeros() as usize;
+                                            bits &= bits - 1;
+                                            let r_off = w * 64 + tz;
+                                            let code = if r_off < clen {
+                                                codes[r_off] as usize
+                                            } else {
+                                                0
+                                            };
+                                            let ok = if code == 0 {
+                                                rule.empty_ok
+                                            } else {
+                                                let sid = sc
+                                                    .and_then(|c| c.get(r_off as u32).copied())
+                                                    .or_else(|| {
+                                                        has_row_styles
+                                                            .then(|| {
+                                                                sheet
+                                                                    .row_styles
+                                                                    .get(&(base + r_off as u32))
+                                                                    .copied()
+                                                            })
+                                                            .flatten()
+                                                    })
+                                                    .unwrap_or(col_fb);
+                                                rule.passes_styled(&dict[code], sid, styles, sys)
+                                            };
+                                            if !ok {
+                                                keep_mask[w] &= !(1u64 << tz);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let mut dict_pass = [false; crate::store::DICT_TEXT_TABLE_LEN];
+                                dict_pass[0] = rule.empty_ok;
+                                let mut any_pass = rule.empty_ok;
+                                let mut all_pass = rule.empty_ok;
+                                for (code, val) in dict.iter().enumerate().skip(1) {
+                                    let ok = rule.passes(val);
+                                    dict_pass[code] = ok;
+                                    any_pass |= ok;
+                                    all_pass &= ok;
+                                }
+                                if !any_pass {
+                                    keep_mask = [0; 4];
+                                    break;
+                                }
+                                if all_pass {
+                                    continue;
+                                }
+                                let clen = codes.len();
+                                for w in 0..4 {
+                                    let mut bits = keep_mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        let r_off = w * 64 + tz;
+                                        let code = if r_off < clen { codes[r_off] as usize } else { 0 };
+                                        if !dict_pass[code] {
+                                            keep_mask[w] &= !(1u64 << tz);
+                                        }
                                     }
                                 }
                             }
@@ -3624,16 +3982,47 @@ impl Filter {
                                     keep_mask[w] &= vs.present[w];
                                 }
                             }
-                            for w in 0..4 {
-                                let mut bits = keep_mask[w] & vs.present[w];
-                                while bits != 0 {
-                                    let tz = bits.trailing_zeros() as usize;
-                                    bits &= bits - 1;
-                                    if vs
-                                        .get_val_cow(w * 64 + tz)
-                                        .is_none_or(|v| !rule.passes(v.as_ref()))
-                                    {
-                                        keep_mask[w] &= !(1u64 << tz);
+                            if let Some((styles, sys, sc, uniform_sid, col_fb)) = style_info {
+                                for w in 0..4 {
+                                    let mut bits = keep_mask[w] & vs.present[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        let r_off = w * 64 + tz;
+                                        let sid = uniform_sid.unwrap_or_else(|| {
+                                            sc.and_then(|c| c.get(r_off as u32).copied())
+                                                .or_else(|| {
+                                                    has_row_styles
+                                                        .then(|| {
+                                                            sheet
+                                                                .row_styles
+                                                                .get(&(base + r_off as u32))
+                                                                .copied()
+                                                        })
+                                                        .flatten()
+                                                })
+                                                .unwrap_or(col_fb)
+                                        });
+                                        if vs
+                                            .get_val_cow(r_off)
+                                            .is_none_or(|v| !rule.passes_styled(v.as_ref(), sid, styles, sys))
+                                        {
+                                            keep_mask[w] &= !(1u64 << tz);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for w in 0..4 {
+                                    let mut bits = keep_mask[w] & vs.present[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        if vs
+                                            .get_val_cow(w * 64 + tz)
+                                            .is_none_or(|v| !rule.passes(v.as_ref()))
+                                        {
+                                            keep_mask[w] &= !(1u64 << tz);
+                                        }
                                     }
                                 }
                             }
@@ -3646,16 +4035,47 @@ impl Filter {
                                 keep_mask[w] &= pm[w];
                             }
                         }
-                        for w in 0..4 {
-                            let mut bits = keep_mask[w] & pm[w];
-                            while bits != 0 {
-                                let tz = bits.trailing_zeros() as usize;
-                                bits &= bits - 1;
-                                if cs
-                                    .value_ref(w * 64 + tz)
-                                    .is_none_or(|v| !rule.passes(v.as_ref()))
-                                {
-                                    keep_mask[w] &= !(1u64 << tz);
+                        if let Some((styles, sys, sc, uniform_sid, col_fb)) = style_info {
+                            for w in 0..4 {
+                                let mut bits = keep_mask[w] & pm[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let r_off = w * 64 + tz;
+                                    let sid = uniform_sid.unwrap_or_else(|| {
+                                        sc.and_then(|c| c.get(r_off as u32).copied())
+                                            .or_else(|| {
+                                                has_row_styles
+                                                    .then(|| {
+                                                        sheet
+                                                            .row_styles
+                                                            .get(&(base + r_off as u32))
+                                                            .copied()
+                                                    })
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(col_fb)
+                                    });
+                                    if cs
+                                        .value_ref(r_off)
+                                        .is_none_or(|v| !rule.passes_styled(v.as_ref(), sid, styles, sys))
+                                    {
+                                        keep_mask[w] &= !(1u64 << tz);
+                                    }
+                                }
+                            }
+                        } else {
+                            for w in 0..4 {
+                                let mut bits = keep_mask[w] & pm[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    if cs
+                                        .value_ref(w * 64 + tz)
+                                        .is_none_or(|v| !rule.passes(v.as_ref()))
+                                    {
+                                        keep_mask[w] &= !(1u64 << tz);
+                                    }
                                 }
                             }
                         }
@@ -3742,7 +4162,7 @@ impl Filter {
             && self.top_filters.is_empty()
             && self.dynamic_filters.is_empty()
         {
-            return self.hidden_row_intervals(sheet);
+            return self.hidden_row_intervals_skip_styled(sheet, Some((styles, sys)), None);
         }
         let (r1, c1, r2_raw, c2) = self.range;
         if r1 >= r2_raw {
@@ -3762,9 +4182,9 @@ impl Filter {
             .map(|(&col, _)| col)
             .collect();
         let mut hidden = if or_cols.is_empty() {
-            self.hidden_row_intervals(sheet)
+            self.hidden_row_intervals_skip_styled(sheet, Some((styles, sys)), None)
         } else {
-            self.hidden_row_intervals_skip(sheet, Some(&or_cols))
+            self.hidden_row_intervals_skip_styled(sheet, Some((styles, sys)), Some(&or_cols))
         };
 
         let mut col_merges: HashMap<u32, ColMergeIndex> = HashMap::new();
@@ -4356,9 +4776,9 @@ impl Filter {
                                 let tz = bits.trailing_zeros() as usize;
                                 bits &= bits - 1;
                                 let r_off = (w * 64 + tz) as u32;
-                                let is_date_fmt = match uniform_is_date {
-                                    Some(b) => b,
-                                    None => {
+                                let (sid, is_date_fmt) = match (uniform_sid, uniform_is_date) {
+                                    (Some(sid), Some(b)) => (sid, b),
+                                    _ => {
                                         let sid = sc
                                             .and_then(|c| c.get(r_off).copied())
                                             .or_else(|| {
@@ -4367,7 +4787,7 @@ impl Filter {
                                                     .flatten()
                                             })
                                             .unwrap_or(col_fb);
-                                        is_date_sid(sid)
+                                        (sid, is_date_sid(sid))
                                     }
                                 };
                                 let ok = match slab.value_ref(r_off) {
@@ -4376,7 +4796,9 @@ impl Filter {
                                         let val = val_cow.as_ref();
                                         let date_hit = is_date_fmt
                                             && matches!(val, Value::Number(n) if match_date_serial(*n));
-                                        date_hit || allow_opt.is_some_and(|a| a.matches_value(val))
+                                        date_hit
+                                            || allow_opt
+                                                .is_some_and(|a| a.matches_styled_value(val, sid, styles, sys))
                                     }
                                 };
                                 if !ok {
@@ -4437,7 +4859,7 @@ impl Filter {
                         };
                         let allow_matched = or_allows
                             .get(&col)
-                            .is_some_and(|a| a.matches_value(val));
+                            .is_some_and(|a| a.matches_styled_value(val, sid, styles, sys));
                         if !(date_matched || allow_matched) {
                             keep = false;
                             break;
@@ -4715,8 +5137,74 @@ pub fn cascading_column_choices(
     )
 }
 
-/// 级联筛选候选项（含同类项计数）：仅收集满足**其他列**筛选条件的行，
-/// 返回 `(原始显示键, 带数字/日期格式展示标签, 同类项行数)` 及是否纯数值列。
+/// Compute rows hidden by all OTHER active filters affecting `filter` on `sheet`:
+/// (1) other columns of `filter` itself (`filter.without_col(col)`), AND
+/// (2) any active sibling worksheet/table filter whose data rows overlap `filter.range`.
+pub fn other_active_filter_hidden_with_styles(
+    sheet: &Sheet,
+    styles: &crate::style::StyleTable,
+    sys: crate::model::DateSystem,
+    filter: &Filter,
+    col: u32,
+) -> Option<crate::layout::HiddenIndices> {
+    let mut intervals: Vec<(u32, u32)> = Vec::new();
+    let other = filter.without_col(col);
+    if other.has_any_active() {
+        intervals.extend_from_slice(
+            other
+                .hidden_row_intervals_with_styles(sheet, styles, sys)
+                .intervals(),
+        );
+    }
+    for sib in sheet.filters() {
+        if sib.range != filter.range
+            && sib.has_any_active()
+            && sib.range.2 > filter.range.0
+            && sib.range.0 < filter.range.2
+        {
+            intervals.extend_from_slice(
+                sib.hidden_row_intervals_with_styles(sheet, styles, sys)
+                    .intervals(),
+            );
+        }
+    }
+    (!intervals.is_empty()).then(|| crate::layout::HiddenIndices::from_intervals(intervals))
+}
+
+/// Workbook-context variant of [`other_active_filter_hidden_with_styles`] (supports cross-sheet formula CF).
+pub fn other_active_filter_hidden_in_workbook(
+    wb: &crate::Workbook,
+    sheet_idx: usize,
+    filter: &Filter,
+    col: u32,
+) -> Option<crate::layout::HiddenIndices> {
+    let sheet = wb.sheets.get(sheet_idx)?;
+    let mut intervals: Vec<(u32, u32)> = Vec::new();
+    let other = filter.without_col(col);
+    if other.has_any_active() {
+        intervals.extend_from_slice(
+            other
+                .hidden_row_intervals_in_workbook(wb, sheet_idx)
+                .intervals(),
+        );
+    }
+    for sib in sheet.filters() {
+        if sib.range != filter.range
+            && sib.has_any_active()
+            && sib.range.2 > filter.range.0
+            && sib.range.0 < filter.range.2
+        {
+            intervals.extend_from_slice(
+                sib.hidden_row_intervals_in_workbook(wb, sheet_idx)
+                    .intervals(),
+            );
+        }
+    }
+    (!intervals.is_empty()).then(|| crate::layout::HiddenIndices::from_intervals(intervals))
+}
+
+/// 级联筛选候选项（含同类项计数）：仅收集满足**其他列及其他同表活跃筛选**条件的行，
+/// 返回 `(格式化显示键, 展示标签, 同类项行数)` 及是否纯数值列。
 pub fn cascading_column_choices_with_counts(
     sheet: &Sheet,
     filter: &Filter,
@@ -4724,12 +5212,7 @@ pub fn cascading_column_choices_with_counts(
     styles: &crate::style::StyleTable,
     sys: crate::model::DateSystem,
 ) -> (Vec<(String, String, u32)>, bool) {
-    let other = filter.without_col(col);
-    let other_hidden = if other.has_any_active() {
-        Some(other.hidden_row_intervals_with_styles(sheet, styles, sys))
-    } else {
-        None
-    };
+    let other_hidden = other_active_filter_hidden_with_styles(sheet, styles, sys, filter, col);
     cascading_column_choices_with_counts_and_hidden(
         sheet,
         filter.range,
@@ -4738,6 +5221,302 @@ pub fn cascading_column_choices_with_counts(
         sys,
         other_hidden.as_ref(),
     )
+}
+
+/// Shared styled-display accumulator for both cascading (`<=100k` / active cascade) and
+/// non-cascading (`>100k` `FilterColumn`) dropdown choices so formatted display keys and
+/// deduplication (e.g. `1.001` & `1.004` with `"0.00"` -> single `"1.00"` item with count 2)
+/// are 100% unified with [`AllowsMatcher::matches_styled_value`].
+struct StyledChoiceAcc<'a> {
+    sid_is_general: Vec<Option<bool>>,
+    num_styled: FxHashMap<(u64, u16), (f64, u32)>,
+    text_styled: FxHashMap<(&'a str, u16), u32>,
+    ptr_styled: FxHashMap<(usize, u16), (&'a str, u32)>,
+    special_styled: Vec<(&'static str, Value, u16, u32)>,
+    empty_count: u32,
+}
+
+impl<'a> StyledChoiceAcc<'a> {
+    fn new(style_len: usize, est_text: usize) -> Self {
+        Self {
+            sid_is_general: vec![None; style_len.max(1)],
+            num_styled: FxHashMap::default(),
+            text_styled: FxHashMap::with_capacity_and_hasher(est_text, Default::default()),
+            ptr_styled: FxHashMap::default(),
+            special_styled: Vec::new(),
+            empty_count: 0,
+        }
+    }
+
+    #[inline]
+    fn norm_sid(&mut self, sid: u16, styles: &crate::style::StyleTable) -> u16 {
+        let idx = usize::from(sid);
+        if idx >= self.sid_is_general.len() {
+            self.sid_is_general.resize(idx + 1, None);
+        }
+        let is_gen = *self.sid_is_general[idx]
+            .get_or_insert_with(|| is_general_format(&styles.get(sid).format));
+        if is_gen { 0 } else { sid }
+    }
+
+    #[inline]
+    fn record_num(&mut self, n: f64, sid: u16, cnt: u32, styles: &crate::style::StyleTable) {
+        let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
+        let eff_sid = self.norm_sid(sid, styles);
+        self.num_styled
+            .entry((nb, eff_sid))
+            .and_modify(|e| e.1 = e.1.saturating_add(cnt))
+            .or_insert((n, cnt));
+    }
+
+    #[inline]
+    fn record_val(
+        &mut self,
+        v: &'a Value,
+        sid: u16,
+        cnt: u32,
+        styles: &crate::style::StyleTable,
+    ) {
+        match v {
+            Value::Empty => {
+                self.empty_count = self.empty_count.saturating_add(cnt);
+            }
+            Value::Number(n) => {
+                self.record_num(*n, sid, cnt, styles);
+            }
+            Value::Text(s) => {
+                let s_ref: &'a str = s.as_ref();
+                if s_ref.is_empty() {
+                    self.empty_count = self.empty_count.saturating_add(cnt);
+                } else {
+                    let eff_sid = self.norm_sid(sid, styles);
+                    if std::sync::Arc::strong_count(s) > 1 {
+                        let ptr = s.as_ptr() as usize;
+                        self.ptr_styled
+                            .entry((ptr, eff_sid))
+                            .and_modify(|e| e.1 = e.1.saturating_add(cnt))
+                            .or_insert((s_ref, cnt));
+                    } else {
+                        self.text_styled
+                            .entry((s_ref, eff_sid))
+                            .and_modify(|c| *c = c.saturating_add(cnt))
+                            .or_insert(cnt);
+                    }
+                }
+            }
+            Value::Bool(true) => {
+                let eff_sid = self.norm_sid(sid, styles);
+                if let Some(slot) = self
+                    .special_styled
+                    .iter_mut()
+                    .find(|(k, _, s, _)| *k == "TRUE" && *s == eff_sid)
+                {
+                    slot.3 = slot.3.saturating_add(cnt);
+                } else {
+                    self.special_styled.push(("TRUE", Value::Bool(true), eff_sid, cnt));
+                }
+            }
+            Value::Bool(false) => {
+                let eff_sid = self.norm_sid(sid, styles);
+                if let Some(slot) = self
+                    .special_styled
+                    .iter_mut()
+                    .find(|(k, _, s, _)| *k == "FALSE" && *s == eff_sid)
+                {
+                    slot.3 = slot.3.saturating_add(cnt);
+                } else {
+                    self.special_styled.push(("FALSE", Value::Bool(false), eff_sid, cnt));
+                }
+            }
+            Value::Error(e) => {
+                let t = e.text();
+                let eff_sid = self.norm_sid(sid, styles);
+                if let Some(slot) = self
+                    .special_styled
+                    .iter_mut()
+                    .find(|(k, _, s, _)| *k == t && *s == eff_sid)
+                {
+                    slot.3 = slot.3.saturating_add(cnt);
+                } else {
+                    self.special_styled.push((t, Value::Error(*e), eff_sid, cnt));
+                }
+            }
+        }
+    }
+
+    fn finish(
+        mut self,
+        styles: &crate::style::StyleTable,
+        sys: crate::model::DateSystem,
+        keep: impl Fn() -> bool,
+    ) -> Option<(Vec<(String, String, u32)>, bool)> {
+        if !keep() {
+            return None;
+        }
+        for ((_, eff_sid), (s_ref, cnt)) in self.ptr_styled {
+            self.text_styled
+                .entry((s_ref, eff_sid))
+                .and_modify(|c| *c = c.saturating_add(cnt))
+                .or_insert(cnt);
+        }
+
+        let mut display_groups: FxHashMap<String, (Option<f64>, u32)> =
+            FxHashMap::with_capacity_and_hasher(
+                self.num_styled.len() + self.text_styled.len() + self.special_styled.len(),
+                Default::default(),
+            );
+        let mut any_nonempty = false;
+        let mut all_numeric = true;
+
+        let mut merge_group = |disp: String, sort_num: Option<f64>, cnt: u32, empty_count: &mut u32| {
+            if disp.is_empty() {
+                *empty_count = empty_count.saturating_add(cnt);
+                return;
+            }
+            display_groups
+                .entry(disp)
+                .and_modify(|e| {
+                    e.1 = e.1.saturating_add(cnt);
+                    e.0 = match (e.0, sort_num) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                })
+                .or_insert((sort_num, cnt));
+        };
+
+        for ((_, eff_sid), (n, cnt)) in self.num_styled {
+            let disp = if eff_sid == 0 {
+                crate::model::format_number(n)
+            } else {
+                crate::style::format_value_in(sys, &Value::Number(n), &styles.get(eff_sid).format)
+            };
+            if disp.is_empty() {
+                self.empty_count = self.empty_count.saturating_add(cnt);
+                continue;
+            }
+            any_nonempty = true;
+            let sort_num = if n.is_finite() {
+                Some(n)
+            } else {
+                all_numeric = false;
+                None
+            };
+            merge_group(disp, sort_num, cnt, &mut self.empty_count);
+        }
+        if !keep() {
+            return None;
+        }
+        for ((s_ref, eff_sid), cnt) in self.text_styled {
+            let trimmed = s_ref.trim();
+            let parsed = parse_fast_f64(trimmed);
+            if parsed.is_none() {
+                all_numeric = false;
+            }
+            let disp = if eff_sid == 0 {
+                s_ref.to_owned()
+            } else {
+                crate::style::format_value_in(
+                    sys,
+                    &Value::Text(s_ref.into()),
+                    &styles.get(eff_sid).format,
+                )
+            };
+            if !disp.is_empty() {
+                any_nonempty = true;
+            }
+            merge_group(disp, parsed, cnt, &mut self.empty_count);
+        }
+        for (_, val, eff_sid, cnt) in self.special_styled {
+            any_nonempty = true;
+            all_numeric = false;
+            let disp = if eff_sid == 0 {
+                val.display()
+            } else {
+                crate::style::format_value_in(sys, &val, &styles.get(eff_sid).format)
+            };
+            merge_group(disp, None, cnt, &mut self.empty_count);
+        }
+        if !keep() {
+            return None;
+        }
+
+        let mut num_items: Vec<(f64, String, u32)> = Vec::new();
+        let mut txt_items: Vec<(String, u32)> = Vec::new();
+        for (disp, (sort_num, cnt)) in display_groups {
+            if let Some(x) = sort_num {
+                num_items.push((x, disp, cnt));
+            } else {
+                txt_items.push((disp, cnt));
+            }
+        }
+
+        let seen_empty = self.empty_count > 0;
+        let mut out: Vec<(String, String, u32)> =
+            Vec::with_capacity(usize::from(seen_empty) + num_items.len() + txt_items.len());
+        if seen_empty {
+            out.push((String::new(), String::new(), self.empty_count));
+        }
+
+        if num_items.len() > 8_192 {
+            let mut idx: Vec<(u64, u32)> = num_items
+                .iter()
+                .enumerate()
+                .map(|(i, (x, ..))| (x.to_bits(), i as u32))
+                .collect();
+            let nref = num_items.as_slice();
+            parallel_stable_sort(&mut idx, &|a, b| {
+                f64::from_bits(a.0)
+                    .total_cmp(&f64::from_bits(b.0))
+                    .then_with(|| nref[a.1 as usize].1.cmp(&nref[b.1 as usize].1))
+            });
+            let mut slots: Vec<Option<(String, u32)>> =
+                num_items.into_iter().map(|(_, k, cnt)| Some((k, cnt))).collect();
+            for (_, i) in idx {
+                let (k, cnt) = slots[i as usize].take().unwrap();
+                out.push((k.clone(), k, cnt));
+            }
+        } else {
+            num_items.sort_unstable_by(|(an, a, _), (bn, b, _)| {
+                an.total_cmp(bn).then_with(|| a.cmp(b))
+            });
+            for (_, k, cnt) in num_items {
+                out.push((k.clone(), k, cnt));
+            }
+        }
+
+        if txt_items.len() > 8_192 {
+            let mut idx: Vec<(u64, u32)> = txt_items
+                .iter()
+                .enumerate()
+                .map(|(i, (s, _))| (prefix_u64(s.as_bytes()), i as u32))
+                .collect();
+            let tref = txt_items.as_slice();
+            parallel_stable_sort(&mut idx, &|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| tref[a.1 as usize].0.cmp(&tref[b.1 as usize].0))
+            });
+            let mut slots: Vec<Option<(String, u32)>> =
+                txt_items.into_iter().map(Some).collect();
+            for (_, i) in idx {
+                let (k, cnt) = slots[i as usize].take().unwrap();
+                out.push((k.clone(), k, cnt));
+            }
+        } else {
+            txt_items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (k, cnt) in txt_items {
+                out.push((k.clone(), k, cnt));
+            }
+        }
+
+        group_filter_choices(
+            out.iter_mut().map(|(key, _, count)| (key.as_str(), count)),
+            &keep,
+        )?;
+        out.retain(|(_, _, count)| *count != 0);
+        Some((out, any_nonempty && all_numeric))
+    }
 }
 
 /// 在已预计算 `other_hidden`（其他列筛选隐藏行）的前提下收集级联候选项及每项计数。
@@ -4793,6 +5572,225 @@ pub fn cascading_column_choices_with_counts_and_hidden(
         }
         _ => (col_slabs.len() * 64).min(4096),
     };
+
+    let has_styled = styles.len() > 1
+        && (col_has_non_general_style(sheet, col, p_lo, p_hi, styles)
+            || merges.spans().iter().any(|&(mr1, _, mc1)| {
+                !is_general_format(&styles.get(sheet.style_of(mr1, mc1)).format)
+            }));
+    if has_styled {
+        let mut acc = StyledChoiceAcc::new(styles.len(), est_text);
+        if merges.is_empty() {
+            let has_row_styles = !sheet.row_styles.is_empty();
+            let col_fb = sheet.col_styles.get(&col).copied().unwrap_or(0);
+            for &(va, vb) in &vis_intervals {
+                let vp_lo = va / crate::store::PAGE_ROWS;
+                let vp_hi = vb / crate::store::PAGE_ROWS;
+                for pi in vp_lo..=vp_hi {
+                    let base = pi * crate::store::PAGE_ROWS;
+                    let lo = va.saturating_sub(base) as usize;
+                    let hi = (vb - base).min(crate::store::PAGE_ROWS - 1) as usize;
+                    let span_rows = (hi - lo + 1) as u32;
+                    let Some(slab) = col_slabs[(pi - p_lo) as usize] else {
+                        acc.empty_count = acc.empty_count.saturating_add(span_rows);
+                        continue;
+                    };
+                    let end = (hi + 1).min(slab.len());
+                    if lo >= end {
+                        acc.empty_count = acc.empty_count.saturating_add(span_rows);
+                        continue;
+                    }
+                    acc.empty_count = acc.empty_count.saturating_add((hi + 1 - end) as u32);
+
+                    let sc = sheet.styles.page_col(pi, col);
+                    let uniform_sid = match sc.map(std::sync::Arc::as_ref) {
+                        Some(crate::store::StyleColumn::Uniform(sid)) => Some(*sid),
+                        None if !has_row_styles => Some(col_fb),
+                        _ => None,
+                    };
+                    let row_sid = |r_off: usize| -> u16 {
+                        if let Some(sid) = uniform_sid {
+                            return sid;
+                        }
+                        sc.and_then(|c| c.get(r_off as u32).copied())
+                            .or_else(|| {
+                                has_row_styles
+                                    .then(|| sheet.row_styles.get(&(base + r_off as u32)).copied())
+                                    .flatten()
+                            })
+                            .unwrap_or(col_fb)
+                    };
+
+                    let hi_idx = end - 1;
+                    let start_w = lo / 64;
+                    let end_w = hi_idx / 64;
+                    let span_present_cap = (end - lo) as u32;
+
+                    match slab {
+                        crate::store::ColSlab::Numbers(ns) => {
+                            let mut present_cnt = 0u32;
+                            for w in start_w..=end_w {
+                                let mut bits = ns.present[w];
+                                if w == start_w {
+                                    bits &= !0u64 << (lo % 64);
+                                }
+                                if w == end_w && (hi_idx % 64) < 63 {
+                                    bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                                }
+                                present_cnt = present_cnt.saturating_add(bits.count_ones());
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let r_off = w * 64 + tz;
+                                    acc.record_num(ns.get_present(r_off), row_sid(r_off), 1, styles);
+                                }
+                            }
+                            acc.empty_count = acc
+                                .empty_count
+                                .saturating_add(span_present_cap.saturating_sub(present_cnt));
+                        }
+                        crate::store::ColSlab::Values(vs) => {
+                            if let Some((codes, dict)) = vs.dict_text() {
+                                if let Some(sid) = uniform_sid {
+                                    let mut code_counts =
+                                        [0u32; crate::store::DICT_TEXT_TABLE_LEN];
+                                    for &code in &codes[lo..end] {
+                                        code_counts[code as usize] += 1;
+                                    }
+                                    acc.empty_count = acc.empty_count.saturating_add(code_counts[0]);
+                                    for (code, &cnt) in
+                                        code_counts.iter().enumerate().take(dict.len()).skip(1)
+                                    {
+                                        if cnt > 0 {
+                                            acc.record_val(&dict[code], sid, cnt, styles);
+                                        }
+                                    }
+                                } else {
+                                    for r_off in lo..end {
+                                        let code = codes[r_off] as usize;
+                                        if code == 0 {
+                                            acc.empty_count = acc.empty_count.saturating_add(1);
+                                        } else {
+                                            acc.record_val(&dict[code], row_sid(r_off), 1, styles);
+                                        }
+                                    }
+                                }
+                            } else {
+                                let mut present_cnt = 0u32;
+                                for w in start_w..=end_w {
+                                    let mut bits = vs.present[w];
+                                    if w == start_w {
+                                        bits &= !0u64 << (lo % 64);
+                                    }
+                                    if w == end_w && (hi_idx % 64) < 63 {
+                                        bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                                    }
+                                    present_cnt = present_cnt.saturating_add(bits.count_ones());
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        let r_off = w * 64 + tz;
+                                        match vs.get_view(r_off) {
+                                            Some(crate::store::CellView::Number(n)) => {
+                                                acc.record_num(n, row_sid(r_off), 1, styles);
+                                            }
+                                            Some(crate::store::CellView::Value(v)) => {
+                                                acc.record_val(v, row_sid(r_off), 1, styles);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                acc.empty_count = acc
+                                    .empty_count
+                                    .saturating_add(span_present_cap.saturating_sub(present_cnt));
+                            }
+                        }
+                        crate::store::ColSlab::Mixed(cs) => {
+                            let pm = cs.row_mask();
+                            let mut present_cnt = 0u32;
+                            for w in start_w..=end_w {
+                                let mut bits = pm[w];
+                                if w == start_w {
+                                    bits &= !0u64 << (lo % 64);
+                                }
+                                if w == end_w && (hi_idx % 64) < 63 {
+                                    bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                                }
+                                present_cnt = present_cnt.saturating_add(bits.count_ones());
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let r_off = w * 64 + tz;
+                                    match cs.get_view(r_off) {
+                                        Some(crate::store::CellView::Number(n))
+                                        | Some(crate::store::CellView::Shared {
+                                            value: crate::store::SharedCellValue::Number(n),
+                                            ..
+                                        }) => {
+                                            acc.record_num(n, row_sid(r_off), 1, styles);
+                                        }
+                                        Some(crate::store::CellView::Shared {
+                                            value: crate::store::SharedCellValue::Empty,
+                                            ..
+                                        }) => {
+                                            acc.empty_count = acc.empty_count.saturating_add(1);
+                                        }
+                                        Some(crate::store::CellView::Value(v))
+                                        | Some(crate::store::CellView::Shared {
+                                            value: crate::store::SharedCellValue::Value(v),
+                                            ..
+                                        }) => {
+                                            acc.record_val(v, row_sid(r_off), 1, styles);
+                                        }
+                                        Some(crate::store::CellView::Cell(c)) => {
+                                            acc.record_val(&c.value, row_sid(r_off), 1, styles);
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                            acc.empty_count = acc
+                                .empty_count
+                                .saturating_add(span_present_cap.saturating_sub(present_cnt));
+                        }
+                    }
+                }
+            }
+        } else {
+            for &(va, vb) in &vis_intervals {
+                for r in va..=vb {
+                    let (eff_r, eff_c) = merges.resolve(r, col);
+                    let sid = sheet.style_of(eff_r, eff_c);
+                    match sheet.get_view(eff_r, eff_c) {
+                        None
+                        | Some(crate::store::CellView::Shared {
+                            value: crate::store::SharedCellValue::Empty,
+                            ..
+                        }) => acc.empty_count = acc.empty_count.saturating_add(1),
+                        Some(crate::store::CellView::Number(n))
+                        | Some(crate::store::CellView::Shared {
+                            value: crate::store::SharedCellValue::Number(n),
+                            ..
+                        }) => {
+                            acc.record_num(n, sid, 1, styles);
+                        }
+                        Some(crate::store::CellView::Value(v))
+                        | Some(crate::store::CellView::Shared {
+                            value: crate::store::SharedCellValue::Value(v),
+                            ..
+                        }) => {
+                            acc.record_val(v, sid, 1, styles);
+                        }
+                        Some(crate::store::CellView::Cell(c)) => {
+                            acc.record_val(&c.value, sid, 1, styles);
+                        }
+                    }
+                }
+            }
+        }
+        return acc.finish(styles, sys, || true).unwrap();
+    }
     let mut text_counts: FxHashMap<&str, TextAcc> =
         FxHashMap::with_capacity_and_hasher(est_text, Default::default());
     let mut ptr_counts: FxHashMap<usize, (&str, u32, u16, u32)> = FxHashMap::default();
@@ -5795,12 +6793,7 @@ pub fn collect_column_dates_and_colors_for_filter(
     filter: &Filter,
     col: u32,
 ) -> ColumnFilterMeta {
-    let other = filter.without_col(col);
-    let other_hidden = if other.has_any_active() {
-        Some(other.hidden_row_intervals_with_styles(sheet, styles, sys))
-    } else {
-        None
-    };
+    let other_hidden = other_active_filter_hidden_with_styles(sheet, styles, sys, filter, col);
     collect_column_dates_and_colors_with_hidden_in(
         sheet,
         styles,
@@ -5822,12 +6815,7 @@ pub fn collect_column_dates_and_colors_for_filter_in_workbook(
     let Some(sheet) = wb.sheets.get(sheet_idx) else {
         return ColumnFilterMeta::default();
     };
-    let other = filter.without_col(col);
-    let other_hidden = if other.has_any_active() {
-        Some(other.hidden_row_intervals_in_workbook(wb, sheet_idx))
-    } else {
-        None
-    };
+    let other_hidden = other_active_filter_hidden_in_workbook(wb, sheet_idx, filter, col);
     collect_column_dates_and_colors_with_hidden_in(
         sheet,
         &wb.styles,
@@ -6366,11 +7354,14 @@ pub fn unique_values(sheet: &Sheet, range: (u32, u32, u32, u32), col: u32) -> Ve
 #[derive(Clone)]
 pub struct FilterColumn {
     pages: Vec<(u32, std::sync::Arc<crate::store::ColSlab>)>,
+    style_pages: Vec<(u32, Option<std::sync::Arc<crate::store::StyleColumn>>)>,
+    col_style: u16,
+    row_styles: crate::layout::AxisStyles,
     header: u32,
     last: u32,
     col: u32,
-    /// 数据区合并块预解析快照 `(mr1, mr2, mc1, anchor_value)`，仅当该列存在数据区合并单元格时非空。
-    merged_overrides: Vec<(u32, u32, u32, Value)>,
+    /// 数据区合并块预解析快照 `(mr1, mr2, mc1, anchor_value, anchor_sid)`，仅当该列存在数据区合并单元格时非空。
+    merged_overrides: Vec<(u32, u32, u32, Value, u16)>,
 }
 
 impl FilterColumn {
@@ -6381,6 +7372,15 @@ impl FilterColumn {
             *base <= last && base.saturating_add(cells.len() as u32) > range.0.saturating_add(1)
         });
         pages.sort_unstable_by_key(|(base, _)| *base);
+        let style_pages = pages
+            .iter()
+            .map(|&(base, _)| {
+                let pi = base / crate::store::PAGE_ROWS;
+                (base, sheet.styles.page_col(pi, col).cloned())
+            })
+            .collect();
+        let col_style = sheet.col_styles.get(&col).copied().unwrap_or(0);
+        let row_styles = sheet.row_styles.clone();
         let merges = ColMergeIndex::for_col(sheet, range.0, last, col);
         let merged_overrides = if merges.is_empty() {
             Vec::new()
@@ -6388,16 +7388,29 @@ impl FilterColumn {
             merges
                 .spans()
                 .iter()
-                .map(|&(mr1, mr2, mc1)| (mr1, mr2, mc1, sheet.value(mr1, mc1)))
+                .map(|&(mr1, mr2, mc1)| {
+                    (mr1, mr2, mc1, sheet.value(mr1, mc1), sheet.style_of(mr1, mc1))
+                })
                 .collect()
         };
-        Self { pages, header: range.0, last, col, merged_overrides }
+        Self {
+            pages,
+            style_pages,
+            col_style,
+            row_styles,
+            header: range.0,
+            last,
+            col,
+            merged_overrides,
+        }
     }
 
     pub fn same_pages(&self, other: &Self) -> bool {
         self.header == other.header
             && self.last == other.last
             && self.col == other.col
+            && self.col_style == other.col_style
+            && self.row_styles == other.row_styles
             && self.merged_overrides == other.merged_overrides
             && self.pages.len() == other.pages.len()
             && self
@@ -6405,6 +7418,17 @@ impl FilterColumn {
                 .iter()
                 .zip(&other.pages)
                 .all(|((a, x), (b, y))| a == b && std::sync::Arc::ptr_eq(x, y))
+            && self.style_pages.len() == other.style_pages.len()
+            && self.style_pages.iter().zip(&other.style_pages).all(
+                |((a, sx), (b, sy))| {
+                    a == b
+                        && match (sx, sy) {
+                            (None, None) => true,
+                            (Some(x), Some(y)) => std::sync::Arc::ptr_eq(x, y),
+                            _ => false,
+                        }
+                },
+            )
     }
 
     #[inline]
@@ -6412,11 +7436,264 @@ impl FilterColumn {
         if self.merged_overrides.is_empty() {
             return false;
         }
-        let idx = self.merged_overrides.partition_point(|&(mr1, _, _, _)| mr1 <= r);
-        let Some(&(mr1, mr2, mc1, _)) = idx.checked_sub(1).and_then(|i| self.merged_overrides.get(i)) else {
+        let idx = self.merged_overrides.partition_point(|&(mr1, _, _, _, _)| mr1 <= r);
+        let Some(&(mr1, mr2, mc1, _, _)) = idx.checked_sub(1).and_then(|i| self.merged_overrides.get(i)) else {
             return false;
         };
         r <= mr2 && (r != mr1 || self.col != mc1)
+    }
+
+    fn has_non_general_style(&self, styles: &crate::style::StyleTable) -> bool {
+        if styles.len() <= 1 {
+            return false;
+        }
+        if !is_general_format(&styles.get(self.col_style).format) {
+            return true;
+        }
+        if !self.row_styles.is_empty() {
+            let first = self.header.saturating_add(1);
+            for sp in self.row_styles.spans() {
+                if sp.end < first {
+                    continue;
+                }
+                if sp.start > self.last {
+                    break;
+                }
+                if !is_general_format(&styles.get(sp.style_id).format) {
+                    return true;
+                }
+            }
+        }
+        if self
+            .merged_overrides
+            .iter()
+            .any(|&(_, _, _, _, sid)| !is_general_format(&styles.get(sid).format))
+        {
+            return true;
+        }
+        for (_, sc_opt) in &self.style_pages {
+            if let Some(sc) = sc_opt {
+                match sc.as_ref() {
+                    crate::store::StyleColumn::Uniform(sid) => {
+                        if !is_general_format(&styles.get(*sid).format) {
+                            return true;
+                        }
+                    }
+                    crate::store::StyleColumn::Sparse { ids, .. } => {
+                        if ids
+                            .iter()
+                            .any(|&sid| !is_general_format(&styles.get(sid).format))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Collect formatted display choices `(display_key, display_label, count)` for large
+    /// (`>100k`) non-cascading columns while preserving date/number/percent/currency formats
+    /// and deduplicating visually identical formatted values identically to cascading choices.
+    pub fn choices_with_counts_styled_while(
+        self,
+        styles: &crate::style::StyleTable,
+        sys: crate::model::DateSystem,
+        keep: impl Fn() -> bool,
+    ) -> Option<(Vec<(String, String, u32)>, bool)> {
+        if !self.has_non_general_style(styles) {
+            let (raw, numeric) = self.choices_with_counts_while(keep)?;
+            let out = raw
+                .into_iter()
+                .map(|(k, cnt)| (k.clone(), k, cnt))
+                .collect();
+            return Some((out, numeric));
+        }
+
+        let est_text = match self.pages.first().map(|(_, s)| s.as_ref()) {
+            Some(crate::store::ColSlab::Values(vs))
+                if !vs.is_dict_text() && vs.occupied_count() > 128 =>
+            {
+                (self.pages.len() * 256).min(131_072)
+            }
+            _ => (self.pages.len() * 64).min(4096),
+        };
+        let mut acc = StyledChoiceAcc::new(styles.len(), est_text);
+        let mut counted_rows = 0u32;
+        let has_merges = !self.merged_overrides.is_empty();
+        let has_row_styles = !self.row_styles.is_empty();
+        let col_fb = self.col_style;
+
+        for (page_i, &(base, ref cells)) in self.pages.iter().enumerate() {
+            if !keep() {
+                return None;
+            }
+            let start = self.header.saturating_add(1).saturating_sub(base) as usize;
+            if self.last < base || start >= cells.len() {
+                continue;
+            }
+            let end = ((self.last - base) as usize + 1).min(cells.len());
+            if start >= end {
+                continue;
+            }
+            let hi = end - 1;
+            let start_w = start / 64;
+            let end_w = hi / 64;
+            let sc = self.style_pages.get(page_i).and_then(|(_, s)| s.as_ref());
+            let uniform_sid = match sc.map(std::sync::Arc::as_ref) {
+                Some(crate::store::StyleColumn::Uniform(sid)) => Some(*sid),
+                None if !has_row_styles => Some(col_fb),
+                _ => None,
+            };
+            let row_sid = |r_off: usize| -> u16 {
+                if let Some(sid) = uniform_sid {
+                    return sid;
+                }
+                sc.and_then(|c| c.get(r_off as u32).copied())
+                    .or_else(|| {
+                        has_row_styles
+                            .then(|| self.row_styles.get(&(base + r_off as u32)).copied())
+                            .flatten()
+                    })
+                    .unwrap_or(col_fb)
+            };
+
+            match cells.as_ref() {
+                crate::store::ColSlab::Numbers(ns) => {
+                    for w in start_w..=end_w {
+                        let mut bits = ns.present[w];
+                        if w == start_w {
+                            bits &= !0u64 << (start % 64);
+                        }
+                        if w == end_w && (hi % 64) < 63 {
+                            bits &= (1u64 << ((hi % 64) + 1)) - 1;
+                        }
+                        if !has_merges {
+                            counted_rows = counted_rows.saturating_add(bits.count_ones());
+                        }
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let r_off = w * 64 + tz;
+                            if has_merges {
+                                if self.is_slave_row(base + r_off as u32) {
+                                    continue;
+                                }
+                                counted_rows = counted_rows.saturating_add(1);
+                            }
+                            acc.record_num(ns.get_present(r_off), row_sid(r_off), 1, styles);
+                        }
+                    }
+                }
+                crate::store::ColSlab::Values(vs) => {
+                    if let Some((codes, dict)) = vs.dict_text() {
+                        if let Some(sid) = uniform_sid {
+                            let mut code_counts = [0u32; crate::store::DICT_TEXT_TABLE_LEN];
+                            if has_merges {
+                                for r_off in start..end {
+                                    if self.is_slave_row(base + r_off as u32) {
+                                        continue;
+                                    }
+                                    code_counts[codes[r_off] as usize] += 1;
+                                }
+                            } else {
+                                for &code in &codes[start..end] {
+                                    code_counts[code as usize] += 1;
+                                }
+                            }
+                            for (code, &cnt) in
+                                code_counts.iter().enumerate().take(dict.len()).skip(1)
+                            {
+                                if cnt > 0 {
+                                    counted_rows = counted_rows.saturating_add(cnt);
+                                    acc.record_val(&dict[code], sid, cnt, styles);
+                                }
+                            }
+                        } else {
+                            for r_off in start..end {
+                                if has_merges && self.is_slave_row(base + r_off as u32) {
+                                    continue;
+                                }
+                                let code = codes[r_off] as usize;
+                                if code != 0 {
+                                    counted_rows = counted_rows.saturating_add(1);
+                                    acc.record_val(&dict[code], row_sid(r_off), 1, styles);
+                                }
+                            }
+                        }
+                    } else {
+                        vs.for_each_view_in(start, end, |r_off, view| {
+                            if has_merges && self.is_slave_row(base + r_off as u32) {
+                                return;
+                            }
+                            match view {
+                                crate::store::CellView::Number(n) => {
+                                    counted_rows = counted_rows.saturating_add(1);
+                                    acc.record_num(n, row_sid(r_off), 1, styles);
+                                }
+                                crate::store::CellView::Value(v) => {
+                                    counted_rows = counted_rows.saturating_add(1);
+                                    acc.record_val(v, row_sid(r_off), 1, styles);
+                                }
+                                _ => {}
+                            }
+                        });
+                    }
+                }
+                crate::store::ColSlab::Mixed(cs) => {
+                    cs.for_each_view_in(start, end, |r_off, view| {
+                        if has_merges && self.is_slave_row(base + r_off as u32) {
+                            return;
+                        }
+                        match view {
+                            crate::store::CellView::Number(n) => {
+                                counted_rows = counted_rows.saturating_add(1);
+                                acc.record_num(n, row_sid(r_off), 1, styles);
+                            }
+                            crate::store::CellView::Value(v) => {
+                                counted_rows = counted_rows.saturating_add(1);
+                                acc.record_val(v, row_sid(r_off), 1, styles);
+                            }
+                            crate::store::CellView::Cell(cell) => {
+                                counted_rows = counted_rows.saturating_add(1);
+                                acc.record_val(&cell.value, row_sid(r_off), 1, styles);
+                            }
+                            crate::store::CellView::Shared { value, .. } => match value {
+                                crate::store::SharedCellValue::Empty => {
+                                    counted_rows = counted_rows.saturating_add(1);
+                                    acc.empty_count = acc.empty_count.saturating_add(1);
+                                }
+                                crate::store::SharedCellValue::Number(n) => {
+                                    counted_rows = counted_rows.saturating_add(1);
+                                    acc.record_num(n, row_sid(r_off), 1, styles);
+                                }
+                                crate::store::SharedCellValue::Value(v) => {
+                                    counted_rows = counted_rows.saturating_add(1);
+                                    acc.record_val(v, row_sid(r_off), 1, styles);
+                                }
+                            },
+                        }
+                    });
+                }
+            }
+        }
+        for &(mr1, mr2, mc1, ref anchor_val, anchor_sid) in &self.merged_overrides {
+            let slave_count = if mc1 == self.col {
+                mr2.saturating_sub(mr1)
+            } else {
+                mr2.saturating_sub(mr1).saturating_add(1)
+            };
+            if slave_count > 0 {
+                counted_rows = counted_rows.saturating_add(slave_count);
+                acc.record_val(anchor_val, anchor_sid, slave_count, styles);
+            }
+        }
+        let total_rows = self.last.saturating_sub(self.header);
+        if counted_rows < total_rows {
+            acc.empty_count = acc.empty_count.saturating_add(total_rows - counted_rows);
+        }
+        acc.finish(styles, sys, keep)
     }
 
     pub fn choices(self) -> (Vec<String>, bool) {
@@ -6630,7 +7907,7 @@ impl FilterColumn {
                 }
             }
         }
-        for &(mr1, mr2, mc1, ref anchor_val) in &self.merged_overrides {
+        for &(mr1, mr2, mc1, ref anchor_val, _) in &self.merged_overrides {
             let slave_count = if mc1 == self.col {
                 mr2.saturating_sub(mr1)
             } else {
@@ -7461,9 +8738,9 @@ mod tests {
             all_amt,
             vec![
                 ("".into(), "".into(), 2),
-                ("18362.4".into(), "18,362.40".into(), 1),
-                ("20000".into(), "20,000.00".into(), 3),
-                ("30000".into(), "30,000.00".into(), 1),
+                ("18,362.40".into(), "18,362.40".into(), 1),
+                ("20,000.00".into(), "20,000.00".into(), 3),
+                ("30,000.00".into(), "30,000.00".into(), 1),
             ]
         );
         assert_eq!(all_amt.iter().map(|x| x.2).sum::<u32>(), 7);
@@ -7481,8 +8758,8 @@ mod tests {
             cust_a_amt,
             vec![
                 ("".into(), "".into(), 1),
-                ("18362.4".into(), "18,362.40".into(), 1),
-                ("20000".into(), "20,000.00".into(), 2),
+                ("18,362.40".into(), "18,362.40".into(), 1),
+                ("20,000.00".into(), "20,000.00".into(), 2),
             ]
         );
 
@@ -8072,7 +9349,7 @@ mod tests {
         });
         let sys = crate::model::DateSystem::D1900;
 
-        // Reference oracle matching the original per-row semantics.
+        // Reference oracle matching Excel formatted-display key grouping semantics.
         let oracle = |sheet: &Sheet,
                       range: (u32, u32, u32, u32),
                       col: u32,
@@ -8080,7 +9357,7 @@ mod tests {
          -> (Vec<(String, String, u32)>, bool) {
             let (r1, _, r2_raw, _) = range;
             let r2 = effective_filter_last_row(sheet, r1, r2_raw);
-            let mut map: FxHashMap<String, (String, u32)> = FxHashMap::default();
+            let mut map: FxHashMap<String, (Option<f64>, u32)> = FxHashMap::default();
             let mut all_numeric = true;
             let mut any_nonempty = false;
             let merges = ColMergeIndex::for_col(sheet, r1, r2, col);
@@ -8090,34 +9367,33 @@ mod tests {
                 }
                 let (eff_r, eff_c) = merges.resolve(r, col);
                 let v = sheet.value_ref(eff_r, eff_c);
-                let raw_key = v.display();
-                if !raw_key.is_empty() {
+                let sid = sheet.style_of(eff_r, eff_c);
+                let disp_key = cell_filter_display_key(v.as_ref(), sid, &styles, sys);
+                let sort_num = match v.as_ref() {
+                    Value::Number(n) if n.is_finite() => Some(*n),
+                    Value::Text(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+                    _ => None,
+                };
+                if !disp_key.is_empty() {
                     any_nonempty = true;
-                    if !matches!(v.as_ref(), Value::Number(_))
-                        && raw_key.trim().parse::<f64>().is_err()
-                    {
+                    if sort_num.is_none() {
                         all_numeric = false;
                     }
                 }
-                if let Some((_, count)) = map.get_mut(&raw_key) {
-                    *count = count.saturating_add(1);
-                } else {
-                    let lbl = if raw_key.is_empty() {
-                        String::new()
-                    } else {
-                        let fmt = &styles.get(sheet.style_of(eff_r, eff_c)).format;
-                        if fmt.is_empty() || fmt.eq_ignore_ascii_case("General") {
-                            raw_key.clone()
-                        } else {
-                            crate::style::format_value_in(sys, v.as_ref(), fmt)
-                        }
-                    };
-                    map.insert(raw_key, (lbl, 1));
-                }
+                map.entry(disp_key)
+                    .and_modify(|e| {
+                        e.1 = e.1.saturating_add(1);
+                        e.0 = match (e.0, sort_num) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) | (None, Some(a)) => Some(a),
+                            (None, None) => None,
+                        };
+                    })
+                    .or_insert((sort_num, 1));
             }
             let mut pairs: Vec<(Option<f64>, String, String, u32)> = map
                 .into_iter()
-                .map(|(k, (lbl, cnt))| (k.trim().parse::<f64>().ok(), k, lbl, cnt))
+                .map(|(k, (sn, cnt))| (sn, k.clone(), k, cnt))
                 .collect();
             pairs.sort_unstable_by(|(an, a, _, _), (bn, b, _, _)| match (an, bn) {
                 (Some(x), Some(y)) => x.total_cmp(y).then_with(|| a.cmp(b)),
@@ -8721,5 +9997,229 @@ mod tests {
         f_merge.set_col_colors(2, vec![ColorFilter::Fill(Some(orange))]);
         let h_merge = f_merge.hidden_row_intervals_in_workbook(&wb_adv, 0);
         assert_eq!((1..=4).filter(|r| !h_merge.contains(r)).collect::<Vec<_>>(), vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn formatted_display_duplicates_dedup_choices_match_and_roundtrip() {
+        use crate::Workbook;
+        let mut wb = Workbook::new_blank();
+        let fmt_2dec = wb.styles.intern(crate::style::CellStyle {
+            format: "0.00".into(),
+            ..Default::default()
+        });
+        let fmt_date = wb.styles.intern(crate::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        let fmt_pct = wb.styles.intern(crate::style::CellStyle {
+            format: "0%".into(),
+            ..Default::default()
+        });
+        let fmt_curr = wb.styles.intern(crate::style::CellStyle {
+            format: "$#,##0.00".into(),
+            ..Default::default()
+        });
+        let expected_date = crate::style::format_value_in(
+            wb.date_system,
+            &Value::Number(46095.0),
+            "yyyy-mm-dd",
+        );
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Val".into()), formula: None });
+            // Rows 1 & 2 both format as "1.00" (distinct raw floats 1.001 vs 1.004).
+            sh.set(1, 0, Cell { value: Value::Number(1.001), formula: None });
+            sh.set_style(1, 0, fmt_2dec);
+            sh.set(2, 0, Cell { value: Value::Number(1.004), formula: None });
+            sh.set_style(2, 0, fmt_2dec);
+            // Row 3: 2.00
+            sh.set(3, 0, Cell { value: Value::Number(2.0), formula: None });
+            sh.set_style(3, 0, fmt_2dec);
+            // Row 4: General 1 (distinct formatted display key "1")
+            sh.set(4, 0, Cell { value: Value::Number(1.0), formula: None });
+            // Row 5: Date serial 46095
+            sh.set(5, 0, Cell { value: Value::Number(46095.0), formula: None });
+            sh.set_style(5, 0, fmt_date);
+            // Row 6: Percentage 0.15 -> "15%"
+            sh.set(6, 0, Cell { value: Value::Number(0.15), formula: None });
+            sh.set_style(6, 0, fmt_pct);
+            // Row 7: Currency 1234.5 -> "$1,234.50"
+            sh.set(7, 0, Cell { value: Value::Number(1234.5), formula: None });
+            sh.set_style(7, 0, fmt_curr);
+        }
+
+        let range = (0, 0, 7, 0);
+        // 1. Cascading choices deduplicate 1.001 & 1.004 into a single "1.00" (count 2) and keep formatted strings.
+        let (casc, numeric) = cascading_column_choices_with_counts_and_hidden(
+            wb.sheet(0),
+            range,
+            0,
+            &wb.styles,
+            wb.date_system,
+            None,
+        );
+        assert!(numeric);
+        let keys_counts: Vec<(&str, u32)> = casc.iter().map(|(k, _, c)| (k.as_str(), *c)).collect();
+        assert_eq!(
+            keys_counts.iter().filter(|&&(k, _)| k == "1.00").count(),
+            1,
+            "1.001 and 1.004 formatted as 0.00 must appear as ONE '1.00' item: {keys_counts:?}"
+        );
+        assert!(keys_counts.contains(&("1.00", 2)));
+        assert!(keys_counts.contains(&("1", 1)));
+        assert!(keys_counts.contains(&("2.00", 1)));
+        assert!(keys_counts.contains(&(expected_date.as_str(), 1)));
+        assert!(keys_counts.contains(&("15%", 1)));
+        assert!(keys_counts.contains(&("$1,234.50", 1)));
+        assert!(!keys_counts.iter().any(|&(k, _)| k == "46095" || k == "0.15" || k == "1.001" || k == "1.004"));
+
+        // 2. Non-cascading FilterColumn styled path (>100k path) matches cascading choices identically.
+        let col_snap = FilterColumn::new(wb.sheet(0), range, 0);
+        let (col_styled, col_num) = col_snap
+            .choices_with_counts_styled_while(&wb.styles, wb.date_system, || true)
+            .expect("styled choices");
+        assert_eq!(col_num, numeric);
+        let col_keys_counts: Vec<(&str, u32)> =
+            col_styled.iter().map(|(k, _, c)| (k.as_str(), *c)).collect();
+        assert_eq!(col_keys_counts, keys_counts);
+
+        // 3. Filtering allows = {"1.00"} shows BOTH 1.001 (row 1) and 1.004 (row 2), hides all others.
+        let mut f = Filter::new(0, 0, 7, 0);
+        f.allows.insert(0, ["1.00".to_string()].into_iter().collect());
+        assert!(f.allows_need_styles(wb.sheet(0), &wb.styles));
+        let hidden = f.hidden_row_intervals_in_workbook(&wb, 0);
+        let visible: Vec<u32> = (1..=7).filter(|r| !hidden.contains(r)).collect();
+        assert_eq!(visible, vec![1, 2]);
+        assert_eq!(
+            f.hidden_row_intervals_with_styles(wb.sheet(0), &wb.styles, wb.date_system),
+            hidden
+        );
+
+        // 4. Filtering allows = {expected_date, "15%"} shows rows 5 and 6.
+        f.allows.insert(
+            0,
+            [expected_date.clone(), "15%".to_string()].into_iter().collect(),
+        );
+        let hidden_dp = f.hidden_row_intervals_in_workbook(&wb, 0);
+        assert_eq!(
+            (1..=7).filter(|r| !hidden_dp.contains(r)).collect::<Vec<_>>(),
+            vec![5, 6]
+        );
+
+        // 5. XLSX save/reopen roundtrip preserves formatted allows = {"1.00"} and hidden rows.
+        f.allows.insert(0, ["1.00".to_string()].into_iter().collect());
+        wb.sheet_mut(0).filter = Some(f.clone());
+        wb.sheet_mut(0).hidden_rows = hidden.clone();
+        let tmp = std::env::temp_dir().join(format!(
+            "cellan_fmt_dup_rt_{}.xlsx",
+            std::process::id()
+        ));
+        crate::xlsx::save_atomic(&tmp, &wb).expect("save xlsx");
+        let reloaded = crate::xlsx::load(&tmp).expect("load xlsx");
+        let _ = std::fs::remove_file(&tmp);
+        let rf = reloaded.sheet(0).filter.as_ref().expect("filter roundtripped");
+        assert_eq!(rf.allows.get(&0), Some(&HashSet::from(["1.00".to_string()])));
+        assert_eq!(
+            rf.hidden_row_intervals_in_workbook(&reloaded, 0),
+            hidden
+        );
+    }
+
+    #[test]
+    fn side_by_side_tables_cascading_choices_and_meta_exclude_sibling_hidden_rows() {
+        use crate::table::Table;
+        use crate::Workbook;
+
+        let mut wb = Workbook::new_blank();
+        let red_sid = wb.styles.intern(crate::style::CellStyle {
+            fill: Some([255, 0, 0]),
+            ..Default::default()
+        });
+        let blue_sid = wb.styles.intern(crate::style::CellStyle {
+            fill: Some([0, 0, 255]),
+            ..Default::default()
+        });
+        let date_sid = wb.styles.intern(crate::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        {
+            let sh = wb.sheet_mut(0);
+            // Left table A1:B5: keep only rows where col A == "Keep" (rows 1 & 3 visible, rows 2 & 4 hidden).
+            sh.set(0, 0, Cell { value: Value::Text("L".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("LVal".into()), formula: None });
+            for (r, k) in [(1, "Keep"), (2, "Hide"), (3, "Keep"), (4, "Hide")] {
+                sh.set(r, 0, Cell { value: Value::Text(k.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(r as f64), formula: None });
+            }
+            // Right table D1:E5 (side-by-side on overlapping rows 0..=4):
+            // Col D: "ShownA" (r=1, red), "HiddenB" (r=2, blue), "ShownA" (r=3, red), "HiddenC" (r=4, blue)
+            // Col E: dates 2025-01-10 (r=1), 2025-02-20 (r=2), 2025-01-10 (r=3), 2025-03-15 (r=4)
+            sh.set(0, 3, Cell { value: Value::Text("R".into()), formula: None });
+            sh.set(0, 4, Cell { value: Value::Text("Date".into()), formula: None });
+            let right_rows = [
+                (1u32, "ShownA", red_sid, 45667.0),  // 2025-01-10
+                (2u32, "HiddenB", blue_sid, 45708.0), // 2025-02-20
+                (3u32, "ShownA", red_sid, 45667.0),  // 2025-01-10
+                (4u32, "HiddenC", blue_sid, 45731.0), // 2025-03-15
+            ];
+            for (r, txt, sid, dt) in right_rows {
+                sh.set(r, 3, Cell { value: Value::Text(txt.into()), formula: None });
+                sh.set_style(r, 3, sid);
+                sh.set(r, 4, Cell { value: Value::Number(dt), formula: None });
+                sh.set_style(r, 4, date_sid);
+            }
+
+            let mut f_left = Filter::new(0, 0, 4, 1);
+            f_left.allows.insert(0, ["Keep".to_string()].into_iter().collect());
+            sh.tables.push(Table {
+                name: "LeftTbl".into(),
+                display: "LeftTbl".into(),
+                range: (0, 0, 4, 1),
+                header_row: true,
+                columns: vec!["L".into(), "LVal".into()],
+                filter: Some(Box::new(f_left)),
+                ..Default::default()
+            });
+            sh.tables.push(Table {
+                name: "RightTbl".into(),
+                display: "RightTbl".into(),
+                range: (0, 3, 4, 4),
+                header_row: true,
+                columns: vec!["R".into(), "Date".into()],
+                filter: Some(Box::new(Filter::new(0, 3, 4, 4))),
+                ..Default::default()
+            });
+        }
+        {
+            let h = wb.filtered_rows_for_sheet(0);
+            wb.sheet_mut(0).hidden_rows = h;
+        }
+
+        let right_filter = wb.sheet(0).filter_for_range((0, 3, 4, 4)).unwrap().clone();
+        let other_hidden = other_active_filter_hidden_in_workbook(&wb, 0, &right_filter, 3)
+            .expect("sibling filter hides rows 2 and 4");
+        assert!(other_hidden.contains(&2) && other_hidden.contains(&4));
+        assert!(!other_hidden.contains(&1) && !other_hidden.contains(&3));
+
+        // Cascading choices on RightTbl col D must ONLY include "ShownA" (count 2), excluding HiddenB & HiddenC!
+        let (choices, _) = cascading_column_choices_with_counts(
+            wb.sheet(0),
+            &right_filter,
+            3,
+            &wb.styles,
+            wb.date_system,
+        );
+        let pairs: Vec<(&str, u32)> = choices.iter().map(|(k, _, c)| (k.as_str(), *c)).collect();
+        assert_eq!(pairs, vec![("ShownA", 2)]);
+
+        // Date & color metadata on RightTbl must exclude hidden sibling rows 2 & 4!
+        let color_meta = collect_column_dates_and_colors_for_filter_in_workbook(&wb, 0, &right_filter, 3);
+        assert_eq!(color_meta.fill_colors, vec![Some([255, 0, 0])]);
+        assert_eq!(color_meta.fill_color_counts, vec![2]);
+
+        let date_meta = collect_column_dates_and_colors_for_filter_in_workbook(&wb, 0, &right_filter, 4);
+        assert_eq!(date_meta.date_counts.len(), 1);
+        assert_eq!(date_meta.date_counts.values().copied().collect::<Vec<_>>(), vec![2]);
     }
 }

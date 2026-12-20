@@ -4101,6 +4101,11 @@ impl CellShiftOverlay {
                         );
                     }
                 }
+                for si in 0..self.sheets.len().min(wb.sheets.len()) {
+                    if full || !self.sheets[si].layout.is_default() {
+                        wb.sync_in_place_advanced_filter_flag(si);
+                    }
+                }
             }
             P::Pivots => {
                 if let Some(models) = &self.pivot_models {

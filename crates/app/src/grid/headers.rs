@@ -785,7 +785,7 @@ pub(crate) fn axis_visible_count(axis: &sheetcore::layout::Axis, lo: u32, hi: u3
 
 /// 带每轴轻量缓存的可见行/列计数：无隐藏项的表（含大量自定义行高）直接 O(1) 返回总跨度，
 /// 鼠标静止停留在同一行/列时命中范围缓存避免重复扫描段表。
-pub(super) fn cached_axis_visible_count(
+pub(crate) fn cached_axis_visible_count(
     ctx: &egui::Context,
     axis: &sheetcore::layout::Axis,
     lo: u32,
@@ -2308,11 +2308,16 @@ impl SheetApp {
         } else {
             edit.hidden_cols = diffs;
         }
+        let recalc = if rows {
+            self.visibility_scope_for_sheet(si)
+        } else {
+            sheetcore::tx::RecalcScope::None
+        };
         self.commit_meta_tx(
             "分级显示",
             (si, self.sel.0, self.sel.1),
             edit,
-            sheetcore::tx::RecalcScope::None,
+            recalc,
             false,
             Vec::new(),
         );
@@ -2560,13 +2565,33 @@ impl SheetApp {
         let mut inline_filter_rows = [(0u32, 0u32); 4];
         let mut inline_filter_len = 0usize;
         let mut overflow_filter_rows: Vec<(u32, u32)> = Vec::new();
-        for f in self.wb.sheet(self.sheet_idx).filters() {
-            let span = (f.range.0, f.range.2);
-            if inline_filter_len < inline_filter_rows.len() {
-                inline_filter_rows[inline_filter_len] = span;
-                inline_filter_len += 1;
-            } else {
-                overflow_filter_rows.push(span);
+        {
+            let sh = self.wb.sheet(self.sheet_idx);
+            for f in sh.filters() {
+                if !f.has_any_active() {
+                    continue;
+                }
+                let span = (f.range.0, f.range.2);
+                if inline_filter_len < inline_filter_rows.len() {
+                    inline_filter_rows[inline_filter_len] = span;
+                    inline_filter_len += 1;
+                } else {
+                    overflow_filter_rows.push(span);
+                }
+            }
+            if !sh.hidden_rows.is_empty()
+                && (inline_filter_len == 0 || self.has_in_place_advanced_filter_cached())
+            {
+                let max_hidden = sh.hidden_rows.intervals().last().map_or(0, |&(_, hi)| hi);
+                let span = sh
+                    .used_bounds()
+                    .map_or((0, max_hidden), |(ur1, _, ur2, _)| (ur1, ur2.max(max_hidden)));
+                if inline_filter_len < inline_filter_rows.len() {
+                    inline_filter_rows[inline_filter_len] = span;
+                    inline_filter_len += 1;
+                } else {
+                    overflow_filter_rows.push(span);
+                }
             }
         }
         let row_num_fg = |r: u32, selected: bool| -> Color32 {

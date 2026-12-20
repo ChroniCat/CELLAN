@@ -1769,6 +1769,9 @@ pub struct Sheet {
     pub filter: Option<crate::sort_filter::Filter>,
     /// 被筛选隐藏的行（渲染时按高度 0 处理）
     pub hidden_rows: crate::layout::HiddenIndices,
+    /// 当前 `hidden_rows` 是否包含活跃的就地高级筛选掩码（与普通自动筛选/表格筛选区分，
+    /// 避免普通筛选表格在单元格/条件变更后被误判为高级筛选而跳过重算）
+    pub in_place_advanced_filter: bool,
     /// 用户手动隐藏的行（和筛选隐藏分开，筛选重算不会清掉）
     pub hidden_rows_user: crate::layout::HiddenIndices,
     /// 用户手动隐藏的列
@@ -2000,6 +2003,7 @@ impl Sheet {
             freeze_dirty: false,
             filter: None,
             hidden_rows: Default::default(),
+            in_place_advanced_filter: false,
             hidden_rows_user: Default::default(),
             auto_row_heights: Default::default(),
             hidden_cols: Default::default(),
@@ -6498,6 +6502,7 @@ impl Workbook {
                 if i == sheet_idx {
                     snap.cf = sh.cf.clone();
                     snap.hidden_rows = sh.hidden_rows.clone();
+                    snap.in_place_advanced_filter = sh.in_place_advanced_filter;
                     snap.hidden_rows_user = sh.hidden_rows_user.clone();
                     if !sh.merges.is_empty() {
                         snap.merges = sh.merges.clone();

@@ -431,3 +431,53 @@ fn split_in_a_room_explains_the_limit_before_anything_is_sent() {
     panel.start(&room).unwrap();
     assert!(panel.job.take().unwrap().wait().is_ok());
 }
+
+#[test]
+fn split_panel_invalidates_source_and_plan_key_on_hidden_row_revisions() {
+    let _env = TestEnv::new("split-hidden-rev-cache");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    fill(
+        &mut app.wb.sheets[0],
+        0,
+        &[
+            &["部门", "金额"],
+            &["甲", "10"],
+            &["乙", "20"],
+            &["丙", "30"],
+        ],
+    );
+    let mut d = open_split(&mut app, &ctx);
+    let panel = d.split.as_mut().unwrap();
+    panel.visible_only = true;
+    panel.refresh_source(&app.split_view());
+    panel.settle(&app.split_view());
+    let work_initial = panel.work_counts();
+    assert_eq!(panel.group_keys().len(), 3);
+
+    // 1. Filter-hiding row 2 ("乙") without changing cells MUST invalidate SplitPanel source & preview!
+    let cell_rev_before = app.wb.sheet(0).cell_revision();
+    app.wb.sheet_mut(0).hidden_rows.insert(2);
+    assert_eq!(app.wb.sheet(0).cell_revision(), cell_rev_before);
+    panel.refresh_source(&app.split_view());
+    panel.refresh_preview(&app.split_view());
+    panel.settle(&app.split_view());
+    assert!(
+        panel.work_counts().0 > work_initial.0 && panel.work_counts().1 > work_initial.1,
+        "hidden_rows revision change must re-scan source and preview: before={work_initial:?}, after={:?}",
+        panel.work_counts()
+    );
+    assert_eq!(panel.group_keys().len(), 2, "hidden row '乙' must be excluded when visible_only=true");
+
+    // 2. Manual-hiding row 3 ("丙") via hidden_rows_user MUST also invalidate SplitPanel source & preview!
+    let work_after_filter = panel.work_counts();
+    app.wb.sheet_mut(0).hidden_rows_user.insert(3);
+    panel.refresh_source(&app.split_view());
+    panel.refresh_preview(&app.split_view());
+    panel.settle(&app.split_view());
+    assert!(
+        panel.work_counts().0 > work_after_filter.0 && panel.work_counts().1 > work_after_filter.1,
+        "hidden_rows_user revision change must re-scan source and preview"
+    );
+    assert_eq!(panel.group_keys().len(), 1, "manually hidden row '丙' must also be excluded");
+}

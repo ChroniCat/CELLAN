@@ -408,6 +408,7 @@ impl Workbook {
             SheetMetaKind::SheetFilter { .. }
             | SheetMetaKind::TableFilter { .. }
             | SheetMetaKind::AutoFilter { .. }
+            | SheetMetaKind::HiddenRows(_)
             | SheetMetaKind::ExternalLinks { .. }
             | SheetMetaKind::LegacyArrays { .. } => !self.calc_manual,
             _ => false,
@@ -2561,5 +2562,81 @@ mod tests {
         assert_eq!(disk_guest.links, host.links);
         assert_eq!(disk_guest.links_removed, host.links_removed);
         assert_eq!(disk_guest.sources, host.sources);
+    }
+
+    #[test]
+    fn hidden_rows_user_meta_undo_redo_and_remote_sync_require_recalc() {
+        use crate::model::Cell;
+        use crate::tx::{TxCollabPayload, WorkbookTx};
+        use crate::undo::{MetaEdit, UndoStack};
+
+        // 1. Peer-meta recalc flag includes HiddenRows (when auto-calc is enabled).
+        let mut wb = Workbook::new_blank();
+        assert!(wb.meta_kind_needs_recalc(&SheetMetaKind::HiddenRows(vec![(1, true)])));
+        assert!(wb.meta_kind_needs_recalc(&SheetMetaKind::HiddenRows(vec![(1, false)])));
+
+        // 2. Undo & redo of HiddenRows meta edit returns needs_recalc = true and updates SUBTOTAL(109) & AGGREGATE(9,5/7).
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(20.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Number(30.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Empty, formula: Some("=SUBTOTAL(109,A1:A3)".into()) });
+            sh.set(1, 1, Cell { value: Value::Empty, formula: Some("=AGGREGATE(9,5,A1:A3)".into()) });
+            sh.set(2, 1, Cell { value: Value::Empty, formula: Some("=AGGREGATE(9,7,A1:A3)".into()) });
+        }
+        crate::formula::recalc_all(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(60.0));
+        assert_eq!(wb.sheet(0).value(1, 1), Value::Number(60.0));
+        assert_eq!(wb.sheet(0).value(2, 1), Value::Number(60.0));
+
+        wb.sheet_mut(0).hidden_rows_user.insert(1);
+        crate::formula::recalc_all(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(40.0));
+        assert_eq!(wb.sheet(0).value(1, 1), Value::Number(40.0));
+        assert_eq!(wb.sheet(0).value(2, 1), Value::Number(40.0));
+
+        let mut undo = UndoStack::default();
+        undo.push_meta(
+            "隐藏行",
+            (0, 1, 0),
+            MetaEdit {
+                sheet: 0,
+                hidden_rows_user: vec![(1, false, true)],
+                ..Default::default()
+            },
+        );
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(undo.take_needs_recalc(), "undoing hidden_rows_user must request recalc");
+        assert!(!wb.sheet(0).hidden_rows_user.contains(&1));
+        crate::formula::recalc_all(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(60.0));
+        assert_eq!(wb.sheet(0).value(1, 1), Value::Number(60.0));
+        assert_eq!(wb.sheet(0).value(2, 1), Value::Number(60.0));
+
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(undo.take_needs_recalc(), "redoing hidden_rows_user must request recalc");
+        assert!(wb.sheet(0).hidden_rows_user.contains(&1));
+        crate::formula::recalc_all(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(40.0));
+        assert_eq!(wb.sheet(0).value(1, 1), Value::Number(40.0));
+        assert_eq!(wb.sheet(0).value(2, 1), Value::Number(40.0));
+
+        // 3. Remote sync batch containing SheetMetaKind::HiddenRows must request recalc via WorkbookTx::apply_remote_sync.
+        let payload = TxCollabPayload {
+            meta: vec![(0, SheetMetaKind::HiddenRows(vec![(1, false)]))],
+            ..Default::default()
+        };
+        let commit = WorkbookTx::apply_remote_sync(&mut wb, &payload).expect("remote sync ok");
+        assert!(
+            !matches!(commit.effects.recalc, crate::tx::RecalcScope::None),
+            "remote HiddenRows sync must trigger recalc, got {:?}",
+            commit.effects.recalc
+        );
+        assert!(!wb.sheet(0).hidden_rows_user.contains(&1));
+        crate::formula::recalc_all(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(60.0));
+        assert_eq!(wb.sheet(0).value(1, 1), Value::Number(60.0));
+        assert_eq!(wb.sheet(0).value(2, 1), Value::Number(60.0));
     }
 }

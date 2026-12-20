@@ -6706,6 +6706,7 @@ impl WorkbookTx {
                             }
                             sh.layout_dirty = true;
                             changed = true;
+                            filter_changed = true;
                         }
                     }
                 }

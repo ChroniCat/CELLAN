@@ -351,19 +351,67 @@ impl SheetApp {
         }
     }
 
+    fn page_setup_pagination_matches(
+        &self,
+        key: &crate::app_state::PageSetupPaginationKey,
+        setup: &sheetcore::page::PageSetup,
+    ) -> bool {
+        let sheet = self.wb.sheet(self.sheet_idx);
+        key.doc_uid == self.doc_uid
+            && key.sheet_idx == self.sheet_idx
+            && key.sheet_id == sheet.identity
+            && key.doc_gen == self.doc_gen
+            && key.style_rev == sheet.display_style_revision()
+            && key.rows_rev == sheet.rows.revision()
+            && key.cols_rev == sheet.cols.revision()
+            && key.hidden_rows_rev == sheet.hidden_rows.revision()
+            && key.hidden_rows_user_rev == sheet.hidden_rows_user.revision()
+            && key.hidden_cols_rev == sheet.hidden_cols.revision()
+            && key.merges_rev == sheet.merges_revision()
+            && key.cells == *sheet.cell_version()
+            && key.objects_fp == crate::print_studio::sheet_print_objects_fingerprint(sheet)
+            && key.setup == *setup
+    }
+
     pub(super) fn cached_page_setup_layout(
         &mut self,
         setup: &sheetcore::page::PageSetup,
     ) -> std::sync::Arc<sheetcore::print::Layout> {
-        let key = self.page_setup_pagination_key(setup);
         if let Some(cached) = self.dialogs.page_setup.pagination_cache.as_ref()
-            && cached.key == key
+            && self.page_setup_pagination_matches(&cached.key, setup)
         {
             return cached.layout.clone();
         }
+        let key = self.page_setup_pagination_key(setup);
         let layout = std::sync::Arc::new(sheetcore::print::paginate(
             self.wb.sheet(self.sheet_idx),
             setup,
+        ));
+        #[cfg(test)]
+        {
+            self.dialogs.page_setup.pagination_recompute_count += 1;
+        }
+        self.dialogs.page_setup.pagination_cache =
+            Some(Box::new(crate::app_state::PageSetupPaginationCache {
+                key,
+                layout: layout.clone(),
+            }));
+        layout
+    }
+
+    fn cached_page_setup_draft_layout(&mut self) -> std::sync::Arc<sheetcore::print::Layout> {
+        if let Some(cached) = self.dialogs.page_setup.pagination_cache.as_ref()
+            && self.page_setup_pagination_matches(
+                &cached.key,
+                &self.dialogs.page_setup.page_setup_draft,
+            )
+        {
+            return cached.layout.clone();
+        }
+        let key = self.page_setup_pagination_key(&self.dialogs.page_setup.page_setup_draft);
+        let layout = std::sync::Arc::new(sheetcore::print::paginate(
+            self.wb.sheet(self.sheet_idx),
+            &self.dialogs.page_setup.page_setup_draft,
         ));
         #[cfg(test)]
         {
@@ -445,9 +493,16 @@ impl SheetApp {
     }
 
     pub(super) fn cancel_page_setup(&mut self) {
+        let old_sheet_id = self.dialogs.page_setup.page_setup_sheet;
         if let Some(pick) = self.dialogs.page_setup.ui.picking.take() {
-            self.sel = pick.orig_sel;
-            self.sel_end = pick.orig_sel_end;
+            if self.wb.sheet(self.sheet_idx).identity == old_sheet_id {
+                self.sel = pick.orig_sel;
+                self.sel_end = pick.orig_sel_end;
+            } else if let Some(view) = self.doc.view.sheet_views.get_mut(&old_sheet_id) {
+                view.sel = pick.orig_sel;
+                view.sel_end = pick.orig_sel_end;
+                view.selection_bounds = None;
+            }
         }
         self.dialogs.page_setup.ui.synced = false;
         self.dialogs.page_setup.page_setup_open = false;
@@ -588,9 +643,13 @@ impl SheetApp {
         }
         let tab_id = egui::Id::new(PAGE_SETUP_TAB_ID);
         if self.wb.sheet(self.sheet_idx).identity != self.dialogs.page_setup.page_setup_sheet {
+            let old_sheet_id = self.dialogs.page_setup.page_setup_sheet;
             if let Some(pick) = self.dialogs.page_setup.ui.picking.take() {
-                self.sel = pick.orig_sel;
-                self.sel_end = pick.orig_sel_end;
+                if let Some(view) = self.doc.view.sheet_views.get_mut(&old_sheet_id) {
+                    view.sel = pick.orig_sel;
+                    view.sel_end = pick.orig_sel_end;
+                    view.selection_bounds = None;
+                }
             }
             self.dialogs.page_setup.ui.synced = false;
             self.dialogs.page_setup.page_setup_open = false;
@@ -604,21 +663,15 @@ impl SheetApp {
         }
         if !self.dialogs.page_setup.ui.synced {
             let sel = self.sel;
-            let draft_snap = self.dialogs.page_setup.page_setup_draft.clone();
-            sync_ui_from_draft(&mut self.dialogs.page_setup.ui, &draft_snap, sel);
+            let ps = &mut self.dialogs.page_setup;
+            sync_ui_from_draft(&mut ps.ui, &ps.page_setup_draft, sel);
         }
 
         let sel = self.sel;
         let sel_rect = self.sel_rect();
         let used_bounds = self.wb.sheet(self.sheet_idx).used_bounds();
-        let in_preview = self.dialogs.page_setup.print_preview;
-        let printers = self.dialogs.page_setup.page_setup_printers.clone();
-        let printer_cur = self.dialogs.page_setup.page_setup_printer.clone();
-        let mut draft = self.dialogs.page_setup.page_setup_draft.clone();
-        let mut ui_st = self.dialogs.page_setup.ui.clone();
         let hctx = make_header_ctx(&self.wb, self.sheet_idx);
-
-        let layout = self.cached_page_setup_layout(&draft);
+        let layout = self.cached_page_setup_draft_layout();
         let total_pages = layout.pages.len().max(1) as u32;
         let eff_scale_pct = (layout.scale * 100.0).round();
         let (print_w_mm, print_h_mm) = {
@@ -626,11 +679,6 @@ impl SheetApp {
             (pw_pt * 25.4 / 72.0, ph_pt * 25.4 / 72.0)
         };
 
-        let mut printer = printer_cur;
-        let mut copies = self.dialogs.page_setup.print_copies;
-        let mut range = self.dialogs.page_setup.print_range;
-        let mut from = self.dialogs.page_setup.print_from;
-        let mut to = self.dialogs.page_setup.print_to;
         let mut open = true;
         let mut ok = false;
         let mut cancel = false;
@@ -644,224 +692,226 @@ impl SheetApp {
         let tr = crate::i18n::pick;
         let pal = theme::palette();
         let win_w = if en { 696.0_f32 } else { 656.0_f32 };
+        let in_preview = self.dialogs.page_setup.print_preview;
 
-        ui_kit::window(ctx, tr("页面设置", "Page Setup"), win_w)
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .scrollable(false)
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                let mut tab = ctx
-                    .data(|d| d.get_temp::<u8>(tab_id))
-                    .unwrap_or(0)
-                    .min(3);
-                ui_kit::dialog_tabs(
-                    ui,
-                    &mut tab,
-                    &[
-                        tr("页面", "Page"),
-                        tr("页边距", "Margins"),
-                        tr("页眉/页脚", "Header/Footer"),
-                        tr("工作表", "Sheet"),
-                    ],
-                );
-                ctx.data_mut(|d| d.insert_temp(tab_id, tab));
+        {
+            let ps = &mut self.dialogs.page_setup;
+            ui_kit::window(ctx, tr("页面设置", "Page Setup"), win_w)
+                .open(&mut open)
+                .resizable(false)
+                .collapsible(false)
+                .scrollable(false)
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    let mut tab = ctx
+                        .data(|d| d.get_temp::<u8>(tab_id))
+                        .unwrap_or(0)
+                        .min(3);
+                    ui_kit::dialog_tabs(
+                        ui,
+                        &mut tab,
+                        &[
+                            tr("页面", "Page"),
+                            tr("页边距", "Margins"),
+                            tr("页眉/页脚", "Header/Footer"),
+                            tr("工作表", "Sheet"),
+                        ],
+                    );
+                    ctx.data_mut(|d| d.insert_temp(tab_id, tab));
 
-                // 顶部常驻实时摘要条（全 4 页签同步反馈分页数、实际缩放比例与可用版心）
-                egui::Frame::NONE
-                    .fill(pal.surface_subtle())
-                    .stroke(Stroke::new(1.0_f32, pal.card_border))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(if en {
-                                    format!(
-                                        "{total_pages} page(s) · Scale {eff_scale_pct:.0}% · {} {}",
-                                        draft.paper_label(),
-                                        if draft.landscape {
-                                            "Landscape"
-                                        } else {
-                                            "Portrait"
-                                        }
-                                    )
-                                } else {
-                                    format!(
-                                        "预计共 {total_pages} 页 · 实际缩放 {eff_scale_pct:.0}% · {} {}",
-                                        draft.paper_label(),
-                                        if draft.landscape { "横向" } else { "纵向" }
-                                    )
-                                })
-                                .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_SMALL))
-                                .color(pal.accent),
-                            );
-                            if layout.scale < 0.65 {
+                    // 顶部常驻实时摘要条（全 4 页签同步反馈分页数、实际缩放比例与可用版心）
+                    egui::Frame::NONE
+                        .fill(pal.surface_subtle())
+                        .stroke(Stroke::new(1.0_f32, pal.card_border))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new(tr("字号偏小", "Small text"))
-                                        .size(11.0)
-                                        .color(pal.warn_fg),
+                                    egui::RichText::new(if en {
+                                        format!(
+                                            "{total_pages} page(s) · Scale {eff_scale_pct:.0}% · {} {}",
+                                            ps.page_setup_draft.paper_label(),
+                                            if ps.page_setup_draft.landscape {
+                                                "Landscape"
+                                            } else {
+                                                "Portrait"
+                                            }
+                                        )
+                                    } else {
+                                        format!(
+                                            "预计共 {total_pages} 页 · 实际缩放 {eff_scale_pct:.0}% · {} {}",
+                                            ps.page_setup_draft.paper_label(),
+                                            if ps.page_setup_draft.landscape { "横向" } else { "纵向" }
+                                        )
+                                    })
+                                    .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_SMALL))
+                                    .color(pal.accent),
                                 );
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
+                                if layout.scale < 0.65 {
                                     ui.label(
-                                        egui::RichText::new(if en {
-                                            format!(
-                                                "Printable {:.0}×{:.0} mm",
-                                                print_w_mm, print_h_mm
-                                            )
-                                        } else {
-                                            format!(
-                                                "可用版心 {:.0}×{:.0} mm",
-                                                print_w_mm, print_h_mm
-                                            )
-                                        })
-                                        .size(11.0)
-                                        .color(pal.text_weak),
+                                        egui::RichText::new(tr("字号偏小", "Small text"))
+                                            .size(11.0)
+                                            .color(pal.warn_fg),
                                     );
-                                },
-                            );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(if en {
+                                                format!(
+                                                    "Printable {:.0}×{:.0} mm",
+                                                    print_w_mm, print_h_mm
+                                                )
+                                            } else {
+                                                format!(
+                                                    "可用版心 {:.0}×{:.0} mm",
+                                                    print_w_mm, print_h_mm
+                                                )
+                                            })
+                                            .size(11.0)
+                                            .color(pal.text_weak),
+                                        );
+                                    },
+                                );
+                            });
                         });
+
+                    let body_max_h = (ctx.screen_rect().height() - 230.0).clamp(300.0, 448.0);
+                    ui.scope(|ui| {
+                        let orig_widgets = ui.visuals().widgets.clone();
+                        ui_kit::style_list_scrollbar(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt("page_setup_scroll")
+                            .max_height(body_max_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.visuals_mut().widgets = orig_widgets;
+                                ui.set_min_height(324.0_f32.min(body_max_h));
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                match tab {
+                                    // ==================== 0. 页面（WPS 风格） ====================
+                                    0 => {
+                                        draw_page_tab(ui, &mut ps.page_setup_draft, pal, en);
+                                    }
+                                    // ==================== 1. 页边距（WPS 十字示意图） ====================
+                                    1 => {
+                                        draw_margins_tab(
+                                            ui,
+                                            &mut ps.page_setup_draft,
+                                            &mut ps.ui,
+                                            pal,
+                                            en,
+                                        );
+                                    }
+                                    // ==================== 2. 页眉/页脚（WPS 预设 + 三区可视化） ====================
+                                    2 => {
+                                        draw_header_footer_tab(
+                                            ui,
+                                            &mut ps.page_setup_draft,
+                                            &mut ps.ui,
+                                            &hctx,
+                                            total_pages as usize,
+                                            pal,
+                                            en,
+                                        );
+                                    }
+                                    // ==================== 3. 工作表（WPS 可编辑区域/标题 + 顺序图示 + 分页符） ====================
+                                    _ => {
+                                        draw_sheet_tab(
+                                            ui,
+                                            &mut ps.page_setup_draft,
+                                            &mut ps.ui,
+                                            sel,
+                                            sel_rect,
+                                            used_bounds,
+                                            in_preview,
+                                            &ps.page_setup_printers,
+                                            &mut ps.page_setup_printer,
+                                            &mut ps.print_copies,
+                                            &mut ps.print_range,
+                                            &mut ps.print_from,
+                                            &mut ps.print_to,
+                                            total_pages,
+                                            &mut do_refresh_printers,
+                                            &mut start_pick,
+                                            pal,
+                                            en,
+                                        );
+                                    }
+                                }
+                            });
                     });
 
-                let body_max_h = (ctx.screen_rect().height() - 230.0).clamp(300.0, 448.0);
-                ui.scope(|ui| {
-                    let orig_widgets = ui.visuals().widgets.clone();
-                    ui_kit::style_list_scrollbar(ui);
-                    egui::ScrollArea::vertical()
-                        .id_salt("page_setup_scroll")
-                        .max_height(body_max_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.visuals_mut().widgets = orig_widgets;
-                            ui.set_min_height(324.0_f32.min(body_max_h));
-                            ui.spacing_mut().item_spacing.y = 8.0;
-                            match tab {
-                                // ==================== 0. 页面（WPS 风格） ====================
-                                0 => {
-                                    draw_page_tab(ui, &mut draft, pal, en);
+                    let has_validation_err = ps.ui.print_area_err.is_some()
+                        || ps.ui.title_rows_err.is_some()
+                        || ps.ui.title_cols_err.is_some();
+                    let mut ok_left = false;
+                    ui_kit::footer_split(
+                        ui,
+                        |ui| {
+                            if ui_kit::secondary_button(ui, tr("恢复默认", "Reset"))
+                                .on_hover_text(tr(
+                                    "将本工作表页面设置草稿恢复为 A4 纵向默认配置（点取消可撤销）",
+                                    "Reset draft page setup to A4 Portrait defaults",
+                                ))
+                                .clicked()
+                            {
+                                ps.page_setup_draft = PageSetup::default();
+                                sync_ui_from_draft(&mut ps.ui, &ps.page_setup_draft, sel);
+                            }
+                            if !in_preview {
+                                let prev_resp = ui
+                                    .add_enabled_ui(!has_validation_err, |ui| {
+                                        ui_kit::secondary_button(ui, tr("打印预览", "Print Preview"))
+                                    })
+                                    .inner;
+                                if !has_validation_err && prev_resp.clicked() {
+                                    do_open_preview = true;
+                                    ok_left = true;
                                 }
-                                // ==================== 1. 页边距（WPS 十字示意图） ====================
-                                1 => {
-                                    draw_margins_tab(ui, &mut draft, &mut ui_st, pal, en);
-                                }
-                                // ==================== 2. 页眉/页脚（WPS 预设 + 三区可视化） ====================
-                                2 => {
-                                    draw_header_footer_tab(
-                                        ui,
-                                        &mut draft,
-                                        &mut ui_st,
-                                        &hctx,
-                                        total_pages as usize,
-                                        pal,
-                                        en,
-                                    );
-                                }
-                                // ==================== 3. 工作表（WPS 可编辑区域/标题 + 顺序图示 + 分页符） ====================
-                                _ => {
-                                    draw_sheet_tab(
-                                        ui,
-                                        &mut draft,
-                                        &mut ui_st,
-                                        sel,
-                                        sel_rect,
-                                        used_bounds,
-                                        in_preview,
-                                        &printers,
-                                        &mut printer,
-                                        &mut copies,
-                                        &mut range,
-                                        &mut from,
-                                        &mut to,
-                                        total_pages,
-                                        &mut do_refresh_printers,
-                                        &mut start_pick,
-                                        pal,
-                                        en,
-                                    );
+                                let prn_resp = ui
+                                    .add_enabled_ui(!has_validation_err, |ui| {
+                                        ui_kit::secondary_button(ui, tr("打印…", "Print…"))
+                                    })
+                                    .inner;
+                                if !has_validation_err && prn_resp.clicked() {
+                                    do_print = true;
+                                    ok_left = true;
                                 }
                             }
-                        });
+                            let pdf_resp = ui
+                                .add_enabled_ui(!has_validation_err, |ui| {
+                                    ui_kit::secondary_button(ui, tr("导出 PDF…", "Export PDF…"))
+                                })
+                                .inner;
+                            if !has_validation_err && pdf_resp.clicked() {
+                                do_export = true;
+                                ok_left = true;
+                            }
+                        },
+                        |ui| {
+                            if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
+                                cancel = true;
+                            }
+                            let ok_out = ui.add_enabled_ui(!has_validation_err, |ui| {
+                                ui_kit::primary_button(ui, tr("确定", "OK"))
+                            });
+                            if has_validation_err {
+                                ok_out.response.on_disabled_hover_text(tr(
+                                    "请先修正「工作表」页签中标红的区域格式",
+                                    "Fix the highlighted range error on the Sheet tab first",
+                                ));
+                            } else if ok_out.inner.clicked() {
+                                ok = true;
+                            }
+                        },
+                    );
+                    ok |= ok_left;
                 });
-
-                let has_validation_err = ui_st.print_area_err.is_some()
-                    || ui_st.title_rows_err.is_some()
-                    || ui_st.title_cols_err.is_some();
-                let mut ok_left = false;
-                ui_kit::footer_split(
-                    ui,
-                    |ui| {
-                        if ui_kit::secondary_button(ui, tr("恢复默认", "Reset"))
-                            .on_hover_text(tr(
-                                "将本工作表页面设置草稿恢复为 A4 纵向默认配置（点取消可撤销）",
-                                "Reset draft page setup to A4 Portrait defaults",
-                            ))
-                            .clicked()
-                        {
-                            draft = PageSetup::default();
-                            sync_ui_from_draft(&mut ui_st, &draft, sel);
-                        }
-                        if !in_preview {
-                            let prev_resp = ui
-                                .add_enabled_ui(!has_validation_err, |ui| {
-                                    ui_kit::secondary_button(ui, tr("打印预览", "Print Preview"))
-                                })
-                                .inner;
-                            if !has_validation_err && prev_resp.clicked() {
-                                do_open_preview = true;
-                                ok_left = true;
-                            }
-                            let prn_resp = ui
-                                .add_enabled_ui(!has_validation_err, |ui| {
-                                    ui_kit::secondary_button(ui, tr("打印…", "Print…"))
-                                })
-                                .inner;
-                            if !has_validation_err && prn_resp.clicked() {
-                                do_print = true;
-                                ok_left = true;
-                            }
-                        }
-                        let pdf_resp = ui
-                            .add_enabled_ui(!has_validation_err, |ui| {
-                                ui_kit::secondary_button(ui, tr("导出 PDF…", "Export PDF…"))
-                            })
-                            .inner;
-                        if !has_validation_err && pdf_resp.clicked() {
-                            do_export = true;
-                            ok_left = true;
-                        }
-                    },
-                    |ui| {
-                        if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
-                            cancel = true;
-                        }
-                        let ok_out = ui.add_enabled_ui(!has_validation_err, |ui| {
-                            ui_kit::primary_button(ui, tr("确定", "OK"))
-                        });
-                        if has_validation_err {
-                            ok_out.response.on_disabled_hover_text(tr(
-                                "请先修正「工作表」页签中标红的区域格式",
-                                "Fix the highlighted range error on the Sheet tab first",
-                            ));
-                        } else if ok_out.inner.clicked() {
-                            ok = true;
-                        }
-                    },
-                );
-                ok |= ok_left;
-            });
-
-        self.dialogs.page_setup.page_setup_draft = draft;
-        self.dialogs.page_setup.ui = ui_st;
-        self.dialogs.page_setup.page_setup_printer = printer;
-        self.dialogs.page_setup.print_copies = copies;
-        self.dialogs.page_setup.print_range = range;
-        self.dialogs.page_setup.print_from = from;
-        self.dialogs.page_setup.print_to = to;
+        }
 
         if do_refresh_printers {
             self.dialogs.page_setup.page_setup_printers.clear();

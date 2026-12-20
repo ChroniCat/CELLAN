@@ -248,6 +248,66 @@ mod tests {
         assert!(!rect_fully_covered_by((384, 0, 384, 16_383), &[(384, 3, 384, 3)]));
         assert!(rect_fully_covered_by((0, 0, 1, 1), &[(0, 0, 0, 1), (1, 0, 1, 1)]));
     }
+
+    #[test]
+    fn pane_axis_index_at_before_body_returns_first_visible_index() {
+        let mut rows = Axis::new(22.0);
+        rows.set(0, 0.0);
+        rows.set(1, 0.0);
+        let cols = Axis::new(72.0);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let view = GridViewport::new(
+            rect,
+            vec2(40.0, 22.0),
+            pos2(40.0, 22.0),
+            (&cols, &rows),
+            (0, 0),
+            vec2(0.0, 0.0),
+            vec2(0.0, 0.0),
+            false,
+            None,
+            1.0,
+        );
+        // Pointer above body(0) (e.g. dragged into header strip) must resolve to first visible row 2,
+        // NOT raw hidden row 0!
+        assert_eq!(view.y.index_at(view.y.body(0) - 10.0), 2);
+        assert_eq!(view.y.index_at(view.y.body(0) - 1.0), 2);
+
+        // Same for hidden leading columns.
+        let mut hidden_cols = Axis::new(72.0);
+        hidden_cols.set(0, 0.0);
+        hidden_cols.set(1, 0.0);
+        hidden_cols.set(2, 0.0);
+        let view_c = GridViewport::new(
+            rect,
+            vec2(40.0, 22.0),
+            pos2(40.0, 22.0),
+            (&hidden_cols, &rows),
+            (0, 0),
+            vec2(0.0, 0.0),
+            vec2(0.0, 0.0),
+            false,
+            None,
+            1.0,
+        );
+        assert_eq!(view_c.x.index_at(view_c.x.body(0) - 8.0), 3);
+
+        // Visible row 0 remains 0.
+        let vis_rows = Axis::new(22.0);
+        let view_vis = GridViewport::new(
+            rect,
+            vec2(40.0, 22.0),
+            pos2(40.0, 22.0),
+            (&cols, &vis_rows),
+            (0, 0),
+            vec2(0.0, 0.0),
+            vec2(0.0, 0.0),
+            false,
+            None,
+            1.0,
+        );
+        assert_eq!(view_vis.y.index_at(view_vis.y.body(0) - 5.0), 0);
+    }
 }
 
 pub(crate) type CellRect = (u32, u32, u32, u32);
@@ -320,6 +380,105 @@ pub(crate) fn rect_fully_covered_by(target: CellRect, rects: &[CellRect]) -> boo
     uncovered.is_empty()
 }
 
+impl PageGeo {
+    pub(crate) fn compute(
+        sh: &sheetcore::Sheet,
+        cols: &Axis,
+        rows: &Axis,
+        view_mode: u8,
+        zoom: f32,
+    ) -> Option<Self> {
+        let (pr1, pc1, _, _) = sh.page.print_area.or_else(|| sh.used_bounds())?;
+        let ps = &sh.page;
+        let scale = ps.scale_factor(sh).max(0.1);
+        let (pw_print, ph_print) = ps.printable_px();
+        let (pw_print, ph_print) = (pw_print * zoom, ph_print * zoom);
+        let content_w = pw_print / scale;
+        let content_h = ph_print / scale;
+        let (ml, mr, mt, mb) = if view_mode == 2 {
+            (0.0, 0.0, 0.0, 0.0)
+        } else {
+            (
+                ps.margins[0] * 96.0 * zoom,
+                ps.margins[1] * 96.0 * zoom,
+                ps.margins[2] * 96.0 * zoom,
+                ps.margins[3] * 96.0 * zoom,
+            )
+        };
+        let paper_w = pw_print + ml + mr;
+        let paper_h = ph_print + mt + mb;
+        let (bx, by) = sheetcore::page::page_breaks(sh);
+        let bx: Vec<f32> = bx.iter().map(|v| v * scale * zoom).collect();
+        let by: Vec<f32> = by.iter().map(|v| v * scale * zoom).collect();
+        let pages_x = bx.len() + 1;
+        let pages_y = by.len() + 1;
+        let total_w = pages_x as f32 * paper_w + pages_x.saturating_sub(1) as f32 * PAGE_GAP;
+        let total_h = pages_y as f32 * paper_h + pages_y.saturating_sub(1) as f32 * PAGE_GAP;
+        Some(Self {
+            bx,
+            by,
+            paper_w,
+            paper_h,
+            ml,
+            mr,
+            mt,
+            mb,
+            content_w,
+            content_h,
+            origin_x: cols.pos(pc1),
+            origin_y: rows.pos(pr1),
+            area_r1: pr1,
+            area_c1: pc1,
+            pages_x,
+            pages_y,
+            total_w,
+            total_h,
+            scale,
+        })
+    }
+
+    #[inline]
+    fn to_page_axis(
+        pos: f32,
+        origin: f32,
+        scale: f32,
+        breaks: &[f32],
+        paper: f32,
+        margin: f32,
+    ) -> f32 {
+        let rel = (pos - origin) * scale;
+        let n = breaks.partition_point(|&b| b <= rel);
+        let start = n.checked_sub(1).map_or(0.0, |i| breaks[i]);
+        PAGE_PAD + margin + (rel - start) + n as f32 * (paper + PAGE_GAP)
+    }
+
+    #[inline]
+    pub(crate) fn to_page_x(&self, pos: f32) -> f32 {
+        Self::to_page_axis(pos, self.origin_x, self.scale, &self.bx, self.paper_w, self.ml)
+    }
+
+    #[inline]
+    pub(crate) fn to_page_y(&self, pos: f32) -> f32 {
+        Self::to_page_axis(pos, self.origin_y, self.scale, &self.by, self.paper_h, self.mt)
+    }
+
+    pub(crate) fn row_index_at(&self, rows: &Axis, page_y: f32) -> u32 {
+        if page_y < self.to_page_y(rows.pos(0)) {
+            return rows.next_visible(0).unwrap_or(0);
+        }
+        let (mut lo, mut hi) = (0u32, 1_048_575u32);
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            if self.to_page_y(rows.pos(mid)) <= page_y {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    }
+}
+
 pub(super) struct PaneAxis<'a> {
     pub(super) axis: &'a Axis,
     pub(super) header_end: f32,
@@ -387,6 +546,9 @@ impl PaneAxis<'_> {
 
     pub(super) fn index_at(&self, pixel: f32) -> u32 {
         if self.page.is_some() {
+            if pixel < self.body(0) {
+                return self.axis.next_visible(0).unwrap_or(0);
+            }
             let (mut lo, mut hi) = (0, self.limit);
             while lo < hi {
                 let mid = (lo + hi + 1) / 2;

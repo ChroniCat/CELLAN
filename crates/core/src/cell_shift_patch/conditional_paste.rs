@@ -1284,12 +1284,18 @@ impl ConditionalPastePatch {
             crate::cell_images::undo_image_additions(wb, self.added_images.iter().cloned());
         }
         for s in &self.sheets {
-            let sh = wb.sheet_mut(s.sheet);
             if let Some(edit) = &s.table_edit {
+                let had_adv = wb
+                    .sheets
+                    .get(s.sheet)
+                    .is_some_and(crate::Sheet::has_active_in_place_advanced_filter);
+                let sh = wb.sheet_mut(s.sheet);
                 edit.apply(sh, forward);
                 if edit.before.filter != edit.after.filter || edit.filter {
                     sh.filter_dirty = true;
-                    wb.refresh_table_filter_rows(s.sheet);
+                    if !had_adv {
+                        wb.refresh_table_filter_rows_unchecked(s.sheet);
+                    }
                 }
             }
             let sh = wb.sheet_mut(s.sheet);

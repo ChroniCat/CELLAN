@@ -2078,6 +2078,12 @@ pub(crate) fn recalc_filter_hidden_on(host: &mut impl RecalcSchedHost, sheet_idx
         if sheet.filters().next().is_none() && sheet.hidden_rows.is_empty() {
             return;
         }
+        // Preserve explicitly active In-Place Advanced Filter hidden rows (never wipe them
+        // on Sort/Dedup/CellShift/Table-growth). Ordinary filtered Excel Tables always have
+        // `in_place_advanced_filter == false` and recompute normally.
+        if sheet.has_active_in_place_advanced_filter() {
+            return;
+        }
         let hidden = if sheet.tables.iter().any(|t| t.filter.is_some()) {
             ctx.wb.filtered_rows_for_sheet(sheet_idx)
         } else {
@@ -2090,6 +2096,7 @@ pub(crate) fn recalc_filter_hidden_on(host: &mut impl RecalcSchedHost, sheet_idx
                         || !f.multi_color_filters.is_empty()
                         || !f.top_filters.is_empty()
                         || !f.dynamic_filters.is_empty()
+                        || f.allows_need_styles(sheet, &ctx.wb.styles)
                         || sheet.merges.iter().any(|&(mr1, mc1, mr2, mc2)| {
                             mr1 > f.range.0 && mr2 > mr1 && mc1 <= f.range.3 && mc2 >= f.range.1
                         })
@@ -2112,6 +2119,7 @@ pub(crate) fn recalc_filter_hidden_on(host: &mut impl RecalcSchedHost, sheet_idx
         if visibility_changed {
             sh.hidden_rows = hidden;
         }
+        sh.in_place_advanced_filter = false;
         sh.filter_dirty = true;
         *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
         visibility_changed

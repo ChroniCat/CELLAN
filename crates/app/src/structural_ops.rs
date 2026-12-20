@@ -393,6 +393,10 @@ pub(crate) trait StructuralOpsHost {
     fn sel_rect(&self) -> (u32, u32, u32, u32);
     fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)>;
     fn view_axes(&self) -> (Arc<Axis>, Arc<Axis>);
+    fn cached_page_geometry(&self, _cols: &Axis, _rows: &Axis) -> Option<Arc<crate::PageGeo>> {
+        None
+    }
+    fn cancel_page_setup_pick_before_sheet_switch(&mut self) {}
     fn split_grid_offsets(&self, _doc_uid: u64, _sheet_id: u64) -> Option<(usize, [Vec2; 4])> {
         None
     }
@@ -954,6 +958,7 @@ pub(crate) fn set_rows_hidden_intervals_undoable(
         if let Some(synced) = net_synced {
             host.mark_sheet_layout_synced(si, synced && layout_ok_before);
         }
+        let recalc = host.visibility_scope_for_sheet(si);
         if !diffs.is_empty() {
             host.commit_meta_tx(
                 "隐藏行",
@@ -963,14 +968,17 @@ pub(crate) fn set_rows_hidden_intervals_undoable(
                     hidden_rows_user: diffs,
                     ..Default::default()
                 },
-                RecalcScope::None,
+                recalc,
                 false,
                 Vec::new(),
             );
         } else {
+            let invalidate_deps = matches!(recalc, RecalcScope::Full);
             host.apply_tx_effects(
                 "隐藏行",
                 &TxEffects {
+                    recalc,
+                    invalidate_deps,
                     invalidate_render_caches: true,
                     touched_sheets: vec![si],
                     ..Default::default()
@@ -1032,6 +1040,7 @@ pub(crate) fn set_rows_hidden_intervals_undoable(
         if let Some(synced) = net_synced {
             host.mark_sheet_layout_synced(si, synced);
         }
+        let recalc = host.visibility_scope_for_sheet(si);
         if total <= 200_000 && (!removed_rows.is_empty() || !restored_heights.is_empty()) {
             host.commit_meta_tx(
                 "取消隐藏行",
@@ -1042,14 +1051,17 @@ pub(crate) fn set_rows_hidden_intervals_undoable(
                     row_heights: restored_heights,
                     ..Default::default()
                 },
-                RecalcScope::None,
+                recalc,
                 false,
                 Vec::new(),
             );
         } else {
+            let invalidate_deps = matches!(recalc, RecalcScope::Full);
             host.apply_tx_effects(
                 "取消隐藏行",
                 &TxEffects {
+                    recalc,
+                    invalidate_deps,
                     invalidate_render_caches: true,
                     touched_sheets: vec![si],
                     ..Default::default()
@@ -2121,6 +2133,15 @@ pub(crate) fn move_axis_headers(
     let Some(intent) = TxIntent::from_axis_move(idx, axis, from, n, drop) else {
         return false;
     };
+    if is_rows && n > 0 {
+        let lo = from.min(drop);
+        let hi = from.saturating_add(n).max(drop);
+        if hi > lo && host.ctx_mut().wb.sheet(idx).hidden_rows.intersects_range(lo, hi - 1) {
+            *host.ctx_mut().status =
+                "筛选状态下无法移动包含隐藏行的行区域，请先清除筛选后再移动".into();
+            return false;
+        }
+    }
     if has_net {
         match host.request_room_axis_permute(idx, axis, from, n, drop) {
             Ok(submitted) => return submitted,
@@ -2653,34 +2674,57 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
             let sh = host.ctx_mut().wb.sheet(si).clone();
             host.sheet_layout_is_synced(&sh)
         };
-        let ctx = host.ctx_mut();
-        {
-            let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
-            for (a, b, _lv) in groups {
-                for c in a..=b {
-                    if hide {
-                        sh.hidden_cols.insert(c);
+        let (sel, net_synced) = {
+            let ctx = host.ctx_mut();
+            if changes.is_empty() {
+                *ctx.status = if hide {
+                    "已隐藏列的明细".to_string()
+                } else {
+                    "已显示列的明细".to_string()
+                };
+                return;
+            }
+            {
+                let mut next_hidden = ctx.wb.sheet(si).hidden_cols.clone();
+                for &(c, after) in &changes {
+                    if after {
+                        next_hidden.insert(c);
                     } else {
-                        sh.hidden_cols.remove(&c);
+                        next_hidden.remove(&c);
                     }
                 }
+                ctx.wb.apply_hidden_cols(si, next_hidden);
             }
-            sh.layout_dirty = true;
-        }
-        let net_synced = ctx.net.map(|net| {
-            if changes.is_empty() {
-                true
-            } else {
+            let net_synced = ctx.net.map(|net| {
                 ctx.collab.send_ordered_sheet_meta(
                     ctx.doc_uid,
                     net,
                     si,
-                    SheetMetaKind::HiddenCols(changes),
+                    SheetMetaKind::HiddenCols(changes.clone()),
                 )
-            }
-        });
-        ctx.wb.dirty = true;
-        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+            });
+            (*ctx.sel, net_synced)
+        };
+        if let Some(synced) = net_synced {
+            host.mark_sheet_layout_synced(si, synced && layout_ok_before);
+        }
+        let diffs: Vec<(u32, bool, bool)> = changes
+            .into_iter()
+            .map(|(c, after)| (c, !after, after))
+            .collect();
+        host.commit_meta_tx(
+            if hide { "隐藏列明细" } else { "显示列明细" },
+            (si, sel.0, sel.1),
+            MetaEdit {
+                sheet: si,
+                hidden_cols: diffs,
+                ..Default::default()
+            },
+            RecalcScope::None,
+            false,
+            Vec::new(),
+        );
+        let ctx = host.ctx_mut();
         if was_shared_only && delegated && net_synced == Some(true) {
             ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
         }
@@ -2689,9 +2733,6 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
         } else {
             "已显示列的明细".to_string()
         };
-        if let Some(synced) = net_synced {
-            host.mark_sheet_layout_synced(si, synced && layout_ok_before);
-        }
         return;
     }
     if host.prot_denied(ProtOp::FormatRows, "分级显示") {
@@ -2733,34 +2774,62 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
         let sh = host.ctx_mut().wb.sheet(si).clone();
         host.sheet_layout_is_synced(&sh)
     };
-    let ctx = host.ctx_mut();
-    {
-        let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
-        for (a, b, _lv) in groups {
-            for r in a..=b {
-                if hide {
-                    sh.hidden_rows_user.insert(r);
+    let (sel, net_synced) = {
+        let ctx = host.ctx_mut();
+        if changes.is_empty() {
+            *ctx.status = if hide {
+                "已隐藏明细".to_string()
+            } else {
+                "已显示明细".to_string()
+            };
+            return;
+        }
+        if hide && ctx.wb.sheet(si).hidden_rows_user.len() + changes.len() >= MAX_ROWS as usize {
+            *ctx.status = "工作表须保留可见的行与列".into();
+            return;
+        }
+        {
+            let mut next_hidden = ctx.wb.sheet(si).hidden_rows_user.clone();
+            for &(r, after) in &changes {
+                if after {
+                    next_hidden.insert(r);
                 } else {
-                    sh.hidden_rows_user.remove(&r);
+                    next_hidden.remove(&r);
                 }
             }
+            ctx.wb.apply_hidden_rows_user(si, next_hidden);
         }
-        sh.layout_dirty = true;
-    }
-    let net_synced = ctx.net.map(|net| {
-        if changes.is_empty() {
-            true
-        } else {
+        let net_synced = ctx.net.map(|net| {
             ctx.collab.send_ordered_sheet_meta(
                 ctx.doc_uid,
                 net,
                 si,
-                SheetMetaKind::HiddenRows(changes),
+                SheetMetaKind::HiddenRows(changes.clone()),
             )
-        }
-    });
-    ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+        });
+        (*ctx.sel, net_synced)
+    };
+    if let Some(synced) = net_synced {
+        host.mark_sheet_layout_synced(si, synced && layout_ok_before);
+    }
+    let diffs: Vec<(u32, bool, bool)> = changes
+        .into_iter()
+        .map(|(r, after)| (r, !after, after))
+        .collect();
+    let recalc = host.visibility_scope_for_sheet(si);
+    host.commit_meta_tx(
+        if hide { "隐藏明细" } else { "显示明细" },
+        (si, sel.0, sel.1),
+        MetaEdit {
+            sheet: si,
+            hidden_rows_user: diffs,
+            ..Default::default()
+        },
+        recalc,
+        false,
+        Vec::new(),
+    );
+    let ctx = host.ctx_mut();
     if was_shared_only && delegated && net_synced == Some(true) {
         ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
     }
@@ -2769,9 +2838,6 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
     } else {
         "已显示明细".to_string()
     };
-    if let Some(synced) = net_synced {
-        host.mark_sheet_layout_synced(si, synced && layout_ok_before);
-    }
 }
 
 // ============================================================================
@@ -5593,12 +5659,13 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
     let (
         applied,
         undo_entry_id,
+        adv_before_by_sheet,
         prev_sheet_id,
         was_shared_or_outbox,
         layout_ok_before_by_sheet,
         record_meta_before_by_sheet,
         meta_sync,
-        meta_recalc,
+        mut meta_recalc,
         permutation,
         style_only,
         pivot_undo_snapshot,
@@ -5808,6 +5875,9 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 (sh.identity, notes_ok, rich_ok, links_ok)
             })
             .collect();
+        let adv_before_by_sheet: Vec<(u64, bool)> = (0..ctx.wb.sheets.len())
+            .map(|i| (ctx.wb.sheets[i].identity, ctx.wb.has_in_place_advanced_filter(i)))
+            .collect();
         let prev_sheet_id = ctx.wb.sheets.get(*ctx.sheet_idx).map(|s| s.identity);
         let applied = if redo {
             ctx.undo.redo_workbook(ctx.wb, guard)
@@ -5863,10 +5933,21 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             }
         }
         let meta_sync = ctx.undo.take_meta_sync();
+        for (si, kind) in &meta_sync {
+            if matches!(
+                kind,
+                SheetMetaKind::SheetFilter { .. }
+                    | SheetMetaKind::TableFilter { .. }
+                    | SheetMetaKind::AutoFilter { .. }
+            ) {
+                ctx.wb.sync_in_place_advanced_filter_flag(*si);
+            }
+        }
         let meta_recalc = ctx.undo.take_needs_recalc();
         (
             applied,
             undo_entry_id,
+            adv_before_by_sheet,
             prev_sheet_id,
             was_shared_or_outbox,
             layout_ok_before_by_sheet,
@@ -5966,12 +6047,26 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             *ctx.sel_end = (row, col);
             *ctx.nav_rect = None;
         }
-        applied.touched_count() > 0
+        let had_adv_before = ctx
+            .wb
+            .sheets
+            .get(sheet)
+            .is_some_and(|sh| {
+                adv_before_by_sheet
+                    .iter()
+                    .any(|&(id, had)| id == sh.identity && had)
+            });
+        let need = applied.touched_count() > 0
+            && !had_adv_before
             && ctx.wb.sheets.get(sheet).is_some_and(|sh| {
                 (next_is_sort || !sh.tables.is_empty()) && sh.filters().any(|f| f.has_any_active())
                     // 结构快照已恢复高级筛选与表格筛选的并集，单独重算表格会丢失前者。
                     && !(applied.structural && applied.coord_changed && ctx.wb.has_in_place_advanced_filter(sheet))
-            })
+            });
+        if need && !had_adv_before {
+            meta_recalc |= ctx.wb.refresh_table_filter_rows_for_undo(sheet);
+        }
+        need
     };
     if need_filter_recalc {
         host.recalc_filter_hidden_on(sheet);
@@ -6613,9 +6708,27 @@ pub(crate) fn ensure_row_visible(host: &mut impl StructuralOpsHost, r: u32) {
     ensure_row_span_visible(host, r, r);
 }
 
+fn page_geo_for_view(
+    host: &mut impl StructuralOpsHost,
+    cols: &Axis,
+    rows: &Axis,
+) -> Option<Arc<crate::PageGeo>> {
+    let view_mode = host.ctx_mut().view.view_mode;
+    if view_mode == 0 {
+        return None;
+    }
+    if let Some(cached) = host.cached_page_geometry(cols, rows) {
+        return Some(cached);
+    }
+    let ctx = host.ctx_mut();
+    let sh = ctx.wb.sheet(*ctx.sheet_idx);
+    crate::PageGeo::compute(sh, cols, rows, ctx.view.view_mode, ctx.view.zoom).map(Arc::new)
+}
+
 fn ensure_row_span_visible(host: &mut impl StructuralOpsHost, r1: u32, r2: u32) {
-    let (_, rows) = host.view_axes();
+    let (cols, rows) = host.view_axes();
     let outline = outline_groups(host);
+    let page = page_geo_for_view(host, &cols, &rows);
     let ctx = host.ctx_mut();
     *ctx.scroll_target = None;
     let sh = ctx.wb.sheet(*ctx.sheet_idx);
@@ -6626,9 +6739,15 @@ fn ensure_row_span_visible(host: &mut impl StructuralOpsHost, r1: u32, r2: u32) 
     let om = grid::OutlineMetrics::from_sheet(ctx.view.show_headings, sh.outline_symbols, &outline);
     let head_h = effective_header_height(ctx.view.show_headings, om.col_gutter_h);
     let view_h = effective_data_extent(ctx.last_view.y, head_h, 44.0);
-    let frozen_h = rows.pos(fy);
-    let top = rows.pos(r1);
-    let bot = rows.pos(r2) + rows.size(r2);
+    let (frozen_h, top, bot) = if let Some(g) = page.as_deref() {
+        (
+            0.0,
+            g.to_page_y(rows.pos(r1)),
+            g.to_page_y(rows.pos(r2)) + rows.size(r2) * g.scale,
+        )
+    } else {
+        (rows.pos(fy), rows.pos(r1), rows.pos(r2) + rows.size(r2))
+    };
     ctx.view.scroll.y = scroll_offset_for_span(ctx.view.scroll.y, view_h, frozen_h, top, bot);
 }
 
@@ -6640,6 +6759,7 @@ pub(crate) fn ensure_col_visible(host: &mut impl StructuralOpsHost, c: u32) {
 fn ensure_col_span_visible(host: &mut impl StructuralOpsHost, c1: u32, c2: u32) {
     let (cols, rows) = host.view_axes();
     let outline = outline_groups(host);
+    let page = page_geo_for_view(host, &cols, &rows);
     let ctx = host.ctx_mut();
     *ctx.scroll_target = None;
     let sh = ctx.wb.sheet(*ctx.sheet_idx);
@@ -6649,14 +6769,48 @@ fn ensure_col_span_visible(host: &mut impl StructuralOpsHost, c1: u32, c2: u32) 
     }
     let om = grid::OutlineMetrics::from_sheet(ctx.view.show_headings, sh.outline_symbols, &outline);
     let head_h = effective_header_height(ctx.view.show_headings, om.col_gutter_h);
-    let last_vis_row =
-        rows.index_at((ctx.view.scroll.y + ctx.last_view.y - head_h).max(0.0)) + 1;
+    let last_vis_row = if let Some(g) = page.as_deref() {
+        g.row_index_at(&rows, (ctx.view.scroll.y + ctx.last_view.y - head_h).max(0.0)) + 1
+    } else {
+        rows.index_at((ctx.view.scroll.y + ctx.last_view.y - head_h).max(0.0)) + 1
+    };
     let head_w = effective_header_width(ctx.view.show_headings, om.row_gutter_w, last_vis_row);
     let view_w = effective_data_extent(ctx.last_view.x, head_w, 64.0);
-    let frozen_w = cols.pos(fx);
-    let left = cols.pos(c1);
-    let right = cols.pos(c2) + cols.size(c2);
+    let (frozen_w, left, right) = if let Some(g) = page.as_deref() {
+        (
+            0.0,
+            g.to_page_x(cols.pos(c1)),
+            g.to_page_x(cols.pos(c2)) + cols.size(c2) * g.scale,
+        )
+    } else {
+        (cols.pos(fx), cols.pos(c1), cols.pos(c2) + cols.size(c2))
+    };
     ctx.view.scroll.x = scroll_offset_for_span(ctx.view.scroll.x, view_w, frozen_w, left, right);
+}
+
+fn visible_body_page_rows_and_first_in_page(
+    rows: &Axis,
+    g: &crate::PageGeo,
+    last_view_y: f32,
+    head_h: f32,
+    scroll_y: f32,
+    fallback_row: u32,
+) -> (u32, u32) {
+    let view_h = effective_data_extent(last_view_y, head_h, 44.0);
+    let vis_end = scroll_y + view_h;
+    let start = g.row_index_at(rows, scroll_y);
+    let mut first = None;
+    let mut count = 0u32;
+    for r in rows
+        .visible_indices(start..1_048_576)
+        .skip_while(|&r| g.to_page_y(rows.pos(r)) + rows.size(r) * g.scale <= scroll_y)
+        .take_while(|&r| g.to_page_y(rows.pos(r)) < vis_end)
+        .take(8192)
+    {
+        first.get_or_insert(r);
+        count += 1;
+    }
+    (count.max(1), first.unwrap_or(fallback_row))
 }
 
 /// 当前视口实际可见的正文数据行数（扣除表头与冻结行并跳过隐藏行；含底部部分可见行）。
@@ -6711,8 +6865,9 @@ pub(crate) fn visible_body_page_bounds(
 /// PageUp/PageDown：按原视口边界翻页（保留一行重叠），同时保持活动格
 /// 在页内的相对位置；按住 Shift 时从 `sel_end` 沿纵向扩选（支持整行选区）。
 pub(crate) fn page_move(host: &mut impl StructuralOpsHost, down: bool, extend: bool) {
-    let (_, rows) = host.view_axes();
+    let (cols, rows) = host.view_axes();
     let outline = outline_groups(host);
+    let page = page_geo_for_view(host, &cols, &rows);
     let (sel, sel_end, last_view_y, scroll_y, fy, head_h) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(*ctx.sheet_idx);
@@ -6728,11 +6883,15 @@ pub(crate) fn page_move(host: &mut impl StructuralOpsHost, down: bool, extend: b
         return;
     }
     let whole_rows = extend && sel.1 == 0 && sel_end.1 == MAX_COLS - 1;
-    let step = visible_body_page_rows(&rows, last_view_y, head_h, frozen_h, fy, scroll_y)
-        .saturating_sub(1)
-        .max(1);
-    let (first, _last) =
-        visible_body_page_bounds(&rows, last_view_y, head_h, frozen_h, fy, scroll_y, sel.0);
+    let (vis_rows, first) = if let Some(g) = page.as_deref() {
+        visible_body_page_rows_and_first_in_page(&rows, g, last_view_y, head_h, scroll_y, sel.0)
+    } else {
+        let n = visible_body_page_rows(&rows, last_view_y, head_h, frozen_h, fy, scroll_y);
+        let (f, _) =
+            visible_body_page_bounds(&rows, last_view_y, head_h, frozen_h, fy, scroll_y, sel.0);
+        (n, f)
+    };
+    let step = vis_rows.saturating_sub(1).max(1);
     let (mut r, c) = if extend { sel_end } else { sel };
     let mut moved = 0u32;
     for _ in 0..step {
@@ -6781,7 +6940,15 @@ pub(crate) fn page_move(host: &mut impl StructuralOpsHost, down: bool, extend: b
                 }
                 top = nt;
             }
-            ctx.view.scroll.y = (rows.pos(top.max(fy)) - frozen_h).max(0.0);
+            if let Some(g) = page.as_deref() {
+                ctx.view.scroll.y = if !down && top <= g.area_r1 {
+                    0.0
+                } else {
+                    g.to_page_y(rows.pos(top)).max(0.0)
+                };
+            } else {
+                ctx.view.scroll.y = (rows.pos(top.max(fy)) - frozen_h).max(0.0);
+            }
         }
     }
     if extend {
@@ -6840,6 +7007,7 @@ pub(crate) fn switch_sheet_view(host: &mut impl StructuralOpsHost, idx: usize) -
     if !host.finish_pending_edit() {
         return false;
     }
+    host.cancel_page_setup_pick_before_sheet_switch();
     remember_sheet_view(host);
     host.drop_merge_confirmation();
     // 保留跨表格式刷（同工作簿内切换页签不应取消格式刷；切换文档时由 wb_epoch 自动失效）
