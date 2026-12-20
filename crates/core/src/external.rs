@@ -835,14 +835,14 @@ fn remove_custom_part(path: &std::path::Path) -> anyhow::Result<()> {
     if let Some(rels) = crate::fixups::read_part(path, "_rels/.rels").and_then(|b| String::from_utf8(b).ok()) {
         let mut out = String::with_capacity(rels.len());
         let mut rest = rels.as_str();
-        while let Some(i) = rest.find("<Relationship ") {
+        while let Some(i) = crate::patch::find_exact_open_tag(rest, "<Relationship") {
             out.push_str(&rest[..i]);
-            let Some(gt) = rest[i..].find("/>") else { break };
-            let rel = &rest[i..i + gt + 2];
+            let Some(end) = crate::patch::xml_element_end(rest, i, "</Relationship>") else { break };
+            let rel = &rest[i..end];
             if !(rel.contains("custom-properties") && rel.contains(PART)) {
                 out.push_str(rel);
             }
-            rest = &rest[i + gt + 2..];
+            rest = &rest[end..];
         }
         out.push_str(rest);
         if out != rels {
@@ -852,9 +852,9 @@ fn remove_custom_part(path: &std::path::Path) -> anyhow::Result<()> {
     if let Some(ct) = crate::fixups::read_part(path, "[Content_Types].xml").and_then(|b| String::from_utf8(b).ok()) {
         let needle = "<Override PartName=\"/docProps/custom.xml\"";
         if let Some(i) = ct.find(needle) {
-            if let Some(end) = ct[i..].find("/>") {
+            if let Some(end) = crate::patch::xml_element_end(&ct, i, "</Override>") {
                 let mut out = ct[..i].to_string();
-                out.push_str(&ct[i + end + 2..]);
+                out.push_str(&ct[end..]);
                 crate::fixups::write_parts(path, &[("[Content_Types].xml".into(), out.into_bytes())])?;
             }
         }

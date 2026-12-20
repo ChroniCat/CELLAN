@@ -437,7 +437,10 @@ pub(crate) fn transform_worksheet(
             if let Some(open_pos) = b.windows(10).position(|w| w == b"<sheetData") {
                 if !b[..open_pos].windows(4).any(|w| w == b"<!--") {
                     let after_name = open_pos + 10;
-                    if let Some(gt_rel) = b[after_name..].iter().position(|&c| c == b'>') {
+                    if matches!(
+                        b.get(after_name).copied(),
+                        Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+                    ) && let Some(gt_rel) = b[after_name..].iter().position(|&c| c == b'>') {
                         let gt = after_name + gt_rel;
                         if b[gt - 1] == b'/' {
                             return Ok(Some((gt + 1)..(gt + 1)));
@@ -1243,27 +1246,240 @@ fn stylesheet_root_prefix(xml: &str) -> &str {
     root_element_prefix(xml, "styleSheet")
 }
 
-/// 写入/清除 <pane>：没有就建成 <sheetView>…</sheetView>，有就先删掉旧的（支持 `<x:worksheet>` 前缀）
+/// Return the byte index of the `>` closing the opening tag that starts at `start`,
+/// respecting single- and double-quoted attribute values.
+pub(crate) fn open_tag_end(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Return the exclusive end byte offset of the element starting at `start` (the `<`),
+/// handling both self-closing `<Tag .../>` and paired `<Tag ...>...</Tag>` forms
+/// without ever scanning past the opening tag's `>` for `/>`.
+pub(crate) fn xml_element_end(xml: &str, start: usize, close_tag: &str) -> Option<usize> {
+    let gt = open_tag_end(xml, start)?;
+    if xml[start..gt].trim_end().ends_with('/') {
+        Some(gt + 1)
+    } else {
+        xml[gt + 1..]
+            .find(close_tag)
+            .map(|rel| gt + 1 + rel + close_tag.len())
+    }
+}
+
+fn qname_at(xml: &str, start: usize) -> &str {
+    let rest = xml.get(start + 1..).unwrap_or("");
+    let len = rest
+        .bytes()
+        .position(|b| b.is_ascii_whitespace() || b == b'/' || b == b'>')
+        .unwrap_or(rest.len());
+    &rest[..len]
+}
+
+fn prefix_of_qname(qname: &str) -> &str {
+    match qname.split_once(':') {
+        Some((p, _)) if !p.is_empty() => &qname[..p.len() + 1],
+        _ => "",
+    }
+}
+
+/// Split a worksheet XML immediately before its top-level `<sheetData>` child (if present)
+/// in O(header) time so header metadata rewriters can DOM-parse the header without touching huge cell bodies.
+fn split_worksheet_header(xml: &str) -> Option<(&str, &str, String)> {
+    let mut reader = Reader::from_str(xml);
+    let mut depth = 0usize;
+    let mut root_qname: Option<String> = None;
+    loop {
+        let start = reader.buffer_position() as usize;
+        match reader.read_event().ok()? {
+            Event::Start(e) => {
+                if depth == 0 {
+                    root_qname = Some(e.name().as_ref().to_owned());
+                    depth = 1;
+                } else if depth == 1 && e.local_name().as_ref() == "sheetData" {
+                    let root = root_qname?;
+                    return Some((&xml[..start], &xml[start..], root));
+                } else {
+                    depth += 1;
+                }
+            }
+            Event::Empty(e) => {
+                if depth == 0 {
+                    return Some((xml, "", e.name().as_ref().to_owned()));
+                } else if depth == 1 && e.local_name().as_ref() == "sheetData" {
+                    let root = root_qname?;
+                    return Some((&xml[..start], &xml[start..], root));
+                }
+            }
+            Event::End(_) => {
+                depth = depth.checked_sub(1)?;
+            }
+            Event::Eof => {
+                let root = root_qname?;
+                return Some((xml, "", root));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn set_freeze_xml_dom(xml: &str, freeze: Option<(u32, u32)>) -> Option<String> {
+    let (header, tail, root_qname) = split_worksheet_header(xml)?;
+    let closed_buf;
+    let doc_src = if tail.is_empty() {
+        header
+    } else {
+        closed_buf = format!("{header}</{root_qname}>");
+        &closed_buf
+    };
+    let doc = roxmltree::Document::parse(doc_src).ok()?;
+    let root = doc.root_element();
+    let root_ns = root.tag_name().namespace();
+    let root_pfx = prefix_of_qname(&root_qname);
+    let is_ws = |n: roxmltree::Node<'_, '_>, local: &str| {
+        n.is_element() && n.tag_name().name() == local && n.tag_name().namespace() == root_ns
+    };
+    let make_pane = |pfx: &str| -> Option<String> {
+        let (rows, cols) = freeze?;
+        if rows == 0 && cols == 0 {
+            return None;
+        }
+        Some(format!(
+            "<{pfx}pane xSplit=\"{cols}\" ySplit=\"{rows}\" topLeftCell=\"{}{}\" activePane=\"bottomRight\" state=\"frozen\"/>",
+            crate::model::col_label(cols),
+            rows + 1
+        ))
+    };
+
+    let mut pane_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut first_svs = None;
+    let mut first_sv = None;
+    for svs in root.children().filter(|n| is_ws(*n, "sheetViews")) {
+        if first_svs.is_none() {
+            first_svs = Some(svs);
+        }
+        for sv in svs.children().filter(|n| is_ws(*n, "sheetView")) {
+            if first_sv.is_none() {
+                first_sv = Some(sv);
+            }
+            for pane in sv.children().filter(|n| is_ws(*n, "pane")) {
+                pane_ranges.push(pane.range());
+            }
+        }
+    }
+    pane_ranges.sort_by_key(|r| std::cmp::Reverse(r.start));
+
+    let mut out = String::with_capacity(xml.len() + 128);
+    out.push_str(header);
+
+    if let Some(sv) = first_sv {
+        let sv_range = sv.range();
+        let gt = open_tag_end(header, sv_range.start)?;
+        let sv_qname = qname_at(header, sv_range.start);
+        let sv_pfx = prefix_of_qname(sv_qname);
+        let self_closing =
+            gt + 1 == sv_range.end && header[sv_range.start..gt].trim_end().ends_with('/');
+        if self_closing {
+            let mut shift = 0usize;
+            for r in &pane_ranges {
+                out.replace_range(r.clone(), "");
+                if r.end <= sv_range.start {
+                    shift += r.len();
+                }
+            }
+            if let Some(pane) = make_pane(sv_pfx) {
+                let adj = (sv_range.start - shift)..(sv_range.end - shift);
+                let open = header[sv_range.start..gt]
+                    .trim_end()
+                    .trim_end_matches('/')
+                    .trim_end();
+                out.replace_range(adj, &format!("{open}>{pane}</{sv_qname}>"));
+            }
+        } else {
+            let mut insert_at = gt + 1;
+            for r in &pane_ranges {
+                out.replace_range(r.clone(), "");
+                if r.end <= insert_at {
+                    insert_at -= r.len();
+                }
+            }
+            if let Some(pane) = make_pane(sv_pfx) {
+                out.insert_str(insert_at, &pane);
+            }
+        }
+    } else if let Some(svs) = first_svs {
+        let svs_range = svs.range();
+        let gt = open_tag_end(header, svs_range.start)?;
+        let svs_qname = qname_at(header, svs_range.start);
+        let svs_pfx = prefix_of_qname(svs_qname);
+        if let Some(pane) = make_pane(svs_pfx) {
+            let view_block =
+                format!("<{svs_pfx}sheetView workbookViewId=\"0\">{pane}</{svs_pfx}sheetView>");
+            let self_closing =
+                gt + 1 == svs_range.end && header[svs_range.start..gt].trim_end().ends_with('/');
+            if self_closing {
+                let open = header[svs_range.start..gt]
+                    .trim_end()
+                    .trim_end_matches('/')
+                    .trim_end();
+                out.replace_range(svs_range, &format!("{open}>{view_block}</{svs_qname}>"));
+            } else {
+                out.insert_str(gt + 1, &view_block);
+            }
+        }
+    } else if let Some(pane) = make_pane(root_pfx) {
+        let anchor = root
+            .children()
+            .find(|n| {
+                n.is_element()
+                    && n.tag_name().namespace() == root_ns
+                    && !matches!(n.tag_name().name(), "sheetPr" | "dimension")
+            })
+            .map(|n| n.range().start)
+            .or_else(|| (!tail.is_empty()).then_some(header.len()));
+        if let Some(at) = anchor {
+            let block = format!(
+                "<{root_pfx}sheetViews><{root_pfx}sheetView workbookViewId=\"0\">{pane}</{root_pfx}sheetView></{root_pfx}sheetViews>"
+            );
+            out.insert_str(at, &block);
+        }
+    }
+
+    out.push_str(tail);
+    Some(out)
+}
+
+/// 写入/清除 <pane>：没有就建成 <sheetView>…</sheetView>，有就先删掉旧的（支持 `<x:worksheet>` 前缀与非自闭合 `<pane></pane>`）
 pub fn set_freeze_xml(xml: &str, freeze: Option<(u32, u32)>) -> String {
+    if let Some(updated) = set_freeze_xml_dom(xml, freeze) {
+        return updated;
+    }
     let pfx = worksheet_root_prefix(xml);
     let pane_open = format!("<{pfx}pane");
     let pane_close = format!("</{pfx}pane>");
-    // 先去掉已有的 pane
+    // 安全回退：先检查开标签 '>' 是否以 '/>' 结束，绝不跨过 '</pane>' 吞掉后续标签
     let mut base = String::with_capacity(xml.len());
     {
         let mut rest = xml;
-        while let Some(i) = rest.find(&pane_open) {
-            let after_name = rest[i + pane_open.len()..].chars().next();
-            if !matches!(after_name, Some(' ') | Some('>') | Some('/')) {
-                base.push_str(&rest[..i + pane_open.len()]);
-                rest = &rest[i + pane_open.len()..];
-                continue;
-            }
+        while let Some(i) = find_exact_open_tag(rest, &pane_open) {
             base.push_str(&rest[..i]);
-            if let Some(e) = rest[i..].find("/>") {
-                rest = &rest[i + e + 2..];
-            } else if let Some(e) = rest[i..].find(&pane_close) {
-                rest = &rest[i + e + pane_close.len()..];
+            if let Some(end) = xml_element_end(rest, i, &pane_close) {
+                rest = &rest[end..];
             } else {
                 rest = "";
             }
@@ -1279,29 +1495,11 @@ pub fn set_freeze_xml(xml: &str, freeze: Option<(u32, u32)>) -> String {
         crate::model::col_label(cols),
         rows + 1
     );
-    // 找第一个 <sheetView（注意别匹配到 <sheetViews>）
     let sv_open = format!("<{pfx}sheetView");
-    let mut found = None;
-    let mut from = 0;
-    while let Some(rel) = base[from..].find(&sv_open) {
-        let i = from + rel;
-        let after = base[i + sv_open.len()..].chars().next();
-        if matches!(after, Some(' ') | Some('>') | Some('/')) {
-            found = Some(i);
-            break;
-        }
-        from = i + 1;
-    }
-    let Some(i) = found else {
-        // 新工作簿的 sheet XML 没有 <sheetViews>：以前直接放弃，冻结窗格
-        // 在新文件上保存后等于没设。这里按 schema 顺序补出来。
-        let sf_tag = format!("<{pfx}sheetFormatPr");
-        let cols_tag = format!("<{pfx}cols");
-        let sd_tag = format!("<{pfx}sheetData");
-        let anchor = base
-            .find(&sf_tag)
-            .or_else(|| base.find(&cols_tag))
-            .or_else(|| base.find(&sd_tag));
+    let Some(i) = find_exact_open_tag(&base, &sv_open) else {
+        let anchor = find_exact_open_tag(&base, &format!("<{pfx}sheetFormatPr"))
+            .or_else(|| find_exact_open_tag(&base, &format!("<{pfx}cols")))
+            .or_else(|| find_exact_open_tag(&base, &format!("<{pfx}sheetData")));
         let Some(at) = anchor else { return base };
         let block = format!(
             "<{pfx}sheetViews><{pfx}sheetView workbookViewId=\"0\">{pane}</{pfx}sheetView></{pfx}sheetViews>"
@@ -1312,13 +1510,14 @@ pub fn set_freeze_xml(xml: &str, freeze: Option<(u32, u32)>) -> String {
         out.push_str(&base[at..]);
         return out;
     };
-    let Some(gt_rel) = base[i..].find('>') else { return base };
-    let gt = i + gt_rel;
-    let self_closing = gt > i && base[..gt].ends_with('/');
+    let Some(gt) = open_tag_end(&base, i) else { return base };
+    let self_closing = gt > i && base[i..gt].trim_end().ends_with('/');
     if self_closing {
         let sv_close = format!("</{pfx}sheetView>");
+        let open = base[i..gt].trim_end().trim_end_matches('/').trim_end();
         let mut out = String::with_capacity(base.len() + pane.len() + sv_close.len() + 4);
-        out.push_str(&base[..gt - 1]);
+        out.push_str(&base[..i]);
+        out.push_str(open);
         out.push('>');
         out.push_str(&pane);
         out.push_str(&sv_close);
@@ -1354,6 +1553,209 @@ mod freeze_tests {
         let cleared = set_freeze_xml(&out, None);
         assert!(!cleared.contains("<pane"));
         assert!(cleared.contains("<sheetView"));
+    }
+
+    fn assert_well_formed_xml(xml: &str) {
+        roxmltree::Document::parse(xml)
+            .unwrap_or_else(|e| panic!("roxmltree rejected XML: {e}\n{xml}"));
+        let mut reader = quick_xml::Reader::from_str(xml);
+        loop {
+            match reader.read_event() {
+                Ok(quick_xml::events::Event::Eof) => break,
+                Ok(_) => {}
+                Err(e) => panic!("quick_xml rejected XML: {e}\n{xml}"),
+            }
+        }
+    }
+
+    #[test]
+    fn replaces_and_clears_non_self_closing_pane_before_cols() {
+        // 1. Non-self-closing <pane></pane>, <selection></selection>, <sheetFormatPr></sheetFormatPr>
+        //    followed by self-closing <col .../> inside <cols> (openpyxl/et_xmlfile/POI/excelize style).
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"></pane><selection pane="bottomLeft" activeCell="D13" sqref="D13"></selection></sheetView></sheetViews><sheetFormatPr baseColWidth="8" defaultRowHeight="15"></sheetFormatPr><cols><col min="1" max="1" width="10" customWidth="1"/><col min="2" max="2" width="18" customWidth="1"/></cols><sheetData><row r="1"><c r="A1"/></row></sheetData></worksheet>"#;
+        let replaced = set_freeze_xml(xml, Some((2, 1)));
+        assert_well_formed_xml(&replaced);
+        assert_eq!(replaced.matches("<pane").count(), 1, "{replaced}");
+        assert!(replaced.contains("xSplit=\"1\" ySplit=\"2\" topLeftCell=\"B3\""), "{replaced}");
+        assert!(replaced.contains(r#"<selection pane="bottomLeft" activeCell="D13" sqref="D13"></selection>"#), "{replaced}");
+        assert!(replaced.contains(r#"<sheetFormatPr baseColWidth="8" defaultRowHeight="15"></sheetFormatPr>"#), "{replaced}");
+        assert!(replaced.contains(r#"<col min="1" max="1" width="10" customWidth="1"/>"#), "{replaced}");
+        assert!(replaced.contains(r#"<col min="2" max="2" width="18" customWidth="1"/>"#), "{replaced}");
+
+        let cleared = set_freeze_xml(xml, None);
+        assert_well_formed_xml(&cleared);
+        assert!(!cleared.contains("<pane"), "{cleared}");
+        assert!(cleared.contains(r#"<selection pane="bottomLeft" activeCell="D13" sqref="D13"></selection>"#), "{cleared}");
+        assert!(cleared.contains(r#"<col min="1" max="1" width="10" customWidth="1"/>"#), "{cleared}");
+
+        // 2. Minimal trigger: <pane ...></pane> directly before </sheetView></sheetViews><cols><col .../></cols>.
+        let minimal = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" state="frozen"></pane></sheetView></sheetViews><cols><col min="1" max="1" width="10" customWidth="1"/><col min="2" max="2" width="14" customWidth="1"/></cols><sheetData/></worksheet>"#;
+        let min_out = set_freeze_xml(minimal, Some((1, 0)));
+        assert_well_formed_xml(&min_out);
+        assert!(min_out.contains("</sheetView></sheetViews><cols><col min=\"1\""), "{min_out}");
+
+        // 3. Non-self-closing <pane> with nested child element + multi-line attributes.
+        let nested = "<worksheet><sheetViews><sheetView workbookViewId=\"0\"><pane\n  ySplit=\"1\"\n  state=\"frozen\"><extLst/></pane></sheetView></sheetViews><cols><col min=\"1\" max=\"1\" width=\"12\"/></cols><sheetData/></worksheet>";
+        let nested_out = set_freeze_xml(nested, Some((4, 2)));
+        assert_well_formed_xml(&nested_out);
+        assert_eq!(nested_out.matches("<pane").count(), 1, "{nested_out}");
+        assert!(nested_out.contains("xSplit=\"2\" ySplit=\"4\""), "{nested_out}");
+        assert!(nested_out.contains("</sheetView></sheetViews><cols>"), "{nested_out}");
+
+        // 4. Namespace-prefixed <x:worksheet> with non-self-closing <x:pane></x:pane>.
+        let prefixed = r#"<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetViews><x:sheetView workbookViewId="0"><x:pane ySplit="1" state="frozen"></x:pane></x:sheetView></x:sheetViews><x:cols><x:col min="1" max="1" width="12"/></x:cols><x:sheetData/></x:worksheet>"#;
+        let pfx_out = set_freeze_xml(prefixed, Some((2, 0)));
+        assert_well_formed_xml(&pfx_out);
+        assert!(pfx_out.contains("<x:pane xSplit=\"0\" ySplit=\"2\""), "{pfx_out}");
+        assert!(pfx_out.contains("</x:sheetView></x:sheetViews><x:cols>"), "{pfx_out}");
+
+        // 5. Self-closing empty <sheetViews/> must be expanded instead of duplicated.
+        let empty_views = r#"<worksheet><sheetViews/><cols><col min="1" max="1" width="12"/></cols><sheetData/></worksheet>"#;
+        let ev_out = set_freeze_xml(empty_views, Some((1, 1)));
+        assert_well_formed_xml(&ev_out);
+        assert_eq!(ev_out.matches("<sheetViews").count(), 1, "{ev_out}");
+        assert!(ev_out.contains("<pane xSplit=\"1\" ySplit=\"1\""), "{ev_out}");
+
+        // 6. set_sheet_view_xml handles single quotes, tab whitespace, and self-closing <sheetViews/>.
+        let quoted_sv = "<worksheet><sheetViews><sheetView\tzoomScale='125'\nshowGridLines='0' workbookViewId=\"0\"/></sheetViews><sheetData/></worksheet>";
+        let sv_out = set_sheet_view_xml(quoted_sv, 85, true, false);
+        assert_well_formed_xml(&sv_out);
+        assert_eq!(sv_out.matches("zoomScale=").count(), 1, "{sv_out}");
+        assert!(sv_out.contains("zoomScale=\"85\""), "{sv_out}");
+        assert!(!sv_out.contains("showGridLines="), "{sv_out}");
+        assert!(sv_out.contains("showRowColHeaders=\"0\""), "{sv_out}");
+
+        let sv_empty = set_sheet_view_xml(empty_views, 120, false, true);
+        assert_well_formed_xml(&sv_empty);
+        assert_eq!(sv_empty.matches("<sheetViews").count(), 1, "{sv_empty}");
+        assert!(sv_empty.contains("zoomScale=\"120\""), "{sv_empty}");
+    }
+
+    #[test]
+    fn large_sheet_non_self_closing_pane_survives_cf_patch_delta_and_rebuild_saves() {
+        use crate::model::{Cell, Value, Workbook};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("container_tracking_non_self_closing_pane.xlsx");
+
+        // Create a >= 64 KiB worksheet so `transform_worksheet` exercises the metadata shell path
+        // where `quick_xml` validates `<sheetView>...</sheetView><cols>...</cols>` during `cf-patch`.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].freeze = Some((1, 0));
+        wb.sheets[0].freeze_dirty = true;
+        wb.sheets[0].cols.set(0, 85.0);
+        wb.sheets[0].cols.set(1, 149.0);
+        wb.sheets[0].layout_dirty = true;
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("序号".into()), formula: None });
+        wb.sheets[0].set(0, 1, Cell { value: Value::Text("箱号".into()), formula: None });
+        wb.sheets[0].set(0, 2, Cell { value: Value::Text("提单号".into()), formula: None });
+        wb.sheets[0].set(0, 3, Cell { value: Value::Text("订单号".into()), formula: None });
+        for r in 1..1200u32 {
+            wb.sheets[0].set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+            wb.sheets[0].set(r, 1, Cell { value: Value::Text(format!("MRKU{:07}", 7000000 + r).into()), formula: None });
+            wb.sheets[0].set(r, 2, Cell { value: Value::Text(format!("28252{:04}", r).into()), formula: None });
+            wb.sheets[0].set(r, 3, Cell { value: Value::Text(format!("CE{:04}", 3000 + r).into()), formula: None });
+        }
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+
+        let rewrite_non_self_closing_header = |file: &Path| {
+            let part = sheet_targets(file).unwrap()["Sheet1"].clone();
+            let raw = crate::fixups::read_part_file(file, &part).unwrap();
+            let xml = String::from_utf8(raw).unwrap();
+            assert!(xml.len() >= 64 * 1024, "sheet XML must be >= 64 KiB (got {})", xml.len());
+            let sv_start = xml.find("<sheetViews").unwrap();
+            let sd_start = xml.find("<sheetData").unwrap();
+            let new_header = concat!(
+                r#"<sheetViews><sheetView tabSelected="1" workbookViewId="0">"#,
+                r#"<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"></pane>"#,
+                r#"<selection pane="bottomLeft" activeCell="D13" sqref="D13"></selection>"#,
+                r#"</sheetView></sheetViews>"#,
+                r#"<sheetFormatPr baseColWidth="8" defaultRowHeight="15"></sheetFormatPr>"#,
+                r#"<cols><col min="1" max="1" width="10" customWidth="1"/>"#,
+                r#"<col min="2" max="2" width="18" customWidth="1"/></cols>"#,
+            );
+            let mut patched = String::with_capacity(xml.len() + 256);
+            patched.push_str(&xml[..sv_start]);
+            patched.push_str(new_header);
+            patched.push_str(&xml[sd_start..]);
+            assert_well_formed_xml(&patched);
+
+            // Also verify non-self-closing <Override></Override> in [Content_Types].xml survives saves.
+            let ct = String::from_utf8(crate::fixups::read_part_file(file, "[Content_Types].xml").unwrap()).unwrap();
+            let mut updates = vec![(part, patched.into_bytes())];
+            if let Some(ov_pos) = find_exact_open_tag(&ct, "<Override")
+                && let Some(gt) = open_tag_end(&ct, ov_pos)
+                && ct[ov_pos..gt].ends_with('/')
+            {
+                let mut ct_paired = ct.clone();
+                ct_paired.replace_range(gt - 1..=gt, "></Override>");
+                assert_well_formed_xml(&ct_paired);
+                updates.push(("[Content_Types].xml".into(), ct_paired.into_bytes()));
+            }
+            crate::fixups::write_parts(file, &updates).unwrap();
+        };
+
+        // Path 1: Direct `cf-patch` (`transform_worksheet` metadata shell >= 64 KiB) with freeze update + CF edit.
+        rewrite_non_self_closing_header(&path);
+        let mut loaded = crate::xlsx::load(&path).unwrap();
+        assert_eq!(loaded.sheets[0].freeze, Some((1, 0)));
+        loaded.sheets[0].source_cells = None; // Bypass stream delta so `cf-patch` executes `set_freeze_xml` directly.
+        loaded.sheets[0].freeze = Some((2, 1));
+        loaded.sheets[0].freeze_dirty = true;
+        loaded.sheets[0].cf.blocks.push(crate::cf::CfBlock {
+            ranges: vec![(1, 3, 10, 3)],
+            rules: vec![crate::cf::CfRule {
+                priority: 1,
+                stop: false,
+                kind: crate::cf::CfKind::CellIs {
+                    op: crate::cf::CfOp::Greater,
+                    a: "0".into(),
+                    b: String::new(),
+                    dxf: 0,
+                },
+            }],
+            pivot: false,
+        });
+        loaded.sheets[0].cf.dxfs.push(crate::cf::Dxf {
+            bold: true,
+            ..Default::default()
+        });
+        loaded.sheets[0].cf_dirty = true;
+        crate::xlsx::save_atomic(&path, &loaded).unwrap();
+        let after_cf = crate::xlsx::load(&path).unwrap();
+        assert_eq!(after_cf.sheets[0].freeze, Some((2, 1)));
+        assert_eq!(after_cf.sheets[0].cf.blocks.len(), 1);
+        assert!((after_cf.sheets[0].cols.size(0) - 85.0).abs() < 4.0);
+        assert!((after_cf.sheets[0].cols.size(1) - 149.0).abs() < 4.0);
+
+        // Path 2: Stream delta (`xlsx_stream_delta::set_freeze_xml`) + cell edit + freeze change.
+        rewrite_non_self_closing_header(&path);
+        let mut loaded2 = crate::xlsx::load(&path).unwrap();
+        assert_eq!(loaded2.sheets[0].freeze, Some((1, 0)));
+        loaded2.sheets[0].set(12, 3, Cell { value: Value::Text("F7608".into()), formula: None });
+        loaded2.sheets[0].freeze = Some((3, 0));
+        loaded2.sheets[0].freeze_dirty = true;
+        crate::xlsx::save_atomic(&path, &loaded2).unwrap();
+        let after_delta = crate::xlsx::load(&path).unwrap();
+        assert_eq!(after_delta.sheets[0].freeze, Some((3, 0)));
+        assert_eq!(after_delta.sheets[0].get(12, 3).unwrap().value, Value::Text("F7608".into()));
+
+        // Path 3: Parallel clean-shell rebuild (`xlsx_fresh::rebuild_from_base`) + unfreeze (`None`).
+        rewrite_non_self_closing_header(&path);
+        let mut loaded3 = crate::xlsx::load(&path).unwrap();
+        assert_eq!(loaded3.sheets[0].freeze, Some((1, 0)));
+        loaded3.sheets[0].freeze = None;
+        loaded3.sheets[0].freeze_dirty = true;
+        loaded3.sheets.push(crate::model::Sheet::new("Extra"));
+        crate::xlsx::save_atomic(&path, &loaded3).unwrap();
+        let after_rebuild = crate::xlsx::load(&path).unwrap();
+        assert_eq!(after_rebuild.sheets[0].freeze, None);
+        assert_eq!(after_rebuild.sheets.len(), 2);
+        let final_xml = String::from_utf8(
+            crate::fixups::read_part_file(&path, &sheet_targets(&path).unwrap()["Sheet1"]).unwrap(),
+        )
+        .unwrap();
+        assert!(final_xml.contains(r#"<selection pane="bottomLeft" activeCell="D13" sqref="D13"></selection>"#));
     }
 }
 
@@ -1574,7 +1976,7 @@ pub fn auto_filter_xml_with_dxfs(
     out
 }
 
-fn find_exact_open_tag(haystack: &str, open_tag: &str) -> Option<usize> {
+pub(crate) fn find_exact_open_tag(haystack: &str, open_tag: &str) -> Option<usize> {
     let bytes = haystack.as_bytes();
     let mut from = 0;
     while let Some(rel) = haystack[from..].find(open_tag) {
@@ -3143,14 +3545,10 @@ pub(crate) fn prune_content_types_staged(path: &Path) -> Result<usize> {
     let mut out = String::with_capacity(ct.len());
     let mut rest = ct.as_str();
     let mut removed = 0usize;
-    while let Some(i) = rest.find("<Override ") {
+    while let Some(i) = find_exact_open_tag(rest, "<Override") {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        let end = tail
-            .find("/>")
-            .map(|e| e + 2)
-            .or_else(|| tail.find('>').map(|e| e + 1));
-        let Some(end) = end else {
+        let Some(end) = xml_element_end(tail, 0, "</Override>") else {
             out.push_str(tail);
             rest = "";
             break;
@@ -3739,8 +4137,8 @@ pub fn shift_pivot_caches(
         // <worksheetSource ref="A1:C6" sheet="表格"/>
         let mut xml = s.clone();
         for (sheet, axis, at, n, delete) in shifts {
-            if let Some(pos) = xml.find("<worksheetSource") {
-                let end = xml[pos..].find("/>").map(|e| pos + e).unwrap_or(xml.len());
+            if let Some(pos) = find_exact_open_tag(&xml, "<worksheetSource") {
+                let end = open_tag_end(&xml, pos).unwrap_or(xml.len());
                 let block = xml[pos..end].to_string();
                 let sheet_ok = block
                     .split("sheet=\"")
@@ -4449,6 +4847,105 @@ pub fn apply_protection(path: &std::path::Path, wb: &crate::model::Workbook) -> 
     })
 }
 
+fn set_sheet_view_xml_dom(xml: &str, extra: &str) -> Option<String> {
+    let (header, tail, root_qname) = split_worksheet_header(xml)?;
+    let closed_buf;
+    let doc_src = if tail.is_empty() {
+        header
+    } else {
+        closed_buf = format!("{header}</{root_qname}>");
+        &closed_buf
+    };
+    let doc = roxmltree::Document::parse(doc_src).ok()?;
+    let root = doc.root_element();
+    let root_ns = root.tag_name().namespace();
+    let root_pfx = prefix_of_qname(&root_qname);
+    let is_ws = |n: roxmltree::Node<'_, '_>, local: &str| {
+        n.is_element() && n.tag_name().name() == local && n.tag_name().namespace() == root_ns
+    };
+    let first_svs = root.children().find(|n| is_ws(*n, "sheetViews"));
+    let first_sv = root
+        .children()
+        .filter(|n| is_ws(*n, "sheetViews"))
+        .flat_map(|svs| svs.children())
+        .find(|n| is_ws(*n, "sheetView"));
+
+    let mut out = String::with_capacity(xml.len() + extra.len() + 64);
+    out.push_str(header);
+
+    if let Some(sv) = first_sv {
+        let sv_start = sv.range().start;
+        let gt = open_tag_end(header, sv_start)?;
+        let qname_end = 1 + qname_at(header, sv_start).len();
+        let mut clean = header[sv_start..=gt].to_owned();
+        let mut removals: Vec<(usize, usize)> = Vec::new();
+        for attr_name in ["zoomScale", "showGridLines", "showRowColHeaders"] {
+            if let Some(attr) = sv.attribute_node(attr_name) {
+                let r = attr.range();
+                if r.start >= sv_start && r.end <= gt {
+                    let mut rel_start = r.start - sv_start;
+                    let rel_end = r.end - sv_start;
+                    let bytes = clean.as_bytes();
+                    while rel_start > qname_end && bytes[rel_start - 1].is_ascii_whitespace() {
+                        rel_start -= 1;
+                    }
+                    removals.push((rel_start, rel_end));
+                }
+            }
+        }
+        removals.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+        for (s, e) in removals {
+            clean.replace_range(s..e, "");
+        }
+        if !extra.is_empty() {
+            if let Some(slash) = clean.rfind("/>") {
+                clean.insert_str(slash, extra);
+            } else if let Some(end_gt) = clean.rfind('>') {
+                clean.insert_str(end_gt, extra);
+            }
+        }
+        out.replace_range(sv_start..=gt, &clean);
+    } else if extra.is_empty() {
+        return Some(xml.to_owned());
+    } else if let Some(svs) = first_svs {
+        let svs_range = svs.range();
+        let gt = open_tag_end(header, svs_range.start)?;
+        let svs_qname = qname_at(header, svs_range.start);
+        let svs_pfx = prefix_of_qname(svs_qname);
+        let view_tag = format!("<{svs_pfx}sheetView{extra} workbookViewId=\"0\"/>");
+        let self_closing =
+            gt + 1 == svs_range.end && header[svs_range.start..gt].trim_end().ends_with('/');
+        if self_closing {
+            let open = header[svs_range.start..gt]
+                .trim_end()
+                .trim_end_matches('/')
+                .trim_end();
+            out.replace_range(svs_range, &format!("{open}>{view_tag}</{svs_qname}>"));
+        } else {
+            out.insert_str(gt + 1, &view_tag);
+        }
+    } else {
+        let anchor = root
+            .children()
+            .find(|n| {
+                n.is_element()
+                    && n.tag_name().namespace() == root_ns
+                    && !matches!(n.tag_name().name(), "sheetPr" | "dimension")
+            })
+            .map(|n| n.range().start)
+            .or_else(|| (!tail.is_empty()).then_some(header.len()));
+        if let Some(at) = anchor {
+            let block = format!(
+                "<{root_pfx}sheetViews><{root_pfx}sheetView{extra} workbookViewId=\"0\"/></{root_pfx}sheetViews>"
+            );
+            out.insert_str(at, &block);
+        }
+    }
+
+    out.push_str(tail);
+    Some(out)
+}
+
 /// 写回 `<sheetView zoomScale showGridLines showRowColHeaders>` 属性（保留已有 `<pane>` 等子元素，支持 `<x:worksheet>` 前缀）
 pub fn set_sheet_view_xml(
     xml: &str,
@@ -4456,7 +4953,6 @@ pub fn set_sheet_view_xml(
     show_gridlines: bool,
     show_headings: bool,
 ) -> String {
-    let pfx = worksheet_root_prefix(xml);
     let z = zoom_scale.clamp(10, 400);
     let mut extra = String::new();
     if z != 100 {
@@ -4468,6 +4964,10 @@ pub fn set_sheet_view_xml(
     if !show_headings {
         extra.push_str(" showRowColHeaders=\"0\"");
     }
+    if let Some(updated) = set_sheet_view_xml_dom(xml, &extra) {
+        return updated;
+    }
+    let pfx = worksheet_root_prefix(xml);
     let sv_open = format!("<{pfx}sheetView");
     let found = find_exact_open_tag(xml, &sv_open);
     let Some(i) = found else {
@@ -4489,26 +4989,40 @@ pub fn set_sheet_view_xml(
         out.push_str(&xml[at..]);
         return out;
     };
-    let Some(gt_rel) = xml[i..].find('>') else {
+    let Some(gt) = open_tag_end(xml, i) else {
         return xml.to_string();
     };
-    let gt = i + gt_rel;
     let tag = &xml[i..=gt];
     let strip_attr = |src: &str, attr: &str| -> String {
-        let pat = format!(" {attr}=\"");
         let mut cur = src;
         let mut out = String::with_capacity(src.len());
-        while let Some(p) = cur.find(&pat) {
-            out.push_str(&cur[..p]);
-            let rest = &cur[p + pat.len()..];
-            if let Some(q) = rest.find('"') {
-                cur = &rest[q + 1..];
-            } else {
-                cur = "";
-                break;
+        for quote in ['"', '\''] {
+            let pat = format!("{attr}={quote}");
+            let mut next = String::with_capacity(cur.len());
+            let mut rest = cur;
+            while let Some(p) = rest.find(&pat) {
+                if p == 0 || !rest.as_bytes()[p - 1].is_ascii_whitespace() {
+                    next.push_str(&rest[..p + pat.len()]);
+                    rest = &rest[p + pat.len()..];
+                    continue;
+                }
+                let mut ws_start = p;
+                while ws_start > 0 && rest.as_bytes()[ws_start - 1].is_ascii_whitespace() {
+                    ws_start -= 1;
+                }
+                next.push_str(&rest[..ws_start]);
+                let after = &rest[p + pat.len()..];
+                if let Some(q) = after.find(quote) {
+                    rest = &after[q + 1..];
+                } else {
+                    rest = "";
+                    break;
+                }
             }
+            next.push_str(rest);
+            out = next;
+            cur = &out;
         }
-        out.push_str(cur);
         out
     };
     let mut clean = strip_attr(tag, "zoomScale");

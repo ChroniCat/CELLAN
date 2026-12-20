@@ -6121,11 +6121,9 @@ fn remove_workbook_rel_by_target_xml(xml: &str, part_name: &str) -> Option<Strin
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
     let mut changed = false;
-    while let Some(pos) = rest.find("<Relationship") {
+    while let Some(pos) = crate::patch::find_exact_open_tag(rest, "<Relationship") {
         out.push_str(&rest[..pos]);
-        let end = rest[pos..]
-            .find("/>")
-            .map(|e| pos + e + 2)
+        let end = crate::patch::xml_element_end(rest, pos, "</Relationship>")
             .unwrap_or(rest.len());
         let tag = &rest[pos..end];
         if tag.contains(&format!("Target=\"{want_rel}\""))
@@ -6203,11 +6201,9 @@ fn remove_content_type_override_xml(xml: &str, part_name_with_slash: &str) -> Op
     }
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
-    while let Some(pos) = rest.find("<Override") {
+    while let Some(pos) = crate::patch::find_exact_open_tag(rest, "<Override") {
         out.push_str(&rest[..pos]);
-        let end = rest[pos..]
-            .find("/>")
-            .map(|e| pos + e + 2)
+        let end = crate::patch::xml_element_end(rest, pos, "</Override>")
             .unwrap_or(rest.len());
         let tag = &rest[pos..end];
         if !tag.contains(&pat) {
@@ -6300,9 +6296,9 @@ fn remove_root_custom_props_rel_xml(rels: &str) -> Option<String> {
     }
     let mut out = String::with_capacity(rels.len());
     let mut r = rels;
-    while let Some(pos) = r.find("<Relationship") {
+    while let Some(pos) = crate::patch::find_exact_open_tag(r, "<Relationship") {
         out.push_str(&r[..pos]);
-        let end = r[pos..].find("/>").map(|e| pos + e + 2).unwrap_or(r.len());
+        let end = crate::patch::xml_element_end(r, pos, "</Relationship>").unwrap_or(r.len());
         let tag = &r[pos..end];
         if !tag.contains("docProps/custom.xml") {
             out.push_str(tag);
@@ -7943,5 +7939,43 @@ mod tests {
         assert!(clean_custom.contains("ClientTag") && clean_custom.contains("KeepMe"));
         let clean_wb = crate::xlsx::load(&clean_path).unwrap();
         assert!(verify_workbook_audit(&clean_wb).is_none());
+    }
+
+    #[test]
+    fn non_self_closing_rels_and_overrides_preserve_root_and_siblings() {
+        let rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/cellanAudit.xml"></Relationship>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"></Relationship>"#,
+            r#"</Relationships>"#,
+        );
+        let updated = remove_workbook_rel_by_target_xml(rels, "customXml/cellanAudit.xml").unwrap();
+        let doc = roxmltree::Document::parse(&updated).expect("updated rels must be well-formed");
+        assert_eq!(doc.root_element().tag_name().name(), "Relationships");
+        assert!(!updated.contains("cellanAudit.xml"), "{updated}");
+        assert!(updated.contains("worksheets/sheet1.xml"), "{updated}");
+
+        let root_rels = concat!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties" Target="docProps/custom.xml"></Relationship>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"></Relationship>"#,
+            r#"</Relationships>"#,
+        );
+        let updated_root = remove_root_custom_props_rel_xml(root_rels).unwrap();
+        roxmltree::Document::parse(&updated_root).expect("updated root rels must be well-formed");
+        assert!(!updated_root.contains("docProps/custom.xml"), "{updated_root}");
+        assert!(updated_root.contains("xl/workbook.xml"), "{updated_root}");
+
+        let ct = concat!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Override PartName="/customXml/cellanAudit.xml" ContentType="application/xml"></Override>"#,
+            r#"<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"></Override>"#,
+            r#"</Types>"#,
+        );
+        let updated_ct = remove_content_type_override_xml(ct, "/customXml/cellanAudit.xml").unwrap();
+        roxmltree::Document::parse(&updated_ct).expect("updated [Content_Types].xml must be well-formed");
+        assert!(!updated_ct.contains("cellanAudit.xml"), "{updated_ct}");
+        assert!(updated_ct.contains("/xl/workbook.xml"), "{updated_ct}");
     }
 }

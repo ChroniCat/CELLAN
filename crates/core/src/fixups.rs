@@ -718,9 +718,15 @@ pub fn merge_sheet_data(path: &Path, base: &Path, wb: &crate::model::Workbook) -
         }
         // dimension 用新算出来的（行列范围可能变了）
         let new_head = &nxml[..n_start];
-        if let (Some(ns), Some(hs)) = (new_head.find("<dimension"), head.find("<dimension")) {
-            if let (Some(ne), Some(he)) = (new_head[ns..].find("/>"), head[hs..].find("/>")) {
-                head.replace_range(hs..hs + he + 2, &new_head[ns..ns + ne + 2]);
+        if let (Some(ns), Some(hs)) = (
+            crate::patch::find_exact_open_tag(new_head, "<dimension"),
+            crate::patch::find_exact_open_tag(&head, "<dimension"),
+        ) {
+            if let (Some(ne), Some(he)) = (
+                crate::patch::xml_element_end(new_head, ns, "</dimension>"),
+                crate::patch::xml_element_end(&head, hs, "</dimension>"),
+            ) {
+                head.replace_range(hs..he, &new_head[ns..ne]);
             }
         }
         // The writer already produced the right worksheet when only cell data
@@ -760,11 +766,10 @@ pub fn rebuild_content_types(path: &Path, base: &Path) -> Result<bool> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let push_overrides = |src: &str, out: &mut String, seen: &mut std::collections::HashSet<String>| {
         let mut rest = src;
-        while let Some(i) = rest.find("<Override ") {
+        while let Some(i) = crate::patch::find_exact_open_tag(rest, "<Override") {
             rest = &rest[i..];
-            let end = match rest.find("/>") {
-                Some(e) => e + 2,
-                None => break,
+            let Some(end) = crate::patch::xml_element_end(rest, 0, "</Override>") else {
+                break;
             };
             let tag = &rest[..end];
             let name = tag
@@ -792,11 +797,10 @@ pub fn rebuild_content_types(path: &Path, base: &Path) -> Result<bool> {
     // 默认项：以基准为主，补上输出里独有扩展名
     for tag in ["Default"] {
         let mut rest = bct.as_str();
-        while let Some(i) = rest.find(&format!("<{tag} ")) {
+        while let Some(i) = crate::patch::find_exact_open_tag(rest, &format!("<{tag}")) {
             rest = &rest[i..];
-            let end = match rest.find("/>") {
-                Some(e) => e + 2,
-                None => break,
+            let Some(end) = crate::patch::xml_element_end(rest, 0, &format!("</{tag}>")) else {
+                break;
             };
             out.push_str(&rest[..end]);
             rest = &rest[end..];

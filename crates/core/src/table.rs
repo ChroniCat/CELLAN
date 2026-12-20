@@ -2411,14 +2411,13 @@ fn sync_inner(
             if let Ok(xml) = String::from_utf8(buf.clone()) {
                 let mut out = String::with_capacity(xml.len());
                 let mut rest = xml.as_str();
-                while let Some(i) = rest.find("<Relationship") {
+                while let Some(i) = crate::patch::find_exact_open_tag(rest, "<Relationship") {
                     out.push_str(&rest[..i]);
                     let tail = &rest[i..];
-                    // 结束位置取第一个 '>'：根元素 <Relationships ...> 和自闭合 <Relationship .../> 都适用
-                    let end = tail.find('>').map(|v| v + 1).unwrap_or(tail.len());
+                    let end = crate::patch::xml_element_end(tail, 0, "</Relationship>")
+                        .unwrap_or(tail.len());
                     let tag = &tail[..end];
-                    // 注意 <Relationships> 根元素也以 "<Relationship" 开头，不能删
-                    if tag.starts_with("<Relationships") || !tag.contains("relationships/table") {
+                    if !tag.contains("relationships/table") {
                         out.push_str(tag);
                     }
                     rest = &tail[end..];
@@ -2431,10 +2430,11 @@ fn sync_inner(
             if let Ok(xml) = String::from_utf8(buf.clone()) {
                 let mut out = String::with_capacity(xml.len());
                 let mut rest = xml.as_str();
-                while let Some(i) = rest.find("<Override") {
+                while let Some(i) = crate::patch::find_exact_open_tag(rest, "<Override") {
                     out.push_str(&rest[..i]);
                     let tail = &rest[i..];
-                    let end = tail.find("/>").map(|v| v + 2).unwrap_or(tail.len());
+                    let end = crate::patch::xml_element_end(tail, 0, "</Override>")
+                        .unwrap_or(tail.len());
                     let tag = &tail[..end];
                     let drop = originals.iter().any(|p| tag.contains(&format!("\"/{p}\"")));
                     if !drop {
