@@ -24,12 +24,18 @@ impl<T: Send + 'static> Worker<T> {
         let (tx, rx) = mpsc::sync_channel(0);
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
-        std::thread::spawn(move || {
-            let result = run(&flag);
-            if !flag.load(Ordering::Relaxed) {
-                let _ = tx.send(result);
-            }
-        });
+        if std::thread::Builder::new()
+            .name("cellan-csv-import".into())
+            .spawn(move || {
+                let result = run(&flag);
+                if !flag.load(Ordering::Relaxed) {
+                    let _ = tx.send(result);
+                }
+            })
+            .is_err()
+        {
+            // rx observes Disconnected and surfaces an error cleanly without panicking.
+        }
         Self { rx, cancelled }
     }
 
@@ -67,21 +73,83 @@ pub(super) struct ParsedCsv {
     pub utf8_verified: bool,
 }
 
+/// CSV 导入的文件体积上限（F30）：超过即拒绝，先校验再预分配，避免按文件长度无上限
+/// `Vec::with_capacity` 在分配失败时直接 abort。UTF-16 解码另需约同等体积的文本。
+pub(super) const MAX_CSV_IMPORT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn csv_too_large_err(len: u64) -> String {
+    format!(
+        "CSV 文件过大（{:.1} GB），超过导入上限 {} GB，请拆分后再导入",
+        len as f64 / (1024.0 * 1024.0 * 1024.0),
+        MAX_CSV_IMPORT_BYTES / (1024 * 1024 * 1024)
+    )
+}
+
 fn read_csv_bytes(path: &Path, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
     let read_err = |e| format!("读不了 {}：{e}", path.display());
-    let mut file = std::fs::File::open(path).map_err(read_err)?;
-    let cap = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(cap);
+    let file = std::fs::File::open(path).map_err(read_err)?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    read_csv_bytes_capped(file, len, MAX_CSV_IMPORT_BYTES, cancel).map_err(|e| match e {
+        CsvReadError::TooLarge(n) => csv_too_large_err(n),
+        CsvReadError::Cancelled(msg) => msg,
+        CsvReadError::Io(e) => read_err(e),
+    })
+}
+
+#[derive(Debug)]
+enum CsvReadError {
+    TooLarge(u64),
+    Cancelled(String),
+    Io(std::io::Error),
+}
+
+fn read_csv_bytes_capped(
+    file: impl Read,
+    declared_len: u64,
+    max: u64,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, CsvReadError> {
+    if declared_len > max {
+        return Err(CsvReadError::TooLarge(declared_len));
+    }
+    let mut bytes = Vec::new();
+    // 体积已校验；仍用 try_reserve，分配失败时给出提示而不是 abort。
+    bytes
+        .try_reserve_exact(declared_len as usize)
+        .map_err(|_| CsvReadError::TooLarge(declared_len))?;
     let mut chunk = vec![0; 256 * 1024];
+    // 文件在读取期间可能继续增长：实际读入量同样受上限约束。
+    let mut limited = file.take(max.saturating_add(1));
     loop {
-        check_cancelled(cancel)?;
-        let n = file.read(&mut chunk).map_err(read_err)?;
+        check_cancelled(cancel).map_err(CsvReadError::Cancelled)?;
+        let n = limited.read(&mut chunk).map_err(CsvReadError::Io)?;
         if n == 0 {
             break;
         }
+        if bytes.len() as u64 + n as u64 > max {
+            return Err(CsvReadError::TooLarge(bytes.len() as u64 + n as u64));
+        }
+        bytes
+            .try_reserve(n)
+            .map_err(|_| CsvReadError::TooLarge(bytes.len() as u64 + n as u64))?;
         bytes.extend_from_slice(&chunk[..n]);
     }
     Ok(bytes)
+}
+
+/// 分块解码并在块间检查取消（F30）；解码结果与 `csv::decode_cow` 完全一致。
+fn decode_csv_cancellable<'a>(
+    bytes: &'a [u8],
+    wanted: Option<Encoding>,
+    cancel: &AtomicBool,
+) -> Result<(std::borrow::Cow<'a, str>, Encoding, bool), String> {
+    csv::decode_cow_while(bytes, wanted, || !cancel.load(Ordering::Relaxed))
+        .map_err(|()| "已取消".to_string())
+}
+
+/// 行列上限（相对 A1）：越界时扫描立即早停，不再读到文件末尾。
+fn grid_scan_limits() -> (usize, usize) {
+    (sheetcore::sync::MAX_ROWS as usize, sheetcore::sync::MAX_COLS as usize)
 }
 
 fn read_csv_summary(
@@ -93,7 +161,7 @@ fn read_csv_summary(
     cancel: &AtomicBool,
 ) -> Result<ParsedCsv, String> {
     let bytes = read_csv_bytes(path, cancel)?;
-    let (text, encoding, bad) = csv::decode_cow(&bytes, encoding);
+    let (text, encoding, bad) = decode_csv_cancellable(&bytes, encoding, cancel)?;
     check_cancelled(cancel)?;
     if bad {
         return Err("所选编码无法完整解码这个文件".into());
@@ -105,9 +173,10 @@ fn read_csv_summary(
         }
         Some(ch) => ch,
     };
-    let summary = csv::scan_summary_while(&text, delim, quote, encoding, 8, || {
-        !cancel.load(Ordering::Relaxed)
-    })?;
+    let summary =
+        csv::scan_summary_bounded(&text, delim, quote, encoding, 8, grid_scan_limits(), || {
+            !cancel.load(Ordering::Relaxed)
+        })?;
     if !within_grid((0, 0), summary.row_count, summary.cols) {
         return Err("数据超出工作表边界".into());
     }
@@ -237,7 +306,7 @@ impl CsvDlg {
             let big = data.raw_bytes.as_ref().is_some_and(|b| b.len() > 1024 * 1024)
                 || data.decoded_text.as_ref().is_some_and(|s| s.len() > 1024 * 1024);
             if big {
-                std::thread::spawn(move || drop(data));
+                crate::recalc_sched::dispose_large_value(data);
             }
         }
     }
@@ -539,7 +608,7 @@ fn prepare(
                             owned_bytes = read_csv_bytes(&path, cancel)?;
                             owned_bytes.as_slice()
                         };
-                        let (t, enc, bad) = csv::decode_cow(slice, Some(actual_enc));
+                        let (t, enc, bad) = decode_csv_cancellable(slice, Some(actual_enc), cancel)?;
                         check_cancelled(cancel)?;
                         if bad {
                             return Err("所选编码无法完整解码这个文件".into());
@@ -549,7 +618,7 @@ fn prepare(
                     }
                 } else {
                     owned_bytes = read_csv_bytes(&path, cancel)?;
-                    let (t, enc, bad) = csv::decode_cow(&owned_bytes, opts.encoding);
+                    let (t, enc, bad) = decode_csv_cancellable(&owned_bytes, opts.encoding, cancel)?;
                     check_cancelled(cancel)?;
                     if bad {
                         return Err("所选编码无法完整解码这个文件".into());
@@ -647,7 +716,7 @@ fn prepare(
                         let opts = src.csv_opts.clone().unwrap_or_default();
                         let real = external::resolve_path(&location, path);
                         let raw_bytes = read_csv_bytes(&real, cancel)?;
-                        let (text, _enc, bad) = csv::decode_cow(&raw_bytes, opts.encoding);
+                        let (text, _enc, bad) = decode_csv_cancellable(&raw_bytes, opts.encoding, cancel)?;
                         check_cancelled(cancel)?;
                         if bad {
                             return Err("所选编码无法完整解码这个文件".into());
@@ -1150,7 +1219,7 @@ impl SheetApp {
             };
         if source_changed || !inputs_ok {
             self.status = "来源表或目标表已改变，请重新操作".into();
-            std::thread::spawn(move || drop(update));
+            crate::recalc_sched::dispose_large_value(update);
             return;
         }
         let preflight_ok = if use_rects {
@@ -1167,7 +1236,7 @@ impl SheetApp {
             self.write_preflight_on(idx, &update.keys, update.label)
         };
         if !preflight_ok {
-            std::thread::spawn(move || drop(update));
+            crate::recalc_sched::dispose_large_value(update);
             return;
         }
         let live = self.wb.sheet_mut(idx);
@@ -1223,7 +1292,7 @@ impl SheetApp {
         }
         self.status = update.status;
         // The old COW pages may now own the last copy of millions of strings.
-        std::thread::spawn(move || drop((update.result, update.before, update.keys)));
+        crate::recalc_sched::dispose_large_value((update.result, update.before, update.keys));
     }
 
     fn apply_png_export_result(
@@ -1937,5 +2006,70 @@ mod tests {
         app.do_undo(true);
         assert_eq!(app.wb.sheet(0).len(), 34_000);
         assert_eq!(app.wb.sheet(0).value(16_999, 1), Value::Text("row_16999".into()));
+    }
+
+    #[test]
+    fn f30_read_csv_bytes_capped_rejects_oversized_declared_growing_stream_and_cancel() {
+        let cancel = AtomicBool::new(false);
+        // 1. Declared size exceeding cap fails before preallocation (must never abort on huge len).
+        let err = read_csv_bytes_capped(std::io::Cursor::new(b"a,b\n"), u64::MAX / 2, 1024, &cancel)
+            .err()
+            .unwrap();
+        assert!(matches!(err, CsvReadError::TooLarge(n) if n == u64::MAX / 2));
+
+        // 2. Growing stream whose actual bytes exceed cap is stopped at cap + 1.
+        let payload = vec![b'a'; 2048];
+        let err = read_csv_bytes_capped(std::io::Cursor::new(&payload), 16, 1024, &cancel)
+            .err()
+            .unwrap();
+        assert!(matches!(err, CsvReadError::TooLarge(n) if n > 1024));
+
+        // 3. Cancellation stops immediately before reading.
+        let cancelled = AtomicBool::new(true);
+        let err = read_csv_bytes_capped(std::io::Cursor::new(b"a,b\n"), 4, 1024, &cancelled)
+            .err()
+            .unwrap();
+        assert!(matches!(err, CsvReadError::Cancelled(_)));
+
+        // 4. Within cap succeeds cleanly.
+        let ok = read_csv_bytes_capped(std::io::Cursor::new(b"a,b\n"), 4, 1024, &cancel).unwrap();
+        assert_eq!(ok, b"a,b\n");
+    }
+
+    #[test]
+    fn f30_read_csv_summary_rejects_over_grid_and_decode_cancel() {
+        let env = crate::test_env::TestEnv::new("f30-csv-summary-bounds");
+        let wide_path = env.path("wide.csv");
+        let wide = format!("{}\n", "1,".repeat(sheetcore::sync::MAX_COLS as usize + 5));
+        std::fs::write(&wide_path, &wide).unwrap();
+        let cancel = AtomicBool::new(false);
+        let err = read_csv_summary(&wide_path, Some(','), Some(Encoding::Utf8), '"', false, &cancel)
+            .err()
+            .unwrap();
+        assert!(err.contains("超出工作表边界"), "unexpected error: {err}");
+
+        // Cancelled decode returns cancel error cleanly.
+        let cancelled = AtomicBool::new(true);
+        let err = decode_csv_cancellable(b"\xFF\xFEa\x00,\x00b\x00", None, &cancelled)
+            .err()
+            .unwrap();
+        assert!(err.contains("已取消"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn f62_csv_import_worker_thread_is_named() {
+        let worker = Worker::start(|_| {
+            Ok(std::thread::current()
+                .name()
+                .unwrap_or("")
+                .to_owned())
+        });
+        let name = loop {
+            if let Some(res) = worker.poll() {
+                break res.unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert_eq!(name, "cellan-csv-import");
     }
 }

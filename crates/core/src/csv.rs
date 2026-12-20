@@ -73,6 +73,127 @@ pub fn parse_auto(text: &str) -> Vec<Vec<String>> {
 mod tests {
     use super::*;
 
+    fn utf16(text: &str, be: bool, bom: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        if bom {
+            units.insert(0, 0xFEFF);
+        }
+        for u in units {
+            out.extend_from_slice(&if be { u.to_be_bytes() } else { u.to_le_bytes() });
+        }
+        out
+    }
+
+    #[test]
+    fn f30_chunked_decode_matches_whole_decode_for_utf16_and_gb18030() {
+        let text = "名称,金额\r\n苹果,12\n\"多行\n文本\",3𝄞\n";
+        let (gb, _, _) = encoding_rs::GB18030.encode(text);
+        let mut odd_le = utf16(text, false, true);
+        odd_le.push(0x41);
+        let mut lone_surrogate = utf16("ab", false, true);
+        lone_surrogate.extend_from_slice(&0xD800u16.to_le_bytes());
+        lone_surrogate.extend_from_slice(&utf16("cd", false, false));
+        let mut bad_gb = gb.to_vec();
+        bad_gb.insert(5, 0xFF);
+        let mut bom_bad_utf8 = vec![0xEF, 0xBB, 0xBF];
+        bom_bad_utf8.extend_from_slice(&gb);
+        let mut utf8_bom_ok = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom_ok.extend_from_slice(text.as_bytes());
+        let samples: Vec<(Vec<u8>, Option<Encoding>)> = vec![
+            (utf16(text, false, true), None),
+            (utf16(text, true, true), None),
+            (utf16(text, false, false), Some(Encoding::Utf16Le)),
+            (utf16(text, true, false), Some(Encoding::Utf16Be)),
+            (utf16(text, false, true), Some(Encoding::Utf16Be)),
+            (utf16(text, true, true), Some(Encoding::Utf16Le)),
+            (utf8_bom_ok.clone(), Some(Encoding::Utf16Le)),
+            (utf8_bom_ok.clone(), Some(Encoding::Gb18030)),
+            (utf8_bom_ok, None),
+            (odd_le, None),
+            (lone_surrogate, None),
+            (gb.to_vec(), None),
+            (gb.to_vec(), Some(Encoding::Gb18030)),
+            (bad_gb, None),
+            (bom_bad_utf8, None),
+            (b"plain,ascii\n1,2\n".to_vec(), Some(Encoding::Gb18030)),
+            (text.as_bytes().to_vec(), None),
+            (text.as_bytes().to_vec(), Some(Encoding::Utf8)),
+            (Vec::new(), Some(Encoding::Utf16Le)),
+            (Vec::new(), Some(Encoding::Utf16Be)),
+            (Vec::new(), Some(Encoding::Gb18030)),
+            (Vec::new(), Some(Encoding::Utf8)),
+            (Vec::new(), None),
+        ];
+        for (bytes, wanted) in &samples {
+            let (whole, enc, bad) = decode_cow(bytes, *wanted);
+            for chunk in [1usize, 2, 3, 7, 64, DECODE_CHUNK_BYTES] {
+                let (streamed, s_enc, s_bad) =
+                    decode_cow_chunked(bytes, *wanted, chunk, || true).unwrap();
+                assert_eq!(streamed, whole, "chunk={chunk} wanted={wanted:?}");
+                assert_eq!((s_enc, s_bad), (enc, bad), "chunk={chunk} wanted={wanted:?}");
+                assert_eq!(
+                    matches!(streamed, std::borrow::Cow::Borrowed(_)),
+                    matches!(whole, std::borrow::Cow::Borrowed(_)),
+                    "borrow parity chunk={chunk} wanted={wanted:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn f30_chunked_decode_polls_cancel_between_chunks() {
+        let bytes = utf16(&"x,y\n".repeat(64), false, true);
+        let mut polls = 0usize;
+        let res = decode_cow_chunked(&bytes, None, 16, || {
+            polls += 1;
+            polls < 3
+        });
+        assert!(res.is_err(), "cancelled decode must stop early");
+        assert_eq!(polls, 3, "decode must stop at the first cancelled poll");
+    }
+
+    #[test]
+    fn f30_bounded_summary_stops_as_soon_as_rows_exceed_limit() {
+        let text = "a,b\n".repeat(200_000);
+        let mut polls = 0usize;
+        let err = scan_summary_bounded(&text, ',', '"', Encoding::Utf8, 8, (10, 16), || {
+            polls += 1;
+            true
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err, CSV_OUT_OF_GRID_ERR);
+        assert!(polls <= 2, "out-of-grid scan must stop early, polled {polls} times");
+        let err = scan_summary_bounded("a,b,c\n", ',', '"', Encoding::Utf8, 8, (10, 2), || true)
+            .err()
+            .unwrap();
+        assert_eq!(err, CSV_OUT_OF_GRID_ERR);
+        // Wide single line exceeding col_limit must stop early before scanning to EOL.
+        let wide_line = format!("{}\n", "x,".repeat(200_000));
+        let mut wide_polls = 0usize;
+        let err = scan_summary_bounded(&wide_line, ',', '"', Encoding::Utf8, 8, (10, 8), || {
+            wide_polls += 1;
+            true
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err, CSV_OUT_OF_GRID_ERR);
+        assert!(wide_polls <= 2, "wide single line must stop early, polled {wide_polls} times");
+        // Final row without trailing newline must also enforce row_limit / col_limit.
+        let err = scan_summary_bounded("a,b\nc,d", ',', '"', Encoding::Utf8, 8, (1, 16), || true)
+            .err()
+            .unwrap();
+        assert_eq!(err, CSV_OUT_OF_GRID_ERR);
+        let err = scan_summary_bounded("a,b,c", ',', '"', Encoding::Utf8, 8, (10, 2), || true)
+            .err()
+            .unwrap();
+        assert_eq!(err, CSV_OUT_OF_GRID_ERR);
+        let ok = scan_summary_bounded(&text, ',', '"', Encoding::Utf8, 8, (200_000, 2), || true)
+            .unwrap();
+        assert_eq!((ok.row_count, ok.cols), (200_000, 2));
+    }
+
     #[test]
     fn bounded_records_keep_blank_positions_and_reject_partial_input() {
         let sample = "id,amount\r\n\r\n\"a\nb\",12\r\n";
@@ -553,6 +674,155 @@ pub fn decode_cow(bytes: &[u8], wanted: Option<Encoding>) -> (std::borrow::Cow<'
     }
 }
 
+/// Same result as [`decode_cow`], but non-UTF-8 decodes run in bounded chunks and poll
+/// `keep_going` between chunks, so a cancelled import stops promptly (F30). The decoder is
+/// `encoding_rs`' own streaming decoder with the same BOM sniffing and replacement
+/// semantics as `Encoding::decode`, so the decoded text is identical.
+/// Returns `Err(())` when cancelled.
+pub fn decode_cow_while<'a>(
+    bytes: &'a [u8],
+    wanted: Option<Encoding>,
+    keep_going: impl FnMut() -> bool,
+) -> Result<(std::borrow::Cow<'a, str>, Encoding, bool), ()> {
+    decode_cow_chunked(bytes, wanted, DECODE_CHUNK_BYTES, keep_going)
+}
+
+const DECODE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+fn validate_utf8_chunked<'a>(
+    bytes: &'a [u8],
+    chunk: usize,
+    keep_going: &mut impl FnMut() -> bool,
+) -> Result<Option<&'a str>, ()> {
+    let chunk = chunk.max(1);
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if !keep_going() {
+            return Err(());
+        }
+        let mut end = (pos + chunk).min(bytes.len());
+        let limit = (end + 3).min(bytes.len());
+        while end < limit && (bytes[end] & 0xC0) == 0x80 {
+            end += 1;
+        }
+        if std::str::from_utf8(&bytes[pos..end]).is_err() {
+            return Ok(None);
+        }
+        pos = end;
+    }
+    // SAFETY: every contiguous slice covering `bytes` was validated as UTF-8 above.
+    Ok(Some(unsafe { std::str::from_utf8_unchecked(bytes) }))
+}
+
+fn check_ascii_chunked(
+    bytes: &[u8],
+    chunk: usize,
+    keep_going: &mut impl FnMut() -> bool,
+) -> Result<bool, ()> {
+    let chunk = chunk.max(1);
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if !keep_going() {
+            return Err(());
+        }
+        let end = (pos + chunk).min(bytes.len());
+        if !bytes[pos..end].is_ascii() {
+            return Ok(false);
+        }
+        pos = end;
+    }
+    Ok(true)
+}
+
+fn decode_cow_chunked<'a>(
+    bytes: &'a [u8],
+    wanted: Option<Encoding>,
+    chunk: usize,
+    mut keep_going: impl FnMut() -> bool,
+) -> Result<(std::borrow::Cow<'a, str>, Encoding, bool), ()> {
+    if !keep_going() {
+        return Err(());
+    }
+    let chunk = chunk.max(1);
+    let target = match wanted {
+        Some(Encoding::Utf8) => {
+            return match validate_utf8_chunked(bytes, chunk, &mut keep_going)? {
+                Some(t) => Ok((
+                    std::borrow::Cow::Borrowed(t.strip_prefix('\u{feff}').unwrap_or(t)),
+                    Encoding::Utf8,
+                    false,
+                )),
+                None => Ok((std::borrow::Cow::Borrowed(""), Encoding::Utf8, true)),
+            };
+        }
+        Some(Encoding::Utf16Le) => (encoding_rs::UTF_16LE, Encoding::Utf16Le),
+        Some(Encoding::Utf16Be) => (encoding_rs::UTF_16BE, Encoding::Utf16Be),
+        Some(Encoding::Gb18030) => (encoding_rs::GB18030, Encoding::Gb18030),
+        None => {
+            if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+                if let Some(t) = validate_utf8_chunked(rest, chunk, &mut keep_going)? {
+                    return Ok((std::borrow::Cow::Borrowed(t), Encoding::Utf8, false));
+                }
+                (encoding_rs::GB18030, Encoding::Gb18030)
+            } else if bytes.starts_with(&[0xFF, 0xFE]) {
+                (encoding_rs::UTF_16LE, Encoding::Utf16Le)
+            } else if bytes.starts_with(&[0xFE, 0xFF]) {
+                (encoding_rs::UTF_16BE, Encoding::Utf16Be)
+            } else if let Some(t) = validate_utf8_chunked(bytes, chunk, &mut keep_going)? {
+                return Ok((std::borrow::Cow::Borrowed(t), Encoding::Utf8, false));
+            } else {
+                (encoding_rs::GB18030, Encoding::Gb18030)
+            }
+        }
+    };
+    let (enc, label) = target;
+    // Match `encoding_rs::Encoding::decode` BOM sniffing and zero-copy borrow semantics exactly:
+    // UTF-8 borrows valid UTF-8, GB18030 borrows pure ASCII, UTF-16LE/BE always return Owned.
+    let (eff_enc, bom_len) = encoding_rs::Encoding::for_bom(bytes).unwrap_or((enc, 0));
+    let body = &bytes[bom_len..];
+    if eff_enc == encoding_rs::UTF_8 {
+        if let Some(t) = validate_utf8_chunked(body, chunk, &mut keep_going)? {
+            return Ok((std::borrow::Cow::Borrowed(t), label, false));
+        }
+    } else if eff_enc == encoding_rs::GB18030 {
+        if check_ascii_chunked(body, chunk, &mut keep_going)? {
+            // SAFETY: verified pure ASCII above.
+            let t = unsafe { std::str::from_utf8_unchecked(body) };
+            return Ok((std::borrow::Cow::Borrowed(t), label, false));
+        }
+    }
+    let mut decoder = eff_enc.new_decoder_without_bom_handling();
+    let mut out = String::new();
+    let mut bad = false;
+    let mut pos = 0usize;
+    loop {
+        let end = (pos + chunk).min(body.len());
+        let last = end == body.len();
+        let mut src = &body[pos..end];
+        loop {
+            let need = decoder
+                .max_utf8_buffer_length(src.len())
+                .unwrap_or(src.len().saturating_mul(3).saturating_add(16));
+            out.reserve(need);
+            let (result, read, replaced) = decoder.decode_to_string(src, &mut out, last);
+            bad |= replaced;
+            src = &src[read..];
+            match result {
+                encoding_rs::CoderResult::InputEmpty => break,
+                encoding_rs::CoderResult::OutputFull => continue,
+            }
+        }
+        if last {
+            break;
+        }
+        pos = end;
+        if !keep_going() {
+            return Err(());
+        }
+    }
+    Ok((std::borrow::Cow::Owned(out), label, bad))
+}
+
 /// Fast-path preview from the first 64 KiB of a CSV file so the import dialog can render
 /// preview rows immediately before background full-tail validation completes.
 pub fn read_preview_head(
@@ -618,6 +888,23 @@ pub fn scan_summary_while(
     quote: char,
     encoding: Encoding,
     preview_limit: usize,
+    keep_going: impl FnMut() -> bool,
+) -> Result<CsvSummary, String> {
+    scan_summary_bounded(text, delim, quote, encoding, preview_limit, (usize::MAX, usize::MAX), keep_going)
+}
+
+/// 越界早停时返回的错误文本（与导入向导的边界提示一致）
+pub const CSV_OUT_OF_GRID_ERR: &str = "数据超出工作表边界";
+
+/// 同 [`scan_summary_while`]，但行数或列数一旦超过 `(max_rows, max_cols)` 立即以
+/// [`CSV_OUT_OF_GRID_ERR`] 早停，而不是扫到文件末尾（F30）。
+pub fn scan_summary_bounded(
+    text: &str,
+    delim: char,
+    quote: char,
+    encoding: Encoding,
+    preview_limit: usize,
+    (row_limit, col_limit): (usize, usize),
     mut keep_going: impl FnMut() -> bool,
 ) -> Result<CsvSummary, String> {
     let mut preview_rows: Vec<Vec<String>> = Vec::with_capacity(preview_limit.min(16));
@@ -748,6 +1035,9 @@ pub fn scan_summary_while(
                     preview_row.push(std::mem::take(&mut preview_field));
                 }
                 cur_cols += 1;
+                if cur_cols >= col_limit {
+                    return Err(CSV_OUT_OF_GRID_ERR.into());
+                }
                 field_non_empty = false;
                 field_non_ws = false;
                 quoted_field = false;
@@ -779,6 +1069,9 @@ pub fn scan_summary_while(
                         preview_rows.push(std::mem::take(&mut preview_row));
                     }
                     row_count += 1;
+                    if row_count > row_limit || max_cols > col_limit {
+                        return Err(CSV_OUT_OF_GRID_ERR.into());
+                    }
                 } else if collecting {
                     preview_row.clear();
                 }
@@ -826,6 +1119,9 @@ pub fn scan_summary_while(
                     preview_rows.push(preview_row);
                 }
                 row_count += 1;
+                if row_count > row_limit || max_cols > col_limit {
+                    return Err(CSV_OUT_OF_GRID_ERR.into());
+                }
             }
         }
         return Ok(CsvSummary {
@@ -841,6 +1137,9 @@ pub fn scan_summary_while(
     let rows = records_strict_while(text, delim, quote, keep_going)?;
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     let row_count = rows.len();
+    if row_count > row_limit || cols > col_limit {
+        return Err(CSV_OUT_OF_GRID_ERR.into());
+    }
     let preview_rows = rows.into_iter().take(preview_limit).collect();
     Ok(CsvSummary {
         preview_rows,
