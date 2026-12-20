@@ -10,7 +10,7 @@ pub(crate) use text_layout::{CellTextInsets, cell_display_font};
 pub(crate) use retained::{density_row_scale, effective_grid_palette};
 use cells::effective_borders;
 mod headers;
-pub(crate) use headers::{OutlineMetrics, format_name_box_drag_dim};
+pub(crate) use headers::{OutlineMetrics, cached_axis_visible_count, format_name_box_drag_dim};
 #[cfg(test)]
 pub(crate) use headers::{build_resize_hud_layout_job, compute_resize_hud_rect};
 pub(crate) mod page_view;
@@ -1276,57 +1276,16 @@ impl SheetApp {
                 .filter(|(k, setup, _)| *k == key && setup == &sh.page) {
                 self.interaction.paint_scale = existing.scale;
                 pg = Some(existing.clone());
-            } else if let Some((pr1, pc1, _, _)) = sh.page.print_area.or_else(|| sh.used_bounds()) {
+            } else if let Some(computed) = PageGeo::compute(
+                sh,
+                &cols,
+                &rows,
+                self.doc.view.view_mode,
+                self.doc.view.zoom,
+            ) {
                 let ps = sh.page.clone();
-                let scale = ps.scale_factor(sh).max(0.1);
-                let (pw_print, ph_print) = ps.printable_px();
-                let (pw_print, ph_print) = (pw_print * self.doc.view.zoom, ph_print * self.doc.view.zoom);
-                let content_w = pw_print / scale;
-                let content_h = ph_print / scale;
-                let (ml, mr, mt, mb) = if self.doc.view.view_mode == 2 {
-                    (0.0, 0.0, 0.0, 0.0)
-                } else {
-                    (
-                        ps.margins[0] * 96.0 * self.doc.view.zoom,
-                        ps.margins[1] * 96.0 * self.doc.view.zoom,
-                        ps.margins[2] * 96.0 * self.doc.view.zoom,
-                        ps.margins[3] * 96.0 * self.doc.view.zoom,
-                    )
-                };
-                // 纸张尺寸按 100% 的可打印区 + 页边距；content_w/h 是能放进一页的内容量
-                let paper_w = pw_print + ml + mr;
-                let paper_h = ph_print + mt + mb;
-                let (bx, by) = sheetcore::page::page_breaks(sh);
-                // 分页位置是内容坐标；画到纸面上要乘缩放比例
-                let bx: Vec<f32> = bx.iter().map(|v| v * scale * self.doc.view.zoom).collect();
-                let by: Vec<f32> = by.iter().map(|v| v * scale * self.doc.view.zoom).collect();
-                let pages_x = bx.len() + 1;
-                let pages_y = by.len() + 1;
-                let total_w =
-                    pages_x as f32 * paper_w + pages_x.saturating_sub(1) as f32 * PAGE_GAP;
-                let total_h =
-                    pages_y as f32 * paper_h + pages_y.saturating_sub(1) as f32 * PAGE_GAP;
-                let geometry = std::sync::Arc::new(PageGeo {
-                    bx,
-                    by,
-                    paper_w,
-                    paper_h,
-                    ml,
-                    mr,
-                    mt,
-                    mb,
-                    content_w,
-                    content_h,
-                    origin_x: cols.pos(pc1),
-                    origin_y: rows.pos(pr1),
-                    area_r1: pr1,
-                    area_c1: pc1,
-                    pages_x,
-                    pages_y,
-                    total_w,
-                    total_h,
-                    scale,
-                });
+                let scale = computed.scale;
+                let geometry = std::sync::Arc::new(computed);
                 self.caches.page_geometry = Some((key, ps, geometry.clone()));
                 pg = Some(geometry);
                 self.interaction.paint_scale = scale;

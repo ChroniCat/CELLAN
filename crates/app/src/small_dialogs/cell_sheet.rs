@@ -113,6 +113,9 @@ pub(crate) trait CellSheetHost {
     fn top_undo_id(&self) -> Option<u64> {
         None
     }
+    fn visibility_scope_for_sheet(&self, _sheet: usize) -> sheetcore::tx::RecalcScope {
+        sheetcore::tx::RecalcScope::None
+    }
     fn sync_wrap_rows_for_cols(&mut self, _cols: &[u32], _attach_to_undo: Option<u64>) {}
 }
 
@@ -3663,11 +3666,16 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                 }
             }
             let before_id = host.top_undo_id();
+            let recalc = if !is_col && !edit.hidden_rows_user.is_empty() {
+                host.visibility_scope_for_sheet(si)
+            } else {
+                sheetcore::tx::RecalcScope::None
+            };
             host.commit_meta_tx(
                 prot_label,
                 (si, sel.0, sel.1),
                 edit,
-                sheetcore::tx::RecalcScope::None,
+                recalc,
                 false,
                 Vec::new(),
             );

@@ -594,8 +594,14 @@ impl SheetApp {
             let cell = sh.get(ar, ac);
             match cell {
                 Some(cell) => {
-                    let raw = cell.value.display();
-                    let st = self.wb.styles.get(sh.style_of(ar, ac));
+                    let sid = sh.style_of(ar, ac);
+                    let raw = sheetcore::sort_filter::cell_filter_display_key(
+                        &cell.value,
+                        sid,
+                        &self.wb.styles,
+                        self.wb.date_system,
+                    );
+                    let st = self.wb.styles.get(sid);
                     let disp = sheetcore::style::format_value_in(
                         self.wb.date_system,
                         &cell.value,

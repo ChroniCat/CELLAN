@@ -2078,6 +2078,14 @@ pub(crate) fn recalc_filter_hidden_on(host: &mut impl RecalcSchedHost, sheet_idx
         if sheet.filters().next().is_none() && sheet.hidden_rows.is_empty() {
             return;
         }
+        // Preserve active In-Place Advanced Filter hidden rows (no ordinary worksheet filter).
+        if sheet.ordinary_filter().is_none()
+            && !sheet.hidden_rows.is_empty()
+            && ctx.wb.has_in_place_advanced_filter(sheet_idx)
+            && sheet.filters().all(|f| !f.has_any_active())
+        {
+            return;
+        }
         let hidden = if sheet.tables.iter().any(|t| t.filter.is_some()) {
             ctx.wb.filtered_rows_for_sheet(sheet_idx)
         } else {
@@ -2090,6 +2098,7 @@ pub(crate) fn recalc_filter_hidden_on(host: &mut impl RecalcSchedHost, sheet_idx
                         || !f.multi_color_filters.is_empty()
                         || !f.top_filters.is_empty()
                         || !f.dynamic_filters.is_empty()
+                        || f.allows_need_styles(sheet, &ctx.wb.styles)
                         || sheet.merges.iter().any(|&(mr1, mc1, mr2, mc2)| {
                             mr1 > f.range.0 && mr2 > mr1 && mc1 <= f.range.3 && mc2 >= f.range.1
                         })
@@ -2107,6 +2116,49 @@ pub(crate) fn recalc_filter_hidden_on(host: &mut impl RecalcSchedHost, sheet_idx
                 })
                 .unwrap_or_default()
         };
+        // If an in-place Advanced Filter coexists with an active table filter (so `hidden_rows`
+        // contains rows outside active table ranges or is a strict superset of `hidden`), keep
+        // the existing in-place Advanced Filter hidden rows intact.
+        if sheet.ordinary_filter().is_none()
+            && !sheet.hidden_rows.is_empty()
+            && sheet.hidden_rows != hidden
+        {
+            let mut active_ranges: Vec<(u32, u32)> = sheet
+                .filters()
+                .filter(|f| f.has_any_active())
+                .filter_map(|f| {
+                    let data_start = f.range.0.saturating_add(1);
+                    (data_start <= f.range.2).then_some((data_start, f.range.2))
+                })
+                .collect();
+            active_ranges.sort_unstable();
+            let mut merged_active: Vec<(u32, u32)> = Vec::with_capacity(active_ranges.len());
+            for (a, b) in active_ranges {
+                if let Some(last) = merged_active.last_mut()
+                    && a <= last.1.saturating_add(1)
+                {
+                    last.1 = last.1.max(b);
+                } else {
+                    merged_active.push((a, b));
+                }
+            }
+            let covered_by = |intervals: &[(u32, u32)], lo: u32, hi: u32| -> bool {
+                let idx = intervals.partition_point(|&(a, _)| a <= lo);
+                idx > 0 && intervals[idx - 1].1 >= hi
+            };
+            let has_outside = sheet
+                .hidden_rows
+                .intervals()
+                .iter()
+                .any(|&(lo, hi)| !covered_by(&merged_active, lo, hi));
+            let hidden_is_subset = hidden
+                .intervals()
+                .iter()
+                .all(|&(lo, hi)| covered_by(sheet.hidden_rows.intervals(), lo, hi));
+            if has_outside || hidden_is_subset {
+                return;
+            }
+        }
         let sh = ctx.wb.sheet_mut(sheet_idx);
         let visibility_changed = sh.hidden_rows != hidden;
         if visibility_changed {

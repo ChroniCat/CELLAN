@@ -1873,6 +1873,13 @@ impl TablePatch {
                 surviving_by_sheet.push((st.sheet, surviving));
             }
         }
+        let adv_sheets: BTreeSet<usize> = self
+            .sheet_tables
+            .iter()
+            .map(|st| st.sheet)
+            .chain(std::iter::once(self.table_sheet))
+            .filter(|&si| wb.has_in_place_advanced_filter(si))
+            .collect();
         for st in &self.sheet_tables {
             let target_tables = if forward {
                 &st.after_tables
@@ -1916,7 +1923,9 @@ impl TablePatch {
             }
         }
         for si in filter_sheets_to_refresh {
-            wb.refresh_table_filter_rows(si);
+            if !adv_sheets.contains(&si) {
+                wb.refresh_table_filter_rows_unchecked(si);
+            }
         }
         wb.dirty = true;
         Some(deltas)

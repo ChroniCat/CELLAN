@@ -431,13 +431,16 @@ pub(crate) fn restore_blank(wb: &mut Workbook, sheet_idx: usize, bands: &[BandRo
 }
 
 fn run(wb: &mut Workbook, sheet_idx: usize, bands: &[BandRowIntervals], forward: bool) {
+    let had_adv = wb.has_in_place_advanced_filter(sheet_idx);
     for map in bands.iter().filter_map(|b| BandMap::new(b, forward)) {
         move_target_sheet(&mut wb.sheets[sheet_idx], &map);
         rewrite_references(wb, sheet_idx, &map);
         move_pivots(wb, sheet_idx, &map);
     }
     wb.bump_coord_epoch();
-    wb.refresh_table_filter_rows(sheet_idx);
+    if !had_adv {
+        wb.refresh_table_filter_rows_unchecked(sheet_idx);
+    }
 }
 
 fn move_target_sheet(sheet: &mut Sheet, map: &BandMap) {

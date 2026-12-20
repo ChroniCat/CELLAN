@@ -170,6 +170,8 @@ mod document_tests;
 #[cfg(test)]
 mod multi_table_filter_tests;
 #[cfg(test)]
+mod filter_views_regression_tests;
+#[cfg(test)]
 mod filter_viewport_tests;
 #[cfg(test)]
 mod pivot_collab_sync_tests;
@@ -1227,6 +1229,27 @@ pub(crate) struct ViewAxesCache {
     rows: std::sync::Arc<sheetcore::layout::Axis>,
 }
 
+impl ViewAxesCache {
+    pub(crate) fn matching_axes(
+        &self,
+        sh: &sheetcore::Sheet,
+    ) -> Option<(
+        std::sync::Arc<sheetcore::layout::Axis>,
+        std::sync::Arc<sheetcore::layout::Axis>,
+    )> {
+        if self.revisions[0] == sh.cols.revision()
+            && self.revisions[1] == sh.rows.revision()
+            && self.revisions[2] == sh.hidden_cols.revision()
+            && self.revisions[3] == sh.hidden_rows.revision()
+            && self.revisions[4] == sh.hidden_rows_user.revision()
+        {
+            Some((self.cols.clone(), self.rows.clone()))
+        } else {
+            None
+        }
+    }
+}
+
 enum UpdateWorkerMsg {
     CheckDone {
         manual: bool,
@@ -1371,6 +1394,43 @@ impl structural_ops::StructuralOpsHost for SheetApp {
 
     fn view_axes(&self) -> (std::sync::Arc<sheetcore::layout::Axis>, std::sync::Arc<sheetcore::layout::Axis>) {
         SheetApp::view_axes(self)
+    }
+
+    fn cached_page_geometry(
+        &self,
+        cols: &sheetcore::layout::Axis,
+        rows: &sheetcore::layout::Axis,
+    ) -> Option<std::sync::Arc<PageGeo>> {
+        if self.doc.view.view_mode == 0 {
+            return None;
+        }
+        let sh = self.wb.sheet(self.sheet_idx);
+        let key = (
+            sh.identity,
+            grid::page_geometry_bounds_fingerprint(sh),
+            rows.revision(),
+            cols.revision(),
+            self.doc.view.view_mode,
+            self.doc.view.zoom.to_bits(),
+        );
+        self.caches
+            .page_geometry
+            .as_ref()
+            .filter(|(k, setup, _)| *k == key && setup == &sh.page)
+            .map(|(_, _, g)| g.clone())
+    }
+
+    fn cancel_page_setup_pick_before_sheet_switch(&mut self) {
+        if self.dialogs.page_setup.page_setup_open
+            && self.wb.sheet(self.sheet_idx).identity == self.dialogs.page_setup.page_setup_sheet
+            && let Some(pick) = self.dialogs.page_setup.ui.picking.take()
+        {
+            self.sel = pick.orig_sel;
+            self.sel_end = pick.orig_sel_end;
+            self.dialogs.page_setup.ui.synced = false;
+            self.dialogs.page_setup.page_setup_open = false;
+            self.dialogs.page_setup.pagination_cache = None;
+        }
     }
 
     fn split_grid_offsets(&self, doc_uid: u64, sheet_id: u64) -> Option<(usize, [egui::Vec2; 4])> {
@@ -17173,6 +17233,9 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     }
     fn top_undo_id(&self) -> Option<u64> {
         self.undo.top_undo_id()
+    }
+    fn visibility_scope_for_sheet(&self, sheet: usize) -> sheetcore::tx::RecalcScope {
+        SheetApp::visibility_scope_for_sheet(self, sheet)
     }
     fn sync_wrap_rows_for_cols(&mut self, cols: &[u32], attach_to_undo: Option<u64>) {
         SheetApp::sync_wrap_rows_for_cols(self, cols, None, attach_to_undo);

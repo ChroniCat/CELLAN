@@ -4154,7 +4154,7 @@ impl TxAction {
                 keep
             });
         }
-        let needs_recalc = edit.filter.is_some();
+        let needs_recalc = edit.filter.is_some() || !edit.hidden_rows_user.is_empty();
         let total_touched = touched.len();
         let applied = Applied {
             touched,

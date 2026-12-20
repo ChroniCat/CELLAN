@@ -262,7 +262,15 @@ impl crate::Workbook {
 
     /// Refresh after moving cells and table columns, including dropping the last
     /// filtered column. A manual hide belongs to a separate set of rows.
+    /// Preserves any active in-place Advanced Filter hidden rows.
     pub fn refresh_table_filter_rows(&mut self, sheet: usize) {
+        if self.has_in_place_advanced_filter(sheet) {
+            return;
+        }
+        self.refresh_table_filter_rows_unchecked(sheet);
+    }
+
+    pub(crate) fn refresh_table_filter_rows_unchecked(&mut self, sheet: usize) {
         let needs_refresh = self.sheets.get(sheet).is_some_and(|sh| {
             sh.tables.iter().any(|t| {
                 t.filter.is_some()
@@ -281,6 +289,20 @@ impl crate::Workbook {
                 sh.filter_dirty = true;
             }
         }
+    }
+
+    /// Recompute `hidden_rows` unconditionally after an undo/redo when no in-place
+    /// Advanced Filter was active prior to the replay. Returns `true` if visibility changed.
+    pub fn refresh_table_filter_rows_for_undo(&mut self, sheet: usize) -> bool {
+        let hidden = self.filtered_rows_for_sheet(sheet);
+        if let Some(sh) = self.sheets.get_mut(sheet)
+            && sh.hidden_rows != hidden
+        {
+            sh.hidden_rows = hidden;
+            sh.filter_dirty = true;
+            return true;
+        }
+        false
     }
 
     pub fn has_in_place_advanced_filter(&self, sheet: usize) -> bool {
@@ -418,6 +440,35 @@ impl crate::Workbook {
                 return None;
             }
             sh.bump_display_style_revision();
+        }
+        let new_hidden = self.filtered_rows_for_sheet(sheet);
+        let sh = self.sheets.get_mut(sheet)?;
+        let vis_changed = sh.hidden_rows != new_hidden;
+        if vis_changed {
+            sh.hidden_rows = new_hidden;
+        }
+        Some(vis_changed)
+    }
+
+    /// Authoritative apply of a legacy `SheetMetaKind::AutoFilter` frame.
+    /// Keeps any table filter sharing the primary slot and returns `Some(vis_changed)`.
+    pub fn apply_legacy_autofilter_wire(
+        &mut self,
+        sheet: usize,
+        range: Option<Rect>,
+    ) -> Option<bool> {
+        {
+            let sh = self.sheets.get_mut(sheet)?;
+            sh.separate_table_filter();
+            if !sh
+                .tables
+                .iter()
+                .any(|t| range.is_some() && t.filter_range() == range)
+            {
+                sh.filter = range.map(|(r1, c1, r2, c2)| Filter::new(r1, c1, r2, c2));
+            }
+            sh.filter_dirty = true;
+            sh.layout_dirty = true;
         }
         let new_hidden = self.filtered_rows_for_sheet(sheet);
         let sh = self.sheets.get_mut(sheet)?;
@@ -1107,5 +1158,78 @@ mod tests {
             replace_syncs.as_slice(),
             [(0, SheetMetaKind::SheetFilter { before: Some(_), after: None, before_hidden: Some(_), after_hidden: Some(_) })]
         ));
+    }
+
+    #[test]
+    fn in_place_advanced_filter_preserved_by_refresh_table_filter_rows_band_delete_and_table_sync() {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            // Table1 in A1:B4 with default unfiltered dropdown
+            sh.set(0, 0, text("Dept"));
+            sh.set(0, 1, text("Amt"));
+            sh.set(1, 0, text("A"));
+            sh.set(1, 1, num(10.0));
+            sh.set(2, 0, text("B"));
+            sh.set(2, 1, num(20.0));
+            sh.set(3, 0, text("A"));
+            sh.set(3, 1, num(30.0));
+            let mut tbl = Table {
+                name: "Table1".into(),
+                display: "Table1".into(),
+                range: (0, 0, 3, 1),
+                header_row: true,
+                columns: vec!["Dept".into(), "Amt".into()],
+                ..Default::default()
+            };
+            tbl.filter = Some(Box::new(Filter::new(0, 0, 3, 1)));
+            sh.tables.push(tbl);
+
+            // Separate data block in D1:E4 + criteria in G1:G2 (Score > 15 -> hides row 1)
+            sh.set(0, 3, text("Item"));
+            sh.set(0, 4, text("Score"));
+            sh.set(1, 3, text("x"));
+            sh.set(1, 4, num(10.0));
+            sh.set(2, 3, text("y"));
+            sh.set(2, 4, num(25.0));
+            sh.set(3, 3, text("z"));
+            sh.set(3, 4, num(5.0));
+            sh.set(0, 6, text("Score"));
+            sh.set(1, 6, text(">15"));
+        }
+
+        wb.run_in_place_advanced_filter(0, (0, 3, 3, 4), Some((0, 6, 1, 6)), false)
+            .unwrap();
+        assert!(wb.has_in_place_advanced_filter(0));
+        let adv_hidden = wb.sheets[0].hidden_rows.clone();
+        assert!(adv_hidden.contains(&1) && adv_hidden.contains(&3) && !adv_hidden.contains(&2));
+
+        // 1. Direct refresh_table_filter_rows must NOT wipe active in-place advanced filter.
+        wb.refresh_table_filter_rows(0);
+        assert_eq!(wb.sheets[0].hidden_rows, adv_hidden);
+        assert!(wb.has_in_place_advanced_filter(0));
+
+        // 2. Table sync (RenameColumn) must NOT wipe active in-place advanced filter.
+        let patch = crate::table_sync::TablePatch::prepare(
+            &wb,
+            &crate::table_sync::TableIntent::RenameColumn {
+                sheet: 0,
+                table_name: "Table1".into(),
+                col_index: 1,
+                new_name: "Amount".into(),
+                header_style: None,
+            },
+        )
+        .expect("rename table col patch");
+        assert!(patch.apply(&mut wb, true));
+        assert_eq!(wb.sheets[0].hidden_rows, adv_hidden);
+        assert!(wb.has_in_place_advanced_filter(0));
+
+        // 3. Band delete on an unrelated band must NOT wipe active in-place advanced filter.
+        let bands = crate::band_delete::BandRowIntervals::from_rects(&[(2, 8, 2, 8)]);
+        crate::band_delete::preflight(&wb, 0, &bands).expect("band preflight");
+        crate::band_delete::apply(&mut wb, 0, &bands);
+        assert_eq!(wb.sheets[0].hidden_rows, adv_hidden);
+        assert!(wb.has_in_place_advanced_filter(0));
     }
 }

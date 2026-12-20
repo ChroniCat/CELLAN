@@ -450,11 +450,16 @@ impl SheetApp {
                 edit.hidden_rows_user = hide_diffs;
                 ("隐藏行", (si, anchor, self.sel.1))
             };
+            let recalc = if columns {
+                sheetcore::tx::RecalcScope::None
+            } else {
+                self.visibility_scope_for_sheet(si)
+            };
             self.commit_meta_tx(
                 tx_label,
                 focus,
                 edit,
-                sheetcore::tx::RecalcScope::None,
+                recalc,
                 false,
                 vec![],
             );
@@ -572,11 +577,16 @@ impl SheetApp {
                 (si, anchor, self.sel.1),
             )
         };
+        let recalc = if !columns && !edit.hidden_rows_user.is_empty() {
+            self.visibility_scope_for_sheet(si)
+        } else {
+            sheetcore::tx::RecalcScope::None
+        };
         let entry_id = self.commit_meta_tx(
             tx_label,
             focus,
             edit,
-            sheetcore::tx::RecalcScope::None,
+            recalc,
             false,
             vec![],
         );
