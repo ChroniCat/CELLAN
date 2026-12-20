@@ -7,9 +7,10 @@
 //! - 盈亏是等高分柱：正值向上、负值向下，从体的中线分开
 //! - 高点/低点/首点/末点/标记点画 2px 小方块，Excel 也是方块不是圆点
 
-use eframe::egui::{self, Color32, Rect, Stroke, Vec2};
+use eframe::egui::{self, Color32, Rect, Shape, Stroke, Vec2};
 use sheetcore::sparkline::{EmptyAs, SparkKind, Sparkline};
 use sheetcore::Workbook;
+use std::sync::Arc;
 
 /// 迷你图主色（colorSeries）；深色/高对比画布下对纯黑与低对比暗色自动提亮保持高可读性
 fn series_color(sp: &Sparkline, pal: &crate::theme::ThemePalette) -> Color32 {
@@ -83,17 +84,69 @@ fn spark_semantic_colors(pal: crate::theme::ThemePalette) -> SparkSemanticColors
     }
 }
 
-/// 取迷你图的数据点（行优先；空/非数字按 empty 规则处理）
-pub fn values(wb: &Workbook, sheet_idx: usize, sp: &Sparkline) -> Vec<Option<f64>> {
-    let sheet = match sp.source_sheet.as_deref() {
-        Some(name) => match wb.sheets.iter().find(|s| s.name.eq_ignore_ascii_case(name)) {
-            Some(s) => s,
-            None => return Vec::new(),
-        },
-        None => wb.sheet(sheet_idx),
-    };
+/// 预处理的迷你图点列与极值索引缓存（消除每帧双 `Vec` 分配与重扫极值）。
+#[derive(Clone, Debug)]
+pub struct CachedSparkSeries {
+    pub raw: Arc<[Option<f64>]>,
+    pub vals: Arc<[Option<f64>]>,
+    pub pts: Arc<[(usize, f64)]>,
+    pub first_idx: Option<usize>,
+    pub last_idx: Option<usize>,
+    pub high_idx: Option<usize>,
+    pub low_idx: Option<usize>,
+    pub min_val: f64,
+    pub max_val: f64,
+}
+
+/// 从原始数值序列构建缓存点列与极值元数据。
+pub fn build_series(raw: Arc<[Option<f64>]>, empty: EmptyAs) -> CachedSparkSeries {
+    let vals: Vec<Option<f64>> = raw
+        .iter()
+        .map(|v| match v {
+            Some(x) if x.is_finite() => Some(*x),
+            _ => match empty {
+                EmptyAs::Zero => Some(0.0),
+                _ => None,
+            },
+        })
+        .collect();
+    let pts: Vec<(usize, f64)> = vals
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.map(|x| (i, x)))
+        .collect();
+    let first_idx = pts.first().map(|(i, _)| *i);
+    let last_idx = pts.last().map(|(i, _)| *i);
+    let high_idx = pts
+        .iter()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| *i);
+    let low_idx = pts
+        .iter()
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| *i);
+    let (mut min_val, mut max_val) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &(_, v) in &pts {
+        min_val = min_val.min(v);
+        max_val = max_val.max(v);
+    }
+    CachedSparkSeries {
+        raw,
+        vals: vals.into(),
+        pts: pts.into(),
+        first_idx,
+        last_idx,
+        high_idx,
+        low_idx,
+        min_val,
+        max_val,
+    }
+}
+
+/// 从已解析的数据源工作表提取迷你图数据点（避免重复按表名线性查找）。
+pub fn values_from_sheet(sheet: &sheetcore::Sheet, rect: (u32, u32, u32, u32)) -> Vec<Option<f64>> {
     const MAX_SPARK_POINTS: usize = 4096;
-    let (r1, c1, r2, c2) = sp.rect;
+    let (r1, c1, r2, c2) = rect;
     // 单行 → 从左到右；单列 → 从上到下；多行多列按行优先（Excel 只允许单行/单列，总点数上限统一封顶 4096）
     let rows = r2.saturating_sub(r1) + 1;
     let cols = c2.saturating_sub(c1) + 1;
@@ -124,6 +177,18 @@ pub fn values(wb: &Workbook, sheet_idx: usize, sp: &Sparkline) -> Vec<Option<f64
     out
 }
 
+/// 取迷你图的数据点（行优先；空/非数字按 empty 规则处理）
+pub fn values(wb: &Workbook, sheet_idx: usize, sp: &Sparkline) -> Vec<Option<f64>> {
+    let sheet = match sp.source_sheet.as_deref() {
+        Some(name) => match wb.sheets.iter().find(|s| s.name.eq_ignore_ascii_case(name)) {
+            Some(s) => s,
+            None => return Vec::new(),
+        },
+        None => wb.sheet(sheet_idx),
+    };
+    values_from_sheet(sheet, sp.rect)
+}
+
 #[inline]
 fn num_at(sheet: &sheetcore::Sheet, r: u32, c: u32) -> Option<f64> {
     match &sheet.get(r, c)?.value {
@@ -139,46 +204,29 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
     draw_with_palette(painter, rect, sp, raw, crate::theme::palette());
 }
 
-/// 把一条迷你图画进 rect（感知 `effective_grid_palette` / `paper_canvas_in_dark`）。
-pub fn draw_with_palette(
-    painter: &egui::Painter,
+/// 基于缓存点列构建迷你图图元，供 `SparkCache` 缓存与重放，零每帧双 `Vec` 分配。
+pub fn build_shapes_from_series(
     rect: Rect,
+    ppp: f32,
     sp: &Sparkline,
-    raw: &[Option<f64>],
+    series: &CachedSparkSeries,
     grid_pal: crate::theme::ThemePalette,
-) {
+) -> Vec<Shape> {
     if rect.width() < 8.0 || rect.height() < 6.0 {
-        return;
+        return Vec::new();
     }
     let area = rect.shrink2(Vec2::new(2.0, 2.0));
-    if area.width() <= 2.0 || area.height() <= 2.0 {
-        return;
+    if area.width() <= 2.0 || area.height() <= 2.0 || series.pts.is_empty() {
+        return Vec::new();
     }
-    // 空值处理
-    let vals: Vec<Option<f64>> = raw
-        .iter()
-        .map(|v| match v {
-            Some(x) if x.is_finite() => Some(*x),
-            _ => match sp.empty {
-                EmptyAs::Zero => Some(0.0),
-                _ => None,
-            },
-        })
-        .collect();
-    let pts: Vec<(usize, f64)> = vals
-        .iter()
-        .enumerate()
-        .filter_map(|(i, v)| v.map(|x| (i, x)))
-        .collect();
-    if pts.is_empty() {
-        return;
-    }
+    let vals = &series.vals;
+    let pts = &series.pts;
     let n = vals.len().max(1);
     let pal = grid_pal.canvas_ui_palette();
     let sem = spark_semantic_colors(pal);
     let axis_color = pal.text_muted;
     let color = series_color(sp, &pal);
-    let ppp = painter.pixels_per_point().max(1.0);
+    let ppp = ppp.max(1.0);
     let snap_y = |y: f32| ((y * ppp).floor() + 0.5) / ppp;
     // 横向位置：Excel 把 n 个点均分到宽度上，首末点贴边
     let x_at = |i: usize| -> f32 {
@@ -189,17 +237,10 @@ pub fn draw_with_palette(
         }
     };
 
-    // 预先计算首点、末点、高点、低点索引（供折线、柱形与盈亏迷你图统一生效）
-    let first_idx = pts.first().map(|(i, _)| *i);
-    let last_idx = pts.last().map(|(i, _)| *i);
-    let high_idx = pts
-        .iter()
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(i, _)| *i);
-    let low_idx = pts
-        .iter()
-        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(i, _)| *i);
+    let first_idx = series.first_idx;
+    let last_idx = series.last_idx;
+    let high_idx = series.high_idx;
+    let low_idx = series.low_idx;
     let bar_color_for = |i: usize, v: f64| -> Color32 {
         if sp.high && high_idx == Some(i) {
             sem.high
@@ -216,6 +257,7 @@ pub fn draw_with_palette(
         }
     };
 
+    let mut shapes = Vec::with_capacity(pts.len().saturating_mul(2).saturating_add(1));
     match sp.kind {
         SparkKind::WinLoss => {
             // 每点一根等高分柱：中线以上为正、以下为负，0.0 不绘制分柱（支持高/低/首/末/负点高亮色）
@@ -234,29 +276,21 @@ pub fn draw_with_palette(
                 } else {
                     Rect::from_min_max(egui::pos2(x, mid), egui::pos2(x + bw, mid + half))
                 };
-                painter.rect_filled(bar, 0.0, bar_color_for(i, *val));
+                shapes.push(Shape::rect_filled(bar, 0.0, bar_color_for(i, *val)));
             }
             if sp.axis {
                 let my = snap_y(mid);
-                painter.line_segment(
-                    [
-                        egui::pos2(area.left(), my),
-                        egui::pos2(area.right(), my),
-                    ],
+                shapes.push(Shape::line_segment(
+                    [egui::pos2(area.left(), my), egui::pos2(area.right(), my)],
                     Stroke::new(1.0_f32, axis_color),
-                );
+                ));
             }
-            return;
+            return shapes;
         }
         SparkKind::Column => {
-            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-            for (_, v) in &pts {
-                lo = lo.min(*v);
-                hi = hi.max(*v);
-            }
             // 柱形永远把 0 包进来，零线才有意义
-            lo = lo.min(0.0);
-            hi = hi.max(0.0);
+            let lo = series.min_val.min(0.0);
+            let hi = series.max_val.max(0.0);
             let span = (hi - lo).max(f64::MIN_POSITIVE);
             let y_at = |v: f64| -> f32 {
                 area.bottom() - (((v - lo) / span) as f32) * area.height()
@@ -272,29 +306,22 @@ pub fn draw_with_palette(
                     egui::pos2(x, y.min(y0)),
                     egui::pos2(x + bw, y.max(y0)),
                 );
-                painter.rect_filled(bar, 0.0, bar_color_for(i, *v));
+                shapes.push(Shape::rect_filled(bar, 0.0, bar_color_for(i, *v)));
             }
             if sp.axis {
                 let sy0 = snap_y(y0);
-                painter.line_segment(
-                    [
-                        egui::pos2(area.left(), sy0),
-                        egui::pos2(area.right(), sy0),
-                    ],
+                shapes.push(Shape::line_segment(
+                    [egui::pos2(area.left(), sy0), egui::pos2(area.right(), sy0)],
                     Stroke::new(1.0_f32, axis_color),
-                );
+                ));
             }
-            return;
+            return shapes;
         }
         SparkKind::Line => {}
     }
 
     // 折线
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for (_, v) in &pts {
-        lo = lo.min(*v);
-        hi = hi.max(*v);
-    }
+    let (mut lo, mut hi) = (series.min_val, series.max_val);
     let crosses_zero = lo <= 0.0 && hi >= 0.0;
     if (hi - lo).abs() < f64::EPSILON {
         // 全等值：画在中间一条水平线（Excel 也是这样）
@@ -307,10 +334,10 @@ pub fn draw_with_palette(
     };
     if sp.axis && crosses_zero {
         let sy0 = snap_y(y_at(0.0));
-        painter.line_segment(
+        shapes.push(Shape::line_segment(
             [egui::pos2(area.left(), sy0), egui::pos2(area.right(), sy0)],
             Stroke::new(1.0_f32, axis_color),
-        );
+        ));
     }
     // 分段连线：gap 遇到空值就断，span 则跨过去
     let mut prev: Option<egui::Pos2> = None;
@@ -320,15 +347,15 @@ pub fn draw_with_palette(
                 let p = egui::pos2(x_at(i), y_at(*v));
                 if let Some(q) = prev {
                     let col = if sp.negative && (*v < 0.0) { sem.negative } else { color };
-                    painter.line_segment([q, p], Stroke::new(1.0_f32, col));
+                    shapes.push(Shape::line_segment([q, p], Stroke::new(1.0_f32, col)));
                 } else if i > 0 && sp.empty == EmptyAs::Connect {
                     // 上一个可视点（跨过空值连线）
                     if let Some((j, pv)) = pts.iter().rev().find(|(j, _)| *j < i) {
                         let col = if sp.negative && (*v < 0.0) { sem.negative } else { color };
-                        painter.line_segment(
+                        shapes.push(Shape::line_segment(
                             [egui::pos2(x_at(*j), y_at(*pv)), p],
                             Stroke::new(1.0_f32, col),
-                        );
+                        ));
                     }
                 }
                 prev = Some(p);
@@ -342,10 +369,6 @@ pub fn draw_with_palette(
     }
 
     // 标记与特殊点（分别按高/低/首/末/负/普通标记着对应高亮色）
-    let mark = |p: egui::Pos2, c: Color32| {
-        let r = Rect::from_center_size(p, Vec2::splat(3.0));
-        painter.rect_filled(r, 0.0, c);
-    };
     let line_marker_color = |i: usize, v: f64| -> Option<Color32> {
         if sp.high && high_idx == Some(i) {
             Some(sem.high)
@@ -364,11 +387,28 @@ pub fn draw_with_palette(
         }
     };
     if sp.markers || sp.high || sp.low || sp.first || sp.last || sp.negative {
-        for &(i, v) in &pts {
+        for &(i, v) in pts.iter() {
             if let Some(c) = line_marker_color(i, v) {
-                mark(egui::pos2(x_at(i), y_at(v)), c);
+                let r = Rect::from_center_size(egui::pos2(x_at(i), y_at(v)), Vec2::splat(3.0));
+                shapes.push(Shape::rect_filled(r, 0.0, c));
             }
         }
+    }
+    shapes
+}
+
+/// 把一条迷你图画进 rect（感知 `effective_grid_palette` / `paper_canvas_in_dark`）。
+pub fn draw_with_palette(
+    painter: &egui::Painter,
+    rect: Rect,
+    sp: &Sparkline,
+    raw: &[Option<f64>],
+    grid_pal: crate::theme::ThemePalette,
+) {
+    let series = build_series(Arc::from(raw), sp.empty);
+    let shapes = build_shapes_from_series(rect, painter.pixels_per_point(), sp, &series, grid_pal);
+    if !shapes.is_empty() {
+        painter.extend(shapes);
     }
 }
 

@@ -452,20 +452,154 @@ impl MergeCache {
 
 // ===== 迷你图数据点缓存（按 `(sheet_id, doc_gen, wb_epoch, cell_version)` 失效） =====
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SparkShapeKey {
+    rect_bits: [u32; 4],
+    ppp_bits: u32,
+    theme_tag: u8,
+    grid_bg: [u8; 4],
+    accent: [u8; 4],
+    default_text: [u8; 4],
+    kind: sheetcore::sparkline::SparkKind,
+    color: [u8; 3],
+    flags: u8,
+}
+
+impl SparkShapeKey {
+    #[inline]
+    fn new(
+        rect: Rect,
+        ppp: f32,
+        sp: &sheetcore::sparkline::Sparkline,
+        grid_pal: crate::theme::ThemePalette,
+    ) -> Self {
+        let flags = u8::from(sp.markers)
+            | (u8::from(sp.high) << 1)
+            | (u8::from(sp.low) << 2)
+            | (u8::from(sp.first) << 3)
+            | (u8::from(sp.last) << 4)
+            | (u8::from(sp.negative) << 5)
+            | (u8::from(sp.axis) << 6);
+        Self {
+            rect_bits: [
+                rect.min.x.to_bits(),
+                rect.min.y.to_bits(),
+                rect.max.x.to_bits(),
+                rect.max.y.to_bits(),
+            ],
+            ppp_bits: ppp.to_bits(),
+            theme_tag: (grid_pal.theme as u8) | (u8::from(grid_pal.is_dark_canvas()) << 7),
+            grid_bg: grid_pal.grid_bg.to_array(),
+            accent: grid_pal.accent.to_array(),
+            default_text: grid_pal.default_cell_text.to_array(),
+            kind: sp.kind,
+            color: sp.color,
+            flags,
+        }
+    }
+}
+
+struct SparkCacheEntry {
+    src_sheet_hint: Option<usize>,
+    src_ver: Option<(u64, CellVersion)>,
+    rect: (u32, u32, u32, u32),
+    empty: sheetcore::sparkline::EmptyAs,
+    series: Arc<crate::spark_view::CachedSparkSeries>,
+    shapes: Option<(SparkShapeKey, Arc<[Shape]>)>,
+}
+
 #[derive(Default)]
 pub(crate) struct SparkCache {
     sheet_id: Option<u64>,
-    values: HashMap<
-        (u32, u32),
-        (
-            Option<(u64, CellVersion)>,
-            (u32, u32, u32, u32),
-            Arc<[Option<f64>]>,
-        ),
-    >,
+    values: HashMap<(u32, u32), SparkCacheEntry>,
+    #[cfg(test)]
+    pub(crate) series_builds: u64,
+    #[cfg(test)]
+    pub(crate) shape_builds: u64,
 }
 
 impl SparkCache {
+    #[inline]
+    fn resolve_source<'a>(
+        wb: &'a Workbook,
+        sheet_idx: usize,
+        sp: &sheetcore::sparkline::Sparkline,
+        hint: Option<usize>,
+    ) -> (Option<usize>, Option<&'a Sheet>, Option<(u64, CellVersion)>) {
+        match sp.source_sheet.as_deref() {
+            Some(name) => {
+                if let Some(hi) = hint
+                    && let Some(s) = wb.sheets.get(hi)
+                    && s.name.eq_ignore_ascii_case(name)
+                {
+                    return (Some(hi), Some(s), Some((s.identity, s.cell_version().clone())));
+                }
+                if let Some((idx, s)) = wb
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| s.name.eq_ignore_ascii_case(name))
+                {
+                    (Some(idx), Some(s), Some((s.identity, s.cell_version().clone())))
+                } else {
+                    (None, None, None)
+                }
+            }
+            None => {
+                let s = wb.sheet(sheet_idx);
+                (Some(sheet_idx), Some(s), Some((s.identity, s.cell_version().clone())))
+            }
+        }
+    }
+
+    fn ensure_entry(
+        &mut self,
+        wb: &Workbook,
+        sheet_idx: usize,
+        sp: &sheetcore::sparkline::Sparkline,
+    ) -> &mut SparkCacheEntry {
+        let sh = wb.sheet(sheet_idx);
+        if self.sheet_id != Some(sh.identity) {
+            self.values.clear();
+            self.sheet_id = Some(sh.identity);
+        }
+        let key = (sp.r, sp.c);
+        let hint = self.values.get(&key).and_then(|e| e.src_sheet_hint);
+        let (resolved_idx, src_sheet, src_ver) = Self::resolve_source(wb, sheet_idx, sp, hint);
+        let hit = self.values.get(&key).is_some_and(|e| {
+            e.src_ver == src_ver && e.rect == sp.rect && e.empty == sp.empty
+        });
+        if hit {
+            let entry = self.values.get_mut(&key).unwrap();
+            entry.src_sheet_hint = resolved_idx;
+            return entry;
+        }
+        let raw: Arc<[Option<f64>]> = src_sheet
+            .map(|s| crate::spark_view::values_from_sheet(s, sp.rect))
+            .unwrap_or_default()
+            .into();
+        let series = Arc::new(crate::spark_view::build_series(raw, sp.empty));
+        #[cfg(test)]
+        {
+            self.series_builds = self.series_builds.wrapping_add(1);
+        }
+        if self.values.len() > 4096 {
+            self.values.clear();
+        }
+        self.values.insert(
+            key,
+            SparkCacheEntry {
+                src_sheet_hint: resolved_idx,
+                src_ver,
+                rect: sp.rect,
+                empty: sp.empty,
+                series,
+                shapes: None,
+            },
+        );
+        self.values.get_mut(&key).unwrap()
+    }
+
     pub fn get_or_load(
         &mut self,
         wb: &Workbook,
@@ -474,31 +608,49 @@ impl SparkCache {
         _wb_epoch: u64,
         sp: &sheetcore::sparkline::Sparkline,
     ) -> Arc<[Option<f64>]> {
-        let sh = wb.sheet(sheet_idx);
-        if self.sheet_id != Some(sh.identity) {
-            self.values.clear();
-            self.sheet_id = Some(sh.identity);
-        }
-        let src_ver = match sp.source_sheet.as_deref() {
-            Some(name) => wb
-                .sheets
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(name))
-                .map(|s| (s.identity, s.cell_version().clone())),
-            None => Some((sh.identity, sh.cell_version().clone())),
-        };
-        if let Some((cached_ver, cached_rect, v)) = self.values.get(&(sp.r, sp.c)) {
-            if *cached_ver == src_ver && *cached_rect == sp.rect {
-                return v.clone();
+        self.ensure_entry(wb, sheet_idx, sp).series.raw.clone()
+    }
+
+    /// 返回按数据源 `CellVersion`（含跨表）+ 单元格矩形 + 样式/主题门控的缓存迷你图图元，
+    /// 静止/悬停/光标闪烁帧直接 O(1) `Arc::clone`，滚动帧复用预处理点列零双 `Vec` 分配。
+    pub fn get_or_build_shapes(
+        &mut self,
+        wb: &Workbook,
+        sheet_idx: usize,
+        sp: &sheetcore::sparkline::Sparkline,
+        rect: Rect,
+        ppp: f32,
+        grid_pal: crate::theme::ThemePalette,
+    ) -> Arc<[Shape]> {
+        let shape_key = SparkShapeKey::new(rect, ppp, sp, grid_pal);
+        let mut rebuilt = false;
+        let result = {
+            let entry = self.ensure_entry(wb, sheet_idx, sp);
+            if let Some((cached_key, cached_shapes)) = &entry.shapes
+                && *cached_key == shape_key
+            {
+                cached_shapes.clone()
+            } else {
+                let built: Arc<[Shape]> = crate::spark_view::build_shapes_from_series(
+                    rect,
+                    ppp,
+                    sp,
+                    &entry.series,
+                    grid_pal,
+                )
+                .into();
+                entry.shapes = Some((shape_key, built.clone()));
+                rebuilt = true;
+                built
             }
+        };
+        #[cfg(test)]
+        if rebuilt {
+            self.shape_builds = self.shape_builds.wrapping_add(1);
         }
-        let raw: Arc<[Option<f64>]> = crate::spark_view::values(wb, sheet_idx, sp).into();
-        if self.values.len() > 4096 {
-            self.values.clear();
-        }
-        self.values
-            .insert((sp.r, sp.c), (src_ver, sp.rect, raw.clone()));
-        raw
+        #[cfg(not(test))]
+        let _ = rebuilt;
+        result
     }
 }
 
@@ -7264,5 +7416,69 @@ mod tests {
         assert_eq!(arc_ptr_1, arc_ptr_0, "scroll must reuse cf_cache Arc<HashMap> in place");
         assert_eq!(font_ptr_r5_1, font_ptr_r5_0, "still-visible row must keep exact Arc<str> font without re-cloning");
         assert!(cap_seen_1 >= cap_seen_0 && cap_seen_1 <= cap_seen_0 * 2 + 64, "seen HashSet capacity reused");
+    }
+
+    #[test]
+    fn spark_cache_reuses_series_and_shapes_and_refreshes_on_cross_sheet_edit() {
+        let _env = crate::test_env::TestEnv::new("f38-spark-series-shapes-cache");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let mut src = Sheet::new("SparkData");
+        src.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        src.set(0, 1, Cell { value: Value::Number(40.0), formula: None });
+        src.set(0, 2, Cell { value: Value::Number(25.0), formula: None });
+        app.wb.sheets.push(src);
+        let sp = sheetcore::sparkline::Sparkline {
+            r: 0,
+            c: 0,
+            source_sheet: Some("SparkData".into()),
+            rect: (0, 0, 0, 2),
+            markers: true,
+            ..Default::default()
+        };
+        let r1 = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(72.0, 20.0));
+        let r2 = Rect::from_min_size(Pos2::new(10.0, 34.0), Vec2::new(72.0, 20.0));
+        let pal = crate::theme::palette();
+
+        // 1) Cold build builds series once and shapes once.
+        let s1 = app
+            .caches
+            .cf_inputs
+            .sparks
+            .get_or_build_shapes(&app.wb, 0, &sp, r1, 1.0, pal);
+        assert!(!s1.is_empty());
+        assert_eq!(app.caches.cf_inputs.sparks.series_builds, 1);
+        assert_eq!(app.caches.cf_inputs.sparks.shape_builds, 1);
+
+        // 2) Steady frame (hover / blink / Tier-2 hit): zero series rebuild, zero shape rebuild, exact Arc reuse.
+        let s2 = app
+            .caches
+            .cf_inputs
+            .sparks
+            .get_or_build_shapes(&app.wb, 0, &sp, r1, 1.0, pal);
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(app.caches.cf_inputs.sparks.series_builds, 1);
+        assert_eq!(app.caches.cf_inputs.sparks.shape_builds, 1);
+
+        // 3) Scroll frame (rect changes, data unchanged): reuses cached series, rebuilds shapes once.
+        let s3 = app
+            .caches
+            .cf_inputs
+            .sparks
+            .get_or_build_shapes(&app.wb, 0, &sp, r2, 1.0, pal);
+        assert!(!Arc::ptr_eq(&s2, &s3));
+        assert_eq!(app.caches.cf_inputs.sparks.series_builds, 1);
+        assert_eq!(app.caches.cf_inputs.sparks.shape_builds, 2);
+
+        // 4) Cross-sheet data edit on SparkData (sheet 0 untouched): MUST detect CellVersion change & refresh!
+        app.wb.sheets[1].set(0, 1, Cell { value: Value::Number(100.0), formula: None });
+        let s4 = app
+            .caches
+            .cf_inputs
+            .sparks
+            .get_or_build_shapes(&app.wb, 0, &sp, r2, 1.0, pal);
+        assert!(!Arc::ptr_eq(&s3, &s4), "cross-sheet edit must invalidate cached sparkline shapes");
+        assert_eq!(app.caches.cf_inputs.sparks.series_builds, 2);
+        assert_eq!(app.caches.cf_inputs.sparks.shape_builds, 3);
     }
 }

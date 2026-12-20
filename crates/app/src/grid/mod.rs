@@ -2106,15 +2106,21 @@ impl SheetApp {
             if !viewport_hit && !cf_partial && !has_live_preview {
                 self.caches.cf_inputs.grid.viewport.key = Some(vp_key);
             }
+            let spark_ppp = painter.pixels_per_point();
             for i in 0..self.caches.cf_inputs.grid.viewport.extra_sparks.len() {
                 let (rect, clip, s_idx) = self.caches.cf_inputs.grid.viewport.extra_sparks[i];
-                if let Some(sp) = self.wb.sheet(si).sparklines.get(s_idx).cloned() {
-                    let vals = self
-                        .caches.cf_inputs
-                        .sparks
-                        .get_or_load(&self.wb, si, self.doc_gen, self.workspace.wb_epoch, &sp);
-                    let p = painter.with_clip_rect(clip);
-                    spark_view::draw_with_palette(&p, rect, &sp, &vals, grid_pal);
+                if let Some(sp) = self.wb.sheet(si).sparklines.get(s_idx) {
+                    let shapes = self.caches.cf_inputs.sparks.get_or_build_shapes(
+                        &self.wb,
+                        si,
+                        sp,
+                        rect,
+                        spark_ppp,
+                        grid_pal,
+                    );
+                    if !shapes.is_empty() {
+                        painter.with_clip_rect(clip).extend(shapes.iter().cloned());
+                    }
                 }
             }
             for (rect, clip, mark) in &self.caches.cf_inputs.grid.viewport.extra_icons {
