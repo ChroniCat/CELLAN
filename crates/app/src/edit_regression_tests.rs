@@ -24396,3 +24396,127 @@ fn in_cell_rich_edit_protection_rejection_and_rich_dialog_font_size_selection() 
     app.do_undo(true);
     assert_eq!(app.wb.sheet(0).rich.get(&(0, 1)), Some(&runs));
 }
+
+#[test]
+fn insert_sheet_after_tab_ribbon_shortcut_undo_protection_and_xlsx_roundtrip() {
+    let env = crate::test_env::TestEnv::new("insert-sheet-after-e2e");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.has_open_workbook = true;
+    app.wb.sheets[0].name = "客户清单".into();
+    app.wb.sheets[0].set(0, 1, number(10.0));
+    app.wb.sheets.push(sheetcore::Sheet::new("白条登记"));
+    app.wb.sheets[1].set(0, 1, number(20.0));
+    app.wb.sheets.push(sheetcore::Sheet::new("科目整理"));
+    app.wb.sheets[2].set(0, 0, formula("=SUM('客户清单':'科目整理'!B1)"));
+    app.wb.sheets[2].set(1, 0, number(30.0));
+    // Local defined name scoped to sheet 2 ("科目整理") must track its shifted index.
+    app.wb.names.push(("LocalTarget".into(), Some(2), "'科目整理'!$A$2".into()));
+    sheetcore::formula::recalc_all(&mut app.wb);
+    assert_eq!(app.wb.sheet(2).value(0, 0), Value::Number(30.0));
+
+    let names = |a: &SheetApp| -> Vec<String> {
+        a.wb.sheets.iter().map(|s| s.name.clone()).collect()
+    };
+
+    // Focus sheet 2 ("科目整理") at cell (5, 3), then right-click sheet 0 ("客户清单") -> 插入…
+    app.switch_sheet_view(2);
+    app.sel = (5, 3);
+    app.sel_end = (5, 3);
+    let gamma_id = app.wb.sheets[2].identity;
+
+    app.ctx_menu_run(CtxAct::InsertSheet, 0, &ctx);
+    assert_eq!(names(&app), vec!["客户清单", "Sheet4", "白条登记", "科目整理"]);
+    assert_eq!(app.sheet_idx, 1, "tab context menu InsertSheet must activate newly inserted sheet");
+    assert_eq!(
+        app.doc.view.sheet_views.get(&gamma_id).map(|v| v.sel),
+        Some((5, 3)),
+        "previous active sheet view must be preserved by identity"
+    );
+    assert_eq!(
+        app.wb.names[0].1,
+        Some(3),
+        "sheet-scoped defined name must shift with 科目整理"
+    );
+    assert_eq!(app.wb.sheet(3).value(0, 0), Value::Number(30.0));
+
+    // Undo removes Sheet4 at index 1 and restores focus back to 科目整理 (2, 5, 3) & local name scope 2.
+    assert!(app.apply_undo(false), "{}", app.status);
+    assert_eq!(names(&app), vec!["客户清单", "白条登记", "科目整理"]);
+    assert_eq!(app.sheet_idx, 2);
+    assert_eq!(app.wb.sheet(2).identity, gamma_id);
+    assert_eq!(app.sel, (5, 3));
+    assert_eq!(app.wb.names[0].1, Some(2));
+
+    // Workbook structure protection rejects insert cleanly without disturbing redo branch or doc_gen.
+    let gen_before_prot = app.doc_gen;
+    let depth_before_prot = app.undo.depth();
+    app.wb.protection = Some(sheetcore::protection::WorkbookProtection {
+        lock_structure: true,
+        ..Default::default()
+    });
+    app.ctx_menu_run(CtxAct::InsertSheet, 0, &ctx);
+    app.ribbon_action("InsertSheet", &ctx);
+    assert_eq!(names(&app), vec!["客户清单", "白条登记", "科目整理"]);
+    assert_eq!(app.doc_gen, gen_before_prot);
+    assert_eq!(app.undo.depth(), depth_before_prot, "refused insert must preserve redo branch");
+    app.wb.protection = None;
+
+    // Redo restores Sheet4 at index 1.
+    assert!(app.apply_undo(true), "{}", app.status);
+    assert_eq!(names(&app), vec!["客户清单", "Sheet4", "白条登记", "科目整理"]);
+    assert_eq!(app.sheet_idx, 1);
+
+    // Ribbon "InsertSheet" inserts immediately after current active sheet (index 1 -> index 2).
+    app.ribbon_action("InsertSheet", &ctx);
+    assert_eq!(
+        names(&app),
+        vec!["客户清单", "Sheet4", "Sheet5", "白条登记", "科目整理"]
+    );
+    assert_eq!(app.sheet_idx, 2);
+
+    // Shift+F11 real key event inserts immediately after current active sheet (index 2 -> index 3).
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key {
+            key: egui::Key::F11,
+            physical_key: Some(egui::Key::F11),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        }],
+    );
+    assert_eq!(
+        names(&app),
+        vec!["客户清单", "Sheet4", "Sheet5", "Sheet6", "白条登记", "科目整理"]
+    );
+    assert_eq!(app.sheet_idx, 3);
+
+    // Bottom '+' button (`add_sheet`) keeps appending at the end.
+    app.switch_sheet_view(0);
+    app.add_sheet();
+    assert_eq!(
+        names(&app),
+        vec!["客户清单", "Sheet4", "Sheet5", "Sheet6", "白条登记", "科目整理", "Sheet7"]
+    );
+    assert_eq!(app.sheet_idx, 6);
+
+    // XLSX save & reopen roundtrip preserves exact sheet order, local name scope, and 3D formula.
+    let saved = env.path("insert-sheet-after-roundtrip.xlsx");
+    sheetcore::xlsx::save_atomic(&saved, &app.wb).unwrap();
+    let mut reopened = sheetcore::xlsx::load(&saved).unwrap();
+    sheetcore::formula::recalc_all(&mut reopened);
+    let reopened_names: Vec<String> = reopened.sheets.iter().map(|s| s.name.clone()).collect();
+    assert_eq!(reopened_names, names(&app));
+    assert_eq!(reopened.sheets[5].value(0, 0), Value::Number(30.0));
+    assert!(
+        reopened
+            .names
+            .iter()
+            .any(|(n, scope, _)| n == "LocalTarget" && *scope == Some(5)),
+        "reopened local defined name must stay bound to 科目整理 at index 5: {:?}",
+        reopened.names
+    );
+}

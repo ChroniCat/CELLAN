@@ -5603,6 +5603,118 @@ fn collab_sheet_tab_undo_redo_and_modified_insert_cas_refusal() {
 }
 
 #[test]
+fn collab_insert_sheet_after_middle_tab_preserves_peer_views_undo_cas_and_roundtrip() {
+    use sheetcore::{Cell, Sheet, Value};
+
+    let env = crate::test_env::TestEnv::new("collab-insert-sheet-after");
+    let ctx = eframe::egui::Context::default();
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+        wb.sheets[0].name = "Alpha".into();
+        wb.sheets[0].set(0, 1, Cell { value: Value::Number(10.0), formula: None });
+        let mut beta = Sheet::new("Beta");
+        beta.set(0, 1, Cell { value: Value::Number(20.0), formula: None });
+        wb.sheets.push(beta);
+        let mut gamma = Sheet::new("Gamma");
+        gamma.set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SUM(Alpha:Gamma!B1)".into()),
+            },
+        );
+        wb.sheets.push(gamma);
+        sheetcore::formula::recalc_all(wb);
+    });
+
+    let names = |a: &SheetApp| -> Vec<String> {
+        a.wb.sheets.iter().map(|s| s.name.clone()).collect()
+    };
+
+    // Host stays on Gamma (idx 2, cell (4, 1)); Guest is on Beta (idx 1) and right-clicks Alpha (idx 0) -> 插入…
+    host.switch_sheet_view(2);
+    host.sel = (4, 1);
+    host.sel_end = (4, 1);
+    let host_gamma_id = host.wb.sheets[2].identity;
+
+    guest.switch_sheet_view(1);
+    guest.ctx_menu_run(crate::ctx_menu_ops::CtxAct::InsertSheet, 0, &ctx);
+
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest middle insert_sheet_after converges to host",
+        |p| {
+            p.iter()
+                .all(|a| names(a) == vec!["Alpha", "Sheet4", "Beta", "Gamma"])
+        },
+    );
+    assert_eq!(guest.sheet_idx, 1, "initiator must focus newly inserted Sheet4 at index 1");
+    assert_eq!(host.sheet_idx, 3, "remote host must stay on Gamma shifted to index 3");
+    assert_eq!(host.wb.sheets[host.sheet_idx].identity, host_gamma_id);
+    assert_eq!(host.sel, (4, 1), "remote host selection must remain intact");
+    assert_eq!(host.wb.sheets[3].value(0, 0), Value::Number(30.0));
+    assert_eq!(guest.wb.sheets[3].value(0, 0), Value::Number(30.0));
+
+    // Guest Undo removes Sheet4 at index 1 and shifts Host's active Gamma back to index 2.
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest undo of middle insert converges",
+        |p| p.iter().all(|a| names(a) == vec!["Alpha", "Beta", "Gamma"]),
+    );
+    assert_eq!(host.sheet_idx, 2);
+    assert_eq!(host.wb.sheets[host.sheet_idx].identity, host_gamma_id);
+
+    // Guest Redo re-inserts Sheet4 at index 1 across both peers.
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest redo of middle insert converges",
+        |p| {
+            p.iter()
+                .all(|a| names(a) == vec!["Alpha", "Sheet4", "Beta", "Gamma"])
+        },
+    );
+
+    // Host writes 555 into Sheet4!B1 -> Guest undo must be refused by CAS, keeping Host's edit!
+    host.switch_sheet_view(1);
+    host.sel = (0, 1);
+    host.sel_end = (0, 1);
+    host.begin_edit(Some("555".into()));
+    assert!(host.commit_edit(None));
+    poll_peers_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host edit on inserted Sheet4 converges",
+        |p| p.iter().all(|a| a.wb.sheets[1].value(0, 1) == Value::Number(555.0)),
+    );
+    assert!(
+        !guest.apply_undo(false),
+        "undoing middle insert after peer edited Sheet4 must be refused by CAS"
+    );
+    assert_eq!(names(&host), vec!["Alpha", "Sheet4", "Beta", "Gamma"]);
+    assert_eq!(names(&guest), vec!["Alpha", "Sheet4", "Beta", "Gamma"]);
+    assert_eq!(host.wb.sheets[1].value(0, 1), Value::Number(555.0));
+    assert_eq!(guest.wb.sheets[1].value(0, 1), Value::Number(555.0));
+    assert_eq!(host.wb.sheets[3].value(0, 0), Value::Number(585.0));
+
+    // XLSX save & reopen roundtrip preserves topology and 3D formula result.
+    let saved = env.path("collab-insert-sheet-after.xlsx");
+    sheetcore::xlsx::save_atomic(&saved, &host.wb).unwrap();
+    let mut reopened = sheetcore::xlsx::load(&saved).unwrap();
+    sheetcore::formula::recalc_all(&mut reopened);
+    let reopened_names: Vec<String> = reopened.sheets.iter().map(|s| s.name.clone()).collect();
+    assert_eq!(reopened_names, vec!["Alpha", "Sheet4", "Beta", "Gamma"]);
+    assert_eq!(reopened.sheets[3].value(0, 0), Value::Number(585.0));
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
 fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
     use serde_json::json;
     use std::io::{BufRead, BufReader, Write};

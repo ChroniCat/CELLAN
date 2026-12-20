@@ -2477,7 +2477,7 @@ impl SheetApp {
             "CfEqual" => self.open_cf_rule_dlg(crate::wps_menus::CfRuleOp::Equal),
             "CfTextContains" => self.open_cf_rule_dlg(crate::wps_menus::CfRuleOp::TextContains),
             "CfDuplicate" | "CfUnique" | "CfTop10" | "CfTop10Pct" | "CfBottom10" | "CfBottom10Pct" | "CfAboveAvg" | "CfBelowAvg" | "CfBarBlue" | "CfBarGreen" | "CfBarRed" | "CfBarOrange" | "CfBarPurple" | "CfBarTeal" | "CfScaleGYR" | "CfScaleRYG" | "CfScaleBWR" | "CfScaleRWB" | "CfScaleGW" | "CfScaleWG" | "CfIconTraffic" | "CfIcon3Arrows" | "CfIcon5Arrows" | "CfIcon3Flags" | "CfIcon3Symbols" | "CfIcon4Rating" | "CfIcon5Quarters" | "CfClearSel" | "CfClearSheet" => self.apply_cf_preset(action),
-            "InsertSheet" => self.add_sheet(),
+            "InsertSheet" => { let idx = self.sheet_idx; self.insert_sheet_after(idx); }
             "DeleteCurrentSheet" => { let idx = self.sheet_idx; self.delete_sheet(idx); }
             "HideRows" => self.ctx_menu_run(crate::CtxAct::HideRows, 0, ctx),
             "UnhideRows" => self.ctx_menu_run(crate::CtxAct::UnhideRows, 0, ctx),
