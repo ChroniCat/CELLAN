@@ -71,8 +71,12 @@ pub(crate) struct WheelSoftStopAxis {
     /// `egui::InputState::time` (seconds) of the last positive wheel event while latched.
     pub(crate) last_edge_wheel_time: f64,
     /// User deliberately passed the soft boundary into trailing blank space;
-    /// automatically clears as soon as scroll returns inside content.
+    /// automatically clears as soon as scroll returns inside content or jumps externally.
     pub(crate) breached: bool,
+    /// Last scroll offset emitted/observed along this axis (detects external clamps/jumps).
+    pub(crate) last_scroll_px: Option<f32>,
+    /// Last soft boundary observed along this axis (detects shrink via delete/filter).
+    pub(crate) last_content_max: Option<f32>,
 }
 
 /// Transient soft-boundary state stored inside `GridInteractionState`.
@@ -100,6 +104,8 @@ impl WheelSoftStopState {
         let axis = if horizontal { &mut self.x } else { &mut self.y };
         axis.latched = false;
         axis.breached = pos > content_max + WHEEL_SOFT_STOP_EPS;
+        axis.last_scroll_px = Some(pos);
+        axis.last_content_max = Some(content_max);
     }
 }
 
@@ -478,11 +484,33 @@ pub(crate) fn apply_wheel_soft_boundary(
 ) -> f32 {
     let hard_max = hard_max.max(0.0);
     let content_max = content_max.clamp(0.0, hard_max);
+    let finish = |next: f32, state: &mut WheelSoftStopAxis| -> f32 {
+        state.last_scroll_px = Some(next);
+        state.last_content_max = Some(content_max);
+        next
+    };
+
+    // Detect external scroll clamps/jumps (e.g. post-delete reclaim or filter re-anchor)
+    // or a content boundary change that brought `cur` back to/inside `content_max`:
+    // always re-arm soft-stop so a stale `breached = true` cannot bypass the new edge.
+    if cur <= content_max + WHEEL_SOFT_STOP_EPS {
+        let externally_moved = state
+            .last_scroll_px
+            .is_some_and(|prev| (cur - prev).abs() > WHEEL_SOFT_STOP_EPS);
+        let boundary_changed = state
+            .last_content_max
+            .is_some_and(|prev_max| (content_max - prev_max).abs() > WHEEL_SOFT_STOP_EPS);
+        if externally_moved || boundary_changed {
+            state.breached = false;
+            state.latched = false;
+        }
+    }
+
     if !has_content || delta == 0.0 {
         let next = (cur + delta).clamp(0.0, hard_max);
         state.latched = false;
         state.breached = next > content_max + WHEEL_SOFT_STOP_EPS;
-        return next;
+        return finish(next, state);
     }
     if delta < 0.0 {
         let next = (cur + delta).clamp(0.0, hard_max);
@@ -490,42 +518,42 @@ pub(crate) fn apply_wheel_soft_boundary(
         if next <= content_max + WHEEL_SOFT_STOP_EPS {
             state.breached = false;
         }
-        return next;
+        return finish(next, state);
     }
     // Positive delta (scrolling down / right).
     if cur > content_max + WHEEL_SOFT_STOP_EPS {
         state.latched = false;
         state.breached = true;
-        return (cur + delta).clamp(0.0, hard_max);
+        return finish((cur + delta).clamp(0.0, hard_max), state);
     }
     if cur < content_max - WHEEL_SOFT_STOP_EPS {
         state.breached = false;
         if cur + delta <= content_max {
             state.latched = false;
-            return (cur + delta).clamp(0.0, hard_max);
+            return finish((cur + delta).clamp(0.0, hard_max), state);
         }
         state.latched = true;
         state.last_edge_wheel_time = now_secs;
-        return content_max;
+        return finish(content_max, state);
     }
     // Sitting right at the soft boundary.
     if state.breached {
         state.latched = false;
-        return (cur + delta).clamp(0.0, hard_max);
+        return finish((cur + delta).clamp(0.0, hard_max), state);
     }
     if !state.latched {
         state.latched = true;
         state.last_edge_wheel_time = now_secs;
-        return content_max;
+        return finish(content_max, state);
     }
     let elapsed = (now_secs - state.last_edge_wheel_time).max(0.0);
     if elapsed < WHEEL_SOFT_STOP_PAUSE_SECS {
         state.last_edge_wheel_time = now_secs;
-        return content_max;
+        return finish(content_max, state);
     }
     state.latched = false;
     state.breached = true;
-    (cur + delta).clamp(0.0, hard_max)
+    finish((cur + delta).clamp(0.0, hard_max), state)
 }
 
 // ============================================================================
@@ -586,30 +614,35 @@ impl HiddenPrefixIndex {
 
 #[derive(Clone, Default)]
 struct HiddenPrefixCache {
-    entries: HashMap<u64, (u64, std::sync::Arc<HiddenPrefixIndex>)>,
+    entries: HashMap<(u64, u64), (u64, std::sync::Arc<HiddenPrefixIndex>)>,
 }
 
-/// Cached O(log spans) hidden-row prefix index keyed on `(sheet.identity, hidden_rows.revision())`.
+/// Cached O(log spans) hidden-row prefix index keyed on `(doc_uid, sheet.identity, hidden_rows.revision())`.
 pub(crate) fn cached_hidden_prefix(
     ctx: &egui::Context,
+    doc_uid: u64,
     sh: &Sheet,
 ) -> std::sync::Arc<HiddenPrefixIndex> {
     let rev = sh.hidden_rows.revision();
-    let sid = sh.identity;
+    let map_key = (doc_uid, sh.identity);
     let cache_id = egui::Id::new("grid_hidden_row_prefix_cache");
     if let Some(hit) = ctx.data(|d| {
-        d.get_temp::<HiddenPrefixCache>(cache_id)
-            .and_then(|c| c.entries.get(&sid).filter(|(r, _)| *r == rev).map(|(_, idx)| idx.clone()))
+        d.get_temp::<HiddenPrefixCache>(cache_id).and_then(|c| {
+            c.entries
+                .get(&map_key)
+                .filter(|(r, _)| *r == rev)
+                .map(|(_, idx)| idx.clone())
+        })
     }) {
         return hit;
     }
     let idx = std::sync::Arc::new(HiddenPrefixIndex::from_hidden(&sh.hidden_rows));
     ctx.data_mut(|d| {
         let cache = d.get_temp_mut_or_default::<HiddenPrefixCache>(cache_id);
-        if cache.entries.len() >= HIDDEN_PREFIX_CACHE_CAP && !cache.entries.contains_key(&sid) {
+        if cache.entries.len() >= HIDDEN_PREFIX_CACHE_CAP && !cache.entries.contains_key(&map_key) {
             cache.entries.clear();
         }
-        cache.entries.insert(sid, (rev, idx.clone()));
+        cache.entries.insert(map_key, (rev, idx.clone()));
     });
     idx
 }
@@ -631,35 +664,49 @@ pub(crate) fn format_u32_grouped(n: u32) -> String {
     out
 }
 
-/// Resolve active filter data range `(header_row, data_start, data_end)` when filter-hidden rows exist.
-fn active_filter_data_span(sh: &Sheet, content_r2: u32) -> Option<(u32, u32, u32)> {
+/// Resolve active filter data range `(header_row, data_start, data_end)` covering `top_row`.
+///
+/// Prefers structured filters (`sh.filter` or `sh.tables[i].filter`) that actually have active
+/// criteria (`has_any_active()`) and cover `top_row`, using each filter's own exact `data_end`
+/// (avoiding inflation from unrelated tables). Falls back to `(0, 1, content_r2.max(last_hidden))`
+/// only when `sh.hidden_rows` is non-empty with no active structured filter (in-place Advanced Filter).
+fn active_filter_data_span(sh: &Sheet, top_row: u32, content_r2: u32) -> Option<(u32, u32, u32)> {
     if sh.hidden_rows.is_empty() {
         return None;
     }
-    let last_hidden = sh.hidden_rows.intervals().last().map(|&(_, hi)| hi).unwrap_or(0);
-    if let Some(f) = &sh.filter {
+    let mut has_structured_active = false;
+    if let Some(f) = &sh.filter
+        && f.has_any_active()
+    {
+        has_structured_active = true;
         let header = f.range.0;
         let data_start = header.saturating_add(1);
-        let data_end = f.range.2.max(last_hidden);
-        if data_end >= data_start {
+        let data_end = f.range.2;
+        if data_end >= data_start && top_row >= data_start && top_row <= data_end {
             return Some((header, data_start, data_end));
         }
     }
     for t in &sh.tables {
-        if t.filter.is_some() {
+        if let Some(f) = t.filter.as_deref()
+            && f.has_any_active()
+        {
+            has_structured_active = true;
             let header = t.range.0;
             let data_start = header.saturating_add(1);
             let data_end = if t.totals_row {
                 t.range.2.saturating_sub(1)
             } else {
                 t.range.2
-            }
-            .max(last_hidden);
-            if data_end >= data_start {
+            };
+            if data_end >= data_start && top_row >= data_start && top_row <= data_end {
                 return Some((header, data_start, data_end));
             }
         }
     }
+    if has_structured_active {
+        return None;
+    }
+    let last_hidden = sh.hidden_rows.intervals().last().map(|&(_, hi)| hi).unwrap_or(0);
     let data_end = content_r2.max(last_hidden);
     (data_end >= 1).then_some((0, 1, data_end))
 }
@@ -683,7 +730,7 @@ pub(crate) fn format_vertical_drag_tooltip(
     let en = crate::i18n::is_en();
 
     let mut text = if let Some((_, data_start, data_end)) =
-        active_filter_data_span(sh, bounds.max_row)
+        active_filter_data_span(sh, top_row, bounds.max_row)
         && let Some(prefix) = hidden_prefix
     {
         let total_span = data_end.saturating_sub(data_start).saturating_add(1);
@@ -1306,6 +1353,7 @@ mod tests {
 
     #[test]
     fn drag_tooltip_formats_normal_filtered_header_and_fine_mode() {
+        let _env = crate::test_env::TestEnv::new("scroll-drag-tooltip-format");
         let mut wb = Workbook::new_blank();
         {
             let sh = wb.sheet_mut(0);
@@ -1313,7 +1361,9 @@ mod tests {
             for r in 1..=2000u32 {
                 sh.set(r, 0, Cell { value: Value::Number(f64::from(r)), formula: None });
             }
-            sh.filter = Some(Filter::new(0, 0, 2000, 12));
+            let mut f = Filter::new(0, 0, 2000, 12);
+            f.allows.insert(0, ["2".to_owned()].into_iter().collect());
+            sh.filter = Some(f);
             // Hide odd data rows 1, 3, 5, ..., 1999 -> 1,000 visible data rows (even rows 2..=2000).
             let mut hidden = HiddenIndices::new();
             for r in (1..=2000u32).step_by(2) {
@@ -1684,6 +1734,7 @@ mod tests {
 
     #[test]
     fn frozen_panes_scroll_bounds_and_tooltip_coordinate_math() {
+        let _env = crate::test_env::TestEnv::new("scroll-frozen-bounds-tooltip");
         let rows = Axis::new(20.0);
         let bounds = SheetVisualBounds {
             has_content: true,
@@ -1865,6 +1916,230 @@ mod tests {
             app.doc.view.scroll.y > expected_edge + 50.0,
             "deliberate wheel after pause must break through soft boundary {expected_edge}, got {}",
             app.doc.view.scroll.y
+        );
+    }
+
+    #[test]
+    fn wheel_soft_boundary_rearms_after_external_clamp_to_content_max() {
+        let mut axis = WheelSoftStopAxis::default();
+        let hard_max = 100_000.0;
+
+        // 1. Cross & breach content_max = 1000.0 into blank space (1300.0).
+        let y1 = apply_wheel_soft_boundary(900.0, 200.0, 1000.0, hard_max, true, 1.00, &mut axis);
+        assert_eq!(y1, 1000.0);
+        let y2 = apply_wheel_soft_boundary(y1, 300.0, 1000.0, hard_max, true, 1.60, &mut axis);
+        assert_eq!(y2, 1300.0);
+        assert!(axis.breached);
+
+        // 2. External reclaim clamps scroll right back to content_max (1000.0) without calling on_external_scroll.
+        // Next positive wheel tick MUST re-arm and stop at 1000.0 instead of bypassing via stale `breached = true`.
+        let y3 = apply_wheel_soft_boundary(1000.0, 150.0, 1000.0, hard_max, true, 1.70, &mut axis);
+        assert_eq!(
+            y3, 1000.0,
+            "external clamp back to content_max must re-arm soft stop, got {y3}"
+        );
+        assert!(!axis.breached && axis.latched);
+
+        // 3. Breach again, then shrink content_max (e.g. filter / delete shrinks 1000 -> 600 and clamps scroll to 600).
+        let y4 = apply_wheel_soft_boundary(y3, 200.0, 1000.0, hard_max, true, 2.20, &mut axis);
+        assert_eq!(y4, 1200.0);
+        assert!(axis.breached);
+        let y5 = apply_wheel_soft_boundary(600.0, 150.0, 600.0, hard_max, true, 2.25, &mut axis);
+        assert_eq!(
+            y5, 600.0,
+            "shrunk content_max + clamped scroll must re-arm soft stop, got {y5}"
+        );
+        assert!(!axis.breached && axis.latched);
+    }
+
+    #[test]
+    fn active_filter_tooltip_prefers_active_table_over_inactive_sheet_filter_and_supports_advanced_filter() {
+        let _env = crate::test_env::TestEnv::new("scroll-multi-table-filter-tooltip");
+        crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..=300u32 {
+                sh.set(r, 0, Cell { value: Value::Number(f64::from(r)), formula: None });
+            }
+            // Inactive sheet-level filter (header dropdowns visible, no active criteria).
+            sh.filter = Some(Filter::new(0, 0, 5, 2));
+
+            // Table 1: rows 10..=110 (100 data rows: 11..=110), active filter hiding 11..=60 (50 visible).
+            let mut f1 = Filter::new(10, 0, 110, 2);
+            f1.allows.insert(0, ["ok".to_owned()].into_iter().collect());
+            sh.tables.push(Table {
+                name: "T1".into(),
+                display: "T1".into(),
+                range: (10, 0, 110, 2),
+                columns: vec![],
+                column_ids: vec![],
+                header_row: true,
+                totals_row: false,
+                style_name: String::new(),
+                totals_fns: vec![],
+                calculated_columns: Default::default(),
+                filter: Some(Box::new(f1)),
+            });
+
+            // Table 2: rows 200..=300 (99 data rows + totals row 300), active filter hiding 201..=250 (49 visible).
+            let mut f2 = Filter::new(200, 0, 299, 2);
+            f2.allows.insert(0, ["ok".to_owned()].into_iter().collect());
+            sh.tables.push(Table {
+                name: "T2".into(),
+                display: "T2".into(),
+                range: (200, 0, 300, 2),
+                columns: vec![],
+                column_ids: vec![],
+                header_row: true,
+                totals_row: true,
+                style_name: String::new(),
+                totals_fns: vec![],
+                calculated_columns: Default::default(),
+                filter: Some(Box::new(f2)),
+            });
+
+            let mut hidden = HiddenIndices::new();
+            hidden.insert_range(11, 60);
+            hidden.insert_range(201, 250);
+            sh.hidden_rows = hidden;
+        }
+
+        let mut rows = Axis::new(20.0);
+        rows.hide_hidden(&wb.sheet(0).hidden_rows);
+        let bounds = compute_sheet_visual_bounds(&wb, 0, None);
+        let prefix = HiddenPrefixIndex::from_hidden(&wb.sheet(0).hidden_rows);
+
+        // Inside Table 1 at row 70 -> 10th visible row of Table 1's 50 visible rows (NOT inflated by Table 2!).
+        let t1_tip = format_vertical_drag_tooltip(
+            wb.sheet(0),
+            &rows,
+            0.0,
+            0,
+            rows.pos(70),
+            bounds,
+            Some(&prefix),
+            false,
+        );
+        assert_eq!(t1_tip, "第 10 / 50 条（行 71）");
+
+        // Inside Table 2 at row 260 -> 10th visible row of Table 2's 49 visible data rows.
+        let t2_tip = format_vertical_drag_tooltip(
+            wb.sheet(0),
+            &rows,
+            0.0,
+            0,
+            rows.pos(260),
+            bounds,
+            Some(&prefix),
+            false,
+        );
+        assert_eq!(t2_tip, "第 10 / 49 条（行 261）");
+
+        // Gap row 150 between tables falls back to normal row counter.
+        let gap_tip = format_vertical_drag_tooltip(
+            wb.sheet(0),
+            &rows,
+            0.0,
+            0,
+            rows.pos(150),
+            bounds,
+            Some(&prefix),
+            false,
+        );
+        assert_eq!(gap_tip, "行 151 / 301");
+
+        // In-place Advanced Filter (no active structured filters, only hidden_rows): falls back to 1..=content_r2.
+        wb.sheet_mut(0).filter = None;
+        wb.sheet_mut(0).tables.clear();
+        let adv_tip = format_vertical_drag_tooltip(
+            wb.sheet(0),
+            &rows,
+            0.0,
+            0,
+            rows.pos(70),
+            bounds,
+            Some(&prefix),
+            false,
+        );
+        assert_eq!(adv_tip, "第 20 / 200 条（行 71）");
+    }
+
+    #[test]
+    fn page_mode_suppresses_grid_scroll_clamp_on_delete_and_drag_tooltip() {
+        let _env = crate::test_env::TestEnv::new("scroll-page-mode-guards");
+        crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.interaction.last_view = Vec2::new(600.0, 400.0);
+        {
+            let sh = app.wb.sheet_mut(0);
+            for r in 0..20u32 {
+                for c in 0..5u32 {
+                    sh.set(r, c, Cell { value: Value::Number(f64::from(r + c + 1)), formula: None });
+                }
+            }
+        }
+        // Page Layout mode (`view_mode = 1`): scroll is in PageGeo canvas pixels.
+        app.doc.view.view_mode = 1;
+        app.sel = (0, 6);
+        app.sel_end = (MAX_ROWS - 1, 12);
+        app.doc.view.scroll = Vec2::new(850.0, 1_250.0);
+        crate::structural_ops::structural(
+            &mut app,
+            sheetcore::structural::Structural::DeleteCols { at: 6, n: 7 },
+        );
+        // Selection collapses cleanly, while PageGeo scroll coordinates are NOT clamped against normal-grid bounds.
+        assert!(app.sel.1 <= 4 && app.sel_end.1 <= 4);
+        assert_eq!(app.doc.view.scroll.x, 850.0);
+        assert_eq!(app.doc.view.scroll.y, 1_250.0);
+
+        // Dragging vertical scrollbar in page mode must suppress normal-grid row drag tooltip.
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        );
+        let vsb_x = screen.right() - crate::SB * 0.5;
+        let grab_pt = Pos2::new(vsb_x, 200.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.1),
+                events: vec![
+                    egui::Event::PointerMoved(grab_pt),
+                    egui::Event::PointerButton {
+                        pos: grab_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        );
+        let out_drag = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.2),
+                events: vec![egui::Event::PointerMoved(Pos2::new(vsb_x, 260.0))],
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        );
+        let mut texts = Vec::new();
+        collect_shape_texts(&out_drag.shapes, &mut texts);
+        assert!(
+            !texts.iter().any(|t| t.starts_with("行 ") || t.starts_with("Row ")),
+            "page mode must suppress grid row drag tooltip; got {texts:?}"
         );
     }
 }

@@ -1729,20 +1729,22 @@ fn reclaim_after_axis_delete(host: &mut impl StructuralOpsHost, idx: usize, is_c
             ctx.view.extra_sel.clear();
             ctx.view.bump_extra_sel_rev();
         }
-        let view_w = (ctx.last_view.x - crate::HEAD_W).max(1.0);
-        let hb = crate::grid::scroll_bounds::compute_horizontal_scroll_bounds(
-            &cols,
-            bounds,
-            *ctx.sel,
-            *ctx.sel_end,
-            view_w,
-            cols.pos(fx),
-            ctx.view.scroll.x,
-        );
-        let max_x = if bounds.has_content { hb.content_max_scroll } else { 0.0 };
-        if ctx.view.scroll.x > max_x {
-            ctx.view.scroll.x = max_x;
-            *ctx.scroll_target = None;
+        if ctx.view.view_mode == 0 {
+            let view_w = (ctx.last_view.x - crate::HEAD_W).max(1.0);
+            let hb = crate::grid::scroll_bounds::compute_horizontal_scroll_bounds(
+                &cols,
+                bounds,
+                *ctx.sel,
+                *ctx.sel_end,
+                view_w,
+                cols.pos(fx),
+                ctx.view.scroll.x,
+            );
+            let max_x = if bounds.has_content { hb.content_max_scroll } else { 0.0 };
+            if ctx.view.scroll.x > max_x {
+                ctx.view.scroll.x = max_x;
+                *ctx.scroll_target = None;
+            }
         }
     } else {
         let new_r2 = if bounds.has_content { bounds.max_row } else { 0 };
@@ -1765,20 +1767,22 @@ fn reclaim_after_axis_delete(host: &mut impl StructuralOpsHost, idx: usize, is_c
             ctx.view.extra_sel.clear();
             ctx.view.bump_extra_sel_rev();
         }
-        let view_h = (ctx.last_view.y - crate::HEAD_H).max(1.0);
-        let vb = crate::grid::scroll_bounds::compute_vertical_scroll_bounds(
-            &rows,
-            bounds,
-            *ctx.sel,
-            *ctx.sel_end,
-            view_h,
-            rows.pos(fy),
-            ctx.view.scroll.y,
-        );
-        let max_y = if bounds.has_content { vb.content_max_scroll } else { 0.0 };
-        if ctx.view.scroll.y > max_y {
-            ctx.view.scroll.y = max_y;
-            *ctx.scroll_target = None;
+        if ctx.view.view_mode == 0 {
+            let view_h = (ctx.last_view.y - crate::HEAD_H).max(1.0);
+            let vb = crate::grid::scroll_bounds::compute_vertical_scroll_bounds(
+                &rows,
+                bounds,
+                *ctx.sel,
+                *ctx.sel_end,
+                view_h,
+                rows.pos(fy),
+                ctx.view.scroll.y,
+            );
+            let max_y = if bounds.has_content { vb.content_max_scroll } else { 0.0 };
+            if ctx.view.scroll.y > max_y {
+                ctx.view.scroll.y = max_y;
+                *ctx.scroll_target = None;
+            }
         }
     }
 }

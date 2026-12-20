@@ -6014,6 +6014,12 @@ impl SheetApp {
                             fine,
                         )
                     };
+                    let drag_tooltip: Option<&mut dyn FnMut(f32, bool) -> String> =
+                        if self.doc.view.view_mode == 0 && page_total_w.is_none() {
+                            Some(&mut tip)
+                        } else {
+                            None
+                        };
                     crate::scrollbar_ex(
                         ui,
                         "hsb",
@@ -6024,7 +6030,7 @@ impl SheetApp {
                         hb.body_view,
                         crate::ScrollbarOptions {
                             hard_max: Some(hb.hard_max_scroll),
-                            drag_tooltip: Some(&mut tip),
+                            drag_tooltip,
                         },
                     )
                 };

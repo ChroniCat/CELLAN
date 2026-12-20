@@ -782,9 +782,10 @@ impl SheetApp {
                 final_bounds = make_vbounds(sy);
                 let sh = self.wb.sheet(self.sheet_idx);
                 let tip_ctx = ui.ctx().clone();
+                let doc_uid = self.doc_uid;
                 let mut tip = |scroll_px: f32, fine: bool| {
                     let prefix = (!sh.hidden_rows.is_empty())
-                        .then(|| scroll_bounds::cached_hidden_prefix(&tip_ctx, sh));
+                        .then(|| scroll_bounds::cached_hidden_prefix(&tip_ctx, doc_uid, sh));
                     scroll_bounds::format_vertical_drag_tooltip(
                         sh,
                         &rows,
@@ -796,6 +797,12 @@ impl SheetApp {
                         fine,
                     )
                 };
+                let drag_tooltip: Option<&mut dyn FnMut(f32, bool) -> String> =
+                    if self.doc.view.view_mode == 0 && page_total_h.is_none() {
+                        Some(&mut tip)
+                    } else {
+                        None
+                    };
                 sb_res = scrollbar_ex(
                     ui,
                     "vsb",
@@ -806,7 +813,7 @@ impl SheetApp {
                     final_bounds.body_view,
                     ScrollbarOptions {
                         hard_max: Some(final_bounds.hard_max_scroll),
-                        drag_tooltip: Some(&mut tip),
+                        drag_tooltip,
                     },
                 );
             });
