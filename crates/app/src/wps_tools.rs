@@ -437,52 +437,129 @@ impl SheetApp {
         }
     }
 
-    /// Ctrl+; 插入当前日期；Ctrl+Shift+; 插入当前时间
+    /// Ctrl+; 插入当前日期；Ctrl+Shift+; 插入当前时间（编辑态在光标处插入，空闲态写入单元格合并主格并按工作簿日期体系编码）
     pub(crate) fn insert_current_datetime(&mut self, is_time: bool) {
+        self.insert_datetime_value(LocalDateTime::now(), is_time, None);
+    }
+
+    /// 编辑态中按 Ctrl+; / Ctrl+Shift+; 在光标处插入当前日期或时间，并同步 TextEdit 光标。
+    pub(crate) fn insert_current_datetime_in_edit(&mut self, is_time: bool, ctx: &egui::Context) {
+        self.insert_datetime_value(LocalDateTime::now(), is_time, Some(ctx));
+    }
+
+    /// 按给定本地日期时间执行插入（便于单测确定性验证 1900/1904 日期体系、合并锚点与编辑态光标插入）。
+    pub(crate) fn insert_datetime_value(
+        &mut self,
+        now: LocalDateTime,
+        is_time: bool,
+        ctx: Option<&egui::Context>,
+    ) {
         if self.edit_blocked() {
             return;
         }
         if self.editing.is_some() {
-            self.commit_edit(None);
-        }
-        let now = chrono_free_now(is_time);
-        let (r, c) = self.sel;
-        let keys = vec![(r, c)];
-        if !self.write_preflight(&keys, if is_time { "插入时间" } else { "插入日期" }) {
+            self.insert_datetime_into_active_edit(now, is_time, ctx);
             return;
         }
-        let txn = self.txn_begin(&keys);
-        let mut cell = Cell::default();
-        let mut style_changed = false;
-        if is_time {
-            cell.value = Value::Number(now.serial);
-            self.wb.sheet_mut(self.sheet_idx).set(r, c, cell);
-            let sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
-            let mut st = self.wb.styles.get(sid).clone();
-            if st.format.is_empty() {
-                st.format = "hh:mm".into();
-                let nsid = self.wb.styles.intern(st);
-                self.wb.sheet_mut(self.sheet_idx).set_style(r, c, nsid);
-                style_changed = true;
-            }
-        } else {
-            cell.value = Value::Number(now.serial);
-            self.wb.sheet_mut(self.sheet_idx).set(r, c, cell);
-            let sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
-            let mut st = self.wb.styles.get(sid).clone();
-            if st.format.is_empty() {
-                st.format = "yyyy-mm-dd".into();
-                let nsid = self.wb.styles.intern(st);
-                self.wb.sheet_mut(self.sheet_idx).set_style(r, c, nsid);
-                style_changed = true;
-            }
+        let si = self.sheet_idx;
+        let (r, c) = self.merge_anchor_at(self.sel.0, self.sel.1);
+        if self.cell_in_any_pivot(si, r, c) {
+            self.status = "不能直接修改数据透视表的局部内容（请通过右侧字段列表或更改数据源调整）".into();
+            return;
         }
-        let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
-        self.txn_end(if is_time { "插入当前时间" } else { "插入当前日期" }, txn);
-        let keys_3 = [(self.sheet_idx, r, c)];
-        self.recalc_and_broadcast(&keys_3);
-        if style_changed {
-            self.broadcast_cell_styles(&keys_3);
+        let label = if is_time { "插入当前时间" } else { "插入当前日期" };
+        if !self.write_preflight_on(si, &[(r, c)], label) {
+            return;
+        }
+        let serial = if is_time {
+            now.time_serial()
+        } else {
+            now.date_serial(self.wb.date_system)
+        };
+        let sid = self.wb.sheet(si).style_of(r, c);
+        let cur_quote = self.wb.styles.quote_of(sid);
+        let mut st = self.wb.styles.get(sid).clone();
+        let new_sid = if st.format.is_empty() || cur_quote {
+            if st.format.is_empty() {
+                st.format = if is_time { "hh:mm" } else { "yyyy-mm-dd" }.into();
+            }
+            Some(self.wb.styles.intern_with_quote(st, false))
+        } else {
+            None
+        };
+        let cell = Cell {
+            value: Value::Number(serial),
+            formula: None,
+        };
+        let write = match new_sid {
+            Some(nsid) => sheetcore::tx::CellWrite::cell_and_style(r, c, cell, nsid),
+            None => sheetcore::tx::CellWrite::cell(r, c, cell),
+        };
+        let intent = sheetcore::tx::CellBatchIntent::new(si, vec![write]);
+        if self
+            .execute_cell_batch_tx_opts(intent, Some(label.into()), (si, r, c), false, true)
+            .is_ok()
+        {
+            self.status = if is_time { "已插入当前时间" } else { "已插入当前日期" }.into();
+        }
+    }
+
+    fn insert_datetime_into_active_edit(
+        &mut self,
+        now: LocalDateTime,
+        is_time: bool,
+        ctx: Option<&egui::Context>,
+    ) {
+        let Some(ed) = self.editing.as_mut() else { return };
+        let stamp = now.format_for_edit(is_time);
+        let len = ed.buf.chars().count();
+        let edit_id = match ed.spot {
+            crate::EditSpot::Grid => egui::Id::new("grid_edit"),
+            crate::EditSpot::FormulaBar => egui::Id::new("fx_edit"),
+        };
+        let (start, end) = if let Some(pos) = ed.caret_override {
+            let p = pos.min(len);
+            (p, p)
+        } else if let Some((a, b)) = ed.selection_override {
+            let a = a.min(len);
+            let b = b.min(len);
+            (a.min(b), a.max(b))
+        } else {
+            ctx.and_then(|c| egui::TextEdit::load_state(c, edit_id))
+                .and_then(|s| s.cursor.char_range())
+                .map(|r| {
+                    let a = r.primary.index.min(len);
+                    let b = r.secondary.index.min(len);
+                    (a.min(b), a.max(b))
+                })
+                .or_else(|| {
+                    ed.active_char_selection()
+                        .map(|r| (r.start.min(len), r.end.min(len)))
+                })
+                .unwrap_or_else(|| {
+                    let pos = ed.caret.min(len);
+                    (pos, pos)
+                })
+        };
+        {
+            use egui::TextBuffer as _;
+            let mut rbuf = crate::rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
+            if start < end {
+                rbuf.delete_char_range(start..end);
+            }
+            rbuf.insert_text(&stamp, start);
+        }
+        let new_caret = start + stamp.chars().count();
+        ed.caret = new_caret;
+        ed.text_selection = None;
+        ed.selection_override = None;
+        ed.caret_override = Some(new_caret);
+        ed.focus_requested = true;
+        ed.invalidate_rich_caches();
+        ed.clear_prediction();
+        if let Some(c) = ctx {
+            crate::sync_text_edit_cursor(c, edit_id, (new_caret, new_caret));
+            c.request_repaint();
         }
         self.status = if is_time { "已插入当前时间" } else { "已插入当前日期" }.into();
     }
@@ -2768,24 +2845,100 @@ impl SheetApp {
     }
 }
 
-struct NowSerial {
-    serial: f64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalDateTime {
+    pub(crate) year: i32,
+    pub(crate) month: u32,
+    pub(crate) day: u32,
+    pub(crate) hour: u32,
+    pub(crate) minute: u32,
+    pub(crate) second: u32,
 }
 
-fn chrono_free_now(is_time: bool) -> NowSerial {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    // 默认按本地常见时区偏移（UTC+8，若存在精确需求仍保持 Excel serial 一致性；日期天内秒数准确）
-    let local_secs = secs + 8 * 3600;
-    if is_time {
-        let day_secs = local_secs.rem_euclid(86400) as f64;
-        NowSerial { serial: day_secs / 86400.0 }
-    } else {
-        // 1970-01-01 在 Excel 1900 序列里为 25569
-        let days = local_secs.div_euclid(86400);
-        NowSerial { serial: (25569 + days) as f64 }
+impl LocalDateTime {
+    /// 获取操作系统本地日期时间：Windows 走 `GetLocalTime` 尊重本机真实时区与夏令时。
+    pub(crate) fn now() -> Self {
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            struct WinSystemTime {
+                w_year: u16,
+                w_month: u16,
+                w_day_of_week: u16,
+                w_day: u16,
+                w_hour: u16,
+                w_minute: u16,
+                w_second: u16,
+                w_milliseconds: u16,
+            }
+            unsafe extern "system" {
+                fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+            }
+            let mut st = WinSystemTime {
+                w_year: 0,
+                w_month: 0,
+                w_day_of_week: 0,
+                w_day: 0,
+                w_hour: 0,
+                w_minute: 0,
+                w_second: 0,
+                w_milliseconds: 0,
+            };
+            unsafe { GetLocalTime(&mut st) };
+            Self {
+                year: i32::from(st.w_year),
+                month: u32::from(st.w_month),
+                day: u32::from(st.w_day),
+                hour: u32::from(st.w_hour),
+                minute: u32::from(st.w_minute),
+                second: u32::from(st.w_second),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let days = secs.div_euclid(86_400);
+            let day_secs = secs.rem_euclid(86_400) as u32;
+            let z = days + 719_468;
+            let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+            let doe = (z - era * 146_097) as u64;
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+            let y = yoe as i64 + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+            Self {
+                year,
+                month: m as u32,
+                day: d as u32,
+                hour: day_secs / 3600,
+                minute: (day_secs % 3600) / 60,
+                second: day_secs % 60,
+            }
+        }
+    }
+
+    pub(crate) fn date_serial(self, sys: sheetcore::model::DateSystem) -> f64 {
+        sheetcore::formula::functions::date_to_serial_in(sys, self.year, self.month, self.day)
+            .unwrap_or(0.0)
+    }
+
+    pub(crate) fn time_serial(self) -> f64 {
+        let day_secs = (self.hour * 3600 + self.minute * 60 + self.second) as f64;
+        day_secs / 86_400.0
+    }
+
+    pub(crate) fn format_for_edit(self, is_time: bool) -> String {
+        if is_time {
+            format!("{:02}:{:02}", self.hour, self.minute)
+        } else {
+            format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+        }
     }
 }

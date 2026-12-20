@@ -291,9 +291,17 @@ fn replacement_with_compiled(
     if opts.in_formula {
         Some(Cell { formula: Some(next.into()), value: cell.value.clone() })
     } else {
-        // The preview and the committed value must use the source workbook's date system.
-        let value = sheetcore::input_parse::parse_cell_input(&next, "", wb.date_system).value;
-        Some(Cell { value, formula: None })
+        let existing_format = wb.styles.get(wb.sheet(si).style_of(r, c)).format.as_str();
+        let is_text_fmt = existing_format.trim() == "@";
+        if !is_text_fmt && next.starts_with('=') {
+            let formula: std::sync::Arc<str> = next.into();
+            Some(Cell { value: Value::Text(formula.clone().into()), formula: Some(formula) })
+        } else {
+            // The preview and the committed value must use the source workbook's date system
+            // and the target cell's existing number format (preserving Text '@' & '%' scaling).
+            let value = sheetcore::input_parse::parse_cell_input(&next, existing_format, wb.date_system).value;
+            Some(Cell { value, formula: None })
+        }
     }
 }
 

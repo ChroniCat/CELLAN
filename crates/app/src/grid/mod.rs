@@ -3081,11 +3081,7 @@ impl SheetApp {
                             )
                             .is_some()
                         });
-                    let modifier_outer_fringe = ui.input(|i| {
-                        i.modifiers.shift
-                            || ((i.modifiers.command || i.modifiers.ctrl)
-                                && i.pointer.hover_pos().is_some_and(|p| !sel_box.contains(p)))
-                    });
+                    let modifier_outer_fringe = ui.input(|i| i.modifiers.shift);
                     let handle_sense = if self.chrome.dialog_modal
                         || self.chrome.palette_open
                         || self.chrome.file_menu_open
@@ -3293,7 +3289,7 @@ impl SheetApp {
                         }
                     }
                 } else if let Some((dir, rr, cc)) = self.interaction.fill_drag.take() {
-                    let ctrl_toggle = ui.input(|i| i.modifiers.command);
+                    let ctrl_toggle = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
                     if dir == 0 && rr >= sr1 && rr < sr2 {
                         // 拖回选区内部：清除 (rr+1..=sr2, sc1..=sc2) 内容并收缩选区
                         let clear_keys = sheetcore::undo::rect_keys(rr + 1, sc1, sr2, sc2);
@@ -3332,29 +3328,14 @@ impl SheetApp {
                         }
                     } else if dir == 0 && rr != sr2 && (rr > sr2 || rr < sr1) {
                         let mode = if ctrl_toggle {
-                            // Ctrl 切换复制与序列：单格纯数字默认复制→Ctrl变序列；多格或日期/编号默认序列→Ctrl变复制
-                            let single_plain_num = sr1 == sr2 && sc1 == sc2 && self.wb.sheet(self.sheet_idx)
-                                .get(sr1, sc1)
-                                .is_some_and(|c| c.formula.is_none() && matches!(c.value, sheetcore::model::Value::Number(_)))
-                                && !{
-                                    let fmt = &self.wb.styles.get(self.wb.sheet(self.sheet_idx).style_of(sr1, sc1)).format;
-                                    fmt.bytes().any(|b| matches!(b, b'y' | b'Y'))
-                                };
-                            if single_plain_num { fill_seq::FillMode::FillSeries } else { fill_seq::FillMode::CopyCells }
+                            ctrl_fill_mode_for_selection(&self.wb, self.sheet_idx, sr1, sc1, sr2, sc2)
                         } else {
                             fill_seq::FillMode::Smart
                         };
                         self.smart_fill_to_mode(rr, true, mode, true);
                     } else if dir == 1 && cc != sc2 && (cc > sc2 || cc < sc1) {
                         let mode = if ctrl_toggle {
-                            let single_plain_num = sr1 == sr2 && sc1 == sc2 && self.wb.sheet(self.sheet_idx)
-                                .get(sr1, sc1)
-                                .is_some_and(|c| c.formula.is_none() && matches!(c.value, sheetcore::model::Value::Number(_)))
-                                && !{
-                                    let fmt = &self.wb.styles.get(self.wb.sheet(self.sheet_idx).style_of(sr1, sc1)).format;
-                                    fmt.bytes().any(|b| matches!(b, b'y' | b'Y'))
-                                };
-                            if single_plain_num { fill_seq::FillMode::FillSeries } else { fill_seq::FillMode::CopyCells }
+                            ctrl_fill_mode_for_selection(&self.wb, self.sheet_idx, sr1, sc1, sr2, sc2)
                         } else {
                             fill_seq::FillMode::Smart
                         };
@@ -4791,6 +4772,31 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// Ctrl+拖拽填充柄的模式判定：单格纯数字默认复制→Ctrl 切换为序列；
+/// 多格选区、公式、文本或日期/时间格式（经 `is_date_format` 判定，避免误伤字面量中的 Y/y 或漏判 mm-dd）默认序列→Ctrl 切换为复制。
+pub(crate) fn ctrl_fill_mode_for_selection(
+    wb: &sheetcore::Workbook,
+    sheet_idx: usize,
+    sr1: u32,
+    sc1: u32,
+    sr2: u32,
+    sc2: u32,
+) -> fill_seq::FillMode {
+    let single_plain_num = sr1 == sr2
+        && sc1 == sc2
+        && wb.sheet(sheet_idx).get(sr1, sc1).is_some_and(|c| {
+            c.formula.is_none() && matches!(c.value, sheetcore::model::Value::Number(_))
+        })
+        && !sheetcore::style::is_date_format(
+            &wb.styles.get(wb.sheet(sheet_idx).style_of(sr1, sc1)).format,
+        );
+    if single_plain_num {
+        fill_seq::FillMode::FillSeries
+    } else {
+        fill_seq::FillMode::CopyCells
     }
 }
 

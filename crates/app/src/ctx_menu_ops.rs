@@ -105,6 +105,8 @@ pub(crate) enum CtxAct {
     MoveSheet,
     HideSheet,
     UnhideSheet,
+    SelectAllSheets,
+    UngroupSheets,
     SheetList,
     ProtectSheet,
     TabColor(Option<[u8; 3]>),
@@ -520,6 +522,9 @@ pub(crate) fn ctx_tab_rows() -> Vec<CtxRow> {
         CtxRow::item(p("移动或复制…", "Move or Copy…"), None, "", CtxAct::MoveSheet),
         CtxRow::item(p("隐藏工作表", "Hide Sheet"), None, "", CtxAct::HideSheet),
         CtxRow::item(p("取消隐藏…", "Unhide…"), None, "", CtxAct::UnhideSheet),
+        CtxRow::sep(),
+        CtxRow::item(p("选定全部工作表", "Select All Sheets"), None, "", CtxAct::SelectAllSheets),
+        CtxRow::item(p("取消组合工作表", "Ungroup Sheets"), None, "", CtxAct::UngroupSheets),
         CtxRow::sep(),
         CtxRow::item(p("工作表列表…", "All Sheets…"), None, "", CtxAct::SheetList),
         CtxRow::sep(),
@@ -1608,8 +1613,18 @@ pub(crate) fn build_tab_ctx_menu_rows_with_visibility(
     struct_ok: bool,
     vis_ok: bool,
 ) -> Vec<CtxRow> {
-    let visible_sheets = wb.sheets.iter().filter(|s| !s.hidden).count();
-    let any_hidden = wb.sheets.iter().any(|s| s.hidden);
+    build_tab_ctx_menu_rows_with_group(wb, struct_ok, vis_ok, false)
+}
+
+/// 动态计算工作表标签右键菜单各行灰态（含工作表成组态）。
+pub(crate) fn build_tab_ctx_menu_rows_with_group(
+    wb: &sheetcore::Workbook,
+    struct_ok: bool,
+    vis_ok: bool,
+    is_grouped: bool,
+) -> Vec<CtxRow> {
+    let visible_sheets = wb.sheets.iter().filter(|s| !s.is_hidden()).count();
+    let any_hidden = wb.sheets.iter().any(|s| s.hidden && !s.very_hidden);
     let mut rows = ctx_tab_rows();
     for row in &mut rows {
         if row.is_sep() {
@@ -1624,6 +1639,8 @@ pub(crate) fn build_tab_ctx_menu_rows_with_visibility(
                 CtxAct::DeleteSheet => struct_ok && wb.sheets.len() > 1 && visible_sheets > 1,
                 CtxAct::HideSheet => vis_ok && visible_sheets > 1,
                 CtxAct::UnhideSheet => vis_ok && any_hidden,
+                CtxAct::SelectAllSheets => visible_sheets > 1,
+                CtxAct::UngroupSheets => is_grouped,
                 CtxAct::SheetList | CtxAct::ProtectSheet | CtxAct::TabColor(_) => true,
                 _ => struct_ok,
             };
@@ -1706,6 +1723,8 @@ pub(crate) enum CtxHostOp {
     DeleteSheet(usize),
     DuplicateSheet(usize),
     HideCurrentSheet,
+    SelectAllSheets,
+    UngroupSheets,
     OpenProtectSheetDialog,
     RunPivotCommand(&'static str),
     PivotQuickSort(sheetcore::pivot_engine::FieldSortMode),
@@ -2241,6 +2260,8 @@ pub(crate) fn run_ctx_menu_action(
         CtxAct::UnhideSheet => {
             host.ctx_mut().cell_sheet.unhide_open = true;
         }
+        CtxAct::SelectAllSheets => host.exec_op(CtxHostOp::SelectAllSheets, ctx),
+        CtxAct::UngroupSheets => host.exec_op(CtxHostOp::UngroupSheets, ctx),
         CtxAct::SheetList => {
             let c = host.ctx_mut();
             c.cell_sheet.sheet_list_open = true;

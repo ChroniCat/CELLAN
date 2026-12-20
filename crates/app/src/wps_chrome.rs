@@ -6335,7 +6335,9 @@ impl SheetApp {
                                         let lo = self.sheet_idx.min(i);
                                         let hi = self.sheet_idx.max(i);
                                         for s in lo..=hi {
-                                            self.interaction.selected_sheets.insert(s);
+                                            if self.wb.sheets.get(s).is_some_and(|sh| !sh.is_hidden()) {
+                                                self.interaction.selected_sheets.insert(s);
+                                            }
                                         }
                                         goto = Some(i);
                                         if self.interaction.selected_sheets.len() > 1 {
@@ -6343,6 +6345,8 @@ impl SheetApp {
                                                 "[工作组] 已选中 {} 张工作表（同步编辑）",
                                                 self.interaction.selected_sheets.len()
                                             );
+                                        } else {
+                                            self.interaction.clear_sheet_group();
                                         }
                                     }
                                 }
@@ -6635,7 +6639,8 @@ impl SheetApp {
                         .clicked()
                     && can_add
                 {
-                    self.add_sheet();
+                    let cur = self.sheet_idx;
+                    self.insert_sheet_after(cur);
                 }
 
                 // 在 `+` 新建按钮之后绘制工作表拖拽悬浮胶囊、复制 `+` 徽标与落点指示条，保证拖至末表右侧时清晰浮于最顶层
@@ -6909,11 +6914,16 @@ impl crate::ribbon::ui::CompactRibbonHost for SheetApp {
         if self.apply_inline_font_name(font.clone()) {
             return;
         }
+        let repeat_font = font.clone();
         let before_id = self.undo.top_undo_id();
+        let gen_before = self.doc_gen;
         if crate::cell_edit_ops::apply_style_uniform(self, move |s| s.font = font.clone()) {
             let after_id = self.undo.top_undo_id();
             if after_id != before_id {
                 self.sync_sel_rows_for_wrap(true, true, None, after_id);
+            }
+            if self.doc_gen != gen_before {
+                self.set_repeat_action(crate::RepeatAction::FontName(repeat_font));
             }
         }
     }
@@ -6923,10 +6933,14 @@ impl crate::ribbon::ui::CompactRibbonHost for SheetApp {
             return;
         }
         let before_id = self.undo.top_undo_id();
+        let gen_before = self.doc_gen;
         if crate::cell_edit_ops::apply_style_uniform(self, move |s| s.size = size) {
             let after_id = self.undo.top_undo_id();
             if after_id != before_id {
                 self.sync_sel_rows_for_wrap(true, true, None, after_id);
+            }
+            if self.doc_gen != gen_before {
+                self.set_repeat_action(crate::RepeatAction::FontSize(size));
             }
         }
     }

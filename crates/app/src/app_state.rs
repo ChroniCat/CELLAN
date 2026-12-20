@@ -1114,6 +1114,7 @@ pub(crate) struct ChromeState {
     pub(crate) keytip_tab: Option<usize>,
     pub(crate) keytip_prefix: String,
     pub(crate) alt_down: bool,
+    pub(crate) alt_chord_used: bool,
     pub(crate) file_menu_open: bool,
     pub(crate) file_menu_anchor: Option<Pos2>,
     pub(crate) font_buf: String,
@@ -1146,6 +1147,8 @@ impl ChromeState {
         self.keytips = false;
         self.keytip_tab = None;
         self.keytip_prefix.clear();
+        self.alt_down = false;
+        self.alt_chord_used = false;
     }
 }
 

@@ -654,7 +654,9 @@ impl SheetApp {
                         .ctx()
                         .layer_id_at(p)
                         .is_some_and(|lid| lid.order > ui.layer_id().order);
+                let shift_outer = ui.input(|i| i.modifiers.shift) && !hit_zones.sel_rect.contains(p);
                 if !over_overlay
+                    && !shift_outer
                     && !self.pointer_over_canvas_object(view, tb_rects, p)
                     && self
                         .hit_filter_arrow_at(
@@ -1376,11 +1378,12 @@ impl SheetApp {
                         && p.x > origin.x + head_w
                         && p.y > origin.y + hh
                         && resp.rect.contains(p);
-                    // 选区边框（移动单元格）、填充柄、外部下拉触发按钮、文本框、图表、图片：都不抢按下事件；
-                    // 按住 Ctrl/Shift 点击相邻单元格时，旧选区外延边框/填充柄热区不得吞掉新单元格的点选。
+                    // 选区边框（移动/Ctrl复制单元格）、填充柄、外部下拉触发按钮、文本框、图表、图片：都不抢按下事件；
+                    // 按住 Shift 扩展选区时，旧选区外延边框/填充柄热区不得吞掉相邻单元格的点选；
+                    // 单独按住 Ctrl 时保留完整填充柄与外框热区，以便直接发起 Ctrl+拖拽（未拖动松手仍回落为 Ctrl 多选）。
                     let (press_shift, press_ctrl) =
                         ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
-                    let in_outer_fringe = (press_shift || press_ctrl) && !sel_box.contains(p);
+                    let in_outer_fringe = press_shift && !sel_box.contains(p);
                     let on_filter_arrow = self
                         .hit_filter_arrow_at(
                             ui,

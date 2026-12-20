@@ -921,35 +921,59 @@ impl TransferredAnnotations {
 // 1. Fill Handle & Ctrl+D / Ctrl+R Operations
 // ============================================================================
 
-/// 双击填充柄时的终点：看左右相邻列谁有连续数据（自动跳过筛选隐藏行）。
+/// 双击填充柄时的终点：看左右相邻列谁有连续数据（解析合并主格并自动跳过筛选与手动隐藏行；
+/// 左右相邻列均为空时，回退扫描选区列下方连续非空区域）。
 pub(crate) fn fill_down_limit(sh: &sheetcore::Sheet, r2: u32, c1: u32, c2: u32) -> u32 {
+    let is_hidden = |r: u32| sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r);
+    let has_merges = !sh.merges.is_empty();
+    let cell_non_blank = |r: u32, c: u32| -> bool {
+        let (ar, ac) = if has_merges {
+            sh.merge_at(r, c).map_or((r, c), |(mr1, mc1, _, _)| (mr1, mc1))
+        } else {
+            (r, c)
+        };
+        sh.get(ar, ac).is_some_and(|cell| !cell.is_blank())
+    };
     let mut first_vis = r2 + 1;
-    while first_vis < 1_048_576 && sh.hidden_rows.contains(&first_vis) {
+    while first_vis < 1_048_576 && is_hidden(first_vis) {
         first_vis += 1;
     }
     if first_vis >= 1_048_576 {
         return r2;
     }
-    let neighbour = if c1 > 0 && sh.get(first_vis, c1 - 1).is_some_and(|c| !c.is_blank()) {
+    let neighbour = if c1 > 0 && cell_non_blank(first_vis, c1 - 1) {
         Some(c1 - 1)
-    } else if c2 + 1 < sheetcore::sync::MAX_COLS
-        && sh.get(first_vis, c2 + 1).is_some_and(|c| !c.is_blank())
-    {
+    } else if c2 + 1 < sheetcore::sync::MAX_COLS && cell_non_blank(first_vis, c2 + 1) {
         Some(c2 + 1)
     } else {
         None
     };
-    let Some(nc) = neighbour else {
-        return r2;
-    };
     let mut r = first_vis;
     let mut last_non_empty = r2;
+    if let Some(nc) = neighbour {
+        while r < 1_048_576 {
+            if is_hidden(r) {
+                r += 1;
+                continue;
+            }
+            if cell_non_blank(r, nc) {
+                last_non_empty = r;
+                r += 1;
+            } else {
+                break;
+            }
+        }
+        return last_non_empty;
+    }
+    if !(c1..=c2).any(|col| cell_non_blank(first_vis, col)) {
+        return r2;
+    }
     while r < 1_048_576 {
-        if sh.hidden_rows.contains(&r) {
+        if is_hidden(r) {
             r += 1;
             continue;
         }
-        if sh.get(r, nc).is_some_and(|c| !c.is_blank()) {
+        if (c1..=c2).any(|col| cell_non_blank(r, col)) {
             last_non_empty = r;
             r += 1;
         } else {
@@ -3103,7 +3127,9 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         let ctx = host.ctx_mut();
         if ctx.selected_sheets.contains(&si_cur) {
             for &si in ctx.selected_sheets {
-                if si == si_cur || si >= ctx.wb.sheets.len() { continue; }
+                if si == si_cur || ctx.wb.sheets.get(si).is_none_or(|sh| sh.is_hidden()) {
+                    continue;
+                }
                 let visible = visible_rects_for_filter(ctx.wb.sheet(si), &rects);
                 if !visible.is_empty() {
                     targets.push((si, visible));

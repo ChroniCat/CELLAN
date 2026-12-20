@@ -49,6 +49,8 @@ pub(crate) struct KeyFrameSnapshot {
     pub(crate) cut_evt: bool,
     pub(crate) paste_evt: bool,
     pub(crate) pointer_any_click: bool,
+    pub(crate) pointer_any_down: bool,
+    pub(crate) has_text_event: bool,
 }
 
 impl KeyFrameSnapshot {
@@ -61,6 +63,7 @@ impl KeyFrameSnapshot {
             let mut copy_evt = false;
             let mut cut_evt = false;
             let mut paste_evt = false;
+            let mut has_text_event = false;
             for ev in &i.events {
                 match ev {
                     egui::Event::Key {
@@ -84,6 +87,7 @@ impl KeyFrameSnapshot {
                     egui::Event::Copy => copy_evt = true,
                     egui::Event::Cut => cut_evt = true,
                     egui::Event::Paste(_) => paste_evt = true,
+                    egui::Event::Text(t) if !t.is_empty() => has_text_event = true,
                     _ => {}
                 }
             }
@@ -96,8 +100,28 @@ impl KeyFrameSnapshot {
                 cut_evt,
                 paste_evt,
                 pointer_any_click: i.pointer.any_click(),
+                pointer_any_down: i.pointer.any_down() || i.pointer.any_pressed(),
+                has_text_event,
             }
         })
+    }
+
+    /// 是否存在任意非 Alt 按键、其他修饰键、文本/剪贴板事件或指针点击/按下（用于判定 Alt 组合键，防止误触 KeyTips）。
+    #[inline]
+    pub(crate) fn has_alt_chord_activity(&self) -> bool {
+        let other_mod = self.modifiers.ctrl
+            || self.modifiers.command
+            || self.modifiers.mac_cmd
+            || self.modifiers.shift;
+        other_mod
+            || !self.pressed_keys.is_empty()
+            || self.event_alt_down
+            || self.copy_evt
+            || self.cut_evt
+            || self.paste_evt
+            || self.pointer_any_click
+            || self.pointer_any_down
+            || self.has_text_event
     }
 
     #[inline]
@@ -282,6 +306,7 @@ pub(crate) enum EditKeyIntent {
     SwitchTabForRef { backwards: bool },
     CommitAndFlashFill,
     OpenFormatFont,
+    InsertCurrentDatetime { time: bool },
     None,
 }
 
@@ -290,6 +315,7 @@ pub(crate) fn classify_editing_key(
     snap: &KeyFrameSnapshot,
 ) -> EditKeyIntent {
     let m = snap.modifiers;
+    let ctrl_shortcut = snap.ctrl_shortcut();
     if snap.key_pressed(Key::Escape) {
         EditKeyIntent::Escape
     } else if ctx.tabs_len > 1
@@ -303,6 +329,12 @@ pub(crate) fn classify_editing_key(
         EditKeyIntent::CommitAndFlashFill
     } else if !ctx.editing_is_formula && m.command && !m.shift && !m.alt && snap.key_pressed(Key::Num1) {
         EditKeyIntent::OpenFormatFont
+    } else if ctrl_shortcut
+        && ((m.shift && snap.key_pressed(Key::Semicolon)) || snap.key_pressed(Key::Colon))
+    {
+        EditKeyIntent::InsertCurrentDatetime { time: true }
+    } else if ctrl_shortcut && !m.shift && snap.key_pressed(Key::Semicolon) {
+        EditKeyIntent::InsertCurrentDatetime { time: false }
     } else {
         EditKeyIntent::None
     }
@@ -688,6 +720,7 @@ pub(crate) struct KeyTipsState {
     pub(crate) tab: Option<usize>,
     pub(crate) prefix: String,
     pub(crate) alt_down: bool,
+    pub(crate) alt_chord_used: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -704,7 +737,8 @@ pub(crate) enum KeyTipsOutcome {
     TriggerRibbonAction(String),
 }
 
-/// 推进 KeyTips 状态机一帧：支持 Alt 上升沿唤起、Esc 逐级退回、鼠标点击关闭、
+/// 推进 KeyTips 状态机一帧：仅在纯裸 Alt 抬起（按下期间未触发任何其他键、修饰键或点击）时切换开关，
+/// 避免 `Alt+=`、`Ctrl+Alt+V`、`Alt+Down` 等组合键误激活或滞留；支持 Esc 逐级退回、鼠标点击关闭、
 /// 第一阶段页签字母切换，以及第二阶段前缀收窄 / Backspace 回退 / 精确命中执行。
 pub(crate) fn step_keytips(
     state: &mut KeyTipsState,
@@ -712,12 +746,34 @@ pub(crate) fn step_keytips(
     actions_fn: impl FnOnce() -> Vec<(String, String)>,
 ) -> KeyTipsOutcome {
     let alt_now = snap.modifiers.alt;
-    if alt_now && !state.alt_down {
-        state.active = true;
-        state.tab = None;
-        state.prefix.clear();
+    let chord_now = snap.has_alt_chord_activity();
+    if alt_now {
+        if !state.alt_down {
+            state.alt_down = true;
+            state.alt_chord_used = chord_now;
+        } else if chord_now {
+            state.alt_chord_used = true;
+        }
+        if state.alt_chord_used {
+            state.active = false;
+            state.tab = None;
+            state.prefix.clear();
+        }
+        return KeyTipsOutcome::Continue;
     }
-    state.alt_down = alt_now;
+    if state.alt_down {
+        let bare_release = !state.alt_chord_used && !chord_now;
+        state.alt_down = false;
+        state.alt_chord_used = false;
+        if bare_release {
+            state.active = !state.active;
+            state.tab = None;
+            state.prefix.clear();
+            return KeyTipsOutcome::Continue;
+        }
+    } else {
+        state.alt_chord_used = false;
+    }
 
     if !state.active {
         return KeyTipsOutcome::Continue;
@@ -1264,16 +1320,19 @@ mod tests {
             ("B".to_string(), "BordersAll".to_string()),
         ];
 
-        // 1. Alt rising edge activates tab-level KeyTips
+        // 1. Bare Alt key-down stays inactive; bare Alt key-up activates tab-level KeyTips
         let alt_snap = KeyFrameSnapshot {
             modifiers: egui::Modifiers::ALT,
             ..KeyFrameSnapshot::default()
         };
         assert_eq!(step_keytips(&mut st, &alt_snap, || actions.clone()), KeyTipsOutcome::Continue);
+        assert!(!st.active, "KeyTips must not activate on Alt key-down before release");
+        let rel_snap = KeyFrameSnapshot::default();
+        assert_eq!(step_keytips(&mut st, &rel_snap, || actions.clone()), KeyTipsOutcome::Continue);
         assert!(st.active);
         assert_eq!(st.tab, None);
 
-        // 2. Release Alt, press 'H' -> selects Home tab (1)
+        // 2. Press 'H' -> selects Home tab (1)
         let h_snap = snap_key(egui::Modifiers::NONE, Key::H);
         assert_eq!(
             step_keytips(&mut st, &h_snap, || actions.clone()),
@@ -1317,6 +1376,7 @@ mod tests {
             tab: Some(1),
             prefix: "F".to_string(),
             alt_down: false,
+            alt_chord_used: false,
         };
         let esc = snap_key(egui::Modifiers::NONE, Key::Escape);
         assert_eq!(step_keytips(&mut st, &esc, || actions.clone()), KeyTipsOutcome::Continue);

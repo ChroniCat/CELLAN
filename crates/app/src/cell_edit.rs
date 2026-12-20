@@ -629,7 +629,10 @@ impl SheetApp {
                 self.interaction.selected_sheets
                     .iter()
                     .copied()
-                    .filter(|&si| si != self.sheet_idx && si < self.wb.sheets.len())
+                    .filter(|&si| {
+                        si != self.sheet_idx
+                            && self.wb.sheets.get(si).is_some_and(|sh| !sh.is_hidden())
+                    })
                     .collect()
             } else {
                 Vec::new()
@@ -1888,7 +1891,7 @@ impl SheetApp {
             let undo_id = self.undo.top_undo_id();
             let _ = self.sync_edited_cells_for_wrap(&keys, None, undo_id);
             self.caches.cf_inputs.grid.mark_cells_dirty(keys.iter().copied());
-            self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
+            self.set_repeat_action(RepeatAction::CommitFillSelection(ed.buf.clone()));
             if has_ext_formula {
                 self.sync_external_links_after_formula_write();
             }
@@ -1976,7 +1979,7 @@ impl SheetApp {
         }
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
+        self.set_repeat_action(RepeatAction::CommitFillSelection(ed.buf.clone()));
         self.tasks.last_edit = Some(std::time::Instant::now());
         if !style_wire.is_empty() {
             let _ = self.enqueue_collab_styles(si, style_wire);

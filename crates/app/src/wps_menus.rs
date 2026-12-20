@@ -4634,7 +4634,7 @@ impl SheetApp {
             sel_rects
         } else {
             let (mut mr, mut mc) = (used_mr, used_mc);
-            for k in sh.notes.keys() {
+            for k in sh.notes.keys().chain(sh.threads.keys()) {
                 mr = mr.max(k.row);
                 mc = mc.max(k.col);
             }
@@ -4837,7 +4837,9 @@ impl SheetApp {
                     }
                 }
                 SpecialTarget::Comments => {
-                    for cr in sh.notes.keys() {
+                    for cr in sh.notes.keys().chain(
+                        sh.threads.keys().filter(|cr| !sh.notes.contains_key(cr)),
+                    ) {
                         if in_search(cr.row, cr.col) {
                             pts.push((cr.row, cr.col));
                         }
@@ -5077,13 +5079,23 @@ impl SheetApp {
                 }
             }
         }
-        for (name, _, refers) in &self.wb.names {
-            let lbl = if en {
-                format!("[Name] {name}  ({refers})")
-            } else {
-                format!("[名称] {name}  ({refers})")
+        for (name, scope, refers) in &self.wb.names {
+            let (val, display_name) = match *scope {
+                Some(si) if si != self.sheet_idx => {
+                    let Some(sh) = self.wb.sheets.get(si) else {
+                        continue;
+                    };
+                    let qualified = format!("{}!{name}", crate::sheet_ref_name(&sh.name));
+                    (qualified.clone(), qualified)
+                }
+                _ => (name.clone(), name.clone()),
             };
-            quick_items.push((name.clone(), lbl));
+            let lbl = if en {
+                format!("[Name] {display_name}  ({refers})")
+            } else {
+                format!("[名称] {display_name}  ({refers})")
+            };
+            quick_items.push((val, lbl));
         }
         for sh in &self.wb.sheets {
             for tb in &sh.tables {

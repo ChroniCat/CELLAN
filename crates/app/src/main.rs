@@ -198,6 +198,7 @@ mod perf_app_probe_tests;
 #[cfg(test)] mod cell_shift_band_tests;
 #[cfg(test)] mod perf_stateful_workflow_tests;
 #[cfg(test)] mod perf_vlookup_e2e_tests;
+#[cfg(test)] mod ux_grid_regression_tests;
 mod net;
 mod protected_axis;
 mod net_sort;
@@ -292,8 +293,12 @@ pub(crate) enum RepeatAction {
     ToggleWrap,
     FillColor(Option<[u8; 3]>),
     FontColor([u8; 3]),
+    FontName(String),
+    FontSize(f32),
+    FormatDialog(Box<cell_edit_ops::FormatDialogRepeat>),
     RibbonCmd(String),
     CommitText(String),
+    CommitFillSelection(String),
 }
 
 #[derive(Clone, Debug)]
@@ -2820,6 +2825,7 @@ impl SheetApp {
                 keytip_tab: None,
                 keytip_prefix: String::new(),
                 alt_down: false,
+                alt_chord_used: false,
                 file_menu_open: false,
                 file_menu_anchor: None,
                 font_buf: String::new(),
@@ -5564,9 +5570,9 @@ impl SheetApp {
         recalc_sched::recalc_and_broadcast(self, keys);
     }
 
-    /// 双击填充柄时的终点：看左右相邻列谁有连续数据（自动跳过筛选隐藏行）
+    /// 双击填充柄时的终点：看左右相邻列谁有连续数据（自动跳过筛选与手动隐藏行、解析合并主格）
     fn fill_down_limit(&self, c1: u32, c2: u32) -> u32 {
-        let (_, _, r2, _) = self.sel_rect();
+        let (_, _, r2, _) = self.expand_single_merge_rect(self.sel_rect());
         fill_ops::fill_down_limit(self.wb.sheet(self.sheet_idx), r2, c1, c2)
     }
 
@@ -5998,6 +6004,10 @@ impl SheetApp {
             self.chrome.keytips = false;
             self.chrome.keytip_tab = None;
             self.chrome.keytip_prefix.clear();
+            if ctx.input(|i| i.modifiers.alt) {
+                self.chrome.alt_down = true;
+                self.chrome.alt_chord_used = true;
+            }
         }
         if !self.chrome.palette_open {
             return;
@@ -7080,33 +7090,47 @@ impl SheetApp {
             RepeatAction::FillUp => self.fill_up(),
             RepeatAction::FillLeft => self.fill_left(),
             RepeatAction::InsertRows => {
-                let (r1, _, r2, _) = self.sel_rect();
-                self.structural(sheetcore::structural::Structural::InsertRows {
-                    at: r1,
-                    n: r2 - r1 + 1,
-                });
-                self.set_repeat_action(RepeatAction::InsertRows);
+                let gen_before = self.doc_gen;
+                structural_ops::insert_axis_multi(self, false, false, None);
+                if self.doc_gen != gen_before {
+                    self.set_repeat_action(RepeatAction::InsertRows);
+                }
             }
             RepeatAction::DeleteRows => {
-                let (r1, _, r2, _) = self.sel_rect();
-                self.delete_rows_range(r1, r2);
-                self.set_repeat_action(RepeatAction::DeleteRows);
+                let gen_before = self.doc_gen;
+                let rects = self.sel_rects();
+                let intervals = ctx_menu_ops::selected_axis_intervals(&rects, false);
+                if intervals.len() > 1 {
+                    structural_ops::delete_axis_intervals(self, false, intervals);
+                } else if let Some(&(r1, r2)) = intervals.first() {
+                    self.delete_rows_range(r1, r2);
+                }
+                if self.doc_gen != gen_before {
+                    self.set_repeat_action(RepeatAction::DeleteRows);
+                }
             }
             RepeatAction::InsertCols => {
-                let (_, c1, _, c2) = self.sel_rect();
-                self.structural(sheetcore::structural::Structural::InsertCols {
-                    at: c1,
-                    n: c2 - c1 + 1,
-                });
-                self.set_repeat_action(RepeatAction::InsertCols);
+                let gen_before = self.doc_gen;
+                structural_ops::insert_axis_multi(self, true, false, None);
+                if self.doc_gen != gen_before {
+                    self.set_repeat_action(RepeatAction::InsertCols);
+                }
             }
             RepeatAction::DeleteCols => {
-                let (_, c1, _, c2) = self.sel_rect();
-                self.structural(sheetcore::structural::Structural::DeleteCols {
-                    at: c1,
-                    n: c2 - c1 + 1,
-                });
-                self.set_repeat_action(RepeatAction::DeleteCols);
+                let gen_before = self.doc_gen;
+                let rects = self.sel_rects();
+                let intervals = ctx_menu_ops::selected_axis_intervals(&rects, true);
+                if intervals.len() > 1 {
+                    structural_ops::delete_axis_intervals(self, true, intervals);
+                } else if let Some(&(c1, c2)) = intervals.first() {
+                    self.structural(sheetcore::structural::Structural::DeleteCols {
+                        at: c1,
+                        n: c2 - c1 + 1,
+                    });
+                }
+                if self.doc_gen != gen_before {
+                    self.set_repeat_action(RepeatAction::DeleteCols);
+                }
             }
             RepeatAction::MergeToggle => self.merge_toggle(),
             RepeatAction::MergeAcross => self.merge_across(),
@@ -7133,10 +7157,27 @@ impl SheetApp {
                 self.apply_style(move |s| s.color = col);
                 self.set_repeat_action(RepeatAction::FontColor(col));
             }
+            RepeatAction::FontName(font) => {
+                ribbon::ui::CompactRibbonHost::compact_set_font(self, font);
+            }
+            RepeatAction::FontSize(size) => {
+                ribbon::ui::CompactRibbonHost::compact_set_font_size(self, size);
+            }
+            RepeatAction::FormatDialog(patch) => {
+                let _ = cell_edit_ops::apply_format_dialog_patch(self, &patch);
+            }
             RepeatAction::RibbonCmd(cmd) => self.ribbon_action(&cmd, ctx),
             RepeatAction::CommitText(txt) => {
                 self.begin_edit(Some(txt));
-                self.commit_edit(None);
+                if self.editing.is_some() {
+                    self.commit_edit(None);
+                }
+            }
+            RepeatAction::CommitFillSelection(txt) => {
+                self.begin_edit(Some(txt));
+                if self.editing.is_some() {
+                    self.commit_edit_fill_selection();
+                }
             }
         }
     }
@@ -7482,7 +7523,47 @@ impl SheetApp {
         Ok(())
     }
 
-    /// 定位对话框专属跳转：支持单格/区域/多区域（逗号分隔）/R1C1/跨表/已定义名称/表格名；
+    /// 按名称文本解析定义名称：支持工作表限定形式（`Sheet2!LocalName` / `'My Sheet'!LocalName`），
+    /// 未限定时当前表局部名称优先，其次工作簿全局名称。
+    fn resolve_defined_name_for_goto(&self, text: &str) -> Option<(Option<usize>, String)> {
+        if let Some((s, npart)) = text.rsplit_once('!') {
+            let nm = s.trim();
+            let unquoted = if nm.starts_with('\'') && nm.ends_with('\'') && nm.len() >= 2 {
+                nm[1..nm.len() - 1].replace("''", "'")
+            } else {
+                nm.to_string()
+            };
+            let npart = npart.trim();
+            if npart.is_empty() {
+                return None;
+            }
+            let target_si = self
+                .wb
+                .sheets
+                .iter()
+                .position(|sh| sh.name.eq_ignore_ascii_case(&unquoted))?;
+            return self
+                .wb
+                .names
+                .iter()
+                .find(|(n, sh, _)| *sh == Some(target_si) && n.eq_ignore_ascii_case(npart))
+                .map(|(_, sh, body)| (*sh, body.clone()));
+        }
+        let mut global = None;
+        for (n, sh, body) in self.wb.names.iter() {
+            if !n.eq_ignore_ascii_case(text) {
+                continue;
+            }
+            match *sh {
+                Some(si) if si == self.sheet_idx => return Some((*sh, body.clone())),
+                Some(_) => {}
+                None => global = Some((*sh, body.clone())),
+            }
+        }
+        global
+    }
+
+    /// 定位对话框专属跳转：支持单格/区域/多区域（逗号分隔）/R1C1/跨表/已定义名称（含跨表局部名称）/表格名；
     /// 不会把拼写错误静默当成“新建定义名称”。
     pub(crate) fn goto_ref_from_dialog(&mut self, raw: &str) -> Result<(), String> {
         let text = raw.trim().to_string();
@@ -7502,25 +7583,9 @@ impl SheetApp {
             };
             return Ok(());
         }
-        // 已定义名称（本表局部优先，其次工作簿全局）
-        let mut local = None;
-        let mut global = None;
-        for (n, sh, body) in self.wb.names.iter() {
-            if !n.eq_ignore_ascii_case(&text) {
-                continue;
-            }
-            match *sh {
-                Some(si) if si == self.sheet_idx => {
-                    local = Some((*sh, body.clone()));
-                    break;
-                }
-                Some(_) => {}
-                None => global = Some((*sh, body.clone())),
-            }
-        }
-        if let Some((_sh, body)) = local.or(global) {
+        if let Some((sh, body)) = self.resolve_defined_name_for_goto(&text) {
             if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&body) {
-                self.apply_goto_ranges(sheet_opt, &ranges)?;
+                self.apply_goto_ranges(sheet_opt.or(sh), &ranges)?;
                 self.status = format!("已定位到名称「{text}」");
                 return Ok(());
             }
@@ -7593,8 +7658,42 @@ impl SheetApp {
         hit
     }
 
-    /// 名称框：支持 `$A$1`、`$A$1:$B$2`、`Sheet2!A1`、`A:C`、`1:5`、已有定义名称，
-    /// 以及输入合法新标识符时直接为当前选区新建工作簿定义名称（支持撤销）。
+    /// 名称框下拉项直接定位：按选中的定义名称 `(scope, body)` 或表格 `(sheet, range)` 跳转，
+    /// 绝不跌落到新建定义名称分支。
+    pub(crate) fn goto_name_box_pick(&mut self, pick: frame_pipeline::NameBoxPick) {
+        self.interaction.nav_rect = None;
+        if !self.finish_pending_edit() {
+            return;
+        }
+        match pick {
+            frame_pipeline::NameBoxPick::DefinedName { name, scope, body } => {
+                if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&body) {
+                    if let Err(err) = self.apply_goto_ranges(sheet_opt.or(scope), &ranges) {
+                        self.status = err;
+                    } else {
+                        self.status = format!("已定位到名称「{name}」");
+                    }
+                } else {
+                    self.status =
+                        format!("名称「{name}」已定义为常量或公式（{body}），请使用名称管理器修改");
+                }
+            }
+            frame_pipeline::NameBoxPick::Table {
+                sheet,
+                name,
+                range: (r1, c1, r2, c2),
+            } => {
+                if let Err(err) = self.apply_goto_ranges(Some(sheet), &[((r1, c1), (r2, c2))]) {
+                    self.status = err;
+                } else {
+                    self.status = format!("已定位到表格「{name}」");
+                }
+            }
+        }
+    }
+
+    /// 名称框：支持 `$A$1`、`$A$1:$B$2`、`Sheet2!A1`、`A:C`、`1:5`、已有定义名称（含跨表局部名称）、表格名，
+    /// 以及输入合法新标识符时直接为当前选区（含 `extra_sel` 多重选区）新建工作簿定义名称（支持撤销）。
     fn goto_name(&mut self) {
         let text = self.editor.name_buf.trim().to_string();
         if text.is_empty() {
@@ -7608,26 +7707,9 @@ impl SheetApp {
             let _ = self.apply_goto_ranges(sheet_opt, &ranges);
             return;
         }
-        // 同名时当前表的局部名称优先，其次工作簿名称
-        let mut local = None;
-        let mut global = None;
-        for (n, sh, body) in self.wb.names.iter() {
-            if !n.eq_ignore_ascii_case(&text) {
-                continue;
-            }
-            match *sh {
-                Some(si) if si == self.sheet_idx => {
-                    local = Some((*sh, body.clone()));
-                    break;
-                }
-                Some(_) => {}
-                None => global = Some((*sh, body.clone())),
-            }
-        }
-        let hit = local.or(global);
-        if let Some((_sh, body)) = hit {
+        if let Some((sh, body)) = self.resolve_defined_name_for_goto(&text) {
             if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&body) {
-                let _ = self.apply_goto_ranges(sheet_opt, &ranges);
+                let _ = self.apply_goto_ranges(sheet_opt.or(sh), &ranges);
                 return;
             }
             // 同作用域内已存在同名常量/公式定义：不得跌落到新建分支追加重名区域覆盖原定义
@@ -7645,16 +7727,23 @@ impl SheetApp {
             let _ = self.apply_goto_ranges(Some(si), &[((r1, c1), (r2, c2))]);
             return;
         }
-        // 非法引用但属于合法新定义名称标识符：按 Excel 习惯直接为当前选区新建工作簿名称（可撤销）
+        // 非法引用但属于合法新定义名称标识符：按 Excel 习惯直接为当前选区（含多选区）新建工作簿名称（可撤销）
         if Self::valid_defined_name(&text) {
-            let (r1, c1, r2, c2) = self.sel_rect();
+            let rects = self.sel_rects();
             let sref = sheet_ref_name(&self.wb.sheet(self.sheet_idx).name);
             let abs_cell = |rr: u32, cc: u32| format!("${}${}", col_label(cc), rr + 1);
-            let refers = if (r1, c1) == (r2, c2) {
-                format!("{sref}!{}", abs_cell(r1, c1))
-            } else {
-                format!("{sref}!{}:{}", abs_cell(r1, c1), abs_cell(r2, c2))
-            };
+            let refers = rects
+                .iter()
+                .map(|&(r1, c1, r2, c2)| {
+                    if (r1, c1) == (r2, c2) {
+                        format!("{sref}!{}", abs_cell(r1, c1))
+                    } else {
+                        format!("{sref}!{}:{}", abs_cell(r1, c1), abs_cell(r2, c2))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let (r1, c1, _, _) = rects.first().copied().unwrap_or_else(|| self.sel_rect());
             let intent = sheetcore::tx::DefinedNameIntent::Define {
                 name: text.clone(),
                 scope: None,
@@ -8384,6 +8473,23 @@ impl SheetApp {
         })
     }
 
+    /// 在 `handle_keys` 提前返回（编辑态、模态窗、快捷键已消费等）时同步 Alt 组合键状态，
+    /// 避免 `Alt+=`、`Alt+Down`、`Ctrl+Alt+V`、编辑态 `Alt+Enter` 等在松开 Alt 后误激活 KeyTips。
+    fn sync_alt_chord_on_bypass(&mut self, snap: &key_dispatch::KeyFrameSnapshot) {
+        if snap.modifiers.alt {
+            self.chrome.alt_down = true;
+            self.chrome.alt_chord_used = true;
+        } else {
+            self.chrome.alt_down = false;
+            self.chrome.alt_chord_used = false;
+        }
+        if snap.modifiers.alt || snap.event_alt_down {
+            self.chrome.keytips = false;
+            self.chrome.keytip_tab = None;
+            self.chrome.keytip_prefix.clear();
+        }
+    }
+
     /// 键盘：方向键移动、回车/制表符提交并移动、直接键入进入编辑。
     /// 纯快捷键意图分类与 KeyTips 状态机已收敛至 `crate::key_dispatch`，此处仅做清晰动作派发。
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -8395,6 +8501,13 @@ impl SheetApp {
         // Text menus own shortcuts, including Escape to dismiss without cancelling the editor.
         if self.interaction.tb_inline_edit.is_some() || ui_kit::any_text_edit_context_menu_open(ctx) {
             self.editor.idle_ime_composing = false;
+            if ctx.input(|i| i.modifiers.alt) {
+                self.chrome.alt_down = true;
+                self.chrome.alt_chord_used = true;
+            } else {
+                self.chrome.alt_down = false;
+                self.chrome.alt_chord_used = false;
+            }
             return;
         }
 
@@ -8458,18 +8571,22 @@ impl SheetApp {
         match pre.action {
             PreModalAction::EditF4 => {
                 if self.handle_f4_in_edit() {
+                    self.sync_alt_chord_on_bypass(&snap);
                     return;
                 }
                 if key_dispatch::is_toggle_ai_shortcut(&dispatch_ctx, &snap) {
+                    self.sync_alt_chord_on_bypass(&snap);
                     self.toggle_ai_from_ui(ctx);
                     return;
                 }
             }
             PreModalAction::RepeatLastAction => {
+                self.sync_alt_chord_on_bypass(&snap);
                 self.repeat_last_action(ctx);
                 return;
             }
             PreModalAction::FindNext { backwards } => {
+                self.sync_alt_chord_on_bypass(&snap);
                 ctx.input_mut(|i| {
                     i.consume_key(
                         if backwards { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
@@ -8485,27 +8602,33 @@ impl SheetApp {
                 return;
             }
             PreModalAction::RecalcSheet => {
+                self.sync_alt_chord_on_bypass(&snap);
                 self.recalc_sheet_async(self.sheet_idx);
                 return;
             }
             PreModalAction::RecalcAll => {
+                self.sync_alt_chord_on_bypass(&snap);
                 self.recalc_all_async();
                 return;
             }
             PreModalAction::OpenProof => {
+                self.sync_alt_chord_on_bypass(&snap);
                 self.open_proof();
                 return;
             }
             PreModalAction::OpenNoteEditor => {
+                self.sync_alt_chord_on_bypass(&snap);
                 self.open_note_editor(Some(ctx));
                 return;
             }
             PreModalAction::AddSheet => {
+                self.sync_alt_chord_on_bypass(&snap);
                 let idx = self.sheet_idx;
                 self.insert_sheet_after(idx);
                 return;
             }
             PreModalAction::OpenCellContextMenu => {
+                self.sync_alt_chord_on_bypass(&snap);
                 let pos = ctx
                     .input(|i| i.pointer.hover_pos())
                     .filter(|p| ctx.screen_rect().contains(*p))
@@ -8524,8 +8647,12 @@ impl SheetApp {
                 ctx.request_repaint();
                 return;
             }
-            PreModalAction::BlockForContextMenu | PreModalAction::YieldToFocusedWidget => return,
+            PreModalAction::BlockForContextMenu | PreModalAction::YieldToFocusedWidget => {
+                self.sync_alt_chord_on_bypass(&snap);
+                return;
+            }
             PreModalAction::CancelActiveDrag => {
+                self.sync_alt_chord_on_bypass(&snap);
                 if let Some(d) = self.interaction.tb_drag.take() {
                     self.wb.preview_sheet_textboxes_transient(self.sheet_idx, d.before);
                     self.interaction.tb_align_guides.clear();
@@ -8556,6 +8683,7 @@ impl SheetApp {
                 return;
             }
             PreModalAction::CancelPainterOrMergePending => {
+                self.sync_alt_chord_on_bypass(&snap);
                 let had_painter = self.clipboard.format_painter.is_some();
                 let had_merge = self.editor.merge_pending.is_some() || self.dialogs.format.fmt_merge_pending.is_some();
                 self.clipboard.format_painter = None;
@@ -8569,6 +8697,7 @@ impl SheetApp {
                 return;
             }
             PreModalAction::CancelClipOrExtraSel => {
+                self.sync_alt_chord_on_bypass(&snap);
                 let had_clip = self.clipboard.clip.is_some();
                 let had_extra = !self.doc.view.extra_sel.is_empty();
                 if had_clip {
@@ -8588,6 +8717,7 @@ impl SheetApp {
                 return;
             }
             PreModalAction::ToggleAiAssistant => {
+                self.sync_alt_chord_on_bypass(&snap);
                 self.toggle_ai_from_ui(ctx);
                 return;
             }
@@ -8604,6 +8734,7 @@ impl SheetApp {
 
         // 阶段 1：编辑态专用按键（在 TextEdit 处理 IME 前先过护栏）
         if self.editing.is_some() {
+            self.sync_alt_chord_on_bypass(&snap);
             if self.inline_chrome_owns_keyboard(ctx) {
                 return;
             }
@@ -8696,12 +8827,36 @@ impl SheetApp {
                         self.open_inline_format_font_dialog();
                     }
                 }
+                EditKeyIntent::InsertCurrentDatetime { time } => {
+                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx)) {
+                        ctx.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Semicolon);
+                            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Semicolon);
+                            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Colon);
+                            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Colon);
+                            i.consume_key(egui::Modifiers::COMMAND, Key::Semicolon);
+                            i.consume_key(egui::Modifiers::CTRL, Key::Semicolon);
+                            i.events.retain(|ev| {
+                                !matches!(
+                                    ev,
+                                    egui::Event::Key {
+                                        key: Key::Semicolon | Key::Colon,
+                                        pressed: true,
+                                        ..
+                                    }
+                                )
+                            });
+                        });
+                        self.insert_current_datetime_in_edit(time, ctx);
+                    }
+                }
                 EditKeyIntent::None => {}
             }
             return;
         }
 
         if key_dispatch::is_modal_blocked(&dispatch_ctx) {
+            self.sync_alt_chord_on_bypass(&snap);
             return;
         }
 
@@ -8715,19 +8870,23 @@ impl SheetApp {
             } else {
                 match key_dispatch::classify_dv_dropdown_key(&snap, count) {
                     DvKeyIntent::Close => {
+                        self.sync_alt_chord_on_bypass(&snap);
                         self.interaction.dv_open = None;
                         self.status = "已关闭序列下拉（未写入）".into();
                         return;
                     }
                     DvKeyIntent::MoveNext => {
+                        self.sync_alt_chord_on_bypass(&snap);
                         self.interaction.dv_hilite = (self.interaction.dv_hilite + 1) % count;
                         return;
                     }
                     DvKeyIntent::MovePrev => {
+                        self.sync_alt_chord_on_bypass(&snap);
                         self.interaction.dv_hilite = (self.interaction.dv_hilite + count - 1) % count;
                         return;
                     }
                     DvKeyIntent::Accept => {
+                        self.sync_alt_chord_on_bypass(&snap);
                         let v = self.dv_item_at(self.interaction.dv_hilite.min(count - 1)).clone();
                         if !sheetcore::dv::find(&self.wb.sheet(self.sheet_idx).dv, dr, dc)
                             .is_some_and(|d| d.multi_select)
@@ -8741,8 +8900,12 @@ impl SheetApp {
                 }
             }
         }
-        if self.handle_flash_ghost_key(ctx) { return; }
+        if self.handle_flash_ghost_key(ctx) {
+            self.sync_alt_chord_on_bypass(&snap);
+            return;
+        }
         if snap.event_alt_down {
+            self.sync_alt_chord_on_bypass(&snap);
             if !self.try_open_pivot_filter_at_sel() {
                 self.dv_open_for_selection();
             }
@@ -8751,11 +8914,16 @@ impl SheetApp {
 
         // 文件级快捷键（Ctrl+S / Ctrl+Z / Ctrl+Y）
         if self.handle_file_shortcuts(ctx) {
+            self.sync_alt_chord_on_bypass(&snap);
             return;
         }
 
         // 阶段 2：KeyTips 之前的常用格式 / 结构 / 分级显示 / 文本框快捷键
-        match key_dispatch::classify_grid_shortcut(&dispatch_ctx, &snap) {
+        let grid_shortcut = key_dispatch::classify_grid_shortcut(&dispatch_ctx, &snap);
+        if grid_shortcut != GridShortcutIntent::None {
+            self.sync_alt_chord_on_bypass(&snap);
+        }
+        match grid_shortcut {
             GridShortcutIntent::RibbonAction(act) => {
                 self.ribbon_action(act, ctx);
                 return;
@@ -8830,16 +8998,36 @@ impl SheetApp {
                     i.consume_key(egui::Modifiers::COMMAND, Key::Minus);
                     i.consume_key(egui::Modifiers::CTRL, Key::Minus);
                 });
-                let (r1, c1, r2, c2) = self.sel_rect();
-                if c1 == 0 && c2 >= 16_000 {
-                    self.delete_rows_range(r1, r2);
-                    self.set_repeat_action(RepeatAction::DeleteRows);
-                } else if r1 == 0 && r2 >= 1_000_000 {
-                    self.structural(sheetcore::structural::Structural::DeleteCols {
-                        at: c1,
-                        n: c2 - c1 + 1,
-                    });
-                    self.set_repeat_action(RepeatAction::DeleteCols);
+                let rects = self.sel_rects();
+                let all_whole_rows = !rects.is_empty()
+                    && rects.iter().all(|&(_, c1, _, c2)| c1 == 0 && c2 >= 16_000);
+                let all_whole_cols = !rects.is_empty()
+                    && rects.iter().all(|&(r1, _, r2, _)| r1 == 0 && r2 >= 1_000_000);
+                if all_whole_rows {
+                    let gen_before = self.doc_gen;
+                    let intervals = ctx_menu_ops::selected_axis_intervals(&rects, false);
+                    if intervals.len() > 1 {
+                        structural_ops::delete_axis_intervals(self, false, intervals);
+                    } else if let Some(&(r1, r2)) = intervals.first() {
+                        self.delete_rows_range(r1, r2);
+                    }
+                    if self.doc_gen != gen_before {
+                        self.set_repeat_action(RepeatAction::DeleteRows);
+                    }
+                } else if all_whole_cols {
+                    let gen_before = self.doc_gen;
+                    let intervals = ctx_menu_ops::selected_axis_intervals(&rects, true);
+                    if intervals.len() > 1 {
+                        structural_ops::delete_axis_intervals(self, true, intervals);
+                    } else if let Some(&(c1, c2)) = intervals.first() {
+                        self.structural(sheetcore::structural::Structural::DeleteCols {
+                            at: c1,
+                            n: c2 - c1 + 1,
+                        });
+                    }
+                    if self.doc_gen != gen_before {
+                        self.set_repeat_action(RepeatAction::DeleteCols);
+                    }
                 } else {
                     self.dialogs.cell_sheet.shift_cells_dlg =
                         Some(ShiftCellsDlg { insert: false, choice: 0 });
@@ -8851,19 +9039,23 @@ impl SheetApp {
                     i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Equals);
                     i.consume_key(egui::Modifiers::COMMAND, Key::Plus);
                 });
-                let (r1, c1, r2, c2) = self.sel_rect();
-                if c1 == 0 && c2 >= 16_000 {
-                    self.structural(sheetcore::structural::Structural::InsertRows {
-                        at: r1,
-                        n: r2 - r1 + 1,
-                    });
-                    self.set_repeat_action(RepeatAction::InsertRows);
-                } else if r1 == 0 && r2 >= 1_000_000 {
-                    self.structural(sheetcore::structural::Structural::InsertCols {
-                        at: c1,
-                        n: c2 - c1 + 1,
-                    });
-                    self.set_repeat_action(RepeatAction::InsertCols);
+                let rects = self.sel_rects();
+                let all_whole_rows = !rects.is_empty()
+                    && rects.iter().all(|&(_, c1, _, c2)| c1 == 0 && c2 >= 16_000);
+                let all_whole_cols = !rects.is_empty()
+                    && rects.iter().all(|&(r1, _, r2, _)| r1 == 0 && r2 >= 1_000_000);
+                if all_whole_rows {
+                    let gen_before = self.doc_gen;
+                    structural_ops::insert_axis_multi(self, false, false, None);
+                    if self.doc_gen != gen_before {
+                        self.set_repeat_action(RepeatAction::InsertRows);
+                    }
+                } else if all_whole_cols {
+                    let gen_before = self.doc_gen;
+                    structural_ops::insert_axis_multi(self, true, false, None);
+                    if self.doc_gen != gen_before {
+                        self.set_repeat_action(RepeatAction::InsertCols);
+                    }
                 } else {
                     self.dialogs.cell_sheet.shift_cells_dlg =
                         Some(ShiftCellsDlg { insert: true, choice: 1 });
@@ -8888,13 +9080,23 @@ impl SheetApp {
                 return;
             }
             GridShortcutIntent::SetRowsHidden { unhide } => {
-                let (r1, _, r2, _) = self.sel_rect();
-                self.set_rows_hidden_undoable(r1, r2, !unhide);
+                let rects = self.sel_rects();
+                let intervals = ctx_menu_ops::selected_axis_intervals(&rects, false);
+                if intervals.len() > 1 {
+                    structural_ops::set_rows_hidden_intervals_undoable(self, &intervals, !unhide);
+                } else if let Some(&(r1, r2)) = intervals.first() {
+                    self.set_rows_hidden_undoable(r1, r2, !unhide);
+                }
                 return;
             }
             GridShortcutIntent::SetColsHidden { unhide } => {
-                let (_, c1, _, c2) = self.sel_rect();
-                self.set_cols_hidden_undoable(c1, c2, !unhide);
+                let rects = self.sel_rects();
+                let intervals = ctx_menu_ops::selected_axis_intervals(&rects, true);
+                if intervals.len() > 1 {
+                    structural_ops::set_cols_hidden_intervals_undoable(self, &intervals, !unhide);
+                } else if let Some(&(c1, c2)) = intervals.first() {
+                    self.set_cols_hidden_undoable(c1, c2, !unhide);
+                }
                 return;
             }
             GridShortcutIntent::ApplyNumberFormat { format, label } => {
@@ -8920,12 +9122,14 @@ impl SheetApp {
             tab: self.chrome.keytip_tab,
             prefix: std::mem::take(&mut self.chrome.keytip_prefix),
             alt_down: self.chrome.alt_down,
+            alt_chord_used: self.chrome.alt_chord_used,
         };
         let kt_outcome = key_dispatch::step_keytips(&mut kt, &snap, || self.keytip_actions());
         self.chrome.keytips = kt.active;
         self.chrome.keytip_tab = kt.tab;
         self.chrome.keytip_prefix = kt.prefix;
         self.chrome.alt_down = kt.alt_down;
+        self.chrome.alt_chord_used = kt.alt_chord_used;
         match kt_outcome {
             KeyTipsOutcome::Consumed => return,
             KeyTipsOutcome::OpenBackstage => {
@@ -9084,6 +9288,9 @@ impl SheetApp {
                 return;
             }
             PostKeyTipsIntent::OpenPasteSpecial => {
+                self.chrome.keytips = false;
+                self.chrome.keytip_tab = None;
+                self.chrome.keytip_prefix.clear();
                 self.dialogs.cell_sheet.paste_special = true;
                 return;
             }
@@ -9269,27 +9476,30 @@ impl SheetApp {
                     self.delete_selected_chart();
                 } else if let Some(i) = self.interaction.selected_picture() {
                     self.pic_delete(i);
-                } else {
-                    let had_pivot = self.cell_in_any_pivot(self.sheet_idx, self.sel.0, self.sel.1);
-                    self.clear_values();
-                    if motion.bksp_edit {
-                        ctx.input_mut(|i| {
-                            i.events.retain(|ev| {
-                                !matches!(
-                                    ev,
-                                    egui::Event::Key {
-                                        key: Key::Backspace,
-                                        pressed: true,
-                                        ..
-                                    }
-                                )
-                            });
+                } else if motion.bksp_edit {
+                    ctx.input_mut(|i| {
+                        i.events.retain(|ev| {
+                            !matches!(
+                                ev,
+                                egui::Event::Key {
+                                    key: Key::Backspace,
+                                    pressed: true,
+                                    ..
+                                }
+                            )
                         });
-                        if !had_pivot {
+                    });
+                    if !self.edit_blocked() {
+                        let (ar, ac) = self.merge_anchor_at(self.sel.0, self.sel.1);
+                        if self.cell_in_any_pivot(self.sheet_idx, ar, ac) {
+                            self.status = "不能直接修改数据透视表的局部内容（请通过右侧字段列表或更改数据源调整）".into();
+                        } else if self.write_preflight(&[(ar, ac)], "编辑单元格") {
                             self.begin_edit(Some(String::new()));
                         }
-                        return;
                     }
+                    return;
+                } else {
+                    self.clear_values();
                 }
                 if motion.del_clear {
                     ctx.input_mut(|i| {
@@ -14311,7 +14521,7 @@ impl SheetApp {
         ctx_menu_ops::build_head_ctx_menu_rows(&input)
     }
 
-    /// 动态计算工作表标签右键菜单各行灰态（委托至 `ctx_menu_ops::build_tab_ctx_menu_rows_with_visibility`）
+    /// 动态计算工作表标签右键菜单各行灰态（委托至 `ctx_menu_ops::build_tab_ctx_menu_rows_with_group`）
     pub(crate) fn tab_ctx_menu_rows(&self, _idx: usize) -> Vec<CtxRow> {
         let vis_ok = structural_ops::sheet_visibility_unavailable_reason(
             &self.wb,
@@ -14320,10 +14530,11 @@ impl SheetApp {
             self.tasks.open_rx.is_some(),
         )
         .is_none();
-        ctx_menu_ops::build_tab_ctx_menu_rows_with_visibility(
+        ctx_menu_ops::build_tab_ctx_menu_rows_with_group(
             &self.wb,
             self.sheet_structure_unavailable_reason().is_none(),
             vis_ok,
+            self.interaction.selected_sheets.len() > 1,
         )
     }
 
@@ -16414,6 +16625,9 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn matching_defined_name_for_sel(&self) -> Option<String> { SheetApp::matching_defined_name_for_sel(self) }
     fn sel_rect(&self) -> (u32, u32, u32, u32) { SheetApp::sel_rect(self) }
     fn goto_name(&mut self) { SheetApp::goto_name(self); }
+    fn goto_name_box_pick(&mut self, pick: frame_pipeline::NameBoxPick) {
+        SheetApp::goto_name_box_pick(self, pick);
+    }
     fn is_on_edit_origin(&self) -> bool { SheetApp::is_on_edit_origin(self) }
     fn lock_holder(&self, row: u32, col: u32) -> Option<String> { SheetApp::lock_holder(self, row, col) }
     fn format_cell_edit_text(&self, r: u32, c: u32) -> String { SheetApp::format_cell_edit_text(self, r, c) }
@@ -19806,18 +20020,60 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             Op::PasteSpecialApply => self.paste_special_apply(ctx),
             Op::PasteValuesVisible => self.paste_values_visible(ctx),
             Op::PasteAsPicture => self.paste_as_picture(ctx),
-            Op::Structural(s) => self.structural(s),
+            Op::Structural(s) => {
+                let repeat_act = match &s {
+                    sheetcore::structural::Structural::InsertRows { .. } => RepeatAction::InsertRows,
+                    sheetcore::structural::Structural::DeleteRows { .. } => RepeatAction::DeleteRows,
+                    sheetcore::structural::Structural::InsertCols { .. } => RepeatAction::InsertCols,
+                    sheetcore::structural::Structural::DeleteCols { .. } => RepeatAction::DeleteCols,
+                };
+                let gen_before = self.doc_gen;
+                self.structural(s);
+                if self.doc_gen != gen_before {
+                    self.set_repeat_action(repeat_act);
+                }
+            }
             Op::InsertAxisMulti { is_col, after, count } => {
+                let gen_before = self.doc_gen;
                 structural_ops::insert_axis_multi(self, is_col, after, count);
+                if self.doc_gen != gen_before {
+                    self.set_repeat_action(if is_col {
+                        RepeatAction::InsertCols
+                    } else {
+                        RepeatAction::InsertRows
+                    });
+                }
             }
             Op::InsertInterleavedAxis { is_col } => {
+                let gen_before = self.doc_gen;
                 structural_ops::insert_interleaved_axis(self, is_col);
+                if self.doc_gen != gen_before {
+                    self.set_repeat_action(if is_col {
+                        RepeatAction::InsertCols
+                    } else {
+                        RepeatAction::InsertRows
+                    });
+                }
             }
             Op::InsertCopiedAxis { is_col } => self.insert_copied_axis(is_col),
             Op::ShiftCells { insert, shift_left } => self.shift_cells(insert, shift_left),
-            Op::DeleteRowsRange { r1, r2 } => self.delete_rows_range(r1, r2),
+            Op::DeleteRowsRange { r1, r2 } => {
+                let gen_before = self.doc_gen;
+                self.delete_rows_range(r1, r2);
+                if self.doc_gen != gen_before {
+                    self.set_repeat_action(RepeatAction::DeleteRows);
+                }
+            }
             Op::DeleteAxisIntervals { is_col, intervals } => {
+                let gen_before = self.doc_gen;
                 structural_ops::delete_axis_intervals(self, is_col, intervals);
+                if self.doc_gen != gen_before {
+                    self.set_repeat_action(if is_col {
+                        RepeatAction::DeleteCols
+                    } else {
+                        RepeatAction::DeleteRows
+                    });
+                }
             }
             Op::DeleteEmptyRowsInSel => self.delete_empty_rows_in_sel(),
             Op::DeleteEmptyColsInSel => self.delete_empty_cols_in_sel(),
@@ -19881,6 +20137,31 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             Op::DeleteSheet(i) => self.delete_sheet(i),
             Op::DuplicateSheet(i) => self.duplicate_sheet(i),
             Op::HideCurrentSheet => self.hide_current_sheet(),
+            Op::SelectAllSheets => {
+                if !self.finish_pending_edit() {
+                    return;
+                }
+                let visible: Vec<usize> = self
+                    .wb
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.is_hidden())
+                    .map(|(i, _)| i)
+                    .collect();
+                self.interaction.selected_sheets.clear();
+                if visible.len() > 1 {
+                    self.interaction.selected_sheets.extend(visible);
+                    self.status = format!(
+                        "[工作组] 已选中 {} 张工作表（同步编辑）",
+                        self.interaction.selected_sheets.len()
+                    );
+                }
+            }
+            Op::UngroupSheets => {
+                self.interaction.clear_sheet_group();
+                self.status = crate::i18n::pick("已取消工作表成组", "Sheets ungrouped").into();
+            }
             Op::OpenProtectSheetDialog => self.open_protect_sheet_dialog(),
             Op::RunPivotCommand(cmd) => { self.run_pivot_command(cmd); }
             Op::PivotQuickSort(m) => { self.pivot_quick_sort(m); }
