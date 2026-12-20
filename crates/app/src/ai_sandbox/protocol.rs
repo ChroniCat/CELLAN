@@ -27,6 +27,8 @@ pub const FRAME_PREFIX: &str = "\x1eCELLAN_SBX1 ";
 
 /// Hard upper bound for a single IPC JSON line (32 MiB).
 pub const MAX_IPC_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Raw checkpoint byte chunk size streamed over framed IPC between worker and parent (2 MiB -> 4 MiB hex) (F42).
+pub const CHECKPOINT_IPC_RAW_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum non-framed preamble bytes skipped before the initial `Ready` frame.
 pub const MAX_PREAMBLE_SKIP_BYTES: usize = 8 * 1024;
@@ -751,6 +753,18 @@ pub enum ParentMsg {
     HostReply { id: u64, result: HostResponse },
     /// Reply to a `WorkerMsg::OsCall`.
     OsReply { id: u64, result: OsWireResult },
+    /// Acknowledges an offloaded checkpoint upload from the worker (F42).
+    /// When `accepted` is `true`, the parent owns the checkpoint bytes and the
+    /// worker drops its local copy before running the next snippet; when `false`,
+    /// the worker keeps its local copy as fallback.
+    CheckpointStoreAck { accepted: bool },
+    /// Streams one chunk of an offloaded checkpoint back to the worker on rollback (F42).
+    CheckpointLoadChunk {
+        seq: u32,
+        total_bytes: usize,
+        data_hex: String,
+        is_last: bool,
+    },
 }
 
 /// Messages sent from worker subprocess to parent (`child.stdout`).
@@ -768,6 +782,17 @@ pub enum WorkerMsg {
         id: u64,
         call: OsFunctionCall,
     },
+    /// Streams one chunk of a newly captured CBOR checkpoint out of the worker's
+    /// 192 MiB Job Object into the parent's accounted checkpoint vault (F42).
+    CheckpointStoreChunk {
+        seq: u32,
+        total_bytes: usize,
+        data_hex: String,
+        is_last: bool,
+    },
+    /// Requests the parent's offloaded checkpoint bytes during `RollbackAndExec`
+    /// after dropping the rejected `MontyRepl` heap (F42).
+    CheckpointLoadRequest,
     Finished {
         ok: bool,
         value_json: JsonValue,

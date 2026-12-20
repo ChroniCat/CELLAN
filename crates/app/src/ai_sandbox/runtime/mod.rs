@@ -76,8 +76,11 @@ enum CheckpointState {
     /// The REPL had not executed any committed snippet when this checkpoint was recorded.
     /// Restoring drops the rejected REPL and builds a fresh `new_repl()` with zero CBOR dump/load.
     Pristine,
-    /// Full CBOR dump of a previously committed non-pristine `MontyRepl`.
+    /// Full CBOR dump of a previously committed non-pristine `MontyRepl` retained in-worker.
     Dumped(Vec<u8>),
+    /// Full CBOR dump offloaded to the parent process's accounted checkpoint vault (F42),
+    /// leaving 0 checkpoint bytes pinned inside the worker's 192 MiB Job Object during exec.
+    Offloaded,
 }
 
 #[derive(Default)]
@@ -91,11 +94,23 @@ impl Checkpoint {
         self.state = CheckpointState::Pristine;
     }
 
+    pub(super) fn mark_offloaded(&mut self) {
+        self.state = CheckpointState::Offloaded;
+    }
+
+    pub(super) fn is_offloaded(&self) -> bool {
+        matches!(self.state, CheckpointState::Offloaded)
+    }
+
+    pub(super) fn store_local(&mut self, bytes: Vec<u8>) {
+        self.state = CheckpointState::Dumped(bytes);
+    }
+
     pub(super) fn clear(&mut self) {
         self.state = CheckpointState::None;
     }
 
-    pub(super) fn capture(&mut self, repl: &MontyRepl) -> Result<(), String> {
+    pub(super) fn capture_bytes(&mut self, repl: &MontyRepl) -> Result<Vec<u8>, String> {
         // Keep at most one encoded heap alive, even during a large new dump.
         self.state = CheckpointState::None;
         let mut bytes = dump(SCRIPT_NAME, None, &[], SessionRef::Idle(repl))
@@ -106,13 +121,31 @@ impl Checkpoint {
             bytes.shrink_to_fit();
         }
         self.dump_count += 1;
-        self.state = CheckpointState::Dumped(bytes);
+        Ok(bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn capture(&mut self, repl: &MontyRepl) -> Result<(), String> {
+        let bytes = self.capture_bytes(repl)?;
+        self.store_local(bytes);
         Ok(())
+    }
+
+    pub(super) fn restore_from_bytes(bytes: &[u8]) -> Result<MontyRepl, String> {
+        let saved =
+            Dump::load(bytes).map_err(|e| format!("failed to restore Python session: {e}"))?;
+        let Session::Idle(previous) = saved.state else {
+            return Err("expected an idle Python checkpoint".into());
+        };
+        Ok(*previous)
     }
 
     pub(super) fn restore(&self, rejected: MontyRepl) -> Result<MontyRepl, String> {
         match &self.state {
             CheckpointState::None => Err("missing Python checkpoint".into()),
+            CheckpointState::Offloaded => {
+                Err("offloaded Python checkpoint must be loaded from parent".into())
+            }
             CheckpointState::Pristine => {
                 // Release the rejected state before constructing a fresh empty REPL.
                 drop(rejected);
@@ -122,12 +155,7 @@ impl Checkpoint {
                 // Release the rejected state before decoding the previous one. A
                 // second rejection must be able to load the same immutable bytes.
                 drop(rejected);
-                let saved = Dump::load(bytes)
-                    .map_err(|e| format!("failed to restore Python session: {e}"))?;
-                let Session::Idle(previous) = saved.state else {
-                    return Err("expected an idle Python checkpoint".into());
-                };
-                Ok(*previous)
+                Self::restore_from_bytes(bytes)
             }
         }
     }

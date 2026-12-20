@@ -26,7 +26,7 @@ use std::fmt;
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -52,13 +52,147 @@ pub use protocol::{
 pub use worker::run_worker_stdio;
 
 use protocol::{
-    ParentMsg, RangeCellValue, RangeData, StartRequest, WorkerMsg, read_frame, write_frame,
+    CHECKPOINT_IPC_RAW_CHUNK_BYTES, ParentMsg, RangeCellValue, RangeData, StartRequest, WorkerMsg,
+    read_frame, write_frame,
 };
 
 const MAX_CODE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const STARTUP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Per-session parent RAM cap for offloaded Python checkpoints (96 MiB) (F42).
+const MAX_SESSION_CHECKPOINT_BYTES: usize = 96 * 1024 * 1024;
+/// Global host-process RAM cap across all live warm sandbox checkpoints (128 MiB) (F42).
+const MAX_GLOBAL_PARENT_CHECKPOINT_BYTES: usize = 128 * 1024 * 1024;
+
+static GLOBAL_PARENT_CHECKPOINT_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Parent-side checkpoint byte store with explicit per-session and global RAII
+/// memory accounting (F42). Moves CBOR checkpoint blobs out of the child's
+/// 192 MiB Windows Job Object without ever writing workbook data to `%TEMP%`.
+struct ParentCheckpointVault {
+    bytes: Option<Vec<u8>>,
+    accounted_bytes: usize,
+    max_session_bytes: usize,
+    max_global_bytes: usize,
+}
+
+impl Default for ParentCheckpointVault {
+    fn default() -> Self {
+        Self::with_limits(
+            MAX_SESSION_CHECKPOINT_BYTES,
+            MAX_GLOBAL_PARENT_CHECKPOINT_BYTES,
+        )
+    }
+}
+
+impl ParentCheckpointVault {
+    fn with_limits(max_session_bytes: usize, max_global_bytes: usize) -> Self {
+        Self {
+            bytes: None,
+            accounted_bytes: 0,
+            max_session_bytes,
+            max_global_bytes,
+        }
+    }
+
+    #[cfg(test)]
+    fn accounted_bytes(&self) -> usize {
+        self.accounted_bytes
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        self.bytes.as_deref()
+    }
+
+    fn clear(&mut self) {
+        self.bytes = None;
+        let prev = std::mem::take(&mut self.accounted_bytes);
+        if prev > 0 {
+            GLOBAL_PARENT_CHECKPOINT_BYTES.fetch_sub(prev, Ordering::AcqRel);
+        }
+    }
+
+    fn try_replace(&mut self, next: Vec<u8>) -> bool {
+        let len = next.len();
+        if len > self.max_session_bytes {
+            return false;
+        }
+        // Release the session's previous blob first so replacing a large dump
+        // never needs 2x global headroom.
+        self.clear();
+        if len > 0 {
+            let mut cur = GLOBAL_PARENT_CHECKPOINT_BYTES.load(Ordering::Acquire);
+            loop {
+                let Some(updated) = cur.checked_add(len) else {
+                    return false;
+                };
+                if updated > self.max_global_bytes {
+                    return false;
+                }
+                match GLOBAL_PARENT_CHECKPOINT_BYTES.compare_exchange_weak(
+                    cur,
+                    updated,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => cur = observed,
+                }
+            }
+        }
+        self.accounted_bytes = len;
+        self.bytes = Some(next);
+        true
+    }
+}
+
+impl Drop for ParentCheckpointVault {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[cfg(test)]
+fn global_parent_checkpoint_bytes() -> usize {
+    GLOBAL_PARENT_CHECKPOINT_BYTES.load(Ordering::Acquire)
+}
+
+struct IncomingCheckpoint {
+    buf: Vec<u8>,
+    expected_total: usize,
+    expected_seq: u32,
+    rejected: bool,
+}
+
+fn stream_checkpoint_to_worker<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
+    let total_bytes = bytes.len();
+    if total_bytes == 0 {
+        return write_frame(
+            writer,
+            &ParentMsg::CheckpointLoadChunk {
+                seq: 0,
+                total_bytes: 0,
+                data_hex: String::new(),
+                is_last: true,
+            },
+        );
+    }
+    let chunks = bytes.chunks(CHECKPOINT_IPC_RAW_CHUNK_BYTES);
+    let chunk_count = chunks.len();
+    for (idx, chunk) in chunks.enumerate() {
+        write_frame(
+            writer,
+            &ParentMsg::CheckpointLoadChunk {
+                seq: idx as u32,
+                total_bytes,
+                data_hex: hex::encode(chunk),
+                is_last: idx + 1 == chunk_count,
+            },
+        )?;
+    }
+    Ok(())
+}
 
 const KILL_NONE: u8 = 0;
 const KILL_CANCELLED: u8 = 1;
@@ -323,6 +457,7 @@ pub struct SandboxSession {
     max_process_memory_bytes: usize,
     worker_pid: u32,
     process: SessionProcess,
+    checkpoint_vault: ParentCheckpointVault,
     rollback_pending: bool,
     background_cleanup: bool,
 }
@@ -527,6 +662,7 @@ impl SandboxSession {
                         child_stdout: Some(reader),
                         stderr_handle,
                     },
+                    checkpoint_vault: ParentCheckpointVault::default(),
                     rollback_pending: false,
                     background_cleanup: false,
                 })
@@ -735,6 +871,9 @@ impl SandboxSession {
         );
 
         let exec_req = build_exec_request(config, host, capture_checkpoint);
+        if preflight.is_none() && !capture_checkpoint {
+            self.checkpoint_vault.clear();
+        }
         let request = if let Some(shadowed) = preflight {
             ParentMsg::Preflight { code: exec_req.code, shadowed }
         } else if std::mem::take(&mut self.rollback_pending) {
@@ -748,6 +887,8 @@ impl SandboxSession {
             let child_stdin = self.process.child_stdin.as_mut().expect("checked alive");
             let reader = self.process.child_stdout.as_mut().expect("checked alive");
             let mounts = &mut self.mounts;
+            let checkpoint_vault = &mut self.checkpoint_vault;
+            let mut incoming_checkpoint: Option<IncomingCheckpoint> = None;
 
             (|| {
                 write_frame(child_stdin, &request)?;
@@ -876,6 +1017,80 @@ impl SandboxSession {
                             progress.touch_activity();
                             send_os_reply(child_stdin, id, ext_res)?;
                         }
+                        WorkerMsg::CheckpointStoreChunk {
+                            seq,
+                            total_bytes,
+                            data_hex,
+                            is_last,
+                        } => {
+                            progress.touch_activity();
+                            let state = incoming_checkpoint.get_or_insert_with(|| {
+                                let oversized = total_bytes > checkpoint_vault.max_session_bytes;
+                                IncomingCheckpoint {
+                                    buf: if oversized {
+                                        Vec::new()
+                                    } else {
+                                        Vec::with_capacity(total_bytes)
+                                    },
+                                    expected_total: total_bytes,
+                                    expected_seq: 0,
+                                    rejected: oversized,
+                                }
+                            });
+                            if seq != state.expected_seq || total_bytes != state.expected_total {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "malformed checkpoint chunk sequence from worker",
+                                ));
+                            }
+                            state.expected_seq = state.expected_seq.saturating_add(1);
+                            if !state.rejected {
+                                let decoded = hex::decode(&data_hex).map_err(|e| {
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!("invalid checkpoint hex chunk: {e}"),
+                                    )
+                                })?;
+                                if state.buf.len().saturating_add(decoded.len())
+                                    > state.expected_total
+                                {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "checkpoint chunk stream exceeded declared total_bytes",
+                                    ));
+                                }
+                                state.buf.extend_from_slice(&decoded);
+                            }
+                            if is_last {
+                                let finished = incoming_checkpoint.take().expect("just inserted");
+                                let accepted = if finished.rejected {
+                                    false
+                                } else if finished.buf.len() != finished.expected_total {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "truncated checkpoint upload from worker",
+                                    ));
+                                } else {
+                                    checkpoint_vault.try_replace(finished.buf)
+                                };
+                                progress.touch_activity();
+                                write_frame(
+                                    child_stdin,
+                                    &ParentMsg::CheckpointStoreAck { accepted },
+                                )?;
+                            }
+                        }
+                        WorkerMsg::CheckpointLoadRequest => {
+                            progress.touch_activity();
+                            let Some(saved) = checkpoint_vault.bytes() else {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "worker requested offloaded checkpoint when parent vault is empty",
+                                ));
+                            };
+                            stream_checkpoint_to_worker(child_stdin, saved)?;
+                            progress.touch_activity();
+                        }
                         WorkerMsg::Finished {
                             ok,
                             mut value_json,
@@ -950,17 +1165,20 @@ impl SandboxSession {
         match ipc_outcome {
             Ok(Ok(res)) => {
                 if oom_violated || reason == KILL_OOM {
+                    self.checkpoint_vault.clear();
                     let (_, peak_mem, _) = self.process.teardown(true);
                     let mut stats = res.stats;
                     stats.peak_process_memory_bytes = peak_mem.or(stats.peak_process_memory_bytes);
                     return Err(make_oom_error(effective_proc_mem_limit, res.stdout, stats));
                 }
                 if reason == KILL_CANCELLED {
+                    self.checkpoint_vault.clear();
                     let _ = self.process.teardown(true);
                     return Err(SandboxError::Cancelled);
                 }
                 if reason != KILL_NONE {
                     // Watchdog fired right as `Finished` landed; worker was already terminated.
+                    self.checkpoint_vault.clear();
                     let _ = self.process.teardown(true);
                 }
                 Ok(res)
@@ -973,6 +1191,7 @@ impl SandboxSession {
                 if keep_alive {
                     self.reject_last_exec();
                 } else {
+                    self.checkpoint_vault.clear();
                     let (_, peak_mem, _) = self.process.teardown(true);
                     if oom_violated || reason == KILL_OOM {
                         let stats = SandboxStats {
@@ -991,6 +1210,7 @@ impl SandboxSession {
                 Err(err)
             }
             Err(io_err) => {
+                self.checkpoint_vault.clear();
                 let (exit_status, peak_mem, captured_stderr) = self.process.teardown(true);
                 if reason == KILL_CANCELLED || cancel.is_cancelled() {
                     return Err(SandboxError::Cancelled);
@@ -1348,9 +1568,11 @@ fn run_in_process_timed(
                         stats: SandboxStats::default(),
                     });
                 }
-                WorkerMsg::Ready { .. } => {
+                WorkerMsg::Ready { .. }
+                | WorkerMsg::CheckpointStoreChunk { .. }
+                | WorkerMsg::CheckpointLoadRequest => {
                     return Err(SandboxError::WorkerFailed {
-                        message: "duplicate Ready frame".into(),
+                        message: "unexpected session-only worker frame in single-shot run".into(),
                         stdout: String::new(),
                         stats: SandboxStats::default(),
                     });
@@ -3297,5 +3519,117 @@ total
             other => panic!("expected Str, got {other:?}"),
         }
         assert!(d.sparse_formulas[0].2.contains("<redacted>"));
+    }
+
+    /// F42: warm-session checkpoints offload out of the worker's 192 MiB Job
+    /// Object into the parent's RAII-accounted vault (zero plaintext on disk),
+    /// preserve ScriptError/reject_last_exec global rollback, and fall back
+    /// safely when parent memory limits are hit.
+    #[test]
+    fn f42_checkpoint_offloads_to_parent_with_accounting_and_preserves_rollback() {
+        let _env = TestEnv::new("sbx_f42_checkpoint_offload");
+
+        // 1. Direct ParentCheckpointVault RAII accounting & per-session/global cap checks.
+        let baseline = global_parent_checkpoint_bytes();
+        {
+            let mut v1 = ParentCheckpointVault::with_limits(1_000, baseline + 1_500);
+            let mut v2 = ParentCheckpointVault::with_limits(1_000, baseline + 1_500);
+            assert!(!v1.try_replace(vec![1u8; 1_001]), "per-session cap must reject");
+            assert_eq!(v1.accounted_bytes(), 0);
+            assert!(v1.try_replace(vec![2u8; 900]));
+            assert_eq!(v1.accounted_bytes(), 900);
+            assert!(global_parent_checkpoint_bytes() >= baseline + 900);
+            // Replacing v1 releases old 900 before reserving new 900 (no 2x spike).
+            assert!(v1.try_replace(vec![3u8; 900]));
+            assert_eq!(v1.accounted_bytes(), 900);
+            // v2 requesting 700 would exceed baseline + 1500.
+            assert!(!v2.try_replace(vec![4u8; 700]), "global cap must reject");
+            assert_eq!(v2.accounted_bytes(), 0);
+            assert!(v2.try_replace(vec![5u8; 500]));
+            assert_eq!(v2.accounted_bytes(), 500);
+        }
+        assert_eq!(
+            global_parent_checkpoint_bytes(),
+            baseline,
+            "dropping vaults must release 100% of accounted checkpoint bytes"
+        );
+
+        // 2. End-to-end warm SandboxSession: 2nd+ exec offloads checkpoint bytes to parent.
+        let mut host = EchoHost { calls: 0 };
+        let cancel = SandboxCancel::new();
+        let before_sess = global_parent_checkpoint_bytes();
+        let mut sess = SandboxSession::spawn(vec![], 192 * 1024 * 1024).unwrap();
+
+        // First exec is Pristine: 0 dumps, 0 parent bytes.
+        let r1 = sess
+            .exec(
+                &SandboxConfig::new("payload = ['cell_' + str(i) for i in range(400)]\nlen(payload)"),
+                &mut host,
+                &cancel,
+            )
+            .expect("first warm exec");
+        assert_eq!(r1.value, json!(400));
+        assert_eq!(sess.checkpoint_vault.accounted_bytes(), 0);
+
+        // Second exec mutates and raises ScriptError -> checkpoint offloaded to parent.
+        let err2 = sess
+            .exec(
+                &SandboxConfig::new("payload.append('bad')\nraise RuntimeError('boom')"),
+                &mut host,
+                &cancel,
+            )
+            .expect_err("second exec raises ScriptError");
+        assert!(matches!(err2, SandboxError::ScriptError { .. }));
+        let offloaded_len = sess.checkpoint_vault.accounted_bytes();
+        assert!(
+            offloaded_len > 1_000,
+            "warm checkpoint must offload into parent vault, got {offloaded_len} bytes"
+        );
+        assert!(global_parent_checkpoint_bytes() >= before_sess + offloaded_len);
+
+        // RollbackAndExec reloads from parent vault and restores exact length 400.
+        let r3 = sess
+            .exec(
+                &SandboxConfig::new("payload.append('good')\nlen(payload)"),
+                &mut host,
+                &cancel,
+            )
+            .expect("rollback exec from parent vault");
+        assert_eq!(r3.value, json!(401));
+
+        // Second consecutive rollback (reject_last_exec) reuses the same parent vault bytes.
+        sess.reject_last_exec();
+        let r4 = sess
+            .exec(&SandboxConfig::new("len(payload)"), &mut host, &cancel)
+            .expect("second rollback from same parent vault");
+        assert_eq!(r4.value, json!(400));
+
+        // Budget refusal gracefully falls back to in-worker storage without breaking rollback.
+        sess.checkpoint_vault.clear();
+        sess.checkpoint_vault.max_session_bytes = 16;
+        let err5 = sess
+            .exec(
+                &SandboxConfig::new("payload.append('fallback_bad')\n1 / 0"),
+                &mut host,
+                &cancel,
+            )
+            .expect_err("fallback exec raises ZeroDivisionError");
+        assert!(matches!(err5, SandboxError::ScriptError { .. }));
+        assert_eq!(
+            sess.checkpoint_vault.accounted_bytes(),
+            0,
+            "oversized checkpoint must be refused by parent vault"
+        );
+        let r6 = sess
+            .exec(&SandboxConfig::new("len(payload)"), &mut host, &cancel)
+            .expect("in-worker fallback rollback still succeeds");
+        assert_eq!(r6.value, json!(400));
+
+        drop(sess);
+        assert_eq!(
+            global_parent_checkpoint_bytes(),
+            before_sess,
+            "dropping session must release all accounted parent checkpoint bytes"
+        );
     }
 }

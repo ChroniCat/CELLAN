@@ -24,8 +24,8 @@ use monty_types::{
 use serde_json::Value as JsonValue;
 
 use super::protocol::{
-    DEFAULT_HOST_FUNCTIONS, ExecRequest, ParentMsg, SandboxStats, WorkerMsg, read_frame,
-    write_frame,
+    CHECKPOINT_IPC_RAW_CHUNK_BYTES, DEFAULT_HOST_FUNCTIONS, ExecRequest, ParentMsg, SandboxStats,
+    WorkerMsg, read_frame, write_frame,
 };
 use super::runtime::{
     Checkpoint, new_repl,
@@ -149,13 +149,26 @@ pub fn run_worker_over_streams<R: BufRead, W: Write>(
                             checkpoint.mark_pristine();
                             0
                         } else {
-                            checkpoint.capture(&repl)?;
+                            let bytes = checkpoint.capture_bytes(&repl)?;
+                            if offload_checkpoint_to_parent(&bytes, &mut reader, &mut writer)? {
+                                checkpoint.mark_offloaded();
+                                drop(bytes);
+                            } else {
+                                checkpoint.store_local(bytes);
+                            }
                             1
                         };
                         (req, dumps)
                     }
                     Some(ParentMsg::RollbackAndExec(req)) => {
-                        repl = checkpoint.restore(repl)?;
+                        repl = if checkpoint.is_offloaded() {
+                            // Release rejected REPL heap BEFORE allocating the restore buffer.
+                            drop(repl);
+                            let bytes = request_checkpoint_from_parent(&mut reader, &mut writer)?;
+                            Checkpoint::restore_from_bytes(&bytes)?
+                        } else {
+                            checkpoint.restore(repl)?
+                        };
                         if !req.capture_checkpoint {
                             checkpoint.clear();
                         }
@@ -237,6 +250,113 @@ fn parent_msg_kind(msg: &ParentMsg) -> &'static str {
         ParentMsg::Start(_) => "Start",
         ParentMsg::HostReply { .. } => "HostReply",
         ParentMsg::OsReply { .. } => "OsReply",
+        ParentMsg::CheckpointStoreAck { .. } => "CheckpointStoreAck",
+        ParentMsg::CheckpointLoadChunk { .. } => "CheckpointLoadChunk",
+    }
+}
+
+fn offload_checkpoint_to_parent<R: BufRead, W: Write>(
+    bytes: &[u8],
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<bool, String> {
+    let total_bytes = bytes.len();
+    if total_bytes == 0 {
+        write_frame(
+            writer,
+            &WorkerMsg::CheckpointStoreChunk {
+                seq: 0,
+                total_bytes: 0,
+                data_hex: String::new(),
+                is_last: true,
+            },
+        )
+        .map_err(|e| format!("failed to send empty checkpoint frame: {e}"))?;
+    } else {
+        let chunks = bytes.chunks(CHECKPOINT_IPC_RAW_CHUNK_BYTES);
+        let chunk_count = chunks.len();
+        for (idx, chunk) in chunks.enumerate() {
+            write_frame(
+                writer,
+                &WorkerMsg::CheckpointStoreChunk {
+                    seq: idx as u32,
+                    total_bytes,
+                    data_hex: hex::encode(chunk),
+                    is_last: idx + 1 == chunk_count,
+                },
+            )
+            .map_err(|e| format!("failed to send checkpoint chunk {idx}: {e}"))?;
+        }
+    }
+    match read_frame::<_, ParentMsg>(reader, false)
+        .map_err(|e| format!("failed to read CheckpointStoreAck: {e}"))?
+    {
+        Some(ParentMsg::CheckpointStoreAck { accepted }) => Ok(accepted),
+        Some(other) => Err(format!(
+            "expected CheckpointStoreAck from parent, got {}",
+            parent_msg_kind(&other)
+        )),
+        None => Err("parent closed IPC while acknowledging checkpoint offload".to_owned()),
+    }
+}
+
+fn request_checkpoint_from_parent<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<Vec<u8>, String> {
+    write_frame(writer, &WorkerMsg::CheckpointLoadRequest)
+        .map_err(|e| format!("failed to send CheckpointLoadRequest: {e}"))?;
+    let mut out = Vec::new();
+    let mut expected_total: Option<usize> = None;
+    let mut expected_seq = 0u32;
+    loop {
+        match read_frame::<_, ParentMsg>(reader, false)
+            .map_err(|e| format!("failed to read CheckpointLoadChunk: {e}"))?
+        {
+            Some(ParentMsg::CheckpointLoadChunk {
+                seq,
+                total_bytes,
+                data_hex,
+                is_last,
+            }) => {
+                if seq != expected_seq {
+                    return Err(format!(
+                        "out-of-order checkpoint chunk: expected {expected_seq}, got {seq}"
+                    ));
+                }
+                if let Some(prev_total) = expected_total {
+                    if prev_total != total_bytes {
+                        return Err("checkpoint total_bytes changed mid-transfer".to_owned());
+                    }
+                } else {
+                    expected_total = Some(total_bytes);
+                    out.reserve(total_bytes);
+                }
+                let decoded = hex::decode(&data_hex)
+                    .map_err(|e| format!("invalid checkpoint chunk hex: {e}"))?;
+                if out.len().saturating_add(decoded.len()) > total_bytes {
+                    return Err("checkpoint chunk stream exceeded declared total_bytes".to_owned());
+                }
+                out.extend_from_slice(&decoded);
+                expected_seq = expected_seq.saturating_add(1);
+                if is_last {
+                    if out.len() != total_bytes {
+                        return Err(format!(
+                            "truncated checkpoint restore: got {} bytes, expected {total_bytes}",
+                            out.len()
+                        ));
+                    }
+                    return Ok(out);
+                }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "expected CheckpointLoadChunk from parent, got {}",
+                    parent_msg_kind(&other)
+                ));
+            }
+            None => return Err("parent closed IPC during checkpoint restore".to_owned()),
+        }
     }
 }
 
