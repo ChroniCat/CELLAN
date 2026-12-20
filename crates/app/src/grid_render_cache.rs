@@ -1043,6 +1043,37 @@ impl BatchRecorder {
         self.batches.push((clip, vec![shape]));
     }
 
+    #[inline]
+    pub fn push_drained(&mut self, clip: Rect, shapes: &mut Vec<Shape>) {
+        if clip.width() <= 0.0 || clip.height() <= 0.0 || shapes.is_empty() {
+            shapes.clear();
+            return;
+        }
+        if let Some((last_clip, list)) = self.batches.last_mut() {
+            if *last_clip == clip {
+                list.extend(shapes.drain(..));
+                return;
+            }
+        }
+        let mut moved = Vec::with_capacity(shapes.len());
+        moved.extend(shapes.drain(..));
+        self.batches.push((clip, moved));
+    }
+
+    #[inline]
+    pub fn push_vec(&mut self, clip: Rect, mut shapes: Vec<Shape>) {
+        if clip.width() <= 0.0 || clip.height() <= 0.0 || shapes.is_empty() {
+            return;
+        }
+        if let Some((last_clip, list)) = self.batches.last_mut() {
+            if *last_clip == clip {
+                list.append(&mut shapes);
+                return;
+            }
+        }
+        self.batches.push((clip, shapes));
+    }
+
     /// 录制象限内单元格文本/装饰图元：凡裁剪矩形等于 `quad_clip` 的图元全部归入同一 `primary` 合批桶，
     /// 彻底消除穿插溢出格导致的 DX12 Scissor DrawCall 乒乓切换。
     #[inline]
@@ -1053,6 +1084,11 @@ impl BatchRecorder {
         if clip == quad_clip {
             match &mut self.primary {
                 Some((p_clip, list)) if *p_clip == quad_clip => {
+                    list.push(shape);
+                    return;
+                }
+                Some((p_clip, list)) if list.is_empty() => {
+                    *p_clip = quad_clip;
                     list.push(shape);
                     return;
                 }
@@ -1080,22 +1116,24 @@ impl BatchRecorder {
         self.overlays.push((clip, vec![shape]));
     }
 
+    /// 将当前象限录制的图元合批写入 `out`，同时保留 `self` 的底层 `Vec` 容量供后续象限与滚动帧复用。
+    pub fn flush_preserving_capacity(&mut self, out: &mut BatchRecorder) {
+        if let Some((clip, shapes)) = &mut self.primary {
+            if !shapes.is_empty() {
+                out.push_drained(*clip, shapes);
+            }
+            *clip = Rect::NOTHING;
+        }
+        for (clip, shapes) in self.batches.drain(..) {
+            out.push_vec(clip, shapes);
+        }
+        for (clip, shapes) in self.overlays.drain(..) {
+            out.push_vec(clip, shapes);
+        }
+    }
+
     pub fn flush_into(&mut self, out: &mut BatchRecorder) {
-        if let Some((clip, shapes)) = self.primary.take() {
-            for s in shapes {
-                out.push(clip, s);
-            }
-        }
-        for (clip, shapes) in std::mem::take(&mut self.batches) {
-            for s in shapes {
-                out.push(clip, s);
-            }
-        }
-        for (clip, shapes) in std::mem::take(&mut self.overlays) {
-            for s in shapes {
-                out.push(clip, s);
-            }
-        }
+        self.flush_preserving_capacity(out);
     }
 
     pub fn replay_into(&self, painter: &egui::Painter) {
@@ -1126,6 +1164,11 @@ pub(crate) struct QuadrantBorderBuilder {
     horiz: HashMap<i32, Vec<(i32, i32, Border)>>,
     // key: x_q -> Vec<(y1_q, y2_q, Border)>
     vert: HashMap<i32, Vec<(i32, i32, Border)>>,
+    /// Recycled empty axis segment `Vec` buffers reused across quadrants/scroll frames.
+    vec_pool: Vec<Vec<(i32, i32, Border)>>,
+    keys_scratch: Vec<i32>,
+    deduped_scratch: Vec<(i32, i32, Border)>,
+    pts_scratch: Vec<i32>,
 }
 
 impl QuadrantBorderBuilder {
@@ -1146,28 +1189,44 @@ impl QuadrantBorderBuilder {
             Self::q(rect.bottom()),
         );
         if bd[0].style != 0 && b > t {
-            self.vert.entry(l).or_default().push((t, b, bd[0]));
+            self.vert
+                .entry(l)
+                .or_insert_with(|| self.vec_pool.pop().unwrap_or_default())
+                .push((t, b, bd[0]));
         }
         if bd[1].style != 0 && b > t {
-            self.vert.entry(r).or_default().push((t, b, bd[1]));
+            self.vert
+                .entry(r)
+                .or_insert_with(|| self.vec_pool.pop().unwrap_or_default())
+                .push((t, b, bd[1]));
         }
         if bd[2].style != 0 && r > l {
-            self.horiz.entry(t).or_default().push((l, r, bd[2]));
+            self.horiz
+                .entry(t)
+                .or_insert_with(|| self.vec_pool.pop().unwrap_or_default())
+                .push((l, r, bd[2]));
         }
         if bd[3].style != 0 && r > l {
-            self.horiz.entry(b).or_default().push((l, r, bd[3]));
+            self.horiz
+                .entry(b)
+                .or_insert_with(|| self.vec_pool.pop().unwrap_or_default())
+                .push((l, r, bd[3]));
         }
     }
 
     fn emit_axis_runs(
         lines: &mut HashMap<i32, Vec<(i32, i32, Border)>>,
+        keys: &mut Vec<i32>,
+        deduped: &mut Vec<(i32, i32, Border)>,
+        pts: &mut Vec<i32>,
         horizontal: bool,
         pal: crate::theme::ThemePalette,
         mesh: &mut Mesh,
     ) {
-        let mut keys: Vec<i32> = lines.keys().copied().collect();
+        keys.clear();
+        keys.extend(lines.keys().copied());
         keys.sort_unstable();
-        for fixed in keys {
+        for &fixed in keys.iter() {
             let Some(segs) = lines.get_mut(&fixed) else { continue };
             if segs.is_empty() {
                 continue;
@@ -1175,7 +1234,7 @@ impl QuadrantBorderBuilder {
             // 按起点排序：对完全重合的共享边按 border_rank 去重；若存在部分重叠（如合并单元格跨多格相邻），
             // 切分为原子子区间并按 border_rank 裁决胜出样式，再对首尾相接且同样式的边延长合并。
             segs.sort_unstable_by_key(|s| (s.0, s.1));
-            let mut deduped: Vec<(i32, i32, Border)> = Vec::with_capacity(segs.len());
+            deduped.clear();
             let mut has_partial_overlap = false;
             for &(s0, s1, bd) in segs.iter() {
                 if let Some(last) = deduped.last_mut() {
@@ -1205,8 +1264,8 @@ impl QuadrantBorderBuilder {
                 }
                 Self::append_seg(mesh, fixed, cur.0, cur.1, &cur.2, horizontal, pal);
             } else {
-                let mut pts: Vec<i32> = Vec::with_capacity(deduped.len() * 2);
-                for &(s0, s1, _) in &deduped {
+                pts.clear();
+                for &(s0, s1, _) in deduped.iter() {
                     pts.push(s0);
                     pts.push(s1);
                 }
@@ -1219,7 +1278,7 @@ impl QuadrantBorderBuilder {
                         continue;
                     }
                     let mut best: Option<Border> = None;
-                    for &(s0, s1, bd) in &deduped {
+                    for &(s0, s1, bd) in deduped.iter() {
                         if s0 > p0 {
                             break;
                         }
@@ -1284,14 +1343,68 @@ impl QuadrantBorderBuilder {
     }
 
     pub fn finish_with_palette(mut self, pal: crate::theme::ThemePalette) -> Option<Arc<Mesh>> {
+        self.finish_and_clear_with_palette(pal)
+    }
+
+    /// 构建边框网格并清空当前状态，同时把各轴段的 `Vec` 与哈希表容量留作下个象限/滚动帧复用。
+    pub fn finish_and_clear_with_palette(
+        &mut self,
+        pal: crate::theme::ThemePalette,
+    ) -> Option<Arc<Mesh>> {
         if self.horiz.is_empty() && self.vert.is_empty() {
             return None;
         }
         let mut mesh = Mesh::default();
-        Self::emit_axis_runs(&mut self.horiz, true, pal, &mut mesh);
-        Self::emit_axis_runs(&mut self.vert, false, pal, &mut mesh);
+        Self::emit_axis_runs(
+            &mut self.horiz,
+            &mut self.keys_scratch,
+            &mut self.deduped_scratch,
+            &mut self.pts_scratch,
+            true,
+            pal,
+            &mut mesh,
+        );
+        Self::emit_axis_runs(
+            &mut self.vert,
+            &mut self.keys_scratch,
+            &mut self.deduped_scratch,
+            &mut self.pts_scratch,
+            false,
+            pal,
+            &mut mesh,
+        );
+        const MAX_POOL_VECS: usize = 512;
+        const MAX_POOL_VEC_CAP: usize = 256;
+        for (_, mut v) in self.horiz.drain() {
+            v.clear();
+            if self.vec_pool.len() < MAX_POOL_VECS && v.capacity() <= MAX_POOL_VEC_CAP {
+                self.vec_pool.push(v);
+            }
+        }
+        for (_, mut v) in self.vert.drain() {
+            v.clear();
+            if self.vec_pool.len() < MAX_POOL_VECS && v.capacity() <= MAX_POOL_VEC_CAP {
+                self.vec_pool.push(v);
+            }
+        }
+        if self.horiz.capacity() > 4_096 {
+            self.horiz.shrink_to(256);
+        }
+        if self.vert.capacity() > 4_096 {
+            self.vert.shrink_to(256);
+        }
         (!mesh.is_empty()).then(|| Arc::new(mesh))
     }
+}
+
+/// 跨象限与滚动帧复用的网格渲染临时构建器容量（F41）：
+/// 只复用 scratch 缓冲，绝不修改 `BatchRecorder::replay_into` 的只读契约以保护 Tier-2 缓存命中。
+#[derive(Default)]
+pub(crate) struct RenderScratch {
+    pub text_rec: BatchRecorder,
+    pub border_builder: QuadrantBorderBuilder,
+    pub last_fills_verts: usize,
+    pub last_fills_indices: usize,
 }
 
 #[derive(Default)]
@@ -1321,6 +1434,7 @@ pub(crate) struct RetainedGridCache {
     pub(crate) row_dirty_rev: HashMap<u32, u64>,
     spark_anchors: Option<HashMap<(u32, u32), usize>>,
     pub viewport: RetainedViewport,
+    pub(crate) scratch: RenderScratch,
     /// 拆分窗格 4 个象限各自的 Tier-2 整视口缓存槽位，避免同帧 4 象限互相覆盖导致 0% 命中率。
     split_viewports: [Option<RetainedViewport>; 4],
     /// 拆分窗格单帧绘制期间暂缓 `prune_distant_rows`，待全部可见象限绘制完成后按行带并集统一淘汰。
@@ -7823,5 +7937,140 @@ mod tests {
         assert!(app.caches.cf_inputs.has_charts_cache(), "DV edit must NOT clear charts cache");
         assert!(!app.caches.cf_inputs.cell_galleys.is_empty(), "DV edit must NOT clear cell_galleys");
         assert!(app.caches.view_axes_cache.borrow().is_some(), "DV edit must NOT clear view_axes_cache");
+    }
+
+    #[test]
+    fn f41_scratch_builders_reuse_capacity_and_tier2_replay_stays_non_empty() {
+        let _env = crate::test_env::TestEnv::new("f41-scratch-builders-and-tier2-replay");
+        // 1) Unit test: BatchRecorder preserves primary capacity on flush AND replay_into never clears batches.
+        let clip = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 200.0));
+        let mut scratch_rec = BatchRecorder::default();
+        let mut out_rec = BatchRecorder::default();
+        for i in 0..64 {
+            scratch_rec.push_quadrant(
+                clip,
+                clip,
+                Shape::rect_filled(
+                    Rect::from_min_size(Pos2::new(i as f32, 0.0), Vec2::splat(4.0)),
+                    0.0,
+                    Color32::RED,
+                ),
+            );
+        }
+        let cap_before = scratch_rec.primary.as_ref().unwrap().1.capacity();
+        scratch_rec.flush_preserving_capacity(&mut out_rec);
+        assert_eq!(out_rec.batches.len(), 1);
+        assert_eq!(out_rec.batches[0].1.len(), 64);
+        assert!(
+            scratch_rec.primary.as_ref().unwrap().1.capacity() >= cap_before,
+            "flush_preserving_capacity must retain primary Vec capacity"
+        );
+        // Push into a new clip on next quadrant -> reuses the exact same backing buffer without reallocating!
+        let clip2 = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(200.0, 200.0));
+        let ptr_before = scratch_rec.primary.as_ref().unwrap().1.as_ptr();
+        scratch_rec.push_quadrant(clip2, clip2, Shape::Noop);
+        assert_eq!(scratch_rec.primary.as_ref().unwrap().1.as_ptr(), ptr_before);
+        assert_eq!(scratch_rec.primary.as_ref().unwrap().0, clip2);
+
+        // 2) Unit test: QuadrantBorderBuilder recycles vec_pool and keeps map capacity across flushes.
+        let mut bb = QuadrantBorderBuilder::default();
+        let thin = [Border { style: 1, color: [0, 0, 0] }; 4];
+        let pal = crate::theme::palette();
+        for r in 0..20 {
+            bb.add_cell_borders(
+                Rect::from_min_size(Pos2::new(0.0, r as f32 * 20.0), Vec2::new(60.0, 20.0)),
+                &thin,
+            );
+        }
+        let m1 = bb.finish_and_clear_with_palette(pal).expect("border mesh 1");
+        assert!(!bb.vec_pool.is_empty(), "border builder must recycle segment vecs into pool");
+        assert!(bb.horiz.is_empty() && bb.vert.is_empty(), "maps must be cleared after finish");
+        let h_cap = bb.horiz.capacity();
+        for r in 0..20 {
+            bb.add_cell_borders(
+                Rect::from_min_size(Pos2::new(0.0, r as f32 * 20.0), Vec2::new(60.0, 20.0)),
+                &thin,
+            );
+        }
+        let m2 = bb.finish_and_clear_with_palette(pal).expect("border mesh 2");
+        assert_eq!(m1.vertices.len(), m2.vertices.len(), "reused border builder must emit identical mesh");
+        assert_eq!(bb.horiz.capacity(), h_cap, "horiz map capacity reused across quadrants");
+
+        // 3) Integration test: Tier-2 replay stays non-empty (no blank grid!) across body + frozen panes,
+        //    and scrolling reuses `grid.scratch` capacities.
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let bd_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            border: thin,
+            fill: Some([240, 245, 255]),
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.freeze = Some((1, 1));
+            for r in 0..30u32 {
+                for c in 0..6u32 {
+                    sh.set(r, c, Cell { value: Value::Text(format!("R{r}C{c}").into()), formula: None });
+                    sh.set_style(r, c, bd_sid);
+                }
+            }
+        }
+        let run_frame = |app: &mut SheetApp| -> usize {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 500.0))),
+                ..Default::default()
+            };
+            let full = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+            full.shapes.len()
+        };
+
+        let shapes_cold = run_frame(&mut app);
+        assert!(shapes_cold > 0);
+        assert!(!app.caches.cf_inputs.grid.viewport.body_batches.is_empty(), "body_batches must survive replay_into");
+        assert!(!app.caches.cf_inputs.grid.viewport.frozen_batches.is_empty(), "frozen_batches must survive replay_into");
+        assert!(app.caches.cf_inputs.grid.viewport.key.is_some());
+        let body_shapes_cached: usize = app
+            .caches
+            .cf_inputs
+            .grid
+            .viewport
+            .body_batches
+            .iter()
+            .map(|(_, v)| v.len())
+            .sum();
+        assert!(body_shapes_cached > 0);
+
+        // Steady frame -> Tier-2 viewport hit: MUST NOT be blank!
+        let shapes_hit = run_frame(&mut app);
+        assert!(
+            shapes_hit >= shapes_cold / 2 && shapes_hit > 0,
+            "Tier-2 hit frame must replay full shapes (cold={shapes_cold}, hit={shapes_hit})"
+        );
+        assert!(
+            !app.caches.cf_inputs.grid.viewport.body_batches.is_empty(),
+            "body_batches must stay intact across Tier-2 hits"
+        );
+
+        // Scroll frame -> rebuilds using warm scratch builders without dropping capacities.
+        app.doc.view.scroll.y += 40.0;
+        let shapes_scroll = run_frame(&mut app);
+        assert!(shapes_scroll > 0);
+        assert!(
+            app.caches
+                .cf_inputs
+                .grid
+                .scratch
+                .text_rec
+                .primary
+                .as_ref()
+                .is_some_and(|(_, v)| v.capacity() > 0),
+            "grid.scratch.text_rec must retain warm primary capacity after scroll"
+        );
+        assert!(
+            !app.caches.cf_inputs.grid.scratch.border_builder.vec_pool.is_empty(),
+            "grid.scratch.border_builder must retain warm vec_pool after scroll"
+        );
     }
 }

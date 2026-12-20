@@ -1897,9 +1897,20 @@ impl SheetApp {
                 .cf_inputs
                 .grid
                 .prune_distant_rows_or_defer(view_r1, view_r2, fy);
-            let mut extra_sparks = Vec::new();
-            let mut extra_icons = Vec::new();
-            let mut body_rec = grid_render_cache::BatchRecorder::default();
+            let mut extra_sparks = std::mem::take(&mut self.caches.cf_inputs.grid.viewport.extra_sparks);
+            extra_sparks.clear();
+            let mut extra_icons = std::mem::take(&mut self.caches.cf_inputs.grid.viewport.extra_icons);
+            extra_icons.clear();
+            let mut body_rec = grid_render_cache::BatchRecorder {
+                primary: None,
+                batches: {
+                    let mut b = std::mem::take(&mut self.caches.cf_inputs.grid.viewport.body_batches);
+                    b.clear();
+                    b
+                },
+                overlays: Vec::new(),
+            };
+            let mut scratch = std::mem::take(&mut self.caches.cf_inputs.grid.scratch);
             {
                 let rc = CellRenderCtx {
                     wb: &self.wb,
@@ -1924,8 +1935,10 @@ impl SheetApp {
                     preview_table_rect,
                 };
                 let mut fills_mesh = egui::Mesh::default();
-                let mut text_rec = grid_render_cache::BatchRecorder::default();
-                let mut border_builder = grid_render_cache::QuadrantBorderBuilder::default();
+                fills_mesh.vertices.reserve(scratch.last_fills_verts.min(16_384));
+                fills_mesh.indices.reserve(scratch.last_fills_indices.min(24_576));
+                let text_rec = &mut scratch.text_rec;
+                let border_builder = &mut scratch.border_builder;
 
                 for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
                     if (mr1 < first_row || mc1 < first_col || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0)
@@ -1947,8 +1960,8 @@ impl SheetApp {
                                 mr1,
                                 mc1,
                                 &mut fills_mesh,
-                                &mut text_rec,
-                                &mut border_builder,
+                                text_rec,
+                                border_builder,
                                 &mut extra_sparks,
                                 &mut extra_icons,
                             );
@@ -1964,7 +1977,7 @@ impl SheetApp {
                                 } else {
                                     rect
                                 };
-                                Self::record_filter_funnel_pal(&mut text_rec, body_clip, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
+                                Self::record_filter_funnel_pal(text_rec, body_clip, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
                             }
                         }
                     }
@@ -1988,7 +2001,7 @@ impl SheetApp {
                         if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(r, c) {
                             split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
                             if (r, c) != (mr1, mc1) {
-                                Self::record_merged_slave_borders(&rc, cell_rect, r, c, (mr1, mc1, mr2, mc2), &mut border_builder);
+                                Self::record_merged_slave_borders(&rc, cell_rect, r, c, (mr1, mc1, mr2, mc2), border_builder);
                                 if (c == mc1 || split_horiz)
                                     && let Some((fr1, fc1, _, fc2)) = filter_range
                                     && r == fr1
@@ -2001,7 +2014,7 @@ impl SheetApp {
                                         Rect::from_min_size(egui::pos2(x, y), Vec2::new(mw, rh))
                                     };
                                     Self::record_filter_funnel_pal(
-                                        &mut text_rec,
+                                        text_rec,
                                         body_clip,
                                         arrow_rect,
                                         filter_headers.is_active(r, c),
@@ -2022,15 +2035,15 @@ impl SheetApp {
                             r,
                             c,
                             &mut fills_mesh,
-                            &mut text_rec,
-                            &mut border_builder,
+                            text_rec,
+                            border_builder,
                             &mut extra_sparks,
                             &mut extra_icons,
                         );
                         if let Some((fr1, fc1, _, fc2)) = filter_range {
                             if r == fr1 && c >= fc1 && c <= fc2 {
                                 Self::record_filter_funnel_pal(
-                                    &mut text_rec,
+                                    text_rec,
                                     body_clip,
                                     if split_horiz { cell_rect } else { rect },
                                     filter_headers.is_active(r, c),
@@ -2040,13 +2053,17 @@ impl SheetApp {
                         }
                     }
                 }
+                let fills_verts = fills_mesh.vertices.len();
+                let fills_indices = fills_mesh.indices.len();
                 if !fills_mesh.is_empty() {
                     body_rec.push(body_clip, egui::Shape::mesh(fills_mesh));
                 }
-                text_rec.flush_into(&mut body_rec);
-                if let Some(bmesh) = border_builder.finish_with_palette(grid_pal) {
+                text_rec.flush_preserving_capacity(&mut body_rec);
+                if let Some(bmesh) = border_builder.finish_and_clear_with_palette(grid_pal) {
                     body_rec.push(body_clip, egui::Shape::Mesh(bmesh));
                 }
+                scratch.last_fills_verts = fills_verts;
+                scratch.last_fills_indices = fills_indices;
                 let tbl_border = grid_pal.canvas_ui_palette().accent;
                 let tbl_hdr_sep = if retained::is_dark_canvas(grid_pal) { grid_pal.card_border } else { grid_pal.grid_bg };
                 for t in &self.wb.sheet(si).tables {
@@ -2075,6 +2092,7 @@ impl SheetApp {
                     }
                 }
             }
+            self.caches.cf_inputs.grid.scratch = scratch;
             body_rec.replay_into(&painter);
             if has_live_preview {
                 self.caches.cf_inputs.grid.viewport.key = None;

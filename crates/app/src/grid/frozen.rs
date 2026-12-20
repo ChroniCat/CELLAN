@@ -253,9 +253,18 @@ impl SheetApp {
                 };
                 let merge_in_left = |mc1: u32, mc2: u32| (!is_split && mc1 < fx) || (is_split && mc2 >= first_split_col && view.x.frozen(mc1) < body_x);
                 let merge_in_top = |mr1: u32, mr2: u32| (!is_split && mr1 < fy) || (is_split && mr2 >= first_split_row && view.y.frozen(mr1) < body_y);
-                let mut frozen_rec = grid_render_cache::BatchRecorder::default();
+                let mut frozen_rec = grid_render_cache::BatchRecorder {
+                    primary: None,
+                    batches: {
+                        let mut b = std::mem::take(&mut self.caches.cf_inputs.grid.viewport.frozen_batches);
+                        b.clear();
+                        b
+                    },
+                    overlays: Vec::new(),
+                };
                 let mut f_sparks = Vec::new();
                 let mut f_icons = Vec::new();
+                let mut scratch = std::mem::take(&mut self.caches.cf_inputs.grid.scratch);
                 {
                     let rc = CellRenderCtx {
                         wb: &self.wb,
@@ -309,8 +318,8 @@ impl SheetApp {
                         }
                         frozen_rec.push(clip_left, egui::Shape::mesh(bg_mesh));
                         let mut fills = egui::Mesh::default();
-                        let mut texts = grid_render_cache::BatchRecorder::default();
-                        let mut bds = grid_render_cache::QuadrantBorderBuilder::default();
+                        let texts = &mut scratch.text_rec;
+                        let bds = &mut scratch.border_builder;
                         for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
                             if merge_in_left(mc1, mc2) && mr2 >= first_row && (mr1 < first_row || (is_split && mc1 < first_split_col) || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0) {
                                 let mx = view.x.frozen(mc1);
@@ -319,7 +328,7 @@ impl SheetApp {
                                 let mh = (rows.pos(mr2 + 1) - rows.pos(mr1)).max(rows.size(mr1));
                                 if mw >= 1.0 && mh >= 1.0 && my + mh > body_y {
                                     let rect = Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh));
-                                    Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, clip_left, clip_left, rect, mr1, mc1, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                    Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, clip_left, clip_left, rect, mr1, mc1, &mut fills, texts, bds, &mut f_sparks, &mut f_icons);
                                     let filter_range = filter_headers.in_merge(mr1, mc1, mr2);
                                     if ((is_split && mc1 < first_split_col) || cols.size(mc1) == 0.0)
                                         && !Self::filter_splits_horiz_merge(mc1, mc2, filter_range)
@@ -332,7 +341,7 @@ impl SheetApp {
                                         } else {
                                             rect
                                         };
-                                        Self::record_filter_funnel_pal(&mut texts, clip_left, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
+                                        Self::record_filter_funnel_pal(texts, clip_left, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
                                     }
                                 }
                             }
@@ -349,7 +358,7 @@ impl SheetApp {
                                     if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(rr, cc) {
                                         split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
                                         if (rr, cc) != (mr1, mc1) {
-                                            Self::record_merged_slave_borders(&rc, cell_rect, rr, cc, (mr1, mc1, mr2, mc2), &mut bds);
+                                            Self::record_merged_slave_borders(&rc, cell_rect, rr, cc, (mr1, mc1, mr2, mc2), bds);
                                             if (cc == mc1 || split_horiz)
                                                 && let Some((fr1, fc1, _, fc2)) = filter_range
                                                 && rr == fr1
@@ -361,25 +370,25 @@ impl SheetApp {
                                                     let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width());
                                                     Rect::from_min_size(egui::pos2(view.x.frozen(cc), y), Vec2::new(mw, h))
                                                 };
-                                                Self::record_filter_funnel_pal(&mut texts, clip_left, arrow_rect, filter_headers.is_active(rr, cc), grid_pal);
+                                                Self::record_filter_funnel_pal(texts, clip_left, arrow_rect, filter_headers.is_active(rr, cc), grid_pal);
                                             }
                                             continue;
                                         }
                                         rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width()));
                                         rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rect.height()));
                                     }
-                                    Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, clip_left, clip_left, rect, rr, cc, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                    Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, clip_left, clip_left, rect, rr, cc, &mut fills, texts, bds, &mut f_sparks, &mut f_icons);
                                     if let Some((fr1, fc1, _, fc2)) = filter_range {
                                         if rr == fr1 && cc >= fc1 && cc <= fc2 {
-                                            Self::record_filter_funnel_pal(&mut texts, clip_left, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc), grid_pal);
+                                            Self::record_filter_funnel_pal(texts, clip_left, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc), grid_pal);
                                         }
                                     }
                                 }
                             }
                         }
                         if !fills.is_empty() { frozen_rec.push(clip_left, egui::Shape::mesh(fills)); }
-                        texts.flush_into(&mut frozen_rec);
-                        if let Some(bm) = bds.finish_with_palette(grid_pal) { frozen_rec.push(clip_left, egui::Shape::Mesh(bm)); }
+                        texts.flush_preserving_capacity(&mut frozen_rec);
+                        if let Some(bm) = bds.finish_and_clear_with_palette(grid_pal) { frozen_rec.push(clip_left, egui::Shape::Mesh(bm)); }
                     }
                     if fy > 0 && clip_top.width() > 0.0 && clip_top.height() > 0.0 {
                         let mut bg_mesh = egui::Mesh::default();
@@ -411,8 +420,8 @@ impl SheetApp {
                         }
                         frozen_rec.push(clip_top, egui::Shape::mesh(bg_mesh));
                         let mut fills = egui::Mesh::default();
-                        let mut texts = grid_render_cache::BatchRecorder::default();
-                        let mut bds = grid_render_cache::QuadrantBorderBuilder::default();
+                        let texts = &mut scratch.text_rec;
+                        let bds = &mut scratch.border_builder;
                         for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
                             if merge_in_top(mr1, mr2) && mc2 >= first_col && (mc1 < first_col || (is_split && mr1 < first_split_row) || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0) {
                                 let mx = view.x.body(mc1);
@@ -421,7 +430,7 @@ impl SheetApp {
                                 let mh = (rows.pos(mr2 + 1) - rows.pos(mr1)).max(rows.size(mr1));
                                 if mw >= 1.0 && mh >= 1.0 && mx + mw > body_x {
                                     let rect = Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh));
-                                    Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, clip_top, clip_top, rect, mr1, mc1, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                    Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, clip_top, clip_top, rect, mr1, mc1, &mut fills, texts, bds, &mut f_sparks, &mut f_icons);
                                     let filter_range = filter_headers.in_merge(mr1, mc1, mr2);
                                     if (mc1 < first_col || cols.size(mc1) == 0.0)
                                         && !Self::filter_splits_horiz_merge(mc1, mc2, filter_range)
@@ -434,7 +443,7 @@ impl SheetApp {
                                         } else {
                                             rect
                                         };
-                                        Self::record_filter_funnel_pal(&mut texts, clip_top, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
+                                        Self::record_filter_funnel_pal(texts, clip_top, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
                                     }
                                 }
                             }
@@ -451,7 +460,7 @@ impl SheetApp {
                                     if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(rr, cc) {
                                         split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
                                         if (rr, cc) != (mr1, mc1) {
-                                            Self::record_merged_slave_borders(&rc, cell_rect, rr, cc, (mr1, mc1, mr2, mc2), &mut bds);
+                                            Self::record_merged_slave_borders(&rc, cell_rect, rr, cc, (mr1, mc1, mr2, mc2), bds);
                                             if (cc == mc1 || split_horiz)
                                                 && let Some((fr1, fc1, _, fc2)) = filter_range
                                                 && rr == fr1
@@ -463,25 +472,25 @@ impl SheetApp {
                                                     let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(w);
                                                     Rect::from_min_size(egui::pos2(x, view.y.frozen(rr)), Vec2::new(mw, rows.size(rr)))
                                                 };
-                                                Self::record_filter_funnel_pal(&mut texts, clip_top, arrow_rect, filter_headers.is_active(rr, cc), grid_pal);
+                                                Self::record_filter_funnel_pal(texts, clip_top, arrow_rect, filter_headers.is_active(rr, cc), grid_pal);
                                             }
                                             continue;
                                         }
                                         rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(w));
                                         rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rect.height()));
                                     }
-                                    Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, clip_top, clip_top, rect, rr, cc, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                    Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, clip_top, clip_top, rect, rr, cc, &mut fills, texts, bds, &mut f_sparks, &mut f_icons);
                                     if let Some((fr1, fc1, _, fc2)) = filter_range {
                                         if rr == fr1 && cc >= fc1 && cc <= fc2 {
-                                            Self::record_filter_funnel_pal(&mut texts, clip_top, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc), grid_pal);
+                                            Self::record_filter_funnel_pal(texts, clip_top, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc), grid_pal);
                                         }
                                     }
                                 }
                             }
                         }
                         if !fills.is_empty() { frozen_rec.push(clip_top, egui::Shape::mesh(fills)); }
-                        texts.flush_into(&mut frozen_rec);
-                        if let Some(bm) = bds.finish_with_palette(grid_pal) { frozen_rec.push(clip_top, egui::Shape::Mesh(bm)); }
+                        texts.flush_preserving_capacity(&mut frozen_rec);
+                        if let Some(bm) = bds.finish_and_clear_with_palette(grid_pal) { frozen_rec.push(clip_top, egui::Shape::Mesh(bm)); }
                     }
                     if fx > 0 && fy > 0 && clip_corner.width() > 0.0 && clip_corner.height() > 0.0 {
                         let mut bg_mesh = egui::Mesh::default();
@@ -498,8 +507,8 @@ impl SheetApp {
                         }
                         frozen_rec.push(clip_corner, egui::Shape::mesh(bg_mesh));
                         let mut fills = egui::Mesh::default();
-                        let mut texts = grid_render_cache::BatchRecorder::default();
-                        let mut bds = grid_render_cache::QuadrantBorderBuilder::default();
+                        let texts = &mut scratch.text_rec;
+                        let bds = &mut scratch.border_builder;
                         for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
                             if merge_in_top(mr1, mr2) && merge_in_left(mc1, mc2) {
                                 let mx = view.x.frozen(mc1);
@@ -511,7 +520,7 @@ impl SheetApp {
                                     frozen_rec.push(clip_corner, egui::Shape::rect_filled(rect, 0.0, grid_pal.grid_bg));
                                     if (is_split && (mr1 < first_split_row || mc1 < first_split_col)) || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0 {
                                         let qclip = if is_split || mc2 >= fx { clip_corner } else { clip_corner_spill };
-                                        Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, qclip, qclip, rect, mr1, mc1, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                        Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, qclip, qclip, rect, mr1, mc1, &mut fills, texts, bds, &mut f_sparks, &mut f_icons);
                                         let filter_range = filter_headers.in_merge(mr1, mc1, mr2);
                                         if ((is_split && mc1 < first_split_col) || cols.size(mc1) == 0.0)
                                             && !Self::filter_splits_horiz_merge(mc1, mc2, filter_range)
@@ -524,7 +533,7 @@ impl SheetApp {
                                             } else {
                                                 rect
                                             };
-                                            Self::record_filter_funnel_pal(&mut texts, clip_corner, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
+                                            Self::record_filter_funnel_pal(texts, clip_corner, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
                                         }
                                     }
                                 }
@@ -540,7 +549,7 @@ impl SheetApp {
                                 if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(rr, cc) {
                                     split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
                                     if (rr, cc) != (mr1, mc1) {
-                                        Self::record_merged_slave_borders(&rc, cell_rect, rr, cc, (mr1, mc1, mr2, mc2), &mut bds);
+                                        Self::record_merged_slave_borders(&rc, cell_rect, rr, cc, (mr1, mc1, mr2, mc2), bds);
                                         if (cc == mc1 || split_horiz)
                                             && let Some((fr1, fc1, _, fc2)) = filter_range
                                             && rr == fr1
@@ -552,7 +561,7 @@ impl SheetApp {
                                                 let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width());
                                                 Rect::from_min_size(egui::pos2(view.x.frozen(cc), view.y.frozen(rr)), Vec2::new(mw, rows.size(rr)))
                                             };
-                                            Self::record_filter_funnel_pal(&mut texts, clip_corner, arrow_rect, filter_headers.is_active(rr, cc), grid_pal);
+                                            Self::record_filter_funnel_pal(texts, clip_corner, arrow_rect, filter_headers.is_active(rr, cc), grid_pal);
                                         }
                                         continue;
                                     }
@@ -561,19 +570,20 @@ impl SheetApp {
                                     rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rect.height()));
                                 }
                                 let qclip = if spans_right_freeze { clip_corner } else { clip_corner_spill };
-                                Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, qclip, qclip, rect, rr, cc, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, qclip, qclip, rect, rr, cc, &mut fills, texts, bds, &mut f_sparks, &mut f_icons);
                                 if let Some((fr1, fc1, _, fc2)) = filter_range {
                                     if rr == fr1 && cc >= fc1 && cc <= fc2 {
-                                        Self::record_filter_funnel_pal(&mut texts, clip_corner, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc), grid_pal);
+                                        Self::record_filter_funnel_pal(texts, clip_corner, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc), grid_pal);
                                     }
                                 }
                             }
                         }
                         if !fills.is_empty() { frozen_rec.push(clip_corner, egui::Shape::mesh(fills)); }
-                        texts.flush_into(&mut frozen_rec);
-                        if let Some(bm) = bds.finish_with_palette(grid_pal) { frozen_rec.push(clip_corner, egui::Shape::Mesh(bm)); }
+                        texts.flush_preserving_capacity(&mut frozen_rec);
+                        if let Some(bm) = bds.finish_and_clear_with_palette(grid_pal) { frozen_rec.push(clip_corner, egui::Shape::Mesh(bm)); }
                     }
                 }
+                self.caches.cf_inputs.grid.scratch = scratch;
                 frozen_rec.replay_into(&painter);
                 self.caches.cf_inputs.grid.viewport.frozen_batches = frozen_rec.batches;
                 self.caches.cf_inputs.grid.viewport.extra_sparks.extend(f_sparks);
