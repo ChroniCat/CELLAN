@@ -311,7 +311,7 @@ impl crate::doc_session::DocCollabState {
             return false;
         }
         let report = drain_doc_collab_outbox(
-            doc_uid, &mut self.outbox, Some(net), self.room_lost, None, None,
+            doc_uid, &mut self.outbox, Some(net), self.room_lost, None, None, None,
         );
         !report.stopped_by_transport && report.remaining_ops == 0 && net.broadcast_sheet_meta(sheet, kind)
     }
@@ -351,6 +351,7 @@ fn drain_doc_collab_outbox(
     room_lost: bool,
     frame: Option<(usize, usize)>,
     deadline: Option<std::time::Instant>,
+    soft_deadline: Option<std::time::Instant>,
 ) -> DrainStepReport {
     if outbox.is_empty() {
         return DrainStepReport::default();
@@ -382,7 +383,9 @@ fn drain_doc_collab_outbox(
     let budget = frame.map(|(share, remaining)| {
         if outbox.first_frame_cost(doc_uid, &session_id) > remaining { 0 } else { share }
     });
-    outbox.drain_matching(doc_uid, &session_id, budget, |payload| {
+    // `deadline` (exit flush) stops like a transport failure; `soft_deadline` (frame
+    // slice, F06) only defers the healthy tail to the next frame.
+    outbox.drain_matching_until(doc_uid, &session_id, budget, soft_deadline, |payload| {
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
             return Err(payload);
         }
@@ -429,7 +432,7 @@ fn flush_and_shutdown_session_net(
         .unwrap_or_else(|| net.write_deny_count());
 
     let drain_report = drain_doc_collab_outbox(
-        doc_uid, outbox, Some(&net), room_lost, None, started.checked_add(timeout),
+        doc_uid, outbox, Some(&net), room_lost, None, started.checked_add(timeout), None,
     );
     let unsent_ops = outbox.clear();
     let remaining = timeout.saturating_sub(started.elapsed());
@@ -536,17 +539,47 @@ impl SheetApp {
     // Immediate delivery belongs only to the committing document. Do not give
     // unrelated parked tabs another full pass on every foreground keystroke.
     pub(crate) fn drain_committed_outbox(&mut self) {
-        self.drain_current_outbox(COLLAB_OUTBOX_FRAME_BUDGET);
+        let started = std::time::Instant::now();
+        let (already_ops, already_time) = self
+            .doc
+            .collab
+            .outbox
+            .peek_frame_window()
+            .unwrap_or((0, Duration::ZERO));
+        let ops_budget = COLLAB_OUTBOX_FRAME_BUDGET.saturating_sub(already_ops);
+        let time_slice = crate::collab_outbox::outbox_frame_time_budget();
+        if ops_budget == 0
+            || (already_ops > 0 && time_slice.is_some_and(|slice| already_time >= slice))
+        {
+            return;
+        }
+        let soft_deadline =
+            time_slice.map(|slice| started + slice.saturating_sub(already_time));
+        let report = self.drain_current_outbox(ops_budget, ops_budget, soft_deadline);
+        if report.dispatched_chunks > 0 {
+            // F06: commits in phase 1 / early phase 2 share this frame's op and time
+            // budget with the phase-2 frame drain instead of doubling it to 16,384 ops.
+            self.doc
+                .collab
+                .outbox
+                .note_immediate_drain(report.dispatched_ops, started.elapsed());
+        }
     }
 
-    fn drain_current_outbox(&mut self, share: usize) -> DrainStepReport {
+    fn drain_current_outbox(
+        &mut self,
+        share: usize,
+        window_remaining: usize,
+        soft_deadline: Option<std::time::Instant>,
+    ) -> DrainStepReport {
         let report = drain_doc_collab_outbox(
             self.doc_uid,
             &mut self.doc.collab.outbox,
             self.net.as_ref(),
             self.doc.collab.room_lost,
-            Some((share, COLLAB_OUTBOX_FRAME_BUDGET)),
+            Some((share, window_remaining)),
             None,
+            soft_deadline,
         );
         promote_drained_delegated_coverage(
             self.doc_uid,
@@ -580,10 +613,28 @@ impl SheetApp {
                 parked.push(idx);
             }
         }
-        let mut remaining = COLLAB_OUTBOX_FRAME_BUDGET;
+        let (already_ops, already_time) = self
+            .doc
+            .collab
+            .outbox
+            .take_frame_window()
+            .unwrap_or((0, Duration::ZERO));
+        let mut remaining = COLLAB_OUTBOX_FRAME_BUDGET.saturating_sub(already_ops);
+        let time_slice = crate::collab_outbox::outbox_frame_time_budget();
+        let time_exhausted = already_ops > 0
+            && time_slice.is_some_and(|slice| already_time >= slice);
+        if remaining == 0 || time_exhausted {
+            return DrainStepReport {
+                remaining_ops: self.doc.collab.outbox.pending_ops(),
+                stopped_by_deadline: time_exhausted,
+                ..DrainStepReport::default()
+            };
+        }
+        let soft_deadline =
+            time_slice.map(|slice| std::time::Instant::now() + slice.saturating_sub(already_time));
         let active_budget = if parked.is_empty() { remaining } else { remaining / 2 };
-        let active_report = self.drain_current_outbox(active_budget);
-        remaining -= active_report.dispatched_ops;
+        let active_report = self.drain_current_outbox(active_budget, remaining, soft_deadline);
+        remaining = remaining.saturating_sub(active_report.dispatched_ops);
         let count = parked.len();
         if count > 1 {
             // The first room can always send a maximum-sized style chunk.
@@ -593,6 +644,11 @@ impl SheetApp {
         }
         for (i, idx) in parked.into_iter().enumerate() {
             if remaining == 0 { break; }
+            // The rotating first parked room always gets its first chunk; the rest
+            // wait once the frame slice is spent.
+            if i > 0 && soft_deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+                break;
+            }
             let TabSlot::Parked(doc) = &mut self.workspace.tabs[idx] else { continue };
             let share = remaining.div_ceil(count - i);
             let sent = drain_doc_collab_outbox(
@@ -602,6 +658,7 @@ impl SheetApp {
                 doc.state.collab.room_lost,
                 Some((share, remaining)),
                 None,
+                soft_deadline,
             );
             promote_drained_delegated_coverage(
                 doc.core.doc_uid,
@@ -624,6 +681,7 @@ impl SheetApp {
             &mut self.doc.collab.outbox,
             self.net.as_ref(),
             self.doc.collab.room_lost,
+            None,
             None,
             None,
         );
@@ -4322,6 +4380,141 @@ mod collab_outbox_session_tests {
 
         g2.leave_session();
         g1.leave_session();
+        host.leave_session();
+    }
+
+    #[test]
+    fn f06_phase1_or_phase2_commit_shares_single_frame_budget_no_double_drain() {
+        let _env = TestEnv::new("f06-no-double-drain");
+        let ctx = egui::Context::default();
+        let mut host = SheetApp::new_with_context(&ctx, None);
+        host.workspace.show_start = false;
+        host.workspace.has_open_workbook = true;
+        let (host_net, _port) = net::host_for_test(1, "Host", "f06-frame", "pw-f06");
+        host.doc.collab.peer = Some(Peer::new(1));
+        host.net = Some(host_net);
+
+        let total = COLLAB_OUTBOX_FRAME_BUDGET * 2 + 512;
+        let session_id = host.net.as_ref().unwrap().outbox_session_id();
+        let ops: Vec<_> = (0..total as u32)
+            .map(|r| {
+                host.doc
+                    .collab
+                    .peer
+                    .as_mut()
+                    .unwrap()
+                    .local_set_shared(0, r, 0, &text(&format!("r{r}")))
+            })
+            .collect();
+
+        // Simulate a UI frame starting in `run_frame`, followed by a phase 1/2 commit
+        // calling `drain_committed_outbox`, then `drain_collab_outbox_frame` at main.rs:16121.
+        host.doc.collab.outbox.begin_frame_window();
+        host.doc
+            .collab
+            .outbox
+            .enqueue_cells(host.doc_uid, &session_id, ops);
+        host.drain_committed_outbox();
+        assert_eq!(
+            host.doc.collab.outbox.pending_ops(),
+            total - COLLAB_OUTBOX_FRAME_BUDGET,
+            "phase 1/2 commit should drain at most one frame budget"
+        );
+        let same_frame = host.drain_collab_outbox_frame();
+        assert_eq!(
+            same_frame.dispatched_ops, 0,
+            "same-frame phase-2 drain must NOT double-drain another 8,192 ops"
+        );
+        assert_eq!(
+            host.doc.collab.outbox.pending_ops(),
+            total - COLLAB_OUTBOX_FRAME_BUDGET
+        );
+
+        // Next frame starts a fresh window and drains the next 8,192 ops.
+        host.doc.collab.outbox.begin_frame_window();
+        let next_frame = host.drain_collab_outbox_frame();
+        assert_eq!(next_frame.dispatched_ops, COLLAB_OUTBOX_FRAME_BUDGET);
+        assert_eq!(host.doc.collab.outbox.pending_ops(), 512);
+
+        // Verify the production time budget is in the 2-4 ms range and that a zero-budget
+        // override stops after the first chunk with `stopped_by_deadline` (not transport error).
+        assert!(
+            (Duration::from_millis(2)..=Duration::from_millis(4))
+                .contains(&crate::collab_outbox::COLLAB_OUTBOX_FRAME_TIME_BUDGET)
+        );
+        struct ResetBudget;
+        impl Drop for ResetBudget {
+            fn drop(&mut self) {
+                crate::collab_outbox::set_frame_time_budget_for_test(None);
+            }
+        }
+        let _reset = ResetBudget;
+        crate::collab_outbox::set_frame_time_budget_for_test(Some(Duration::ZERO));
+        let more: Vec<_> = (0..(sheetcore::sync::LIVE_OP_BATCH * 3) as u32)
+            .map(|r| {
+                host.doc
+                    .collab
+                    .peer
+                    .as_mut()
+                    .unwrap()
+                    .local_set_shared(0, r, 1, &text(&format!("t{r}")))
+            })
+            .collect();
+        host.doc.collab.outbox.clear();
+        host.doc
+            .collab
+            .outbox
+            .enqueue_cells(host.doc_uid, &session_id, more);
+        host.doc.collab.outbox.begin_frame_window();
+        let timed = host.drain_collab_outbox_frame();
+        assert_eq!(timed.dispatched_chunks, 1);
+        assert!(timed.stopped_by_deadline);
+        assert!(!timed.stopped_by_transport);
+        assert_eq!(
+            host.doc.collab.outbox.pending_ops(),
+            sheetcore::sync::LIVE_OP_BATCH * 2
+        );
+
+        host.leave_session();
+    }
+
+    #[test]
+    fn f12_rejoin_replays_large_offline_styles_in_4096_chunks_and_converges() {
+        let env = TestEnv::new("f12-rejoin-style-chunks");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        let count = sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS + 256;
+        let base_style = guest.wb.styles.get(guest.wb.sheet(0).style_of(0, 5)).clone();
+        let mut styled = base_style.clone();
+        styled.italic = !base_style.italic;
+        let items: Vec<_> = (0..count as u32)
+            .map(|r| (r, 5u32, base_style.clone(), styled.clone()))
+            .collect();
+        let coord = guest.current_outbox_coord();
+        guest
+            .doc
+            .collab
+            .rejoin_style_outbox
+            .push(crate::cell_shift::RejoinStyleEntry {
+                doc_uid: guest.doc_uid,
+                coord,
+                sheet: 0,
+                items,
+            });
+        // Replay offline styles onto the live session: F12 chunks them at 4,096 items each.
+        guest.replay_rejoin_outbox();
+        until(&mut host, &mut guest, |h, _| {
+            let sh = h.wb.sheet(0);
+            h.wb.styles.get(sh.style_of(0, 5)).italic == styled.italic
+                && h.wb.styles.get(sh.style_of(count as u32 - 1, 5)).italic == styled.italic
+        });
+        for r in [0u32, 4095, 4096, count as u32 - 1] {
+            assert_eq!(
+                host.wb.styles.get(host.wb.sheet(0).style_of(r, 5)).italic,
+                styled.italic,
+                "row {r} style must converge on host after chunked rejoin replay"
+            );
+        }
+        guest.leave_session();
         host.leave_session();
     }
 }

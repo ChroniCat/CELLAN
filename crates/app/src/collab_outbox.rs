@@ -18,6 +18,35 @@ use sheetcore::sync::{LIVE_OP_BATCH, Op, STYLE_PALETTE_CHUNK_ITEMS, SheetMetaKin
 /// 单帧协作发件箱最大发送预算（16 × `LIVE_OP_BATCH` = 8,192 条操作，供 M5.5 阈值边界回归直接引用）。
 pub(crate) const COLLAB_OUTBOX_FRAME_BUDGET: usize = 16 * LIVE_OP_BATCH;
 
+/// Per-frame wall-clock slice for the frame-loop outbox drain (F06). Commit-time drains
+/// in the same window are charged against it; the first chunk is always sent.
+pub(crate) const COLLAB_OUTBOX_FRAME_TIME_BUDGET: Duration = Duration::from_millis(3);
+
+#[cfg(test)]
+thread_local! {
+    static FRAME_TIME_BUDGET_OVERRIDE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The frame drain time slice. Unit tests keep the count-only budget (wall-clock limits
+/// are not deterministic in debug builds) unless they opt in with
+/// [`set_frame_time_budget_for_test`].
+pub(crate) fn outbox_frame_time_budget() -> Option<Duration> {
+    #[cfg(test)]
+    {
+        FRAME_TIME_BUDGET_OVERRIDE.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        Some(COLLAB_OUTBOX_FRAME_TIME_BUDGET)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_frame_time_budget_for_test(budget: Option<Duration>) {
+    FRAME_TIME_BUDGET_OVERRIDE.with(|c| c.set(budget));
+}
+
 /// 五类主动退出路径共用的每会话有界排空超时上限（网络发送队列 + 访客等待宿主确认）。
 pub(crate) const DEFAULT_EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -267,6 +296,9 @@ pub(crate) struct DrainStepReport {
     pub(crate) dropped_mismatched_ops: usize,
     pub(crate) remaining_ops: usize,
     pub(crate) stopped_by_transport: bool,
+    /// The per-frame time slice ran out. Unlike `stopped_by_transport` the transport is
+    /// healthy and the untouched tail simply waits for the next frame.
+    pub(crate) stopped_by_deadline: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,6 +319,13 @@ pub(crate) struct CollabOutbox {
     /// Multi-frame delegated coverage waiting for queued chunks of `(doc_uid, session_id)` to drain.
     pending_delegated_coverage: Option<PendingDelegatedCoverage>,
     deny_baseline: Option<u64>,
+    /// O(1) mirror of `chunks.iter().map(op_count).sum()` (F32).
+    pending_ops: usize,
+    /// Active UI frame's pre-phase2 drain allowance `(ops_used, time_used)` (F06).
+    /// Set by `begin_frame_window()` at the start of `run_frame` and consumed by
+    /// `drain_collab_outbox_frame()`, so commits in phase 1 or pre-drain phase 2
+    /// share the single per-frame op & time budget instead of double-draining.
+    frame_window_budget: Option<(usize, Duration)>,
     guest_session: Option<String>,
     rejoin_meta: Vec<(u64, crate::cell_shift::OutboxCoord, usize, SheetMetaKind)>,
     #[cfg(test)]
@@ -425,9 +464,48 @@ impl CollabOutbox {
         self.chunks.len()
     }
 
-    /// 队列中尚未发往传输层的全部逻辑操作总数。
+    /// 队列中尚未发往传输层的全部逻辑操作总数（O(1) 增量计数，F32）。
     pub(crate) fn pending_ops(&self) -> usize {
-        self.chunks.iter().map(|c| c.payload.op_count()).sum()
+        debug_assert_eq!(
+            self.pending_ops,
+            self.chunks.iter().map(|c| c.payload.op_count()).sum::<usize>(),
+            "CollabOutbox::pending_ops counter drifted from its chunks"
+        );
+        self.pending_ops
+    }
+
+    /// Recount after bulk rewrites that may drop or shrink chunks (already O(chunks)).
+    fn recount_pending_ops(&mut self) {
+        self.pending_ops = self.chunks.iter().map(|c| c.payload.op_count()).sum();
+    }
+
+    fn push_back_chunk(&mut self, chunk: OutboxChunk) {
+        self.pending_ops += chunk.payload.op_count();
+        self.chunks.push_back(chunk);
+    }
+
+    /// Starts a UI frame budget window so commits during phase 1 / early phase 2
+    /// share one op + time allowance with the phase-2 `drain_collab_outbox_frame` (F06).
+    pub(crate) fn begin_frame_window(&mut self) {
+        self.frame_window_budget = Some((0, Duration::ZERO));
+    }
+
+    /// Peeks `(ops_used, time_used)` within the active pre-drain frame window, if any.
+    pub(crate) fn peek_frame_window(&self) -> Option<(usize, Duration)> {
+        self.frame_window_budget
+    }
+
+    /// Consumes and closes the active pre-drain frame window at the phase-2 frame drain.
+    pub(crate) fn take_frame_window(&mut self) -> Option<(usize, Duration)> {
+        self.frame_window_budget.take()
+    }
+
+    /// Records ops & time spent by a commit-time drain in the active pre-drain frame window (F06).
+    pub(crate) fn note_immediate_drain(&mut self, ops: usize, spent: Duration) {
+        if let Some((used_ops, used_time)) = self.frame_window_budget.as_mut() {
+            *used_ops = used_ops.saturating_add(ops);
+            *used_time = used_time.saturating_add(spent);
+        }
     }
 
     /// 队列中尚未发往传输层的单元格操作总数。
@@ -469,7 +547,7 @@ impl CollabOutbox {
             if batch.is_empty() {
                 break;
             }
-            self.chunks.push_back(OutboxChunk {
+            self.push_back_chunk(OutboxChunk {
                 doc_uid,
                 session_id: session_id.to_owned(),
                 commit_seq,
@@ -500,7 +578,7 @@ impl CollabOutbox {
                 break;
             }
             let before_styles = vec![None; batch.len()];
-            self.chunks.push_back(OutboxChunk {
+            self.push_back_chunk(OutboxChunk {
                 doc_uid,
                 session_id: session_id.to_owned(),
                 commit_seq,
@@ -537,7 +615,7 @@ impl CollabOutbox {
             if batch.is_empty() {
                 break;
             }
-            self.chunks.push_back(OutboxChunk {
+            self.push_back_chunk(OutboxChunk {
                 doc_uid,
                 session_id: session_id.to_owned(),
                 commit_seq,
@@ -560,7 +638,7 @@ impl CollabOutbox {
         kind: SheetMetaKind,
     ) -> u64 {
         let commit_seq = self.alloc_commit_seq();
-        self.chunks.push_back(OutboxChunk {
+        self.push_back_chunk(OutboxChunk {
             doc_uid,
             session_id: session_id.to_owned(),
             commit_seq,
@@ -580,7 +658,7 @@ impl CollabOutbox {
         on: bool,
     ) -> u64 {
         let commit_seq = self.alloc_commit_seq();
-        self.chunks.push_back(OutboxChunk {
+        self.push_back_chunk(OutboxChunk {
             doc_uid,
             session_id: session_id.to_owned(),
             commit_seq,
@@ -600,6 +678,21 @@ impl CollabOutbox {
         doc_uid: u64,
         session_id: &str,
         budget: Option<usize>,
+        send: impl FnMut(OutboxPayload) -> Result<(), OutboxPayload>,
+    ) -> DrainStepReport {
+        self.drain_matching_until(doc_uid, session_id, budget, None, send)
+    }
+
+    /// [`Self::drain_matching`] with a soft per-frame time slice (F06). The first
+    /// matching chunk is always offered so every frame makes progress; once
+    /// `soft_deadline` passes, the rest stays queued in FIFO order and the report sets
+    /// `stopped_by_deadline` (never `stopped_by_transport`).
+    pub(crate) fn drain_matching_until(
+        &mut self,
+        doc_uid: u64,
+        session_id: &str,
+        budget: Option<usize>,
+        soft_deadline: Option<std::time::Instant>,
         mut send: impl FnMut(OutboxPayload) -> Result<(), OutboxPayload>,
     ) -> DrainStepReport {
         let mut report = DrainStepReport::default();
@@ -607,9 +700,16 @@ impl CollabOutbox {
         while let Some(front) = self.chunks.front() {
             if front.doc_uid != doc_uid || front.session_id != session_id {
                 let dropped = self.chunks.pop_front().unwrap();
+                self.pending_ops -= dropped.payload.op_count();
                 report.dropped_mismatched_chunks += 1;
                 report.dropped_mismatched_ops += dropped.payload.op_count();
                 continue;
+            }
+            if report.dispatched_chunks > 0
+                && soft_deadline.is_some_and(|end| std::time::Instant::now() >= end)
+            {
+                report.stopped_by_deadline = true;
+                break;
             }
 
             if let Some(limit) = budget {
@@ -639,6 +739,7 @@ impl CollabOutbox {
                         }
                         match send(OutboxPayload::Cells(head_ops)) {
                             Ok(()) => {
+                                self.pending_ops -= head_len;
                                 report.dispatched_chunks += 1;
                                 report.dispatched_ops += head_len;
                                 break;
@@ -666,6 +767,7 @@ impl CollabOutbox {
 
             let chunk = self.chunks.pop_front().unwrap();
             let count = chunk.payload.op_count();
+            self.pending_ops -= count;
             let commit_seq = chunk.commit_seq;
             #[cfg(test)]
             let log_len_before = self.dispatched_cell_log.len();
@@ -685,6 +787,7 @@ impl CollabOutbox {
                 Err(unsent) => {
                     #[cfg(test)]
                     self.dispatched_cell_log.truncate(log_len_before);
+                    self.pending_ops += unsent.op_count();
                     self.chunks.push_front(OutboxChunk {
                         doc_uid: chunk.doc_uid,
                         session_id: chunk.session_id,
@@ -994,6 +1097,7 @@ impl CollabOutbox {
                 }
             }
         }
+        self.recount_pending_ops();
     }
 
     fn rebase_coordinates_for_source(
@@ -1103,6 +1207,7 @@ impl CollabOutbox {
                 _ => true,
             }
         });
+        self.recount_pending_ops();
     }
 
     pub(crate) fn intersects_shift(
@@ -1182,6 +1287,7 @@ impl CollabOutbox {
                 _ => true,
             }
         });
+        self.recount_pending_ops();
         if !conflicts.is_empty() {
             self.pending_delegated_coverage = None;
         }
@@ -1215,12 +1321,13 @@ impl CollabOutbox {
         if let Some(old) = self.guest_session.replace(session_id.to_owned())
             && old != session_id
         {
+            self.pending_ops = 0;
             for chunk in std::mem::take(&mut self.chunks) {
                 if chunk.doc_uid != doc_uid {
                     continue;
                 }
                 if chunk.session_id == session_id {
-                    self.chunks.push_back(chunk);
+                    self.push_back_chunk(chunk);
                 } else if chunk.session_id == old && !coord.room_id.is_empty() {
                     match chunk.payload {
                         OutboxPayload::Cells(_) => {}
@@ -1257,6 +1364,7 @@ impl CollabOutbox {
             }
             keep
         });
+        self.pending_ops -= dropped;
         if dropped > 0 {
             self.pending_delegated_coverage = None;
         }
@@ -1270,6 +1378,8 @@ impl CollabOutbox {
     pub(crate) fn clear(&mut self) -> usize {
         let dropped = self.pending_ops();
         self.chunks.clear();
+        self.pending_ops = 0;
+        self.frame_window_budget = None;
         self.guest_session = None;
         self.required_batch_ack = 0;
         self.pending_delegated_coverage = None;
@@ -1505,5 +1615,60 @@ mod tests {
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].row, valid_op.row);
         assert_eq!(delivered[0].ts, valid_op.ts);
+    }
+
+    #[test]
+    fn f06_soft_deadline_defers_tail_in_fifo_without_transport_error() {
+        let mut peer = Peer::new(1);
+        let mut outbox = CollabOutbox::new();
+        let ops: Vec<_> = (0..(LIVE_OP_BATCH * 4) as u32)
+            .map(|r| peer.local_set_shared(0, r, 0, &text_cell(&format!("v{r}"))))
+            .collect();
+        outbox.enqueue_cells(9, "host:1:f06", ops);
+        assert_eq!(outbox.pending_ops(), LIVE_OP_BATCH * 4);
+
+        // An already-expired soft_deadline still dispatches the first matching chunk so
+        // every frame makes progress, marks `stopped_by_deadline` (NOT `stopped_by_transport`),
+        // and keeps the remaining chunks in strict FIFO order.
+        let mut sent = Vec::new();
+        let past = std::time::Instant::now() - Duration::from_millis(1);
+        let r1 = outbox.drain_matching_until(
+            9,
+            "host:1:f06",
+            Some(COLLAB_OUTBOX_FRAME_BUDGET),
+            Some(past),
+            |p| {
+                if let OutboxPayload::Cells(batch) = p {
+                    sent.extend(batch);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(r1.dispatched_chunks, 1);
+        assert_eq!(r1.dispatched_ops, LIVE_OP_BATCH);
+        assert!(r1.stopped_by_deadline);
+        assert!(!r1.stopped_by_transport);
+        assert_eq!(r1.remaining_ops, LIVE_OP_BATCH * 3);
+        assert_eq!(outbox.pending_ops(), LIVE_OP_BATCH * 3);
+
+        // Next frame without expiry drains the rest in strict monotonic Lamport order.
+        let r2 = outbox.drain_matching_until(
+            9,
+            "host:1:f06",
+            Some(COLLAB_OUTBOX_FRAME_BUDGET),
+            None,
+            |p| {
+                if let OutboxPayload::Cells(batch) = p {
+                    sent.extend(batch);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(r2.dispatched_ops, LIVE_OP_BATCH * 3);
+        assert!(!r2.stopped_by_deadline);
+        assert!(!r2.stopped_by_transport);
+        assert!(outbox.is_empty());
+        assert_eq!(sent.len(), LIVE_OP_BATCH * 4);
+        assert!(sent.windows(2).all(|w| w[0].ts < w[1].ts));
     }
 }

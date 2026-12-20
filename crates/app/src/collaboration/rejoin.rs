@@ -1399,7 +1399,11 @@ impl SheetApp {
                     self.wb.sheet_mut(sh).set_style(*r, *c, sid);
                 }
                 if let Some(net) = self.net.as_ref() {
-                    net.broadcast_style(sh, items.clone());
+                    // F12: same 4,096-item chunks as live edits, so the host never
+                    // holds `room_order` for a whole sheet of offline styles.
+                    for chunk in items.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
+                        net.broadcast_style(sh, chunk.to_vec());
+                    }
                 }
                 replayed_count += items.len();
             }

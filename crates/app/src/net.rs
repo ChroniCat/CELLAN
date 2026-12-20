@@ -556,36 +556,36 @@ fn shared_cell_frames_to_peers(ops: &[Arc<Op>], peers: &[LiveSender]) {
         if slice.is_empty() {
             return;
         }
-        let any_v8_compact = peers.iter().any(LiveSender::uses_compact_v8);
-        let any_v7_compact = peers
-            .iter()
-            .any(|p| p.is_compact_v3() && !p.uses_compact_v8());
+        // F12: PROTOCOL_GEN_MIN_SUPPORTED = 9 guarantees every compact_v3 peer
+        // supports Gen 8 compact + LZ4 (`uses_compact_v8() == is_compact_v3()`);
+        // dead `v7_compact` encoding branch removed.
+        let any_compact = peers.iter().any(LiveSender::is_compact_v3);
         let any_json_lz4 = peers.iter().any(|p| !p.is_compact_v3() && p.uses_lz4());
         let any_json_deflate = peers.iter().any(|p| !p.is_compact_v3() && !p.uses_lz4());
 
         let refs_opt: Option<Vec<&Op>> =
             (slice.len() > 1).then(|| slice.iter().map(Arc::as_ref).collect());
 
-        let build_compact = |allow_utf16: bool, codec: sheetcore::wire::WireCompression| {
+        let compact_frames = any_compact.then(|| {
             let raw_frames = if slice.len() == 1 {
-                sheetcore::sync::encode_arc_ops_compact_frames(slice, allow_utf16)
+                sheetcore::sync::encode_arc_ops_compact_frames(slice, true)
             } else {
                 sheetcore::sync::encode_snapshot_chunk_ref_compact_frames(
                     refs_opt.as_deref().unwrap_or(&[]),
                     false,
-                    allow_utf16,
+                    true,
                 )
             };
             raw_frames
                 .into_iter()
-                .map(|raw| sheetcore::wire::prepare_compact_payload_with_codec(raw, codec))
+                .map(|raw| {
+                    sheetcore::wire::prepare_compact_payload_with_codec(
+                        raw,
+                        sheetcore::wire::WireCompression::Lz4,
+                    )
+                })
                 .collect::<Vec<_>>()
-        };
-
-        let v8_compact_frames = any_v8_compact
-            .then(|| build_compact(true, sheetcore::wire::WireCompression::Lz4));
-        let v7_compact_frames = any_v7_compact
-            .then(|| build_compact(false, sheetcore::wire::WireCompression::Deflate));
+        });
 
         let legacy_line = (any_json_lz4 || any_json_deflate).then(|| {
             if slice.len() == 1 {
@@ -613,14 +613,8 @@ fn shared_cell_frames_to_peers(ops: &[Arc<Op>], peers: &[LiveSender]) {
         });
 
         for peer in peers {
-            if peer.uses_compact_v8() {
-                if let Some(ref frames) = v8_compact_frames {
-                    for f in frames {
-                        let _ = peer.send_prepared(Arc::clone(f));
-                    }
-                }
-            } else if peer.is_compact_v3() {
-                if let Some(ref frames) = v7_compact_frames {
+            if peer.is_compact_v3() {
+                if let Some(ref frames) = compact_frames {
                     for f in frames {
                         let _ = peer.send_prepared(Arc::clone(f));
                     }
@@ -1370,23 +1364,16 @@ fn fanout_msg_to(peers: &[LiveSender], msg: &Msg) {
         }
         return;
     }
-    let any_v8_compact = peers.iter().any(LiveSender::uses_compact_v8);
-    let any_v7_compact = peers
-        .iter()
-        .any(|p| p.is_compact_v3() && !p.uses_compact_v8());
+    // F12: PROTOCOL_GEN_MIN_SUPPORTED = 9 ensures compact_v3 peers always use
+    // Gen 8 compact + LZ4; dead `v7_compact` encoding branch removed.
+    let any_compact = peers.iter().any(LiveSender::is_compact_v3);
     let any_json_lz4 = peers.iter().any(|p| !p.is_compact_v3() && p.uses_lz4());
     let any_json_deflate = peers.iter().any(|p| !p.is_compact_v3() && !p.uses_lz4());
 
-    let v8_compact_prep = any_v8_compact.then(|| {
+    let compact_prep = any_compact.then(|| {
         sheetcore::wire::prepare_compact_payload_with_codec(
             sheetcore::sync::encode_msg_compact_for_gen(msg, true),
             sheetcore::wire::WireCompression::Lz4,
-        )
-    });
-    let v7_compact_prep = any_v7_compact.then(|| {
-        sheetcore::wire::prepare_compact_payload_with_codec(
-            sheetcore::sync::encode_msg_compact_for_gen(msg, false),
-            sheetcore::wire::WireCompression::Deflate,
         )
     });
     let json_line = if any_json_lz4 || any_json_deflate {
@@ -1413,12 +1400,8 @@ fn fanout_msg_to(peers: &[LiveSender], msg: &Msg) {
     };
 
     for peer in peers {
-        if peer.uses_compact_v8() {
-            if let Some(ref p) = v8_compact_prep {
-                let _ = peer.send_prepared(Arc::clone(p));
-            }
-        } else if peer.is_compact_v3() {
-            if let Some(ref p) = v7_compact_prep {
+        if peer.is_compact_v3() {
+            if let Some(ref p) = compact_prep {
                 let _ = peer.send_prepared(Arc::clone(p));
             }
         } else if peer.uses_lz4() {
@@ -2985,6 +2968,64 @@ impl SeqLog {
     }
 }
 
+/// Records `keys` at `seq` in `map` and appends each distinct key once to `log`.
+///
+/// Large batches are sorted and de-duplicated, then written with one `insert_many`
+/// (F06/F12): the result equals the per-key `insert_cow` loop, whose `op_log`
+/// de-duplication relied on `insert_cow` returning `Some(seq)` for repeats.
+fn record_seq_keys(
+    map: &mut SeqMap,
+    log: &mut SeqLog,
+    seq: u64,
+    mut keys: impl Iterator<Item = SeqKey>,
+) -> usize {
+    #[cfg(test)]
+    RECORD_SEQ_BATCH_CALLS.with(|c| c.set(c.get() + 1));
+    let mut small = [(0usize, 0u32, 0u32); 65];
+    let mut small_len = 0usize;
+    if keys.size_hint().0 <= 64 {
+        while small_len < 65 {
+            match keys.next() {
+                Some(k) => {
+                    small[small_len] = k;
+                    small_len += 1;
+                }
+                None => break,
+            }
+        }
+        if small_len <= 64 {
+            let mut fresh = 0usize;
+            for &key in &small[..small_len] {
+                if map.insert_cow(key, seq) != Some(seq) {
+                    log.push(seq, key);
+                    fresh += 1;
+                }
+            }
+            return fresh;
+        }
+    }
+    let mut batch: Vec<SeqKey> = Vec::with_capacity(small_len + keys.size_hint().0);
+    batch.extend_from_slice(&small[..small_len]);
+    batch.extend(keys);
+    if !batch.windows(2).all(|w| w[0] < w[1]) {
+        batch.sort_unstable();
+        batch.dedup();
+    }
+    for &key in &batch {
+        log.push(seq, key);
+    }
+    #[cfg(test)]
+    RECORD_SEQ_BATCH_INSERTS.with(|c| c.set(c.get() + 1));
+    *map = map.insert_many(batch.iter().map(|&k| (k, seq)));
+    batch.len()
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECORD_SEQ_BATCH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RECORD_SEQ_BATCH_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn shift_seq_map_batch(
     map: &mut SeqMap,
     sheet: usize,
@@ -3561,12 +3602,12 @@ impl HostWatermark {
             self.clean_since_seed_or_save = false;
             self.bump_overlay_rev();
         }
-        for op in ops {
-            let key = (op.sheet, op.row, op.col);
-            if self.op_seqs.insert_cow(key, seq) != Some(seq) {
-                self.op_log.push(seq, key);
-            }
-        }
+        record_seq_keys(
+            &mut self.op_seqs,
+            &mut self.op_log,
+            seq,
+            ops.into_iter().map(|op| (op.sheet, op.row, op.col)),
+        );
         if let Some(floor) = self.op_log.enforce_hard_cap() {
             self.log_floor_seq = self.log_floor_seq.max(floor);
         }
@@ -3588,11 +3629,39 @@ impl HostWatermark {
     ) -> u64 {
         let seq = self.bump_seq_only();
         self.styles_rev = self.styles_rev.saturating_add(1);
-        for (r, c) in coords {
-            let key = (sheet, r, c);
-            if self.style_seqs.insert_cow(key, seq) != Some(seq) {
+        record_seq_keys(
+            &mut self.style_seqs,
+            &mut self.style_log,
+            seq,
+            coords.into_iter().map(|(r, c)| (sheet, r, c)),
+        );
+        if let Some(floor) = self.style_log.enforce_hard_cap() {
+            self.log_floor_seq = self.log_floor_seq.max(floor);
+        }
+        seq
+    }
+
+    fn record_style_entries_presorted(&mut self, entries: &[(SeqKey, usize)]) -> u64 {
+        let seq = self.bump_seq_only();
+        self.styles_rev = self.styles_rev.saturating_add(1);
+        debug_assert!(entries.windows(2).all(|w| w[0].0 < w[1].0));
+        #[cfg(test)]
+        RECORD_SEQ_BATCH_CALLS.with(|c| c.set(c.get() + 1));
+        if entries.len() <= 64 {
+            for &(key, _) in entries {
+                if self.style_seqs.insert_cow(key, seq) != Some(seq) {
+                    self.style_log.push(seq, key);
+                }
+            }
+        } else {
+            for &(key, _) in entries {
                 self.style_log.push(seq, key);
             }
+            #[cfg(test)]
+            RECORD_SEQ_BATCH_INSERTS.with(|c| c.set(c.get() + 1));
+            self.style_seqs = self
+                .style_seqs
+                .insert_many(entries.iter().map(|&(k, _)| (k, seq)));
         }
         if let Some(floor) = self.style_log.enforce_hard_cap() {
             self.log_floor_seq = self.log_floor_seq.max(floor);
@@ -3602,18 +3671,19 @@ impl HostWatermark {
 
     fn record_sort(&mut self, batch: &SortBatch) -> u64 {
         let seq = self.bump();
-        for op in &batch.ops {
-            let key = (op.sheet, op.row, op.col);
-            if self.op_seqs.insert_cow(key, seq) != Some(seq) {
-                self.op_log.push(seq, key);
-            }
-        }
-        for &(r, c, _) in batch.styles.entries() {
-            let key = (batch.plan.sheet, r, c);
-            if self.style_seqs.insert_cow(key, seq) != Some(seq) {
-                self.style_log.push(seq, key);
-            }
-        }
+        record_seq_keys(
+            &mut self.op_seqs,
+            &mut self.op_log,
+            seq,
+            batch.ops.iter().map(|op| (op.sheet, op.row, op.col)),
+        );
+        let sheet = batch.plan.sheet;
+        record_seq_keys(
+            &mut self.style_seqs,
+            &mut self.style_log,
+            seq,
+            batch.styles.entries().iter().map(|&(r, c, _)| (sheet, r, c)),
+        );
         if let Some(floor) = self.op_log.enforce_hard_cap() {
             self.log_floor_seq = self.log_floor_seq.max(floor);
         }
@@ -6355,6 +6425,34 @@ fn update_host_palette_cells_styles(
     count
 }
 
+/// Valid palette entries sorted by cell key, keeping the last occurrence of each key.
+fn sorted_last_wins_palette_entries(
+    sheet: usize,
+    items: &[(u32, u32, u16)],
+    palette_len: usize,
+) -> Vec<((usize, u32, u32), usize)> {
+    let mut entries: Vec<((usize, u32, u32), usize)> = items
+        .iter()
+        .filter(|&&(_, _, idx)| (idx as usize) < palette_len)
+        .map(|&(r, c, idx)| ((sheet, r, c), idx as usize))
+        .collect();
+    if !entries.windows(2).all(|w| w[0].0 < w[1].0) {
+        // Stable sort keeps arrival order inside equal keys; deduplicate in-place keeping last.
+        entries.sort_by_key(|e| e.0);
+        let mut write = 0usize;
+        for read in 0..entries.len() {
+            if write > 0 && entries[write - 1].0 == entries[read].0 {
+                entries[write - 1] = entries[read];
+            } else {
+                entries[write] = entries[read];
+                write += 1;
+            }
+        }
+        entries.truncate(write);
+    }
+    entries
+}
+
 /// 按调色板索引直接写入宿主共享样式表（仅分配 `palette.len()` 个 `Arc<CellStyle>`，零逐格哈希与深拷贝）。
 fn update_host_palette_styles(
     state: &SharedStyles,
@@ -6362,6 +6460,20 @@ fn update_host_palette_styles(
     sheet: usize,
     palette: &[sheetcore::style::CellStyle],
     items: &[(u32, u32, u16)],
+) {
+    update_host_palette_styles_presorted(state, delta, sheet, palette, items, None);
+}
+
+/// `presorted` is `sorted_last_wins_palette_entries(sheet, items, palette.len())`,
+/// computed by callers before they take `room_order`.
+#[allow(clippy::type_complexity)]
+fn update_host_palette_styles_presorted(
+    state: &SharedStyles,
+    delta: &SharedStyles,
+    sheet: usize,
+    palette: &[sheetcore::style::CellStyle],
+    items: &[(u32, u32, u16)],
+    presorted: Option<&[((usize, u32, u32), usize)]>,
 ) {
     let shared_palette: Vec<Arc<sheetcore::style::CellStyle>> =
         palette.iter().cloned().map(Arc::new).collect();
@@ -6371,18 +6483,42 @@ fn update_host_palette_styles(
     if shared_tree {
         *delta = Default::default();
     }
-    let state_map = Arc::make_mut(&mut state);
-    let mut delta_map = (!shared_tree).then(|| Arc::make_mut(&mut delta));
-    for &(row, col, idx) in items {
-        if let Some(shared) = shared_palette.get(idx as usize) {
-            let key = (sheet, row, col);
-            state_map.insert_cow(key, Arc::clone(shared));
-            if let Some(dmap) = delta_map.as_deref_mut() {
-                dmap.insert_cow(key, Arc::clone(shared));
+    if items.len() > 64 {
+        // F06/F12: one sorted `insert_many` per tree instead of up to two `insert_cow`
+        // per item while the caller holds `room_order`. Later duplicates win, exactly
+        // like the per-item loop below.
+        let owned_entries;
+        let entries = match presorted {
+            Some(pre) => pre,
+            None => {
+                owned_entries =
+                    sorted_last_wins_palette_entries(sheet, items, shared_palette.len());
+                &owned_entries
+            }
+        };
+        let next_state = state.insert_many(
+            entries.iter().map(|&(k, i)| (k, Arc::clone(&shared_palette[i]))),
+        );
+        *state = Arc::new(next_state);
+        if !shared_tree {
+            let next_delta = delta.insert_many(
+                entries.iter().map(|&(k, i)| (k, Arc::clone(&shared_palette[i]))),
+            );
+            *delta = Arc::new(next_delta);
+        }
+    } else {
+        let state_map = Arc::make_mut(&mut state);
+        let mut delta_map = (!shared_tree).then(|| Arc::make_mut(&mut delta));
+        for &(row, col, idx) in items {
+            if let Some(shared) = shared_palette.get(idx as usize) {
+                let key = (sheet, row, col);
+                state_map.insert_cow(key, Arc::clone(shared));
+                if let Some(dmap) = delta_map.as_deref_mut() {
+                    dmap.insert_cow(key, Arc::clone(shared));
+                }
             }
         }
     }
-    drop(delta_map);
     if shared_tree {
         *delta = Arc::clone(&state);
     }
@@ -10730,10 +10866,17 @@ impl Net {
 
     /// 广播格式变更（自动启用调色板字典编码，消除数十万格重复序列化 `CellStyle`）
     pub fn broadcast_style(&self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
-        let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         if items.is_empty() {
             return;
         }
+        // F06: hash/intern the palette and pre-sort large batches before taking
+        // `room_order`; readers and the host UI frame contend on that lock.
+        let encoded_palette = self.encode_cell_style_palette(&items);
+        let presorted = encoded_palette.as_ref().and_then(|(palette, encoded)| {
+            (encoded.len() > 64)
+                .then(|| sorted_last_wins_palette_entries(sheet, encoded, palette.len()))
+        });
+        let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         let keys: Vec<(u32, u32)> = items.iter().map(|(r, c, _)| (*r, *c)).collect();
         if let Some((holder, holder_name, row, col)) = self.host_lock_conflict_cells(sheet, &keys) {
             let axis_snap = self
@@ -10775,16 +10918,34 @@ impl Net {
             });
             return;
         }
-        self.send_cell_styles_under_order(sheet, items);
+        self.send_encoded_cell_styles_under_order(sheet, items, encoded_palette, presorted.as_deref());
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn encode_cell_style_palette(
+        &self,
+        items: &[(u32, u32, sheetcore::style::CellStyle)],
+    ) -> Option<(Vec<sheetcore::style::CellStyle>, Vec<(u32, u32, u16)>)> {
+        let use_palette = self.hosting || self.palette_styles_cap.load(Ordering::Acquire);
+        (use_palette && items.len() > 1).then(|| sheetcore::sync::encode_style_palette(items))
     }
 
     fn send_cell_styles_under_order(&self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
-        let use_palette = self.hosting || self.palette_styles_cap.load(Ordering::Acquire);
-        let encoded_palette = (use_palette && items.len() > 1)
-            .then(|| sheetcore::sync::encode_style_palette(&items));
+        let encoded_palette = self.encode_cell_style_palette(&items);
+        self.send_encoded_cell_styles_under_order(sheet, items, encoded_palette, None);
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn send_encoded_cell_styles_under_order(
+        &self,
+        sheet: usize,
+        items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+        encoded_palette: Option<(Vec<sheetcore::style::CellStyle>, Vec<(u32, u32, u16)>)>,
+        presorted: Option<&[((usize, u32, u32), usize)]>,
+    ) {
         if let (Some(state), Some(delta)) = (&self.host_styles, &self.delta_styles) {
             if let Some((ref palette, ref encoded)) = encoded_palette {
-                update_host_palette_styles(state, delta, sheet, palette, encoded);
+                update_host_palette_styles_presorted(state, delta, sheet, palette, encoded, presorted);
             } else {
                 update_host_styles(state, delta, sheet, &items);
             }
@@ -10804,10 +10965,14 @@ impl Net {
             }
         }
         if let Some(roster) = &self.host_roster {
-            let wm_seq = self
-                .host_watermark
-                .as_ref()
-                .map(|wm| wm.lock().unwrap_or_else(|e| e.into_inner()).record_styles(sheet, &items));
+            let wm_seq = self.host_watermark.as_ref().map(|wm| {
+                let mut g = wm.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entries) = presorted {
+                    g.record_style_entries_presorted(entries)
+                } else {
+                    g.record_styles(sheet, &items)
+                }
+            });
             let struct_rev = self
                 .host_structs
                 .as_ref()
@@ -14706,6 +14871,14 @@ fn host_initialized(
                                 if site != conn_site {
                                     continue;
                                 }
+                                // F12: sort/dedup the batch and copy the large event payload
+                                // before taking `room_order` (a member may send up to
+                                // MAX_BATCH_ITEMS entries).
+                                let presorted = (items.len() > 64).then(|| {
+                                    sorted_last_wins_palette_entries(sheet, &items, palette.len())
+                                });
+                                let mut large_event = (items.len() > STYLE_PALETTE_EVENT_THRESHOLD)
+                                    .then(|| (palette.clone(), items.clone()));
                                 let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
                                 expire_and_broadcast();
                                 let conflict = {
@@ -14754,21 +14927,32 @@ fn host_initialized(
                                     continue;
                                 }
                                 // 直接按调色板写入宿主共享样式并原样透传 `StylePaletteOp`，彻底消除 decode -> re-encode 与逐格哈希！
-                                update_host_palette_styles(&styles, &delta_styles, sheet, &palette, &items);
-                                let seq = host_watermark
-                                    .lock()
-                                    .unwrap()
-                                    .record_style_coords(sheet, items.iter().map(|&(r, c, _)| (r, c)));
+                                update_host_palette_styles_presorted(
+                                    &styles,
+                                    &delta_styles,
+                                    sheet,
+                                    &palette,
+                                    &items,
+                                    presorted.as_deref(),
+                                );
+                                let seq = {
+                                    let mut wm = host_watermark.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(ref entries) = presorted {
+                                        wm.record_style_entries_presorted(entries)
+                                    } else {
+                                        wm.record_style_coords(sheet, items.iter().map(|&(r, c, _)| (r, c)))
+                                    }
+                                };
                                 let struct_rev = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
                                 let exclude = (!can_sort.load(Ordering::Acquire)).then_some(conn_site);
-                                let net_ev = if items.len() > STYLE_PALETTE_EVENT_THRESHOLD {
+                                let net_ev = if let Some((ev_palette, ev_items)) = large_event.take() {
                                     // Preserve compact palette representation for large batches:
                                     // eliminates 200k per-cell `CellStyle::clone()` under `room_order`.
                                     NetEvent::StylePalette {
                                         site: conn_site,
                                         sheet,
-                                        palette: palette.clone(),
-                                        items: items.clone(),
+                                        palette: ev_palette,
+                                        items: ev_items,
                                         snapshot: false,
                                     }
                                 } else {
@@ -14805,6 +14989,10 @@ fn host_initialized(
                                 // 调色板哈希与去重移出全局 room_order 锁，避免大批量样式重编码阻塞房间仲裁
                                 let pre_encoded_palette = (items.len() > 1)
                                     .then(|| sheetcore::sync::encode_style_palette(&items));
+                                let pre_sorted_palette = pre_encoded_palette.as_ref().and_then(|(pal, enc)| {
+                                    (enc.len() > 64)
+                                        .then(|| sorted_last_wins_palette_entries(sheet, enc, pal.len()))
+                                });
                                 let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
                                 expire_and_broadcast();
                                 let conflict = {
@@ -14854,8 +15042,26 @@ fn host_initialized(
                                     let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(deny)));
                                     continue;
                                 }
-                                update_host_styles(&styles, &delta_styles, sheet, &items);
-                                let seq = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).record_styles(sheet, &items);
+                                if let Some((ref palette, ref encoded)) = pre_encoded_palette {
+                                    update_host_palette_styles_presorted(
+                                        &styles,
+                                        &delta_styles,
+                                        sheet,
+                                        palette,
+                                        encoded,
+                                        pre_sorted_palette.as_deref(),
+                                    );
+                                } else {
+                                    update_host_styles(&styles, &delta_styles, sheet, &items);
+                                }
+                                let seq = {
+                                    let mut wm = host_watermark.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(ref entries) = pre_sorted_palette {
+                                        wm.record_style_entries_presorted(entries)
+                                    } else {
+                                        wm.record_styles(sheet, &items)
+                                    }
+                                };
                                 let struct_rev = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
                                 let exclude = (!can_sort.load(Ordering::Acquire)).then_some(conn_site);
                                 let fwd_msg = if let Some((palette, encoded)) = pre_encoded_palette {
@@ -26267,5 +26473,84 @@ mod perf_regression_tests {
         guest_peer.cells.set_baseline(BaselineBook::from_workbook_at(1, &wb, 505));
         assert!(!guest_peer.apply(stale_wire), "reconnected peer must reject stale ts=400 < base_ts=505");
         assert_eq!(guest_peer.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(100.0));
+    }
+
+    #[test]
+    fn f06_f12_batch_watermark_and_palette_insert_many_dedup_and_last_wins_parity() {
+        // 1. `record_ops_with_overlay` & `record_style_coords` batch insert_many must dedup
+        //    duplicate coordinates in op_log/style_log identically to per-key insert_cow.
+        let mut wm = HostWatermark::default();
+        let mut ops: Vec<Op> = Vec::new();
+        for r in (0..120u32).rev() {
+            ops.push(Op {
+                sheet: 0,
+                row: r % 80, // intentional duplicates + unsorted
+                col: 1,
+                value: ValueWire::Number(f64::from(r)),
+                formula: None,
+                ts: u64::from(r) + 1,
+                site: 1,
+            });
+        }
+        RECORD_SEQ_BATCH_INSERTS.with(|c| c.set(0));
+        let op_seq = wm.record_ops_with_overlay(ops.iter(), false);
+        assert_eq!(
+            RECORD_SEQ_BATCH_INSERTS.with(|c| c.get()),
+            1,
+            "large record_ops_with_overlay batch must take sorted insert_many path"
+        );
+        let logged_ops: Vec<(u64, SeqKey)> = wm.op_log.since(0).collect();
+        assert_eq!(logged_ops.len(), 80, "op_log must contain each distinct coord exactly once");
+        for r in 0..80u32 {
+            assert_eq!(wm.op_seqs.get(&(0, r, 1)), Some(&op_seq));
+        }
+
+        // 2. Non-ExactSizeIterator (`filter`) > 64 entries must also take batch insert_many.
+        RECORD_SEQ_BATCH_INSERTS.with(|c| c.set(0));
+        let style_seq = wm.record_style_coords(
+            0,
+            (0..200u32).filter(|r| r % 2 == 0).map(|r| (r % 140, 2)),
+        );
+        assert_eq!(
+            RECORD_SEQ_BATCH_INSERTS.with(|c| c.get()),
+            1,
+            "filtered >64 style batch must still use sorted insert_many path"
+        );
+        let logged_styles: Vec<(u64, SeqKey)> = wm.style_log.since(0).collect();
+        assert_eq!(logged_styles.len(), 70);
+        assert_eq!(wm.style_seqs.get(&(0, 0, 2)), Some(&style_seq));
+
+        // 3. `update_host_palette_styles_presorted` keeps the LAST style on duplicate coords.
+        let mut s_first = sheetcore::style::CellStyle::default();
+        s_first.bold = true;
+        let mut s_last = sheetcore::style::CellStyle::default();
+        s_last.italic = true;
+        let palette = vec![s_first.clone(), s_last.clone()];
+        let mut items: Vec<(u32, u32, u16)> = (0..100u32).rev().map(|r| (r, 0, 0u16)).collect();
+        // Append later duplicate for row 5 with palette index 1 -> must win!
+        items.push((5, 0, 1u16));
+        let presorted = sorted_last_wins_palette_entries(0, &items, palette.len());
+        assert_eq!(presorted.len(), 100);
+        let state: SharedStyles = Default::default();
+        let delta: SharedStyles = Default::default();
+        update_host_palette_styles_presorted(
+            &state,
+            &delta,
+            0,
+            &palette,
+            &items,
+            Some(&presorted),
+        );
+        let state_g = state.lock().unwrap();
+        let delta_g = delta.lock().unwrap();
+        assert_eq!(state_g.get(&(0, 5, 0)).map(|s| s.as_ref()), Some(&s_last));
+        assert_eq!(delta_g.get(&(0, 5, 0)).map(|s| s.as_ref()), Some(&s_last));
+        assert_eq!(state_g.get(&(0, 6, 0)).map(|s| s.as_ref()), Some(&s_first));
+
+        // 4. `record_style_entries_presorted` uses batch insert_many without re-sorting.
+        RECORD_SEQ_BATCH_INSERTS.with(|c| c.set(0));
+        let pre_seq = wm.record_style_entries_presorted(&presorted);
+        assert_eq!(RECORD_SEQ_BATCH_INSERTS.with(|c| c.get()), 1);
+        assert_eq!(wm.style_seqs.get(&(0, 5, 0)), Some(&pre_seq));
     }
 }
