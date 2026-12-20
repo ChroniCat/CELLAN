@@ -1010,6 +1010,8 @@ pub struct ChartInsightSummary {
 }
 
 pub fn compute_insight_summary(chart: &Chart, sys: DateSystem) -> Option<ChartInsightSummary> {
+    let chart_cow = chart.effective_for_display();
+    let chart = chart_cow.as_ref();
     let first_vis = chart.series.iter().find(|s| !s.hidden && !s.vals.is_empty())?;
     let finite: Vec<f64> = first_vis
         .vals
@@ -2934,6 +2936,7 @@ pub fn switch_row_column(
     chart.series = rebuilt.series;
     chart.source_range = rebuilt.source_range;
     chart.style.switch_row_col = next_sw;
+    chart.hidden_categories.clear();
     chart.content_dirty = true;
     true
 }

@@ -918,6 +918,104 @@ impl PartialEq for ChartUid {
 
 impl Eq for ChartUid {}
 
+/// 图表筛选器「名称」页签的系列/类别名称显示模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ChartNameSource {
+    /// 自动使用数据源单元格或自定义名称
+    #[default]
+    Auto,
+    /// 不显示源名称（系列回退为「系列 1 / 2 …」，类别回退为「1 / 2 …」，保留原引用以便切回）
+    None,
+}
+
+impl ChartNameSource {
+    pub fn code(self) -> &'static str {
+        match self {
+            ChartNameSource::Auto => "auto",
+            ChartNameSource::None => "none",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("none") {
+            ChartNameSource::None
+        } else {
+            ChartNameSource::Auto
+        }
+    }
+
+    #[inline]
+    pub fn is_auto(&self) -> bool {
+        matches!(self, ChartNameSource::Auto)
+    }
+}
+
+/// 将升序去重的 0-based 隐藏类别下标压缩编码为紧凑区段串（例如 `[0,1,2,4,6]` -> `"0-2,4,6"`）。
+pub(crate) fn encode_hidden_categories_attr(indices: &[usize]) -> String {
+    if indices.is_empty() {
+        return String::new();
+    }
+    let mut sorted: Vec<usize> = indices.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = sorted[0];
+    let mut prev = sorted[0];
+    for &idx in &sorted[1..] {
+        if idx == prev.saturating_add(1) {
+            prev = idx;
+        } else {
+            if start == prev {
+                parts.push(start.to_string());
+            } else {
+                parts.push(format!("{start}-{prev}"));
+            }
+            start = idx;
+            prev = idx;
+        }
+    }
+    if start == prev {
+        parts.push(start.to_string());
+    } else {
+        parts.push(format!("{start}-{prev}"));
+    }
+    parts.join(",")
+}
+
+/// 从 `<cellan:meta hiddenCats="..."/>` 解码隐藏类别下标（带 10 万项上限防恶意构造）。
+pub(crate) fn decode_hidden_categories_attr(raw: &str) -> Vec<usize> {
+    const MAX_DECODED: usize = 100_000;
+    const MAX_INDEX: usize = 1_048_576;
+    let mut out = Vec::new();
+    for seg in raw.split(',') {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = seg.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>())
+                && lo <= hi
+                && hi < MAX_INDEX
+            {
+                let span = hi.saturating_sub(lo).saturating_add(1);
+                let take = span.min(MAX_DECODED.saturating_sub(out.len()));
+                out.extend(lo..lo + take);
+            }
+        } else if let Ok(v) = seg.parse::<usize>()
+            && v < MAX_INDEX
+            && out.len() < MAX_DECODED
+        {
+            out.push(v);
+        }
+        if out.len() >= MAX_DECODED {
+            break;
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chart {
     /// 运行期唯一标识（跨快照克隆保持不变，供后台保存回执精准关联新建图表）
@@ -971,6 +1069,12 @@ pub struct Chart {
     pub ref_lines: Vec<ReferenceLine>,
     /// 统计分析与财务增强选项
     pub analytics: AnalyticsOpts,
+    /// 图表筛选器隐藏的 0-based 类别下标（升序去重，不影响原表单元格）
+    pub hidden_categories: Vec<usize>,
+    /// 图表筛选器「名称」页签：系列名称显示模式（自动 / 无）
+    pub series_name_mode: ChartNameSource,
+    /// 图表筛选器「名称」页签：类别名称显示模式（自动 / 无）
+    pub cat_name_mode: ChartNameSource,
     /// 标记图表配置内容已在内存中修改，保存时需要重写 `chartN.xml`（未改时原字节保留）
     pub content_dirty: bool,
     /// 来自外部 `chartExN.xml`：普通保存原样透传不降级
@@ -1015,6 +1119,9 @@ impl Default for Chart {
             },
             ref_lines: Vec::new(),
             analytics: AnalyticsOpts::default(),
+            hidden_categories: Vec::new(),
+            series_name_mode: ChartNameSource::Auto,
+            cat_name_mode: ChartNameSource::Auto,
             content_dirty: false,
             is_chartex: false,
         }
@@ -1063,6 +1170,215 @@ impl Chart {
         self.series.iter().any(|s| !s.hidden && s.secondary)
     }
 
+    /// 规范化图表筛选隐藏类别列表（严格升序且去重）。
+    pub fn normalize_filters(&mut self) {
+        self.hidden_categories.sort_unstable();
+        self.hidden_categories.dedup();
+    }
+
+    /// 判断指定 0-based 类别下标是否被图表筛选器隐藏。
+    #[inline]
+    pub fn is_category_hidden(&self, idx: usize) -> bool {
+        if self.hidden_categories.is_empty() {
+            return false;
+        }
+        if self.hidden_categories.windows(2).all(|w| w[0] < w[1]) {
+            self.hidden_categories.binary_search(&idx).is_ok()
+        } else {
+            self.hidden_categories.contains(&idx)
+        }
+    }
+
+    /// 当前图表是否存在未过滤前的原始数据点。
+    pub fn category_count(&self) -> usize {
+        self.series
+            .iter()
+            .map(|s| {
+                s.cats
+                    .len()
+                    .max(s.vals.len())
+                    .max(s.xv.len())
+                    .max(s.sizes.len())
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// 获取图表筛选器中第 `idx` 个类别的展示文本（优先取原始类别文本，散点/气泡图回退到 X 数值，最终回退为 1-based 序号）。
+    pub fn category_label_at(&self, idx: usize, sys: crate::model::DateSystem) -> String {
+        if let Some(lbl) = self
+            .series
+            .iter()
+            .filter(|s| !s.hidden)
+            .chain(self.series.iter().filter(|s| s.hidden))
+            .find_map(|s| s.cats.get(idx).filter(|c| !c.is_empty()))
+        {
+            return lbl.clone();
+        }
+        if matches!(self.kind, ChartKind::Scatter | ChartKind::Bubble)
+            && let Some(xv) = self
+                .series
+                .iter()
+                .filter(|s| !s.hidden)
+                .chain(self.series.iter().filter(|s| s.hidden))
+                .find_map(|s| s.xv.get(idx).copied().filter(|v| v.is_finite()))
+        {
+            let xfmt = self.effective_x_axis().num_fmt;
+            return crate::chart_engine::format_chart_number(xv, &xfmt, sys);
+        }
+        (idx + 1).to_string()
+    }
+
+    /// 是否激活了任意图表筛选条件（隐藏系列、隐藏类别或名称模式切换）。
+    #[inline]
+    pub fn has_any_filter(&self) -> bool {
+        !self.hidden_categories.is_empty()
+            || self.series.iter().any(|s| s.hidden)
+            || !self.series_name_mode.is_auto()
+            || !self.cat_name_mode.is_auto()
+    }
+
+    /// 统计当前有效范围内被隐藏的类别数（自动忽略越界下标）。
+    pub fn active_hidden_category_count(&self) -> usize {
+        let total = self.category_count();
+        if total == 0 || self.hidden_categories.is_empty() {
+            return 0;
+        }
+        let mut sorted: Vec<usize> = self
+            .hidden_categories
+            .iter()
+            .copied()
+            .filter(|&i| i < total)
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        sorted.len()
+    }
+
+    /// 筛选后是否仍有至少一个可见系列和可见类别（用于画布提示「已筛选隐藏全部数据」）。
+    pub fn has_visible_data_after_filter(&self) -> bool {
+        if !self.series.iter().any(|s| !s.hidden) {
+            return false;
+        }
+        let total = self.category_count();
+        if total == 0 {
+            return true;
+        }
+        self.active_hidden_category_count() < total
+    }
+
+    /// 生成供渲染、交互命中、统计摘要与 SVG 导出使用的有效图表视图。
+    ///
+    /// 未启用类别筛选或名称模式覆写时零拷贝借用 `self`（零分配）；
+    /// 启用后按 `hidden_categories` 与 `series_name_mode`/`cat_name_mode` 过滤各系列数据点并重映射逐点配色与瀑布汇总下标，
+    /// 保持系列下标不变以兼容图例点击与 `series_rgb`。
+    pub fn effective_for_display(&self) -> std::borrow::Cow<'_, Chart> {
+        if self.hidden_categories.is_empty()
+            && self.series_name_mode.is_auto()
+            && self.cat_name_mode.is_auto()
+        {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut out = self.clone();
+        let normalized_hidden: std::borrow::Cow<'_, [usize]> =
+            if self.hidden_categories.windows(2).all(|w| w[0] < w[1]) {
+                std::borrow::Cow::Borrowed(&self.hidden_categories)
+            } else {
+                let mut v = self.hidden_categories.clone();
+                v.sort_unstable();
+                v.dedup();
+                std::borrow::Cow::Owned(v)
+            };
+        let hidden = normalized_hidden.as_ref();
+        let is_hidden = |idx: usize| !hidden.is_empty() && hidden.binary_search(&idx).is_ok();
+        let remap_index = |old_idx: usize| -> Option<usize> {
+            if is_hidden(old_idx) {
+                None
+            } else {
+                let removed_before = hidden.partition_point(|&h| h < old_idx);
+                Some(old_idx.saturating_sub(removed_before))
+            }
+        };
+
+        let hide_ser_names = !self.series_name_mode.is_auto();
+        let hide_cat_names = !self.cat_name_mode.is_auto();
+
+        for s in &mut out.series {
+            if hide_ser_names {
+                s.name.clear();
+            }
+            let orig_len = s
+                .cats
+                .len()
+                .max(s.vals.len())
+                .max(s.xv.len())
+                .max(s.sizes.len());
+            if hide_cat_names {
+                s.cats = (0..orig_len)
+                    .filter(|&k| !is_hidden(k))
+                    .map(|k| (k + 1).to_string())
+                    .collect();
+            } else if !hidden.is_empty() && !s.cats.is_empty() {
+                s.cats = s
+                    .cats
+                    .iter()
+                    .enumerate()
+                    .filter(|&(k, _)| !is_hidden(k))
+                    .map(|(_, c)| c.clone())
+                    .collect();
+            }
+            if !hidden.is_empty() {
+                if !s.vals.is_empty() {
+                    s.vals = s
+                        .vals
+                        .iter()
+                        .enumerate()
+                        .filter(|&(k, _)| !is_hidden(k))
+                        .map(|(_, &v)| v)
+                        .collect();
+                }
+                if !s.xv.is_empty() {
+                    s.xv = s
+                        .xv
+                        .iter()
+                        .enumerate()
+                        .filter(|&(k, _)| !is_hidden(k))
+                        .map(|(_, &v)| v)
+                        .collect();
+                }
+                if !s.sizes.is_empty() {
+                    s.sizes = s
+                        .sizes
+                        .iter()
+                        .enumerate()
+                        .filter(|&(k, _)| !is_hidden(k))
+                        .map(|(_, &v)| v)
+                        .collect();
+                }
+                if !s.point_colors.is_empty() {
+                    s.point_colors = s
+                        .point_colors
+                        .iter()
+                        .filter_map(|&(old_idx, rgb)| remap_index(old_idx).map(|ni| (ni, rgb)))
+                        .collect();
+                }
+            }
+        }
+        if !hidden.is_empty() && !out.analytics.waterfall_totals.is_empty() {
+            out.analytics.waterfall_totals = out
+                .analytics
+                .waterfall_totals
+                .iter()
+                .filter_map(|&old_idx| remap_index(old_idx))
+                .collect();
+        }
+        // 已在衍生视图中应用筛选，清空筛选标记以保证幂等。
+        out.hidden_categories.clear();
+        out.series_name_mode = ChartNameSource::Auto;
+        out.cat_name_mode = ChartNameSource::Auto;
+        std::borrow::Cow::Owned(out)
+    }
+
     /// Lightweight metadata-only clone of this `Chart` with all per-point series arrays
     /// (`cats`, `vals`, `xv`, `sizes`) left empty. Preserves `uid`, layout/style/axis/label/
     /// analytics settings, source references, and per-series config metadata.
@@ -1107,6 +1423,9 @@ impl Chart {
             y2_axis: self.y2_axis.clone(),
             ref_lines: self.ref_lines.clone(),
             analytics: self.analytics.clone(),
+            hidden_categories: self.hidden_categories.clone(),
+            series_name_mode: self.series_name_mode,
+            cat_name_mode: self.cat_name_mode,
             content_dirty: self.content_dirty,
             is_chartex: self.is_chartex,
         }
@@ -1176,6 +1495,28 @@ impl Chart {
         self.analytics.waterfall_totals.hash(&mut h);
         self.analytics.center_kpi_title.hash(&mut h);
         self.analytics.show_center_kpi.hash(&mut h);
+        self.series_name_mode.hash(&mut h);
+        self.cat_name_mode.hash(&mut h);
+        let hclen = self.hidden_categories.len();
+        hclen.hash(&mut h);
+        if hclen <= 4096 {
+            for &idx in &self.hidden_categories {
+                idx.hash(&mut h);
+            }
+        } else {
+            for &idx in &self.hidden_categories[..16] {
+                idx.hash(&mut h);
+            }
+            for &idx in &self.hidden_categories[hclen - 16..] {
+                idx.hash(&mut h);
+            }
+            let step = (hclen / 64).max(1);
+            let mut i = 16;
+            while i < hclen - 16 {
+                self.hidden_categories[i].hash(&mut h);
+                i += step;
+            }
+        }
         self.is_chartex.hash(&mut h);
         self.ref_lines.len().hash(&mut h);
         for rl in &self.ref_lines {
@@ -2235,6 +2576,15 @@ fn parse_cellan_ext(ch: &mut Chart, xml: &str) {
                 s.hidden = bit.trim() == "1";
             }
         }
+    }
+    if let Some(v) = extract_attr(body, "hiddenCats") {
+        ch.hidden_categories = decode_hidden_categories_attr(&v);
+    }
+    if let Some(v) = extract_attr(body, "serNameMode") {
+        ch.series_name_mode = ChartNameSource::from_code(&v);
+    }
+    if let Some(v) = extract_attr(body, "catNameMode") {
+        ch.cat_name_mode = ChartNameSource::from_code(&v);
     }
     // 参考线 <cellan:refLine .../>
     let mut rscan = body;
@@ -3472,6 +3822,170 @@ mod tests {
         let h3 = chart.content_hash();
         chart.anchor = (5, 5, 20, 14);
         assert_eq!(h3, chart.content_hash());
+    }
+
+    #[test]
+    fn chart_filter_effective_display_fast_path_remapping_and_attr_codec() {
+        assert_eq!(encode_hidden_categories_attr(&[]), "");
+        assert_eq!(encode_hidden_categories_attr(&[6, 4, 0, 1, 2, 4, 7, 8]), "0-2,4,6-8");
+        assert_eq!(decode_hidden_categories_attr("0-2, 4, 6-8"), vec![0, 1, 2, 4, 6, 7, 8]);
+        // Malformed or oversized spans must be safely bounded.
+        assert!(decode_hidden_categories_attr("0-99999999,abc,5-2").is_empty());
+
+        let mut chart = Chart {
+            kind: ChartKind::Waterfall,
+            title: "汇率走势".into(),
+            series: vec![
+                Series {
+                    name: "汇率".into(),
+                    name_ref: "Sheet1!$B$1".into(),
+                    cat_ref: "Sheet1!$A$2:$A$6".into(),
+                    val_ref: "Sheet1!$B$2:$B$6".into(),
+                    cats: vec![
+                        "2024-1月".into(),
+                        "2024-2月".into(),
+                        "2024-3月".into(),
+                        "2024-4月".into(),
+                        "2024-5月".into(),
+                    ],
+                    vals: vec![1.1, 1.2, 1.3, 1.4, 1.5],
+                    xv: vec![10.0, 20.0, 30.0, 40.0, 50.0],
+                    sizes: vec![2.0, 4.0, 6.0, 8.0, 10.0],
+                    point_colors: vec![(0, [10, 20, 30]), (1, [99, 99, 99]), (4, [40, 50, 60])],
+                    ..Series::default()
+                },
+            ],
+            ..Chart::default()
+        };
+        chart.analytics.waterfall_totals = vec![1, 4];
+
+        // Zero-allocation fast path when no category filter / name override is active.
+        assert!(matches!(
+            chart.effective_for_display(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(!chart.has_any_filter());
+        assert!(chart.has_visible_data_after_filter());
+        let h_base = chart.content_hash();
+
+        // Hide categories 1 ("2024-2月") and 3 ("2024-4月").
+        chart.hidden_categories = vec![3, 1, 1];
+        chart.normalize_filters();
+        assert_eq!(chart.hidden_categories, vec![1, 3]);
+        assert!(chart.has_any_filter());
+        assert_eq!(chart.active_hidden_category_count(), 2);
+        let h_cat = chart.content_hash();
+        assert_ne!(h_base, h_cat, "hidden_categories must affect content_hash");
+
+        let disp = chart.effective_for_display();
+        assert!(matches!(disp, std::borrow::Cow::Owned(_)));
+        assert_eq!(disp.series[0].cats, vec!["2024-1月", "2024-3月", "2024-5月"]);
+        assert_eq!(disp.series[0].vals, vec![1.1, 1.3, 1.5]);
+        assert_eq!(disp.series[0].xv, vec![10.0, 30.0, 50.0]);
+        assert_eq!(disp.series[0].sizes, vec![2.0, 6.0, 10.0]);
+        assert_eq!(
+            disp.series[0].point_colors,
+            vec![(0, [10, 20, 30]), (2, [40, 50, 60])],
+            "point_colors must drop hidden indices and remap surviving indices"
+        );
+        assert_eq!(
+            disp.analytics.waterfall_totals,
+            vec![2],
+            "waterfall_totals must drop hidden index 1 and remap 4 -> 2"
+        );
+        // Idempotent second call borrows immediately.
+        assert!(matches!(
+            disp.effective_for_display(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        // Name modes override display labels without destroying source refs.
+        chart.series_name_mode = ChartNameSource::None;
+        chart.cat_name_mode = ChartNameSource::None;
+        let h_name = chart.content_hash();
+        assert_ne!(h_cat, h_name, "name modes must affect content_hash");
+        let disp2 = chart.effective_for_display();
+        assert_eq!(disp2.series[0].name, "");
+        assert_eq!(disp2.series[0].name_ref, "Sheet1!$B$1");
+        assert_eq!(disp2.series[0].cats, vec!["1", "3", "5"]);
+        assert_eq!(disp2.series[0].cat_ref, "Sheet1!$A$2:$A$6");
+
+        // Hiding all categories reports no visible data after filter.
+        chart.hidden_categories = vec![0, 1, 2, 3, 4];
+        assert!(!chart.has_visible_data_after_filter());
+    }
+
+    #[test]
+    fn chart_filter_xlsx_roundtrip_and_svg_export() {
+        let mut wb = crate::model::Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.name = "汇率".into();
+            sh.set(0, 0, crate::model::Cell { value: crate::model::Value::Text("月份".into()), ..Default::default() });
+            sh.set(0, 1, crate::model::Cell { value: crate::model::Value::Text("每笔汇率".into()), ..Default::default() });
+            sh.set(0, 2, crate::model::Cell { value: crate::model::Value::Text("基准汇率".into()), ..Default::default() });
+            for (idx, (m, v1, v2)) in [
+                ("2024-1月", 1.376, 1.350),
+                ("2024-2月", 1.364, 1.355),
+                ("2024-3月", 1.423, 1.360),
+                ("2024-4月", 1.461, 1.365),
+                ("2024-5月", 1.595, 1.370),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let r = (idx + 1) as u32;
+                sh.set(r, 0, crate::model::Cell { value: crate::model::Value::Text(m.into()), ..Default::default() });
+                sh.set(r, 1, crate::model::Cell { value: crate::model::Value::Number(v1), ..Default::default() });
+                sh.set(r, 2, crate::model::Cell { value: crate::model::Value::Number(v2), ..Default::default() });
+            }
+        }
+        let mut ch = crate::chart_engine::build_smart_chart(
+            wb.sheet(0),
+            &wb.sheet(0).name,
+            (0, 0, 5, 2),
+            "汇率趋势",
+            ChartKind::Line,
+            false,
+            Some(&wb.styles),
+            wb.date_system,
+        );
+        ch.series[1].hidden = true;
+        ch.hidden_categories = vec![1, 3]; // hide 2024-2月 and 2024-4月
+        ch.series_name_mode = ChartNameSource::None;
+        ch.content_dirty = true;
+        {
+            let sh = wb.sheet_mut(0);
+            sh.charts.push(ch);
+            sh.charts_dirty = true;
+        }
+
+        // SVG export must omit hidden categories and hidden series while rendering visible ones.
+        let svg = crate::chart_svg::render_chart_svg(
+            &wb.sheet(0).charts[0],
+            600.0,
+            360.0,
+            wb.date_system,
+        );
+        assert!(svg.contains("2024-1月") && svg.contains("2024-5月"));
+        assert!(!svg.contains("2024-2月") && !svg.contains("2024-4月"));
+        assert!(!svg.contains("基准汇率"));
+        assert!(!svg.contains("每笔汇率"), "series_name_mode=None must suppress source name in SVG");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chart_filter_roundtrip.xlsx");
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        crate::xlsx::verify_saved_package(&path).unwrap();
+
+        let reloaded = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reloaded.sheet(0).charts.len(), 1);
+        let rc = &reloaded.sheet(0).charts[0];
+        assert_eq!(rc.hidden_categories, vec![1, 3]);
+        assert!(!rc.series[0].hidden);
+        assert!(rc.series[1].hidden);
+        assert_eq!(rc.series_name_mode, ChartNameSource::None);
+        assert_eq!(rc.cat_name_mode, ChartNameSource::Auto);
+        assert_eq!(rc.series[0].cats.len(), 5, "raw source categories must stay intact on reopen");
     }
 }
 

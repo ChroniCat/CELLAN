@@ -214,6 +214,7 @@ pub(crate) struct CanvasUiRemoteGuard {
     tb_dlg_before: Option<(usize, u32)>,
     pic_crop_before: Option<(usize, String, String)>,
     chart_title_before: Option<(usize, u64)>,
+    chart_popover_before: Option<(usize, u64)>,
 }
 
 enum GuardFocusBefore {
@@ -252,6 +253,7 @@ impl CanvasUiRemoteGuard {
             tb_dlg_before: None,
             pic_crop_before: None,
             chart_title_before: None,
+            chart_popover_before: None,
         }
     }
 }
@@ -400,6 +402,14 @@ impl SheetApp {
         } else {
             None
         };
+        let chart_popover_before = if charts {
+            self.chart_studio
+                .active_popover
+                .as_ref()
+                .map(|p| (p.chart_idx, sh.charts.get(p.chart_idx).map_or(p.chart_uid, |c| c.uid.raw())))
+        } else {
+            None
+        };
         CanvasUiRemoteGuard {
             active: true,
             sheet_idx: cur_si,
@@ -411,6 +421,7 @@ impl SheetApp {
             tb_dlg_before,
             pic_crop_before,
             chart_title_before,
+            chart_popover_before,
         }
     }
 
@@ -432,6 +443,7 @@ impl SheetApp {
             self.dialogs.collab_chart_app.tb_dlg = None;
             self.dialogs.collab_chart_app.pic_crop_dlg = None;
             self.chart_studio.inline_title_modal = None;
+            self.chart_studio.active_popover = None;
             self.clear_canvas_focus();
             return;
         }
@@ -507,6 +519,18 @@ impl SheetApp {
                 }
             } else {
                 self.chart_studio.inline_title_modal = None;
+            }
+        }
+        if let Some((old_idx, old_uid)) = guard.chart_popover_before {
+            if let Some(ni) = remap_chart(&self.wb, old_idx, old_uid) {
+                if let Some(pop) = self.chart_studio.active_popover.as_mut() {
+                    pop.chart_idx = ni;
+                    if let Some(ch) = self.wb.sheet(si).charts.get(ni) {
+                        pop.chart_uid = ch.uid.raw();
+                    }
+                }
+            } else {
+                self.chart_studio.active_popover = None;
             }
         }
 

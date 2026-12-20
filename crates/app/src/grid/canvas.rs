@@ -875,6 +875,11 @@ impl SheetApp {
         let mut chart_ui_consumed = false;
         let mut pending_chart_interaction: Option<(usize, chart_view::ChartInteractionOut)> = None;
         let mut pending_pivot_chart_filter: Option<(u64, sheetcore::pivot_engine::PivotFilterTarget, egui::Pos2)> = None;
+        if !dumping {
+            self.chart_studio.last_ui_pass = ctx.cumulative_pass_nr();
+            self.chart_studio.last_selected_chart_rect = None;
+            self.chart_studio.last_side_bar_rect = None;
+        }
         if self.wb.sheet(self.sheet_idx).charts.is_empty() {
             if self.caches.cf_inputs.has_charts_cache() {
                 self.caches.cf_inputs.clear_charts_cache();
@@ -1100,9 +1105,13 @@ impl SheetApp {
                             }
                         }
                     }
+                    if !dumping && self.interaction.selected_chart() == Some(ci) {
+                        self.chart_studio.last_selected_chart_rect = Some(rect);
+                    }
                     if !dumping && self.interaction.chart_drag.is_none() && (hovered_object == Some((true,ci)) || self.interaction.selected_chart() == Some(ci)) {
                         let sh = &self.wb.sheets[self.sheet_idx];
                         let ch = &sh.charts[ci];
+                        let is_selected = self.interaction.selected_chart() == Some(ci);
                         let overlay_cache_key = if self.chart_studio.pending_undo.is_some() {
                             None
                         } else {
@@ -1113,18 +1122,37 @@ impl SheetApp {
                                 sh.cell_revision(),
                             ))
                         };
-                        let out = chart_view::paint_chart_interactive_overlay_for_surface_cached(
+                        let active_popover_kind = self
+                            .chart_studio
+                            .active_popover
+                            .as_ref()
+                            .filter(|p| p.chart_idx == ci && p.chart_uid == ch.uid.raw())
+                            .map(|p| p.kind());
+                        let other_modal_open =
+                            self.chrome.dialog_modal && self.chart_studio.active_popover.is_none();
+                        let side_controls = chart_view::ChartSideControlsState {
+                            active_popover: active_popover_kind,
+                            studio_open: self.is_non_ai_sidebar_open(
+                                crate::app_state::RightSidebarSlot::ChartStudio,
+                            ),
+                            hide_floating_bars: readonly || other_modal_open,
+                        };
+                        let out = chart_view::paint_chart_interactive_overlay_for_surface_with_controls(
                             &p2,
                             rect,
                             ch,
                             ptr_pos.filter(|_| hovered_object == Some((true,ci))),
                             click_pos.filter(|_| hovered_object == Some((true,ci))),
                             dbl_pos.filter(|_| hovered_object == Some((true,ci))),
-                            self.interaction.selected_chart() == Some(ci),
+                            is_selected,
                             date_sys,
                             dark_canvas,
                             overlay_cache_key,
+                            side_controls,
                         );
+                        if is_selected {
+                            self.chart_studio.last_side_bar_rect = out.side_bar_rect;
+                        }
                         if out.hovered {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         }

@@ -3961,6 +3961,28 @@ pub(crate) fn charts_fingerprint(charts: &[sheetcore::charts::Chart]) -> u64 {
         ch.analytics.waterfall_totals.hash(&mut h);
         ch.analytics.center_kpi_title.hash(&mut h);
         ch.analytics.show_center_kpi.hash(&mut h);
+        ch.series_name_mode.hash(&mut h);
+        ch.cat_name_mode.hash(&mut h);
+        let hclen = ch.hidden_categories.len();
+        hclen.hash(&mut h);
+        if hclen <= 4096 {
+            for &idx in &ch.hidden_categories {
+                idx.hash(&mut h);
+            }
+        } else {
+            for &idx in &ch.hidden_categories[..16] {
+                idx.hash(&mut h);
+            }
+            for &idx in &ch.hidden_categories[hclen - 16..] {
+                idx.hash(&mut h);
+            }
+            let step = (hclen / 64).max(1);
+            let mut i = 16;
+            while i < hclen - 16 {
+                ch.hidden_categories[i].hash(&mut h);
+                i += step;
+            }
+        }
         ch.ref_lines.len().hash(&mut h);
         for rl in &ch.ref_lines {
             rl.label.hash(&mut h);

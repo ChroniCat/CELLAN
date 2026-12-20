@@ -523,6 +523,18 @@ impl SheetApp {
                     .is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::ChartStudio)
                     && self.chart_at_sel().is_some();
             }
+            "ChartFilter" => {
+                let ch = self.chart_at_sel();
+                let pop_open = self
+                    .chart_studio
+                    .active_popover
+                    .as_ref()
+                    .is_some_and(|p| p.kind() == crate::chart_view::ChartSidePopoverKind::Filter);
+                st.checked = pop_open || ch.is_some_and(sheetcore::charts::Chart::has_any_filter);
+                st.enabled = ch.is_some_and(|c| {
+                    !c.is_chartex && !matches!(c.kind, sheetcore::charts::ChartKind::Unknown)
+                });
+            }
             "ChartToggleLabels" => {
                 let ch = self.chart_at_sel();
                 st.checked =
@@ -2356,6 +2368,7 @@ impl SheetApp {
             }
             "ChartSwitchRowCol" => self.switch_selected_chart_row_col(),
             "ChartCycleTheme" => self.cycle_selected_chart_theme(),
+            "ChartFilter" => self.open_chart_filter_for_selected(ctx),
             "ChartToggleLabels" => self.toggle_selected_chart_labels(),
             "ChartToggleTrendline" => self.toggle_selected_chart_trendline(),
             "ChartExportSvg" => {
