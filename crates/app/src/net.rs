@@ -696,6 +696,9 @@ const LIVE_FRAME_HARD_CAP: usize = 32_768;
 const LIVE_FRAME_HARD_BYTES: usize = 64 * 1024 * 1024;
 const LIVE_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(20);
 const WRITE_DENY_OP_CHUNK: usize = 2_048;
+const HOST_DISPATCH_BACKPRESSURE_HIGH_BYTES: usize = 32 * 1024 * 1024;
+const HOST_DISPATCH_BACKPRESSURE_LOW_BYTES: usize = 16 * 1024 * 1024;
+const HOST_DISPATCH_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_millis(250);
 
 /// Large `Msg::StylePaletteOp` batches above this size skip per-cell `CellStyle::clone()`
 /// expansion and flow directly into `NetEvent::StylePalette` / `ConfirmedStylePalette`
@@ -714,6 +717,11 @@ fn live_frame_estimated_bytes(frame: &LiveFrame) -> usize {
 }
 
 struct PeerLiveQueueInner {
+    /// Priority control lane (F05): pure lock / rejection control frames preempt queued
+    /// bulk frames on the peer socket while preserving strict FIFO within each lane.
+    /// Causal data frames (`Watermark`, `Flush`, `SortCommitted`, `WriteDeny`, cells/styles)
+    /// ALWAYS stay in `queue`.
+    priority: std::collections::VecDeque<(LiveFrame, usize)>,
     queue: std::collections::VecDeque<(LiveFrame, usize)>,
     queued_bytes: usize,
     closed: bool,
@@ -750,6 +758,7 @@ impl PeerLiveQueue {
         Self {
             state: Arc::new((
                 Mutex::new(PeerLiveQueueInner {
+                    priority: std::collections::VecDeque::new(),
                     queue: std::collections::VecDeque::with_capacity(soft_cap.min(256)),
                     queued_bytes: 0,
                     closed: false,
@@ -774,7 +783,8 @@ impl PeerLiveQueue {
         if g.closed {
             return Err(PeerPushError::Closed);
         }
-        if g.queue.len() >= self.hard_cap || g.queued_bytes.saturating_add(est) > self.hard_bytes {
+        let total_len = g.priority.len().saturating_add(g.queue.len());
+        if total_len >= self.hard_cap || g.queued_bytes.saturating_add(est) > self.hard_bytes {
             return Err(PeerPushError::Overflow);
         }
         if g.queue.len() >= self.soft_cap && !g.in_intro {
@@ -785,6 +795,25 @@ impl PeerLiveQueue {
         }
         g.queued_bytes = g.queued_bytes.saturating_add(est);
         g.queue.push_back((frame, est));
+        cvar.notify_one();
+        Ok(())
+    }
+
+    /// Enqueues a pure control frame (`LockOk`/`LockDeny`/`LockRelease`/*Rejected) into the
+    /// peer's priority lane so it preempts backlogged bulk frames without waiting behind them (F05).
+    fn try_push_priority(&self, frame: LiveFrame) -> Result<(), PeerPushError> {
+        let est = live_frame_estimated_bytes(&frame);
+        let (lock, cvar) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return Err(PeerPushError::Closed);
+        }
+        let total_len = g.priority.len().saturating_add(g.queue.len());
+        if total_len >= self.hard_cap || g.queued_bytes.saturating_add(est) > self.hard_bytes {
+            return Err(PeerPushError::Overflow);
+        }
+        g.queued_bytes = g.queued_bytes.saturating_add(est);
+        g.priority.push_back((frame, est));
         cvar.notify_one();
         Ok(())
     }
@@ -824,10 +853,13 @@ impl PeerLiveQueue {
     fn recv(&self) -> Option<LiveFrame> {
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while g.queue.is_empty() && !g.closed {
+        while g.priority.is_empty() && g.queue.is_empty() && !g.closed {
             g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
         }
-        let (frame, est) = g.queue.pop_front()?;
+        let (frame, est) = g
+            .priority
+            .pop_front()
+            .or_else(|| g.queue.pop_front())?;
         g.queued_bytes = g.queued_bytes.saturating_sub(est);
         match frame {
             LiveFrame::PumpCursors => g.cursor_wake_pending = false,
@@ -840,7 +872,10 @@ impl PeerLiveQueue {
     fn try_recv(&self) -> Option<LiveFrame> {
         let (lock, _) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (frame, est) = g.queue.pop_front()?;
+        let (frame, est) = g
+            .priority
+            .pop_front()
+            .or_else(|| g.queue.pop_front())?;
         g.queued_bytes = g.queued_bytes.saturating_sub(est);
         match frame {
             LiveFrame::PumpCursors => g.cursor_wake_pending = false,
@@ -874,6 +909,7 @@ impl PeerLiveQueue {
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.closed = true;
+        g.priority.clear();
         g.queue.clear();
         g.queued_bytes = 0;
         g.cursor_wake_pending = false;
@@ -964,7 +1000,15 @@ impl LiveSender {
     }
 
     fn try_push(&self, frame: LiveFrame) -> Result<(), ()> {
-        match self.queue.try_push(frame) {
+        self.handle_push_result(self.queue.try_push(frame))
+    }
+
+    fn try_push_priority(&self, frame: LiveFrame) -> Result<(), ()> {
+        self.handle_push_result(self.queue.try_push_priority(frame))
+    }
+
+    fn handle_push_result(&self, res: Result<(), PeerPushError>) -> Result<(), ()> {
+        match res {
             Ok(()) => Ok(()),
             Err(PeerPushError::Overflow) => {
                 if !self.overflowed.swap(true, Ordering::AcqRel) {
@@ -989,12 +1033,20 @@ impl LiveSender {
         self.try_push(LiveFrame::Line(line))
     }
 
+    fn send_priority(&self, line: String) -> Result<(), ()> {
+        self.try_push_priority(LiveFrame::Line(line))
+    }
+
     fn send_compact(&self, raw: Vec<u8>) -> Result<(), ()> {
         self.try_push(LiveFrame::Compact(raw))
     }
 
     fn send_prepared(&self, payload: Arc<sheetcore::wire::PreparedPayload>) -> Result<(), ()> {
         self.try_push(LiveFrame::Prepared(payload))
+    }
+
+    fn send_priority_prepared(&self, payload: Arc<sheetcore::wire::PreparedPayload>) -> Result<(), ()> {
+        self.try_push_priority(LiveFrame::Prepared(payload))
     }
 
     fn send_frame(&self, frame: LiveFrame) -> Result<(), ()> {
@@ -1316,10 +1368,23 @@ fn build_host_media_entries(
 
 /// 分发同一明文帧给多个在线 peer：按活跃压缩编码最多预压缩 2 份（LZ4 / Deflate）并通过 `Arc<PreparedPayload>` 共享。
 fn fanout_line_to(peers: &[LiveSender], line: String) {
+    fanout_line_to_lane(peers, line, false);
+}
+
+/// 分发高优纯控制明文帧至各 peer 的 `PeerLiveQueue.priority` 优先槽（F05）。
+fn fanout_priority_line_to(peers: &[LiveSender], line: String) {
+    fanout_line_to_lane(peers, line, true);
+}
+
+fn fanout_line_to_lane(peers: &[LiveSender], line: String, priority: bool) {
     match peers.len() {
         0 => {}
         1 => {
-            let _ = peers[0].send(line);
+            if priority {
+                let _ = peers[0].send_priority(line);
+            } else {
+                let _ = peers[0].send(line);
+            }
         }
         _ => {
             let any_lz4 = peers.iter().any(LiveSender::uses_lz4);
@@ -1343,7 +1408,11 @@ fn fanout_line_to(peers: &[LiveSender], line: String) {
                     deflate_prep.as_ref()
                 };
                 if let Some(p) = prep {
-                    let _ = peer.send_prepared(Arc::clone(p));
+                    if priority {
+                        let _ = peer.send_priority_prepared(Arc::clone(p));
+                    } else {
+                        let _ = peer.send_prepared(Arc::clone(p));
+                    }
                 }
             }
         }
@@ -1486,6 +1555,115 @@ fn is_priority_host_cmd(cmd: &Cmd) -> bool {
             )
         )
     )
+}
+
+/// Pure lock/rejection control messages safe to enter `PeerLiveQueue.priority` ahead of
+/// backlogged bulk frames on each peer's TCP writer (F05).
+///
+/// Causal state-bearing frames (`Watermark`, `Flush`, `SortCommitted`, `WriteDeny`,
+/// `StructureRevision`, `AxisStyleSpanSnapshot`, cells/styles) MUST remain in the bulk lane.
+fn is_peer_priority_control_msg(msg: &Msg) -> bool {
+    matches!(
+        msg,
+        Msg::LockOk { .. }
+            | Msg::LockDeny { .. }
+            | Msg::LockRelease { .. }
+            | Msg::RangeUnlockResult { .. }
+            | Msg::StructuralRejected { .. }
+            | Msg::CellShiftRejected { .. }
+            | Msg::RoomTxRejected { .. }
+            | Msg::PivotSyncRejected { .. }
+            | Msg::SaveRejected { .. }
+            | Msg::AuditModeRejected { .. }
+    )
+}
+
+/// Inbound bulk-write message types subject to pre-`room_order` reader backpressure
+/// when `HostDispatchQueue` bulk bytes cross the high-water threshold (F05).
+fn is_bulk_write_inbound_msg(msg: &Msg) -> bool {
+    matches!(
+        msg,
+        Msg::Op(_)
+            | Msg::Ops { .. }
+            | Msg::StyleOp { .. }
+            | Msg::StylePaletteOp { .. }
+            | Msg::AxisStyleOp { .. }
+            | Msg::AxisStyleSpanOp { .. }
+            | Msg::SortData { .. }
+            | Msg::CellShiftRequest { .. }
+            | Msg::RoomTxRequest { .. }
+            | Msg::PivotSyncRequest { .. }
+    )
+}
+
+/// Estimated queued byte weight of a host `Cmd` for dispatch queue metrics and
+/// pre-`room_order` backpressure (F05).
+fn cmd_estimated_bytes(cmd: &Cmd) -> usize {
+    let ops_bytes = |ops: &[Op]| -> usize {
+        ops.iter()
+            .map(|o| o.value.text_payload_len() + o.formula.as_deref().map_or(0, str::len) + 96)
+            .sum::<usize>()
+            .saturating_add(64)
+    };
+    let shared_ops_bytes = |ops: &[Arc<Op>]| -> usize {
+        ops.iter()
+            .map(|o| o.value.text_payload_len() + o.formula.as_deref().map_or(0, str::len) + 96)
+            .sum::<usize>()
+            .saturating_add(64)
+    };
+    match cmd {
+        Cmd::Broadcast(s) | Cmd::SendTo(_, s) => s.len().saturating_add(64),
+        Cmd::SendPrepared(_, p) => p.payload_len().saturating_add(64),
+        Cmd::Cells(ops) => ops_bytes(ops),
+        Cmd::SharedCells(ops) => shared_ops_bytes(ops),
+        Cmd::Deliver(_, change) => match change {
+            RoomChange::Cells(ops) => ops_bytes(ops),
+            RoomChange::SharedCells(ops) => shared_ops_bytes(ops),
+            RoomChange::PreEncodedLine(s) => s.len().saturating_add(64),
+            RoomChange::RoomTxCommittedPreEncoded { patch_json, .. } => {
+                patch_json.len().saturating_add(128)
+            }
+            RoomChange::HostPivotSync { .. } => 16_384,
+            RoomChange::Sort(batch) => batch
+                .ops
+                .len()
+                .saturating_mul(128)
+                .saturating_add(batch.styles.len().saturating_mul(16))
+                .saturating_add(256),
+            RoomChange::Correction(corr) => corr
+                .batch
+                .ops
+                .len()
+                .saturating_mul(128)
+                .saturating_add(corr.batch.styles.len().saturating_mul(16))
+                .saturating_add(256),
+            RoomChange::AxisStyleSpans { patch, .. } => patch
+                .total_indices()
+                .min(65_536)
+                .saturating_mul(16)
+                .saturating_add(256),
+            RoomChange::Message(msg) => match msg {
+                Msg::StylePaletteOp { palette, items, .. } => palette
+                    .len()
+                    .saturating_mul(128)
+                    .saturating_add(items.len().saturating_mul(12))
+                    .saturating_add(128),
+                Msg::StyleOp { items, .. } => items.len().saturating_mul(128).saturating_add(128),
+                Msg::WriteDeny {
+                    revert_ops,
+                    revert_styles,
+                    ..
+                } => revert_ops
+                    .len()
+                    .saturating_mul(128)
+                    .saturating_add(revert_styles.len().saturating_mul(128))
+                    .saturating_add(256),
+                Msg::AuditSync { payload_b64, .. } => payload_b64.len().saturating_add(128),
+                _ => 256,
+            },
+        },
+        _ => 128,
+    }
 }
 
 fn ordinary_sort_frames(batch: &SortBatch, to_host: bool, batched: bool, mut send: impl FnMut(String) -> bool) -> bool {
@@ -8781,6 +8959,13 @@ fn proof_matches(got: &str, expect: &str) -> bool {
 impl Net {
     pub(crate) fn handle_id(&self) -> u64 { self.handle_id }
 
+    /// Live depth, queued byte estimate, high-water mark, and backpressure wait telemetry
+    /// of the host command dispatch queue (F05). Returns `None` on guest sessions.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn host_dispatch_stats(&self) -> Option<net_cursor::HostDispatchStats> {
+        self.host_dispatch.as_ref().map(net_cursor::HostDispatchQueue::stats)
+    }
+
     pub fn is_live(&self) -> bool {
         self.hosting || self.connected.load(Ordering::SeqCst)
     }
@@ -12313,6 +12498,305 @@ pub fn host_on_with_session(
     host_initialized(listener, site, name, doc, password, session_id, started_ms, |_| {})
 }
 
+fn dispatch_host_cmd(
+    cmd: Cmd,
+    roster: &Mutex<RoomRoster>,
+    dispatch_events: &EvtTx,
+    alive: &Arc<AtomicBool>,
+    host_dispatch: &net_cursor::HostDispatchQueue<Cmd>,
+    #[cfg(test)] block_exit_flush_for_dispatcher: &AtomicBool,
+) -> bool {
+    match cmd {
+        Cmd::Cells(ops) => {
+            let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
+            if !senders.is_empty() {
+                let shared: Vec<Arc<Op>> = ops.into_iter().map(Arc::new).collect();
+                shared_cell_frames_to_peers(&shared, &senders);
+            }
+        }
+        Cmd::SharedCells(ops) => {
+            let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
+            shared_cell_frames_to_peers(&ops, &senders);
+        }
+        Cmd::BroadcastMsg(msg) => {
+            let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
+            fanout_msg_to(&senders, &msg);
+        }
+        Cmd::GuestStructure(..)
+        | Cmd::GuestStructureLine(..)
+        | Cmd::GuestCellShiftRequest { .. }
+        | Cmd::GuestRoomTxRequest { .. }
+        | Cmd::GuestPivotSyncRequest { .. }
+        | Cmd::Sort(..)
+        | Cmd::MediaGet { .. }
+        | Cmd::MediaCancel { .. }
+        | Cmd::PumpUpdate => {
+            unreachable!("guest command on host")
+        }
+        Cmd::Style(_) => unreachable!("client style dispatch is guest-only"),
+        Cmd::Deliver(peers, change) => {
+            let send = |line: String| {
+                fanout_line_to(&peers, line);
+            };
+            match change {
+                RoomChange::Sort(batch) => {
+                    for peer in &peers {
+                        let _ = peer.send_frame(LiveFrame::Sort(batch.clone()));
+                    }
+                }
+                RoomChange::Correction(correction) => {
+                    for peer in &peers {
+                        let _ = peer.send_frame(LiveFrame::Correction(correction.clone()));
+                    }
+                }
+                RoomChange::Cells(ops) => {
+                    let shared: Vec<Arc<Op>> = ops.into_iter().map(Arc::new).collect();
+                    shared_cell_frames_to_peers(&shared, &peers);
+                }
+                RoomChange::SharedCells(ops) => {
+                    shared_cell_frames_to_peers(&ops, &peers);
+                }
+                RoomChange::PreEncodedLine(line) => {
+                    send(line);
+                }
+                RoomChange::RoomTxCommittedPreEncoded {
+                    site,
+                    id,
+                    phase,
+                    first_ts,
+                    seq,
+                    patch_json,
+                } => {
+                    send(cell_shift::encode_room_tx_committed_line(
+                        site,
+                        id,
+                        phase,
+                        first_ts,
+                        seq,
+                        &patch_json,
+                    ));
+                }
+                RoomChange::HostPivotSync {
+                    site,
+                    id,
+                    first_ts,
+                    seq,
+                    patch,
+                    #[cfg(test)]
+                    ser_counter,
+                } => match cell_shift::serialize_pivot_sync_bounded(&patch) {
+                    Ok(patch_json) => {
+                        #[cfg(test)]
+                        ser_counter.fetch_add(1, Ordering::AcqRel);
+                        send(cell_shift::encode_pivot_sync_committed_line(
+                            site,
+                            id,
+                            first_ts,
+                            seq,
+                            &patch_json,
+                        ));
+                    }
+                    Err(_) => {
+                        if let Ok(resync) = serde_json::to_string(&Msg::CellShiftResync) {
+                            send(resync);
+                        }
+                        let _ = dispatch_events
+                            .send(NetEvent::Error("透视表同步负载超出上限".into()));
+                    }
+                },
+                RoomChange::AxisStyleSpans {
+                    site,
+                    sheet,
+                    ts,
+                    patch,
+                } => {
+                    let (span_peers, legacy_peers): (Vec<_>, Vec<_>) = peers
+                        .iter()
+                        .cloned()
+                        .partition(LiveSender::supports_axis_spans);
+                    for (targets, axis_spans) in [(&span_peers, true), (&legacy_peers, false)] {
+                        if targets.is_empty() {
+                            continue;
+                        }
+                        if !send_style_message(
+                            Msg::AxisStyleSpanOp {
+                                site,
+                                sheet,
+                                ts,
+                                patch: patch.clone(),
+                            },
+                            axis_spans,
+                            |line| {
+                                fanout_line_to(targets, line);
+                                true
+                            },
+                            || {},
+                        ) {
+                            let _ = dispatch_events
+                                .send(NetEvent::Error("协作修改未能完整发送".into()));
+                        }
+                    }
+                }
+                RoomChange::Message(msg) => match &msg {
+                    Msg::Watermark { .. } | Msg::CursorMsg(_) | Msg::MergeOp { .. } => {
+                        fanout_msg_to(&peers, &msg);
+                    }
+                    _ if is_peer_priority_control_msg(&msg) => {
+                        if let Ok(line) = serde_json::to_string(&msg) {
+                            fanout_priority_line_to(&peers, line);
+                        }
+                    }
+                    Msg::StylePaletteOp {
+                        site,
+                        sheet,
+                        ts,
+                        palette,
+                        items,
+                    } if items.len() <= sheetcore::sync::MAX_BATCH_ITEMS => {
+                        let (palette_peers, plain_peers): (Vec<_>, Vec<_>) = peers
+                            .iter()
+                            .cloned()
+                            .partition(|p| p.palette_styles.load(Ordering::Acquire));
+                        let (compact_peers, legacy_peers): (Vec<_>, Vec<_>) = palette_peers
+                            .into_iter()
+                            .partition(LiveSender::is_compact_v3);
+                        if !plain_peers.is_empty()
+                            && !send_plain_palette_styles(
+                                *site,
+                                *sheet,
+                                *ts,
+                                palette,
+                                items,
+                                MAX_PLAIN_LINE,
+                                |line| {
+                                    fanout_line_to(&plain_peers, line);
+                                    true
+                                },
+                            )
+                        {
+                            let _ = dispatch_events
+                                .send(NetEvent::Error("协作修改未能完整发送".into()));
+                        }
+                        if !compact_peers.is_empty() {
+                            let mut raw = sheetcore::sync::encode_msg_compact(&msg);
+                            if raw.len() <= MAX_PLAIN_LINE {
+                                let any_lz4 = compact_peers.iter().any(LiveSender::uses_lz4);
+                                let any_deflate = compact_peers.iter().any(|p| !p.uses_lz4());
+                                let lz4_prep = any_lz4.then(|| {
+                                    let bytes = if any_deflate {
+                                        raw.clone()
+                                    } else {
+                                        std::mem::take(&mut raw)
+                                    };
+                                    sheetcore::wire::prepare_compact_payload_with_codec(
+                                        bytes,
+                                        sheetcore::wire::WireCompression::Lz4,
+                                    )
+                                });
+                                let deflate_prep = any_deflate.then(|| {
+                                    sheetcore::wire::prepare_compact_payload_with_codec(
+                                        raw,
+                                        sheetcore::wire::WireCompression::Deflate,
+                                    )
+                                });
+                                for p in &compact_peers {
+                                    let prep = if p.uses_lz4() {
+                                        lz4_prep.as_ref()
+                                    } else {
+                                        deflate_prep.as_ref()
+                                    };
+                                    if let Some(prep) = prep {
+                                        let _ = p.send_prepared(Arc::clone(prep));
+                                    }
+                                }
+                            } else {
+                                let send_c = |line: String| {
+                                    fanout_line_to(&compact_peers, line);
+                                    true
+                                };
+                                if !send_room_message(msg.clone(), MAX_PLAIN_LINE, send_c, || {}) {
+                                    let _ = dispatch_events
+                                        .send(NetEvent::Error("协作修改未能完整发送".into()));
+                                }
+                            }
+                        }
+                        if !legacy_peers.is_empty() {
+                            let send_l = |line: String| {
+                                fanout_line_to(&legacy_peers, line);
+                                true
+                            };
+                            if !send_room_message(msg, MAX_PLAIN_LINE, send_l, || {}) {
+                                let _ = dispatch_events
+                                    .send(NetEvent::Error("协作修改未能完整发送".into()));
+                            }
+                        }
+                    }
+                    _ => {
+                        if !send_room_message(
+                            msg,
+                            MAX_PLAIN_LINE,
+                            |line| {
+                                send(line);
+                                true
+                            },
+                            || {},
+                        ) {
+                            let _ = dispatch_events
+                                .send(NetEvent::Error("协作修改未能完整发送".into()));
+                        }
+                    }
+                },
+            }
+        }
+        Cmd::Broadcast(s) => {
+            let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
+            fanout_line_to(&senders, s);
+        }
+        Cmd::SendTo(target_site, s) => {
+            let target = roster
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sender_of(target_site);
+            if let Some(tx) = target {
+                let _ = tx.send(s);
+            }
+        }
+        Cmd::SendPrepared(target_site, prepared) => {
+            let target = roster
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sender_of(target_site);
+            if let Some(tx) = target {
+                let _ = tx.send_prepared(prepared);
+            }
+        }
+        Cmd::Flush(guard) => {
+            #[cfg(test)]
+            if block_exit_flush_for_dispatcher.load(Ordering::Acquire) {
+                let alive_wait = alive.clone();
+                std::thread::spawn(move || {
+                    while alive_wait.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    drop(guard);
+                });
+                return true;
+            }
+            // Wait for any already-queued priority control commands to hand off before
+            // placing the Flush barrier onto per-peer queues (never deadlocks).
+            host_dispatch.wait_priority_idle();
+            // Deliver commands ahead of this marker have already handed
+            // their frames to these FIFO queues. Never wait on the dispatcher.
+            let peers = lock_unpoison(roster).all_senders();
+            for peer in peers {
+                let _ = peer.send_frame(LiveFrame::Flush(PeerFlush(Some(guard.clone()))));
+            }
+        }
+        Cmd::Stop => return false,
+    }
+    true
+}
+
 fn host_initialized(
     listener: TcpListener, site: u32, name: String, doc: String, password: String,
     session_id: String, started_ms: u64, initialize: impl FnOnce(&Net),
@@ -12397,7 +12881,7 @@ fn host_initialized(
     #[cfg(test)]
     let block_exit_flush_for_test = Arc::new(AtomicBool::new(false));
 
-    // 命令桥接线程：零压缩零 I/O，仅按 FIFO 将 mpsc 批量命令送入 HostDispatchQueue 双通道队列
+    // 命令桥接线程：零压缩零 I/O，仅按 FIFO 将 mpsc 批量命令按估算字节权重送入 HostDispatchQueue 双通道队列
     {
         let bridge_dispatch = host_dispatch.clone();
         spawn_collecting_thread(move || {
@@ -12406,17 +12890,45 @@ fn host_initialized(
                     bridge_dispatch.stop();
                     return;
                 }
+                let weight = cmd_estimated_bytes(&cmd);
                 if is_priority_host_cmd(&cmd) {
-                    let _ = bridge_dispatch.push_priority(cmd);
+                    let _ = bridge_dispatch.push_priority_weighted(cmd, weight);
                 } else {
-                    let _ = bridge_dispatch.push_bulk(cmd);
+                    let _ = bridge_dispatch.push_bulk_weighted(cmd, weight);
                 }
             }
             bridge_dispatch.stop();
         });
     }
 
-    // 广播与定向单播分发（双车道：高优控制帧严格先于大批量压缩帧出队）
+    // F05: 独立高优控制分发线程——即便大批量分发线程正在压缩/序列化巨型批次，
+    // LockOk/LockDeny/LockRelease/拒绝回执仍立即出队并直入目标 peer 的优先控制槽，消除单线程队头阻塞。
+    {
+        let roster = roster.clone();
+        let dispatch_events = evt_tx.clone();
+        let alive = alive.clone();
+        let priority_rx = host_dispatch.clone();
+        #[cfg(test)]
+        let block_exit_flush_for_priority = block_exit_flush_for_test.clone();
+        spawn_collecting_thread(move || {
+            while let Some((cmd, _flight)) = priority_rx.recv_priority() {
+                if !alive.load(Ordering::SeqCst) {
+                    break;
+                }
+                dispatch_host_cmd(
+                    cmd,
+                    &roster,
+                    &dispatch_events,
+                    &alive,
+                    &priority_rx,
+                    #[cfg(test)]
+                    &block_exit_flush_for_priority,
+                );
+            }
+        });
+    }
+
+    // 批量分发线程（严格 FIFO：单元格、样式、Watermark、SortCommitted 与 Flush 屏障）
     {
         let roster = roster.clone();
         let dispatch_events = evt_tx.clone();
@@ -12425,252 +12937,20 @@ fn host_initialized(
         #[cfg(test)]
         let block_exit_flush_for_dispatcher = block_exit_flush_for_test.clone();
         spawn_collecting_thread(move || {
-            while let Some(cmd) = dispatch_rx.recv_next() {
+            while let Some(cmd) = dispatch_rx.recv_bulk() {
                 if !alive.load(Ordering::SeqCst) {
                     break;
                 }
-                match cmd {
-                    Cmd::Cells(ops) => {
-                        let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
-                        if !senders.is_empty() {
-                            let shared: Vec<Arc<Op>> = ops.into_iter().map(Arc::new).collect();
-                            shared_cell_frames_to_peers(&shared, &senders);
-                        }
-                    }
-                    Cmd::SharedCells(ops) => {
-                        let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
-                        shared_cell_frames_to_peers(&ops, &senders);
-                    }
-                    Cmd::BroadcastMsg(msg) => {
-                        let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
-                        fanout_msg_to(&senders, &msg);
-                    }
-                    Cmd::GuestStructure(..)
-                    | Cmd::GuestStructureLine(..)
-                    | Cmd::GuestCellShiftRequest { .. }
-                    | Cmd::GuestRoomTxRequest { .. }
-                    | Cmd::GuestPivotSyncRequest { .. }
-                    | Cmd::Sort(..)
-                    | Cmd::MediaGet { .. }
-                    | Cmd::MediaCancel { .. }
-                    | Cmd::PumpUpdate => {
-                        unreachable!("guest command on host")
-                    }
-                    Cmd::Style(_) => unreachable!("client style dispatch is guest-only"),
-                    Cmd::Deliver(peers, change) => {
-                        let send = |line: String| {
-                            fanout_line_to(&peers, line);
-                        };
-                        match change {
-                            RoomChange::Sort(batch) => {
-                                for peer in &peers {
-                                    let _ = peer.send_frame(LiveFrame::Sort(batch.clone()));
-                                }
-                            }
-                            RoomChange::Correction(correction) => {
-                                for peer in &peers {
-                                    let _ = peer.send_frame(LiveFrame::Correction(correction.clone()));
-                                }
-                            }
-                            RoomChange::Cells(ops) => {
-                                let shared: Vec<Arc<Op>> = ops.into_iter().map(Arc::new).collect();
-                                shared_cell_frames_to_peers(&shared, &peers);
-                            }
-                            RoomChange::SharedCells(ops) => {
-                                shared_cell_frames_to_peers(&ops, &peers);
-                            }
-                            RoomChange::PreEncodedLine(line) => {
-                                send(line);
-                            }
-                            RoomChange::RoomTxCommittedPreEncoded {
-                                site,
-                                id,
-                                phase,
-                                first_ts,
-                                seq,
-                                patch_json,
-                            } => {
-                                send(cell_shift::encode_room_tx_committed_line(
-                                    site,
-                                    id,
-                                    phase,
-                                    first_ts,
-                                    seq,
-                                    &patch_json,
-                                ));
-                            }
-                            RoomChange::HostPivotSync {
-                                site,
-                                id,
-                                first_ts,
-                                seq,
-                                patch,
-                                #[cfg(test)]
-                                ser_counter,
-                            } => match cell_shift::serialize_pivot_sync_bounded(&patch) {
-                                Ok(patch_json) => {
-                                    #[cfg(test)]
-                                    ser_counter.fetch_add(1, Ordering::AcqRel);
-                                    send(cell_shift::encode_pivot_sync_committed_line(
-                                        site,
-                                        id,
-                                        first_ts,
-                                        seq,
-                                        &patch_json,
-                                    ));
-                                }
-                                Err(_) => {
-                                    if let Ok(resync) = serde_json::to_string(&Msg::CellShiftResync)
-                                    {
-                                        send(resync);
-                                    }
-                                    let _ = dispatch_events
-                                        .send(NetEvent::Error("透视表同步负载超出上限".into()));
-                                }
-                            },
-                            RoomChange::AxisStyleSpans {
-                                site,
-                                sheet,
-                                ts,
-                                patch,
-                            } => {
-                                let (span_peers, legacy_peers): (Vec<_>, Vec<_>) = peers
-                                    .iter()
-                                    .cloned()
-                                    .partition(LiveSender::supports_axis_spans);
-                                for (targets, axis_spans) in [(&span_peers, true), (&legacy_peers, false)] {
-                                    if targets.is_empty() {
-                                        continue;
-                                    }
-                                    if !send_style_message(
-                                        Msg::AxisStyleSpanOp { site, sheet, ts, patch: patch.clone() },
-                                        axis_spans,
-                                        |line| {
-                                            fanout_line_to(targets, line);
-                                            true
-                                        },
-                                        || {},
-                                    ) {
-                                        let _ = dispatch_events
-                                            .send(NetEvent::Error("协作修改未能完整发送".into()));
-                                    }
-                                }
-                            }
-                            RoomChange::Message(msg) => match &msg {
-                                Msg::Watermark { .. } | Msg::CursorMsg(_) | Msg::MergeOp { .. } => {
-                                    fanout_msg_to(&peers, &msg);
-                                }
-                                Msg::StylePaletteOp { site, sheet, ts, palette, items }
-                                    if items.len() <= sheetcore::sync::MAX_BATCH_ITEMS =>
-                                {
-                                    let (palette_peers, plain_peers): (Vec<_>, Vec<_>) =
-                                        peers.iter().cloned().partition(|p| p.palette_styles.load(Ordering::Acquire));
-                                    let (compact_peers, legacy_peers): (Vec<_>, Vec<_>) =
-                                        palette_peers.into_iter().partition(LiveSender::is_compact_v3);
-                                    if !plain_peers.is_empty() && !send_plain_palette_styles(
-                                        *site, *sheet, *ts, palette, items, MAX_PLAIN_LINE,
-                                        |line| { fanout_line_to(&plain_peers, line); true },
-                                    ) {
-                                        let _ = dispatch_events.send(NetEvent::Error("协作修改未能完整发送".into()));
-                                    }
-                                    if !compact_peers.is_empty() {
-                                        let mut raw = sheetcore::sync::encode_msg_compact(&msg);
-                                        if raw.len() <= MAX_PLAIN_LINE {
-                                            let any_lz4 =
-                                                compact_peers.iter().any(LiveSender::uses_lz4);
-                                            let any_deflate =
-                                                compact_peers.iter().any(|p| !p.uses_lz4());
-                                            let lz4_prep = any_lz4.then(|| {
-                                                let bytes = if any_deflate {
-                                                    raw.clone()
-                                                } else {
-                                                    std::mem::take(&mut raw)
-                                                };
-                                                sheetcore::wire::prepare_compact_payload_with_codec(
-                                                    bytes,
-                                                    sheetcore::wire::WireCompression::Lz4,
-                                                )
-                                            });
-                                            let deflate_prep = any_deflate.then(|| {
-                                                sheetcore::wire::prepare_compact_payload_with_codec(
-                                                    raw,
-                                                    sheetcore::wire::WireCompression::Deflate,
-                                                )
-                                            });
-                                            for p in &compact_peers {
-                                                let prep = if p.uses_lz4() {
-                                                    lz4_prep.as_ref()
-                                                } else {
-                                                    deflate_prep.as_ref()
-                                                };
-                                                if let Some(prep) = prep {
-                                                    let _ = p.send_prepared(Arc::clone(prep));
-                                                }
-                                            }
-                                        } else {
-                                            let send_c = |line: String| {
-                                                fanout_line_to(&compact_peers, line);
-                                                true
-                                            };
-                                            if !send_room_message(msg.clone(), MAX_PLAIN_LINE, send_c, || {}) {
-                                                let _ = dispatch_events.send(NetEvent::Error("协作修改未能完整发送".into()));
-                                            }
-                                        }
-                                    }
-                                    if !legacy_peers.is_empty() {
-                                        let send_l = |line: String| {
-                                            fanout_line_to(&legacy_peers, line);
-                                            true
-                                        };
-                                        if !send_room_message(msg, MAX_PLAIN_LINE, send_l, || {}) {
-                                            let _ = dispatch_events.send(NetEvent::Error("协作修改未能完整发送".into()));
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    if !send_room_message(msg, MAX_PLAIN_LINE, |line| { send(line); true }, || {}) {
-                                        let _ = dispatch_events.send(NetEvent::Error("协作修改未能完整发送".into()));
-                                    }
-                                }
-                            },
-                        }
-                    }
-                    Cmd::Broadcast(s) => {
-                        let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
-                        fanout_line_to(&senders, s);
-                    }
-                    Cmd::SendTo(target_site, s) => {
-                        let target = roster.lock().unwrap_or_else(|e| e.into_inner()).sender_of(target_site);
-                        if let Some(tx) = target {
-                            let _ = tx.send(s);
-                        }
-                    }
-                    Cmd::SendPrepared(target_site, prepared) => {
-                        let target = roster.lock().unwrap_or_else(|e| e.into_inner()).sender_of(target_site);
-                        if let Some(tx) = target {
-                            let _ = tx.send_prepared(prepared);
-                        }
-                    }
-                    Cmd::Flush(guard) => {
-                        #[cfg(test)]
-                        if block_exit_flush_for_dispatcher.load(Ordering::Acquire) {
-                            let alive_wait = alive.clone();
-                            std::thread::spawn(move || {
-                                while alive_wait.load(Ordering::Acquire) {
-                                    std::thread::sleep(Duration::from_millis(5));
-                                }
-                                drop(guard);
-                            });
-                            continue;
-                        }
-                        // Deliver commands ahead of this marker have already handed
-                        // their frames to these FIFO queues. Never wait on the dispatcher.
-                        let peers = lock_unpoison(&roster).all_senders();
-                        for peer in peers {
-                            let _ = peer.send_frame(LiveFrame::Flush(PeerFlush(Some(guard.clone()))));
-                        }
-                    }
-                    Cmd::Stop => break,
+                if !dispatch_host_cmd(
+                    cmd,
+                    &roster,
+                    &dispatch_events,
+                    &alive,
+                    &dispatch_rx,
+                    #[cfg(test)]
+                    &block_exit_flush_for_dispatcher,
+                ) {
+                    break;
                 }
             }
         });
@@ -13485,6 +13765,18 @@ fn host_initialized(
                             let denial = Msg::Denied { reason: reason.into() };
                             let _ = tx.send(serde_json::to_string(&denial).unwrap());
                             break;
+                        }
+                        // F05: pre-`room_order` reader backpressure for bulk writes when the host
+                        // dispatch queue exceeds the high-water byte budget (NEVER held under room_order).
+                        if hello_site.is_some() && is_bulk_write_inbound_msg(&msg) {
+                            let _ = host_dispatch.wait_for_bulk_budget(
+                                HOST_DISPATCH_BACKPRESSURE_HIGH_BYTES,
+                                HOST_DISPATCH_BACKPRESSURE_LOW_BYTES,
+                                HOST_DISPATCH_BACKPRESSURE_MAX_WAIT,
+                            );
+                            if !alive_conn.load(Ordering::Acquire) {
+                                break;
+                            }
                         }
                         match msg {
                             Msg::Hello {
@@ -26570,5 +26862,60 @@ mod perf_regression_tests {
         let pre_seq = wm.record_style_entries_presorted(&presorted);
         assert_eq!(RECORD_SEQ_BATCH_INSERTS.with(|c| c.get()), 1);
         assert_eq!(wm.style_seqs.get(&(0, 5, 0)), Some(&pre_seq));
+    }
+
+    #[test]
+    fn f05_peer_live_queue_priority_slot_preempts_queued_bulk_without_moving_watermark() {
+        let q = PeerLiveQueue::new(4, 32, 1024 * 1024, Duration::from_secs(10), false);
+        assert!(q.try_push(LiveFrame::Line("bulk-cells-1".into())).is_ok());
+        assert!(q.try_push(LiveFrame::Line("bulk-watermark-1".into())).is_ok());
+        assert!(q.try_push_priority(LiveFrame::Line("ctrl-lock-ok".into())).is_ok());
+        assert!(q.try_push_priority(LiveFrame::Line("ctrl-lock-deny".into())).is_ok());
+
+        let pop_line = |q: &PeerLiveQueue| -> String {
+            match q.try_recv().expect("queued frame") {
+                LiveFrame::Line(s) => s,
+                _ => panic!("expected LiveFrame::Line"),
+            }
+        };
+        // Control frames drain first in strict FIFO, followed by bulk cells then Watermark in strict FIFO.
+        assert_eq!(pop_line(&q), "ctrl-lock-ok");
+        assert_eq!(pop_line(&q), "ctrl-lock-deny");
+        assert_eq!(pop_line(&q), "bulk-cells-1");
+        assert_eq!(pop_line(&q), "bulk-watermark-1");
+
+        // Verify Watermark / Flush / WriteDeny are NEVER routed to PeerLiveQueue.priority,
+        // while LockOk / LockDeny / LockRelease ARE.
+        assert!(is_peer_priority_control_msg(&Msg::LockOk {
+            site: 2,
+            name: "G".into(),
+            sheet: 0,
+            row: 0,
+            col: 0,
+        }));
+        assert!(is_peer_priority_control_msg(&Msg::LockDeny {
+            site: 2,
+            sheet: 0,
+            row: 0,
+            col: 0,
+            holder: 1,
+            holder_name: "H".into(),
+        }));
+        assert!(!is_peer_priority_control_msg(&Msg::Watermark {
+            seq: 1,
+            structure_revision: 0,
+            ack_site: 0,
+            ack_ts: 0,
+        }));
+        assert!(!is_peer_priority_control_msg(&Msg::SortCommitted { first_ts: 1 }));
+        assert!(!is_priority_host_cmd(&Cmd::Deliver(
+            Vec::new(),
+            RoomChange::Message(Msg::Watermark {
+                seq: 1,
+                structure_revision: 0,
+                ack_site: 0,
+                ack_ts: 0,
+            }),
+        )));
     }
 }

@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use sheetcore::wire::PreparedPayload;
 
@@ -106,23 +107,66 @@ impl PeerCursorMailbox {
     }
 }
 
+/// Live depth and byte-budget telemetry for [`HostDispatchQueue`] (F05).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostDispatchStats {
+    pub(crate) priority_len: usize,
+    pub(crate) bulk_len: usize,
+    pub(crate) priority_bytes: usize,
+    pub(crate) bulk_bytes: usize,
+    pub(crate) high_water_bytes: usize,
+    pub(crate) backpressure_waits: u64,
+}
+
 struct DispatchInner<T> {
-    priority: VecDeque<T>,
-    bulk: VecDeque<T>,
+    priority: VecDeque<(T, usize)>,
+    bulk: VecDeque<(T, usize)>,
+    priority_bytes: usize,
+    bulk_bytes: usize,
+    high_water_bytes: usize,
+    backpressure_waits: u64,
+    priority_in_flight: usize,
     stopped: bool,
 }
 
-/// Two-lane host command dispatch queue (`priority` strictly drained before `bulk`).
+struct DispatchState<T> {
+    mu: Mutex<DispatchInner<T>>,
+    priority_cv: Condvar,
+    bulk_cv: Condvar,
+    space_cv: Condvar,
+    any_cv: Condvar,
+}
+
+/// RAII guard marking one in-flight priority control item on the dedicated priority
+/// dispatcher thread so `wait_priority_idle()` (used by `Cmd::Flush`) waits until all
+/// queued priority control commands have finished pushing to per-peer queues.
+pub(crate) struct PriorityFlightGuard<T> {
+    state: Arc<DispatchState<T>>,
+}
+
+impl<T> Drop for PriorityFlightGuard<T> {
+    fn drop(&mut self) {
+        let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        g.priority_in_flight = g.priority_in_flight.saturating_sub(1);
+        if g.priority.is_empty() && g.priority_in_flight == 0 {
+            self.state.space_cv.notify_all();
+        }
+    }
+}
+
+/// Two-lane host command dispatch queue (`priority` strictly drained before `bulk`),
+/// with byte-budget metrics, pre-`room_order` bulk backpressure, and independent
+/// priority/bulk consumer entry points to avoid single-dispatcher HoL blocking (F05).
 ///
 /// Cloning shares the same underlying queue without requiring `T: Clone`.
 pub(crate) struct HostDispatchQueue<T> {
-    inner: Arc<(Mutex<DispatchInner<T>>, Condvar)>,
+    state: Arc<DispatchState<T>>,
 }
 
 impl<T> Clone for HostDispatchQueue<T> {
     fn clone(&self) -> Self {
         Self {
-            inner: Arc::clone(&self.inner),
+            state: Arc::clone(&self.state),
         }
     }
 }
@@ -136,40 +180,70 @@ impl<T> Default for HostDispatchQueue<T> {
 impl<T> HostDispatchQueue<T> {
     pub(crate) fn new() -> Self {
         Self {
-            inner: Arc::new((
-                Mutex::new(DispatchInner {
+            state: Arc::new(DispatchState {
+                mu: Mutex::new(DispatchInner {
                     priority: VecDeque::new(),
                     bulk: VecDeque::new(),
+                    priority_bytes: 0,
+                    bulk_bytes: 0,
+                    high_water_bytes: 0,
+                    backpressure_waits: 0,
+                    priority_in_flight: 0,
                     stopped: false,
                 }),
-                Condvar::new(),
-            )),
+                priority_cv: Condvar::new(),
+                bulk_cv: Condvar::new(),
+                space_cv: Condvar::new(),
+                any_cv: Condvar::new(),
+            }),
         }
     }
 
     /// Enqueues a high-priority control command (e.g. `LockOk`, `LockDeny`, unicast reject).
     /// Returns `false` if the queue has been stopped.
     pub(crate) fn push_priority(&self, item: T) -> bool {
-        let (lock, cvar) = &*self.inner;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.push_priority_weighted(item, 0)
+    }
+
+    /// Enqueues a high-priority control command with estimated byte weight (F05).
+    pub(crate) fn push_priority_weighted(&self, item: T, bytes: usize) -> bool {
+        let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
         if g.stopped {
             return false;
         }
-        g.priority.push_back(item);
-        cvar.notify_one();
+        g.priority.push_back((item, bytes));
+        g.priority_bytes = g.priority_bytes.saturating_add(bytes);
+        let total = g.priority_bytes.saturating_add(g.bulk_bytes);
+        if total > g.high_water_bytes {
+            g.high_water_bytes = total;
+        }
+        self.state.priority_cv.notify_one();
+        self.state.any_cv.notify_one();
         true
     }
 
-    /// Enqueues a normal/bulk command (cell/style batches, `LockRelease`, `Flush`, etc.).
+    /// Enqueues a normal/bulk command (cell/style batches, `Watermark`, `Flush`, etc.).
     /// Returns `false` if the queue has been stopped.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn push_bulk(&self, item: T) -> bool {
-        let (lock, cvar) = &*self.inner;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.push_bulk_weighted(item, 0)
+    }
+
+    /// Enqueues a normal/bulk command with estimated byte weight for queue metrics and
+    /// pre-`room_order` reader backpressure (F05).
+    pub(crate) fn push_bulk_weighted(&self, item: T, bytes: usize) -> bool {
+        let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
         if g.stopped {
             return false;
         }
-        g.bulk.push_back(item);
-        cvar.notify_one();
+        g.bulk.push_back((item, bytes));
+        g.bulk_bytes = g.bulk_bytes.saturating_add(bytes);
+        let total = g.priority_bytes.saturating_add(g.bulk_bytes);
+        if total > g.high_water_bytes {
+            g.high_water_bytes = total;
+        }
+        self.state.bulk_cv.notify_one();
+        self.state.any_cv.notify_one();
         true
     }
 
@@ -177,70 +251,201 @@ impl<T> HostDispatchQueue<T> {
     ///
     /// Returns `None` once [`Self::stop`] has been called and both lanes are completely drained,
     /// ensuring any `Flush` barrier queued prior to `stop()` is delivered before exit.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn recv_next(&self) -> Option<T> {
-        let (lock, cvar) = &*self.inner;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(item) = g.priority.pop_front() {
+            if let Some((item, bytes)) = g.priority.pop_front() {
+                g.priority_bytes = g.priority_bytes.saturating_sub(bytes);
+                if g.priority.is_empty() && g.priority_in_flight == 0 {
+                    self.state.space_cv.notify_all();
+                }
                 return Some(item);
             }
-            if let Some(item) = g.bulk.pop_front() {
+            if let Some((item, bytes)) = g.bulk.pop_front() {
+                g.bulk_bytes = g.bulk_bytes.saturating_sub(bytes);
+                self.state.space_cv.notify_all();
                 return Some(item);
             }
             if g.stopped {
                 return None;
             }
-            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+            g = self.state.any_cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// Dedicated priority-lane consumer so control frames (`LockOk`/`LockDeny`/`LockRelease`
+    /// etc.) are never blocked behind a large bulk compression running on the bulk thread (F05).
+    pub(crate) fn recv_priority(&self) -> Option<(T, PriorityFlightGuard<T>)> {
+        let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some((item, bytes)) = g.priority.pop_front() {
+                g.priority_bytes = g.priority_bytes.saturating_sub(bytes);
+                g.priority_in_flight = g.priority_in_flight.saturating_add(1);
+                return Some((
+                    item,
+                    PriorityFlightGuard {
+                        state: Arc::clone(&self.state),
+                    },
+                ));
+            }
+            if g.stopped {
+                return None;
+            }
+            g = self
+                .state
+                .priority_cv
+                .wait(g)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Dedicated bulk-lane consumer preserving strict FIFO order of cells, styles,
+    /// `Watermark`, `SortCommitted`, and `Flush`.
+    pub(crate) fn recv_bulk(&self) -> Option<T> {
+        let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some((item, bytes)) = g.bulk.pop_front() {
+                g.bulk_bytes = g.bulk_bytes.saturating_sub(bytes);
+                self.state.space_cv.notify_all();
+                return Some(item);
+            }
+            if g.stopped {
+                return None;
+            }
+            g = self.state.bulk_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Waits until all currently queued and in-flight priority commands have finished
+    /// dispatching to per-peer queues (used by the bulk dispatcher on `Cmd::Flush`).
+    /// Never waits on the bulk lane, so it cannot deadlock.
+    pub(crate) fn wait_priority_idle(&self) {
+        let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while (!g.priority.is_empty() || g.priority_in_flight > 0) && !g.stopped {
+            g = self
+                .state
+                .space_cv
+                .wait(g)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Pre-`room_order` reader backpressure (F05): if queued bulk bytes reach
+    /// `high_water_bytes`, pauses the caller up to `max_wait` until queued bulk bytes
+    /// drain to `low_water_bytes` (or the queue stops). MUST NEVER be called while
+    /// holding `room_order`.
+    pub(crate) fn wait_for_bulk_budget(
+        &self,
+        high_water_bytes: usize,
+        low_water_bytes: usize,
+        max_wait: Duration,
+    ) -> bool {
+        let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if g.stopped || g.bulk_bytes < high_water_bytes {
+            return false;
+        }
+        g.backpressure_waits = g.backpressure_waits.saturating_add(1);
+        let deadline = Instant::now() + max_wait;
+        while !g.stopped && g.bulk_bytes > low_water_bytes {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (next_g, wait_res) = self
+                .state
+                .space_cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        true
     }
 
     /// Non-blocking pop, ALWAYS preferring `priority` over `bulk`.
     #[allow(dead_code)]
     pub(crate) fn try_recv_next(&self) -> Option<T> {
-        let (lock, _) = &*self.inner;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        g.priority.pop_front().or_else(|| g.bulk.pop_front())
+        let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((item, bytes)) = g.priority.pop_front() {
+            g.priority_bytes = g.priority_bytes.saturating_sub(bytes);
+            if g.priority.is_empty() && g.priority_in_flight == 0 {
+                self.state.space_cv.notify_all();
+            }
+            return Some(item);
+        }
+        if let Some((item, bytes)) = g.bulk.pop_front() {
+            g.bulk_bytes = g.bulk_bytes.saturating_sub(bytes);
+            self.state.space_cv.notify_all();
+            return Some(item);
+        }
+        None
     }
 
-    /// Marks the queue stopped (rejecting new pushes) and wakes any waiting receiver.
-    /// Already-queued items remain drainable via [`Self::recv_next`] until empty.
+    /// Marks the queue stopped (rejecting new pushes) and wakes any waiting receivers.
+    /// Already-queued items remain drainable until empty.
     pub(crate) fn stop(&self) {
-        let (lock, cvar) = &*self.inner;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
         g.stopped = true;
-        cvar.notify_all();
+        self.state.priority_cv.notify_all();
+        self.state.bulk_cv.notify_all();
+        self.state.space_cv.notify_all();
+        self.state.any_cv.notify_all();
     }
 
     /// Drops all currently queued items from both lanes (useful on forced transport teardown
     /// to release any queued flush guards immediately).
     #[allow(dead_code)]
     pub(crate) fn clear(&self) {
-        let (lock, cvar) = &*self.inner;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
         g.priority.clear();
         g.bulk.clear();
-        cvar.notify_all();
+        g.priority_bytes = 0;
+        g.bulk_bytes = 0;
+        self.state.space_cv.notify_all();
+        self.state.any_cv.notify_all();
     }
 
     /// Atomically stops the queue and drops all unread items from both lanes.
     #[allow(dead_code)]
     pub(crate) fn stop_and_clear(&self) {
-        let (lock, cvar) = &*self.inner;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
         g.stopped = true;
         g.priority.clear();
         g.bulk.clear();
-        cvar.notify_all();
+        g.priority_bytes = 0;
+        g.bulk_bytes = 0;
+        self.state.priority_cv.notify_all();
+        self.state.bulk_cv.notify_all();
+        self.state.space_cv.notify_all();
+        self.state.any_cv.notify_all();
     }
 
     #[allow(dead_code)]
     pub(crate) fn is_stopped(&self) -> bool {
-        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).stopped
+        self.state.mu.lock().unwrap_or_else(|e| e.into_inner()).stopped
+    }
+
+    /// Snapshot of queue depths, estimated bytes, high-water bytes, and backpressure waits.
+    pub(crate) fn stats(&self) -> HostDispatchStats {
+        let g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        HostDispatchStats {
+            priority_len: g.priority.len(),
+            bulk_len: g.bulk.len(),
+            priority_bytes: g.priority_bytes,
+            bulk_bytes: g.bulk_bytes,
+            high_water_bytes: g.high_water_bytes,
+            backpressure_waits: g.backpressure_waits,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn lens(&self) -> (usize, usize) {
-        let g = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
         (g.priority.len(), g.bulk.len())
     }
 }
@@ -554,5 +759,80 @@ mod tests {
             None,
             "stop() must wake blocked recv_next() on empty queue"
         );
+    }
+
+    #[test]
+    fn f05_host_dispatch_tracks_byte_metrics_and_pre_lock_backpressure_wakes_on_drain() {
+        let q: HostDispatchQueue<u32> = HostDispatchQueue::new();
+        assert!(q.push_bulk_weighted(1, 800));
+        assert!(q.push_bulk_weighted(2, 800));
+        let st = q.stats();
+        assert_eq!(st.bulk_len, 2);
+        assert_eq!(st.bulk_bytes, 1_600);
+        assert_eq!(st.high_water_bytes, 1_600);
+        assert_eq!(st.backpressure_waits, 0);
+
+        // Above high-water (1_000), a reader calling wait_for_bulk_budget pauses until
+        // bulk drains down to low-water (800).
+        let q_wait = q.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        let waiter = std::thread::spawn(move || {
+            let waited = q_wait.wait_for_bulk_budget(1_000, 800, Duration::from_secs(3));
+            let _ = done_tx.send(waited);
+        });
+        // Wait until waiter enters backpressure wait.
+        let spin_deadline = Instant::now() + Duration::from_secs(2);
+        while q.stats().backpressure_waits == 0 && Instant::now() < spin_deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(q.stats().backpressure_waits, 1);
+        assert!(done_rx.try_recv().is_err(), "reader must stay paused above low-water");
+
+        // Drain 1 item -> bulk_bytes drops to 800 (<= low_water) -> wakes reader immediately.
+        assert_eq!(q.recv_bulk(), Some(1));
+        assert_eq!(
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("waiter must wake once bulk_bytes <= low_water"),
+            true
+        );
+        waiter.join().unwrap();
+        assert_eq!(q.stats().bulk_bytes, 800);
+        assert_eq!(q.stats().high_water_bytes, 1_600);
+    }
+
+    #[test]
+    fn f05_dedicated_priority_lane_dispatches_while_bulk_lane_is_busy_and_flush_waits_for_priority_idle() {
+        let q: HostDispatchQueue<u32> = HostDispatchQueue::new();
+        assert!(q.push_bulk_weighted(10, 4096));
+        assert!(q.push_priority_weighted(99, 128));
+
+        // Simulate bulk thread currently busy encoding item 10: priority lane MUST still
+        // pop item 99 immediately without waiting for the bulk thread to finish.
+        let bulk_item = q.recv_bulk().expect("bulk item");
+        assert_eq!(bulk_item, 10);
+        let (prio_item, flight_guard) = q.recv_priority().expect("priority item");
+        assert_eq!(prio_item, 99);
+
+        // `wait_priority_idle` (used by Cmd::Flush) waits until `flight_guard` drops.
+        let q_flush = q.clone();
+        let (flushed_tx, flushed_rx) = std::sync::mpsc::channel::<()>();
+        let flush_waiter = std::thread::spawn(move || {
+            q_flush.wait_priority_idle();
+            let _ = flushed_tx.send(());
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            flushed_rx.try_recv().is_err(),
+            "wait_priority_idle must wait while priority control command is in flight"
+        );
+        drop(flight_guard);
+        flushed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wait_priority_idle must complete once priority flight finishes");
+        flush_waiter.join().unwrap();
+        q.stop();
+        assert!(q.recv_priority().is_none());
+        assert!(q.recv_bulk().is_none());
     }
 }
