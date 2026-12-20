@@ -9310,6 +9310,501 @@ impl MixedSlab {
         changed
     }
 
+    fn push_mask_coords(base: u32, col: u32, mask: &[u64; 4], out: &mut Vec<CellRef>) {
+        for (w, &word) in mask.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let tz = bits.trailing_zeros();
+                bits &= bits - 1;
+                out.push(CellRef::new(base + w as u32 * 64 + tz, col));
+            }
+        }
+    }
+
+    fn rewrite_template_runs_and_cells_in_place(
+        &mut self,
+        base: u32,
+        col: u32,
+        cache: &mut crate::refs::TemplateRewriteCache,
+        any_qual: &mut bool,
+        mut changed_coords: Option<&mut Vec<CellRef>>,
+        mut rewrite_run: impl FnMut(
+            &SharedFormulaRun,
+            &mut crate::refs::TemplateRewriteCache,
+        ) -> crate::refs::TemplateRewriteResult,
+        mut rewrite_cell: impl FnMut(&str, &mut Vec<u8>) -> Option<Arc<str>>,
+    ) -> bool {
+        if !self.dirty_mut && self.formula_mask == [0; 4] {
+            return false;
+        }
+        if self.dirty_mut {
+            self.refresh_masks_from_dense();
+            if self.formula_mask == [0; 4] {
+                return false;
+            }
+        }
+        let mut changed = false;
+        match &mut self.repr {
+            MixedSlabRepr::Shared(sh) => {
+                let mut new_runs: Vec<SharedFormulaRun> = Vec::with_capacity(sh.runs.len());
+                let mut new_overrides: Vec<(u8, Arc<str>)> = Vec::new();
+                for run in std::mem::take(&mut sh.runs) {
+                    match rewrite_run(&run, cache) {
+                        crate::refs::TemplateRewriteResult::Unchanged => {
+                            new_runs.push(run);
+                        }
+                        crate::refs::TemplateRewriteResult::Uniform { template, dr0, dc } => {
+                            changed = true;
+                            if let Some(coords) = changed_coords.as_deref_mut() {
+                                Self::push_mask_coords(base, col, &run.mask, coords);
+                            }
+                            let updated = SharedFormulaRun {
+                                template,
+                                dr0,
+                                dc,
+                                mask: run.mask,
+                            };
+                            *any_qual |= updated.has_bang();
+                            new_runs.push(updated);
+                        }
+                        crate::refs::TemplateRewriteResult::Split { runs, overrides } => {
+                            changed = true;
+                            for spec in runs {
+                                let same_as_orig = Arc::ptr_eq(&spec.template, &run.template)
+                                    && spec.dr0 == run.dr0
+                                    && spec.dc == run.dc;
+                                if !same_as_orig
+                                    && let Some(coords) = changed_coords.as_deref_mut()
+                                {
+                                    Self::push_mask_coords(base, col, &spec.mask, coords);
+                                }
+                                let updated = SharedFormulaRun {
+                                    template: spec.template,
+                                    dr0: spec.dr0,
+                                    dc: spec.dc,
+                                    mask: spec.mask,
+                                };
+                                *any_qual |= updated.has_bang();
+                                new_runs.push(updated);
+                            }
+                            if let Some(coords) = changed_coords.as_deref_mut() {
+                                for &(ro, _) in &overrides {
+                                    coords.push(CellRef::new(base + u32::from(ro), col));
+                                }
+                            }
+                            new_overrides.extend(overrides);
+                        }
+                    }
+                }
+                sh.runs = new_runs;
+                let buf = cache.rewrite_buf();
+                for (ro, cell) in &mut sh.overrides {
+                    if let Some(old) = cell.formula.as_deref()
+                        && let Some(new_f) = rewrite_cell(old, buf)
+                    {
+                        *any_qual |= new_f.contains('!');
+                        cell.formula = Some(new_f);
+                        if let Some(coords) = changed_coords.as_deref_mut() {
+                            coords.push(CellRef::new(base + u32::from(*ro), col));
+                        }
+                        changed = true;
+                    }
+                }
+                for (ro, new_f) in new_overrides {
+                    *any_qual |= new_f.contains('!');
+                    let val = sh.values.remove(u32::from(ro));
+                    sh.insert_override(
+                        u32::from(ro),
+                        Cell {
+                            value: val,
+                            formula: Some(new_f),
+                        },
+                    );
+                }
+                if changed {
+                    sh.coalesce_runs();
+                    sh.formula_cache.take();
+                    if sh.runs.is_empty() {
+                        self.demote_empty_shared();
+                    }
+                }
+            }
+            MixedSlabRepr::NumericWithExceptions(ex) => {
+                let buf = cache.rewrite_buf();
+                for (ro, cell) in &mut ex.exceptions {
+                    if let Some(old) = cell.formula.as_deref()
+                        && let Some(new_f) = rewrite_cell(old, buf)
+                    {
+                        *any_qual |= new_f.contains('!');
+                        cell.formula = Some(new_f);
+                        if let Some(coords) = changed_coords.as_deref_mut() {
+                            coords.push(CellRef::new(base + u32::from(*ro), col));
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            MixedSlabRepr::Dense(cells) => {
+                let buf = cache.rewrite_buf();
+                for w in 0..4 {
+                    let mut bits = self.formula_mask[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let ro = w * 64 + tz;
+                        let Some(cell) = cells.get_mut(ro) else {
+                            continue;
+                        };
+                        if let Some(old) = cell.formula.as_deref()
+                            && let Some(new_f) = rewrite_cell(old, buf)
+                        {
+                            *any_qual |= new_f.contains('!');
+                            cell.formula = Some(new_f);
+                            if let Some(coords) = changed_coords.as_deref_mut() {
+                                coords.push(CellRef::new(base + ro as u32, col));
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            MixedSlabRepr::Sparse(items) => {
+                let buf = cache.rewrite_buf();
+                let mut rank = 0usize;
+                for w in 0..4 {
+                    let mut p_bits = self.present[w];
+                    let f_word = self.formula_mask[w];
+                    while p_bits != 0 {
+                        let tz = p_bits.trailing_zeros();
+                        let bit = 1u64 << tz;
+                        p_bits &= p_bits - 1;
+                        if (f_word & bit) != 0 {
+                            let cell = &mut items[rank];
+                            if let Some(old) = cell.formula.as_deref()
+                                && let Some(new_f) = rewrite_cell(old, buf)
+                            {
+                                *any_qual |= new_f.contains('!');
+                                cell.formula = Some(new_f);
+                                if let Some(coords) = changed_coords.as_deref_mut() {
+                                    coords.push(CellRef::new(base + w as u32 * 64 + tz, col));
+                                }
+                                changed = true;
+                            }
+                        }
+                        rank += 1;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.dense_cache.take();
+            self.agg_cache.take();
+        }
+        changed
+    }
+
+    pub(crate) fn rewrite_external_mapped_shift_in_place(
+        &mut self,
+        base: u32,
+        col: u32,
+        ms: &crate::refs::MappedShift<'_>,
+        ext: &crate::refs::ExternalBookMatcher,
+        cache: &mut crate::refs::TemplateRewriteCache,
+        matches_foreign: &(impl Fn(&str) -> bool + ?Sized + Sync),
+        any_qual: &mut bool,
+        changed_coords: Option<&mut Vec<CellRef>>,
+    ) -> bool {
+        self.rewrite_template_runs_and_cells_in_place(
+            base,
+            col,
+            cache,
+            any_qual,
+            changed_coords,
+            |run, cache| {
+                crate::refs::rewrite_shared_run_external_mapped_shift(
+                    &run.template,
+                    run.dr0,
+                    run.dc,
+                    run.mask,
+                    ms,
+                    ext,
+                    cache,
+                )
+            },
+            |old, buf| {
+                if !old.as_bytes().contains(&b'[') || !matches_foreign(old) {
+                    return None;
+                }
+                crate::refs::rewrite_external_mapped_into(old, ms, ext, buf).then(|| {
+                    Arc::<str>::from(std::str::from_utf8(buf).expect("valid UTF-8"))
+                })
+            },
+        )
+    }
+
+    pub(crate) fn rewrite_external_permute_in_place(
+        &mut self,
+        base: u32,
+        col: u32,
+        sh_info: &crate::refs::Shift,
+        from: u32,
+        n: u32,
+        at: u32,
+        ext: &crate::refs::ExternalBookMatcher,
+        cache: &mut crate::refs::TemplateRewriteCache,
+        matches_foreign: &(impl Fn(&str) -> bool + ?Sized + Sync),
+        any_qual: &mut bool,
+        changed_coords: Option<&mut Vec<CellRef>>,
+    ) -> bool {
+        self.rewrite_template_runs_and_cells_in_place(
+            base,
+            col,
+            cache,
+            any_qual,
+            changed_coords,
+            |run, cache| {
+                crate::refs::rewrite_shared_run_external_permute(
+                    &run.template,
+                    run.dr0,
+                    run.dc,
+                    run.mask,
+                    sh_info,
+                    from,
+                    n,
+                    at,
+                    ext,
+                    cache,
+                )
+            },
+            |old, buf| {
+                if !old.as_bytes().contains(&b'[') || !matches_foreign(old) {
+                    return None;
+                }
+                crate::refs::rewrite_external_permute_into(old, sh_info, from, n, at, ext, buf)
+                    .then(|| Arc::<str>::from(std::str::from_utf8(buf).expect("valid UTF-8")))
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rewrite_external_delete_intervals_in_place(
+        &mut self,
+        base: u32,
+        col: u32,
+        target_sheet: &str,
+        intervals: &[(u32, u32)],
+        prefix_deleted: &[u32],
+        col_band: Option<(u32, u32)>,
+        ext: &crate::refs::ExternalBookMatcher,
+        cache: &mut crate::refs::TemplateRewriteCache,
+        matches_foreign: &(impl Fn(&str) -> bool + ?Sized + Sync),
+        rewrite_cell_fallback: &(impl Fn(&str) -> Option<Arc<str>> + Sync),
+        any_qual: &mut bool,
+        changed_coords: Option<&mut Vec<CellRef>>,
+    ) -> bool {
+        self.rewrite_template_runs_and_cells_in_place(
+            base,
+            col,
+            cache,
+            any_qual,
+            changed_coords,
+            |run, cache| {
+                crate::refs::rewrite_shared_run_external_delete_intervals(
+                    &run.template,
+                    run.dr0,
+                    run.dc,
+                    run.mask,
+                    target_sheet,
+                    intervals,
+                    prefix_deleted,
+                    col_band,
+                    ext,
+                    cache,
+                )
+            },
+            |old, _buf| {
+                if !old.as_bytes().contains(&b'[') || !matches_foreign(old) {
+                    return None;
+                }
+                rewrite_cell_fallback(old)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rewrite_external_sheet_name_in_place(
+        &mut self,
+        base: u32,
+        col: u32,
+        old_sheet: &str,
+        new_sheet: Option<&str>,
+        three_d_order: Option<&[String]>,
+        ext: &crate::refs::ExternalBookMatcher,
+        cache: &mut crate::refs::TemplateRewriteCache,
+        matches_foreign: &(impl Fn(&str) -> bool + ?Sized + Sync),
+        any_qual: &mut bool,
+        changed_coords: Option<&mut Vec<CellRef>>,
+    ) -> bool {
+        self.rewrite_template_runs_and_cells_in_place(
+            base,
+            col,
+            cache,
+            any_qual,
+            changed_coords,
+            |run, cache| {
+                if let Some(new_tpl) = crate::refs::rewrite_shared_template_external_sheet(
+                    &run.template,
+                    old_sheet,
+                    new_sheet,
+                    three_d_order,
+                    ext,
+                    cache,
+                ) {
+                    crate::refs::TemplateRewriteResult::Uniform {
+                        template: new_tpl,
+                        dr0: run.dr0,
+                        dc: run.dc,
+                    }
+                } else {
+                    crate::refs::TemplateRewriteResult::Unchanged
+                }
+            },
+            |old, _buf| {
+                if !old.as_bytes().contains(&b'[') || !matches_foreign(old) {
+                    return None;
+                }
+                let next = crate::refs::rewrite_external_sheet(
+                    old,
+                    old_sheet,
+                    new_sheet,
+                    three_d_order,
+                    ext,
+                );
+                (next != old).then(|| Arc::<str>::from(next))
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rewrite_external_move_range_in_place(
+        &mut self,
+        base: u32,
+        col: u32,
+        src_sheet: &str,
+        src_rect: (u32, u32, u32, u32),
+        dst_sheet: &str,
+        dr: i64,
+        dc: i64,
+        rows: Option<&[u32]>,
+        dest_rows: Option<&[u32]>,
+        ext: &crate::refs::ExternalBookMatcher,
+        cache: &mut crate::refs::TemplateRewriteCache,
+        matches_foreign: &(impl Fn(&str) -> bool + ?Sized + Sync),
+        any_qual: &mut bool,
+        changed_coords: Option<&mut Vec<CellRef>>,
+    ) -> bool {
+        self.rewrite_template_runs_and_cells_in_place(
+            base,
+            col,
+            cache,
+            any_qual,
+            changed_coords,
+            |run, _cache| {
+                if !run.template.targets_external_sheet(ext, src_sheet) {
+                    return crate::refs::TemplateRewriteResult::Unchanged;
+                }
+                if run.template.external_slots_fully_abs(ext, src_sheet) {
+                    let master = run.template.master_arc();
+                    let next = crate::refs::relocate_external_moved_range(
+                        master,
+                        src_sheet,
+                        src_rect,
+                        dst_sheet,
+                        dr,
+                        dc,
+                        rows,
+                        dest_rows,
+                        ext,
+                    );
+                    if next == **master {
+                        return crate::refs::TemplateRewriteResult::Unchanged;
+                    }
+                    let new_tpl = Arc::new(
+                        crate::refs::SharedFormulaTemplate::compile_normalized(&next),
+                    );
+                    return crate::refs::TemplateRewriteResult::Uniform {
+                        template: new_tpl,
+                        dr0: run.dr0,
+                        dc: run.dc,
+                    };
+                }
+                let mut overrides = Vec::new();
+                let mut unchanged_mask = [0u64; 4];
+                let mut buf = String::new();
+                for w in 0..4 {
+                    let mut bits = run.mask[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        let bit = 1u64 << tz;
+                        bits &= bits - 1;
+                        let ro = w as u32 * 64 + tz;
+                        run.template.render_into(
+                            i64::from(run.dr0) + i64::from(ro),
+                            i64::from(run.dc),
+                            &mut buf,
+                        );
+                        let next = crate::refs::relocate_external_moved_range(
+                            &buf,
+                            src_sheet,
+                            src_rect,
+                            dst_sheet,
+                            dr,
+                            dc,
+                            rows,
+                            dest_rows,
+                            ext,
+                        );
+                        if next != buf {
+                            overrides.push((ro as u8, Arc::<str>::from(next)));
+                        } else {
+                            unchanged_mask[w] |= bit;
+                        }
+                    }
+                }
+                if overrides.is_empty() {
+                    return crate::refs::TemplateRewriteResult::Unchanged;
+                }
+                let mut runs = Vec::new();
+                if unchanged_mask != [0; 4] {
+                    runs.push(crate::refs::SharedRunSpec {
+                        template: Arc::clone(&run.template),
+                        dr0: run.dr0,
+                        dc: run.dc,
+                        mask: unchanged_mask,
+                    });
+                }
+                crate::refs::TemplateRewriteResult::Split { runs, overrides }
+            },
+            |old, _buf| {
+                if !old.as_bytes().contains(&b'[') || !matches_foreign(old) {
+                    return None;
+                }
+                let next = crate::refs::relocate_external_moved_range(
+                    old,
+                    src_sheet,
+                    src_rect,
+                    dst_sheet,
+                    dr,
+                    dc,
+                    rows,
+                    dest_rows,
+                    ext,
+                );
+                (next != old).then(|| Arc::<str>::from(next))
+            },
+        )
+    }
+
     /// Rewrite formulas in place on a uniquely owned `MixedSlab`, avoiding per-cell
     /// `dirty_mut`/`present`/rank overhead and invalidating caches at most once.
     pub(crate) fn rewrite_formulas_in_place<S, F>(
@@ -11903,7 +12398,7 @@ impl Store {
     }
 
     #[inline]
-    fn bump_input_and_version(&mut self) {
+    pub(crate) fn bump_input_and_version(&mut self) {
         self.version.advance();
         self.input_version.advance();
     }
@@ -15268,6 +15763,446 @@ impl Store {
             },
         );
         changed
+    }
+
+    /// Template-level parallel formula rewrite for external workbook mapped shifts.
+    pub(crate) fn rewrite_formulas_external_mapped_shift(
+        &mut self,
+        target_sheet: &str,
+        ms: &crate::refs::MappedShift<'_>,
+        ext: &crate::refs::ExternalBookMatcher,
+        collect_coords: bool,
+    ) -> (bool, Vec<CellRef>) {
+        if ext.is_empty() {
+            return (false, Vec::new());
+        }
+        self.rewrite_external_slabs_parallel(
+            target_sheet,
+            collect_coords,
+            crate::refs::TemplateRewriteCache::new,
+            |ms_slab, base, col, cache, matches_foreign, any_qual, coords| {
+                ms_slab.rewrite_external_mapped_shift_in_place(
+                    base,
+                    col,
+                    ms,
+                    ext,
+                    cache,
+                    matches_foreign,
+                    any_qual,
+                    coords,
+                )
+            },
+        )
+    }
+
+    /// Template-level parallel formula rewrite for external workbook axis permutations.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rewrite_formulas_external_permute(
+        &mut self,
+        target_sheet: &str,
+        axis: crate::refs::Axis,
+        from: u32,
+        n: u32,
+        at: u32,
+        ext: &crate::refs::ExternalBookMatcher,
+        collect_coords: bool,
+    ) -> (bool, Vec<CellRef>) {
+        if n == 0 || from == at || ext.is_empty() {
+            return (false, Vec::new());
+        }
+        let lo = from.min(at);
+        let hi = (from + n).max(at + n);
+        let sh_info = crate::refs::Shift {
+            axis,
+            at: lo,
+            n: hi - lo,
+            delete: false,
+            target_sheet: target_sheet.to_string(),
+            own_sheet: String::new(),
+            ..Default::default()
+        };
+        self.rewrite_external_slabs_parallel(
+            target_sheet,
+            collect_coords,
+            crate::refs::TemplateRewriteCache::new,
+            |ms_slab, base, col, cache, matches_foreign, any_qual, coords| {
+                ms_slab.rewrite_external_permute_in_place(
+                    base,
+                    col,
+                    &sh_info,
+                    from,
+                    n,
+                    at,
+                    ext,
+                    cache,
+                    matches_foreign,
+                    any_qual,
+                    coords,
+                )
+            },
+        )
+    }
+
+    /// Template-level parallel formula rewrite for external workbook multi-interval row deletion.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rewrite_formulas_external_delete_row_intervals(
+        &mut self,
+        target_sheet: &str,
+        intervals: &[(u32, u32)],
+        prefix_deleted: &[u32],
+        col_band: Option<(u32, u32)>,
+        ext: &crate::refs::ExternalBookMatcher,
+        collect_coords: bool,
+        rewrite_cell_fallback: impl Fn(&str) -> Option<Arc<str>> + Sync,
+    ) -> (bool, Vec<CellRef>) {
+        if intervals.is_empty() || ext.is_empty() {
+            return (false, Vec::new());
+        }
+        self.rewrite_external_slabs_parallel(
+            target_sheet,
+            collect_coords,
+            crate::refs::TemplateRewriteCache::new,
+            |ms_slab, base, col, cache, matches_foreign, any_qual, coords| {
+                ms_slab.rewrite_external_delete_intervals_in_place(
+                    base,
+                    col,
+                    target_sheet,
+                    intervals,
+                    prefix_deleted,
+                    col_band,
+                    ext,
+                    cache,
+                    matches_foreign,
+                    &rewrite_cell_fallback,
+                    any_qual,
+                    coords,
+                )
+            },
+        )
+    }
+
+    /// Template-level parallel formula rewrite for external workbook sheet rename or deletion.
+    pub(crate) fn rewrite_formulas_external_sheet(
+        &mut self,
+        old_sheet: &str,
+        new_sheet: Option<&str>,
+        three_d_order: Option<&[String]>,
+        ext: &crate::refs::ExternalBookMatcher,
+        collect_coords: bool,
+    ) -> (bool, Vec<CellRef>) {
+        if ext.is_empty() {
+            return (false, Vec::new());
+        }
+        self.rewrite_external_slabs_parallel(
+            old_sheet,
+            collect_coords,
+            crate::refs::TemplateRewriteCache::new,
+            |ms_slab, base, col, cache, matches_foreign, any_qual, coords| {
+                ms_slab.rewrite_external_sheet_name_in_place(
+                    base,
+                    col,
+                    old_sheet,
+                    new_sheet,
+                    three_d_order,
+                    ext,
+                    cache,
+                    matches_foreign,
+                    any_qual,
+                    coords,
+                )
+            },
+        )
+    }
+
+    /// Template-level parallel formula rewrite for external workbook cut/drag-move relocation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rewrite_formulas_external_move_range(
+        &mut self,
+        src_sheet: &str,
+        src_rect: (u32, u32, u32, u32),
+        dst_sheet: &str,
+        dr: i64,
+        dc: i64,
+        rows: Option<&[u32]>,
+        dest_rows: Option<&[u32]>,
+        ext: &crate::refs::ExternalBookMatcher,
+        collect_coords: bool,
+    ) -> (bool, Vec<CellRef>) {
+        if ext.is_empty() {
+            return (false, Vec::new());
+        }
+        self.rewrite_external_slabs_parallel(
+            src_sheet,
+            collect_coords,
+            crate::refs::TemplateRewriteCache::new,
+            |ms_slab, base, col, cache, matches_foreign, any_qual, coords| {
+                ms_slab.rewrite_external_move_range_in_place(
+                    base,
+                    col,
+                    src_sheet,
+                    src_rect,
+                    dst_sheet,
+                    dr,
+                    dc,
+                    rows,
+                    dest_rows,
+                    ext,
+                    cache,
+                    matches_foreign,
+                    any_qual,
+                    coords,
+                )
+            },
+        )
+    }
+
+    fn rewrite_external_slabs_parallel<S, Init, F>(
+        &mut self,
+        foreign_sheet: &str,
+        collect_coords: bool,
+        init_worker: Init,
+        rewrite_slab: F,
+    ) -> (bool, Vec<CellRef>)
+    where
+        Init: Fn() -> S + Sync,
+        F: Fn(
+                &mut MixedSlab,
+                u32,
+                u32,
+                &mut S,
+                &(dyn Fn(&str) -> bool + Sync),
+                &mut bool,
+                Option<&mut Vec<CellRef>>,
+            ) -> bool
+            + Sync,
+    {
+        #[inline]
+        fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+            if needle.is_empty() {
+                return true;
+            }
+            if haystack.len() < needle.len() {
+                return false;
+            }
+            let first_lo = needle[0].to_ascii_lowercase();
+            let first_hi = needle[0].to_ascii_uppercase();
+            let limit = haystack.len() - needle.len();
+            let mut i = 0usize;
+            while i <= limit {
+                let b = haystack[i];
+                if (b == first_lo || b == first_hi)
+                    && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+
+        self.finish_cell_edit();
+        let escaped_foreign = foreign_sheet
+            .contains('\'')
+            .then(|| foreign_sheet.replace('\'', "''"));
+        let matches_foreign = |formula: &str| -> bool {
+            let Some(last_bang) = formula.rfind('!') else {
+                return false;
+            };
+            let prefix = &formula.as_bytes()[..last_bang];
+            contains_ascii_ci(prefix, foreign_sheet.as_bytes())
+                || escaped_foreign
+                    .as_deref()
+                    .is_some_and(|esc| contains_ascii_ci(prefix, esc.as_bytes()))
+        };
+
+        let mut candidates: Vec<(u32, &mut Arc<Page>)> = Vec::new();
+        for (pi, slot) in self.pages.iter_mut().enumerate() {
+            if let Some(page) = slot.as_mut()
+                && page.may_have_formula
+                && page.may_have_qualified_formula
+            {
+                candidates.push((pi as u32, page));
+            }
+        }
+        if let Some(far) = self.far_pages.as_deref_mut() {
+            for (&pi, page) in far.iter_mut() {
+                if page.may_have_formula && page.may_have_qualified_formula {
+                    candidates.push((pi, page));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return (false, Vec::new());
+        }
+
+        let process_page = |pi: u32,
+                            page_arc: &mut Arc<Page>,
+                            scratch: &mut S,
+                            local_coords: &mut Vec<CellRef>|
+         -> (bool, Option<(u32, Arc<Page>)>) {
+            let base = pi * PAGE_ROWS;
+            if let Some(page) = Arc::get_mut(page_arc) {
+                let mut page_changed = false;
+                let mut any_qual = page.may_have_qualified_formula;
+                page.cols.for_each_entry_mut(|col, slab_arc| {
+                    if !matches!(slab_arc.as_ref(), ColSlab::Mixed(_)) {
+                        return;
+                    }
+                    if let Some(ColSlab::Mixed(ms)) = Arc::get_mut(slab_arc) {
+                        if rewrite_slab(
+                            ms,
+                            base,
+                            col,
+                            scratch,
+                            &matches_foreign,
+                            &mut any_qual,
+                            if collect_coords { Some(local_coords) } else { None },
+                        ) {
+                            page_changed = true;
+                        }
+                    } else if let ColSlab::Mixed(cs) = slab_arc.as_ref() {
+                        if !cs.dirty_mut && cs.formula_mask == [0; 4] {
+                            return;
+                        }
+                        let mut cloned = cs.clone();
+                        if rewrite_slab(
+                            &mut cloned,
+                            base,
+                            col,
+                            scratch,
+                            &matches_foreign,
+                            &mut any_qual,
+                            if collect_coords { Some(local_coords) } else { None },
+                        ) {
+                            *slab_arc = Arc::new(ColSlab::Mixed(cloned));
+                            page_changed = true;
+                        }
+                    }
+                });
+                if page_changed {
+                    page.may_have_qualified_formula = any_qual;
+                }
+                (page_changed, None)
+            } else {
+                let mut updated_cols: Vec<(u32, Arc<ColSlab>)> = Vec::new();
+                let mut any_qual = page_arc.may_have_qualified_formula;
+                for (col, slab) in page_arc.cols.iter_entries() {
+                    let ColSlab::Mixed(cs) = slab.as_ref() else {
+                        continue;
+                    };
+                    if !cs.dirty_mut && cs.formula_mask == [0; 4] {
+                        continue;
+                    }
+                    let mut cloned = cs.clone();
+                    if rewrite_slab(
+                        &mut cloned,
+                        base,
+                        col,
+                        scratch,
+                        &matches_foreign,
+                        &mut any_qual,
+                        if collect_coords { Some(local_coords) } else { None },
+                    ) {
+                        updated_cols.push((col, Arc::new(ColSlab::Mixed(cloned))));
+                    }
+                }
+                if updated_cols.is_empty() {
+                    return (false, None);
+                }
+                let mut new_page = page_arc.as_ref().clone();
+                new_page.may_have_qualified_formula = any_qual;
+                for (col, slab) in updated_cols {
+                    new_page.cols.set(col, slab);
+                }
+                (false, Some((pi, Arc::new(new_page))))
+            }
+        };
+
+        let mut all_coords: Vec<CellRef> = Vec::new();
+        let mut deferred_updates: Vec<(u32, Arc<Page>)> = Vec::new();
+        let mut in_place_changed = false;
+        if candidates.len() < 8 {
+            let mut scratch = init_worker();
+            for (pi, page_arc) in &mut candidates {
+                let (mutated, deferred) =
+                    process_page(*pi, page_arc, &mut scratch, &mut all_coords);
+                in_place_changed |= mutated;
+                if let Some(upd) = deferred {
+                    deferred_updates.push(upd);
+                }
+            }
+        } else {
+            let max_w = crate::formula::pool::max_workers().min(16);
+            let workers = max_w.min(candidates.len().div_ceil(4)).max(1);
+            let chunk_size = (candidates.len() / (workers * 4)).clamp(1, 16);
+            let any_in_place = std::sync::atomic::AtomicBool::new(false);
+            let work = std::sync::Mutex::new(candidates.chunks_mut(chunk_size));
+            let shared_updates = std::sync::Mutex::new(Vec::<(u32, Arc<Page>)>::new());
+            let shared_coords = std::sync::Mutex::new(Vec::<CellRef>::new());
+            crate::formula::pool::run_parallel(workers, |_| {
+                let mut scratch = init_worker();
+                let mut local_in_place = false;
+                let mut local_updates = Vec::new();
+                let mut local_coords = Vec::new();
+                loop {
+                    let chunk = {
+                        let mut guard = work.lock().unwrap();
+                        guard.next()
+                    };
+                    let Some(chunk) = chunk else {
+                        break;
+                    };
+                    for (pi, page_arc) in chunk.iter_mut() {
+                        let (mutated, deferred) =
+                            process_page(*pi, page_arc, &mut scratch, &mut local_coords);
+                        local_in_place |= mutated;
+                        if let Some(upd) = deferred {
+                            local_updates.push(upd);
+                        }
+                    }
+                }
+                if local_in_place {
+                    any_in_place.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if !local_updates.is_empty() {
+                    shared_updates.lock().unwrap().extend(local_updates);
+                }
+                if collect_coords && !local_coords.is_empty() {
+                    shared_coords.lock().unwrap().extend(local_coords);
+                }
+            });
+            in_place_changed = any_in_place.load(std::sync::atomic::Ordering::Relaxed);
+            deferred_updates = shared_updates.into_inner().unwrap();
+            all_coords = shared_coords.into_inner().unwrap();
+        }
+        drop(candidates);
+
+        let changed = in_place_changed || !deferred_updates.is_empty();
+        if !deferred_updates.is_empty() {
+            let mut replaced: Vec<Arc<Page>> =
+                if deferred_updates.len() >= LARGE_REMAP_SOURCE_PAGES_DISPOSAL {
+                    Vec::with_capacity(deferred_updates.len())
+                } else {
+                    Vec::new()
+                };
+            for (pi, page) in deferred_updates {
+                if replaced.capacity() > 0
+                    && let Some(prev) = self.page(pi).cloned()
+                {
+                    replaced.push(prev);
+                }
+                self.insert_page_arc(pi, page);
+            }
+            if replaced.len() >= LARGE_REMAP_SOURCE_PAGES_DISPOSAL
+                && replaced.iter().take(4).any(|p| Arc::strong_count(p) == 1)
+            {
+                offload_large_drop(replaced);
+            }
+        }
+        if changed {
+            self.bump_input_and_version();
+        }
+        (changed, all_coords)
     }
 
     fn rewrite_slabs_parallel_core<S, Init, F>(

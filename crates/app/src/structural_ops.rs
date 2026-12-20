@@ -486,6 +486,8 @@ pub(crate) trait StructuralOpsHost {
         label: String,
     ) -> Result<bool, String>;
 
+    fn replay_external_ref_history(&mut self, _source_entry_id: u64, _redo: bool) {}
+
     // 房间回放、审计、广播与跨工作簿辅助
     fn replay_local_image_in_room(&mut self) -> Option<bool>;
     fn request_room_shift_replay(
@@ -5144,6 +5146,9 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         (RecalcScope::Full, true)
     };
     host.finish_post_mutation_effects(&recalc_scope, invalidate_deps, true, true, None);
+    if let Some(eid) = undo_entry_id {
+        host.replay_external_ref_history(eid, redo);
+    }
 
     // 协作广播
     if let Some((pivot_label, pivot_edit, base_sheets)) = pivot_undo_snapshot {

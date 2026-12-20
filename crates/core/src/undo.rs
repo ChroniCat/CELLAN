@@ -10041,6 +10041,7 @@ impl UndoStack {
             revision_deltas: Default::default(),
             touched_sheets: Vec::new(),
             new_focus: None,
+            external_ref_changes: Vec::new(),
         };
         self.push_tx(crate::tx::TxCommit::from_delta(
             label, focus, delta, effects, self.site,

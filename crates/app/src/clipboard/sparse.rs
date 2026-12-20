@@ -1245,6 +1245,14 @@ impl SheetApp {
             recalc,
             carry_cf || carry_dv || has_merge,
         );
+        if let Some(entry_id) = committed
+            && let Some(ref movement) = movement
+        {
+            self.propagate_external_ref_changes(
+                &[movement.to_external_ref_change()],
+                Some(entry_id),
+            );
+        }
         if cut_keys.is_some() {
             self.clear_internal_clip();
         }

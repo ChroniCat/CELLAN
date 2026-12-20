@@ -1146,6 +1146,13 @@ impl CellShiftPatch {
         self.sheet
     }
 
+    pub fn target_sheet_name(&self) -> Option<&str> {
+        self.sheet_names
+            .iter()
+            .find(|(idx, _)| *idx == self.sheet)
+            .map(|(_, name)| name.as_str())
+    }
+
     pub fn operation(&self) -> CellShift {
         let direction = if self.horizontal {
             crate::cells::Shift::Horizontal

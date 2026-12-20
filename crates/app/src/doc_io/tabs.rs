@@ -1317,6 +1317,18 @@ pub(crate) fn switch_tab(host: &mut impl DocIoHost, idx: usize) {
         a.xlink_bg_rx.take().is_some_and(|w| w.is_manual())
     };
     let synced = xlinks::sync_xlinks_from_open_tabs(host, None);
+    if synced.is_empty() {
+        let needs_recalc = {
+            let (c, _) = host.io_ref();
+            c.tasks.needs_full
+                && c.doc.calc.bg_recalc_rx.is_none()
+                && !c.doc.calc.manual_calc
+                && !c.wb.calc_manual
+        };
+        if needs_recalc {
+            host.request_silent_bg_recalc();
+        }
+    }
     let title = tab_title(host, idx);
     *host.io_mut().0.status = if cancelled_update {
         if crate::i18n::is_en() {
@@ -2621,6 +2633,14 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
             .retain(|&(doc, _), stamp| doc != closing_uid && stamp.source_uid != closing_uid);
         a.xlink_tab_uids
             .retain(|&(doc, _), src| doc != closing_uid && *src != closing_uid);
+        a.xlink_ref_history.remove(&closing_uid);
+        for entries in a.xlink_ref_history.values_mut() {
+            for entry in entries.iter_mut() {
+                entry.dependents.retain(|d| d.dep_doc_uid != closing_uid);
+            }
+            entries.retain(|entry| !entry.dependents.is_empty());
+        }
+        a.xlink_ref_history.retain(|_, entries| !entries.is_empty());
         a.xlinks_trusted_docs.remove(&closing_uid);
     }
     let (is_active, only_one) = {

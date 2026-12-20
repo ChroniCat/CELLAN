@@ -1383,6 +1383,11 @@ impl SheetApp {
                 return false;
             }
             self.finish_shift_edit();
+            if let Some(chg) =
+                sheetcore::xlinks::ExternalRefChange::from_cell_shift_patch(&patch, redo)
+            {
+                self.propagate_external_ref_changes(&[chg], None);
+            }
             self.finish_room_shift_history(id, phase, patch);
             self.status = if redo {
                 "已重做单元格位移"
@@ -1577,6 +1582,11 @@ impl SheetApp {
             !newer_on_target.contains(&(row, col))
         });
         self.finish_shift_edit();
+        if let Some(chg) =
+            sheetcore::xlinks::ExternalRefChange::from_cell_shift_patch(&patch, forward)
+        {
+            self.propagate_external_ref_changes(&[chg], None);
+        }
         if local {
             if let Some(net) = &self.net {
                 net.finish_structure();
@@ -1619,6 +1629,7 @@ impl SheetApp {
             revision_deltas: Default::default(),
             touched_sheets: Vec::new(),
             new_focus: None,
+            external_ref_changes: Vec::new(),
         };
         self.apply_tx_effects("", &effects);
     }
@@ -2633,6 +2644,18 @@ impl SheetApp {
             }
             if is_coord {
                 self.finish_shift_edit();
+                let ext_chg = match &*patch {
+                    RoomTxPatch::AxisPermute(ap) => {
+                        sheetcore::xlinks::ExternalRefChange::from_axis_permute_patch(ap, redo)
+                    }
+                    RoomTxPatch::CellShift(cs) => {
+                        sheetcore::xlinks::ExternalRefChange::from_cell_shift_patch(cs, redo)
+                    }
+                    _ => None,
+                };
+                if let Some(chg) = ext_chg {
+                    self.propagate_external_ref_changes(&[chg], None);
+                }
             } else {
                 let effects = TxEffects {
                     recalc: RecalcScope::Full,
@@ -3599,6 +3622,11 @@ impl SheetApp {
                 }
                 self.on_live_axis_permute_committed(ap, phase, seq, old_seq, pre_clock);
                 self.finish_shift_edit();
+                if let Some(chg) =
+                    sheetcore::xlinks::ExternalRefChange::from_axis_permute_patch(ap, forward)
+                {
+                    self.propagate_external_ref_changes(&[chg], None);
+                }
                 if local {
                     if let Some(net) = &self.net {
                         net.finish_structure();

@@ -74,6 +74,20 @@ impl CutRange {
         self.rewrite(f, &self.source_name, true, false)
     }
 
+    pub(crate) fn to_external_ref_change(&self) -> sheetcore::xlinks::ExternalRefChange {
+        let dr = i64::from(self.dest.0) - i64::from(self.rect.0);
+        let dc = i64::from(self.dest.1) - i64::from(self.rect.1);
+        sheetcore::xlinks::ExternalRefChange::MoveRange {
+            src_sheet: self.source_name.clone(),
+            src_rect: self.rect,
+            dst_sheet: self.destination_name.clone(),
+            dr,
+            dc,
+            rows: self.rows.clone(),
+            dest_rows: self.dest_rows.clone(),
+        }
+    }
+
     pub(crate) fn external_formulas(
         &self,
         wb: &Workbook,

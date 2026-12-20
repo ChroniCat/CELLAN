@@ -269,7 +269,12 @@ try {
         "refs::tests::cut_whole_axes_follow_only_complete_moves_and_keep_other_qualifiers",
         "refs::tests::cut_repeated_sheet_endpoints_are_one_range_and_not_a_3d_span",
         "refs::cell_shift_tests::cross_workbook_qualifier_rewriting_covers_sheets_3d_external_and_literals",
+        "refs::cell_shift_tests::external_ref_structural_insert_delete_permute_and_matcher_isolation",
+        "refs::cell_shift_tests::external_ref_sheet_rename_delete_3d_and_move_range",
+        "refs::cell_shift_tests::external_ref_shared_formula_template_matches_per_cell_oracle",
         "xlinks::tests::cross_workbook_vlookup_external_links_sync_evaluate_and_roundtrip",
+        "xlinks::tests::resolve_link_target_lexical_decodes_percent_encoded_chinese_targets",
+        "xlinks::tests::workbook_apply_and_replay_external_ref_changes_covers_shared_metadata_destructive_undo_and_cas",
         "data_tools::tests::sort_moves_dynamic_declarations_even_when_formula_and_cache_match",
         "data_tools::tests::horizontal_sort_preserves_distinct_declared_formulas_and_compact_history",
         "backup::vault::tests::multi_sheet_and_media_xlsx_incremental_dedup_and_roundtrip",
@@ -1874,7 +1879,11 @@ try {
         "grid_render_cache::tests::cf_worker_resubmits_when_cf_definitions_change_with_same_cell_version",
         "wps_regression_tests::highlight_duplicates_whole_column_empty_multi_sel_case_insensitive_and_roundtrip",
         "small_dialogs::cell_sheet::tests::resolve_hyperlink_target_preserves_external_fragment_and_relative_paths",
-        "edit_regression_tests::single_click_hyperlink_opens_web_and_fragment_links_while_hold_and_drag_select")
+        "edit_regression_tests::single_click_hyperlink_opens_web_and_fragment_links_while_hold_and_drag_select",
+        "doc_io::xlinks::tests::cross_book_insert_col_updates_xlookup_shared_formulas_recalcs_and_roundtrips_xlsx",
+        "doc_io::xlinks::tests::cross_book_undo_redo_including_destructive_delete_and_cas_preservation",
+        "doc_io::xlinks::tests::cross_book_sheet_rename_delete_permute_move_percent_encoded_and_tab_close_cleanup",
+        "doc_io::xlinks::tests::cross_book_unsaved_binding_and_parked_collab_structural_propagation")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

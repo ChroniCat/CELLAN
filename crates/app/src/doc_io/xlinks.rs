@@ -378,34 +378,63 @@ fn candidate_link_path_parts(
     {
         return Some(p.clone());
     }
-    if let Some(a) = link.abs.as_deref() {
-        if let Some(p) = url::Url::parse(a)
-            .ok()
-            .and_then(|u| u.to_file_path().ok())
-            .or_else(|| {
-                let p = Path::new(a);
-                p.is_absolute().then(|| p.to_path_buf())
-            })
+    sheetcore::xlinks::resolve_link_target_lexical(link, wb_path)
+}
+
+/// 找出下游工作簿 `dep_links` 中指向当前已打开源工作簿（`src_doc_uid`）的全部链接槽位下标（0 基）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matching_link_positions_for_source(
+    dep_doc_uid: u64,
+    dep_wb_path: Option<&Path>,
+    dep_links: &[sheetcore::xlinks::ExternalBook],
+    src_doc_uid: u64,
+    src_wb_path: Option<&Path>,
+    src_open_path: Option<&Path>,
+    src_title: &str,
+    xlink_tab_uids: &HashMap<(u64, usize), u64>,
+    xlink_resolved: &HashMap<(u64, usize), Option<PathBuf>>,
+) -> Vec<usize> {
+    let mut matched = Vec::new();
+    for (pos, link) in dep_links.iter().enumerate() {
+        if let Some(&bound_uid) = xlink_tab_uids.get(&(dep_doc_uid, link.index)) {
+            if bound_uid == src_doc_uid {
+                matched.push(pos);
+            }
+            continue;
+        }
+        if let Some(want_path) =
+            candidate_link_path_parts(dep_doc_uid, dep_wb_path, xlink_resolved, link)
         {
-            return Some(normalize_path_lexical(&p));
+            if src_wb_path.is_some_and(|p| paths_match_for_xlink(p, &want_path)) {
+                matched.push(pos);
+                continue;
+            }
+        }
+        if link.abs.is_some()
+            || link.target.contains(['/', '\\'])
+            || xlink_resolved
+                .get(&(dep_doc_uid, link.index))
+                .is_some_and(Option::is_some)
+        {
+            continue;
+        }
+        let want_name = link.file_name().to_lowercase();
+        if want_name.is_empty() {
+            continue;
+        }
+        let matches_name = src_wb_path
+            .or(src_open_path)
+            .and_then(sheetcore::path_norm::file_name_lossy_nfc)
+            .map(|n| n.to_lowercase() == want_name)
+            .unwrap_or_else(|| {
+                let t = sheetcore::path_norm::normalize_nfc(src_title).to_lowercase();
+                t == want_name || format!("{t}.xlsx") == want_name
+            });
+        if matches_name {
+            matched.push(pos);
         }
     }
-    let raw_target = link.target.trim();
-    if raw_target.is_empty() {
-        return None;
-    }
-    if let Ok(u) = url::Url::parse(raw_target)
-        && let Ok(p) = u.to_file_path()
-    {
-        return Some(normalize_path_lexical(&p));
-    }
-    let target_path = Path::new(raw_target);
-    if target_path.is_absolute() {
-        return Some(normalize_path_lexical(target_path));
-    }
-    wb_path
-        .and_then(Path::parent)
-        .map(|dir| normalize_path_lexical(&dir.join(target_path)))
+    matched
 }
 
 fn find_open_tab_for_link_parts(

@@ -1691,6 +1691,7 @@ impl SheetApp {
                     }
                     if sheet < self.wb.sheets.len() {
                         let pre_cov = is_guest.then(|| self.capture_pre_structural_coverage());
+                        let target_sheet_name = self.wb.sheets[sheet].name.clone();
                         let updates = self.structural_updates(sheet, &op);
                         let label = op.label();
                         sheetcore::structural::apply_structural_wb(&mut self.wb, sheet, &op);
@@ -1716,6 +1717,14 @@ impl SheetApp {
                             self.caches.cf_inputs.grid.invalidate_viewport();
                         }
                         self.recalc_after_structural(updates);
+                        self.propagate_external_ref_changes(
+                            &[sheetcore::xlinks::ExternalRefChange::from_structural(
+                                target_sheet_name,
+                                sheet,
+                                &op,
+                            )],
+                            None,
+                        );
                         self.audit_note_structural(Some(site), sheet, &op, None);
                         self.record_remote_note_revision(site, "远端结构改动", sheet, label.clone());
                         let who = self.peer_display_name(site);

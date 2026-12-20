@@ -3797,6 +3797,1105 @@ pub fn books_in_formula(f: &str) -> Vec<String> {
     books
 }
 
+// ---------------------------------------------------------------- 跨工作簿引用自动跟随（打开的源工作簿结构变更同步）
+
+fn normalize_path_lexical_core(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            std::path::Component::Normal(seg) => {
+                out.push(&*crate::path_norm::normalize_os_str_nfc(seg));
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// 纯词法解析外部链接的目标路径（不访问磁盘），正确对相对/绝对目标进行百分号解码与 NFC 归一化。
+pub fn resolve_link_target_lexical(link: &ExternalBook, wb_path: Option<&Path>) -> Option<PathBuf> {
+    let base = wb_path.and_then(Path::parent);
+    if let Some(abs) = link.abs.as_deref() {
+        let t = abs.trim();
+        if !t.is_empty() {
+            let p = path_of(t, base.unwrap_or_else(|| Path::new("")));
+            if p.is_absolute() {
+                return Some(normalize_path_lexical_core(&p));
+            }
+        }
+    }
+    let raw_target = link.target.trim();
+    if raw_target.is_empty() {
+        return None;
+    }
+    let p = path_of(raw_target, base.unwrap_or_else(|| Path::new("")));
+    if p.is_absolute() || base.is_some() {
+        Some(normalize_path_lexical_core(&p))
+    } else {
+        None
+    }
+}
+
+/// 根据目标工作簿命中的外部链接位置构造 `ExternalBookMatcher`。
+pub fn matcher_for_links(
+    links: &[ExternalBook],
+    positions: &[usize],
+    wb_path: Option<&Path>,
+) -> crate::refs::ExternalBookMatcher {
+    let mut m = crate::refs::ExternalBookMatcher::default();
+    let push_unique = |vec: &mut Vec<String>, val: String| {
+        if !val.is_empty()
+            && !vec
+                .iter()
+                .any(|old| crate::path_norm::eq_nfc_case_insensitive(old, &val))
+        {
+            vec.push(val);
+        }
+    };
+    for &pos in positions {
+        let Some(link) = links.get(pos) else {
+            continue;
+        };
+        if !m.indices.contains(&link.index) {
+            m.indices.push(link.index);
+        }
+        push_unique(&mut m.targets, link.target.clone());
+        push_unique(&mut m.targets, percent_decode(&link.target));
+        push_unique(&mut m.file_names, link.file_name());
+        if let Some(abs) = &link.abs {
+            push_unique(&mut m.abs_urls, abs.clone());
+            push_unique(&mut m.abs_urls, percent_decode(abs));
+        }
+        if let Some(lex) = resolve_link_target_lexical(link, wb_path) {
+            push_unique(&mut m.abs_urls, lex.to_string_lossy().into_owned());
+        }
+    }
+    m
+}
+
+/// 源工作簿发生会影响外部引用坐标/表名的结构性变更描述（用于自动传播到同窗口打开的下游工作簿）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExternalRefChange {
+    Transform {
+        target_sheet: String,
+        transform: crate::transform::CoordTransform,
+    },
+    DeleteRowIntervals {
+        target_sheet: String,
+        intervals: Vec<(u32, u32)>,
+        col_band: Option<(u32, u32)>,
+    },
+    DeleteColIntervals {
+        target_sheet: String,
+        intervals: Vec<(u32, u32)>,
+    },
+    RenameSheet {
+        old_name: String,
+        new_name: String,
+    },
+    DeleteSheet {
+        old_name: String,
+        three_d_order: Vec<String>,
+    },
+    MoveRange {
+        src_sheet: String,
+        src_rect: (u32, u32, u32, u32),
+        dst_sheet: String,
+        dr: i64,
+        dc: i64,
+        rows: Option<Vec<u32>>,
+        dest_rows: Option<Vec<u32>>,
+    },
+}
+
+impl ExternalRefChange {
+    pub fn from_structural(target_sheet: String, sheet_idx: usize, op: &crate::structural::Structural) -> Self {
+        let transform = crate::transform::CoordTransform::from_structural(sheet_idx, op);
+        Self::Transform {
+            target_sheet,
+            transform,
+        }
+    }
+
+    pub fn from_axis_structural_patch(
+        patch: &crate::axis_structural_sync::AxisStructuralPatch,
+        forward: bool,
+    ) -> Option<Self> {
+        let target_sheet = patch
+            .sheet_names
+            .iter()
+            .find(|(idx, _)| *idx == patch.sheet)
+            .map(|(_, name)| name.clone())?;
+        let op = if forward {
+            patch.op.clone()
+        } else {
+            match patch.op {
+                crate::structural::Structural::InsertRows { at, n } => {
+                    crate::structural::Structural::DeleteRows { at, n }
+                }
+                crate::structural::Structural::DeleteRows { at, n } => {
+                    crate::structural::Structural::InsertRows { at, n }
+                }
+                crate::structural::Structural::InsertCols { at, n } => {
+                    crate::structural::Structural::DeleteCols { at, n }
+                }
+                crate::structural::Structural::DeleteCols { at, n } => {
+                    crate::structural::Structural::InsertCols { at, n }
+                }
+            }
+        };
+        Some(Self::from_structural(target_sheet, patch.sheet, &op))
+    }
+
+    pub fn from_sheet_tab_patch(
+        patch: &crate::room_tx::SheetTabPatch,
+        forward: bool,
+    ) -> Vec<Self> {
+        use crate::room_tx::SheetTabOp;
+        let mut out = Vec::new();
+        if forward {
+            let mut order = patch.base_sheets.clone();
+            for op in &patch.ops {
+                match op {
+                    SheetTabOp::Insert { index, sheet } => {
+                        let idx = (*index).min(order.len());
+                        order.insert(idx, sheet.name.clone());
+                    }
+                    SheetTabOp::Duplicate { to, new_name, .. } => {
+                        let idx = (*to).min(order.len());
+                        order.insert(idx, new_name.clone());
+                    }
+                    SheetTabOp::Rename { index, old_name, new_name } => {
+                        if let Some(slot) = order.get_mut(*index) {
+                            *slot = new_name.clone();
+                        }
+                        out.push(Self::RenameSheet {
+                            old_name: old_name.clone(),
+                            new_name: new_name.clone(),
+                        });
+                    }
+                    SheetTabOp::Delete { index, name } => {
+                        out.push(Self::DeleteSheet {
+                            old_name: name.clone(),
+                            three_d_order: order.clone(),
+                        });
+                        if *index < order.len() {
+                            order.remove(*index);
+                        }
+                    }
+                    SheetTabOp::Move { from, to } => {
+                        if *from < order.len() && *to < order.len() {
+                            let s = order.remove(*from);
+                            order.insert(*to, s);
+                        }
+                    }
+                    SheetTabOp::Visibility { .. } => {}
+                }
+            }
+        } else {
+            for op in patch.ops.iter().rev() {
+                if let SheetTabOp::Rename { old_name, new_name, .. } = op {
+                    out.push(Self::RenameSheet {
+                        old_name: new_name.clone(),
+                        new_name: old_name.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn from_delete_row_intervals_patch(
+        patch: &crate::room_tx::DeleteRowIntervalsPatch,
+    ) -> Option<Self> {
+        let target_sheet = patch
+            .sheet_names
+            .iter()
+            .find(|(idx, _)| *idx == patch.sheet)
+            .map(|(_, name)| name.clone())?;
+        if patch.delete_row_intervals.is_empty() {
+            return None;
+        }
+        Some(Self::DeleteRowIntervals {
+            target_sheet,
+            intervals: patch.delete_row_intervals.clone(),
+            col_band: None,
+        })
+    }
+
+    pub fn from_delete_band_rows_patch(
+        patch: &crate::band_delete_sync::DeleteBandRowsPatch,
+        forward: bool,
+    ) -> Vec<Self> {
+        let Some(target_sheet) = patch
+            .sheet_names
+            .iter()
+            .find(|(idx, _)| *idx == patch.sheet)
+            .map(|(_, name)| name.clone())
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if forward {
+            for band in &patch.bands {
+                if !band.rows.is_empty() {
+                    out.push(Self::DeleteRowIntervals {
+                        target_sheet: target_sheet.clone(),
+                        intervals: band.rows.clone(),
+                        col_band: Some(band.cols),
+                    });
+                }
+            }
+        } else {
+            for band in patch.bands.iter().rev() {
+                for &(lo, hi) in &band.rows {
+                    out.push(Self::Transform {
+                        target_sheet: target_sheet.clone(),
+                        transform: crate::transform::CoordTransform::AxisShift {
+                            sheet_idx: patch.sheet,
+                            axis: crate::refs::Axis::Row,
+                            at: lo,
+                            n: hi.saturating_sub(lo).saturating_add(1),
+                            delete: false,
+                            band: Some(band.cols),
+                        },
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn from_subtotal_patch(
+        patch: &crate::axis_structural_sync::SubtotalPatch,
+        forward: bool,
+    ) -> Vec<Self> {
+        let Some(target_sheet) = patch
+            .sheet_names
+            .iter()
+            .find(|(idx, _)| *idx == patch.sheet)
+            .map(|(_, name)| name.clone())
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if forward {
+            if !patch.delete_intervals.is_empty() {
+                out.push(Self::DeleteRowIntervals {
+                    target_sheet: target_sheet.clone(),
+                    intervals: patch.delete_intervals.clone(),
+                    col_band: None,
+                });
+            }
+            if !patch.insert_positions.is_empty() {
+                out.push(Self::Transform {
+                    target_sheet,
+                    transform: crate::transform::CoordTransform::from_multi_insert(
+                        patch.sheet,
+                        crate::refs::Axis::Row,
+                        patch.insert_positions.clone(),
+                    ),
+                });
+            }
+        } else {
+            if !patch.insert_positions.is_empty() {
+                let mut del_intervals: Vec<(u32, u32)> = Vec::new();
+                for (idx, &pos) in patch.insert_positions.iter().enumerate() {
+                    let row = pos.saturating_add(idx as u32);
+                    if let Some(last) = del_intervals.last_mut()
+                        && row == last.1.saturating_add(1)
+                    {
+                        last.1 = row;
+                    } else {
+                        del_intervals.push((row, row));
+                    }
+                }
+                out.push(Self::DeleteRowIntervals {
+                    target_sheet: target_sheet.clone(),
+                    intervals: del_intervals,
+                    col_band: None,
+                });
+            }
+            for &(lo, hi) in &patch.delete_intervals {
+                out.push(Self::Transform {
+                    target_sheet: target_sheet.clone(),
+                    transform: crate::transform::CoordTransform::AxisShift {
+                        sheet_idx: patch.sheet,
+                        axis: crate::refs::Axis::Row,
+                        at: lo,
+                        n: hi.saturating_sub(lo).saturating_add(1),
+                        delete: false,
+                        band: None,
+                    },
+                });
+            }
+        }
+        out
+    }
+
+    pub fn from_cell_shift_patch(
+        patch: &crate::cell_shift_patch::CellShiftPatch,
+        forward: bool,
+    ) -> Option<Self> {
+        let target_sheet = patch.target_sheet_name()?.to_owned();
+        let mut op = patch.operation();
+        if !forward {
+            op.insert = !op.insert;
+        }
+        let transform = crate::transform::CoordTransform::from_cell_shift(patch.target_sheet(), &op);
+        Some(Self::Transform {
+            target_sheet,
+            transform,
+        })
+    }
+
+    pub fn from_axis_permute_patch(
+        patch: &crate::room_tx::AxisPermutePatch,
+        forward: bool,
+    ) -> Option<Self> {
+        let target_sheet = patch
+            .sheet_names
+            .iter()
+            .find(|(idx, _)| *idx == patch.sheet)
+            .map(|(_, name)| name.clone())?;
+        let axis = if patch.horizontal {
+            crate::refs::Axis::Col
+        } else {
+            crate::refs::Axis::Row
+        };
+        let (from, at) = if forward {
+            (patch.from, patch.at)
+        } else {
+            (patch.at, patch.from)
+        };
+        let transform = crate::transform::CoordTransform::from_axis_permute(
+            patch.sheet,
+            axis,
+            from,
+            patch.n,
+            at,
+        )?;
+        Some(Self::Transform {
+            target_sheet,
+            transform,
+        })
+    }
+}
+
+/// 单个受影响工作表的外部引用传播可逆快照（采用 Store CoW 共享与版本 CAS 保护）。
+#[derive(Clone, Debug)]
+pub struct ExternalRefSheetRollback {
+    pub sheet_identity: u64,
+    pub before_cells: crate::store::Store,
+    pub after_cells: crate::store::Store,
+    pub before_version: crate::store::CellVersion,
+    pub after_version: crate::store::CellVersion,
+    pub before_cf: Option<crate::cf::CfSheet>,
+    pub after_cf: Option<crate::cf::CfSheet>,
+    pub before_dv: Option<Vec<crate::dv::DataValidation>>,
+    pub after_dv: Option<Vec<crate::dv::DataValidation>>,
+    pub before_calc_cols: Option<Vec<BTreeMap<String, String>>>,
+    pub after_calc_cols: Option<Vec<BTreeMap<String, String>>>,
+}
+
+/// 单次跨工作簿外部引用自动改写的可逆记录（支持源工作簿撤销/重做时精确还原，含 `#REF!` 破坏性删除还原，且绝不覆盖用户期间在下游工作簿做出的独立编辑）。
+#[derive(Clone, Debug)]
+pub struct ExternalRefRollback {
+    pub sheets: Vec<ExternalRefSheetRollback>,
+    pub before_names: Option<Vec<(String, Option<usize>, String)>>,
+    pub after_names: Option<Vec<(String, Option<usize>, String)>>,
+    pub link_sheets: Vec<(usize, Vec<String>, Vec<String>)>,
+}
+
+/// `Workbook::apply_external_ref_changes` 的返回结果。
+#[derive(Debug, Default)]
+pub struct ExternalRefApplyResult {
+    pub changed: bool,
+    pub changed_cells: Vec<(usize, u32, u32)>,
+    pub rollback: Option<ExternalRefRollback>,
+}
+
+fn rewrite_formula_for_external_change(
+    formula: &str,
+    change: &ExternalRefChange,
+    ext: &crate::refs::ExternalBookMatcher,
+) -> String {
+    if !formula.as_bytes().contains(&b'[') || ext.is_empty() {
+        return formula.to_owned();
+    }
+    match change {
+        ExternalRefChange::Transform { target_sheet, transform } => match transform {
+            crate::transform::CoordTransform::AxisShift {
+                axis,
+                at,
+                n,
+                delete,
+                band,
+                ..
+            } => {
+                if *n == 0 {
+                    return formula.to_owned();
+                }
+                let sh = crate::refs::Shift {
+                    axis: *axis,
+                    at: *at,
+                    n: *n,
+                    delete: *delete,
+                    target_sheet: target_sheet.clone(),
+                    own_sheet: String::new(),
+                    translate: None,
+                    row_filter: if *axis == crate::refs::Axis::Col { *band } else { None },
+                    col_filter: if *axis == crate::refs::Axis::Row { *band } else { None },
+                };
+                crate::refs::rewrite_external(formula, &sh, ext)
+            }
+            crate::transform::CoordTransform::AxisPermute { axis, from, n, at, .. } => {
+                crate::refs::rewrite_external_permute(formula, *axis, *from, *n, *at, target_sheet, ext)
+            }
+            crate::transform::CoordTransform::MultiInsert { axis, positions, .. } => {
+                if positions.is_empty() {
+                    return formula.to_owned();
+                }
+                let sh = crate::refs::Shift {
+                    axis: *axis,
+                    at: positions[0],
+                    n: positions.len() as u32,
+                    delete: false,
+                    target_sheet: target_sheet.clone(),
+                    own_sheet: String::new(),
+                    ..Default::default()
+                };
+                let ms = crate::refs::MappedShift {
+                    shift: &sh,
+                    insertions: positions,
+                };
+                crate::refs::rewrite_external_mapped(formula, &ms, ext)
+            }
+        },
+        ExternalRefChange::DeleteRowIntervals {
+            target_sheet,
+            intervals,
+            col_band,
+        } => {
+            let mut cur = formula.to_owned();
+            for &(lo, hi) in intervals.iter().rev() {
+                let sh = crate::refs::Shift {
+                    axis: crate::refs::Axis::Row,
+                    at: lo,
+                    n: hi.saturating_sub(lo).saturating_add(1),
+                    delete: true,
+                    target_sheet: target_sheet.clone(),
+                    own_sheet: String::new(),
+                    col_filter: *col_band,
+                    ..Default::default()
+                };
+                cur = crate::refs::rewrite_external(&cur, &sh, ext);
+            }
+            cur
+        }
+        ExternalRefChange::DeleteColIntervals {
+            target_sheet,
+            intervals,
+        } => {
+            let mut cur = formula.to_owned();
+            for &(lo, hi) in intervals.iter().rev() {
+                let sh = crate::refs::Shift {
+                    axis: crate::refs::Axis::Col,
+                    at: lo,
+                    n: hi.saturating_sub(lo).saturating_add(1),
+                    delete: true,
+                    target_sheet: target_sheet.clone(),
+                    own_sheet: String::new(),
+                    ..Default::default()
+                };
+                cur = crate::refs::rewrite_external(&cur, &sh, ext);
+            }
+            cur
+        }
+        ExternalRefChange::RenameSheet { old_name, new_name } => {
+            crate::refs::rewrite_external_sheet(formula, old_name, Some(new_name), None, ext)
+        }
+        ExternalRefChange::DeleteSheet {
+            old_name,
+            three_d_order,
+        } => crate::refs::rewrite_external_sheet(
+            formula,
+            old_name,
+            None,
+            Some(three_d_order),
+            ext,
+        ),
+        ExternalRefChange::MoveRange {
+            src_sheet,
+            src_rect,
+            dst_sheet,
+            dr,
+            dc,
+            rows,
+            dest_rows,
+        } => crate::refs::relocate_external_moved_range(
+            formula,
+            src_sheet,
+            *src_rect,
+            dst_sheet,
+            *dr,
+            *dc,
+            rows.as_deref(),
+            dest_rows.as_deref(),
+            ext,
+        ),
+    }
+}
+
+impl Workbook {
+    /// 将同窗口已打开源工作簿上发生的一组结构/表名/移动变更自动传播到本工作簿指向该源工作簿的所有外部引用
+    /// （单元格公式、共享公式模板、定义名称、隐藏名称、条件格式、数据验证、表格计算列与 `link.sheets`）。
+    pub fn apply_external_ref_changes(
+        &mut self,
+        matching_link_positions: &[usize],
+        changes: &[ExternalRefChange],
+        collect_cells: bool,
+        capture_rollback: bool,
+    ) -> ExternalRefApplyResult {
+        let mut res = ExternalRefApplyResult::default();
+        if matching_link_positions.is_empty() || changes.is_empty() || self.links.is_empty() {
+            return res;
+        }
+        let ext = matcher_for_links(&self.links, matching_link_positions, self.path.as_deref());
+        if ext.is_empty() {
+            return res;
+        }
+
+        let sheet_count = self.sheets.len();
+        let pre_cells: Vec<Option<(crate::store::Store, crate::store::CellVersion)>> =
+            if capture_rollback {
+                self.sheets
+                    .iter()
+                    .map(|sh| Some((sh.cells.clone(), sh.cells.version.clone())))
+                    .collect()
+            } else {
+                vec![None; sheet_count]
+            };
+        let pre_cf: Vec<Option<crate::cf::CfSheet>> = if capture_rollback {
+            self.sheets
+                .iter()
+                .map(|sh| (!sh.cf.blocks.is_empty()).then(|| sh.cf.clone()))
+                .collect()
+        } else {
+            vec![None; sheet_count]
+        };
+        let pre_dv: Vec<Option<Vec<crate::dv::DataValidation>>> = if capture_rollback {
+            self.sheets
+                .iter()
+                .map(|sh| (!sh.dv.is_empty()).then(|| sh.dv.clone()))
+                .collect()
+        } else {
+            vec![None; sheet_count]
+        };
+        let pre_calc_cols: Vec<Option<Vec<BTreeMap<String, String>>>> = if capture_rollback {
+            self.sheets
+                .iter()
+                .map(|sh| {
+                    sh.tables
+                        .iter()
+                        .any(|t| !t.calculated_columns.is_empty())
+                        .then(|| {
+                            sh.tables
+                                .iter()
+                                .map(|t| t.calculated_columns.clone())
+                                .collect()
+                        })
+                })
+                .collect()
+        } else {
+            vec![None; sheet_count]
+        };
+        let pre_names = (capture_rollback && !self.names.is_empty()).then(|| self.names.clone());
+        let pre_link_sheets: Vec<(usize, Vec<String>)> = if capture_rollback {
+            matching_link_positions
+                .iter()
+                .filter_map(|&pos| self.links.get(pos).map(|l| (pos, l.sheets.clone())))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut sheet_cells_changed = vec![false; sheet_count];
+        let mut sheet_cf_changed = vec![false; sheet_count];
+        let mut sheet_dv_changed = vec![false; sheet_count];
+        let mut sheet_calc_cols_changed = vec![false; sheet_count];
+        let mut names_changed = false;
+        let mut links_changed = false;
+
+        for change in changes {
+            // 1. Workbook defined names (includes hidden names)
+            for (_, _, refers) in &mut self.names {
+                let next = rewrite_formula_for_external_change(refers, change, &ext);
+                if next != *refers {
+                    *refers = next;
+                    names_changed = true;
+                }
+            }
+
+            // 2. Per-sheet cell formulas, CF, DV, table calculated columns
+            for (si, sh) in self.sheets.iter_mut().enumerate() {
+                let (c_changed, coords) = match change {
+                    ExternalRefChange::Transform { target_sheet, transform } => match transform {
+                        crate::transform::CoordTransform::AxisShift {
+                            axis,
+                            at,
+                            n,
+                            delete,
+                            band,
+                            ..
+                        } => {
+                            if *n == 0 {
+                                (false, Vec::new())
+                            } else {
+                                let shift = crate::refs::Shift {
+                                    axis: *axis,
+                                    at: *at,
+                                    n: *n,
+                                    delete: *delete,
+                                    target_sheet: target_sheet.clone(),
+                                    own_sheet: String::new(),
+                                    translate: None,
+                                    row_filter: if *axis == crate::refs::Axis::Col { *band } else { None },
+                                    col_filter: if *axis == crate::refs::Axis::Row { *band } else { None },
+                                };
+                                let ms = crate::refs::MappedShift {
+                                    shift: &shift,
+                                    insertions: &[],
+                                };
+                                sh.cells.rewrite_formulas_external_mapped_shift(
+                                    target_sheet,
+                                    &ms,
+                                    &ext,
+                                    collect_cells,
+                                )
+                            }
+                        }
+                        crate::transform::CoordTransform::AxisPermute { axis, from, n, at, .. } => {
+                            sh.cells.rewrite_formulas_external_permute(
+                                target_sheet,
+                                *axis,
+                                *from,
+                                *n,
+                                *at,
+                                &ext,
+                                collect_cells,
+                            )
+                        }
+                        crate::transform::CoordTransform::MultiInsert { axis, positions, .. } => {
+                            if positions.is_empty() {
+                                (false, Vec::new())
+                            } else {
+                                let shift = crate::refs::Shift {
+                                    axis: *axis,
+                                    at: positions[0],
+                                    n: positions.len() as u32,
+                                    delete: false,
+                                    target_sheet: target_sheet.clone(),
+                                    own_sheet: String::new(),
+                                    ..Default::default()
+                                };
+                                let ms = crate::refs::MappedShift {
+                                    shift: &shift,
+                                    insertions: positions,
+                                };
+                                sh.cells.rewrite_formulas_external_mapped_shift(
+                                    target_sheet,
+                                    &ms,
+                                    &ext,
+                                    collect_cells,
+                                )
+                            }
+                        }
+                    },
+                    ExternalRefChange::DeleteRowIntervals {
+                        target_sheet,
+                        intervals,
+                        col_band,
+                    } => {
+                        if intervals.is_empty() {
+                            (false, Vec::new())
+                        } else {
+                            let mut prefix_deleted = Vec::with_capacity(intervals.len() + 1);
+                            let mut acc = 0u32;
+                            prefix_deleted.push(0);
+                            for &(lo, hi) in intervals {
+                                acc = acc.saturating_add(hi.saturating_sub(lo).saturating_add(1));
+                                prefix_deleted.push(acc);
+                            }
+                            sh.cells.rewrite_formulas_external_delete_row_intervals(
+                                target_sheet,
+                                intervals,
+                                &prefix_deleted,
+                                *col_band,
+                                &ext,
+                                collect_cells,
+                                |old| {
+                                    let next = rewrite_formula_for_external_change(old, change, &ext);
+                                    (next != old).then(|| std::sync::Arc::<str>::from(next))
+                                },
+                            )
+                        }
+                    }
+                    ExternalRefChange::DeleteColIntervals {
+                        target_sheet,
+                        intervals,
+                    } => {
+                        let mut any_col_chg = false;
+                        let mut all_col_coords = Vec::new();
+                        for &(lo, hi) in intervals.iter().rev() {
+                            let shift = crate::refs::Shift {
+                                axis: crate::refs::Axis::Col,
+                                at: lo,
+                                n: hi.saturating_sub(lo).saturating_add(1),
+                                delete: true,
+                                target_sheet: target_sheet.clone(),
+                                own_sheet: String::new(),
+                                ..Default::default()
+                            };
+                            let ms = crate::refs::MappedShift {
+                                shift: &shift,
+                                insertions: &[],
+                            };
+                            let (step_chg, step_coords) =
+                                sh.cells.rewrite_formulas_external_mapped_shift(
+                                    target_sheet,
+                                    &ms,
+                                    &ext,
+                                    collect_cells,
+                                );
+                            any_col_chg |= step_chg;
+                            all_col_coords.extend(step_coords);
+                        }
+                        (any_col_chg, all_col_coords)
+                    }
+                    ExternalRefChange::RenameSheet { old_name, new_name } => {
+                        sh.cells.rewrite_formulas_external_sheet(
+                            old_name,
+                            Some(new_name),
+                            None,
+                            &ext,
+                            collect_cells,
+                        )
+                    }
+                    ExternalRefChange::DeleteSheet {
+                        old_name,
+                        three_d_order,
+                    } => sh.cells.rewrite_formulas_external_sheet(
+                        old_name,
+                        None,
+                        Some(three_d_order),
+                        &ext,
+                        collect_cells,
+                    ),
+                    ExternalRefChange::MoveRange {
+                        src_sheet,
+                        src_rect,
+                        dst_sheet,
+                        dr,
+                        dc,
+                        rows,
+                        dest_rows,
+                    } => sh.cells.rewrite_formulas_external_move_range(
+                        src_sheet,
+                        *src_rect,
+                        dst_sheet,
+                        *dr,
+                        *dc,
+                        rows.as_deref(),
+                        dest_rows.as_deref(),
+                        &ext,
+                        collect_cells,
+                    ),
+                };
+                if c_changed {
+                    sheet_cells_changed[si] = true;
+                    if collect_cells {
+                        for cref in coords {
+                            res.changed_cells.push((si, cref.row, cref.col));
+                        }
+                    }
+                }
+                for blk in &mut sh.cf.blocks {
+                    for rule in &mut blk.rules {
+                        if rule.kind.rewrite_formulas(|f| {
+                            rewrite_formula_for_external_change(f, change, &ext)
+                        }) {
+                            sh.cf_dirty = true;
+                            sheet_cf_changed[si] = true;
+                        }
+                    }
+                }
+                for dv in &mut sh.dv {
+                    let f1 = rewrite_formula_for_external_change(&dv.f1, change, &ext);
+                    let f2 = rewrite_formula_for_external_change(&dv.f2, change, &ext);
+                    if dv.f1 != f1 || dv.f2 != f2 {
+                        dv.f1 = f1;
+                        dv.f2 = f2;
+                        sh.dv_dirty = true;
+                        sheet_dv_changed[si] = true;
+                    }
+                }
+                for table in &mut sh.tables {
+                    for formula in table.calculated_columns.values_mut() {
+                        let next = rewrite_formula_for_external_change(formula, change, &ext);
+                        if next != *formula {
+                            *formula = next;
+                            sh.tables_dirty = true;
+                            sheet_calc_cols_changed[si] = true;
+                        }
+                    }
+                }
+            }
+
+            // 3. Keep `wb.links[pos].sheets` aligned on RenameSheet
+            if let ExternalRefChange::RenameSheet { old_name, new_name } = change {
+                for &pos in matching_link_positions {
+                    if let Some(link) = self.links.get_mut(pos) {
+                        for s in &mut link.sheets {
+                            if s.eq_ignore_ascii_case(old_name) {
+                                *s = new_name.clone();
+                                link.refreshed = true;
+                                links_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut any_sheet_changed = false;
+        for (si, sh) in self.sheets.iter_mut().enumerate() {
+            if sheet_cells_changed[si] {
+                sh.bump_formula_revision();
+                sh.edited = true;
+                any_sheet_changed = true;
+            }
+            if sheet_cf_changed[si] || sheet_dv_changed[si] || sheet_calc_cols_changed[si] {
+                any_sheet_changed = true;
+            }
+        }
+        if names_changed {
+            self.names_dirty = true;
+        }
+        let any_changed = any_sheet_changed || names_changed || links_changed;
+        if !any_changed {
+            return res;
+        }
+
+        if collect_cells && res.changed_cells.len() > 1 {
+            res.changed_cells.sort_unstable();
+            res.changed_cells.dedup();
+        }
+        self.dirty = true;
+        self.bump_coord_epoch();
+        res.changed = true;
+
+        if capture_rollback {
+            let mut sheet_rollbacks = Vec::new();
+            for (si, sh) in self.sheets.iter().enumerate() {
+                if !sheet_cells_changed[si]
+                    && !sheet_cf_changed[si]
+                    && !sheet_dv_changed[si]
+                    && !sheet_calc_cols_changed[si]
+                {
+                    continue;
+                }
+                let (before_cells, before_version) = pre_cells[si]
+                    .clone()
+                    .unwrap_or_else(|| (sh.cells.clone(), sh.cells.version.clone()));
+                sheet_rollbacks.push(ExternalRefSheetRollback {
+                    sheet_identity: sh.identity,
+                    before_cells,
+                    after_cells: sh.cells.clone(),
+                    before_version,
+                    after_version: sh.cells.version.clone(),
+                    before_cf: sheet_cf_changed[si].then(|| pre_cf[si].clone().unwrap_or_default()),
+                    after_cf: sheet_cf_changed[si].then(|| sh.cf.clone()),
+                    before_dv: sheet_dv_changed[si].then(|| pre_dv[si].clone().unwrap_or_default()),
+                    after_dv: sheet_dv_changed[si].then(|| sh.dv.clone()),
+                    before_calc_cols: sheet_calc_cols_changed[si]
+                        .then(|| pre_calc_cols[si].clone().unwrap_or_default()),
+                    after_calc_cols: sheet_calc_cols_changed[si].then(|| {
+                        sh.tables
+                            .iter()
+                            .map(|t| t.calculated_columns.clone())
+                            .collect()
+                    }),
+                });
+            }
+            let link_sheets = if links_changed {
+                pre_link_sheets
+                    .into_iter()
+                    .filter_map(|(pos, before)| {
+                        let after = self.links.get(pos)?.sheets.clone();
+                        (before != after).then_some((pos, before, after))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            res.rollback = Some(ExternalRefRollback {
+                sheets: sheet_rollbacks,
+                before_names: names_changed.then(|| pre_names.unwrap_or_default()),
+                after_names: names_changed.then(|| self.names.clone()),
+                link_sheets,
+            });
+        }
+        res
+    }
+
+    /// 撤销（`forward = false`）或重做（`forward = true`）一次跨工作簿外部引用自动传播记录。
+    /// 若工作表在此期间未被独立修改，走 O(1) Store 切换；若期间已有独立编辑，则自动降级为
+    /// 逐格公式 CAS 还原，绝不覆盖用户独立编辑的内容。
+    pub fn replay_external_ref_rollback(
+        &mut self,
+        rb: &mut ExternalRefRollback,
+        forward: bool,
+        collect_cells: bool,
+    ) -> (bool, Vec<(usize, u32, u32)>) {
+        let mut any_changed = false;
+        let mut changed_cells = Vec::new();
+
+        for sr in &mut rb.sheets {
+            let Some(si) = self
+                .sheets
+                .iter()
+                .position(|sh| sh.identity == sr.sheet_identity)
+            else {
+                continue;
+            };
+            let sh = &mut self.sheets[si];
+            let (target_cells, expected_cells, expected_ver) = if forward {
+                (&sr.after_cells, &sr.before_cells, &sr.before_version)
+            } else {
+                (&sr.before_cells, &sr.after_cells, &sr.after_version)
+            };
+            let mut cells_changed = false;
+            if sh.cells.version == *expected_ver {
+                if collect_cells {
+                    let mut journal = crate::CellJournal::default();
+                    expected_cells.diff_into_journal(target_cells, &mut journal);
+                    for cref in journal.iter() {
+                        changed_cells.push((si, cref.row, cref.col));
+                    }
+                }
+                sh.cells = target_cells.clone();
+                sh.cells.bump_input_and_version();
+                if forward {
+                    sr.after_version = sh.cells.version.clone();
+                } else {
+                    sr.before_version = sh.cells.version.clone();
+                }
+                cells_changed = true;
+            } else {
+                let mut journal = crate::CellJournal::default();
+                expected_cells.diff_into_journal(target_cells, &mut journal);
+                for cref in journal.iter() {
+                    let exp_f = expected_cells
+                        .get(cref.row, cref.col)
+                        .and_then(|c| c.formula.clone());
+                    let cur_cell = sh.cells.get(cref.row, cref.col).map(|c| c.into_owned());
+                    let cur_f = cur_cell.as_ref().and_then(|c| c.formula.clone());
+                    if cur_f != exp_f {
+                        continue;
+                    }
+                    let tgt_f = target_cells
+                        .get(cref.row, cref.col)
+                        .and_then(|c| c.formula.clone());
+                    if cur_f != tgt_f {
+                        let mut updated = cur_cell.unwrap_or_default();
+                        updated.formula = tgt_f;
+                        sh.cells.set(cref.row, cref.col, updated);
+                        cells_changed = true;
+                        if collect_cells {
+                            changed_cells.push((si, cref.row, cref.col));
+                        }
+                    }
+                }
+            }
+            if cells_changed {
+                sh.bump_formula_revision();
+                sh.edited = true;
+                any_changed = true;
+            }
+            if let (Some(b_cf), Some(a_cf)) = (&sr.before_cf, &sr.after_cf) {
+                let (tgt, exp) = if forward { (a_cf, b_cf) } else { (b_cf, a_cf) };
+                if sh.cf == *exp {
+                    sh.cf = tgt.clone();
+                    sh.cf_dirty = true;
+                    any_changed = true;
+                }
+            }
+            if let (Some(b_dv), Some(a_dv)) = (&sr.before_dv, &sr.after_dv) {
+                let (tgt, exp) = if forward { (a_dv, b_dv) } else { (b_dv, a_dv) };
+                if sh.dv == *exp {
+                    sh.dv = tgt.clone();
+                    sh.dv_dirty = true;
+                    any_changed = true;
+                }
+            }
+            if let (Some(b_cc), Some(a_cc)) = (&sr.before_calc_cols, &sr.after_calc_cols)
+                && sh.tables.len() == b_cc.len()
+                && sh.tables.len() == a_cc.len()
+            {
+                let (tgt, exp) = if forward { (a_cc, b_cc) } else { (b_cc, a_cc) };
+                let matches_exp = sh
+                    .tables
+                    .iter()
+                    .zip(exp.iter())
+                    .all(|(t, e)| t.calculated_columns == *e);
+                if matches_exp {
+                    for (t, new_cc) in sh.tables.iter_mut().zip(tgt.iter()) {
+                        t.calculated_columns = new_cc.clone();
+                    }
+                    sh.tables_dirty = true;
+                    any_changed = true;
+                }
+            }
+        }
+
+        if let (Some(b_names), Some(a_names)) = (&rb.before_names, &rb.after_names) {
+            let (tgt, exp) = if forward { (a_names, b_names) } else { (b_names, a_names) };
+            if self.names == *exp {
+                self.names = tgt.clone();
+                self.names_dirty = true;
+                any_changed = true;
+            }
+        }
+        for (pos, before, after) in &rb.link_sheets {
+            if let Some(link) = self.links.get_mut(*pos) {
+                let (tgt, exp) = if forward { (after, before) } else { (before, after) };
+                if link.sheets == *exp {
+                    link.sheets = tgt.clone();
+                    link.refreshed = true;
+                    any_changed = true;
+                }
+            }
+        }
+
+        if any_changed {
+            if collect_cells && changed_cells.len() > 1 {
+                changed_cells.sort_unstable();
+                changed_cells.dedup();
+            }
+            self.dirty = true;
+            self.bump_coord_epoch();
+        }
+        (any_changed, changed_cells)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4534,5 +5633,229 @@ mod tests {
             "='[レポート_が_Café.xlsx]S'!A1+'[レホ\u{309A}ート_か\u{3099}_CAFE\u{0301}.xlsx]S'!A2",
         );
         assert_eq!(deduped, vec!["レポート_が_Café.xlsx".to_string()]);
+    }
+
+    #[test]
+    fn resolve_link_target_lexical_decodes_percent_encoded_chinese_targets() {
+        let base_wb = Path::new(r"D:\work\报表.xlsx");
+        let link = ExternalBook {
+            index: 1,
+            target: "%E8%B4%A7%E6%9F%9C%E8%BF%BD%E8%B8%AA_20261218_2217.xlsx".into(),
+            abs: None,
+            ..Default::default()
+        };
+        let resolved = resolve_link_target_lexical(&link, Some(base_wb)).expect("lexical target");
+        assert_eq!(
+            resolved,
+            PathBuf::from(r"D:\work\货柜追踪_20261218_2217.xlsx")
+        );
+
+        let sub_link = ExternalBook {
+            index: 2,
+            target: "../sub/%E8%B4%A7%E6%9F%9C.xlsx".into(),
+            abs: None,
+            ..Default::default()
+        };
+        let resolved_sub =
+            resolve_link_target_lexical(&sub_link, Some(Path::new(r"D:\work\reports\a.xlsx")))
+                .expect("lexical relative parent target");
+        assert_eq!(resolved_sub, PathBuf::from(r"D:\work\sub\货柜.xlsx"));
+    }
+
+    #[test]
+    fn workbook_apply_and_replay_external_ref_changes_covers_shared_metadata_destructive_undo_and_cas() {
+        use crate::cf::{CfBlock, CfKind, CfRule};
+        use crate::dv::{DataValidation, DvKind, DvOp, DvStyle};
+        use crate::model::Cell;
+        use crate::structural::Structural;
+        use crate::table::Table;
+
+        let mut wb = Workbook::new_blank();
+        wb.path = Some(PathBuf::from(r"D:\work\报表.xlsx"));
+        wb.links.push(ExternalBook {
+            index: 1,
+            target: "%E8%B4%A7%E6%9F%9C%E8%BF%BD%E8%B8%AA_20261218_2217.xlsx".into(),
+            sheets: vec!["货柜追踪".into()],
+            ..Default::default()
+        });
+        // Plain cell + dragged SharedFormulaTemplate run (120 rows) + DefinedName + CF + DV + Table calculated column
+        wb.sheets[0].set(
+            3,
+            3,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=XLOOKUP(C4,[1]货柜追踪!$C:$C,[1]货柜追踪!$T:$T)".into()),
+            },
+        );
+        let tpl = std::sync::Arc::new(crate::refs::SharedFormulaTemplate::compile_normalized(
+            "=XLOOKUP(C5,[1]货柜追踪!$C:$C,[1]货柜追踪!$T:$T)",
+        ));
+        for r in 4..124u32 {
+            wb.sheets[0].load_shared_formula_template(r, 3, tpl.clone(), (r - 4) as i32, 0);
+        }
+        wb.names.push(("ContainerCol".into(), None, "=[1]货柜追踪!$T:$T".into()));
+        wb.sheets[0].cf.blocks.push(CfBlock {
+            ranges: vec![(3, 3, 9, 3)],
+            rules: vec![CfRule {
+                priority: 1,
+                stop: false,
+                kind: CfKind::Expr {
+                    formula: "=[1]货柜追踪!$T$2>0".into(),
+                    dxf: 0,
+                },
+            }],
+            pivot: false,
+        });
+        wb.sheets[0].dv.push(DataValidation {
+            ranges: vec![(3, 4, 9, 4)],
+            kind: DvKind::List,
+            op: DvOp::Between,
+            f1: "=[1]货柜追踪!$T$2:$T$10".into(),
+            f2: String::new(),
+            allow_blank: true,
+            show_dropdown: true,
+            multi_select: false,
+            error_style: DvStyle::Stop,
+            show_error: true,
+            show_prompt: false,
+            error_title: String::new(),
+            error_msg: String::new(),
+            prompt_title: String::new(),
+            prompt_msg: String::new(),
+        });
+        let mut calculated_columns = BTreeMap::new();
+        calculated_columns.insert(
+            "货柜号".into(),
+            "=XLOOKUP([@单号],[1]货柜追踪!$C:$C,[1]货柜追踪!$T:$T)".into(),
+        );
+        wb.sheets[0].tables.push(Table {
+            name: "Table1".into(),
+            display: "Table1".into(),
+            range: (0, 0, 5, 1),
+            columns: vec!["单号".into(), "货柜号".into()],
+            column_ids: vec![1, 2],
+            header_row: true,
+            totals_row: false,
+            style_name: "TableStyleMedium2".into(),
+            totals_fns: vec!["none".into(), "none".into()],
+            calculated_columns,
+            filter: None,
+        });
+
+        let rev0 = wb.sheets[0].formula_revision();
+        let ep0 = wb.coord_epoch();
+
+        // 1. Insert 1 col at col F (index 5) in source sheet `货柜追踪` -> `$T:$T` shifts to `$U:$U` everywhere.
+        let chg_ins = ExternalRefChange::from_structural(
+            "货柜追踪".into(),
+            0,
+            &Structural::InsertCols { at: 5, n: 1 },
+        );
+        let res1 = wb.apply_external_ref_changes(&[0], &[chg_ins], true, true);
+        assert!(res1.changed);
+        assert!(wb.dirty);
+        assert!(wb.sheets[0].formula_revision() > rev0);
+        assert!(wb.coord_epoch() > ep0);
+        assert_eq!(res1.changed_cells.len(), 121);
+        assert_eq!(
+            wb.sheets[0].formula_of(3, 3).as_deref(),
+            Some("=XLOOKUP(C4,[1]货柜追踪!$C:$C,[1]货柜追踪!$U:$U)")
+        );
+        assert_eq!(
+            wb.sheets[0].formula_of(123, 3).as_deref(),
+            Some("=XLOOKUP(C124,[1]货柜追踪!$C:$C,[1]货柜追踪!$U:$U)")
+        );
+        assert_eq!(wb.names[0].2, "=[1]货柜追踪!$U:$U");
+        assert_eq!(wb.sheets[0].dv[0].f1, "=[1]货柜追踪!$U$2:$U$10");
+        assert_eq!(
+            wb.sheets[0].tables[0].calculated_columns.get("货柜号").map(String::as_str),
+            Some("=XLOOKUP([@单号],[1]货柜追踪!$C:$C,[1]货柜追踪!$U:$U)")
+        );
+        match &wb.sheets[0].cf.blocks[0].rules[0].kind {
+            CfKind::Expr { formula, .. } => assert_eq!(formula, "=[1]货柜追踪!$U$2>0"),
+            other => panic!("unexpected CF rule {other:?}"),
+        }
+
+        // 2. Clean O(1) Undo & Redo via `replay_external_ref_rollback`
+        let mut rb1 = res1.rollback.expect("rollback captured");
+        let (undone, undone_cells) = wb.replay_external_ref_rollback(&mut rb1, false, true);
+        assert!(undone);
+        assert_eq!(undone_cells.len(), 121);
+        assert_eq!(
+            wb.sheets[0].formula_of(3, 3).as_deref(),
+            Some("=XLOOKUP(C4,[1]货柜追踪!$C:$C,[1]货柜追踪!$T:$T)")
+        );
+        assert_eq!(wb.names[0].2, "=[1]货柜追踪!$T:$T");
+        let (redone, _) = wb.replay_external_ref_rollback(&mut rb1, true, false);
+        assert!(redone);
+        assert_eq!(
+            wb.sheets[0].formula_of(3, 3).as_deref(),
+            Some("=XLOOKUP(C4,[1]货柜追踪!$C:$C,[1]货柜追踪!$U:$U)")
+        );
+
+        // 3. Destructive DeleteCols on col U (20) -> `#REF!`, then Undo restores `$U:$U` cleanly!
+        let chg_del = ExternalRefChange::from_structural(
+            "货柜追踪".into(),
+            0,
+            &Structural::DeleteCols { at: 20, n: 1 },
+        );
+        let res_del = wb.apply_external_ref_changes(&[0], &[chg_del], false, true);
+        assert!(res_del.changed);
+        assert_eq!(
+            wb.sheets[0].formula_of(3, 3).as_deref(),
+            Some("=XLOOKUP(C4,[1]货柜追踪!$C:$C,[1]货柜追踪!#REF!)")
+        );
+        let mut rb_del = res_del.rollback.expect("destructive rollback");
+        assert!(wb.replay_external_ref_rollback(&mut rb_del, false, false).0);
+        assert_eq!(
+            wb.sheets[0].formula_of(3, 3).as_deref(),
+            Some("=XLOOKUP(C4,[1]货柜追踪!$C:$C,[1]货柜追踪!$U:$U)")
+        );
+
+        // 4. CAS preservation: user independently edits unrelated cell A1 and manually edits D4
+        //    in dependent workbook between shift and Undo -> Undo MUST preserve A1 and edited D4
+        //    while still reverting untouched dragged formulas (D5..D124)!
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(999.0), formula: None });
+        wb.sheets[0].set(
+            3,
+            3,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=XLOOKUP(C4,[1]货柜追踪!$C:$C,[1]货柜追踪!$Z:$Z)".into()),
+            },
+        );
+        let (cas_undone, _) = wb.replay_external_ref_rollback(&mut rb1, false, false);
+        assert!(cas_undone);
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(999.0), "unrelated edit must survive CAS undo");
+        assert_eq!(
+            wb.sheets[0].formula_of(3, 3).as_deref(),
+            Some("=XLOOKUP(C4,[1]货柜追踪!$C:$C,[1]货柜追踪!$Z:$Z)"),
+            "manually modified formula cell must not be clobbered by CAS undo"
+        );
+        assert_eq!(
+            wb.sheets[0].formula_of(4, 3).as_deref(),
+            Some("=XLOOKUP(C5,[1]货柜追踪!$C:$C,[1]货柜追踪!$T:$T)"),
+            "untouched shifted shared formula must still revert under CAS undo"
+        );
+
+        // 5. Sheet rename updates `wb.links[0].sheets` as well as formulas, and Undo restores it.
+        let chg_ren = ExternalRefChange::RenameSheet {
+            old_name: "货柜追踪".into(),
+            new_name: "货柜 明细".into(),
+        };
+        let res_ren = wb.apply_external_ref_changes(&[0], &[chg_ren], false, true);
+        assert!(res_ren.changed);
+        assert_eq!(wb.links[0].sheets, vec!["货柜 明细".to_string()]);
+        assert_eq!(
+            wb.sheets[0].formula_of(4, 3).as_deref(),
+            Some("=XLOOKUP(C5,'[1]货柜 明细'!$C:$C,'[1]货柜 明细'!$T:$T)")
+        );
+        let mut rb_ren = res_ren.rollback.expect("rename rollback");
+        assert!(wb.replay_external_ref_rollback(&mut rb_ren, false, false).0);
+        assert_eq!(wb.links[0].sheets, vec!["货柜追踪".to_string()]);
+        assert_eq!(
+            wb.sheets[0].formula_of(4, 3).as_deref(),
+            Some("=XLOOKUP(C5,[1]货柜追踪!$C:$C,[1]货柜追踪!$T:$T)")
+        );
     }
 }
