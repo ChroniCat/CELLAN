@@ -1331,10 +1331,11 @@ impl SheetApp {
             if self.sheet_filter_sync_unavailable() {
                 return Err(self.status.clone());
             }
+            let anchor = crate::structural_ops::capture_filter_viewport_anchor(self, Some(list_rect));
             let before_filter = self.wb.sheet(si).ordinary_filter().cloned();
             let before_hidden = self.wb.sheet(si).hidden_rows.clone();
             let before_filter_dirty = self.wb.sheet(si).filter_dirty;
-            let (rep, _vis_changed) = self.wb.run_in_place_advanced_filter(
+            let (rep, vis_changed) = self.wb.run_in_place_advanced_filter(
                 si,
                 list_rect,
                 crit_rect,
@@ -1348,6 +1349,9 @@ impl SheetApp {
                 true,
             ) {
                 return Err(self.status.clone());
+            }
+            if vis_changed || !self.wb.sheet(si).hidden_rows.is_empty() {
+                crate::structural_ops::position_viewport_after_filter_apply(self, anchor, list_rect);
             }
             Ok(if en {
                 format!(
@@ -3112,6 +3116,7 @@ impl SheetApp {
             let before = next.clone();
             next.clear_col_all(col);
             if next != before {
+                let anchor = crate::structural_ops::capture_filter_viewport_anchor(self, Some(range));
                 let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
@@ -3128,6 +3133,12 @@ impl SheetApp {
                 ) {
                     return;
                 }
+                crate::structural_ops::reanchor_viewport_after_filter_change(
+                    self,
+                    anchor,
+                    Some(range),
+                    true,
+                );
             }
             self.status = self
                 .filter_match_summary_for_range(range)
@@ -3153,6 +3164,7 @@ impl SheetApp {
             next.date_groups.remove(&col);
             next.dynamic_filters.remove(&col);
             if next != before {
+                let anchor = crate::structural_ops::capture_filter_viewport_anchor(self, Some(range));
                 let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
@@ -3169,6 +3181,7 @@ impl SheetApp {
                 ) {
                     return;
                 }
+                crate::structural_ops::position_viewport_after_filter_apply(self, anchor, range);
             }
             self.status = self
                 .filter_match_summary_for_range(range)
@@ -3199,6 +3212,7 @@ impl SheetApp {
             next.date_groups.remove(&col);
             next.top_filters.remove(&col);
             if next != before {
+                let anchor = crate::structural_ops::capture_filter_viewport_anchor(self, Some(range));
                 let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
@@ -3215,6 +3229,7 @@ impl SheetApp {
                 ) {
                     return;
                 }
+                crate::structural_ops::position_viewport_after_filter_apply(self, anchor, range);
             }
             self.status = self
                 .filter_match_summary_for_range(range)
@@ -3241,6 +3256,7 @@ impl SheetApp {
             let before = next.clone();
             next.set_col_colors(col, next_colors);
             if next != before {
+                let anchor = crate::structural_ops::capture_filter_viewport_anchor(self, Some(range));
                 let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
@@ -3256,6 +3272,16 @@ impl SheetApp {
                     range,
                 ) {
                     return;
+                }
+                if color_count == 0 {
+                    crate::structural_ops::reanchor_viewport_after_filter_change(
+                        self,
+                        anchor,
+                        Some(range),
+                        true,
+                    );
+                } else {
+                    crate::structural_ops::position_viewport_after_filter_apply(self, anchor, range);
                 }
             }
             self.status = self.filter_match_summary_for_range(range).unwrap_or_else(|| {
@@ -3281,6 +3307,7 @@ impl SheetApp {
                 return;
             };
             let before = next.clone();
+            let is_clear_crit = c.is_none();
             match c {
                 Some(crit) => {
                     next.criteria.insert(col, crit);
@@ -3294,6 +3321,7 @@ impl SheetApp {
                 }
             }
             if next != before {
+                let anchor = crate::structural_ops::capture_filter_viewport_anchor(self, Some(range));
                 let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                 let Some((before_filter, before_hidden, _)) =
                     self.wb.apply_filter_for_range(si, range, Some(next))
@@ -3309,6 +3337,16 @@ impl SheetApp {
                     range,
                 ) {
                     return;
+                }
+                if is_clear_crit {
+                    crate::structural_ops::reanchor_viewport_after_filter_change(
+                        self,
+                        anchor,
+                        Some(range),
+                        true,
+                    );
+                } else {
+                    crate::structural_ops::position_viewport_after_filter_apply(self, anchor, range);
                 }
             }
             self.status = self
@@ -3423,6 +3461,10 @@ impl SheetApp {
                         }
                     }
                     if next != before {
+                        let anchor = crate::structural_ops::capture_filter_viewport_anchor(
+                            self,
+                            Some(range),
+                        );
                         let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                         let Some((before_filter, before_hidden, _)) =
                             self.wb.apply_filter_for_range(si, range, Some(next))
@@ -3438,6 +3480,18 @@ impl SheetApp {
                             range,
                         ) {
                             return;
+                        }
+                        if all_on {
+                            crate::structural_ops::reanchor_viewport_after_filter_change(
+                                self,
+                                anchor,
+                                Some(range),
+                                true,
+                            );
+                        } else {
+                            crate::structural_ops::position_viewport_after_filter_apply(
+                                self, anchor, range,
+                            );
                         }
                     }
                 }
@@ -3501,6 +3555,10 @@ impl SheetApp {
                     next.allows.insert(col, allowed);
                 }
                 if next != before {
+                    let anchor = crate::structural_ops::capture_filter_viewport_anchor(
+                        self,
+                        Some(range),
+                    );
                     let before_filter_dirty = self.wb.sheet(si).filter_dirty;
                     let Some((before_filter, before_hidden, _)) =
                         self.wb.apply_filter_for_range(si, range, Some(next))
@@ -3516,6 +3574,18 @@ impl SheetApp {
                         range,
                     ) {
                         return;
+                    }
+                    if all_on {
+                        crate::structural_ops::reanchor_viewport_after_filter_change(
+                            self,
+                            anchor,
+                            Some(range),
+                            true,
+                        );
+                    } else {
+                        crate::structural_ops::position_viewport_after_filter_apply(
+                            self, anchor, range,
+                        );
                     }
                 }
             }

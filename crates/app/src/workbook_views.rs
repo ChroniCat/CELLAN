@@ -502,6 +502,16 @@ pub(crate) struct SplitGrid {
     active: usize,
 }
 
+impl SplitGrid {
+    pub(crate) fn active_and_offsets(&self) -> (usize, [Vec2; 4]) {
+        (self.active, self.offsets)
+    }
+
+    pub(crate) fn set_offsets(&mut self, offsets: [Vec2; 4]) {
+        self.offsets = offsets;
+    }
+}
+
 impl SheetApp {
     pub(super) fn draw_split_grid(
         &mut self,

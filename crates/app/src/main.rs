@@ -170,6 +170,8 @@ mod document_tests;
 #[cfg(test)]
 mod multi_table_filter_tests;
 #[cfg(test)]
+mod filter_viewport_tests;
+#[cfg(test)]
 mod pivot_collab_sync_tests;
 #[cfg(test)]
 mod open_formula_tests;
@@ -1369,6 +1371,19 @@ impl structural_ops::StructuralOpsHost for SheetApp {
 
     fn view_axes(&self) -> (std::sync::Arc<sheetcore::layout::Axis>, std::sync::Arc<sheetcore::layout::Axis>) {
         SheetApp::view_axes(self)
+    }
+
+    fn split_grid_offsets(&self, doc_uid: u64, sheet_id: u64) -> Option<(usize, [egui::Vec2; 4])> {
+        self.workspace
+            .split_grids
+            .get(&(doc_uid, sheet_id))
+            .map(workbook_views::SplitGrid::active_and_offsets)
+    }
+
+    fn set_split_grid_offsets(&mut self, doc_uid: u64, sheet_id: u64, offsets: [egui::Vec2; 4]) {
+        if let Some(panes) = self.workspace.split_grids.get_mut(&(doc_uid, sheet_id)) {
+            panes.set_offsets(offsets);
+        }
     }
 
     fn cf_merge_at(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)> {
