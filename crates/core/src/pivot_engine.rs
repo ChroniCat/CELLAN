@@ -4954,14 +4954,24 @@ pub fn pivot_item_matches_query(item: &DistinctFieldItem, query: &str) -> bool {
 }
 
 /// 单趟列式扫描源表某列得到的去重项、可选计数与日期列判定摘要（避免筛选弹窗打开时重复 3 趟全表扫描）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DistinctFieldItemsSummary {
-    pub items: Vec<DistinctFieldItem>,
+    pub items: std::sync::Arc<[DistinctFieldItem]>,
     pub item_counts: HashMap<String, u32>,
     pub is_date_col: bool,
 }
 
-fn collect_distinct_field_summary(
+impl Default for DistinctFieldItemsSummary {
+    fn default() -> Self {
+        Self {
+            items: std::sync::Arc::from(Vec::new()),
+            item_counts: HashMap::new(),
+            is_date_col: false,
+        }
+    }
+}
+
+fn collect_distinct_field_summary_raw(
     sheet: &Sheet,
     styles: Option<&StyleTable>,
     source: (u32, u32, u32, u32),
@@ -4970,11 +4980,11 @@ fn collect_distinct_field_summary(
     want_items: bool,
     count_max_rows: usize,
     want_date_check: bool,
-) -> DistinctFieldItemsSummary {
+) -> (Vec<DistinctFieldItem>, HashMap<String, u32>, bool) {
     let (r1, _, r2, _) = source;
     let first = r1.saturating_add(1);
     if first > r2 {
-        return DistinctFieldItemsSummary::default();
+        return (Vec::new(), HashMap::new(), false);
     }
     let scan_r2 = sheet
         .used_bounds()
@@ -4987,7 +4997,7 @@ fn collect_distinct_field_summary(
     let want_counts =
         count_max_rows > 0 && populated_rows > 0 && populated_rows <= count_max_rows;
     if !want_items && !want_counts && !want_date_check {
-        return DistinctFieldItemsSummary::default();
+        return (Vec::new(), HashMap::new(), false);
     }
     let total_rows = (r2 - first + 1) as usize;
     if first > scan_r2 {
@@ -4999,11 +5009,7 @@ fn collect_distinct_field_summary(
         } else {
             Vec::new()
         };
-        return DistinctFieldItemsSummary {
-            items,
-            item_counts: HashMap::new(),
-            is_date_col: false,
-        };
+        return (items, HashMap::new(), false);
     }
 
     let date_styles = styles.map(crate::pivot_field_filter::date::DateStyles::new);
@@ -5466,11 +5472,7 @@ fn collect_distinct_field_summary(
     };
 
     if !want_items {
-        return DistinctFieldItemsSummary {
-            items: Vec::new(),
-            item_counts,
-            is_date_col,
-        };
+        return (Vec::new(), item_counts, is_date_col);
     }
 
     let has_blank = col_acc.has_blank || non_empty_rows < total_rows;
@@ -5569,11 +5571,7 @@ fn collect_distinct_field_summary(
         });
     }
     let _ = &mut item_counts;
-    DistinctFieldItemsSummary {
-        items: out,
-        item_counts,
-        is_date_col,
-    }
+    (out, item_counts, is_date_col)
 }
 
 /// 单趟列式提取源表某列的去重透视项、记录行数统计以及日期列判定（供透视表筛选弹窗一次完成）。
@@ -5585,7 +5583,21 @@ pub fn distinct_field_items_with_counts_and_date(
     group: &GroupBy,
     count_max_rows: usize,
 ) -> DistinctFieldItemsSummary {
-    collect_distinct_field_summary(sheet, styles, source, col, group, true, count_max_rows, true)
+    let (items, item_counts, is_date_col) = collect_distinct_field_summary_raw(
+        sheet,
+        styles,
+        source,
+        col,
+        group,
+        true,
+        count_max_rows,
+        true,
+    );
+    DistinctFieldItemsSummary {
+        items: std::sync::Arc::from(items),
+        item_counts,
+        is_date_col,
+    }
 }
 
 /// 统计源表某列各去重透视项的记录行数（超出 `max_rows` 行时跳过以保证超大数据表瞬时弹出）。
@@ -5597,8 +5609,20 @@ pub fn distinct_field_item_counts(
     group: &GroupBy,
     max_rows: usize,
 ) -> HashMap<String, u32> {
-    collect_distinct_field_summary(sheet, styles, source, col, group, false, max_rows, false)
-        .item_counts
+    collect_distinct_field_summary_raw(sheet, styles, source, col, group, false, max_rows, false).1
+}
+
+/// 返回源表某列按分组方式归一后的所有去重项（以 `Arc<[DistinctFieldItem]>` 共享存储，避免二次拷贝）。
+pub fn distinct_field_items_with_styles_arc(
+    sheet: &Sheet,
+    styles: Option<&StyleTable>,
+    source: (u32, u32, u32, u32),
+    col: u32,
+    group: &GroupBy,
+) -> std::sync::Arc<[DistinctFieldItem]> {
+    std::sync::Arc::from(
+        collect_distinct_field_summary_raw(sheet, styles, source, col, group, true, 0, false).0,
+    )
 }
 
 /// 返回源表某列按分组方式归一后的所有去重项（带日期格式化展示标签与按时间/拼音排序，供筛选器与切片器使用）。
@@ -5609,7 +5633,7 @@ pub fn distinct_field_items_with_styles(
     col: u32,
     group: &GroupBy,
 ) -> Vec<DistinctFieldItem> {
-    collect_distinct_field_summary(sheet, styles, source, col, group, true, 0, false).items
+    collect_distinct_field_summary_raw(sheet, styles, source, col, group, true, 0, false).0
 }
 
 /// 返回源表某列按分组方式归一后的所有去重标签（已按拼音排序，供筛选器与切片器使用）

@@ -955,6 +955,7 @@ impl SheetApp {
     }
 
     pub(crate) fn draw_modern_pivot_slicers(&mut self, ctx: &egui::Context) {
+        self.poll_bg_distinct_items();
         let sheet_idx = self.sheet_idx;
         let sheet_identity = self.wb.sheet(sheet_idx).identity;
         // 悬浮在网格上的切片器/日程表跟随纸面语义：Dark + 白纸网格模式下渲染为浅色卡片
@@ -1016,9 +1017,17 @@ impl SheetApp {
                 let mut sl = self.wb.pivots[pidx].options.slicers[si].clone();
                 let src_si = self.source_sheet_index_of(&self.wb.pivots[pidx]);
                 let src_rect = self.wb.pivots[pidx].spec.source;
-                let items =
-                    self.distinct_items_for_source_arc(src_si, src_rect, sl.col, &GroupBy::None);
-                let timeline_buckets = if sl.timeline {
+                let slicer_items = self.distinct_items_for_slicer(
+                    ctx,
+                    src_si,
+                    src_rect,
+                    sl.col,
+                    &GroupBy::None,
+                );
+                let items = slicer_items.items;
+                let items_loading = slicer_items.loading;
+                let items_stale = slicer_items.stale;
+                let timeline_buckets = if sl.timeline && !(items_loading && items.is_empty()) {
                     Some(self.timeline_buckets_for_slicer(
                         pid,
                         sl.id,
@@ -1270,6 +1279,34 @@ impl SheetApp {
                                 egui::Frame::NONE
                                     .inner_margin(egui::Margin::same(8))
                                     .show(ui, |ui| {
+                                        if items_loading && items.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(if sl.timeline {
+                                                    crate::i18n::pick(
+                                                        "正在加载时间线…",
+                                                        "Loading timeline…",
+                                                    )
+                                                } else {
+                                                    crate::i18n::pick(
+                                                        "正在加载筛选项…",
+                                                        "Loading items…",
+                                                    )
+                                                })
+                                                .size(11.5)
+                                                .color(pal.text_weak),
+                                            );
+                                            return;
+                                        }
+                                        if items_loading && items_stale {
+                                            ui.label(
+                                                egui::RichText::new(crate::i18n::pick(
+                                                    "正在更新…",
+                                                    "Updating…",
+                                                ))
+                                                .size(10.5)
+                                                .color(pal.text_weak),
+                                            );
+                                        }
                                         if sl.timeline {
                                             // ===== 可视化日历周期条日程表（缓存分桶 + 单次选区扫描 + 横向瓦片虚拟化） =====
                                             let cur_lvl = sl.timeline_level.min(3);
@@ -2294,5 +2331,356 @@ mod tests {
         assert!(!cached_tagged.has_ambiguous);
         assert!(cached_tagged.matches("\u{e000}pt:g42"));
         assert!(!cached_tagged.matches("\u{e000}pt:g43"));
+    }
+
+    #[test]
+    fn f54_distinct_items_cache_overwrites_in_place_shares_summary_arc_and_enforces_byte_cap() {
+        use crate::pivot_ui::{
+            DistinctItemsCacheEntry, DistinctItemsCacheKey, DistinctItemsRev, GroupByCacheKey,
+        };
+        use sheetcore::pivot::Agg;
+        use sheetcore::pivot_engine::DistinctFieldItem;
+        use sheetcore::pivot_multi::{AxisField, ShowAs, ValueField};
+        let _env = crate::test_env::TestEnv::new("f54-distinct-cache-in-place-arc-cap");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Cat".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Val".into()), formula: None });
+            for r in 1..=200u32 {
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Text(format!("C_{:03}", r).into()),
+                        formula: None,
+                    },
+                );
+                sh.set(
+                    r,
+                    1,
+                    Cell {
+                        value: Value::Number(r as f64),
+                        formula: None,
+                    },
+                );
+            }
+        }
+        let spec = PivotSpec2 {
+            source: (0, 0, 200, 1),
+            rows: vec![AxisField::plain(0)],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: Default::default(),
+        };
+        let model = PivotTableModel::new(
+            "P1".into(),
+            "Sheet1".into(),
+            Some(app.wb.sheet(0).identity),
+            0,
+            (0, 4),
+            spec,
+        );
+        app.wb.pivots.push(model.clone());
+
+        // 1. 连续修改源表 20 次，同一列缓存必须就地覆写（条目数恒为 1，不堆积 20 份过期副本）
+        for step in 0..20u32 {
+            let label = format!("EDIT_{step:02}");
+            app.wb.sheet_mut(0).set(
+                1,
+                0,
+                Cell {
+                    value: Value::Text(label.clone().into()),
+                    formula: None,
+                },
+            );
+            let items = app.distinct_items_for_col_arc(&model, 0, &GroupBy::None);
+            assert!(items.iter().any(|it| it.key == label));
+            assert_eq!(
+                app.pivot_ui.distinct_items_cache.len(),
+                1,
+                "修订号变更应就地覆写同一缓存槽，不应堆积过期副本（step={step}）"
+            );
+        }
+
+        // 2. 筛选弹窗 summary 与 entry.items 必须共享同一 Arc<[DistinctFieldItem]>（零双份存储）
+        let summary = app.distinct_field_summary_for_col(&model, 0, &GroupBy::None, 100_000);
+        assert_eq!(app.pivot_ui.distinct_items_cache.len(), 1);
+        let entry = app.pivot_ui.distinct_items_cache.values().next().unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&entry.items, &summary.items),
+            "弹窗路径 entry.items 必须与 summary.items 共享同一 Arc"
+        );
+        let items_after = app.distinct_items_for_col_arc(&model, 0, &GroupBy::None);
+        assert!(
+            std::sync::Arc::ptr_eq(&items_after, &summary.items),
+            "后续切片器/字段查询应直接复用 summary 共享的 Arc"
+        );
+
+        // 3. 总字节上限 + LRU 淘汰校验：超出字节预算时淘汰最久未用条目并维持总字节 <= cap
+        app.pivot_ui.clear_distinct_items_cache();
+        assert_eq!(app.pivot_ui.distinct_items_cache_bytes, 0);
+        let make_entry = |n: usize| {
+            let vec: Vec<DistinctFieldItem> = (0..n)
+                .map(|i| DistinctFieldItem {
+                    key: format!("KEY_{i:04}"),
+                    label: format!("LABEL_{i:04}"),
+                })
+                .collect();
+            let items: std::sync::Arc<[DistinctFieldItem]> = std::sync::Arc::from(vec);
+            let approx_bytes = 1024;
+            DistinctItemsCacheEntry {
+                rev: DistinctItemsRev {
+                    cell_rev: 1,
+                    style_rev: 1,
+                    styles_len: 1,
+                    is_1904: false,
+                },
+                items,
+                summary: None,
+                summary_count_max_rows: 0,
+                approx_bytes,
+                last_used: 0,
+            }
+        };
+        let k0: DistinctItemsCacheKey = (1, 1, (0, 0, 10, 1), 0, GroupByCacheKey::None);
+        let k1: DistinctItemsCacheKey = (1, 1, (0, 0, 10, 1), 1, GroupByCacheKey::None);
+        let k2: DistinctItemsCacheKey = (1, 1, (0, 0, 10, 1), 2, GroupByCacheKey::None);
+        let k3: DistinctItemsCacheKey = (1, 1, (0, 0, 10, 1), 3, GroupByCacheKey::None);
+        let cap = 2500usize; // 最多容纳 2 条 1024B 条目
+        app.pivot_ui
+            .insert_distinct_items_entry_with_caps(k0.clone(), make_entry(4), 64, cap);
+        app.pivot_ui
+            .insert_distinct_items_entry_with_caps(k1.clone(), make_entry(4), 64, cap);
+        // 刷新 k0 的访问时间，使 k1 成为最久未用项
+        if let Some(e) = app.pivot_ui.distinct_items_cache.get_mut(&k0) {
+            e.last_used = 999;
+        }
+        app.pivot_ui
+            .insert_distinct_items_entry_with_caps(k2.clone(), make_entry(4), 64, cap);
+        assert!(app.pivot_ui.distinct_items_cache_bytes <= cap);
+        assert!(app.pivot_ui.distinct_items_cache.contains_key(&k0), "最近访问的 k0 应保留");
+        assert!(!app.pivot_ui.distinct_items_cache.contains_key(&k1), "最久未用的 k1 应被淘汰");
+        assert!(app.pivot_ui.distinct_items_cache.contains_key(&k2));
+        app.pivot_ui
+            .insert_distinct_items_entry_with_caps(k3.clone(), make_entry(4), 64, cap);
+        assert!(app.pivot_ui.distinct_items_cache_bytes <= cap);
+        assert_eq!(app.pivot_ui.distinct_items_cache.len(), 2);
+    }
+
+    #[test]
+    fn f54_high_cardinality_slicer_scans_in_background_showing_loading_then_stale_with_no_fake_buttons() {
+        use sheetcore::pivot::Agg;
+        use sheetcore::pivot_multi::{AxisField, ShowAs, ValueField};
+        let _env = crate::test_env::TestEnv::new("f54-high-card-slicer-bg");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        const ROWS: u32 = 9_000; // > BG_DISTINCT_SCAN_MIN_ROWS (8_000)
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("SKU".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Amt".into()), formula: None });
+            for r in 1..=ROWS {
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Text(format!("SKU_{:04}", r % 500).into()),
+                        formula: None,
+                    },
+                );
+                sh.set(
+                    r,
+                    1,
+                    Cell {
+                        value: Value::Number((r % 100) as f64),
+                        formula: None,
+                    },
+                );
+            }
+        }
+        let spec = PivotSpec2 {
+            source: (0, 0, ROWS, 1),
+            rows: vec![AxisField::plain(0)],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: Default::default(),
+        };
+        let mut model = PivotTableModel::new(
+            "P_BG".into(),
+            "Sheet1".into(),
+            Some(app.wb.sheet(0).identity),
+            0,
+            (0, 4),
+            spec,
+        );
+        model.options.slicers.push(PivotSlicerSpec {
+            id: 501,
+            col: 0,
+            title: "商品".into(),
+            pos: [20.0, 20.0],
+            width: 240.0,
+            height: 220.0,
+            columns: 2,
+            timeline: false,
+            ..Default::default()
+        });
+        app.wb.pivots.push(model);
+
+        fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_shape_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let run_frame = |app: &mut SheetApp| -> Vec<String> {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.draw_modern_pivot_slicers(ctx);
+                },
+            );
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_shape_texts(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+
+        // 1. 先让 egui::Area 完成首帧尺寸探测（首次创建 Area 需 1 帧 sizing pass），再验证冷启动后台加载态
+        let key: crate::pivot_ui::DistinctItemsCacheKey = (
+            app.doc_uid,
+            app.wb.sheet(0).identity,
+            (0, 0, ROWS, 1),
+            0,
+            crate::pivot_ui::GroupByCacheKey::None,
+        );
+        let rev0 = app.distinct_items_rev_for_sheet(0);
+        app.pivot_ui.bg_distinct_in_flight.insert(key.clone(), rev0);
+        let _ = run_frame(&mut app); // egui Area sizing pass
+        app.pivot_ui.bg_distinct_in_flight.remove(&key);
+
+        // 冷启动真实触发后台扫描：首帧直接返回加载态且零假按钮
+        let cold_texts = run_frame(&mut app);
+        assert_eq!(
+            app.pivot_ui.last_slicer_rendered_rows, 0,
+            "冷启动后台加载期间不应绘制任何假按钮"
+        );
+        assert!(
+            cold_texts
+                .iter()
+                .any(|t| t.contains("正在加载筛选项") || t.contains("Loading items")),
+            "冷启动后台加载期间应显示加载提示，实际文本={cold_texts:?}"
+        );
+        assert!(
+            !cold_texts.iter().any(|t| t.starts_with("SKU_")),
+            "冷启动加载期间不应出现未完成的条目按钮"
+        );
+
+        // 2. 等待后台扫描完成并渲染真实虚拟化按钮
+        let mut loaded_texts = Vec::new();
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            loaded_texts = run_frame(&mut app);
+            if app.pivot_ui.last_slicer_rendered_rows > 0 {
+                break;
+            }
+        }
+        assert!(
+            app.pivot_ui.last_slicer_rendered_rows > 0,
+            "后台扫描完成后应渲染真实切片器按钮"
+        );
+        assert_eq!(app.pivot_ui.distinct_items_cache.len(), 1);
+        assert!(
+            !loaded_texts
+                .iter()
+                .any(|t| t.contains("正在加载筛选项") || t.contains("Loading items")),
+            "加载完成后不应残留加载提示"
+        );
+
+        // 3. 修改源表一格：首帧继续展示旧缓存按钮（零闪烁、无假按钮）并附带更新提示，同时在后台刷新
+        app.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Text("SKU_NEW_9999".into()),
+                formula: None,
+            },
+        );
+        let stale_texts = run_frame(&mut app);
+        assert!(
+            app.pivot_ui.last_slicer_rendered_rows > 0,
+            "源表变更后台重算期间应继续显示旧值按钮，避免闪空"
+        );
+        assert!(
+            stale_texts
+                .iter()
+                .any(|t| t.contains("正在更新") || t.contains("Updating")),
+            "后台更新期间应显示更新态提示，实际文本={stale_texts:?}"
+        );
+        assert!(
+            !stale_texts
+                .iter()
+                .any(|t| t.contains("正在加载筛选项") || t.contains("Loading items")),
+            "已有旧缓存时不应回退到空白加载态"
+        );
+
+        // 4. 等待后台刷新完成：就地覆写缓存槽，新项生效且更新态消失
+        let mut refreshed = false;
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = run_frame(&mut app);
+            if app
+                .pivot_ui
+                .distinct_items_cache
+                .values()
+                .any(|e| e.items.iter().any(|it| it.key == "SKU_NEW_9999"))
+            {
+                refreshed = true;
+                break;
+            }
+        }
+        assert!(refreshed, "后台刷新应在合理时间内把新项写回缓存");
+        assert_eq!(
+            app.pivot_ui.distinct_items_cache.len(),
+            1,
+            "后台刷新完成后应就地覆写同一缓存键"
+        );
+        // 再渲染一帧确认更新态已清除
+        let final_texts = run_frame(&mut app);
+        assert!(
+            !final_texts
+                .iter()
+                .any(|t| t.contains("正在更新") || t.contains("Updating")),
+            "刷新完成后不应残留更新态提示，实际文本={final_texts:?}"
+        );
     }
 }

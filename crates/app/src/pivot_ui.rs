@@ -40,7 +40,7 @@ use sheetcore::pivot_engine::compute_table;
 use sheetcore::pivot_engine::{
     build_drill_down_sheet, compute_filter_pages_with_styles, compute_table_with_styles,
     detect_expanded_source_excluding,
-    distinct_field_items_with_counts_and_date, distinct_field_items_with_styles,
+    distinct_field_items_with_counts_and_date, distinct_field_items_with_styles_arc,
     next_pivot_id, pivot_item_matches_query, profile_source_fields,
     source_field_names, suggest_presets, write_table_styled, AxisFieldExt, ComputedPivot,
     DistinctFieldItem, DistinctFieldItemsSummary, FieldKind, FieldProfile, FieldSortMode,
@@ -748,23 +748,83 @@ impl GroupByCacheKey {
     }
 }
 
-/// 去重字段项缓存键 `(doc_uid, sheet_id, cell_rev, style_rev, styles_len, is_1904, source, col, group)`
+/// 去重字段项缓存键 `(doc_uid, sheet_id, source, col, group)`。
+/// 修订号与样式版本存放在条目值内，源表变更时就地覆写而非堆积过期副本。
 pub(crate) type DistinctItemsCacheKey = (
     u64,
     u64,
-    u64,
-    u64,
-    usize,
-    bool,
     (u32, u32, u32, u32),
     u32,
     GroupByCacheKey,
 );
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DistinctItemsRev {
+    pub(crate) cell_rev: u64,
+    pub(crate) style_rev: u64,
+    pub(crate) styles_len: usize,
+    pub(crate) is_1904: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct DistinctItemsCacheEntry {
+    pub(crate) rev: DistinctItemsRev,
     pub(crate) items: std::sync::Arc<[DistinctFieldItem]>,
     pub(crate) summary: Option<std::sync::Arc<DistinctFieldItemsSummary>>,
+    pub(crate) summary_count_max_rows: usize,
+    pub(crate) approx_bytes: usize,
+    pub(crate) last_used: u64,
+}
+
+pub(crate) struct SlicerDistinctItems {
+    pub(crate) items: std::sync::Arc<[DistinctFieldItem]>,
+    pub(crate) loading: bool,
+    pub(crate) stale: bool,
+}
+
+pub(crate) struct BgDistinctItemsDone {
+    epoch: u64,
+    key: DistinctItemsCacheKey,
+    rev: DistinctItemsRev,
+    items: std::sync::Arc<[DistinctFieldItem]>,
+    approx_bytes: usize,
+}
+
+pub(crate) const DISTINCT_ITEMS_CACHE_MAX_ENTRIES: usize = 64;
+pub(crate) const DISTINCT_ITEMS_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const BG_DISTINCT_SCAN_MIN_ROWS: u32 = 8_000;
+
+fn approx_distinct_items_bytes(items: &[DistinctFieldItem]) -> usize {
+    let mut bytes = std::mem::size_of_val(items).saturating_add(64);
+    for it in items {
+        bytes = bytes
+            .saturating_add(it.key.capacity())
+            .saturating_add(it.label.capacity());
+    }
+    bytes
+}
+
+fn approx_distinct_entry_bytes(
+    items: &[DistinctFieldItem],
+    summary: Option<&DistinctFieldItemsSummary>,
+) -> usize {
+    let mut bytes = approx_distinct_items_bytes(items)
+        .saturating_add(std::mem::size_of::<DistinctItemsCacheEntry>())
+        .saturating_add(std::mem::size_of::<DistinctItemsCacheKey>());
+    if let Some(s) = summary {
+        // `s.items` 与 `entry.items` 共享同一 Arc，不再重复计费；只计入 `item_counts` 与结构开销。
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<DistinctFieldItemsSummary>())
+            .saturating_add(
+                s.item_counts.capacity().saturating_mul(
+                    std::mem::size_of::<String>() + std::mem::size_of::<u32>() + 8,
+                ),
+            );
+        for k in s.item_counts.keys() {
+            bytes = bytes.saturating_add(k.capacity());
+        }
+    }
+    bytes
 }
 
 #[derive(Default)]
@@ -807,10 +867,23 @@ pub(crate) struct PivotUiState {
     /// 隐藏数据透视图上的交互式字段筛选按钮
     pub hide_chart_field_buttons: bool,
     pub profiles_cache: Option<(u64, u64, u64, (u32, u32, u32, u32), Vec<FieldProfile>)>,
-    /// 去重字段项缓存（`Arc` 共享，切片器、筛选弹窗与值字段设置共用，避免重复全表扫描与整表克隆）
+    /// 去重字段项缓存（`Arc` 共享、就地按修订号覆写并受总字节与条目上限 LRU 约束）
     pub distinct_items_cache: std::collections::HashMap<
         DistinctItemsCacheKey,
         DistinctItemsCacheEntry,
+    >,
+    pub(crate) distinct_items_cache_bytes: usize,
+    distinct_items_cache_clock: u64,
+    distinct_items_cache_epoch: u64,
+    bg_distinct_tx: Option<std::sync::mpsc::Sender<BgDistinctItemsDone>>,
+    bg_distinct_rx: Option<std::sync::mpsc::Receiver<BgDistinctItemsDone>>,
+    bg_distinct_in_flight: std::collections::HashMap<DistinctItemsCacheKey, DistinctItemsRev>,
+    bg_distinct_latest: Option<
+        std::sync::Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<DistinctItemsCacheKey, (u64, DistinctItemsRev)>,
+            >,
+        >,
     >,
     /// 最近一帧现代切片器实际虚拟化渲染的按钮行数（用于回归校验）
     pub(crate) last_slicer_rendered_rows: usize,
@@ -856,6 +929,94 @@ impl PivotUiState {
         }
     }
 
+    pub(crate) fn clear_distinct_items_cache(&mut self) {
+        if !self.distinct_items_cache.is_empty() {
+            let old = std::mem::take(&mut self.distinct_items_cache);
+            if self.distinct_items_cache_bytes >= 256 * 1024 {
+                crate::recalc_sched::dispose_large_value(old);
+            }
+        }
+        self.distinct_items_cache_bytes = 0;
+        self.distinct_items_cache_epoch = self.distinct_items_cache_epoch.wrapping_add(1);
+        self.bg_distinct_in_flight.clear();
+        if let Some(latest) = &self.bg_distinct_latest
+            && let Ok(mut guard) = latest.lock()
+        {
+            guard.clear();
+        }
+        self.bg_distinct_tx = None;
+        if let Some(rx) = self.bg_distinct_rx.take() {
+            crate::recalc_sched::dispose_large_value(rx);
+        }
+    }
+
+    fn touch_distinct_items_clock(&mut self) -> u64 {
+        self.distinct_items_cache_clock = self.distinct_items_cache_clock.wrapping_add(1);
+        self.distinct_items_cache_clock
+    }
+
+    pub(crate) fn insert_distinct_items_entry(
+        &mut self,
+        key: DistinctItemsCacheKey,
+        entry: DistinctItemsCacheEntry,
+    ) {
+        self.insert_distinct_items_entry_with_caps(
+            key,
+            entry,
+            DISTINCT_ITEMS_CACHE_MAX_ENTRIES,
+            DISTINCT_ITEMS_CACHE_MAX_BYTES,
+        );
+    }
+
+    pub(crate) fn insert_distinct_items_entry_with_caps(
+        &mut self,
+        key: DistinctItemsCacheKey,
+        mut entry: DistinctItemsCacheEntry,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
+        if let Some(old) = self.distinct_items_cache.remove(&key) {
+            self.distinct_items_cache_bytes = self
+                .distinct_items_cache_bytes
+                .saturating_sub(old.approx_bytes);
+            if old.approx_bytes >= 256 * 1024 {
+                crate::recalc_sched::dispose_large_value(old);
+            }
+        }
+        if max_entries == 0 || max_bytes == 0 {
+            return;
+        }
+        while !self.distinct_items_cache.is_empty()
+            && (self.distinct_items_cache.len() >= max_entries
+                || self
+                    .distinct_items_cache_bytes
+                    .saturating_add(entry.approx_bytes)
+                    > max_bytes)
+        {
+            let Some(victim_key) = self
+                .distinct_items_cache
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.distinct_items_cache.remove(&victim_key) {
+                self.distinct_items_cache_bytes = self
+                    .distinct_items_cache_bytes
+                    .saturating_sub(evicted.approx_bytes);
+                if evicted.approx_bytes >= 256 * 1024 {
+                    crate::recalc_sched::dispose_large_value(evicted);
+                }
+            }
+        }
+        entry.last_used = self.touch_distinct_items_clock();
+        self.distinct_items_cache_bytes = self
+            .distinct_items_cache_bytes
+            .saturating_add(entry.approx_bytes);
+        self.distinct_items_cache.insert(key, entry);
+    }
+
     /// 切换工作簿标签页或打开新文档时清理所有跨文档临时透视表弹窗、草稿与缓存。
     pub(crate) fn clear_transient_on_doc_switch(&mut self) {
         self.desktop.reset_on_doc_switch();
@@ -886,7 +1047,7 @@ impl PivotUiState {
         self.last_grid_origin = None;
         self.profiles_cache = None;
         self.source_expand_cache.clear();
-        self.distinct_items_cache.clear();
+        self.clear_distinct_items_cache();
         self.timeline_cache.clear();
         self.slicer_keep_cache.clear();
         if let Some(rx) = self.bg_filter_pages_rx.take() {
@@ -2440,7 +2601,6 @@ impl SheetApp {
         self.pivot_ui.last_auto_check_rev.remove(&pivot_id);
 
         self.pivot_ui.profiles_cache = None;
-        self.pivot_ui.distinct_items_cache.clear();
         self.pivot_ui.timeline_cache.clear();
         // 透视表刷新后若尺寸收缩，把原本停在透视表内的光标夹紧到新矩形内，
         // 避免误判离开透视表导致字段面板关闭与上下文页签消失。
@@ -2677,7 +2837,7 @@ impl SheetApp {
         self.pivot_ui.grid_filter = None;
         self.pivot_ui.drag = None;
         self.pivot_ui.profiles_cache = None;
-        self.pivot_ui.distinct_items_cache.clear();
+        self.pivot_ui.clear_distinct_items_cache();
         self.pivot_ui.timeline_cache.clear();
         self.status = format!("已删除透视表「{name}」（可 Ctrl+Z 撤销）");
     }
@@ -6853,6 +7013,221 @@ impl SheetApp {
         rect
     }
 
+    fn distinct_items_rev_for_sheet(&self, si: usize) -> DistinctItemsRev {
+        let sheet = &self.wb.sheets[si];
+        DistinctItemsRev {
+            cell_rev: sheet.cell_revision(),
+            style_rev: sheet.display_style_revision(),
+            styles_len: self.wb.styles.len(),
+            is_1904: self.wb.date_system.is_1904(),
+        }
+    }
+
+    pub(crate) fn poll_bg_distinct_items(&mut self) -> bool {
+        let mut applied = false;
+        let mut disconnected = false;
+        let cur_doc_uid = self.doc_uid;
+        let cur_epoch = self.pivot_ui.distinct_items_cache_epoch;
+        let mut received = Vec::new();
+        if let Some(rx) = &self.pivot_ui.bg_distinct_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(done) => received.push(done),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.pivot_ui.bg_distinct_rx = None;
+            self.pivot_ui.bg_distinct_tx = None;
+            self.pivot_ui.bg_distinct_in_flight.clear();
+        }
+        for done in received {
+            if self.pivot_ui.bg_distinct_in_flight.get(&done.key) == Some(&done.rev) {
+                self.pivot_ui.bg_distinct_in_flight.remove(&done.key);
+            }
+            if done.epoch != cur_epoch || done.key.0 != cur_doc_uid {
+                if done.approx_bytes >= 256 * 1024 {
+                    crate::recalc_sched::dispose_large_value(done.items);
+                }
+                continue;
+            }
+            let live_rev = self
+                .wb
+                .sheets
+                .iter()
+                .position(|sh| sh.identity == done.key.1)
+                .map(|si| self.distinct_items_rev_for_sheet(si));
+            let existing_matches_live = live_rev.is_some_and(|live| {
+                self.pivot_ui
+                    .distinct_items_cache
+                    .get(&done.key)
+                    .is_some_and(|e| e.rev == live)
+            });
+            if existing_matches_live && live_rev != Some(done.rev) {
+                if done.approx_bytes >= 256 * 1024 {
+                    crate::recalc_sched::dispose_large_value(done.items);
+                }
+                continue;
+            }
+            let entry = DistinctItemsCacheEntry {
+                rev: done.rev,
+                items: done.items,
+                summary: None,
+                summary_count_max_rows: 0,
+                approx_bytes: done.approx_bytes,
+                last_used: 0,
+            };
+            self.pivot_ui.insert_distinct_items_entry(done.key, entry);
+            applied = true;
+        }
+        applied
+    }
+
+    pub(super) fn distinct_items_for_slicer(
+        &mut self,
+        ctx: &egui::Context,
+        src_si: Option<usize>,
+        source: (u32, u32, u32, u32),
+        col: u32,
+        group: &GroupBy,
+    ) -> SlicerDistinctItems {
+        self.poll_bg_distinct_items();
+        let Some(si) = src_si else {
+            return SlicerDistinctItems {
+                items: std::sync::Arc::from(Vec::new()),
+                loading: false,
+                stale: false,
+            };
+        };
+        let sheet_id = self.wb.sheets[si].identity;
+        let rev = self.distinct_items_rev_for_sheet(si);
+        let key: DistinctItemsCacheKey = (
+            self.doc_uid,
+            sheet_id,
+            source,
+            col,
+            GroupByCacheKey::from_group(group),
+        );
+        let mut stale_items = None;
+        if let Some(cached) = self.pivot_ui.distinct_items_cache.get(&key) {
+            if cached.rev == rev {
+                let items = std::sync::Arc::clone(&cached.items);
+                let ts = self.pivot_ui.touch_distinct_items_clock();
+                if let Some(cached_mut) = self.pivot_ui.distinct_items_cache.get_mut(&key) {
+                    cached_mut.last_used = ts;
+                }
+                return SlicerDistinctItems {
+                    items,
+                    loading: false,
+                    stale: false,
+                };
+            }
+            stale_items = Some(std::sync::Arc::clone(&cached.items));
+        }
+
+        let populated_rows = {
+            let sheet = &self.wb.sheets[si];
+            let first = source.0.saturating_add(1);
+            let scan_r2 = sheet
+                .used_bounds()
+                .map_or(source.0, |(_, _, ur2, _)| ur2.min(source.2));
+            if first <= scan_r2 {
+                scan_r2 - first + 1
+            } else {
+                0
+            }
+        };
+
+        if populated_rows > BG_DISTINCT_SCAN_MIN_ROWS {
+            let need_submit = self.pivot_ui.bg_distinct_in_flight.get(&key) != Some(&rev);
+            let mut submitted_ok = !need_submit;
+            if need_submit {
+                if self.pivot_ui.bg_distinct_tx.is_none() || self.pivot_ui.bg_distinct_rx.is_none()
+                {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.pivot_ui.bg_distinct_tx = Some(tx);
+                    self.pivot_ui.bg_distinct_rx = Some(rx);
+                }
+                let latest = self
+                    .pivot_ui
+                    .bg_distinct_latest
+                    .get_or_insert_with(|| {
+                        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()))
+                    })
+                    .clone();
+                let epoch = self.pivot_ui.distinct_items_cache_epoch;
+                if let Ok(mut guard) = latest.lock() {
+                    guard.insert(key.clone(), (epoch, rev));
+                }
+                if let Some(tx) = self.pivot_ui.bg_distinct_tx.clone() {
+                    let sheet_snap = self.wb.sheets[si].clone();
+                    let styles_snap = self.wb.styles.clone();
+                    let date_system = self.wb.date_system;
+                    let group_owned = group.clone();
+                    let key_bg = key.clone();
+                    let repaint_ctx = ctx.clone();
+                    if crate::recalc_sched::bg_calc_worker_pool().submit(move || {
+                        if let Ok(guard) = latest.lock()
+                            && guard.get(&key_bg) != Some(&(epoch, rev))
+                        {
+                            return;
+                        }
+                        let items = sheetcore::formula::with_date_system(date_system, || {
+                            distinct_field_items_with_styles_arc(
+                                &sheet_snap,
+                                Some(&styles_snap),
+                                source,
+                                col,
+                                &group_owned,
+                            )
+                        });
+                        let approx_bytes = approx_distinct_entry_bytes(&items, None);
+                        let _ = tx.send(BgDistinctItemsDone {
+                            epoch,
+                            key: key_bg,
+                            rev,
+                            items,
+                            approx_bytes,
+                        });
+                        repaint_ctx.request_repaint();
+                    })
+                    .is_ok()
+                    {
+                        self.pivot_ui.bg_distinct_in_flight.insert(key, rev);
+                        submitted_ok = true;
+                    }
+                }
+            }
+            if submitted_ok {
+                ctx.request_repaint_after(std::time::Duration::from_millis(32));
+                return match stale_items {
+                    Some(items) => SlicerDistinctItems {
+                        items,
+                        loading: true,
+                        stale: true,
+                    },
+                    None => SlicerDistinctItems {
+                        items: std::sync::Arc::from(Vec::new()),
+                        loading: true,
+                        stale: false,
+                    },
+                };
+            }
+        }
+
+        let items = self.distinct_items_for_source_arc(src_si, source, col, group);
+        SlicerDistinctItems {
+            items,
+            loading: false,
+            stale: false,
+        }
+    }
+
     pub(super) fn distinct_items_for_source_arc(
         &mut self,
         src_si: Option<usize>,
@@ -6860,43 +7235,48 @@ impl SheetApp {
         col: u32,
         group: &GroupBy,
     ) -> std::sync::Arc<[DistinctFieldItem]> {
+        self.poll_bg_distinct_items();
         let Some(si) = src_si else {
             return std::sync::Arc::from(Vec::new());
         };
-        let sheet = &self.wb.sheets[si];
-        let key = (
+        let sheet_id = self.wb.sheets[si].identity;
+        let rev = self.distinct_items_rev_for_sheet(si);
+        let key: DistinctItemsCacheKey = (
             self.doc_uid,
-            sheet.identity,
-            sheet.cell_revision(),
-            sheet.display_style_revision(),
-            self.wb.styles.len(),
-            self.wb.date_system.is_1904(),
+            sheet_id,
             source,
             col,
             GroupByCacheKey::from_group(group),
         );
-        if let Some(cached) = self.pivot_ui.distinct_items_cache.get(&key) {
-            return std::sync::Arc::clone(&cached.items);
+        if let Some(cached) = self.pivot_ui.distinct_items_cache.get(&key)
+            && cached.rev == rev
+        {
+            let items = std::sync::Arc::clone(&cached.items);
+            let ts = self.pivot_ui.touch_distinct_items_clock();
+            if let Some(cached_mut) = self.pivot_ui.distinct_items_cache.get_mut(&key) {
+                cached_mut.last_used = ts;
+            }
+            return items;
         }
-        let items: std::sync::Arc<[DistinctFieldItem]> = std::sync::Arc::from(
-            sheetcore::formula::with_date_system(self.wb.date_system, || {
-                distinct_field_items_with_styles(
-                    sheet,
-                    Some(&self.wb.styles),
-                    source,
-                    col,
-                    group,
-                )
-            }),
-        );
-        if self.pivot_ui.distinct_items_cache.len() >= 64 {
-            self.pivot_ui.distinct_items_cache.clear();
-        }
-        self.pivot_ui.distinct_items_cache.insert(
+        let items = sheetcore::formula::with_date_system(self.wb.date_system, || {
+            distinct_field_items_with_styles_arc(
+                &self.wb.sheets[si],
+                Some(&self.wb.styles),
+                source,
+                col,
+                group,
+            )
+        });
+        let approx_bytes = approx_distinct_entry_bytes(&items, None);
+        self.pivot_ui.insert_distinct_items_entry(
             key,
             DistinctItemsCacheEntry {
+                rev,
                 items: std::sync::Arc::clone(&items),
                 summary: None,
+                summary_count_max_rows: 0,
+                approx_bytes,
+                last_used: 0,
             },
         );
         items
@@ -6919,31 +7299,36 @@ impl SheetApp {
         group: &GroupBy,
         count_max_rows: usize,
     ) -> std::sync::Arc<DistinctFieldItemsSummary> {
+        self.poll_bg_distinct_items();
         let Some(si) = self.source_sheet_index_of(model) else {
             return std::sync::Arc::new(DistinctFieldItemsSummary::default());
         };
-        let sheet = &self.wb.sheets[si];
-        let key = (
+        let sheet_id = self.wb.sheets[si].identity;
+        let rev = self.distinct_items_rev_for_sheet(si);
+        let key: DistinctItemsCacheKey = (
             self.doc_uid,
-            sheet.identity,
-            sheet.cell_revision(),
-            sheet.display_style_revision(),
-            self.wb.styles.len(),
-            self.wb.date_system.is_1904(),
+            sheet_id,
             model.spec.source,
             col,
             GroupByCacheKey::from_group(group),
         );
         if let Some(cached) = self.pivot_ui.distinct_items_cache.get(&key)
+            && cached.rev == rev
+            && cached.summary_count_max_rows == count_max_rows
             && let Some(summary) = &cached.summary
         {
-            return std::sync::Arc::clone(summary);
+            let summary = std::sync::Arc::clone(summary);
+            let ts = self.pivot_ui.touch_distinct_items_clock();
+            if let Some(cached_mut) = self.pivot_ui.distinct_items_cache.get_mut(&key) {
+                cached_mut.last_used = ts;
+            }
+            return summary;
         }
         let summary = std::sync::Arc::new(sheetcore::formula::with_date_system(
             self.wb.date_system,
             || {
                 distinct_field_items_with_counts_and_date(
-                    sheet,
+                    &self.wb.sheets[si],
                     Some(&self.wb.styles),
                     model.spec.source,
                     col,
@@ -6952,16 +7337,17 @@ impl SheetApp {
                 )
             },
         ));
-        let items: std::sync::Arc<[DistinctFieldItem]> =
-            std::sync::Arc::from(summary.items.as_slice());
-        if self.pivot_ui.distinct_items_cache.len() >= 64 {
-            self.pivot_ui.distinct_items_cache.clear();
-        }
-        self.pivot_ui.distinct_items_cache.insert(
+        let items = std::sync::Arc::clone(&summary.items);
+        let approx_bytes = approx_distinct_entry_bytes(&items, Some(&summary));
+        self.pivot_ui.insert_distinct_items_entry(
             key,
             DistinctItemsCacheEntry {
+                rev,
                 items,
                 summary: Some(std::sync::Arc::clone(&summary)),
+                summary_count_max_rows: count_max_rows,
+                approx_bytes,
+                last_used: 0,
             },
         );
         summary
