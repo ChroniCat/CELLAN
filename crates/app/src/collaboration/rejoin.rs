@@ -578,14 +578,37 @@ impl SheetApp {
                 true
             }
             SheetMetaKind::RowHeights(items) if !prot.can(ProtOp::FormatRows) => {
-                let revert: Vec<(u32, f32)> = self
+                let revert: Vec<(u32, f32, bool)> = self
                     .wb
                     .sheets
                     .get(sheet)
-                    .map(|sh| items.iter().map(|&(r, _)| (r, sh.rows.size(r))).collect())
+                    .map(|sh| {
+                        items
+                            .iter()
+                            .map(|&(r, _)| (r, sh.rows.size(r), sh.auto_row_heights.contains(&r)))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 if !revert.is_empty() {
-                    self.send_ordered_sheet_meta(sheet, SheetMetaKind::RowHeights(revert));
+                    self.send_ordered_sheet_meta(sheet, SheetMetaKind::RowHeightsAuto(revert));
+                }
+                self.set_status_warn("已拦截访客对受保护工作表行高的修改并通知回滚");
+                true
+            }
+            SheetMetaKind::RowHeightsAuto(items) if !prot.can(ProtOp::FormatRows) => {
+                let revert: Vec<(u32, f32, bool)> = self
+                    .wb
+                    .sheets
+                    .get(sheet)
+                    .map(|sh| {
+                        items
+                            .iter()
+                            .map(|&(r, _, _)| (r, sh.rows.size(r), sh.auto_row_heights.contains(&r)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !revert.is_empty() {
+                    self.send_ordered_sheet_meta(sheet, SheetMetaKind::RowHeightsAuto(revert));
                 }
                 self.set_status_warn("已拦截访客对受保护工作表行高的修改并通知回滚");
                 true
@@ -841,7 +864,28 @@ impl SheetApp {
             }
             SheetMetaKind::RowHeights(items) => {
                 if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    for &(r, _) in &items {
+                        sh.auto_row_heights.remove(&r);
+                    }
                     sh.rows.set_many(items);
+                    sh.bump_display_style_revision();
+                    sh.layout_dirty = true;
+                    layout_synced = true;
+                    changed = true;
+                }
+            }
+            SheetMetaKind::RowHeightsAuto(items) => {
+                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    let heights: Vec<(u32, f32)> = items.iter().map(|&(r, h, _)| (r, h)).collect();
+                    sh.rows.set_many(heights);
+                    for (r, _, is_auto) in items {
+                        if is_auto && sh.rows.custom_size_at(r).is_some() {
+                            sh.auto_row_heights.insert(r);
+                        } else {
+                            sh.auto_row_heights.remove(&r);
+                        }
+                    }
+                    sh.bump_display_style_revision();
                     sh.layout_dirty = true;
                     layout_synced = true;
                     changed = true;

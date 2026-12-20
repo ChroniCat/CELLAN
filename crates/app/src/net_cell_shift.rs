@@ -713,6 +713,7 @@ pub(super) fn workbook_overlay_hash(
         sh.merges.revision().hash(&mut h);
         sh.merges.len().hash(&mut h);
         sh.rows.revision().hash(&mut h);
+        sh.auto_row_heights.revision().hash(&mut h);
         sh.cols.revision().hash(&mut h);
         sh.hidden_rows.revision().hash(&mut h);
         sh.hidden_rows_user.revision().hash(&mut h);
@@ -1118,6 +1119,7 @@ fn workbook_fast_sync_stamp(
         sh.merges.revision().hash(&mut h);
         sh.merges.len().hash(&mut h);
         sh.rows.revision().hash(&mut h);
+        sh.auto_row_heights.revision().hash(&mut h);
         sh.cols.revision().hash(&mut h);
         sh.hidden_rows.revision().hash(&mut h);
         sh.hidden_rows_user.revision().hash(&mut h);
@@ -3551,11 +3553,34 @@ impl CellShiftHost {
                             push_meta(idx, SheetMetaKind::ColWidths(sheet.col_widths.clone()), wm);
                         }
                         if !sheet.row_heights.is_empty() {
-                            push_meta(
-                                idx,
-                                SheetMetaKind::RowHeights(sheet.row_heights.clone()),
-                                wm,
-                            );
+                            if sheet.auto_row_heights.is_empty() {
+                                push_meta(
+                                    idx,
+                                    SheetMetaKind::RowHeights(sheet.row_heights.clone()),
+                                    wm,
+                                );
+                            } else {
+                                let auto_items: Vec<(u32, f32, bool)> = sheet
+                                    .row_heights
+                                    .iter()
+                                    .map(|&(r, h)| {
+                                        let is_auto = sheet
+                                            .auto_row_heights
+                                            .binary_search_by(|&(lo, hi)| {
+                                                if r < lo {
+                                                    std::cmp::Ordering::Greater
+                                                } else if r > hi {
+                                                    std::cmp::Ordering::Less
+                                                } else {
+                                                    std::cmp::Ordering::Equal
+                                                }
+                                            })
+                                            .is_ok();
+                                        (r, h, is_auto)
+                                    })
+                                    .collect();
+                                push_meta(idx, SheetMetaKind::RowHeightsAuto(auto_items), wm);
+                            }
                         }
                         if let Some(frz) = sheet.freeze {
                             push_meta(idx, SheetMetaKind::Freeze(Some(frz)), wm);

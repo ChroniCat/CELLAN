@@ -541,14 +541,22 @@ impl SheetApp {
                 };
                 synced &= self.send_ordered_sheet_meta(si, kind);
             }
-            if !diffs.is_empty() {
-                let sizes = diffs.iter().map(|&(i, _, _)| (i, size)).collect();
-                let kind = if columns {
-                    SheetMetaKind::ColWidths(sizes)
-                } else {
-                    SheetMetaKind::RowHeights(sizes)
-                };
-                synced &= self.send_ordered_sheet_meta(si, kind);
+            if columns {
+                if !diffs.is_empty() {
+                    let sizes = diffs.iter().map(|&(i, _, _)| (i, size)).collect();
+                    synced &= self.send_ordered_sheet_meta(si, SheetMetaKind::ColWidths(sizes));
+                }
+            } else if !diffs.is_empty() || !auto_diffs.is_empty() {
+                let mut rows: Vec<u32> = diffs
+                    .iter()
+                    .map(|&(i, _, _)| i)
+                    .chain(auto_diffs.iter().map(|&(i, _, _)| i))
+                    .collect();
+                rows.sort_unstable();
+                rows.dedup();
+                let sizes: Vec<(u32, f32, bool)> =
+                    rows.into_iter().map(|r| (r, size, false)).collect();
+                synced &= self.send_ordered_sheet_meta(si, SheetMetaKind::RowHeightsAuto(sizes));
             }
             self.mark_sheet_layout_synced(si, synced);
         }

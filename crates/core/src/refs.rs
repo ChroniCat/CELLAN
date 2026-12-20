@@ -453,8 +453,127 @@ impl AxisMapper<'_> {
     }
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'\\' | b'?') || b >= 0x80
+#[inline]
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'\\' | b'?')
+}
+
+#[inline]
+fn utf8_char_at(b: &[u8], i: usize) -> Option<(char, usize)> {
+    let b0 = *b.get(i)?;
+    if b0 < 0x80 {
+        return Some((b0 as char, 1));
+    }
+    let len = if (b0 & 0xE0) == 0xC0 {
+        2
+    } else if (b0 & 0xF0) == 0xE0 {
+        3
+    } else if (b0 & 0xF8) == 0xF0 {
+        4
+    } else {
+        return None;
+    };
+    let slice = b.get(i..i + len)?;
+    let s = std::str::from_utf8(slice).ok()?;
+    s.chars().next().map(|ch| (ch, len))
+}
+
+#[inline]
+fn utf8_char_before(b: &[u8], i: usize) -> Option<char> {
+    if i == 0 || i > b.len() {
+        return None;
+    }
+    let last = b[i - 1];
+    if last < 0x80 {
+        return Some(last as char);
+    }
+    let mut start = i - 1;
+    let min_start = i.saturating_sub(4);
+    while start > min_start && (b[start] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    let s = std::str::from_utf8(&b[start..i]).ok()?;
+    let mut chars = s.chars();
+    let ch = chars.next()?;
+    if chars.next().is_none() {
+        Some(ch)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn ident_char_len_at(b: &[u8], i: usize) -> Option<usize> {
+    let c = *b.get(i)?;
+    if c < 0x80 {
+        is_ascii_ident_byte(c).then_some(1)
+    } else {
+        let (ch, len) = utf8_char_at(b, i)?;
+        crate::formula::is_unicode_ident_continue(ch).then_some(len)
+    }
+}
+
+#[inline]
+fn bare_sheet_char_len_at(b: &[u8], i: usize) -> Option<usize> {
+    let c = *b.get(i)?;
+    if c < 0x80 {
+        (c.is_ascii_alphanumeric() || c == b'_' || c == b'.').then_some(1)
+    } else {
+        let (ch, len) = utf8_char_at(b, i)?;
+        crate::formula::is_unicode_ident_continue(ch).then_some(len)
+    }
+}
+
+#[inline]
+fn is_ident_start_at(b: &[u8], i: usize) -> bool {
+    let Some(&c) = b.get(i) else {
+        return false;
+    };
+    if c < 0x80 {
+        c.is_ascii_alphabetic() || c == b'_'
+    } else {
+        utf8_char_at(b, i).is_some_and(|(ch, _)| crate::formula::is_unicode_ident_start(ch))
+    }
+}
+
+#[inline]
+fn is_ident_at(b: &[u8], i: usize) -> bool {
+    ident_char_len_at(b, i).is_some()
+}
+
+#[inline]
+fn is_ident_before(b: &[u8], i: usize) -> bool {
+    if i == 0 {
+        return false;
+    }
+    let prev = b[i - 1];
+    if prev < 0x80 {
+        is_ascii_ident_byte(prev)
+    } else {
+        utf8_char_before(b, i).is_some_and(crate::formula::is_unicode_ident_continue)
+    }
+}
+
+#[inline]
+fn skip_ident_chars(b: &[u8], mut i: usize) -> usize {
+    while let Some(len) = ident_char_len_at(b, i) {
+        i += len;
+    }
+    i
+}
+
+#[inline]
+fn skip_ident_or_dollar_chars(b: &[u8], mut i: usize) -> usize {
+    while let Some(&c) = b.get(i) {
+        if c == b'$' {
+            i += 1;
+        } else if let Some(len) = ident_char_len_at(b, i) {
+            i += len;
+        } else {
+            break;
+        }
+    }
+    i
 }
 
 fn col_index(letters: &[u8]) -> Option<u32> {
@@ -618,7 +737,7 @@ fn parse_row_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified: QualRef<'_>
         i += 1;
     }
     let r2 = row_index(&b[second..i])?;
-    if b.get(i).is_some_and(|c| is_ident_byte(*c) || *c == b'$' || *c == b'!') {
+    if b.get(i).is_some_and(|c| *c == b'$' || *c == b'!') || is_ident_at(b, i) {
         return None;
     }
     if !mapper_applies(sh, qualified)
@@ -694,7 +813,7 @@ fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: QualRef<'
                 j += 1;
             }
             if j > ls2 && j - ls2 <= 3 {
-                if b.get(j).is_some_and(|c| is_ident_byte(*c) || *c == b'$' || *c == b'!') {
+                if b.get(j).is_some_and(|c| *c == b'$' || *c == b'!') || is_ident_at(b, j) {
                     return None;
                 }
                 if let (Some(c1), Some(c2)) = (col_index(letters), col_index(&b[ls2..j])) {
@@ -733,11 +852,11 @@ fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: QualRef<'
     }
 
     // 函数名（LOG10( 之类）不是引用
-    if b.get(i).is_some_and(|c| *c == b'(' || is_ident_byte(*c) || *c == b'$') {
+    if b.get(i).is_some_and(|c| *c == b'(' || *c == b'$') || is_ident_at(b, i) {
         return None;
     }
     // 前面紧挨着字母/数字说明是更长标识符的一部分
-    if start > 0 && is_ident_byte(b[start - 1]) {
+    if is_ident_before(b, start) {
         return None;
     }
 
@@ -769,7 +888,7 @@ fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: QualRef<'
         }
         if !letters2.is_empty() && !b[ds2..j].is_empty() {
             if let (Some(c2), Some(r2)) = (col_index(letters2), row_index(&b[ds2..j])) {
-                if b.get(j).is_some_and(|c| *c == b'(' || is_ident_byte(*c) || *c == b'$') {
+                if b.get(j).is_some_and(|c| *c == b'(' || *c == b'$') || is_ident_at(b, j) {
                     return None;
                 }
                 if !mapper_applies(sh, qualified_sheet) {
@@ -1166,7 +1285,7 @@ fn parse_row_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)>
         i += 1;
     }
     let r2 = row_index(&b[second..i])?;
-    if b.get(i).is_some_and(|c| is_ident_byte(*c) || *c == b'$' || *c == b'!') {
+    if b.get(i).is_some_and(|c| *c == b'$' || *c == b'!') || is_ident_at(b, i) {
         return None;
     }
     Some((
@@ -1214,7 +1333,7 @@ fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
                 j += 1;
             }
             if j > ls2 && j - ls2 <= 3 {
-                if b.get(j).is_some_and(|c| is_ident_byte(*c) || *c == b'$' || *c == b'!') {
+                if b.get(j).is_some_and(|c| *c == b'$' || *c == b'!') || is_ident_at(b, j) {
                     return None;
                 }
                 if let (Some(c1), Some(c2)) = (col_index(letters), col_index(&b[ls2..j])) {
@@ -1233,10 +1352,10 @@ fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
         return None;
     }
 
-    if b.get(i).is_some_and(|c| *c == b'(' || is_ident_byte(*c) || *c == b'$' || *c == b'!') {
+    if b.get(i).is_some_and(|c| *c == b'(' || *c == b'$' || *c == b'!') || is_ident_at(b, i) {
         return None;
     }
-    if start > 0 && is_ident_byte(b[start - 1]) {
+    if is_ident_before(b, start) {
         return None;
     }
     let c1 = col_index(letters)?;
@@ -1258,7 +1377,7 @@ fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
         }
         if !letters2.is_empty() && !b[ds2..j].is_empty() {
             if let (Some(c2), Some(r2)) = (col_index(letters2), row_index(&b[ds2..j])) {
-                if b.get(j).is_some_and(|c| *c == b'(' || is_ident_byte(*c) || *c == b'$' || *c == b'!') {
+                if b.get(j).is_some_and(|c| *c == b'(' || *c == b'$' || *c == b'!') || is_ident_at(b, j) {
                     return None;
                 }
                 return Some((
@@ -1297,15 +1416,12 @@ fn consume_sheet_atom(b: &[u8], i: usize) -> Option<usize> {
         }
         return None;
     }
-    let mut end = i;
-    while b.get(end).is_some_and(|c| is_ident_byte(*c)) {
-        end += 1;
-    }
+    let end = skip_ident_chars(b, i);
     (end > i).then_some(end)
 }
 
 fn consume_3d_qualifier(b: &[u8], i: usize) -> Option<usize> {
-    if i > 0 && is_ident_byte(b[i - 1]) {
+    if is_ident_before(b, i) {
         return None;
     }
     let ea = consume_sheet_atom(b, i)?;
@@ -1498,18 +1614,11 @@ impl SharedFormulaTemplate {
                 literals.push_str(&norm[start..i]);
                 continue;
             }
-            if (c.is_ascii_alphabetic() || c == b'_' || c >= 0x80)
-                && (i == 0 || !is_ident_byte(b[i - 1]))
-            {
+            if is_ident_start_at(b, i) && !is_ident_before(b, i) {
                 let start = i;
                 let mut j = i;
-                while j < b.len()
-                    && (b[j].is_ascii_alphanumeric()
-                        || b[j] == b'_'
-                        || b[j] == b'.'
-                        || b[j] >= 0x80)
-                {
-                    j += 1;
+                while let Some(len) = bare_sheet_char_len_at(b, j) {
+                    j += len;
                 }
                 if b.get(j) == Some(&b'!') {
                     qual = SlotQual::Sheet(std::sync::Arc::from(&norm[start..j]));
@@ -1519,7 +1628,7 @@ impl SharedFormulaTemplate {
                 }
             }
             if c == b'$' || c.is_ascii_alphabetic() || c.is_ascii_digit() {
-                let boundary = i == 0 || !is_ident_byte(b[i - 1]);
+                let boundary = !is_ident_before(b, i);
                 if boundary
                     && let Some((end, kind)) = parse_ref_slot(b, i)
                 {
@@ -3667,11 +3776,7 @@ pub(crate) fn parse_ext_qualifier(
         if b.get(idx) == Some(&b'\'') {
             quoted_end(b, idx, b'\'')
         } else {
-            let mut k = idx;
-            while b.get(k).is_some_and(|c| is_ident_byte(*c)) {
-                k += 1;
-            }
-            k
+            skip_ident_chars(b, idx)
         }
     };
     let s1_end = skip_sheet(j);
@@ -3734,9 +3839,7 @@ pub(crate) fn parse_quoted_ext_qualifier(
         if b.get(j) == Some(&b'\'') {
             j = quoted_end(b, j, b'\'');
         } else {
-            while b.get(j).is_some_and(|c| is_ident_byte(*c)) {
-                j += 1;
-            }
+            j = skip_ident_chars(b, j);
         }
         if b.get(j) != Some(&b'!') {
             return None;
@@ -3858,11 +3961,7 @@ pub(crate) fn consume_ext_qualifier(b: &[u8], i: usize) -> Option<usize> {
         if b.get(idx) == Some(&b'\'') {
             quoted_end(b, idx, b'\'')
         } else {
-            let mut k = idx;
-            while b.get(k).is_some_and(|c| is_ident_byte(*c)) {
-                k += 1;
-            }
-            k
+            skip_ident_chars(b, idx)
         }
     };
     j = skip_sheet(j);
@@ -3892,9 +3991,7 @@ pub(crate) fn consume_quoted_ext_qualifier(b: &[u8], formula: &str, i: usize) ->
         if b.get(j) == Some(&b'\'') {
             j = quoted_end(b, j, b'\'');
         } else {
-            while b.get(j).is_some_and(|c| is_ident_byte(*c)) {
-                j += 1;
-            }
+            j = skip_ident_chars(b, j);
         }
         if b.get(j) == Some(&b'!') {
             return Some(j + 1);
@@ -4091,15 +4188,11 @@ fn relocate_cut_references(
             qual = None;
             continue;
         }
-        if (c.is_ascii_alphabetic() || c == b'_' || c >= 0x80)
-            && (i == 0 || !is_ident_byte(b[i - 1]))
-        {
+        if is_ident_start_at(b, i) && !is_ident_before(b, i) {
             let start = i;
             let mut j = i;
-            while j < b.len()
-                && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'.' || b[j] >= 0x80)
-            {
-                j += 1;
+            while let Some(len) = bare_sheet_char_len_at(b, j) {
+                j += len;
             }
             if b.get(j) == Some(&b'!') {
                 let out_start = out.len();
@@ -4113,7 +4206,7 @@ fn relocate_cut_references(
         // Otherwise a formula changing sheets must keep reading the original sheet.
         if (full_rows || full_cols || formula_moves && !same_sheet)
             && (c == b'$' || c.is_ascii_alphanumeric())
-            && (i == 0 || !is_ident_byte(b[i - 1]))
+            && !is_ident_before(b, i)
             && let Some((end, mut axis @ (SharedSlotKind::RowRange { .. } | SharedSlotKind::ColRange { .. }))) =
                 parse_ref_slot(b, i)
         {
@@ -4154,7 +4247,7 @@ fn relocate_cut_references(
             continue;
         }
         if (c == b'$' || c.is_ascii_alphabetic())
-            && (i == 0 || !is_ident_byte(b[i - 1]))
+            && !is_ident_before(b, i)
         {
             let mut p = i;
             let d1 = if b.get(p) == Some(&b'$') { p += 1; true } else { false };
@@ -4167,7 +4260,8 @@ fn relocate_cut_references(
                 while p < b.len() && b[p].is_ascii_digit() { p += 1; }
                 let digits = &b[ds..p];
                 if !digits.is_empty()
-                    && !b.get(p).is_some_and(|x| *x == b'(' || is_ident_byte(*x) || *x == b'$')
+                    && !b.get(p).is_some_and(|x| *x == b'(' || *x == b'$')
+                    && !is_ident_at(b, p)
                     && let (Some(c1), Some(r1)) = (col_index(letters), row_index(digits))
                 {
                     let ref_sheet = qual.as_ref().map_or(own_sheet, |(s, _)| s.as_str());
@@ -4199,7 +4293,8 @@ fn relocate_cut_references(
                         let digits2 = &b[ds2..q];
                         if !letters2.is_empty()
                             && !digits2.is_empty()
-                            && !b.get(q).is_some_and(|x| *x == b'(' || is_ident_byte(*x) || *x == b'$')
+                            && !b.get(q).is_some_and(|x| *x == b'(' || *x == b'$')
+                            && !is_ident_at(b, q)
                             && let (Some(c2), Some(r2)) = (col_index(letters2), row_index(digits2))
                         {
                             let covered = targets_src && r1.min(r2)>=sr1 && r1.max(r2)<=sr2
@@ -4452,15 +4547,11 @@ pub fn relocate_external_moved_range(
             ext_qual = None;
             continue;
         }
-        if (c.is_ascii_alphabetic() || c == b'_' || c >= 0x80)
-            && (i == 0 || !is_ident_byte(b[i - 1]))
-        {
+        if is_ident_start_at(b, i) && !is_ident_before(b, i) {
             let start = i;
             let mut j = i;
-            while j < b.len()
-                && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'.' || b[j] >= 0x80)
-            {
-                j += 1;
+            while let Some(len) = bare_sheet_char_len_at(b, j) {
+                j += len;
             }
             if b.get(j) == Some(&b'!') {
                 out.extend_from_slice(&b[start..=j]);
@@ -4473,7 +4564,7 @@ pub fn relocate_external_moved_range(
             // Whole-row or whole-column reference following matching external qualifier.
             if (full_rows || full_cols)
                 && (c == b'$' || c.is_ascii_alphanumeric())
-                && (i == 0 || !is_ident_byte(b[i - 1]))
+                && !is_ident_before(b, i)
                 && let Some((
                     end,
                     mut axis @ (SharedSlotKind::RowRange { .. } | SharedSlotKind::ColRange { .. }),
@@ -4531,7 +4622,7 @@ pub fn relocate_external_moved_range(
                 ext_qual = None;
                 continue;
             }
-            if (c == b'$' || c.is_ascii_alphabetic()) && (i == 0 || !is_ident_byte(b[i - 1])) {
+            if (c == b'$' || c.is_ascii_alphabetic()) && !is_ident_before(b, i) {
                 let mut p = i;
                 let d1 = if b.get(p) == Some(&b'$') { p += 1; true } else { false };
                 let ls = p;
@@ -4543,7 +4634,8 @@ pub fn relocate_external_moved_range(
                     while p < b.len() && b[p].is_ascii_digit() { p += 1; }
                     let digits = &b[ds..p];
                     if !digits.is_empty()
-                        && !b.get(p).is_some_and(|x| *x == b'(' || is_ident_byte(*x) || *x == b'$')
+                        && !b.get(p).is_some_and(|x| *x == b'(' || *x == b'$')
+                        && !is_ident_at(b, p)
                         && let (Some(c1), Some(r1)) = (col_index(letters), row_index(digits))
                     {
                         if b.get(p) == Some(&b':') {
@@ -4568,7 +4660,8 @@ pub fn relocate_external_moved_range(
                             let digits2 = &b[ds2..q];
                             if !letters2.is_empty()
                                 && !digits2.is_empty()
-                                && !b.get(q).is_some_and(|x| *x == b'(' || is_ident_byte(*x) || *x == b'$')
+                                && !b.get(q).is_some_and(|x| *x == b'(' || *x == b'$')
+                                && !is_ident_at(b, q)
                                 && let (Some(c2), Some(r2)) = (col_index(letters2), row_index(digits2))
                             {
                                 let covered = r1.min(r2) >= sr1
@@ -5035,15 +5128,11 @@ fn rewrite_with_into(formula: &str, sh: &AxisMapper, out: &mut Vec<u8>) -> bool 
             continue;
         }
         // 裸表名：Sheet2!A1 / _Data!A1 / 数据!A1（表名可含下划线与中文）
-        if (c.is_ascii_alphabetic() || c == b'_' || c >= 0x80)
-            && (i == 0 || !is_ident_byte(b[i - 1]))
-        {
+        if is_ident_start_at(b, i) && !is_ident_before(b, i) {
             let start = i;
             let mut j = i;
-            while j < b.len()
-                && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'.' || b[j] >= 0x80)
-            {
-                j += 1;
+            while let Some(len) = bare_sheet_char_len_at(b, j) {
+                j += len;
             }
             if b.get(j) == Some(&b'!') {
                 qual = QualState::LocalSheet(std::borrow::Cow::Borrowed(&formula[start..j]));
@@ -5053,7 +5142,7 @@ fn rewrite_with_into(formula: &str, sh: &AxisMapper, out: &mut Vec<u8>) -> bool 
         }
         // 引用
         if c == b'$' || c.is_ascii_alphabetic() || c.is_ascii_digit() {
-            let boundary = i == 0 || !is_ident_byte(b[i - 1]);
+            let boundary = !is_ident_before(b, i);
             if boundary {
                 if let Some(r) = parse_ref(b, i, sh, qual.as_ref()) {
                     if let RefChange::Replaced(rb) = r.change {
@@ -5246,10 +5335,7 @@ fn name_at(b: &[u8], formula: &str, i: usize) -> Option<(String, usize)> {
         }
         return Some((formula[i + 1..end - 1].replace("''", "'"), end));
     }
-    let mut end = i;
-    while b.get(end).is_some_and(|c| is_ident_byte(*c)) {
-        end += 1;
-    }
+    let end = skip_ident_chars(b, i);
     (end > i).then(|| (formula[i..end].to_owned(), end))
 }
 
@@ -5354,7 +5440,7 @@ pub fn rewrite_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
             if b.get(end) == Some(&b'\'') {
                 end = quoted_end(b, end, b'\'');
             } else {
-                while b.get(end).is_some_and(|c| is_ident_byte(*c)) { end += 1; }
+                end = skip_ident_chars(b, end);
             }
             if b.get(end) == Some(&b'!') { i = end + 1; }
             out.extend_from_slice(&b[start..i]);
@@ -5412,9 +5498,7 @@ pub fn rewrite_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
                         }
                     }
                 } else {
-                    while b.get(j).is_some_and(|c| is_ident_byte(*c) || *c == b'$') {
-                        j += 1;
-                    }
+                    j = skip_ident_or_dollar_chars(b, j);
                 }
                 if b.get(j) == Some(&b'#') {
                     j += 1;
@@ -5432,8 +5516,8 @@ pub fn rewrite_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
             if i > start + 1 && b[i - 1] == b'\'' {
                 Some(formula[start + 1..i - 1].replace("''", "'"))
             } else { None }
-        } else if is_ident_byte(b[i]) {
-            while b.get(i).is_some_and(|c| is_ident_byte(*c)) { i += 1; }
+        } else if is_ident_at(b, i) {
+            i = skip_ident_chars(b, i);
             Some(formula[start..i].to_owned())
         } else {
             if b[i] >= 0x80 {
@@ -5463,7 +5547,7 @@ pub fn rewrite_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
                 } else if let Some(reference) = parse_ref(b, i, &id_mapper, QualRef::Own) {
                     i = reference.end;
                 } else {
-                    while b.get(i).is_some_and(|c| is_ident_byte(*c) || *c == b'$') { i += 1; }
+                    i = skip_ident_or_dollar_chars(b, i);
                 }
                 if b.get(i) == Some(&b'#') { i += 1; }
                 out.extend_from_slice(b"#REF!");
@@ -5655,9 +5739,7 @@ fn consume_ref_after(b: &[u8], mut j: usize, identity: &Shift) -> usize {
             }
         }
     } else {
-        while b.get(j).is_some_and(|c| is_ident_byte(*c) || *c == b'$') {
-            j += 1;
-        }
+        j = skip_ident_or_dollar_chars(b, j);
     }
     if b.get(j) == Some(&b'#') {
         j += 1;
@@ -5706,6 +5788,38 @@ fn format_external_qualifier(book: &str, sheet_part: &str, numeric_book: bool) -
     }
 }
 
+fn is_r1c1_like_sheet(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    if b[0].eq_ignore_ascii_case(&b'R') {
+        let mut i = 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == b.len() {
+            true
+        } else if b[i].eq_ignore_ascii_case(&b'C') {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            i == b.len()
+        } else {
+            false
+        }
+    } else if b[0].eq_ignore_ascii_case(&b'C') {
+        let mut i = 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        i == b.len()
+    } else {
+        false
+    }
+}
+
 fn is_unquoted_local_sheet(name: &str) -> bool {
     if name.is_empty() {
         return false;
@@ -5722,8 +5836,9 @@ fn is_unquoted_local_sheet(name: &str) -> bool {
     {
         return false;
     }
-    // Avoid unquoted names that look like A1 cell refs or R1C1 tokens (e.g. `R1C1`, `A1`).
+    // Avoid unquoted names that look like A1 cell refs or R1C1 tokens (e.g. `R1C1`, `R`, `C`, `A1`).
     if crate::formula::parse_a1(name).is_some()
+        || is_r1c1_like_sheet(name)
         || name.eq_ignore_ascii_case("TRUE")
         || name.eq_ignore_ascii_case("FALSE")
     {
@@ -5933,10 +6048,8 @@ pub fn rewrite_cross_workbook_qualifiers(
             } else {
                 None
             }
-        } else if is_ident_byte(b[i]) {
-            while b.get(i).is_some_and(|c| is_ident_byte(*c)) {
-                i += 1;
-            }
+        } else if is_ident_at(b, i) {
+            i = skip_ident_chars(b, i);
             let raw = &formula[start..i];
             if !raw.bytes().all(|c| c.is_ascii_digit()) {
                 Some((raw.to_owned(), false))
@@ -6955,5 +7068,90 @@ mod cell_shift_tests {
             renamed_tpl.render_cow(3, 0).as_ref(),
             "=XLOOKUP(C7,'[1]货柜 明细'!$C:$C,'[1]货柜 明细'!$T:$T)+'[1]货柜 明细'!A5"
         );
+    }
+
+    #[test]
+    fn fullwidth_space_u3000_boundary_allows_ref_shifting_and_preserves_cjk_idents() {
+        let ins_row = Shift {
+            axis: Axis::Row,
+            at: 0,
+            n: 1,
+            delete: false,
+            target_sheet: "Sheet1".into(),
+            own_sheet: "Sheet1".into(),
+            ..Default::default()
+        };
+        // Full-width ideographic space U+3000 before & after refs behaves like ASCII whitespace.
+        assert_eq!(rewrite("=SUM(\u{3000}A1:A10)", &ins_row), "=SUM(\u{3000}A2:A11)");
+        assert_eq!(rewrite("=A1\u{3000}+\u{3000}B2", &ins_row), "=A2\u{3000}+\u{3000}B3");
+        assert_eq!(
+            rewrite("=SUM(\u{3000}Sheet1!A1:A10\u{3000})", &ins_row),
+            "=SUM(\u{3000}Sheet1!A2:A11\u{3000})"
+        );
+        // Real CJK identifier characters remain part of identifiers and must NOT falsely match A1.
+        assert_eq!(rewrite("=数A1+A1数+数据!A1", &ins_row), "=数A1+A1数+数据!A1");
+
+        // Shared formula template path also respects U+3000 boundary.
+        let tpl = std::sync::Arc::new(SharedFormulaTemplate::compile("=SUM(\u{3000}A1:A10\u{3000})"));
+        let ms = MappedShift { shift: &ins_row, insertions: &[] };
+        let mut cache = TemplateRewriteCache::default();
+        match rewrite_shared_run_mapped_shift(&tpl, 0, 0, [1u64, 0, 0, 0], &ms, false, &mut cache) {
+            TemplateRewriteResult::Uniform { template, dr0, dc } => {
+                assert_eq!(
+                    template.render_cow(i64::from(dr0), i64::from(dc)).as_ref(),
+                    "=SUM(\u{3000}A2:A11\u{3000})"
+                );
+            }
+            other => panic!("expected Uniform template shift, got {other:?}"),
+        }
+
+        // Move-range relocation & sheet rename also respect U+3000 boundaries.
+        assert_eq!(
+            relocate_moved_rect(
+                "=SUM(\u{3000}A1:A5\u{3000})",
+                "Sheet1",
+                "Sheet1",
+                (0, 0, 4, 0),
+                "Sheet1",
+                2,
+                1,
+            ),
+            "=SUM(\u{3000}B3:B7\u{3000})"
+        );
+        assert_eq!(
+            rewrite_sheet("=SUM(\u{3000}OldSheet!A1)", "OldSheet", Some("NewSheet")),
+            "=SUM(\u{3000}'NewSheet'!A1)"
+        );
+    }
+
+    #[test]
+    fn r1c1_like_sheet_names_are_always_quoted_by_cross_book_unqualify() {
+        for must_quote in [
+            "R", "C", "r", "c", "RC", "rc", "R1C1", "r12c34", "R1C", "RC1", "R1", "C1", "A1",
+            "TRUE", "FALSE",
+        ] {
+            assert!(
+                !is_unquoted_local_sheet(must_quote),
+                "sheet name `{must_quote}` must require quoting"
+            );
+            let f = format!("='[1]{must_quote}'!A1");
+            let rewritten = rewrite_cross_workbook_qualifiers(
+                &f,
+                &[],
+                |_| CrossBookQualifierTarget::LocalSheet,
+                |_| false,
+            );
+            assert_eq!(
+                rewritten,
+                format!("='{must_quote}'!A1"),
+                "sheet name `{must_quote}` must remain quoted after unqualifying"
+            );
+        }
+        for plain in ["Sheet1", "Data_2026", "R1C1_Data", "Revenue", "报表1"] {
+            assert!(
+                is_unquoted_local_sheet(plain),
+                "normal sheet name `{plain}` should not need quoting"
+            );
+        }
     }
 }

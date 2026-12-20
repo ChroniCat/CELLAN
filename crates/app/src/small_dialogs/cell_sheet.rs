@@ -3657,9 +3657,21 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                     let items = unhide.iter().map(|&(i, _, after)| (i, after)).collect();
                     updates.push(if is_col { SheetMetaKind::HiddenCols(items) } else { SheetMetaKind::HiddenRows(items) });
                 }
-                if !sizes.is_empty() {
-                    let items = sizes.iter().map(|&(i, _, _)| (i, value)).collect();
-                    updates.push(if is_col { SheetMetaKind::ColWidths(items) } else { SheetMetaKind::RowHeights(items) });
+                if is_col {
+                    if !sizes.is_empty() {
+                        let items = sizes.iter().map(|&(i, _, _)| (i, value)).collect();
+                        updates.push(SheetMetaKind::ColWidths(items));
+                    }
+                } else if !sizes.is_empty() || !edit.row_height_auto.is_empty() {
+                    let mut rows: Vec<u32> = sizes
+                        .iter()
+                        .map(|&(i, _, _)| i)
+                        .chain(edit.row_height_auto.iter().map(|&(i, _, _)| i))
+                        .collect();
+                    rows.sort_unstable();
+                    rows.dedup();
+                    let items = rows.into_iter().map(|r| (r, value, false)).collect();
+                    updates.push(SheetMetaKind::RowHeightsAuto(items));
                 }
             }
             let before_id = host.top_undo_id();

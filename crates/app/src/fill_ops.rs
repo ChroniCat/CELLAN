@@ -89,7 +89,12 @@ pub(crate) trait FillOpHost {
         include_merges: bool,
         clear_cut: bool,
     ) -> bool;
-    fn submit_room_drag(&mut self, original: Workbook, keys: Vec<(u32, u32)>) -> bool;
+    fn submit_room_drag(
+        &mut self,
+        original: Workbook,
+        keys: Vec<(u32, u32)>,
+        move_range: Option<sheetcore::cell_shift_patch::PortableMoveRange>,
+    ) -> bool;
 
     fn broadcast_style_if_connected(
         &mut self,
@@ -4237,7 +4242,9 @@ pub(crate) fn move_selection_with_history(
         (txn, move_note_edit, refs, names_changed, invalidate_render, movement.to_external_ref_change())
     };
     if let Some(original) = room_original {
-        let submitted = host.submit_room_drag(original, keys);
+        let move_range =
+            sheetcore::cell_shift_patch::PortableMoveRange::from_external_ref_change(ext_move_change);
+        let submitted = host.submit_room_drag(original, keys, move_range);
         if submitted {
             let ctx = host.ctx_mut();
             *ctx.sel = (nr1, nc1);
@@ -4967,7 +4974,12 @@ mod tests {
             false
         }
 
-        fn submit_room_drag(&mut self, _original: Workbook, _keys: Vec<(u32, u32)>) -> bool {
+        fn submit_room_drag(
+            &mut self,
+            _original: Workbook,
+            _keys: Vec<(u32, u32)>,
+            _move_range: Option<sheetcore::cell_shift_patch::PortableMoveRange>,
+        ) -> bool {
             false
         }
 

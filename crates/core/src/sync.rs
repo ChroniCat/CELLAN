@@ -401,6 +401,9 @@ impl CalcSettings {
 pub enum SheetMetaKind {
     ColWidths(Vec<(u32, f32)>),
     RowHeights(Vec<(u32, f32)>),
+    /// Row heights carrying explicit manual-vs-auto ownership (`(row, height_px, is_auto)`).
+    /// Negotiated via `row_height_wire_version >= 1`; downgraded to `RowHeights` for legacy peers.
+    RowHeightsAuto(Vec<(u32, f32, bool)>),
     HiddenRows(Vec<(u32, bool)>),
     HiddenCols(Vec<(u32, bool)>),
     Freeze(Option<(u32, u32)>),
@@ -598,6 +601,27 @@ pub fn thread_snapshots_fit<'a>(threads: impl Iterator<Item = &'a crate::notes::
 }
 
 impl SheetMetaKind {
+    /// Downgrade `RowHeightsAuto` to legacy `RowHeights` when targeting a peer that has not
+    /// negotiated `row_height_wire_version >= 1`.
+    pub fn downgrade_for_legacy_row_height(&self) -> Option<Self> {
+        match self {
+            Self::RowHeightsAuto(items) => Some(Self::RowHeights(
+                items.iter().map(|&(r, h, _)| (r, h)).collect(),
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn adapt_for_row_height_cap(self, supports_auto: bool) -> Self {
+        if supports_auto {
+            self
+        } else if let Self::RowHeightsAuto(items) = self {
+            Self::RowHeights(items.into_iter().map(|(r, h, _)| (r, h)).collect())
+        } else {
+            self
+        }
+    }
+
     pub fn table_filter(
         name: &str,
         range: (u32, u32, u32, u32),
@@ -771,6 +795,10 @@ impl SheetMetaKind {
             SheetMetaKind::RowHeights(v) => {
                 v.len() <= 100_000
                     && v.iter().all(|&(r, h)| r < MAX_ROWS && h.is_finite() && h >= 0.0 && h <= 4096.0)
+            }
+            SheetMetaKind::RowHeightsAuto(v) => {
+                v.len() <= 100_000
+                    && v.iter().all(|&(r, h, _)| r < MAX_ROWS && h.is_finite() && h >= 0.0 && h <= 4096.0)
             }
             SheetMetaKind::HiddenRows(v) => {
                 v.len() <= 100_000 && v.iter().all(|&(r, _)| r < MAX_ROWS)
@@ -1842,8 +1870,21 @@ pub const STYLE_WIRE_VERSION: u16 = 1;
 pub const PROTOCOL_GEN_BORDER_INSERT: u16 = 9;
 pub const AXIS_STRUCTURAL_VERSION: u16 = 1;
 
+/// Gen 10 peers explicitly negotiate `auto_row_heights` ownership on row-height sync.
+/// Missing version (`0`) falls back to legacy `SheetMetaKind::RowHeights`.
+pub const PROTOCOL_GEN_ROW_HEIGHT_AUTO: u16 = 10;
+pub const ROW_HEIGHT_WIRE_VERSION: u16 = 1;
+
 const fn negotiated_axis_version(generation: u16, version: u16) -> u16 {
     if generation >= PROTOCOL_GEN_BORDER_INSERT && version >= 1 { AXIS_STRUCTURAL_VERSION } else { 0 }
+}
+
+const fn negotiated_row_height_wire_version(generation: u16, version: u16) -> u16 {
+    if generation >= PROTOCOL_GEN_ROW_HEIGHT_AUTO && version >= 1 {
+        ROW_HEIGHT_WIRE_VERSION
+    } else {
+        0
+    }
 }
 
 const fn negotiated_style_wire_version(protocol_gen: u16, peer_version: u16) -> u16 {
@@ -2195,6 +2236,7 @@ pub struct ProtocolCapabilities {
     pub protocol_gen: u16,
     pub style_wire_version: u16,
     pub axis_structural_version: u16,
+    pub row_height_wire_version: u16,
     // --- Baseline capabilities (guaranteed true in Gen 3+) ---
     pub reorder_tx: bool,
     pub cell_shifts: bool,
@@ -2224,6 +2266,7 @@ impl ProtocolCapabilities {
             protocol_gen: PROTOCOL_GEN_CURRENT,
             style_wire_version: STYLE_WIRE_VERSION,
             axis_structural_version: AXIS_STRUCTURAL_VERSION,
+            row_height_wire_version: ROW_HEIGHT_WIRE_VERSION,
             reorder_tx: true,
             cell_shifts: true,
             sort_permutation: true,
@@ -2249,6 +2292,7 @@ impl ProtocolCapabilities {
         protocol_gen: u16,
         style_wire_version: u16,
         axis_structural_version: u16,
+        row_height_wire_version: u16,
         reorder_tx: bool,
         cell_shifts: bool,
         sort_permutation: bool,
@@ -2271,6 +2315,10 @@ impl ProtocolCapabilities {
                 protocol_gen: eff_gen,
                 style_wire_version: negotiated_style_wire_version(eff_gen, style_wire_version),
                 axis_structural_version: negotiated_axis_version(eff_gen, axis_structural_version),
+                row_height_wire_version: negotiated_row_height_wire_version(
+                    eff_gen,
+                    row_height_wire_version,
+                ),
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
@@ -2278,6 +2326,10 @@ impl ProtocolCapabilities {
                 protocol_gen: eff_gen,
                 style_wire_version: negotiated_style_wire_version(eff_gen, style_wire_version),
                 axis_structural_version: negotiated_axis_version(eff_gen, axis_structural_version),
+                row_height_wire_version: negotiated_row_height_wire_version(
+                    eff_gen,
+                    row_height_wire_version,
+                ),
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2304,6 +2356,7 @@ impl ProtocolCapabilities {
         protocol_gen: u16,
         style_wire_version: u16,
         axis_structural_version: u16,
+        row_height_wire_version: u16,
         reorder_tx: bool,
         cell_shifts: bool,
         sort_permutation: bool,
@@ -2328,6 +2381,10 @@ impl ProtocolCapabilities {
                 protocol_gen: eff_gen,
                 style_wire_version: negotiated_style_wire_version(eff_gen, style_wire_version),
                 axis_structural_version: negotiated_axis_version(eff_gen, axis_structural_version),
+                row_height_wire_version: negotiated_row_height_wire_version(
+                    eff_gen,
+                    row_height_wire_version,
+                ),
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
@@ -2335,6 +2392,10 @@ impl ProtocolCapabilities {
                 protocol_gen: eff_gen,
                 style_wire_version: negotiated_style_wire_version(eff_gen, style_wire_version),
                 axis_structural_version: negotiated_axis_version(eff_gen, axis_structural_version),
+                row_height_wire_version: negotiated_row_height_wire_version(
+                    eff_gen,
+                    row_height_wire_version,
+                ),
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2439,6 +2500,11 @@ impl ProtocolCapabilities {
     #[inline]
     pub const fn supports_inserted_borders(&self) -> bool {
         self.protocol_gen >= PROTOCOL_GEN_BORDER_INSERT && self.axis_structural_version >= 1
+    }
+
+    #[inline]
+    pub const fn supports_auto_row_heights(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_ROW_HEIGHT_AUTO && self.row_height_wire_version >= 1
     }
 
     pub const fn supports_axis_spans(&self) -> bool {
@@ -2634,6 +2700,8 @@ pub enum Msg {
         style_wire_version: u16,
         #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
         axis_structural_version: u16,
+        #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
+        row_height_wire_version: u16,
         // === Baseline wire-compat flags（当前代际由协议保证，N-1 按实际宣告协商） ===
         // Older peers cannot replay defined-name changes in cell-shift history.
         #[serde(default, rename = "cell_shifts_v2")]
@@ -2691,6 +2759,8 @@ pub enum Msg {
         style_wire_version: u16,
         #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
         axis_structural_version: u16,
+        #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
+        row_height_wire_version: u16,
         #[serde(default)]
         delta_sync: bool,
         #[serde(default)]
@@ -3405,6 +3475,7 @@ impl Msg {
                 protocol_gen,
                 style_wire_version,
                 axis_structural_version,
+                row_height_wire_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3424,6 +3495,7 @@ impl Msg {
                 protocol_gen,
                 style_wire_version,
                 axis_structural_version,
+                row_height_wire_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3443,6 +3515,7 @@ impl Msg {
                 protocol_gen,
                 style_wire_version,
                 axis_structural_version,
+                row_height_wire_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3464,6 +3537,7 @@ impl Msg {
                 protocol_gen,
                 style_wire_version,
                 axis_structural_version,
+                row_height_wire_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -10396,6 +10470,50 @@ mod tests {
                 assert_eq!(caps.axis_structural_version, u16::from(supported));
             }
         }
+    }
+
+    #[test]
+    fn row_height_wire_version_requires_explicit_gen10_offer_and_downgrades_legacy() {
+        for kind in ["Hello", "Welcome"] {
+            for (generation, offered, supported) in [
+                (9, Some(1), false),
+                (10, None, false),
+                (10, Some(0), false),
+                (10, Some(1), true),
+                (10, Some(3), true),
+            ] {
+                let mut wire = serde_json::json!({
+                    "t": kind, "site": 2, "doc": "sheet", "name": "peer", "proof": "proof",
+                    "peers": [], "protocol_gen": generation, "min_protocol_gen": 9,
+                    "style_wire_version": 1, "axis_structural_version": 1,
+                });
+                if let Some(version) = offered {
+                    wire["row_height_wire_version"] = version.into();
+                }
+                let msg: Msg = serde_json::from_value(wire).unwrap();
+                let caps = msg.effective_capabilities().unwrap();
+                assert_eq!(caps.supports_auto_row_heights(), supported);
+                assert_eq!(caps.row_height_wire_version, u16::from(supported));
+                assert_eq!(
+                    serde_json::to_value(&msg).unwrap().get("row_height_wire_version").is_some(),
+                    offered.is_some_and(|v| v > 0)
+                );
+            }
+        }
+        let auto = SheetMetaKind::RowHeightsAuto(vec![(2, 42.0, true), (5, 30.0, false)]);
+        assert!(auto.valid(0));
+        assert_eq!(
+            auto.downgrade_for_legacy_row_height(),
+            Some(SheetMetaKind::RowHeights(vec![(2, 42.0), (5, 30.0)]))
+        );
+        assert_eq!(auto.clone().adapt_for_row_height_cap(true), auto);
+        assert_eq!(
+            auto.adapt_for_row_height_cap(false),
+            SheetMetaKind::RowHeights(vec![(2, 42.0), (5, 30.0)])
+        );
+        // Invalid height / out-of-range row rejected by valid().
+        assert!(!SheetMetaKind::RowHeightsAuto(vec![(0, f32::NAN, true)]).valid(0));
+        assert!(!SheetMetaKind::RowHeightsAuto(vec![(MAX_ROWS, 24.0, true)]).valid(0));
     }
 
     #[test]

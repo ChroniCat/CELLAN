@@ -248,9 +248,14 @@ fn outline_levels_digest(sh: &sheetcore::model::Sheet) -> u64 {
 
 /// 单个工作表布局修订五元组（列宽/行高/用户隐藏行/隐藏列/分级大纲层级摘要，用于校验委托保存是否已同步）。
 pub(crate) fn sheet_layout_revs(sh: &sheetcore::model::Sheet) -> (u64, u64, u64, u64, u64) {
+    let rows_rev = sh
+        .rows
+        .revision()
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ sh.auto_row_heights.revision().rotate_left(17);
     (
         sh.cols.revision(),
-        sh.rows.revision(),
+        rows_rev,
         sh.hidden_rows_user.revision(),
         sh.hidden_cols.revision(),
         outline_levels_digest(sh),

@@ -650,6 +650,8 @@ pub struct PortableStructuralUndoDelta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_rows: Option<Vec<(u32, u32)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_row_heights: Option<Vec<(u32, u32)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_rows_user: Option<Vec<(u32, u32)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_cols: Option<Vec<(u32, u32)>>,
@@ -952,6 +954,9 @@ impl PortableStructuralUndoDelta {
         if b_sh.hidden_rows != r_sh.hidden_rows {
             out.hidden_rows = Some(b_sh.hidden_rows.intervals().to_vec());
         }
+        if b_sh.auto_row_heights != r_sh.auto_row_heights {
+            out.auto_row_heights = Some(b_sh.auto_row_heights.intervals().to_vec());
+        }
         if b_sh.hidden_rows_user != r_sh.hidden_rows_user {
             out.hidden_rows_user = Some(b_sh.hidden_rows_user.intervals().to_vec());
         }
@@ -1216,6 +1221,10 @@ impl PortableStructuralUndoDelta {
             .hidden_rows
             .as_deref()
             .is_some_and(|v| v.len() > MAX_SUBTOTAL_INSERTIONS || !valid_row_intervals(v))
+            || self
+                .auto_row_heights
+                .as_deref()
+                .is_some_and(|v| v.len() > MAX_SUBTOTAL_INSERTIONS || !valid_row_intervals(v))
             || self
                 .hidden_rows_user
                 .as_deref()
@@ -1618,6 +1627,10 @@ impl PortableStructuralUndoDelta {
             if let Some(hr) = &self.hidden_rows {
                 sh.hidden_rows = HiddenIndices::from_intervals(hr.iter().copied());
                 sh.filter_dirty = true;
+                sh.layout_dirty = true;
+            }
+            if let Some(arh) = &self.auto_row_heights {
+                sh.auto_row_heights = HiddenIndices::from_intervals(arh.iter().copied());
                 sh.layout_dirty = true;
             }
             if let Some(hru) = &self.hidden_rows_user {
@@ -2109,6 +2122,7 @@ fn build_metadata_shell_workbook(wb: &Workbook, sheet: usize) -> Workbook {
             dst.spilled = src.spilled.clone();
             dst.spill_shapes = src.spill_shapes.clone();
             dst.rows = src.rows.clone();
+            dst.auto_row_heights = src.auto_row_heights.clone();
             dst.cols = src.cols.clone();
             dst.row_styles = src.row_styles.clone();
             dst.col_styles = src.col_styles.clone();

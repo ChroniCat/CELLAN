@@ -501,6 +501,8 @@ pub struct PortableNewSheet {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_heights: Vec<(u32, f32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_row_heights: Vec<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merges: Vec<(u32, u32, u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze: Option<(u32, u32)>,
@@ -523,6 +525,7 @@ impl PortableNewSheet {
             cells: Vec::new(),
             col_widths: Vec::new(),
             row_heights: Vec::new(),
+            auto_row_heights: Vec::new(),
             merges: Vec::new(),
             freeze: None,
             filter: None,
@@ -644,14 +647,19 @@ impl PortableNewSheet {
             }
         }
         let mut row_heights = Vec::new();
+        let mut auto_set = crate::layout::HiddenIndices::default();
         for span in sh.rows.spans() {
             for row in span.start..=span.end {
                 if row_heights.len() >= 100_000 {
                     break;
                 }
                 row_heights.push((row, span.size));
+                if sh.auto_row_heights.contains(&row) {
+                    auto_set.insert(row);
+                }
             }
         }
+        let auto_row_heights: Vec<(u32, u32)> = auto_set.intervals().to_vec();
         let merges: Vec<_> = sh.merges.iter().copied().collect();
         let filter = sh.filter.as_ref().map(OverlayFilter::capture);
         let cell_images: Vec<_> = image_ids
@@ -667,6 +675,7 @@ impl PortableNewSheet {
             cells,
             col_widths,
             row_heights,
+            auto_row_heights,
             merges,
             freeze: sh.freeze,
             filter,
@@ -703,6 +712,18 @@ impl PortableNewSheet {
             .row_heights
             .iter()
             .all(|&(r, h)| r < crate::sync::MAX_ROWS && h.is_finite() && (0.0..=MAX_SHEET_TAB_AXIS_SIZE).contains(&h))
+        {
+            return false;
+        }
+        if self.auto_row_heights.len() > 100_000
+            || !self
+                .auto_row_heights
+                .iter()
+                .all(|&(lo, hi)| lo <= hi && hi < crate::sync::MAX_ROWS)
+            || self
+                .auto_row_heights
+                .windows(2)
+                .any(|w| w[0].1 >= w[1].0)
         {
             return false;
         }
@@ -808,6 +829,16 @@ impl PortableNewSheet {
             for &(row, h) in &self.row_heights {
                 sh.rows.set(row, h);
             }
+            if !self.auto_row_heights.is_empty() {
+                let declared = crate::layout::HiddenIndices::from_intervals(
+                    self.auto_row_heights.iter().copied(),
+                );
+                for &(row, _) in &self.row_heights {
+                    if declared.contains(&row) && sh.rows.custom_size_at(row).is_some() {
+                        sh.auto_row_heights.insert(row);
+                    }
+                }
+            }
             sh.layout_dirty = true;
         }
         if !self.merges.is_empty() {
@@ -869,6 +900,7 @@ impl PortableNewSheet {
             || !sh.rows.spans().iter()
                 .flat_map(|span| (span.start..=span.end).map(|i| (i, span.size)))
                 .eq(self.row_heights.iter().copied())
+            || sh.auto_row_heights.intervals() != self.auto_row_heights.as_slice()
         {
             return false;
         }

@@ -1313,6 +1313,7 @@ struct LiveSender {
     use_compact_v8: Arc<AtomicBool>,
     media_channel: Arc<AtomicBool>,
     axis_spans: Arc<AtomicBool>,
+    row_height_auto: Arc<AtomicBool>,
     compact_media_v9: Arc<AtomicBool>,
     palette_styles: Arc<AtomicBool>,
     cursor_mailbox: net_cursor::PeerCursorMailbox,
@@ -1347,6 +1348,7 @@ impl LiveSender {
                 use_compact_v8: Arc::new(AtomicBool::new(false)),
                 media_channel: Arc::new(AtomicBool::new(false)),
                 axis_spans: Arc::new(AtomicBool::new(false)),
+                row_height_auto: Arc::new(AtomicBool::new(false)),
                 compact_media_v9: Arc::new(AtomicBool::new(false)),
                 palette_styles: Arc::new(AtomicBool::new(false)),
                 cursor_mailbox: net_cursor::PeerCursorMailbox::new(),
@@ -1376,6 +1378,11 @@ impl LiveSender {
     #[inline]
     fn supports_axis_spans(&self) -> bool {
         self.axis_spans.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn supports_auto_row_heights(&self) -> bool {
+        self.row_height_auto.load(Ordering::Acquire)
     }
 
     fn try_push(&self, frame: LiveFrame) -> Result<(), ()> {
@@ -5222,6 +5229,7 @@ pub struct Net {
     table_image_sync_cap: Arc<AtomicBool>,
     pivot_sync_cap: Arc<AtomicBool>,
     inserted_borders_cap: Arc<AtomicBool>,
+    row_height_auto_cap: Arc<AtomicBool>,
     validation_sync_cap: Arc<AtomicBool>,
     table_filter_cap: Arc<AtomicBool>,
     media_channel_cap: Arc<AtomicBool>,
@@ -10457,6 +10465,9 @@ impl Net {
     pub(crate) fn supports_validation_sync(&self) -> bool {
         self.supports_conditional_paste() && self.validation_sync_cap.load(Ordering::Acquire)
     }
+    pub(crate) fn supports_table_image_sync(&self) -> bool {
+        self.supports_conditional_paste() && self.table_image_sync_cap.load(Ordering::Acquire)
+    }
     pub(crate) fn supports_sheet_tab_tx(&self) -> bool {
         if self.hosting {
             self.shift_host.as_ref().is_none_or(|host| {
@@ -10521,6 +10532,15 @@ impl Net {
             })
         } else {
             self.inserted_borders_cap.load(Ordering::Acquire)
+        }
+    }
+    pub(crate) fn supports_auto_row_heights(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_none_or(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_auto_row_heights())
+            })
+        } else {
+            self.row_height_auto_cap.load(Ordering::Acquire)
         }
     }
     pub(crate) fn supports_dynamic_array_tx(&self) -> bool {
@@ -12335,6 +12355,7 @@ impl Net {
             if let Some(seq) = wm_seq { emit_room_watermark(&self.cmd, roster, seq, struct_rev); }
             true
         } else {
+            let kind = kind.adapt_for_row_height_cap(self.supports_auto_row_heights());
             let msg = Msg::SheetMetaOp { site: self.site, sheet, ts: 0, kind };
             let Ok(line) = serde_json::to_string(&msg) else { return false };
             if line.len() > MAX_PLAIN_LINE { return false; }
@@ -13204,6 +13225,54 @@ fn dispatch_host_cmd(
                 RoomChange::Message(msg) => match &msg {
                     Msg::Watermark { .. } | Msg::CursorMsg(_) | Msg::MergeOp { .. } => {
                         fanout_msg_to(&peers, &msg);
+                    }
+                    Msg::SheetMetaOp { site, sheet, ts, kind }
+                        if matches!(kind, sheetcore::sync::SheetMetaKind::RowHeightsAuto(_)) =>
+                    {
+                        let (auto_peers, legacy_peers): (Vec<_>, Vec<_>) = peers
+                            .iter()
+                            .cloned()
+                            .partition(LiveSender::supports_auto_row_heights);
+                        if !auto_peers.is_empty() {
+                            let auto_msg = Msg::SheetMetaOp {
+                                site: *site,
+                                sheet: *sheet,
+                                ts: *ts,
+                                kind: kind.clone(),
+                            };
+                            if !send_room_message(
+                                auto_msg,
+                                MAX_PLAIN_LINE,
+                                |line| {
+                                    fanout_line_to(&auto_peers, line);
+                                    true
+                                },
+                                || {},
+                            ) {
+                                let _ = dispatch_events
+                                    .send(NetEvent::Error("协作修改未能完整发送".into()));
+                            }
+                        }
+                        if !legacy_peers.is_empty() {
+                            let legacy_msg = Msg::SheetMetaOp {
+                                site: *site,
+                                sheet: *sheet,
+                                ts: *ts,
+                                kind: kind.clone().adapt_for_row_height_cap(false),
+                            };
+                            if !send_room_message(
+                                legacy_msg,
+                                MAX_PLAIN_LINE,
+                                |line| {
+                                    fanout_line_to(&legacy_peers, line);
+                                    true
+                                },
+                                || {},
+                            ) {
+                                let _ = dispatch_events
+                                    .send(NetEvent::Error("协作修改未能完整发送".into()));
+                            }
+                        }
                     }
                     _ if is_peer_priority_control_msg(&msg) => {
                         if let Ok(line) = serde_json::to_string(&msg) {
@@ -14414,6 +14483,7 @@ fn host_initialized(
                                 min_protocol_gen,
                                 style_wire_version,
                                 axis_structural_version,
+                                row_height_wire_version,
                                 base_hash: client_hash,
                                 cell_shifts,
                                 room_tx,
@@ -14467,6 +14537,7 @@ fn host_initialized(
                                     protocol_gen,
                                     style_wire_version,
                                     axis_structural_version,
+                                    row_height_wire_version,
                                     reorder_tx,
                                     cell_shifts,
                                     sort_permutation,
@@ -14494,6 +14565,7 @@ fn host_initialized(
                                     .media_channel
                                     .store(caps.supports_media_channel(), Ordering::Release);
                                 live_tx.axis_spans.store(caps.supports_axis_spans(), Ordering::Release);
+                                live_tx.row_height_auto.store(caps.supports_auto_row_heights(), Ordering::Release);
                                 live_tx
                                     .compact_media_v9
                                     .store(caps.supports_compact_media_v9(), Ordering::Release);
@@ -14625,10 +14697,14 @@ fn host_initialized(
                                 } else {
                                     lock_unpoison(&delta_merges).iter().copied().collect()
                                 };
+                                let supports_auto_row_heights = caps.supports_auto_row_heights();
                                 let meta_items_snap: Vec<(usize, sheetcore::sync::SheetMetaKind)> = if is_wm_delta {
                                     Vec::new()
                                 } else {
-                                    lock_unpoison(&meta_log).iter().cloned().collect()
+                                    lock_unpoison(&meta_log)
+                                        .iter()
+                                        .map(|(msh, kind)| (*msh, kind.clone().adapt_for_row_height_cap(supports_auto_row_heights)))
+                                        .collect()
                                 };
                                 let known_ids_snap: Vec<(u32, sheetcore::audit::AuditAuthor)> =
                                     lock_unpoison(&audit_ids)
@@ -14667,6 +14743,7 @@ fn host_initialized(
                                         min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                                         style_wire_version: caps.style_wire_version,
                                         axis_structural_version: caps.axis_structural_version,
+                                        row_height_wire_version: caps.row_height_wire_version,
                                         delta_sync: is_delta,
                                         clock: host_clock,
                                         batch_ops: true,
@@ -14959,7 +15036,7 @@ fn host_initialized(
                                                 .sheet_meta
                                                 .iter()
                                                 .skip(meta_start)
-                                                .map(|(_, msh, kind)| (*msh, kind.clone()))
+                                                .map(|(_, msh, kind)| (*msh, kind.clone().adapt_for_row_height_cap(supports_auto_row_heights)))
                                                 .collect();
                                         let _ = tx.send(IntroFrame::Line(
                                             serde_json::to_string(&Msg::SheetMetaSnapshot {
@@ -15315,6 +15392,7 @@ fn host_initialized(
                                     min_protocol_gen: eff_min,
                                     style_wire_version: caps.style_wire_version,
                                     axis_structural_version: caps.axis_structural_version,
+                                    row_height_wire_version: caps.row_height_wire_version,
                                     base_hash: String::new(),
                                     cell_shifts: caps.cell_shifts,
                                     room_tx: caps.room_tx,
@@ -16967,6 +17045,7 @@ fn host_initialized(
         table_image_sync_cap: Arc::new(AtomicBool::new(true)),
         pivot_sync_cap: Arc::new(AtomicBool::new(true)),
         inserted_borders_cap: Arc::new(AtomicBool::new(true)),
+        row_height_auto_cap: Arc::new(AtomicBool::new(true)),
         validation_sync_cap: Arc::new(AtomicBool::new(true)),
         table_filter_cap: Arc::new(AtomicBool::new(true)),
         media_channel_cap: Arc::new(AtomicBool::new(true)),
@@ -17593,6 +17672,8 @@ fn join_session(
     let validation_sync_cap = Arc::new(AtomicBool::new(false));
     let inserted_borders_cap = Arc::new(AtomicBool::new(false));
     let inserted_borders_cap_reader = inserted_borders_cap.clone();
+    let row_height_auto_cap = Arc::new(AtomicBool::new(false));
+    let row_height_auto_cap_reader = row_height_auto_cap.clone();
     let validation_sync_cap_reader = validation_sync_cap.clone();
     let table_filter_cap = Arc::new(AtomicBool::new(false));
     let table_filter_cap_reader = table_filter_cap.clone();
@@ -18339,6 +18420,7 @@ fn join_session(
                                 min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                                 style_wire_version: sheetcore::sync::STYLE_WIRE_VERSION,
                                 axis_structural_version: sheetcore::sync::AXIS_STRUCTURAL_VERSION,
+                                row_height_wire_version: sheetcore::sync::ROW_HEIGHT_WIRE_VERSION,
                                 cell_shifts: true,
                                 room_tx: true,
                                 full_tx_overlay: true,
@@ -18389,6 +18471,7 @@ fn join_session(
                             min_protocol_gen,
                             style_wire_version,
                             axis_structural_version,
+                            row_height_wire_version,
                             delta_sync,
                             clock,
                             batch_ops,
@@ -18438,6 +18521,7 @@ fn join_session(
                                 protocol_gen,
                                 style_wire_version,
                                 axis_structural_version,
+                                row_height_wire_version,
                                 reorder_tx,
                                 cell_shifts,
                                 sort_permutation,
@@ -18555,6 +18639,7 @@ fn join_session(
                             table_image_sync_cap_reader.store(caps.table_image_sync, Ordering::Release);
                             pivot_sync_cap_reader.store(caps.pivot_sync, Ordering::Release);
                             inserted_borders_cap_reader.store(caps.supports_inserted_borders(), Ordering::Release);
+                            row_height_auto_cap_reader.store(caps.supports_auto_row_heights(), Ordering::Release);
                             validation_sync_cap_reader.store(caps.validation_sync, Ordering::Release);
                             table_filter_cap_reader.store(caps.supports_table_filter_bundle(), Ordering::Release);
                             media_channel_cap_reader.store(caps.supports_media_channel(), Ordering::Release);
@@ -19573,7 +19658,7 @@ fn join_session(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, inserted_borders_cap, table_filter_cap, media_channel_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, inserted_borders_cap, row_height_auto_cap, table_filter_cap, media_channel_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         handle_id: NEXT_NET_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
         write_deny_count,
@@ -20168,6 +20253,7 @@ mod integrity_tests {
             min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             style_wire_version: 0,
             axis_structural_version: 0,
+            row_height_wire_version: 0,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: false,
@@ -21458,6 +21544,7 @@ mod integrity_tests {
             min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             style_wire_version: 0,
             axis_structural_version: 0,
+            row_height_wire_version: 0,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: false,
@@ -23597,6 +23684,7 @@ mod integrity_tests {
                     min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                     style_wire_version: 0,
                     axis_structural_version: 0,
+                    row_height_wire_version: 0,
                     delta_sync: false,
                     clock: 1,
                     batch_ops: true,
@@ -23799,6 +23887,7 @@ mod integrity_tests {
                     min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                     style_wire_version: 0,
                     axis_structural_version: 0,
+                    row_height_wire_version: 0,
                     delta_sync: false,
                     batch_ops: true,
                     cell_shifts: true,
@@ -25221,6 +25310,7 @@ mod integrity_tests {
                 min_protocol_gen,
                 style_wire_version: 0,
                 axis_structural_version: 0,
+                row_height_wire_version: 0,
                 base_hash: String::new(),
                 cell_shifts: true,
                 room_tx: true,
@@ -26550,6 +26640,7 @@ mod integrity_tests {
                 min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                 style_wire_version: 0,
                 axis_structural_version: 0,
+                row_height_wire_version: 0,
                 delta_sync: false,
                 clock: 1,
                 batch_ops: true,
@@ -27336,6 +27427,7 @@ mod perf_regression_tests {
             min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             style_wire_version: 0,
             axis_structural_version: 0,
+            row_height_wire_version: 0,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: true,

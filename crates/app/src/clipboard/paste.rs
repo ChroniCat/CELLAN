@@ -1679,7 +1679,13 @@ impl SheetApp {
         sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &cut_links);
         paste_note_edit.links = cut_links;
         if let Some(original) = room_original {
+            self.doc.collab.shift_intro.pending_room_move_range = cut_move.as_ref().and_then(|movement| {
+                sheetcore::cell_shift_patch::PortableMoveRange::from_external_ref_change(
+                    movement.to_external_ref_change(),
+                )
+            });
             self.submit_room_paste_to_cells(original, cut_src.is_some(), false, badge, target_keys);
+            self.doc.collab.shift_intro.pending_room_move_range = None;
             return;
         }
         let label = if cut_src.is_some() { "剪切粘贴" } else if values_only { "粘贴数值" } else { "粘贴" };

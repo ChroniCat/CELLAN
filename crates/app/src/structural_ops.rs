@@ -783,12 +783,12 @@ fn apply_row_heights_undoable_mode(
         let has_net = ctx.net.is_some();
         let mut meta_diffs: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
         let mut auto_diffs: Vec<(u32, bool, bool)> = Vec::new();
-        let mut wire_updates: Vec<(u32, f32)> = Vec::with_capacity(changes.len());
+        let mut wire_updates: Vec<(u32, f32, bool)> = Vec::with_capacity(changes.len());
         for ch in &changes {
             let after_h = ch.after.unwrap_or(def_h);
             let before_h = ch.before.unwrap_or(def_h);
-            if (after_h - before_h).abs() > 0.01 {
-                wire_updates.push((ch.row, after_h));
+            if (after_h - before_h).abs() > 0.01 || ch.before_auto != ch.after_auto {
+                wire_updates.push((ch.row, after_h, ch.after_auto));
             }
             if !has_net {
                 if (after_h - before_h).abs() > 0.01 {
@@ -807,7 +807,7 @@ fn apply_row_heights_undoable_mode(
                     ctx.doc_uid,
                     net,
                     idx,
-                    SheetMetaKind::RowHeights(wire_updates),
+                    SheetMetaKind::RowHeightsAuto(wire_updates),
                 )
             }
         });
@@ -6101,6 +6101,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 &kind,
                 SheetMetaKind::ColWidths(_)
                     | SheetMetaKind::RowHeights(_)
+                    | SheetMetaKind::RowHeightsAuto(_)
                     | SheetMetaKind::HiddenRows(_)
                     | SheetMetaKind::HiddenCols(_)
             );
@@ -6119,6 +6120,21 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             };
             let kind_for_mark = is_peer_eq.then(|| kind.clone());
             let ctx = host.ctx_mut();
+            let kind = match kind {
+                SheetMetaKind::RowHeights(items) => {
+                    if let Some(sh) = ctx.wb.sheets.get(sheet) {
+                        SheetMetaKind::RowHeightsAuto(
+                            items
+                                .into_iter()
+                                .map(|(r, h)| (r, h, sh.auto_row_heights.contains(&r)))
+                                .collect(),
+                        )
+                    } else {
+                        SheetMetaKind::RowHeights(items)
+                    }
+                }
+                other => other,
+            };
             let sent = ctx.net.is_some_and(|net| {
                 ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, sheet, kind)
             });

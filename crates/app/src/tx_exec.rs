@@ -721,10 +721,16 @@ impl SheetApp {
             opts.record_empty_structural_revision,
         );
 
-        if !effects.external_ref_changes.is_empty() {
-            self.propagate_external_ref_changes(
+        if let Some((room_tx_id, room_phase)) = self.doc.collab.shift_intro.active_room_tx_xlink {
+            self.apply_room_tx_external_ref_changes(
+                room_tx_id,
+                room_phase,
                 &effects.external_ref_changes,
-                (entry_id != 0).then_some(entry_id),
+            );
+        } else if !effects.external_ref_changes.is_empty() {
+            self.propagate_external_ref_changes_with_key(
+                &effects.external_ref_changes,
+                (entry_id != 0).then_some(crate::app_state::XlinkHistoryKey::LocalEntry(entry_id)),
             );
         }
 
@@ -830,11 +836,273 @@ impl SheetApp {
         }
     }
 
+    /// 检查下游工作簿外部引用自动改写是否触及受保护工作表/锁定单元格/结构锁定工作簿。
+    fn external_ref_mutation_blocked_by_protection(
+        &self,
+        res: &sheetcore::xlinks::ExternalRefApplyResult,
+    ) -> bool {
+        if res.names_changed
+            && self.wb.protection.as_ref().is_some_and(|p| p.lock_structure)
+        {
+            return true;
+        }
+        if res.changed_cells.iter().any(|&(si, r, c)| {
+            self.wb.sheets.get(si).is_some_and(|sh| sh.protection.is_some())
+                && self.cell_locked_on(si, r, c)
+        }) {
+            return true;
+        }
+        if res.changed_cf_sheets.iter().any(|&si| {
+            self.wb
+                .sheets
+                .get(si)
+                .and_then(|sh| sh.protection.as_ref())
+                .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells))
+        }) {
+            return true;
+        }
+        if res.changed_cf_ranges.iter().any(|&(si, rect)| {
+            self.wb.sheets.get(si).is_some_and(|sh| {
+                sh.protection.is_some()
+                    && crate::column_clip::rect_has_any_locked(&self.wb, sh, rect)
+            })
+        }) {
+            return true;
+        }
+        if res.changed_dv_sheets.iter().any(|&si| {
+            self.wb
+                .sheets
+                .get(si)
+                .and_then(|sh| sh.protection.as_ref())
+                .is_some_and(|p| p.sheet)
+        }) {
+            return true;
+        }
+        if res.changed_table_sheets.iter().any(|&si| {
+            self.wb.sheets.get(si).is_some_and(|sh| sh.protection.is_some())
+        }) {
+            return true;
+        }
+        false
+    }
+
+    /// 统一校验下游工作簿的保护规则与协作准入，并在协作房间内把单元格、`ExternalLinks`
+    /// 以及非单元格公式容器（条件格式/数据验证/表格计算列/定义名称）一致地同步到房间，
+    /// 任一环节不满足准入时原子回滚到 `before_wb`，杜绝 Host/Guest 状态分裂。
+    fn commit_or_rollback_external_ref_mutation(
+        &mut self,
+        dep_uid: u64,
+        link_indices: &[usize],
+        prev_polling: bool,
+        before_wb: Option<sheetcore::Workbook>,
+        before_links: Option<(Vec<sheetcore::xlinks::ExternalBook>, bool)>,
+        was_shared_only: bool,
+        res: &sheetcore::xlinks::ExternalRefApplyResult,
+    ) -> bool {
+        let in_room = self.net.is_some();
+        if self.external_ref_mutation_blocked_by_protection(res) {
+            if let Some(orig) = before_wb {
+                self.wb = orig;
+            }
+            return false;
+        }
+        if !in_room {
+            for &lidx in link_indices {
+                self.app.xlink_tab_gens.remove(&(dep_uid, lidx));
+            }
+            if let Some(cancel) = self.doc.calc.bg_recalc_cancel.take() {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.doc.calc.bg_recalc_rx = None;
+            self.tasks.needs_full = true;
+            self.finish_post_mutation_effects(&RecalcScope::None, true, true, false, None);
+            if prev_polling {
+                self.doc.calc.last_seen_coord_epoch = self.wb.coord_epoch().wrapping_sub(1);
+            }
+            return true;
+        }
+
+        let Some(orig_wb) = before_wb else {
+            return false;
+        };
+        let my_site = self.net.as_ref().map_or(0, |n| n.site);
+        let lock_conflict = res.changed_cells.iter().any(|&(s, r, c)| {
+            self.doc.collab.locks.is_locked_by_other(s, r, c, my_site)
+                || self
+                    .net
+                    .as_ref()
+                    .is_some_and(|n| n.host_lock_conflict_cells(s, &[(r, c)]).is_some())
+        });
+        if lock_conflict {
+            self.wb = orig_wb;
+            return false;
+        }
+
+        let links_before = before_links.unwrap_or_else(|| orig_wb.capture_external_links());
+        let needs_links_sync = if res.links_changed {
+            let (after, removed_after) = self.wb.capture_external_links();
+            if links_before.0 != after || links_before.1 != removed_after {
+                let kind = SheetMetaKind::ExternalLinks {
+                    before: links_before.0.clone(),
+                    after,
+                    removed_before: links_before.1,
+                    removed_after,
+                };
+                let ok = self
+                    .net
+                    .as_ref()
+                    .is_some_and(|n| n.can_send_peer_eq_meta(0, &kind))
+                    && orig_wb.sheet_meta_admission(0, &kind).is_ok();
+                if !ok {
+                    self.wb = orig_wb;
+                    return false;
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let has_non_cell = res.names_changed
+            || !res.changed_cf_sheets.is_empty()
+            || !res.changed_dv_sheets.is_empty()
+            || !res.changed_table_sheets.is_empty();
+
+        if !has_non_cell {
+            if needs_links_sync && !self.sync_external_links_meta(links_before, was_shared_only) {
+                self.wb = orig_wb;
+                return false;
+            }
+            for &lidx in link_indices {
+                self.app.xlink_tab_gens.remove(&(dep_uid, lidx));
+            }
+            if let Some(cancel) = self.doc.calc.bg_recalc_cancel.take() {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.doc.calc.bg_recalc_rx = None;
+            self.tasks.needs_full = true;
+            self.finish_post_mutation_effects(&RecalcScope::None, true, true, false, None);
+            if prev_polling {
+                self.doc.calc.last_seen_coord_epoch = self.wb.coord_epoch().wrapping_sub(1);
+            }
+            if !res.changed_cells.is_empty() {
+                self.enqueue_collab_cell_ops(&res.changed_cells);
+            }
+            return true;
+        }
+
+        // Non-cell formula containers (CF / DV / Table calculated columns / Defined Names)
+        // in a live collaboration room must travel through host-arbitrated `ConditionalPastePatch`
+        // so Host and Guest never diverge. Revert to `orig_wb` before submitting, and abort cleanly
+        // with zero local mutation if the patch cannot be constructed or admitted.
+        let dest = res
+            .changed_cf_sheets
+            .first()
+            .or_else(|| res.changed_dv_sheets.first())
+            .or_else(|| res.changed_table_sheets.first())
+            .copied()
+            .or_else(|| res.changed_cells.first().map(|c| c.0))
+            .unwrap_or(0)
+            .min(orig_wb.sheets.len().saturating_sub(1));
+        let Some(patch) = sheetcore::cell_shift_patch::ConditionalPastePatch::between(
+            &orig_wb, &self.wb, dest, false, false,
+        ) else {
+            self.wb = orig_wb;
+            return false;
+        };
+        if patch.is_empty() {
+            self.wb = orig_wb;
+            return false;
+        }
+        let caps_ok = self.net.as_ref().is_some_and(|n| {
+            n.supports_conditional_paste()
+                && (!patch.uses_validations() || n.supports_validation_sync())
+                && (!patch.uses_table_or_image() || n.supports_table_image_sync())
+        });
+        if !caps_ok {
+            self.wb = orig_wb;
+            return false;
+        }
+        let after_links_state = needs_links_sync.then(|| (self.wb.links.clone(), self.wb.links_removed));
+        let Ok(tx_id) = getrandom::u64() else {
+            self.wb = orig_wb;
+            return false;
+        };
+        self.wb = orig_wb;
+        let queued = self.queue_room_paste(
+            tx_id,
+            sheetcore::sync::CellShiftPhase::Forward,
+            std::sync::Arc::new(sheetcore::tx::RoomTxPatch::ConditionalPaste(patch)),
+            None,
+        );
+        if !queued {
+            return false;
+        }
+        self.mark_last_queued_paste_preserve_clipboard();
+        if let Some((after_links, after_removed)) = after_links_state {
+            let saved_links = std::mem::replace(&mut self.wb.links, after_links);
+            let saved_removed = std::mem::replace(&mut self.wb.links_removed, after_removed);
+            if !self.sync_external_links_meta(links_before, was_shared_only) {
+                self.wb.links = saved_links;
+                self.wb.links_removed = saved_removed;
+            }
+        }
+        for &lidx in link_indices {
+            self.app.xlink_tab_gens.remove(&(dep_uid, lidx));
+        }
+        true
+    }
+
+    /// 协作 RoomTx 提交 / 撤销 / 重做统一外部引用传播入口：
+    /// - `Forward`: 正向传播并按 `XlinkHistoryKey::RoomTx(id)` 保存可逆快照；
+    /// - `Undo` / `Redo`: 优先按 `RoomTx(id)` 精确回放快照（恢复 `#REF!` 等破坏性变更），
+    ///   仅当历史未命中（例如下游工作簿在正向提交之后才打开）时回退到正向/逆向改写。
+    pub(crate) fn apply_room_tx_external_ref_changes(
+        &mut self,
+        room_tx_id: u64,
+        phase: sheetcore::sync::CellShiftPhase,
+        changes: &[sheetcore::xlinks::ExternalRefChange],
+    ) {
+        match phase {
+            sheetcore::sync::CellShiftPhase::Forward => {
+                if !changes.is_empty() {
+                    self.propagate_external_ref_changes_with_key(
+                        changes,
+                        Some(crate::app_state::XlinkHistoryKey::RoomTx(room_tx_id)),
+                    );
+                }
+            }
+            sheetcore::sync::CellShiftPhase::Undo | sheetcore::sync::CellShiftPhase::Redo => {
+                let redo = matches!(phase, sheetcore::sync::CellShiftPhase::Redo);
+                let replayed = self.replay_external_ref_history_by_key(
+                    crate::app_state::XlinkHistoryKey::RoomTx(room_tx_id),
+                    redo,
+                );
+                if !replayed && !changes.is_empty() {
+                    self.propagate_external_ref_changes_with_key(changes, None);
+                }
+            }
+        }
+    }
+
     /// 将当前工作簿上发生的结构/工作表/移动变更自动传播到同窗口已打开、且外部链接指向本工作簿的所有下游工作簿。
     pub(crate) fn propagate_external_ref_changes(
         &mut self,
         changes: &[sheetcore::xlinks::ExternalRefChange],
         source_entry_id: Option<u64>,
+    ) {
+        self.propagate_external_ref_changes_with_key(
+            changes,
+            source_entry_id.map(crate::app_state::XlinkHistoryKey::LocalEntry),
+        );
+    }
+
+    pub(crate) fn propagate_external_ref_changes_with_key(
+        &mut self,
+        changes: &[sheetcore::xlinks::ExternalRefChange],
+        history_key: Option<crate::app_state::XlinkHistoryKey>,
     ) {
         if changes.is_empty() {
             return;
@@ -907,49 +1175,34 @@ impl SheetApp {
         for (ti, dep_uid, positions, link_indices) in targets {
             let maybe_rb = self.with_parked_doc_shielded(ti, |dep_app| {
                 let in_room = dep_app.net.is_some();
-                let need_rb = source_entry_id.is_some() || in_room;
-                let mut apply_res = dep_app.wb.apply_external_ref_changes(
+                let has_protection = dep_app.wb.protection.is_some()
+                    || dep_app.wb.sheets.iter().any(|sh| sh.protection.is_some());
+                let need_guard = in_room || has_protection;
+                let before_wb = need_guard.then(|| dep_app.wb.clone());
+                let before_links = in_room.then(|| dep_app.wb.capture_external_links());
+                let was_shared_only = in_room && dep_app.only_shared_or_pending_outbox_edits();
+                let need_rb = history_key.is_some();
+                let apply_res = dep_app.wb.apply_external_ref_changes(
                     &positions,
                     changes,
-                    in_room,
+                    need_guard,
                     need_rb,
                 );
                 if !apply_res.changed {
                     return None;
                 }
-                if in_room {
-                    let my_site = dep_app.net.as_ref().map_or(0, |n| n.site);
-                    let lock_conflict = apply_res.changed_cells.iter().any(|&(s, r, c)| {
-                        dep_app.doc.collab.locks.is_locked_by_other(s, r, c, my_site)
-                            || dep_app
-                                .net
-                                .as_ref()
-                                .is_some_and(|n| n.host_lock_conflict_cells(s, &[(r, c)]).is_some())
-                    });
-                    if lock_conflict {
-                        if let Some(ref mut rb) = apply_res.rollback {
-                            let _ = dep_app.wb.replay_external_ref_rollback(rb, false, false);
-                        }
-                        return None;
-                    }
+                if !dep_app.commit_or_rollback_external_ref_mutation(
+                    dep_uid,
+                    &link_indices,
+                    prev_polling,
+                    before_wb,
+                    before_links,
+                    was_shared_only,
+                    &apply_res,
+                ) {
+                    return None;
                 }
-                for &lidx in &link_indices {
-                    dep_app.app.xlink_tab_gens.remove(&(dep_uid, lidx));
-                }
-                if let Some(cancel) = dep_app.doc.calc.bg_recalc_cancel.take() {
-                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                dep_app.doc.calc.bg_recalc_rx = None;
-                dep_app.tasks.needs_full = true;
-                dep_app.finish_post_mutation_effects(&RecalcScope::None, true, true, false, None);
-                if prev_polling {
-                    dep_app.doc.calc.last_seen_coord_epoch =
-                        dep_app.wb.coord_epoch().wrapping_sub(1);
-                }
-                if in_room && !apply_res.changed_cells.is_empty() {
-                    dep_app.enqueue_collab_cell_ops(&apply_res.changed_cells);
-                }
-                source_entry_id.and_then(|_| {
+                history_key.and_then(|_| {
                     apply_res
                         .rollback
                         .map(|rollback| crate::app_state::DependentXlinkRollback {
@@ -964,35 +1217,44 @@ impl SheetApp {
             }
         }
 
-        if let Some(src_entry_id) = source_entry_id
+        if let Some(key) = history_key
             && !dependents.is_empty()
         {
             const MAX_XLINK_REF_HISTORY_PER_DOC: usize = 32;
             let entries = self.app.xlink_ref_history.entry(src_uid).or_default();
-            entries.retain(|e| e.src_entry_id != src_entry_id);
+            entries.retain(|e| e.key != key);
             while entries.len() >= MAX_XLINK_REF_HISTORY_PER_DOC {
                 entries.pop_front();
             }
-            entries.push_back(crate::app_state::SourceXlinkHistoryEntry {
-                src_entry_id,
-                dependents,
-            });
+            entries.push_back(crate::app_state::SourceXlinkHistoryEntry { key, dependents });
         }
     }
 
     /// 当源工作簿执行撤销或重做时，对称回放此前自动传播到下游打开工作簿的外部引用改写记录。
     pub(crate) fn replay_external_ref_history(&mut self, source_entry_id: u64, redo: bool) {
+        let _ = self.replay_external_ref_history_by_key(
+            crate::app_state::XlinkHistoryKey::LocalEntry(source_entry_id),
+            redo,
+        );
+    }
+
+    /// 按统一键（本地撤销条目或协作 RoomTx ID）回放外部引用传播历史，命中返回 `true`。
+    pub(crate) fn replay_external_ref_history_by_key(
+        &mut self,
+        key: crate::app_state::XlinkHistoryKey,
+        redo: bool,
+    ) -> bool {
         let src_uid = self.doc_uid;
         let extracted = self
             .app
             .xlink_ref_history
             .get_mut(&src_uid)
             .and_then(|entries| {
-                let pos = entries.iter().position(|e| e.src_entry_id == source_entry_id)?;
+                let pos = entries.iter().position(|e| e.key == key)?;
                 entries.remove(pos)
             });
         let Some(mut entry) = extracted else {
-            return;
+            return false;
         };
         let prev_polling = self.workspace.polling_parked_collab;
         for dep in &mut entry.dependents {
@@ -1016,45 +1278,37 @@ impl SheetApp {
             let rb = &mut dep.rollback;
             let _ = self.with_parked_doc_shielded(ti, |dep_app| {
                 let in_room = dep_app.net.is_some();
-                let (changed, changed_cells) =
-                    dep_app.wb.replay_external_ref_rollback(rb, redo, in_room);
-                if !changed {
+                let has_protection = dep_app.wb.protection.is_some()
+                    || dep_app.wb.sheets.iter().any(|sh| sh.protection.is_some());
+                let need_guard = in_room || has_protection;
+                let before_wb = need_guard.then(|| dep_app.wb.clone());
+                let before_links = in_room.then(|| dep_app.wb.capture_external_links());
+                let was_shared_only = in_room && dep_app.only_shared_or_pending_outbox_edits();
+                let mut rb_clone = need_guard.then(|| rb.clone());
+                let replay_res = dep_app
+                    .wb
+                    .replay_external_ref_rollback_detailed(rb, redo, need_guard);
+                if !replay_res.changed {
                     return;
                 }
-                if in_room {
-                    let my_site = dep_app.net.as_ref().map_or(0, |n| n.site);
-                    let lock_conflict = changed_cells.iter().any(|&(s, r, c)| {
-                        dep_app.doc.collab.locks.is_locked_by_other(s, r, c, my_site)
-                            || dep_app
-                                .net
-                                .as_ref()
-                                .is_some_and(|n| n.host_lock_conflict_cells(s, &[(r, c)]).is_some())
-                    });
-                    if lock_conflict {
-                        let _ = dep_app.wb.replay_external_ref_rollback(rb, !redo, false);
-                        return;
+                if !dep_app.commit_or_rollback_external_ref_mutation(
+                    dep_uid,
+                    &link_indices,
+                    prev_polling,
+                    before_wb,
+                    before_links,
+                    was_shared_only,
+                    &replay_res,
+                ) {
+                    if let Some(orig_rb) = rb_clone.take() {
+                        *rb = orig_rb;
                     }
-                }
-                for &lidx in &link_indices {
-                    dep_app.app.xlink_tab_gens.remove(&(dep_uid, lidx));
-                }
-                if let Some(cancel) = dep_app.doc.calc.bg_recalc_cancel.take() {
-                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                dep_app.doc.calc.bg_recalc_rx = None;
-                dep_app.tasks.needs_full = true;
-                dep_app.finish_post_mutation_effects(&RecalcScope::None, true, true, false, None);
-                if prev_polling {
-                    dep_app.doc.calc.last_seen_coord_epoch =
-                        dep_app.wb.coord_epoch().wrapping_sub(1);
-                }
-                if in_room && !changed_cells.is_empty() {
-                    dep_app.enqueue_collab_cell_ops(&changed_cells);
                 }
             });
         }
         let entries = self.app.xlink_ref_history.entry(src_uid).or_default();
         entries.push_back(entry);
+        true
     }
 
     /// Idempotently apply a remote collaborative [`TxCollabPayload`] onto `self.wb`.
@@ -1176,7 +1430,7 @@ impl SheetApp {
             page_breaks,
             col_widths,
             row_heights,
-            row_height_auto: _,
+            row_height_auto,
             hidden_rows_user,
             hidden_cols,
             notes,
@@ -1211,7 +1465,7 @@ impl SheetApp {
             return None;
         }
         let has_col_w = !col_widths.is_empty();
-        let has_row_h = !row_heights.is_empty();
+        let has_row_h = !row_heights.is_empty() || !row_height_auto.is_empty();
         let has_hid_r = !hidden_rows_user.is_empty();
         let has_hid_c = !hidden_cols.is_empty();
         let has_notes = !notes.is_empty() || !threads.is_empty();
@@ -1223,7 +1477,8 @@ impl SheetApp {
             sync_kinds.iter().any(|(si, k)| *si == *sheet && pred(k))
         };
         let col_w_ok = !has_col_w || has_sync(|k| matches!(k, SheetMetaKind::ColWidths(_)));
-        let row_h_ok = !has_row_h || has_sync(|k| matches!(k, SheetMetaKind::RowHeights(_)));
+        let row_h_ok = !has_row_h
+            || has_sync(|k| matches!(k, SheetMetaKind::RowHeights(_) | SheetMetaKind::RowHeightsAuto(_)));
         let hid_r_ok = !has_hid_r || has_sync(|k| matches!(k, SheetMetaKind::HiddenRows(_)));
         let hid_c_ok = !has_hid_c || has_sync(|k| matches!(k, SheetMetaKind::HiddenCols(_)));
         let notes_ok = !has_notes

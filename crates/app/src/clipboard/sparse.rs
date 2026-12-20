@@ -1172,7 +1172,13 @@ impl SheetApp {
         sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &cut_links);
         deferred_note_edit.links = cut_links;
         if let Some(original) = room_original {
+            self.doc.collab.shift_intro.pending_room_move_range = movement.as_ref().and_then(|m| {
+                sheetcore::cell_shift_patch::PortableMoveRange::from_external_ref_change(
+                    m.to_external_ref_change(),
+                )
+            });
             let submitted = self.submit_room_paste_to_cells(original, clip_cut, false, None, target_coord_set);
+            self.doc.collab.shift_intro.pending_room_move_range = None;
             if submitted && let Some(cb) = cross_book {
                 self.commit_cross_book_links(cb, before_links, was_shared_links);
             }

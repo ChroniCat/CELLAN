@@ -63,9 +63,16 @@ pub(crate) struct DependentXlinkRollback {
     pub(crate) rollback: sheetcore::xlinks::ExternalRefRollback,
 }
 
+/// 源工作簿外部引用传播历史的查找键（区分本地撤销条目 ID 与协作 RoomTx ID）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum XlinkHistoryKey {
+    LocalEntry(u64),
+    RoomTx(u64),
+}
+
 /// 源工作簿一次可撤销提交所对应的下游工作簿外部引用自动传播记录。
 pub(crate) struct SourceXlinkHistoryEntry {
-    pub(crate) src_entry_id: u64,
+    pub(crate) key: XlinkHistoryKey,
     pub(crate) dependents: Vec<DependentXlinkRollback>,
 }
 

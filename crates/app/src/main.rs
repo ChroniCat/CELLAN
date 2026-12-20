@@ -2013,8 +2013,16 @@ impl fill_ops::FillOpHost for SheetApp {
         SheetApp::submit_room_paste(self, original, include_merges, clear_cut)
     }
 
-    fn submit_room_drag(&mut self, original: Workbook, keys: Vec<(u32, u32)>) -> bool {
-        SheetApp::submit_room_drag(self, original, keys)
+    fn submit_room_drag(
+        &mut self,
+        original: Workbook,
+        keys: Vec<(u32, u32)>,
+        move_range: Option<sheetcore::cell_shift_patch::PortableMoveRange>,
+    ) -> bool {
+        self.doc.collab.shift_intro.pending_room_move_range = move_range;
+        let ok = SheetApp::submit_room_drag(self, original, keys);
+        self.doc.collab.shift_intro.pending_room_move_range = None;
+        ok
     }
 
     fn broadcast_style_if_connected(

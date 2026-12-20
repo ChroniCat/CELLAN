@@ -588,6 +588,13 @@ impl EntryStamp {
         if sh.identity != sidecar.sheet_id || sidecar.changes.is_empty() {
             return None;
         }
+        if sh
+            .protection
+            .as_ref()
+            .is_some_and(|p| !p.can(crate::protection::ProtOp::FormatRows))
+        {
+            return None;
+        }
         let def = sh.rows.default_size();
         let mut items = Vec::with_capacity(sidecar.changes.len());
         for ch in &sidecar.changes {
@@ -596,17 +603,23 @@ impl EntryStamp {
             items.push((ch.row, h));
         }
         sh.rows.set_many(items.iter().copied());
-        for ch in &sidecar.changes {
+        let mut wire_items = Vec::with_capacity(sidecar.changes.len());
+        for (ch, &(row, h)) in sidecar.changes.iter().zip(items.iter()) {
             let target_auto = if redo { ch.after_auto } else { ch.before_auto };
-            if target_auto && sh.rows.custom_size_at(ch.row).is_some() {
-                sh.auto_row_heights.insert(ch.row);
+            let is_auto = target_auto && sh.rows.custom_size_at(row).is_some();
+            if is_auto {
+                sh.auto_row_heights.insert(row);
             } else {
-                sh.auto_row_heights.remove(&ch.row);
+                sh.auto_row_heights.remove(&row);
             }
+            wire_items.push((row, h, is_auto));
         }
         sh.layout_dirty = true;
         sh.bump_display_style_revision();
-        Some((sidecar.sheet, crate::sync::SheetMetaKind::RowHeights(items)))
+        Some((
+            sidecar.sheet,
+            crate::sync::SheetMetaKind::RowHeightsAuto(wire_items),
+        ))
     }
 }
 
@@ -16942,7 +16955,7 @@ mod array_edit_tests {
         assert!((wb.sheets[0].rows.size(3) - def_h).abs() < 0.01);
         assert!(!wb.sheets[0].auto_row_heights.contains(&3));
 
-        // Undo restores cell value AND both row heights + auto ownership AND emits RowHeights sync.
+        // Undo restores cell value AND both row heights + auto ownership AND emits RowHeightsAuto sync.
         wb.sheets[0].layout_dirty = false;
         let applied = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo");
         assert_eq!(applied.skipped, 0);
@@ -16954,11 +16967,20 @@ mod array_edit_tests {
         assert!(wb.sheets[0].layout_dirty);
         let syncs = undo.take_meta_sync();
         assert!(
-            syncs.iter().any(|(si, kind)| *si == 0 && matches!(kind, crate::sync::SheetMetaKind::RowHeights(v) if v.len() == 2)),
-            "undo must emit RowHeights meta sync, got {syncs:?}"
+            syncs.iter().any(|(si, kind)| {
+                *si == 0
+                    && matches!(
+                        kind,
+                        crate::sync::SheetMetaKind::RowHeightsAuto(v)
+                            if v.len() == 2
+                                && v.iter().any(|&(r, h, a)| r == 2 && (h - def_h).abs() < 0.01 && !a)
+                                && v.iter().any(|&(r, h, a)| r == 3 && (h - 44.0).abs() < 0.01 && a)
+                    )
+            }),
+            "undo must emit RowHeightsAuto meta sync with auto ownership, got {syncs:?}"
         );
 
-        // Redo re-applies cell value AND both row heights + auto ownership + RowHeights sync.
+        // Redo re-applies cell value AND both row heights + auto ownership + RowHeightsAuto sync.
         wb.sheets[0].layout_dirty = false;
         let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo");
         assert_eq!(redone.skipped, 0);
@@ -16970,8 +16992,93 @@ mod array_edit_tests {
         assert!(wb.sheets[0].layout_dirty);
         let syncs = undo.take_meta_sync();
         assert!(
-            syncs.iter().any(|(si, kind)| *si == 0 && matches!(kind, crate::sync::SheetMetaKind::RowHeights(v) if v.len() == 2)),
-            "redo must emit RowHeights meta sync, got {syncs:?}"
+            syncs.iter().any(|(si, kind)| {
+                *si == 0
+                    && matches!(
+                        kind,
+                        crate::sync::SheetMetaKind::RowHeightsAuto(v)
+                            if v.len() == 2
+                                && v.iter().any(|&(r, h, a)| r == 2 && (h - 42.0).abs() < 0.01 && a)
+                                && v.iter().any(|&(r, h, a)| r == 3 && (h - def_h).abs() < 0.01 && !a)
+                    )
+            }),
+            "redo must emit RowHeightsAuto meta sync with auto ownership, got {syncs:?}"
         );
+    }
+
+    #[test]
+    fn replay_row_heights_respects_sheet_protection_format_rows() {
+        let mut wb = Workbook::new_blank();
+        let sheet_id = wb.sheets[0].identity;
+        let def_h = wb.sheets[0].rows.default_size();
+        // Make row 2 auto-grown to 42px via a cell edit sidecar.
+        let after_cell = Cell { value: Value::Text("a\nb".into()), formula: None };
+        wb.sheets[0].set(2, 0, after_cell.clone());
+        let mut undo = UndoStack::new();
+        undo.push(Action {
+            label: "自动换行编辑".into(),
+            deltas: vec![CellDelta {
+                dynamic: None,
+                sheet: 0,
+                row: 2,
+                col: 0,
+                before: Cell::default(),
+                after: after_cell,
+                before_style: 0,
+                after_style: 0,
+            }],
+            focus: (0, 2, 0),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            shapes: None,
+            pictures: None,
+            merges: None,
+            refresh_sizes: None,
+        });
+        let entry_id = undo.top_undo_id().expect("entry id");
+        let changes = wb.apply_row_height_changes(0, &[(2, 42.0, true)]);
+        assert!(undo.attach_row_heights(entry_id, 0, sheet_id, changes));
+
+        // Now protect the sheet disallowing FormatRows (allow editing unlocked cells only).
+        let unlocked = wb.styles.intern(crate::style::CellStyle { locked: false, ..Default::default() });
+        wb.sheets[0].set_style(2, 0, unlocked);
+        wb.sheets[0].protection = Some(crate::protection::SheetProtection {
+            algorithm: String::new(),
+            hash: String::new(),
+            salt: String::new(),
+            spin: 0,
+            legacy: None,
+            sheet: true,
+            objects: true,
+            scenarios: true,
+            perms: crate::protection::ProtPerms::select_only(),
+        });
+        wb.sheets[0].layout_dirty = false;
+
+        // Undo can revert the unlocked cell, but MUST NOT bypass FormatRows protection for row 2's height.
+        let applied = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo");
+        assert_eq!(applied.skipped, 0);
+        assert_eq!(wb.sheets[0].value(2, 0), Value::Empty);
+        assert!((wb.sheets[0].rows.size(2) - 42.0).abs() < 0.01, "protected row height must remain unchanged on undo");
+        assert!(wb.sheets[0].auto_row_heights.contains(&2), "auto_row_heights must remain unchanged when FormatRows is denied");
+        assert!(!wb.sheets[0].layout_dirty, "layout_dirty must not be flipped when row height replay is blocked");
+        let syncs = undo.take_meta_sync();
+        assert!(
+            !syncs.iter().any(|(_, k)| matches!(k, crate::sync::SheetMetaKind::RowHeights(_) | crate::sync::SheetMetaKind::RowHeightsAuto(_))),
+            "blocked row-height replay must not emit row-height sync, got {syncs:?}"
+        );
+
+        // Once FormatRows is enabled, Redo applies row height normally again.
+        wb.sheets[0].protection.as_mut().unwrap().perms.format_rows = true;
+        let _ = wb.apply_row_height_changes(0, &[(2, def_h, false)]);
+        wb.sheets[0].layout_dirty = false;
+        let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo");
+        assert_eq!(redone.skipped, 0);
+        assert!((wb.sheets[0].rows.size(2) - 42.0).abs() < 0.01);
+        assert!(wb.sheets[0].auto_row_heights.contains(&2));
+        assert!(wb.sheets[0].layout_dirty);
+        let syncs = undo.take_meta_sync();
+        assert!(syncs.iter().any(|(_, k)| matches!(k, crate::sync::SheetMetaKind::RowHeightsAuto(v) if v.len() == 1)));
     }
 }
