@@ -2773,16 +2773,29 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
     if w < 20.0 || h < 20.0 {
         return;
     }
-    let th = crate::chart_engine::theme_spec(ch.style.theme);
+    let mut th = crate::chart_engine::theme_spec(ch.style.theme);
+    crate::chart_engine::apply_custom_style_to_theme(&mut th, &ch.style);
+    let font_scale = ch.style.effective_font_scale();
     let bg_col = if bw { [255, 255, 255] } else { th.bg };
     if !ch.style.transparent_bg {
         out.rects.push((x, y, w, h, bg_col));
     }
-    let frame_c = if bw { [120, 120, 120] } else { th.border };
-    out.lines.push((x, y, x + w, y, 0.6, frame_c));
-    out.lines.push((x, y + h, x + w, y + h, 0.6, frame_c));
-    out.lines.push((x, y, x, y + h, 0.6, frame_c));
-    out.lines.push((x + w, y, x + w, y + h, 0.6, frame_c));
+    let show_border = !ch.style.no_border
+        && (!ch.style.transparent_bg
+            || ch.style.border_color.is_some()
+            || ch.style.border_width_pt > 0.0);
+    if show_border {
+        let frame_c = if bw { [120, 120, 120] } else { th.border };
+        let frame_w = if ch.style.border_width_pt > 0.0 {
+            ch.style.effective_border_width_pt()
+        } else {
+            0.6
+        };
+        out.lines.push((x, y, x + w, y, frame_w, frame_c));
+        out.lines.push((x, y + h, x + w, y + h, frame_w, frame_c));
+        out.lines.push((x, y, x, y + h, frame_w, frame_c));
+        out.lines.push((x + w, y, x + w, y + h, frame_w, frame_c));
+    }
 
     let title_fg = if bw { [0, 0, 0] } else { th.title_fg };
     let subtitle_fg = if bw { [60, 60, 60] } else { th.subtitle_fg };
@@ -2817,16 +2830,18 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
         return;
     }
 
-    let mut top = y + h - 12.0;
+    let mut top = y + h - 12.0 * font_scale.max(0.9);
     if !ch.title.is_empty() {
-        let tw = out.tw(&ch.title, 10.0);
-        chart_text(out, x + (w - tw) / 2.0, top, 10.0, &ch.title, title_fg);
-        top -= 13.0;
+        let fs = (10.0 * font_scale).clamp(7.0, 18.0);
+        let tw = out.tw(&ch.title, fs);
+        chart_text(out, x + (w - tw) / 2.0, top, fs, &ch.title, title_fg);
+        top -= fs * 1.3;
     }
     if !ch.subtitle.is_empty() {
-        let tw = out.tw(&ch.subtitle, 7.5);
-        chart_text(out, x + (w - tw) / 2.0, top, 7.5, &ch.subtitle, subtitle_fg);
-        top -= 10.5;
+        let fs = (7.5 * font_scale).clamp(6.0, 14.0);
+        let tw = out.tw(&ch.subtitle, fs);
+        chart_text(out, x + (w - tw) / 2.0, top, fs, &ch.subtitle, subtitle_fg);
+        top -= fs * 1.4;
     }
 
     let vis_series: Vec<(usize, &crate::charts::Series)> = ch

@@ -676,6 +676,11 @@ fn cellan_ext_xml(ch: &Chart) -> String {
         || !ch.style.rounded_bars
         || !ch.style.show_card_shadow
         || ch.style.transparent_bg
+        || ch.style.bg_color.is_some()
+        || ch.style.border_color.is_some()
+        || ch.style.no_border
+        || (ch.style.border_width_pt.is_finite() && ch.style.border_width_pt > 0.0)
+        || ch.style.effective_font_scale_pct() != 100
         || ch.style.switch_row_col
         || !ch.hidden_categories.is_empty()
         || !ch.series_name_mode.is_auto()
@@ -704,6 +709,24 @@ fn cellan_ext_xml(ch: &Chart) -> String {
     }
     if !ch.source_range.is_empty() {
         meta.push_str(&format!(" sourceRange=\"{}\"", esc(&ch.source_range)));
+    }
+    if let Some(bg) = ch.style.bg_color
+        && !ch.style.transparent_bg
+    {
+        meta.push_str(&format!(" bgColor=\"{}\"", hex_rgb(bg)));
+    }
+    if ch.style.no_border {
+        meta.push_str(" noBorder=\"1\"");
+    } else {
+        if let Some(bc) = ch.style.border_color {
+            meta.push_str(&format!(" borderColor=\"{}\"", hex_rgb(bc)));
+        }
+        if ch.style.border_width_pt.is_finite() && ch.style.border_width_pt > 0.0 {
+            meta.push_str(&format!(" borderW=\"{:.2}\"", ch.style.border_width_pt.clamp(0.5, 6.0)));
+        }
+    }
+    if ch.style.effective_font_scale_pct() != 100 {
+        meta.push_str(&format!(" fontScale=\"{}\"", ch.style.effective_font_scale_pct()));
     }
     if let Some(bins) = ch.analytics.hist_bins {
         meta.push_str(&format!(" histBins=\"{bins}\""));
@@ -1049,9 +1072,44 @@ fn chart_xml(ch: &Chart) -> String {
         ch.style.blank_policy.ooxml_val()
     ));
     out.push_str("</c:chart>");
+    out.push_str(&chart_space_sp_pr_xml(ch));
     out.push_str(&cellan_ext_xml(ch));
     out.push_str("</c:chartSpace>");
     out
+}
+
+/// 标准 OOXML `<c:chartSpace>/<c:spPr>`：将自定义图表区域背景填充与外框轮廓写回标准 DrawingML，
+/// 使 Excel / WPS 打开也能直接还原图表底色、无填充、边框色、无轮廓与线宽。
+fn chart_space_sp_pr_xml(ch: &Chart) -> String {
+    if !ch.style.has_custom_surface() {
+        return String::new();
+    }
+    let mut s = String::from("<c:spPr>");
+    if ch.style.transparent_bg {
+        s.push_str("<a:noFill/>");
+    } else if let Some(bg) = ch.style.bg_color {
+        s.push_str(&format!(
+            "<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>",
+            hex_rgb(bg)
+        ));
+    }
+    if ch.style.no_border {
+        s.push_str("<a:ln><a:noFill/></a:ln>");
+    } else if ch.style.border_color.is_some()
+        || (ch.style.border_width_pt.is_finite() && ch.style.border_width_pt > 0.0)
+    {
+        let w_emu = (ch.style.effective_border_width_pt() as f64 * 12700.0).round() as i64;
+        s.push_str(&format!("<a:ln w=\"{w_emu}\">"));
+        if let Some(bc) = ch.style.border_color {
+            s.push_str(&format!(
+                "<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>",
+                hex_rgb(bc)
+            ));
+        }
+        s.push_str("</a:ln>");
+    }
+    s.push_str("</c:spPr>");
+    s
 }
 
 /// 一个图表的绘图锚点片段：

@@ -839,6 +839,8 @@ pub(crate) struct ClipboardState {
     pub(crate) pic_clip_obj: Option<sheetcore::pic::Picture>,
     /// 内部形状/文本框对象剪贴板（支持跨表 Ctrl+C / Ctrl+X / Ctrl+V）
     pub(crate) tb_clip_objs: Vec<sheetcore::textbox::TextBox>,
+    /// 内部图表对象剪贴板 `(source_sheet_name, chart)`（支持跨表 Ctrl+C / Ctrl+X / Ctrl+V，堆分配避免撑大 SheetApp 栈帧）
+    pub(crate) chart_clip_obj: Option<Box<(String, sheetcore::charts::Chart)>>,
     pub(crate) eager_cut_source: Option<Box<office_clipboard::delayed::Range>>,
     pub(crate) clip_stamp: Option<String>,
     pub(crate) clip_generation: u64,
@@ -882,6 +884,7 @@ impl ClipboardState {
         self.clip_pic = None;
         self.pic_clip_obj = None;
         self.tb_clip_objs.clear();
+        self.chart_clip_obj = None;
         self.clip_stamp = None;
         self.clip_seq = None;
         self.clip_seq_pending_sync = false;
@@ -947,6 +950,8 @@ pub(crate) struct GridInteractionState {
     pub(crate) tb_align_guides: Vec<(bool, f32)>,
     /// 形状专属右键菜单锚点 `(shape_idx, screen_pos)`
     pub(crate) tb_ctx_menu: Option<(usize, Pos2)>,
+    /// 图表专属右键菜单与顶部悬浮迷你工具条会话态
+    pub(crate) chart_ctx_menu: Option<Box<crate::chart_ctx_menu::ChartCtxMenuState>>,
     /// 浮动「更改形状」选择器弹窗 `(shape_idx, screen_pos)`
     pub(crate) tb_change_picker: Option<(usize, Pos2)>,
     pub(crate) chart_drag: Option<ChartDrag>,
@@ -1007,6 +1012,7 @@ impl GridInteractionState {
         match self.canvas_focus.get() {
             CanvasFocus::Grid => {
                 self.chart_drag = None;
+                self.chart_ctx_menu = None;
                 self.pic_drag = None;
                 self.tb_drag = None;
                 self.tb_align_guides.clear();
@@ -1017,6 +1023,13 @@ impl GridInteractionState {
                 if self.chart_drag.as_ref().is_some_and(|d| d.idx != *ci) {
                     self.chart_drag = None;
                 }
+                if self
+                    .chart_ctx_menu
+                    .as_ref()
+                    .is_some_and(|m| m.chart_idx != *ci)
+                {
+                    self.chart_ctx_menu = None;
+                }
                 self.pic_drag = None;
                 self.tb_drag = None;
                 self.tb_align_guides.clear();
@@ -1025,6 +1038,7 @@ impl GridInteractionState {
             }
             CanvasFocus::Picture(pi) => {
                 self.chart_drag = None;
+                self.chart_ctx_menu = None;
                 if self.pic_drag.as_ref().is_some_and(|d| d.idx != *pi) {
                     self.pic_drag = None;
                 }
@@ -1035,6 +1049,7 @@ impl GridInteractionState {
             }
             CanvasFocus::Shape { primary, selected } => {
                 self.chart_drag = None;
+                self.chart_ctx_menu = None;
                 self.pic_drag = None;
                 if self.tb_drag.as_ref().is_some_and(|d| {
                     d.idx != *primary && !selected.contains(&d.idx) && d.idx != usize::MAX
@@ -1054,6 +1069,7 @@ impl GridInteractionState {
             }
             CanvasFocus::Objects { .. } => {
                 self.chart_drag = None;
+                self.chart_ctx_menu = None;
                 self.pic_drag = None;
                 self.tb_drag = None;
                 self.tb_align_guides.clear();

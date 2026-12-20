@@ -623,6 +623,18 @@ pub struct AnalyticsOpts {
     pub show_center_kpi: bool,
 }
 
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn is_default_font_scale_pct(v: &u16) -> bool {
+    *v == 0 || *v == 100
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ChartStyleOpts {
     pub theme: ChartThemeId,
@@ -636,6 +648,21 @@ pub struct ChartStyleOpts {
     pub plot_vis_only: bool,
     pub blank_policy: BlankPolicy,
     pub switch_row_col: bool,
+    /// 自定义图表卡片背景填充色（`None` = 跟随配色主题；`transparent_bg == true` 时优先无填充）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_color: Option<[u8; 3]>,
+    /// 自定义图表卡片外框轮廓颜色（`None` = 跟随配色主题；`no_border == true` 时优先无轮廓）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_color: Option<[u8; 3]>,
+    /// 隐藏图表卡片外框轮廓（对应 OOXML `<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>`）
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub no_border: bool,
+    /// 自定义卡片外框线宽（磅 pt；`0.0` = 跟随主题默认 1px）
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub border_width_pt: f32,
+    /// 图表整体字号缩放百分比（`0` 或 `100` = 标准 100%，有效范围 75..=150）
+    #[serde(default, skip_serializing_if = "is_default_font_scale_pct")]
+    pub font_scale_pct: u16,
 }
 
 impl Default for ChartStyleOpts {
@@ -652,7 +679,88 @@ impl Default for ChartStyleOpts {
             plot_vis_only: true,
             blank_policy: BlankPolicy::Gap,
             switch_row_col: false,
+            bg_color: None,
+            border_color: None,
+            no_border: false,
+            border_width_pt: 0.0,
+            font_scale_pct: 0,
         }
+    }
+}
+
+impl ChartStyleOpts {
+    #[inline]
+    pub fn effective_font_scale_pct(&self) -> u16 {
+        if self.font_scale_pct == 0 {
+            100
+        } else {
+            self.font_scale_pct.clamp(75, 150)
+        }
+    }
+
+    #[inline]
+    pub fn effective_font_scale(&self) -> f32 {
+        self.effective_font_scale_pct() as f32 / 100.0
+    }
+
+    #[inline]
+    pub fn effective_border_width_px(&self) -> f32 {
+        if self.no_border {
+            0.0
+        } else if !self.border_width_pt.is_finite() || self.border_width_pt <= 0.0 {
+            1.0
+        } else {
+            (self.border_width_pt * (96.0 / 72.0)).clamp(0.75, 8.0)
+        }
+    }
+
+    #[inline]
+    pub fn effective_border_width_pt(&self) -> f32 {
+        if self.no_border {
+            0.0
+        } else if !self.border_width_pt.is_finite() || self.border_width_pt <= 0.0 {
+            0.75
+        } else {
+            self.border_width_pt.clamp(0.5, 6.0)
+        }
+    }
+
+    #[inline]
+    pub fn has_custom_surface(&self) -> bool {
+        self.transparent_bg
+            || self.bg_color.is_some()
+            || self.no_border
+            || self.border_color.is_some()
+            || (self.border_width_pt.is_finite() && self.border_width_pt > 0.0)
+    }
+
+    pub fn normalized(&self) -> Self {
+        let mut out = self.clone();
+        if !out.border_width_pt.is_finite() || out.border_width_pt <= 0.0 {
+            out.border_width_pt = 0.0;
+        } else {
+            out.border_width_pt = (out.border_width_pt.clamp(0.5, 6.0) * 100.0).round() / 100.0;
+        }
+        if out.no_border {
+            out.border_color = None;
+            out.border_width_pt = 0.0;
+        }
+        if out.transparent_bg {
+            out.bg_color = None;
+        }
+        out.font_scale_pct = if out.font_scale_pct == 0 || out.font_scale_pct == 100 {
+            0
+        } else {
+            out.font_scale_pct.clamp(75, 150)
+        };
+        out
+    }
+
+    #[inline]
+    pub fn valid(&self) -> bool {
+        self.border_width_pt.is_finite()
+            && (0.0..=12.0).contains(&self.border_width_pt)
+            && (self.font_scale_pct == 0 || (50..=200).contains(&self.font_scale_pct))
     }
 }
 
@@ -1697,6 +1805,47 @@ impl Chart {
         sorted.len()
     }
 
+    /// 为缺失工作表前缀的图表引用补齐源工作表名（用于跨表复制/粘贴或移动图表时不丢数据源链接）。
+    pub fn qualify_unqualified_refs_with_sheet(&mut self, sheet_name: &str) {
+        if sheet_name.is_empty() {
+            return;
+        }
+        let quoted = format!("'{}'!", sheet_name.replace('\'', "''"));
+        let qualify = |raw: &mut String| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let (wrapped, inner) = if trimmed.starts_with('(') && trimmed.ends_with(')') && trimmed.len() >= 2 {
+                (true, &trimmed[1..trimmed.len() - 1])
+            } else {
+                (false, trimmed)
+            };
+            let mut changed = false;
+            let mut parts: Vec<String> = Vec::new();
+            for seg in inner.split(',') {
+                let s = seg.trim();
+                if s.is_empty() || s.contains('!') {
+                    parts.push(s.to_owned());
+                } else {
+                    changed = true;
+                    parts.push(format!("{quoted}{s}"));
+                }
+            }
+            if changed {
+                let joined = parts.join(",");
+                *raw = if wrapped { format!("({joined})") } else { joined };
+            }
+        };
+        qualify(&mut self.source_range);
+        for s in &mut self.series {
+            qualify(&mut s.name_ref);
+            qualify(&mut s.cat_ref);
+            qualify(&mut s.val_ref);
+            qualify(&mut s.size_ref);
+        }
+    }
+
     /// 筛选后是否仍有至少一个可见系列和可见类别（用于画布提示「已筛选隐藏全部数据」）。
     pub fn has_visible_data_after_filter(&self) -> bool {
         if !self.series.iter().any(|s| !s.hidden) {
@@ -1928,6 +2077,11 @@ impl Chart {
         self.style.plot_vis_only.hash(&mut h);
         self.style.blank_policy.hash(&mut h);
         self.style.switch_row_col.hash(&mut h);
+        self.style.bg_color.hash(&mut h);
+        self.style.border_color.hash(&mut h);
+        self.style.no_border.hash(&mut h);
+        self.style.effective_border_width_px().to_bits().hash(&mut h);
+        self.style.effective_font_scale_pct().hash(&mut h);
         hash_axis(&self.x_axis, &mut h);
         hash_axis(&self.y_axis, &mut h);
         hash_axis(&self.y2_axis, &mut h);
@@ -3225,6 +3379,65 @@ fn post_fill(ch: &mut Chart, xml: &str) {
         ch.y2_axis = y2.clone();
     }
 
+    // 3. 解析图表整体卡片 <c:chartSpace>/<c:spPr>（填充与外框轮廓，兼容 Excel/WPS 标准 OOXML）
+    if let Some(doc) = &parsed_doc {
+        let root = doc.root_element();
+        if root.tag_name().name() == "chartSpace"
+            && let Some(sp_pr) = root.children().find(|n| n.is_element() && n.tag_name().name() == "spPr")
+        {
+            for child in sp_pr.children().filter(|n| n.is_element()) {
+                match child.tag_name().name() {
+                    "noFill" => {
+                        ch.style.transparent_bg = true;
+                        ch.style.bg_color = None;
+                    }
+                    "solidFill" => {
+                        if let Some(rgb) = child
+                            .children()
+                            .find(|n| n.is_element() && n.tag_name().name() == "srgbClr")
+                            .and_then(|n| n.attribute("val"))
+                            .and_then(parse_rgb_hex)
+                        {
+                            ch.style.bg_color = Some(rgb);
+                            ch.style.transparent_bg = false;
+                        }
+                    }
+                    "ln" => {
+                        if child.children().any(|n| n.is_element() && n.tag_name().name() == "noFill") {
+                            ch.style.no_border = true;
+                            ch.style.border_color = None;
+                            ch.style.border_width_pt = 0.0;
+                        } else {
+                            if let Some(w_pt) = child
+                                .attribute("w")
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .filter(|&emu| emu > 0.0)
+                                .map(|emu| (emu / 12700.0) as f32)
+                            {
+                                ch.style.border_width_pt =
+                                    (w_pt.clamp(0.5, 6.0) * 100.0).round() / 100.0;
+                                ch.style.no_border = false;
+                            }
+                            if let Some(rgb) = child
+                                .children()
+                                .find(|n| n.is_element() && n.tag_name().name() == "solidFill")
+                                .and_then(|sf| {
+                                    sf.children()
+                                        .find(|n| n.is_element() && n.tag_name().name() == "srgbClr")
+                                })
+                                .and_then(|n| n.attribute("val"))
+                                .and_then(parse_rgb_hex)
+                            {
+                                ch.style.border_color = Some(rgb);
+                                ch.style.no_border = false;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 fn parse_cellan_ext(ch: &mut Chart, xml: &str) {
@@ -3254,6 +3467,37 @@ fn parse_cellan_ext(ch: &mut Chart, xml: &str) {
     }
     if let Some(v) = extract_attr(body, "transparentBg") {
         ch.style.transparent_bg = v == "1";
+        if ch.style.transparent_bg {
+            ch.style.bg_color = None;
+        }
+    }
+    if let Some(v) = extract_attr(body, "bgColor").and_then(|s| parse_rgb_hex(&s)) {
+        ch.style.bg_color = Some(v);
+        ch.style.transparent_bg = false;
+    }
+    if let Some(v) = extract_attr(body, "noBorder") {
+        ch.style.no_border = v == "1";
+        if ch.style.no_border {
+            ch.style.border_color = None;
+            ch.style.border_width_pt = 0.0;
+        }
+    }
+    if let Some(v) = extract_attr(body, "borderColor").and_then(|s| parse_rgb_hex(&s)) {
+        ch.style.border_color = Some(v);
+        ch.style.no_border = false;
+    }
+    if let Some(v) = extract_attr(body, "borderW")
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        ch.style.border_width_pt = (v.clamp(0.5, 6.0) * 100.0).round() / 100.0;
+        ch.style.no_border = false;
+    }
+    if let Some(v) = extract_attr(body, "fontScale")
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&v| v > 0)
+    {
+        ch.style.font_scale_pct = if v == 100 { 0 } else { v.clamp(75, 150) };
     }
     if let Some(v) = extract_attr(body, "switchRowCol") {
         ch.style.switch_row_col = v == "1";
@@ -4891,6 +5135,130 @@ mod tests {
             fit_w_after > fit_w_before,
             "CellFit chart must stretch when underlying column widens: before={fit_w_before} after={fit_w_after}"
         );
+    }
+
+    #[test]
+    fn chart_card_fill_outline_font_scale_ooxml_svg_print_and_cross_sheet_ref_roundtrip() {
+        use crate::{Cell, Value, Workbook};
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.name = "Q1'Sales Data".into();
+            for (c, h) in ["月", "营收", "利润"].iter().enumerate() {
+                sh.set(
+                    0,
+                    c as u32,
+                    Cell {
+                        value: Value::Text((*h).into()),
+                        formula: None,
+                    },
+                );
+            }
+            for (r, (m, rev, prof)) in [("1月", 120.0, 32.0), ("2月", 180.0, 48.0), ("3月", 210.0, 65.0)]
+                .iter()
+                .enumerate()
+            {
+                sh.set(r as u32 + 1, 0, Cell { value: Value::Text((*m).into()), formula: None });
+                sh.set(r as u32 + 1, 1, Cell { value: Value::Number(*rev), formula: None });
+                sh.set(r as u32 + 1, 2, Cell { value: Value::Number(*prof), formula: None });
+            }
+        }
+        let mut ch = crate::chart_engine::build_smart_chart(
+            wb.sheet(0),
+            &wb.sheet(0).name,
+            (0, 0, 3, 2),
+            "季度看板",
+            ChartKind::Column,
+            false,
+            Some(&wb.styles),
+            wb.date_system,
+        );
+        let base_hash = ch.content_hash();
+
+        // 1) 自定义深色填充 + 自定义蓝色粗轮廓 + 130% 大屏字号
+        ch.style.bg_color = Some([15, 23, 42]);
+        ch.style.border_color = Some([37, 99, 235]);
+        ch.style.border_width_pt = 2.25;
+        ch.style.font_scale_pct = 130;
+        assert_ne!(ch.content_hash(), base_hash, "custom fill/border/font_scale must change content_hash");
+
+        // 深色卡片填充须自动适配高对比度浅色文字
+        let mut th = crate::chart_engine::theme_spec(ch.style.theme);
+        assert!(!th.is_dark);
+        crate::chart_engine::apply_custom_style_to_theme(&mut th, &ch.style);
+        assert!(th.is_dark, "dark bg_color must adapt theme to light foreground ink");
+        assert_eq!(th.bg, [15, 23, 42]);
+        assert_eq!(th.border, [37, 99, 235]);
+        assert!(th.title_fg[0] > 200);
+
+        // SVG 与打印向量输出均应反映自定义底色、轮廓线宽与缩放字号
+        let svg = crate::chart_svg::render_chart_svg(&ch, 560.0, 315.0, wb.date_system);
+        assert!(svg.contains("fill=\"#0F172A\""), "SVG must render custom bg_color: {svg}");
+        assert!(svg.contains("stroke=\"#2563EB\""), "SVG must render custom border_color: {svg}");
+        assert!(svg.contains("stroke-width=\"3.00\""), "SVG must render 2.25pt (=3.00px) stroke: {svg}");
+        assert!(svg.contains("font-size=\"19.5\""), "SVG title must scale by 130% (15*1.3=19.5): {svg}");
+
+        let mut print_ops = crate::print::Out::default();
+        crate::print::draw_chart_in_bounds(&ch, (0.0, 0.0, 420.0, 236.0), false, &mut print_ops);
+        assert!(print_ops.rects.iter().any(|r| r.4 == [15, 23, 42]), "print must emit custom bg rect");
+        assert!(
+            print_ops.lines.iter().any(|l| l.5 == [37, 99, 235] && (l.4 - 2.25).abs() < 0.05),
+            "print must emit custom border stroke & width"
+        );
+
+        // 2) OOXML 标准 <c:chartSpace>/<c:spPr> 与 .xlsx 保存重开完整往返
+        let xml = crate::chart_write::chart_xml_for_test(&ch);
+        assert!(xml.contains("<c:spPr><a:solidFill><a:srgbClr val=\"0F172A\"/></a:solidFill><a:ln w=\"28575\"><a:solidFill><a:srgbClr val=\"2563EB\"/></a:solidFill></a:ln></c:spPr>"), "unexpected spPr XML: {xml}");
+
+        let dir = std::env::temp_dir().join(format!(
+            "cellan_chart_surface_rt_{}_{}",
+            std::process::id(),
+            ChartUid::next().raw()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("surface_roundtrip.xlsx");
+        wb.sheet_mut(0).charts.push(ch);
+        wb.sheet_mut(0).charts_dirty = true;
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        crate::xlsx::verify_saved_package(&path).unwrap();
+
+        let reopened = crate::xlsx::load(&path).unwrap();
+        let rc = &reopened.sheet(0).charts[0];
+        assert_eq!(rc.style.bg_color, Some([15, 23, 42]));
+        assert_eq!(rc.style.border_color, Some([37, 99, 235]));
+        assert!((rc.style.border_width_pt - 2.25).abs() < 0.02);
+        assert_eq!(rc.style.effective_font_scale_pct(), 130);
+        assert!(!rc.style.transparent_bg && !rc.style.no_border);
+
+        // 3) 兼容解析外部 Excel/WPS 生成的纯标准 <c:chartSpace><c:spPr>（无 <cellan:meta>）
+        let ext_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:val><c:numLit><c:pt idx="0"><c:v>10</c:v></c:pt></c:numLit></c:val></c:ser></c:barChart></c:plotArea></c:chart>
+              <c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr>
+            </c:chartSpace>"#;
+        let parsed_ext = parse_chart(ext_xml).expect("parse external spPr chart");
+        assert!(parsed_ext.style.transparent_bg, "external <a:noFill/> must set transparent_bg");
+        assert!(parsed_ext.style.no_border, "external <a:ln><a:noFill/></a:ln> must set no_border");
+
+        // 4) 跨表引用补齐（含单引号转义与逗号多区引用，已有表名前缀保持不动）
+        let mut ref_ch = Chart::default();
+        ref_ch.source_range = "$A$1:$C$4".into();
+        ref_ch.series.push(Series {
+            name_ref: "$B$1".into(),
+            cat_ref: "($A$2:$A$3,$A$4:$A$4)".into(),
+            val_ref: "OtherSheet!$B$2:$B$4".into(),
+            ..Series::default()
+        });
+        ref_ch.qualify_unqualified_refs_with_sheet("Q1'Sales Data");
+        assert_eq!(ref_ch.source_range, "'Q1''Sales Data'!$A$1:$C$4");
+        assert_eq!(ref_ch.series[0].name_ref, "'Q1''Sales Data'!$B$1");
+        assert_eq!(
+            ref_ch.series[0].cat_ref,
+            "('Q1''Sales Data'!$A$2:$A$3,'Q1''Sales Data'!$A$4:$A$4)"
+        );
+        assert_eq!(ref_ch.series[0].val_ref, "OtherSheet!$B$2:$B$4");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

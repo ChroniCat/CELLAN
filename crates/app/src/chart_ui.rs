@@ -318,6 +318,10 @@ pub(crate) struct ChartStudioState {
     pub last_side_bar_rect: Option<Rect>,
     /// 最近一帧画布渲染的 egui pass 编号（防同帧点击立即误关浮窗）
     pub last_ui_pass: u64,
+    /// 「另存为图表样式模板」弹窗状态
+    pub template_save_modal: Option<Box<crate::chart_ctx_menu::ChartTemplateSaveModal>>,
+    /// 本机图表样式模板懒加载缓存（首次右键或保存/删除时同步）
+    pub templates_cache: Option<Vec<crate::chart_ctx_menu::ChartTemplate>>,
 }
 
 impl ChartStudioState {
@@ -362,11 +366,13 @@ impl Default for ChartStudioState {
             last_selected_chart_rect: None,
             last_side_bar_rect: None,
             last_ui_pass: 0,
+            template_save_modal: None,
+            templates_cache: None,
         }
     }
 }
 
-const CHART_CATEGORIES: &[(&str, &[ChartKind])] = &[
+pub(crate) const CHART_CATEGORIES: &[(&str, &[ChartKind])] = &[
     (
         "柱形/条形",
         &[
@@ -466,7 +472,7 @@ pub(crate) fn chart_kind_label(kind: ChartKind) -> &'static str {
     }
 }
 
-fn chart_theme_label(tid: ChartThemeId) -> &'static str {
+pub(crate) fn chart_theme_label(tid: ChartThemeId) -> &'static str {
     if !is_en() {
         return tid.label();
     }
@@ -512,7 +518,7 @@ fn ref_line_mode_label(mode: &RefLineMode) -> &'static str {
     }
 }
 
-fn chart_category_label(zh: &'static str) -> &'static str {
+pub(crate) fn chart_category_label(zh: &'static str) -> &'static str {
     if !is_en() {
         return zh;
     }
@@ -1559,7 +1565,7 @@ impl SheetApp {
         Some(new_idx)
     }
 
-    fn chart_content_readonly_reason(&self, idx: usize) -> Option<&'static str> {
+    pub(crate) fn chart_content_readonly_reason(&self, idx: usize) -> Option<&'static str> {
         let ch = self.wb.sheets.get(self.sheet_idx)?.charts.get(idx)?;
         if ch.is_chartex {
             Some(pick(
@@ -2087,6 +2093,736 @@ impl SheetApp {
         }
         if self.insert_chart_in_memory(copy).is_some() {
             self.status = pick("已复制图表副本", "Chart duplicated").into();
+        }
+    }
+
+    /// 懒加载并缓存本机图表样式模板列表（`TestEnv` 中隔离到临时 `LOCALAPPDATA`）。
+    pub(crate) fn chart_templates(&mut self) -> &[crate::chart_ctx_menu::ChartTemplate] {
+        if self.chart_studio.templates_cache.is_none() {
+            self.chart_studio.templates_cache =
+                Some(crate::chart_ctx_menu::load_chart_templates());
+        }
+        self.chart_studio.templates_cache.as_deref().unwrap_or(&[])
+    }
+
+    /// 复制或剪切指定图表到内部图表剪贴板（自动补齐跨表引用前缀，支持跨工作表 `Ctrl+V` 粘贴）。
+    pub(crate) fn copy_chart_at(&mut self, ci: usize, cut: bool) -> bool {
+        if cut && !self.chart_edit_allowed(ci, "剪切图表") {
+            return true;
+        }
+        let sh = self.wb.sheet(self.sheet_idx);
+        let Some(mut ch) = sh.charts.get(ci).cloned() else {
+            return false;
+        };
+        let src_sheet_name = sh.name.clone();
+        ch.qualify_unqualified_refs_with_sheet(&src_sheet_name);
+        self.clipboard.chart_clip_obj = Some(Box::new((src_sheet_name, ch)));
+        self.clipboard.pic_clip_obj = None;
+        self.clipboard.tb_clip_objs.clear();
+        self.clear_internal_clip();
+        if cut {
+            self.delete_chart_at(ci);
+            self.status = pick(
+                "已剪切图表（Ctrl+V 可粘贴到任意工作表）",
+                "Chart cut (Ctrl+V to paste on any worksheet)",
+            )
+            .into();
+        } else {
+            self.status = pick(
+                "已复制图表（Ctrl+V 可粘贴到任意工作表）",
+                "Chart copied (Ctrl+V to paste on any worksheet)",
+            )
+            .into();
+        }
+        true
+    }
+
+    /// 粘贴内部图表剪贴板到当前工作表（跨表粘贴自动落于当前选区并保留自由尺寸与数据源链接）。
+    pub(crate) fn paste_chart_clipboard(&mut self) -> bool {
+        let Some((src_sheet_name, mut copy)) = self.clipboard.chart_clip_obj.as_deref().cloned() else {
+            return false;
+        };
+        if !self.object_edit_allowed("粘贴图表") {
+            return true;
+        }
+        let same_sheet = self
+            .wb
+            .sheet(self.sheet_idx)
+            .name
+            .eq_ignore_ascii_case(&src_sheet_name);
+        copy.uid = sheetcore::charts::ChartUid::next();
+        copy.part.clear();
+        copy.drawing.clear();
+        copy.is_chartex = false;
+        copy.content_dirty = true;
+        if same_sheet {
+            copy.anchor = (
+                copy.anchor.0.saturating_add(2),
+                copy.anchor.1.saturating_add(1),
+                copy.anchor.2.saturating_add(2),
+                copy.anchor.3.saturating_add(1),
+            );
+        } else {
+            let (sr, sc) = self.sel;
+            let dr = copy.anchor.2.saturating_sub(copy.anchor.0).max(1);
+            let dc = copy.anchor.3.saturating_sub(copy.anchor.1).max(1);
+            copy.anchor = (sr, sc, sr.saturating_add(dr), sc.saturating_add(dc));
+            if let ChartPlacement::FreeSize {
+                width_emu,
+                height_emu,
+                ..
+            } = copy.placement
+            {
+                copy.placement = ChartPlacement::FreeSize {
+                    col_off: 0,
+                    row_off: 0,
+                    width_emu,
+                    height_emu,
+                }
+                .normalized();
+            }
+        }
+        if copy.placement.is_free() {
+            copy.sync_free_anchor_span_on_sheet(self.wb.sheet(self.sheet_idx));
+        }
+        if self.insert_chart_in_memory(copy).is_some() {
+            self.status = pick("已粘贴图表（可撤销）", "Chart pasted (Ctrl+Z to undo)").into();
+        }
+        true
+    }
+
+    /// 纯内存渲染图表为指定 DPI 的 PNG 字节流（遵循当前自由尺寸 / 贴合单元格精确比例）。
+    pub(crate) fn render_chart_png_bytes(
+        sh: &sheetcore::Sheet,
+        ch: &Chart,
+        dpi: u32,
+    ) -> Result<Vec<u8>, String> {
+        let (w_px, h_px) = ch.size_px_on_sheet(sh);
+        let w = (w_px as f32 * 0.75).clamp(72.0, 1600.0);
+        let h = (h_px as f32 * 0.75).clamp(54.0, 1200.0);
+        let mut ops = sheetcore::print::Out::default();
+        sheetcore::print::draw_chart_in_bounds(ch, (0.0, 0.0, w, h), false, &mut ops);
+        crate::native_print::render_out_to_png_bytes(w, h, dpi.clamp(72, 360), &ops)
+            .map_err(|e| format!("{e}"))
+    }
+
+    /// 导出高清 PNG 图片文件（2× = 192 DPI / 3× = 288 DPI），原子落盘且不覆盖活动工作簿。
+    pub(crate) fn export_chart_png_dialog(&mut self, idx: usize, dpi: u32) {
+        let (title, png_res) = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let Some(ch) = sh.charts.get(idx) else {
+                return;
+            };
+            (ch.title.clone(), Self::render_chart_png_bytes(sh, ch, dpi))
+        };
+        let png = match png_res {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.set_status_warn(if is_en() {
+                    format!("Failed to render chart PNG: {err}")
+                } else {
+                    format!("渲染图表图片失败：{err}")
+                });
+                return;
+            }
+        };
+        let default_name = if title.trim().is_empty() {
+            format!("chart_{}.png", idx + 1)
+        } else {
+            let clean: String = title
+                .chars()
+                .map(|c| match c {
+                    '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                    _ => c,
+                })
+                .collect();
+            format!("{clean}.png")
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(pick("PNG 高清图片", "PNG Image"), &["png"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let Some(target) = self.selected_export_target(&path) else {
+            return;
+        };
+        match target.write_export(|stage| Ok(std::fs::write(stage, &png)?)) {
+            Ok(()) => {
+                self.status = if is_en() {
+                    format!("Saved chart PNG ({dpi} DPI): {}", path.display())
+                } else {
+                    format!("已另存为高清图表图片（{dpi} DPI）：{}", path.display())
+                };
+            }
+            Err(e) => {
+                self.set_status_warn(if is_en() {
+                    format!("Failed to save chart PNG: {e}")
+                } else {
+                    format!("保存图表图片失败：{e}")
+                });
+            }
+        }
+    }
+
+    /// 跨工作表原子移动图表（自动补齐源工作表引用，支持本地单步撤销与局域网原子房间事务）。
+    pub(crate) fn move_chart_to_sheet(&mut self, ci: usize, target_sheet: usize) -> bool {
+        if !self.chart_edit_allowed(ci, "移动图表") {
+            return false;
+        }
+        self.flush_chart_pending_undo();
+        let src_sheet = self.sheet_idx;
+        let patch = match sheetcore::canvas_sync::CanvasObjectsPatch::prepare_move_chart(
+            &self.wb,
+            src_sheet,
+            ci,
+            target_sheet,
+            "移动图表",
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                self.set_status_warn(err.message());
+                return false;
+            }
+        };
+        if self.net.is_some() && !self.doc.collab.room_lost {
+            match self.submit_canvas_objects_in_room(patch) {
+                Ok(tx_id) => {
+                    self.ai.pending_canvas_room_tx = Some(tx_id);
+                    return true;
+                }
+                Err(err) => {
+                    self.set_status_warn(err);
+                    return false;
+                }
+            }
+        }
+        let target_name = self
+            .wb
+            .sheets
+            .get(target_sheet)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let focus = (src_sheet, self.sel.0, self.sel.1);
+        match self.execute_local_tx(
+            sheetcore::tx::TxIntent::from_canvas_objects(std::sync::Arc::new(patch), true),
+            Some("移动图表".into()),
+            focus,
+        ) {
+            Ok(_) => {
+                self.switch_sheet_view(target_sheet);
+                let new_idx = self
+                    .wb
+                    .sheet(target_sheet)
+                    .charts
+                    .len()
+                    .saturating_sub(1);
+                self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(new_idx));
+                self.set_status_info(if is_en() {
+                    format!("Moved chart to \"{target_name}\" (Ctrl+Z to undo)")
+                } else {
+                    format!("已将图表移动到「{target_name}」（Ctrl+Z 可撤销）")
+                });
+                true
+            }
+            Err(_) => {
+                self.set_status_warn(pick("移动图表失败", "Failed to move chart"));
+                false
+            }
+        }
+    }
+
+    /// 新建工作表并将指定图表移入（本地离线模式可用）。
+    pub(crate) fn move_chart_to_new_sheet(&mut self, ci: usize) -> bool {
+        if self.net.is_some() && !self.doc.collab.room_lost {
+            self.set_status_warn(pick(
+                "协作房间请先新建工作表，再从「移动到工作表」选择目标表",
+                "Create the sheet first in a shared session, then move the chart to it",
+            ));
+            return false;
+        }
+        if !self.chart_edit_allowed(ci, "移动图表") {
+            return false;
+        }
+        if let Some(reason) = self.chart_content_readonly_reason(ci) {
+            self.set_status_warn(reason);
+            return false;
+        }
+        if self
+            .wb
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.lock_structure)
+        {
+            self.set_status_warn(pick(
+                "工作簿结构受保护，无法新建工作表",
+                "Workbook structure is protected; cannot add a worksheet",
+            ));
+            return false;
+        }
+        let base = pick("图表", "Chart");
+        let mut n = 1usize;
+        let name = loop {
+            let cand = format!("{base} {n}");
+            if !self
+                .wb
+                .sheets
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&cand))
+            {
+                break cand;
+            }
+            n += 1;
+        };
+        let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
+            sheetcore::tx::SheetTabIntent::Append {
+                sheet: sheetcore::model::Sheet::new(&name),
+            },
+        );
+        if self
+            .execute_local_tx(intent, Some(format!("新建工作表「{name}」")), prev_focus)
+            .is_err()
+        {
+            self.set_status_warn(pick("无法新建图表工作表", "Failed to create chart worksheet"));
+            return false;
+        }
+        let target_sheet = self.wb.sheets.len().saturating_sub(1);
+        self.move_chart_to_sheet(ci, target_sheet)
+    }
+
+    /// 立即从源工作表引用刷新指定图表的系列缓存。
+    pub(crate) fn refresh_chart_data_at(&mut self, ci: usize) -> bool {
+        if let Some(reason) = self.chart_content_readonly_reason(ci) {
+            self.set_status_warn(reason);
+            return false;
+        }
+        let Some(orig) = self.wb.sheet(self.sheet_idx).charts.get(ci).cloned() else {
+            return false;
+        };
+        let sys = self.wb.date_system;
+        let styles = self.wb.styles.clone();
+        let mut ch_copy = orig.clone();
+        sheetcore::charts::refresh_chart_from_sheets(
+            &mut ch_copy,
+            &self.wb.sheets,
+            self.sheet_idx,
+            Some(&styles),
+            sys,
+        );
+        if ch_copy != orig {
+            let ok = self.mutate_chart_at(ci, "刷新图表系列引用", |ch| {
+                *ch = ch_copy;
+                true
+            });
+            if ok {
+                self.status = pick(
+                    "已按引用刷新所有系列数据",
+                    "Refreshed all series from cell references",
+                )
+                .into();
+            }
+            ok
+        } else {
+            self.status = pick("系列数据已是最新", "Series data is already up to date").into();
+            false
+        }
+    }
+
+    /// 套用指定名称的本机图表样式模板到当前图表（可单步撤销，协作同步）。
+    pub(crate) fn apply_chart_template_by_name(&mut self, ci: usize, name: &str) -> bool {
+        let Some(tpl) = self
+            .chart_templates()
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            self.set_status_warn(pick("找不到该图表模板", "Chart template not found"));
+            return false;
+        };
+        let sheet_snap = self.wb.sheet(self.sheet_idx).clone();
+        let ok = self.mutate_chart_at(ci, "套用图表模板", |ch| {
+            let before_style = ch.style.clone();
+            let before_legend = (ch.legend, ch.legend_pos.clone());
+            let before_labels = (ch.show_labels, ch.label_opts.clone());
+            let before_analytics = ch.analytics.clone();
+            let before_layout = (ch.anchor, ch.placement, ch.lock_aspect);
+            tpl.apply_to_chart(ch, &sheet_snap);
+            ch.style != before_style
+                || (ch.legend, ch.legend_pos.clone()) != before_legend
+                || (ch.show_labels, ch.label_opts.clone()) != before_labels
+                || ch.analytics != before_analytics
+                || (ch.anchor, ch.placement, ch.lock_aspect) != before_layout
+        });
+        if ok {
+            self.status = if is_en() {
+                format!("Applied chart template \"{}\"", tpl.name)
+            } else {
+                format!("已套用图表模板「{}」", tpl.name)
+            };
+        }
+        ok
+    }
+
+    /// 分发图表右键菜单与顶部迷你工具条的所有动作。
+    pub(crate) fn apply_chart_ctx_action(
+        &mut self,
+        ci: usize,
+        act: crate::chart_ctx_menu::ChartCtxAction,
+    ) {
+        use crate::chart_ctx_menu::ChartCtxAction as A;
+        if ci >= self.wb.sheet(self.sheet_idx).charts.len() {
+            return;
+        }
+        self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+        match act {
+            A::CopyChart => {
+                self.copy_chart_at(ci, false);
+            }
+            A::CutChart => {
+                self.copy_chart_at(ci, true);
+            }
+            A::PasteChart => {
+                self.paste_chart_clipboard();
+            }
+            A::DuplicateChart => self.duplicate_chart_at(ci),
+            A::DeleteChart => self.delete_chart_at(ci),
+            A::SetTheme(tid) => {
+                self.mutate_chart_at(ci, "切换图表主题", |ch| {
+                    if ch.style.theme == tid {
+                        return false;
+                    }
+                    ch.style.theme = tid;
+                    true
+                });
+            }
+            A::ToggleCardShadow => {
+                self.mutate_chart_at(ci, "切换卡片投影", |ch| {
+                    ch.style.show_card_shadow = !ch.style.show_card_shadow;
+                    true
+                });
+            }
+            A::ToggleRoundedBars => {
+                self.mutate_chart_at(ci, "切换柱体圆角", |ch| {
+                    ch.style.rounded_bars = !ch.style.rounded_bars;
+                    true
+                });
+            }
+            A::SetBgThemeDefault => {
+                self.mutate_chart_at(ci, "重置图表背景填充", |ch| {
+                    if !ch.style.transparent_bg && ch.style.bg_color.is_none() {
+                        return false;
+                    }
+                    ch.style.transparent_bg = false;
+                    ch.style.bg_color = None;
+                    true
+                });
+            }
+            A::SetBgTransparent => {
+                self.mutate_chart_at(ci, "设为无填充透明背景", |ch| {
+                    if ch.style.transparent_bg && ch.style.bg_color.is_none() {
+                        return false;
+                    }
+                    ch.style.transparent_bg = true;
+                    ch.style.bg_color = None;
+                    true
+                });
+            }
+            A::SetBgColor(c) => {
+                self.mutate_chart_at(ci, "设置图表背景填充色", |ch| {
+                    if !ch.style.transparent_bg && ch.style.bg_color == Some(c) {
+                        return false;
+                    }
+                    ch.style.transparent_bg = false;
+                    ch.style.bg_color = Some(c);
+                    true
+                });
+            }
+            A::SetBorderThemeDefault => {
+                self.mutate_chart_at(ci, "重置图表外框轮廓", |ch| {
+                    if !ch.style.no_border
+                        && ch.style.border_color.is_none()
+                        && ch.style.border_width_pt == 0.0
+                    {
+                        return false;
+                    }
+                    ch.style.no_border = false;
+                    ch.style.border_color = None;
+                    ch.style.border_width_pt = 0.0;
+                    true
+                });
+            }
+            A::SetNoBorder => {
+                self.mutate_chart_at(ci, "隐藏图表外框轮廓", |ch| {
+                    if ch.style.no_border {
+                        return false;
+                    }
+                    ch.style.no_border = true;
+                    ch.style.border_color = None;
+                    ch.style.border_width_pt = 0.0;
+                    true
+                });
+            }
+            A::SetBorderColor(c) => {
+                self.mutate_chart_at(ci, "设置图表外框颜色", |ch| {
+                    if !ch.style.no_border && ch.style.border_color == Some(c) {
+                        return false;
+                    }
+                    ch.style.no_border = false;
+                    ch.style.border_color = Some(c);
+                    true
+                });
+            }
+            A::SetBorderWidthPt(pt) => {
+                let norm = (pt.clamp(0.5, 6.0) * 100.0).round() / 100.0;
+                self.mutate_chart_at(ci, "设置图表外框线宽", |ch| {
+                    if !ch.style.no_border && (ch.style.border_width_pt - norm).abs() < 0.005 {
+                        return false;
+                    }
+                    ch.style.no_border = false;
+                    ch.style.border_width_pt = norm;
+                    true
+                });
+            }
+            A::SetSizeUnit(u) => {
+                self.chart_studio.size_unit = u;
+            }
+            A::SetPlacementFree(free) => {
+                self.set_chart_placement_mode(ci, free);
+            }
+            A::ApplyAspectRatio(num, den) => {
+                self.apply_chart_aspect_ratio(ci, num, den);
+            }
+            A::SetLockAspect(lock) => {
+                self.set_chart_lock_aspect(ci, lock);
+            }
+            A::SnapToGrid => {
+                self.snap_chart_to_grid(ci);
+            }
+            A::ChangeKind(k) => {
+                self.mutate_chart_at(ci, "更改图表类型", |ch| {
+                    if ch.kind == k {
+                        return false;
+                    }
+                    ch.kind = k;
+                    if k == ChartKind::Doughnut {
+                        ch.analytics.show_center_kpi = true;
+                    }
+                    if matches!(
+                        k,
+                        ChartKind::Waterfall
+                            | ChartKind::Funnel
+                            | ChartKind::Treemap
+                            | ChartKind::Pie
+                            | ChartKind::Doughnut
+                    ) && !chart_has_visible_data_labels(ch)
+                    {
+                        enable_default_data_labels(ch);
+                    }
+                    true
+                });
+            }
+            A::ToggleTitle => {
+                let default_title = pick("图表标题", "Chart Title").to_owned();
+                self.mutate_chart_at(ci, "切换图表标题", |ch| {
+                    if ch.title.is_empty() {
+                        ch.title = default_title;
+                    } else {
+                        ch.title.clear();
+                    }
+                    true
+                });
+            }
+            A::EditTitleModal => {
+                if let Some(reason) = self.chart_content_readonly_reason(ci) {
+                    self.set_status_warn(reason);
+                    return;
+                }
+                if let Some((title, subtitle)) = self
+                    .wb
+                    .sheet(self.sheet_idx)
+                    .charts
+                    .get(ci)
+                    .map(|ch| (ch.title.clone(), ch.subtitle.clone()))
+                {
+                    self.chart_studio.inline_title_modal = Some((ci, title, subtitle));
+                }
+            }
+            A::ToggleLabels => self.toggle_selected_chart_labels(),
+            A::ToggleLegend => {
+                self.mutate_chart_at(ci, "切换图表图例", |ch| {
+                    ch.legend = !ch.legend;
+                    if ch.legend && ch.legend_pos.is_empty() {
+                        ch.legend_pos = "r".into();
+                    }
+                    true
+                });
+            }
+            A::SetLegendPos(code) => {
+                self.mutate_chart_at(ci, "调整图例位置", |ch| {
+                    if ch.legend && ch.legend_pos == code {
+                        return false;
+                    }
+                    ch.legend = true;
+                    ch.legend_pos = code.to_owned();
+                    true
+                });
+            }
+            A::ToggleMajorGrid => {
+                self.mutate_chart_at(ci, "切换主要网格线", |ch| {
+                    ch.y_axis.show_major_grid = !ch.y_axis.show_major_grid;
+                    true
+                });
+            }
+            A::ToggleTrendline => self.toggle_selected_chart_trendline(),
+            A::ToggleExtrema => {
+                self.mutate_chart_at(ci, "切换高低极值标注", |ch| {
+                    ch.analytics.highlight_extrema = !ch.analytics.highlight_extrema;
+                    true
+                });
+            }
+            A::ToggleGrowthBadge => {
+                self.mutate_chart_at(ci, "切换增长率徽章", |ch| {
+                    ch.analytics.show_growth_badge = !ch.analytics.show_growth_badge;
+                    true
+                });
+            }
+            A::SetFontScalePct(pct) => {
+                let norm = if pct == 100 { 0 } else { pct.clamp(75, 150) };
+                self.mutate_chart_at(ci, "调整图表字号", |ch| {
+                    if ch.style.font_scale_pct == norm {
+                        return false;
+                    }
+                    ch.style.font_scale_pct = norm;
+                    true
+                });
+            }
+            A::SelectData => {
+                self.chart_studio.active_tab = ChartStudioTab::Data;
+                self.open_chart_studio_for_selected();
+            }
+            A::SwitchRowCol => self.switch_selected_chart_row_col(),
+            A::OpenFilterPopover => {
+                let anchor = self
+                    .chart_studio
+                    .last_side_bar_rect
+                    .or(self.chart_studio.last_selected_chart_rect)
+                    .unwrap_or_else(|| Rect::from_min_size(Pos2::new(260.0, 180.0), Vec2::splat(28.0)));
+                self.open_or_toggle_chart_popover(
+                    ci,
+                    chart_view::ChartSidePopoverKind::Filter,
+                    Some(anchor),
+                );
+            }
+            A::RefreshData => {
+                self.refresh_chart_data_at(ci);
+            }
+            A::CopyAsPicture => self.copy_chart_as_picture(ci),
+            A::ExportPng(dpi) => self.export_chart_png_dialog(ci, dpi),
+            A::ExportSvg => self.export_chart_svg_dialog(ci),
+            A::OpenSaveTemplateModal => {
+                if let Some(ch) = self.wb.sheet(self.sheet_idx).charts.get(ci) {
+                    let default_name = if !ch.title.trim().is_empty() {
+                        ch.title.trim().chars().take(24).collect()
+                    } else {
+                        format!("{} 模板", chart_theme_label(ch.style.theme))
+                    };
+                    self.chart_studio.template_save_modal = Some(Box::new(
+                        crate::chart_ctx_menu::ChartTemplateSaveModal {
+                            chart_idx: ci,
+                            chart_uid: ch.uid.raw(),
+                            name: default_name,
+                            include_size: ch.placement.is_free(),
+                            error: None,
+                        },
+                    ));
+                }
+            }
+            A::ApplyTemplate(name) => {
+                self.apply_chart_template_by_name(ci, &name);
+            }
+            A::DeleteTemplate(name) => match crate::chart_ctx_menu::delete_chart_template(&name) {
+                Ok(list) => {
+                    self.chart_studio.templates_cache = Some(list);
+                    self.status = if is_en() {
+                        format!("Deleted chart template \"{name}\"")
+                    } else {
+                        format!("已删除图表模板「{name}」")
+                    };
+                }
+                Err(err) => self.set_status_warn(err),
+            },
+            A::MoveToSheet(target_sheet) => {
+                self.move_chart_to_sheet(ci, target_sheet);
+            }
+            A::MoveToNewSheet => {
+                self.move_chart_to_new_sheet(ci);
+            }
+            A::BringToFront => self.reorder_chart(ci, true),
+            A::SendToBack => self.reorder_chart(ci, false),
+            A::Rotate90Cw => {
+                self.mutate_chart_layout_at(ci, "旋转图表", |ch| {
+                    ch.rotation =
+                        (ch.rotation.rem_euclid(360 * 60_000) + 90 * 60_000) % (360 * 60_000);
+                    true
+                });
+            }
+            A::ResetRotation => {
+                self.mutate_chart_layout_at(ci, "复位图表旋转", |ch| {
+                    if ch.rotation.rem_euclid(360 * 60_000) == 0 {
+                        return false;
+                    }
+                    ch.rotation = 0;
+                    true
+                });
+            }
+            A::OpenFormatStudio => {
+                self.chart_studio.active_tab = ChartStudioTab::Style;
+                self.open_chart_studio_for_selected();
+            }
+        }
+    }
+
+    /// 渲染「另存为图表模板」弹窗。
+    pub(crate) fn draw_chart_template_save_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.chart_studio.template_save_modal.take() else {
+            return;
+        };
+        let valid_chart = self
+            .wb
+            .sheet(self.sheet_idx)
+            .charts
+            .get(modal.chart_idx)
+            .is_some_and(|ch| ch.uid.raw() == modal.chart_uid);
+        if !valid_chart {
+            return;
+        }
+        match crate::chart_ctx_menu::draw_save_template_modal(ctx, &mut modal) {
+            crate::chart_ctx_menu::SaveTemplateModalOutcome::KeepOpen => {
+                self.chart_studio.template_save_modal = Some(modal);
+            }
+            crate::chart_ctx_menu::SaveTemplateModalOutcome::Cancel => {}
+            crate::chart_ctx_menu::SaveTemplateModalOutcome::Confirm { name, include_size } => {
+                let tpl = {
+                    let ch = &self.wb.sheet(self.sheet_idx).charts[modal.chart_idx];
+                    crate::chart_ctx_menu::ChartTemplate::from_chart(name.clone(), ch, include_size)
+                };
+                match crate::chart_ctx_menu::save_chart_template(tpl) {
+                    Ok(list) => {
+                        self.chart_studio.templates_cache = Some(list);
+                        self.set_status_info(if is_en() {
+                            format!("Saved chart template \"{name}\"")
+                        } else {
+                            format!("已保存图表样式模板「{name}」")
+                        });
+                    }
+                    Err(err) => {
+                        modal.error = Some(err);
+                        self.chart_studio.template_save_modal = Some(modal);
+                    }
+                }
+            }
         }
     }
 
@@ -3992,6 +4728,112 @@ impl SheetApp {
         ui.separator();
         ui.add_space(6.0);
         self.draw_chart_size_position_section(ui, ci, snap);
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui_kit::dialog_section_title(ui, pick("卡片填充与外框轮廓", "Card Fill & Outline"));
+        ui.add_space(4.0);
+        let fill_is_auto = !snap.style.transparent_bg && snap.style.bg_color.is_none();
+        ui.horizontal_wrapped(|ui| {
+            if ui_kit::dialog_chip(ui, fill_is_auto, pick("填充跟随主题", "Auto Fill"), false, 21.0, "")
+                .clicked()
+                && !fill_is_auto
+            {
+                self.apply_chart_ctx_action(ci, crate::chart_ctx_menu::ChartCtxAction::SetBgThemeDefault);
+            }
+            if ui_kit::dialog_chip(
+                ui,
+                snap.style.transparent_bg,
+                pick("无填充（透明）", "No Fill"),
+                false,
+                21.0,
+                "",
+            )
+            .clicked()
+                && !snap.style.transparent_bg
+            {
+                self.apply_chart_ctx_action(ci, crate::chart_ctx_menu::ChartCtxAction::SetBgTransparent);
+            }
+        });
+        ui.add_space(4.0);
+        crate::chart_ctx_menu::draw_color_swatch_grid(
+            ui,
+            pal,
+            crate::chart_ctx_menu::CHART_FILL_SWATCHES,
+            if snap.style.transparent_bg { None } else { snap.style.bg_color },
+            |c| {
+                self.apply_chart_ctx_action(ci, crate::chart_ctx_menu::ChartCtxAction::SetBgColor(c));
+            },
+        );
+        ui.add_space(4.0);
+        let border_is_auto =
+            !snap.style.no_border && snap.style.border_color.is_none() && snap.style.border_width_pt <= 0.0;
+        ui.horizontal_wrapped(|ui| {
+            if ui_kit::dialog_chip(
+                ui,
+                border_is_auto,
+                pick("轮廓跟随主题", "Auto Outline"),
+                false,
+                21.0,
+                "",
+            )
+            .clicked()
+                && !border_is_auto
+            {
+                self.apply_chart_ctx_action(ci, crate::chart_ctx_menu::ChartCtxAction::SetBorderThemeDefault);
+            }
+            if ui_kit::dialog_chip(
+                ui,
+                snap.style.no_border,
+                pick("无轮廓", "No Outline"),
+                false,
+                21.0,
+                "",
+            )
+            .clicked()
+                && !snap.style.no_border
+            {
+                self.apply_chart_ctx_action(ci, crate::chart_ctx_menu::ChartCtxAction::SetNoBorder);
+            }
+        });
+        ui.add_space(4.0);
+        crate::chart_ctx_menu::draw_color_swatch_grid(
+            ui,
+            pal,
+            crate::chart_ctx_menu::CHART_BORDER_SWATCHES,
+            if snap.style.no_border { None } else { snap.style.border_color },
+            |c| {
+                self.apply_chart_ctx_action(ci, crate::chart_ctx_menu::ChartCtxAction::SetBorderColor(c));
+            },
+        );
+        let cur_bw_pt = if snap.style.no_border {
+            0.0
+        } else {
+            snap.style.effective_border_width_pt()
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(pick("线宽", "Weight")).size(11.0).color(pal.text_weak));
+            for &(pt, zh, en_lbl) in crate::chart_ctx_menu::CHART_BORDER_WIDTHS_PT {
+                let sel = !snap.style.no_border && (cur_bw_pt - pt).abs() <= 0.05;
+                if ui_kit::dialog_chip(ui, sel, pick(zh, en_lbl), false, 20.0, "").clicked() {
+                    self.apply_chart_ctx_action(ci, crate::chart_ctx_menu::ChartCtxAction::SetBorderWidthPt(pt));
+                }
+            }
+        });
+        ui.add_space(4.0);
+        let cur_fs = snap.style.effective_font_scale_pct();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(pick("字号", "Font")).size(11.0).color(pal.text_weak));
+            for &(pct, _, _) in crate::chart_ctx_menu::CHART_FONT_SCALE_PRESETS {
+                let lbl = format!("{pct}%");
+                if ui_kit::dialog_chip(ui, cur_fs == pct, &lbl, false, 20.0, "").clicked()
+                    && cur_fs != pct
+                {
+                    self.apply_chart_ctx_action(ci, crate::chart_ctx_menu::ChartCtxAction::SetFontScalePct(pct));
+                }
+            }
+        });
 
         ui.add_space(8.0);
         ui.separator();
@@ -8964,5 +9806,230 @@ mod tests {
             }
             other => panic!("expected FreeSize after Alt snap drag, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn chart_context_menu_right_click_mini_toolbar_submenus_templates_png_and_move() {
+        let _env = TestEnv::new("chart_ctx_menu_e2e");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        seed_sales_sheet(&mut app);
+        app.wb.sheets.push(sheetcore::Sheet::new("汇总看板"));
+
+        let ch = build_smart_chart(
+            app.wb.sheet(0),
+            &app.wb.sheet(0).name,
+            (0, 0, 4, 2),
+            "季度营收",
+            ChartKind::Column,
+            false,
+            Some(&app.wb.styles),
+            app.wb.date_system,
+        );
+        let ci = app.insert_chart_in_memory(ch).expect("insert chart");
+        app.clear_canvas_focus();
+
+        let run_frame = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            let mut frame = eframe::Frame::_new_kittest();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                eframe::App::update(app, ctx, &mut frame);
+            })
+        };
+
+        // 1) 首帧渲染并获取图表屏幕位置，直接在图表本体右键 → 打开图表专属菜单（绝不弹单元格右键菜单）
+        let _ = run_frame(&mut app, vec![]);
+        app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+        let _ = run_frame(&mut app, vec![]);
+        let chart_rect = app
+            .chart_studio
+            .last_selected_chart_rect
+            .expect("selected chart rect must be recorded");
+        app.clear_canvas_focus();
+        let _ = run_frame(&mut app, vec![]);
+
+        let hit_pos = chart_rect.center();
+        let _ = run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(hit_pos),
+                egui::Event::PointerButton {
+                    pos: hit_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(hit_pos),
+                egui::Event::PointerButton {
+                    pos: hit_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            app.interaction.chart_ctx_menu.is_some(),
+            "right-clicking chart body must open chart_ctx_menu"
+        );
+        assert!(
+            app.interaction.ctx_menu.is_none(),
+            "right-clicking chart body must NOT open cell context menu"
+        );
+        assert_eq!(app.interaction.selected_chart(), Some(ci));
+
+        // 2) 依次在浅色与深色主题下渲染主菜单、4 个顶部迷你工具条面板与全部 7 个二级飞出子菜单
+        for th in [crate::theme::AppTheme::Light, crate::theme::AppTheme::Dark] {
+            crate::theme::set_current_theme(th);
+            for tab in [
+                crate::chart_ctx_menu::ChartMiniTab::Style,
+                crate::chart_ctx_menu::ChartMiniTab::Fill,
+                crate::chart_ctx_menu::ChartMiniTab::Outline,
+                crate::chart_ctx_menu::ChartMiniTab::Size,
+            ] {
+                if let Some(cm) = app.interaction.chart_ctx_menu.as_mut() {
+                    cm.mini_tab = Some(tab);
+                    cm.submenu = None;
+                }
+                let _ = run_frame(&mut app, vec![]);
+            }
+            for sub in [
+                crate::chart_ctx_menu::ChartCtxSubmenu::ChangeType,
+                crate::chart_ctx_menu::ChartCtxSubmenu::Elements,
+                crate::chart_ctx_menu::ChartCtxSubmenu::Typography,
+                crate::chart_ctx_menu::ChartCtxSubmenu::ExportImage,
+                crate::chart_ctx_menu::ChartCtxSubmenu::Templates,
+                crate::chart_ctx_menu::ChartCtxSubmenu::MoveSheet,
+                crate::chart_ctx_menu::ChartCtxSubmenu::Arrange,
+            ] {
+                if let Some(cm) = app.interaction.chart_ctx_menu.as_mut() {
+                    cm.mini_tab = None;
+                    cm.submenu = Some(sub);
+                }
+                let _ = run_frame(&mut app, vec![]);
+            }
+        }
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+
+        // Esc 先收起子菜单，再按一次 Esc 关闭右键菜单
+        let esc_event = || egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_frame(&mut app, vec![esc_event()]);
+        assert!(
+            app.interaction.chart_ctx_menu.as_ref().is_some_and(|m| m.submenu.is_none()),
+            "first Esc must dismiss active submenu while keeping main chart menu open"
+        );
+        let _ = run_frame(&mut app, vec![esc_event()]);
+        assert!(
+            app.interaction.chart_ctx_menu.is_none(),
+            "second Esc must close chart_ctx_menu"
+        );
+
+        // 3) 迷你工具条与子菜单动作：自定义填充、轮廓颜色与线宽、整体字号、改图表类型、撤销/重做
+        use crate::chart_ctx_menu::ChartCtxAction as A;
+        app.apply_chart_ctx_action(ci, A::SetBgColor([15, 23, 42]));
+        app.apply_chart_ctx_action(ci, A::SetBorderColor([37, 99, 235]));
+        app.apply_chart_ctx_action(ci, A::SetBorderWidthPt(2.25));
+        app.apply_chart_ctx_action(ci, A::SetFontScalePct(115));
+        app.apply_chart_ctx_action(ci, A::ChangeKind(ChartKind::Line));
+        let styled = &app.wb.sheet(0).charts[ci];
+        assert_eq!(styled.style.bg_color, Some([15, 23, 42]));
+        assert_eq!(styled.style.border_color, Some([37, 99, 235]));
+        assert!((styled.style.border_width_pt - 2.25).abs() < 0.02);
+        assert_eq!(styled.style.effective_font_scale_pct(), 115);
+        assert_eq!(styled.kind, ChartKind::Line);
+
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).charts[ci].kind, ChartKind::Column);
+        assert!(app.apply_undo(true));
+        assert_eq!(app.wb.sheet(0).charts[ci].kind, ChartKind::Line);
+
+        // 4) 本机图表样式模板：隔离在 TestEnv 中保存、套用到新图并删除
+        let tpl = crate::chart_ctx_menu::ChartTemplate::from_chart(
+            "深蓝汇报 16:9".into(),
+            &app.wb.sheet(0).charts[ci],
+            true,
+        );
+        let saved_list = crate::chart_ctx_menu::save_chart_template(tpl).unwrap();
+        app.chart_studio.templates_cache = Some(saved_list);
+        assert_eq!(app.chart_templates().len(), 1);
+        let plain_ch = build_smart_chart(
+            app.wb.sheet(0),
+            &app.wb.sheet(0).name,
+            (0, 0, 4, 2),
+            "待套用图表",
+            ChartKind::Column,
+            false,
+            Some(&app.wb.styles),
+            app.wb.date_system,
+        );
+        let ci2 = app.insert_chart_in_memory(plain_ch).expect("insert second chart");
+        assert!(app.apply_chart_template_by_name(ci2, "深蓝汇报 16:9"));
+        assert_eq!(app.wb.sheet(0).charts[ci2].style.bg_color, Some([15, 23, 42]));
+        assert_eq!(app.wb.sheet(0).charts[ci2].style.border_color, Some([37, 99, 235]));
+        assert_eq!(app.wb.sheet(0).charts[ci2].style.effective_font_scale_pct(), 115);
+        app.apply_chart_ctx_action(ci2, A::DeleteTemplate("深蓝汇报 16:9".into()));
+        assert!(app.chart_templates().is_empty());
+
+        // 5) 高清 PNG 渲染（2× 与 3×）保持真实 16:9 自由尺寸比例
+        let png_2x = SheetApp::render_chart_png_bytes(app.wb.sheet(0), &app.wb.sheet(0).charts[ci], 192)
+            .expect("render 2x PNG");
+        let img_2x = image::load_from_memory(&png_2x).expect("decode 2x PNG");
+        let ratio = img_2x.width() as f64 / img_2x.height() as f64;
+        assert!(
+            (ratio - 16.0 / 9.0).abs() < 0.04,
+            "2x PNG must preserve 16:9 FreeSize aspect: {}x{}",
+            img_2x.width(),
+            img_2x.height()
+        );
+        let png_3x = SheetApp::render_chart_png_bytes(app.wb.sheet(0), &app.wb.sheet(0).charts[ci], 288)
+            .expect("render 3x PNG");
+        let img_3x = image::load_from_memory(&png_3x).expect("decode 3x PNG");
+        assert!(img_3x.width() > img_2x.width());
+
+        // 6) 跨表复制粘贴（Ctrl+C / Ctrl+V）与跨表原子移动（单步可撤销回原表）
+        assert!(app.copy_chart_at(ci, false));
+        app.switch_sheet_view(1);
+        assert!(app.paste_chart_clipboard());
+        assert_eq!(app.wb.sheet(1).charts.len(), 1);
+        assert!(
+            app.wb.sheet(1).charts[0].source_range.contains('!'),
+            "cross-sheet pasted chart must keep qualified sheet reference"
+        );
+        assert!(app.apply_undo(false));
+        assert!(app.wb.sheet(1).charts.is_empty());
+
+        app.switch_sheet_view(0);
+        let before_s0 = app.wb.sheet(0).charts.len();
+        assert!(app.move_chart_to_sheet(ci, 1));
+        assert_eq!(app.sheet_idx, 1);
+        assert_eq!(app.wb.sheet(0).charts.len(), before_s0 - 1);
+        assert_eq!(app.wb.sheet(1).charts.len(), 1);
+        assert!(app.apply_undo(false), "undo move chart: {}", app.status);
+        assert_eq!(app.wb.sheet(0).charts.len(), before_s0);
+        assert!(app.wb.sheet(1).charts.is_empty());
+
+        // 7) 保护工作表与只读 ChartEx 拒绝内容修改且不留脏态
+        app.switch_sheet_view(0);
+        app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+        let undo_before = app.undo.depth();
+        app.apply_chart_ctx_action(0, A::SetBgColor([255, 0, 0]));
+        assert_eq!(app.undo.depth(), undo_before, "protected sheet must block fill edit");
+        assert!(!app.move_chart_to_sheet(0, 1), "protected sheet must block cross-sheet move");
+        app.wb.sheet_mut(0).protection = None;
     }
 }

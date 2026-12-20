@@ -1881,9 +1881,9 @@ impl SheetApp {
     pub(crate) fn copy_chart_as_picture(&mut self, i: usize) {
         let sh = self.wb.sheet(self.sheet_idx);
         let Some(ch) = sh.charts.get(i) else { return };
-        let (r1,c1,r2,c2) = ch.anchor;
-        let w = ((sh.cols.pos(c2) - sh.cols.pos(c1)) * 0.75).clamp(72., 1600.);
-        let h = ((sh.rows.pos(r2) - sh.rows.pos(r1)) * 0.75).clamp(54., 1200.);
+        let (w_px, h_px) = ch.size_px_on_sheet(sh);
+        let w = (w_px as f32 * 0.75).clamp(72., 1600.);
+        let h = (h_px as f32 * 0.75).clamp(54., 1200.);
         let mut ops = sheetcore::print::Out::default();
         sheetcore::print::draw_chart_in_bounds(ch, (0., 0., w, h), false, &mut ops);
         match crate::native_print::render_out_to_png_bytes(w, h, 144, &ops)

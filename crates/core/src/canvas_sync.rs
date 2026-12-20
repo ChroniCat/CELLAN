@@ -845,7 +845,7 @@ impl PortableChart {
             subtitle: ch.subtitle.clone(),
             source_range: ch.source_range.clone(),
             pivot_source: ch.pivot_source.clone(),
-            style: ch.style.clone(),
+            style: ch.style.normalized(),
             x_axis: canon_axis_config(&ch.x_axis),
             y_axis: canon_axis_config(&ch.y_axis),
             y2_axis: canon_axis_config(&ch.y2_axis),
@@ -909,7 +909,7 @@ impl PortableChart {
             subtitle: self.subtitle.clone(),
             source_range: self.source_range.clone(),
             pivot_source: self.pivot_source.clone(),
-            style: self.style.clone(),
+            style: self.style.normalized(),
             x_axis: canon_axis_config(&self.x_axis),
             y_axis: canon_axis_config(&self.y_axis),
             y2_axis: canon_axis_config(&self.y2_axis),
@@ -931,6 +931,7 @@ impl PortableChart {
     pub fn valid(&self) -> bool {
         valid_rect(&self.anchor)
             && self.placement.valid()
+            && self.style.valid()
             && self.title.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             && self.subtitle.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             && self.legend_pos.len() <= 32
@@ -2028,6 +2029,95 @@ impl CanvasObjectsPatch {
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("图表数据超限或格式无效"));
+        }
+        Ok(patch)
+    }
+
+    /// Prepare a collaborative / atomic two-sheet patch that moves a single standard chart
+    /// from `from_sheet` to `to_sheet`, automatically qualifying unqualified data references
+    /// with the source sheet name so cross-sheet charts keep live data links intact.
+    pub fn prepare_move_chart(
+        wb: &Workbook,
+        from_sheet: usize,
+        chart_idx: usize,
+        to_sheet: usize,
+        label: impl Into<String>,
+    ) -> Result<Self, CanvasPatchError> {
+        if from_sheet == to_sheet {
+            return Err(CanvasPatchError::NoChange);
+        }
+        let src = wb.sheets.get(from_sheet).ok_or(CanvasPatchError::InvalidSheet)?;
+        let dst = wb.sheets.get(to_sheet).ok_or(CanvasPatchError::InvalidSheet)?;
+        if !sheet_allows_object_edit(src) || !sheet_allows_object_edit(dst) {
+            return Err(CanvasPatchError::ProtectedSheet);
+        }
+        let Some(orig) = src.charts.get(chart_idx) else {
+            return Err(CanvasPatchError::NoChange);
+        };
+        if orig.is_chartex || matches!(orig.kind, ChartKind::Unknown) {
+            return Err(CanvasPatchError::InvalidPayload(
+                "外部扩展图表为只读部件，暂不支持跨工作表移动",
+            ));
+        }
+        let mut src_after = src.charts.to_vec();
+        let mut moved = src_after.remove(chart_idx);
+        let mut src_deleted = src.deleted_charts.clone();
+        if !moved.part.is_empty() && !moved.drawing.is_empty() {
+            src_deleted.push((moved.drawing.clone(), moved.part.clone()));
+        }
+
+        moved.qualify_unqualified_refs_with_sheet(&src.name);
+        moved.uid = ChartUid::next();
+        moved.part.clear();
+        moved.drawing.clear();
+        moved.picture_depth = usize::MAX;
+        moved.content_dirty = true;
+        if moved.placement.is_free() {
+            let (r1, c1, _, _) = moved.anchor;
+            moved.anchor = (r1, c1, r1 + 1, c1 + 1);
+            moved.sync_free_anchor_span_on_sheet(dst);
+        }
+
+        let mut dst_after = dst.charts.to_vec();
+        dst_after.push(moved);
+
+        let src_diff = CanvasChartDiff::from_slices(
+            src.charts.as_slice(),
+            &src_after,
+            &src.deleted_charts,
+            &src_deleted,
+        )
+        .ok_or(CanvasPatchError::NoChange)?;
+        let dst_diff = CanvasChartDiff::from_slices(
+            dst.charts.as_slice(),
+            &dst_after,
+            &dst.deleted_charts,
+            &dst.deleted_charts,
+        )
+        .ok_or(CanvasPatchError::NoChange)?;
+
+        let patch = Self {
+            label: sanitize_label(label.into(), "移动图表"),
+            sheet_names: vec![(from_sheet, src.name.clone()), (to_sheet, dst.name.clone())],
+            canvas_sheets: vec![
+                CanvasSheetPatch {
+                    sheet: from_sheet,
+                    textboxes: None,
+                    charts: Some(src_diff),
+                    pictures: None,
+                },
+                CanvasSheetPatch {
+                    sheet: to_sheet,
+                    textboxes: None,
+                    charts: Some(dst_diff),
+                    pictures: None,
+                },
+            ],
+            picture_assets: BTreeMap::new(),
+            cell_embed: None,
+        };
+        if !patch.wire_valid() {
+            return Err(CanvasPatchError::InvalidPayload("移动图表载荷超限或格式无效"));
         }
         Ok(patch)
     }
@@ -3994,5 +4084,97 @@ mod tests {
             height_emu: ChartPlacement::px_to_emu(300.0),
         };
         assert!(!bad_huge.valid());
+    }
+
+    #[test]
+    fn canvas_chart_style_surface_and_atomic_cross_sheet_move_patch_roundtrip() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Dashboard"));
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("指标".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("A".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(120.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("B".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(240.0), formula: None });
+        }
+        let mut ch = Chart {
+            title: "跨表看板".into(),
+            source_range: "$A$1:$B$3".into(),
+            placement: ChartPlacement::default_free(),
+            lock_aspect: true,
+            ..Chart::default()
+        };
+        ch.series.push(crate::charts::Series {
+            name: "金额".into(),
+            name_ref: "$B$1".into(),
+            cat_ref: "$A$2:$A$3".into(),
+            val_ref: "$B$2:$B$3".into(),
+            cats: vec!["A".into(), "B".into()],
+            vals: vec![120.0, 240.0],
+            ..Default::default()
+        });
+        ch.sync_free_anchor_span_on_sheet(wb.sheet(0));
+        wb.sheets[0].charts.push(ch);
+
+        // 1) Default surface fields omitted on wire; custom bg/border/font_scale round-trip and validate.
+        let plain = PortableChart::from_chart(&wb.sheets[0].charts[0]);
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("bg_color"));
+        assert!(!plain_json.contains("border_color"));
+        assert!(!plain_json.contains("no_border"));
+        assert!(!plain_json.contains("border_width_pt"));
+        assert!(!plain_json.contains("font_scale_pct"));
+
+        let mut styled = wb.sheets[0].charts[0].clone();
+        styled.style.bg_color = Some([240, 247, 255]);
+        styled.style.border_color = Some([37, 99, 235]);
+        styled.style.border_width_pt = 1.5;
+        styled.style.font_scale_pct = 115;
+        let styled_port = PortableChart::from_chart(&styled);
+        assert!(styled_port.valid());
+        assert!(!styled_port.same_chart_content(&plain));
+        let mut bad_style = styled_port.clone();
+        bad_style.style.font_scale_pct = 999;
+        assert!(!bad_style.valid());
+        let mut bad_bw = styled_port;
+        bad_bw.style.border_width_pt = f32::NAN;
+        assert!(!bad_bw.valid());
+
+        // 2) Protection guards: moving from or into a protected sheet must be rejected.
+        wb.sheets[1].protection = Some(crate::protection::SheetProtection::default());
+        assert!(matches!(
+            CanvasObjectsPatch::prepare_move_chart(&wb, 0, 0, 1, "移动图表"),
+            Err(CanvasPatchError::ProtectedSheet)
+        ));
+        wb.sheets[1].protection = None;
+
+        // ChartEx / Unknown must be rejected cleanly to prevent losing chartEx XML.
+        wb.sheets[0].charts[0].is_chartex = true;
+        assert!(matches!(
+            CanvasObjectsPatch::prepare_move_chart(&wb, 0, 0, 1, "移动图表"),
+            Err(CanvasPatchError::InvalidPayload(_))
+        ));
+        wb.sheets[0].charts[0].is_chartex = false;
+
+        // 3) Atomic 2-sheet move patch: qualifies refs, preserves FreeSize, reverses cleanly on undo.
+        let move_patch = CanvasObjectsPatch::prepare_move_chart(&wb, 0, 0, 1, "移动图表").unwrap();
+        assert!(move_patch.wire_valid());
+        let wire = serde_json::to_string(&move_patch).unwrap();
+        let decoded: CanvasObjectsPatch = serde_json::from_str(&wire).unwrap();
+        let mut peer = wb.clone();
+        assert!(decoded.apply(&mut peer, true));
+        assert!(peer.sheets[0].charts.is_empty());
+        assert_eq!(peer.sheets[1].charts.len(), 1);
+        let moved = &peer.sheets[1].charts[0];
+        assert_eq!(moved.source_range, "'Sheet1'!$A$1:$B$3");
+        assert_eq!(moved.series[0].val_ref, "'Sheet1'!$B$2:$B$3");
+        assert_eq!(moved.placement, ChartPlacement::default_free());
+        assert!(moved.lock_aspect);
+
+        assert!(decoded.apply(&mut peer, false));
+        assert_eq!(peer.sheets[0].charts.len(), 1);
+        assert!(peer.sheets[1].charts.is_empty());
     }
 }

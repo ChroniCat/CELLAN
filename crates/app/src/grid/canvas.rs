@@ -1136,7 +1136,9 @@ impl SheetApp {
                             studio_open: self.is_non_ai_sidebar_open(
                                 crate::app_state::RightSidebarSlot::ChartStudio,
                             ),
-                            hide_floating_bars: readonly || other_modal_open,
+                            hide_floating_bars: readonly
+                                || other_modal_open
+                                || self.interaction.chart_ctx_menu.is_some(),
                         };
                         let out = chart_view::paint_chart_interactive_overlay_for_surface_with_controls(
                             &p2,
@@ -1415,6 +1417,60 @@ impl SheetApp {
                 }
             }
 
+            // C0) 图表专属右键菜单 + 顶部悬浮迷你工具条
+            if let Some(mut cm_state) = self.interaction.chart_ctx_menu.take() {
+                let valid = self
+                    .wb
+                    .sheet(self.sheet_idx)
+                    .charts
+                    .get(cm_state.chart_idx)
+                    .is_some_and(|ch| ch.uid.raw() == cm_state.chart_uid);
+                if valid {
+                    let ci = cm_state.chart_idx;
+                    let ch_snap = self.wb.sheet(self.sheet_idx).charts[ci].clone();
+                    let size_emu = ch_snap.size_emu_on_sheet(self.wb.sheet(self.sheet_idx));
+                    let can_edit_objects = self
+                        .wb
+                        .sheet(self.sheet_idx)
+                        .protection
+                        .as_ref()
+                        .is_none_or(|p| p.can(sheetcore::protection::ProtOp::EditObjects));
+                    let content_readonly_reason = self.chart_content_readonly_reason(ci);
+                    let sheet_names: Vec<String> =
+                        self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                    let has_chart_clipboard = self.clipboard.chart_clip_obj.is_some();
+                    let in_collab_room = self.net.is_some() && !self.doc.collab.room_lost;
+                    let size_unit = self.chart_studio.size_unit;
+                    let active_sheet_idx = self.sheet_idx;
+                    let templates = self.chart_templates().to_vec();
+                    let view_data = crate::chart_ctx_menu::ChartCtxMenuView {
+                        chart: &ch_snap,
+                        size_emu,
+                        size_unit,
+                        can_edit_objects,
+                        content_readonly_reason,
+                        has_chart_clipboard,
+                        in_collab_room,
+                        active_sheet_idx,
+                        sheet_names: &sheet_names,
+                        templates: &templates,
+                    };
+                    let out = crate::chart_ctx_menu::draw_chart_context_menu(
+                        ctx,
+                        &mut cm_state,
+                        &view_data,
+                    );
+                    self.interaction.ctx_rects.extend(out.occupied_rects);
+                    if !out.close {
+                        self.interaction.chart_ctx_menu = Some(cm_state);
+                    }
+                    if let Some(act) = out.action {
+                        chart_ui_consumed = true;
+                        self.apply_chart_ctx_action(ci, act);
+                    }
+                }
+            }
+
             // C) 形状右键菜单
             if let Some((ctx_idx, ctx_pos)) = self.interaction.tb_ctx_menu {
                 if let Some(tb_snap) = self.wb.sheet(self.sheet_idx).textboxes.get(ctx_idx).cloned() {
@@ -1495,6 +1551,32 @@ impl SheetApp {
                     i.modifiers.ctrl || i.modifiers.command,
                 )
             });
+
+            // 0) 右键命中图表（图表视觉位于形状之上）→ 打开图表专属右键菜单与顶部迷你工具条
+            if resp.secondary_clicked() && !chart_ui_consumed {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let sh = self.wb.sheet(self.sheet_idx);
+                    if let Some((true, ci)) = view.top_object(sh, pos) {
+                        let uid = sh.charts[ci].uid.raw();
+                        if self.interaction.selected_chart() != Some(ci) {
+                            self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+                        }
+                        self.interaction.ctx_menu = None;
+                        self.interaction.tb_ctx_menu = None;
+                        self.chart_studio.active_popover = None;
+                        self.interaction.chart_ctx_menu = Some(Box::new(
+                            crate::chart_ctx_menu::ChartCtxMenuState::open(
+                                ci,
+                                uid,
+                                pos,
+                                ctx.cumulative_pass_nr(),
+                            ),
+                        ));
+                        chart_ui_consumed = true;
+                        ctx.request_repaint();
+                    }
+                }
+            }
 
             // 1) 右键命中形状 → 打开形状专属右键菜单
             if resp.secondary_clicked() && !chart_ui_consumed {
@@ -2151,7 +2233,10 @@ impl SheetApp {
                         }
                     }
                     self.interaction.chart_drag = started.filter(|d| self.chart_edit_allowed(d.idx, "调整图表"));
-                    if self.interaction.chart_drag.is_some() { self.bind_layout_drag(); }
+                    if self.interaction.chart_drag.is_some() {
+                        self.interaction.chart_ctx_menu = None;
+                        self.bind_layout_drag();
+                    }
                 }
             }
             if resp.dragged() || resp.drag_stopped() {
