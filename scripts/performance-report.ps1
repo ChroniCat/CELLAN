@@ -10,8 +10,9 @@ function Invoke-CellanPerformanceAdmission {
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "$name.ps1") | Out-Host
         if ($LASTEXITCODE) { throw "Performance checks failed: $name" }
     }
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test-performance.ps1') -ExpectedCommit $Commit -OutDirectory $Directory `
-        -RequireSameEnvironment:$RequireSameEnvironment | Out-Host
+    $perfArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'test-performance.ps1'), '-ExpectedCommit', $Commit, '-OutDirectory', $Directory)
+    if ($RequireSameEnvironment) { $perfArgs += '-RequireSameEnvironment' }
+    & powershell.exe @perfArgs | Out-Host
     if ($LASTEXITCODE) { throw "Performance admission failed. See $Directory" }
     return (Assert-CellanPerformanceAdmissionReport $Commit (Join-Path $Directory 'report.json')).verdict
 }
