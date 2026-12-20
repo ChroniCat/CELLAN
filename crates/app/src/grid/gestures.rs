@@ -7,6 +7,7 @@ impl SheetApp {
         hit_zones: &SelectionHitZones, sel_visual_rect: (u32, u32, u32, u32),
         tb_rects: &[(usize, Rect)],
         editor_hit_rect: Option<Rect>,
+        filter_headers: &FilterHeaders,
     ) -> Option<bool> {
         let view = surface.view;
         let resp = surface.response;
@@ -405,6 +406,17 @@ impl SheetApp {
                     && !self.pointer_over_canvas_object(view, tb_rects, p)
                     && !self.interaction.ctx_rects.iter().any(|r| r.contains(p))
                     && !self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
+                    && self
+                        .hit_filter_arrow_at(
+                            ui,
+                            ctx,
+                            surface,
+                            filter_headers,
+                            tb_rects,
+                            editor_hit_rect,
+                            p,
+                        )
+                        .is_none()
                     && !(self.editing.is_some() && pointer_over_formula_help(ctx, p))
             });
         // 超链接格普通左键按下后：拖动超出死区或长按满阈值时转为普通选中/拖选，不触发跳转（对齐 Excel / WPS）。
@@ -443,8 +455,10 @@ impl SheetApp {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
             }
         }
-        let dragging_sel = !matches!(self.interaction.grid_press_mode, GridPressMode::Hyperlink { .. })
-            && (body_drag || (self.interaction.grid_press.is_some() && ui.input(|i| i.pointer.primary_down())));
+        let dragging_sel = !matches!(
+            self.interaction.grid_press_mode,
+            GridPressMode::Hyperlink { .. } | GridPressMode::FilterArrow
+        ) && (body_drag || (self.interaction.grid_press.is_some() && ui.input(|i| i.pointer.primary_down())));
         if grid_input_enabled
             && !self.interaction.drag_cancelled_until_release
             && (self.editing.is_none() || self.editor.wiz_pick.is_some())
@@ -529,7 +543,7 @@ impl SheetApp {
                                 ctx.request_repaint();
                             }
                         }
-                        GridPressMode::Hyperlink { .. } => {}
+                        GridPressMode::Hyperlink { .. } | GridPressMode::FilterArrow => {}
                     }
                     self.interaction.grid_press_mode = press_mode;
                 }
@@ -559,6 +573,17 @@ impl SheetApp {
                         .is_some_and(|lid| lid.order > ui.layer_id().order);
                 if !over_overlay
                     && !self.pointer_over_canvas_object(view, tb_rects, p)
+                    && self
+                        .hit_filter_arrow_at(
+                            ui,
+                            ctx,
+                            surface,
+                            filter_headers,
+                            tb_rects,
+                            editor_hit_rect,
+                            p,
+                        )
+                        .is_none()
                     && hit_zones.hit_selection_border(p)
                 {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -1183,6 +1208,7 @@ impl SheetApp {
         editor_hit_rect: Option<Rect>,
         hit_zones: &SelectionHitZones, sel_visual_rect: (u32, u32, u32, u32),
         fill_handle_clicked_pos: Option<egui::Pos2>,
+        filter_headers: &FilterHeaders,
     ) {
         let painter = surface.painter;
         let view = surface.view;
@@ -1243,8 +1269,24 @@ impl SheetApp {
                     let (press_shift, press_ctrl) =
                         ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
                     let in_outer_fringe = (press_shift || press_ctrl) && !sel_box.contains(p);
+                    let on_filter_arrow = self
+                        .hit_filter_arrow_at(
+                            ui,
+                            ctx,
+                            surface,
+                            filter_headers,
+                            tb_rects,
+                            editor_hit_rect,
+                            p,
+                        )
+                        .is_some();
                     let on_dropdown_btn = dv_btn_rect.is_some_and(|r| r.contains(p))
-                        || totals_btn_rect.is_some_and(|r| r.contains(p));
+                        || totals_btn_rect.is_some_and(|r| r.contains(p))
+                        || on_filter_arrow;
+                    if on_filter_arrow {
+                        self.interaction.grid_press = None;
+                        self.interaction.grid_press_mode = GridPressMode::FilterArrow;
+                    }
                     let selection_handles_enabled = self.editing.is_none() && !painting;
                     let on_border = selection_handles_enabled
                         && !on_dropdown_btn
@@ -1420,6 +1462,8 @@ impl SheetApp {
             } => Some((anchor, ctrl, press_time)),
             _ => None,
         };
+        let was_press_filter_arrow =
+            matches!(self.interaction.grid_press_mode, GridPressMode::FilterArrow);
         let was_press_none = matches!(self.interaction.grid_press_mode, GridPressMode::None);
         let was_press_modifier = matches!(
             self.interaction.grid_press_mode,
@@ -1549,6 +1593,34 @@ impl SheetApp {
                 && cell_click_pos
                     .is_some_and(|p| pointer_over_formula_help(ctx, p)))
         {
+            let filter_arrow_hit = resp
+                .clicked()
+                .then(|| resp.interact_pointer_pos())
+                .flatten()
+                .and_then(|pos| {
+                    self.hit_filter_arrow_at(
+                        ui,
+                        ctx,
+                        surface,
+                        filter_headers,
+                        tb_rects,
+                        editor_hit_rect,
+                        pos,
+                    )
+                });
+            if let Some(hit) = filter_arrow_hit {
+                ctx.data_mut(|d| {
+                    d.remove::<(u64, usize, (u32, u32))>(last_body_click_id);
+                });
+                if self.editing.is_none() && self.editor.wiz_pick.is_none() {
+                    self.release_grid_widget_focus(ctx);
+                }
+                self.open_filter_arrow_from_click(ctx, hit);
+            } else if was_press_filter_arrow {
+                ctx.data_mut(|d| {
+                    d.remove::<(u64, usize, (u32, u32))>(last_body_click_id);
+                });
+            } else {
             // UI-11.3：仅当公式处于合法引用拾取槽位时保留编辑器焦点并跳过选区搬移
             let click_ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
             let ref_pick = self.can_mouse_pick_formula_ref(click_ctrl);
@@ -1707,6 +1779,7 @@ impl SheetApp {
                         });
                     }
                 }
+            }
             }
         }
         // 拖选目标区域后松手再套格式（按下时选区还没长完）

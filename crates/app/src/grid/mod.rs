@@ -124,6 +124,8 @@ pub(crate) struct GridHitSnapshot {
     pub(crate) zoom: f32,
 }
 
+pub(crate) const FILTER_POPUP_DISMISSED_CLICK_KEY: &str = "filter_popup_dismissed_click";
+
 /// 表头按行、起始列排序，绘制可见单元格时无需逐个遍历工作表中的所有表格。
 struct FilterHeaders {
     ranges: Vec<CellRect>,
@@ -214,6 +216,8 @@ pub(crate) enum GridPressMode {
         press_time: f64,
         press_pos: egui::Pos2,
     },
+    /// 按下自动筛选或表格表头漏斗按钮：松开弹出筛选面板，全程保留当前单元格选区且不触发拖选。
+    FilterArrow,
 }
 
 /// 鼠标按住拖动拾取公式引用的激活态（仅在有效网格单元格或表头按下启动拾取时置位，
@@ -2340,7 +2344,6 @@ impl SheetApp {
             self.caches.cf_inputs.grid.viewport.frozen_batches.clear();
         }
         let tb_rects = self.draw_grid_textboxes(&surface, dumping, &mut dump);
-        self.handle_filter_arrow(ctx, &surface, &filter_headers);
 
         let frozen = frozen::FrozenLayer {
             visible, first_body: (first_row, first_col), first_split: (first_split_row, first_split_col),
@@ -2351,6 +2354,38 @@ impl SheetApp {
             preview_table_rect,
         };
         self.draw_frozen_cells(ui, ctx, &surface, &lines, frozen, dumping, &mut dump);
+        let hover_editor_hit_rect = (!readonly
+            && self
+                .editing
+                .as_ref()
+                .is_some_and(|ed| ed.spot == EditSpot::Grid))
+            .then(|| {
+                let (ar, ac) = self
+                    .editor
+                    .edit_sel
+                    .filter(|_| self.is_on_edit_origin())
+                    .unwrap_or(self.sel);
+                let (mr1, mc1, mr2, mc2) = self
+                    .caches
+                    .cf_inputs
+                    .merges
+                    .at(ar, ac)
+                    .unwrap_or((ar, ac, ar, ac));
+                let ex = view.x.position(mc1);
+                let ey = view.y.position(mr1);
+                let ew = view.x.end_position(mc2) - ex;
+                let eh = view.y.end_position(mr2) - ey;
+                self.grid_editor_hit_rect(ctx, &surface, (ex, ey, ew, eh))
+            })
+            .flatten();
+        self.paint_hovered_filter_arrow(
+            ui,
+            ctx,
+            &surface,
+            &filter_headers,
+            &tb_rects,
+            hover_editor_hit_rect,
+        );
         if !readonly && !dumping && self.editing.is_none()
             && (self.editor.flash_ghost.is_some() || self.editor.last_flash_fill.is_some()) {
             self.draw_flash_guidance(ctx, &surface, visible, font_zoom);
@@ -3032,6 +3067,20 @@ impl SheetApp {
                         .overlay_hit_rects
                         .iter()
                         .any(|r| r.contains(grab.center()));
+                    let handle_under_filter_arrow = ui
+                        .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+                        .is_some_and(|p| {
+                            self.hit_filter_arrow_at(
+                                ui,
+                                ctx,
+                                &surface,
+                                &filter_headers,
+                                &tb_rects,
+                                None,
+                                p,
+                            )
+                            .is_some()
+                        });
                     let modifier_outer_fringe = ui.input(|i| {
                         i.modifiers.shift
                             || ((i.modifiers.command || i.modifiers.ctrl)
@@ -3041,6 +3090,7 @@ impl SheetApp {
                         || self.chrome.palette_open
                         || self.chrome.file_menu_open
                         || handle_under_pivot_overlay
+                        || handle_under_filter_arrow
                         || modifier_outer_fringe
                         || self.interaction.grid_press.is_some()
                         || self.interaction.cell_move.is_some()
@@ -3056,6 +3106,7 @@ impl SheetApp {
                     let handle_blocked = self.chrome.dialog_modal
                         || self.chrome.palette_open
                         || self.chrome.file_menu_open
+                        || handle_under_filter_arrow
                         || self.interaction.grid_press.is_some()
                         || self.interaction.cell_move.is_some()
                         || self.interaction.cell_move_armed.is_some()
@@ -3064,6 +3115,17 @@ impl SheetApp {
                                 || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
                                 || dv_btn_rect.is_some_and(|r| r.contains(p))
                                 || totals_btn_rect.is_some_and(|r| r.contains(p))
+                                || self
+                                    .hit_filter_arrow_at(
+                                        ui,
+                                        ctx,
+                                        &surface,
+                                        &filter_headers,
+                                        &tb_rects,
+                                        None,
+                                        p,
+                                    )
+                                    .is_some()
                                 || ui_kit::pointer_over_floating_window(ctx, p)
                                 || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
                         });
@@ -3703,6 +3765,7 @@ impl SheetApp {
             (er1, ec1, er2, ec2),
             &tb_rects,
             editor_hit_rect,
+            &filter_headers,
         ) else { return; };
         if self.handle_grid_headers(ui, ctx, &surface, grid_input_enabled, header_ref_done,
             secondary_in_head, (&base_cols, &base_rows), &hidden_gaps) { return; }
@@ -3719,6 +3782,7 @@ impl SheetApp {
             &hit_zones,
             (er1, ec1, er2, ec2),
             fill_handle_clicked_pos,
+            &filter_headers,
         );
 
         self.draw_validation_list(

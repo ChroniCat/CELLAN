@@ -2028,7 +2028,9 @@ try {
         "grid::scroll_bounds::tests::sheet_app_wheel_soft_boundary_stops_at_content_end_and_breaches_after_pause",
         "grid::scroll_bounds::tests::wheel_soft_boundary_rearms_after_external_clamp_to_content_max",
         "grid::scroll_bounds::tests::active_filter_tooltip_prefers_active_table_over_inactive_sheet_filter_and_supports_advanced_filter",
-        "grid::scroll_bounds::tests::page_mode_suppresses_grid_scroll_clamp_on_delete_and_drag_tooltip")
+        "grid::scroll_bounds::tests::page_mode_suppresses_grid_scroll_clamp_on_delete_and_drag_tooltip",
+        "interaction_contract_tests::filter_arrow_click_preserves_selection_through_filter_clear_and_enter_return",
+        "interaction_contract_tests::filter_arrow_guards_multisel_drag_dblclick_hyperlink_editing_painter_and_formula_pick")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

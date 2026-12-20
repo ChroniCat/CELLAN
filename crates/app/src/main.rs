@@ -8388,6 +8388,7 @@ impl SheetApp {
             profile_open: self.dialogs.collab_chart_app.profile_open,
             about_open: self.dialogs.collab_chart_app.about_open,
             help_open: self.dialogs.collab_chart_app.help_open,
+            filter_popup_open: self.dialogs.data.filter_popup.is_some(),
             pivot_grid_filter_open: self.pivot_ui.grid_filter.is_some(),
             palette_open: self.chrome.palette_open,
             find_open: self.find.open,
