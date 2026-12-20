@@ -3515,11 +3515,13 @@ impl SheetApp {
         *shape_undo = None;
         self.chart_studio.pending_undo = None;
         self.chart_studio.inline_title_modal = None;
+        self.chart_studio.template_save_modal = None;
         self.chart_studio.active_popover = None;
         self.print_studio.clear_sheet_drafts();
         if let Some(ctx) = self.caches.ui_ctx.as_ref() {
             crate::frame_pipeline::close_status_zoom_popover(ctx);
         }
+        self.interaction.chart_ctx_menu = None;
         self.interaction.tb_inline_edit = None;
         self.dialogs.collab_chart_app.tb_dlg = None;
         self.dialogs.collab_chart_app.pic_crop_dlg = None;

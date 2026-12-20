@@ -1823,14 +1823,38 @@ impl Chart {
             };
             let mut changed = false;
             let mut parts: Vec<String> = Vec::new();
-            for seg in inner.split(',') {
-                let s = seg.trim();
-                if s.is_empty() || s.contains('!') {
-                    parts.push(s.to_owned());
+            let bytes = inner.as_bytes();
+            let mut seg_start = 0usize;
+            let mut in_quotes = false;
+            let mut i = 0usize;
+            while i <= bytes.len() {
+                let at_split = if i == bytes.len() {
+                    true
                 } else {
-                    changed = true;
-                    parts.push(format!("{quoted}{s}"));
+                    match bytes[i] {
+                        b'\'' => {
+                            if in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                                i += 2;
+                                continue;
+                            }
+                            in_quotes = !in_quotes;
+                            false
+                        }
+                        b',' if !in_quotes => true,
+                        _ => false,
+                    }
+                };
+                if at_split {
+                    let s = inner[seg_start..i].trim();
+                    if s.is_empty() || s.contains('!') {
+                        parts.push(s.to_owned());
+                    } else {
+                        changed = true;
+                        parts.push(format!("{quoted}{s}"));
+                    }
+                    seg_start = i + 1;
                 }
+                i += 1;
             }
             if changed {
                 let joined = parts.join(",");
@@ -5877,6 +5901,22 @@ mod tests {
             "('Q1''Sales Data'!$A$2:$A$3,'Q1''Sales Data'!$A$4:$A$4)"
         );
         assert_eq!(ref_ch.series[0].val_ref, "OtherSheet!$B$2:$B$4");
+
+        // 已有含逗号/转义单引号的带引号工作表名引用不得被逗号拆分破坏
+        let mut comma_ch = Chart::default();
+        comma_ch.source_range = "'Q1, 2025'!$A$1:$B$3".into();
+        comma_ch.series.push(Series {
+            cat_ref: "('Q1, ''25'!$A$2:$A$3,$C$2:$C$3)".into(),
+            val_ref: "'Q1, 2025'!$B$2:$B$3".into(),
+            ..Series::default()
+        });
+        comma_ch.qualify_unqualified_refs_with_sheet("Sheet1");
+        assert_eq!(comma_ch.source_range, "'Q1, 2025'!$A$1:$B$3");
+        assert_eq!(
+            comma_ch.series[0].cat_ref,
+            "('Q1, ''25'!$A$2:$A$3,'Sheet1'!$C$2:$C$3)"
+        );
+        assert_eq!(comma_ch.series[0].val_ref, "'Q1, 2025'!$B$2:$B$3");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

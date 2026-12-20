@@ -3952,6 +3952,11 @@ pub(crate) fn charts_fingerprint(charts: &[sheetcore::charts::Chart]) -> u64 {
         ch.style.plot_vis_only.hash(&mut h);
         ch.style.blank_policy.hash(&mut h);
         ch.style.switch_row_col.hash(&mut h);
+        ch.style.bg_color.hash(&mut h);
+        ch.style.border_color.hash(&mut h);
+        ch.style.no_border.hash(&mut h);
+        ch.style.border_width_pt.to_bits().hash(&mut h);
+        ch.style.font_scale_pct.hash(&mut h);
         hash_axis(&ch.x_axis, &mut h);
         hash_axis(&ch.y_axis, &mut h);
         hash_axis(&ch.y2_axis, &mut h);

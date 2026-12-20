@@ -1457,12 +1457,12 @@ impl SheetApp {
         if st.meta.is_none() && st.loading.is_none() && st.meta_loading.is_none() {
             let mut effective_filter = filter.clone();
             effective_filter.range = effective_range;
-            let other = effective_filter.without_col(col);
-            let other_hidden = if other.has_any_active() {
-                Some(other.hidden_row_intervals_in_workbook(&self.wb, self.sheet_idx))
-            } else {
-                None
-            };
+            let other_hidden = sheetcore::sort_filter::other_active_filter_hidden_in_workbook(
+                &self.wb,
+                self.sheet_idx,
+                &effective_filter,
+                col,
+            );
             let effective_hidden = sheetcore::sort_filter::merge_hidden_with_user_hidden(
                 other_hidden,
                 &sh.hidden_rows_user,

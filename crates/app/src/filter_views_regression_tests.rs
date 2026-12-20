@@ -692,6 +692,108 @@ fn item22_side_by_side_tables_and_large_100k_non_cascading_formatted_dropdown() 
     assert_eq!(popup.list.items, vec![("VisibleOnly".to_string(), true)]);
     assert_eq!(popup.list.counts, vec![2]);
 
+    // Sync (<= 2048 rows) side-by-side table popup must ALSO exclude sibling-hidden rows
+    // from `st.meta` (dates & fill colors), not just from the value list.
+    {
+        let mut app_sync = SheetApp::new_with_context(&ctx, None);
+        let st_vis = app_sync.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            fill: Some([0x22, 0x88, 0x44]),
+            ..Default::default()
+        });
+        let st_hid = app_sync.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            fill: Some([0xCC, 0x33, 0x22]),
+            ..Default::default()
+        });
+        {
+            let sh = app_sync.wb.sheet_mut(0);
+            sh.set(0, 0, txt("L"));
+            sh.set(0, 2, txt("DateCol"));
+            sh.set(1, 0, txt("Keep"));
+            sh.set(1, 2, num(46023.0)); // 2026-01-01
+            sh.set_style(1, 2, st_vis);
+            sh.set(2, 0, txt("Drop"));
+            sh.set(2, 2, num(46054.0)); // 2026-02-01
+            sh.set_style(2, 2, st_hid);
+
+            let mut f_left = Filter::new(0, 0, 2, 0);
+            f_left.allows.insert(0, ["Keep".to_string()].into_iter().collect());
+            sh.tables.push(Table {
+                name: "LeftSync".into(),
+                display: "LeftSync".into(),
+                range: (0, 0, 2, 0),
+                header_row: true,
+                columns: vec!["L".into()],
+                filter: Some(Box::new(f_left)),
+                ..Default::default()
+            });
+            sh.tables.push(Table {
+                name: "RightSync".into(),
+                display: "RightSync".into(),
+                range: (0, 2, 2, 2),
+                header_row: true,
+                columns: vec!["DateCol".into()],
+                filter: Some(Box::new(Filter::new(0, 2, 2, 2))),
+                ..Default::default()
+            });
+        }
+        app_sync.recalc_filter_hidden();
+        let sync_popup = FilterPopup::open_for_range_in_workbook(
+            &app_sync.wb,
+            0,
+            app_sync.doc_gen,
+            (0, 2, 2, 2),
+            2,
+            egui::pos2(80.0, 60.0),
+            None,
+        )
+        .expect("sync right popup");
+        assert!(sync_popup.loading.is_none() && sync_popup.meta_loading.is_none());
+        app_sync.dialogs.data.filter_popup = Some(sync_popup);
+        let _ = ctx.run(Default::default(), |ctx| {
+            app_sync.filter_dialog(ctx);
+        });
+        let pop = app_sync
+            .dialogs
+            .data
+            .filter_popup
+            .as_ref()
+            .expect("sync popup stays open");
+        let meta = pop.meta.as_ref().expect("sync filter_dialog populates st.meta");
+        assert_eq!(
+            meta.dates.len(),
+            1,
+            "sync popup meta dates must exclude sibling-hidden row: {:?}",
+            meta.dates
+        );
+        let months_2026 = meta
+            .dates
+            .get(&2026)
+            .expect("visible row year 2026 must appear in sync popup meta");
+        assert_eq!(
+            months_2026.keys().copied().collect::<Vec<_>>(),
+            vec![1],
+            "only visible row month (Jan) must appear, not sibling-hidden Feb: {:?}",
+            months_2026
+        );
+        assert_eq!(
+            months_2026[&1].iter().copied().collect::<Vec<_>>(),
+            vec![1],
+            "only visible row day (2026-01-01) must appear in sync popup meta"
+        );
+        assert!(
+            meta.fill_colors.contains(&Some([0x22, 0x88, 0x44])),
+            "visible fill color must appear in sync popup meta: {:?}",
+            meta.fill_colors
+        );
+        assert!(
+            !meta.fill_colors.contains(&Some([0xCC, 0x33, 0x22])),
+            "sibling-hidden fill color must NOT appear in sync popup meta: {:?}",
+            meta.fill_colors
+        );
+    }
+
     // Part B (#22c): >100k-row non-cascading dropdown preserves date/percent/currency/2-dec formatting
     let mut app_big = SheetApp::new_with_context(&ctx, None);
     let fmt_date = app_big.wb.styles.intern(sheetcore::style::CellStyle {

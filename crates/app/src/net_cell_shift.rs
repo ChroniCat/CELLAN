@@ -989,6 +989,12 @@ pub(super) fn workbook_overlay_hash(
             hash_debug(&mut h, &ch.ref_lines);
             hash_debug(&mut h, &ch.analytics);
             ch.is_chartex.hash(&mut h);
+            if ch.hidden_categories.len() > MAX_FP_COLLECTION_ENTRIES {
+                return None;
+            }
+            ch.hidden_categories.hash(&mut h);
+            ch.series_name_mode.code().hash(&mut h);
+            ch.cat_name_mode.code().hash(&mut h);
             ch.series.len().hash(&mut h);
             for s in &ch.series {
                 if (s.val_ref.is_empty() && s.vals.len() > MAX_FP_COLLECTION_ENTRIES)
@@ -5381,6 +5387,22 @@ mod shift_journal_tests {
         big_lit_chart.sheets[0].charts[0].title = "Updated Title".into();
         let hc2 = workbook_overlay_hash(&big_lit_chart, false).unwrap();
         assert_ne!(hc1, hc2, "chart title change must alter fingerprint");
+        big_lit_chart.sheets[0].charts[0].hidden_categories = vec![1, 3];
+        let hc3 = workbook_overlay_hash(&big_lit_chart, false).unwrap();
+        assert_ne!(hc2, hc3, "chart hidden_categories change must alter fingerprint");
+        big_lit_chart.sheets[0].charts[0].series_name_mode =
+            sheetcore::charts::ChartNameSource::None;
+        let hc4 = workbook_overlay_hash(&big_lit_chart, false).unwrap();
+        assert_ne!(hc3, hc4, "chart series_name_mode change must alter fingerprint");
+        big_lit_chart.sheets[0].charts[0].cat_name_mode =
+            sheetcore::charts::ChartNameSource::None;
+        let hc5 = workbook_overlay_hash(&big_lit_chart, false).unwrap();
+        assert_ne!(hc4, hc5, "chart cat_name_mode change must alter fingerprint");
+        big_lit_chart.sheets[0].charts[0].hidden_categories = (0..4097).collect();
+        assert!(
+            workbook_overlay_hash(&big_lit_chart, false).is_none(),
+            "chart hidden_categories > 4096 must bail out to uncacheable"
+        );
 
         // 4. `store_seeded_overlay` followed by `sync_app_overlay_state` must re-baseline
         //    cleanly without self-invalidating the freshly seeded cache.

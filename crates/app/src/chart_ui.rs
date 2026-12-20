@@ -2122,11 +2122,13 @@ impl SheetApp {
         self.clear_internal_clip();
         if cut {
             self.delete_chart_at(ci);
-            self.status = pick(
-                "已剪切图表（Ctrl+V 可粘贴到任意工作表）",
-                "Chart cut (Ctrl+V to paste on any worksheet)",
-            )
-            .into();
+            if self.net.is_none() || self.doc.collab.room_lost {
+                self.status = pick(
+                    "已剪切图表（Ctrl+V 可粘贴到任意工作表）",
+                    "Chart cut (Ctrl+V to paste on any worksheet)",
+                )
+                .into();
+            }
         } else {
             self.status = pick(
                 "已复制图表（Ctrl+V 可粘贴到任意工作表）",
@@ -2273,6 +2275,17 @@ impl SheetApp {
         }
         self.flush_chart_pending_undo();
         let src_sheet = self.sheet_idx;
+        let focus = (src_sheet, self.sel.0, self.sel.1);
+        self.move_chart_from_sheet(src_sheet, ci, target_sheet, focus)
+    }
+
+    fn move_chart_from_sheet(
+        &mut self,
+        src_sheet: usize,
+        ci: usize,
+        target_sheet: usize,
+        focus: (usize, u32, u32),
+    ) -> bool {
         let patch = match sheetcore::canvas_sync::CanvasObjectsPatch::prepare_move_chart(
             &self.wb,
             src_sheet,
@@ -2304,7 +2317,6 @@ impl SheetApp {
             .get(target_sheet)
             .map(|s| s.name.clone())
             .unwrap_or_default();
-        let focus = (src_sheet, self.sel.0, self.sel.1);
         match self.execute_local_tx(
             sheetcore::tx::TxIntent::from_canvas_objects(std::sync::Arc::new(patch), true),
             Some("移动图表".into()),
@@ -2361,6 +2373,9 @@ impl SheetApp {
             ));
             return false;
         }
+        self.flush_chart_pending_undo();
+        let src_sheet = self.sheet_idx;
+        let prev_focus = (src_sheet, self.sel.0, self.sel.1);
         let base = pick("图表", "Chart");
         let mut n = 1usize;
         let name = loop {
@@ -2375,7 +2390,6 @@ impl SheetApp {
             }
             n += 1;
         };
-        let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
         let intent = sheetcore::tx::TxIntent::from_sheet_tab(
             sheetcore::tx::SheetTabIntent::Append {
                 sheet: Box::new(sheetcore::model::Sheet::new(&name)),
@@ -2389,7 +2403,7 @@ impl SheetApp {
             return false;
         }
         let target_sheet = self.wb.sheets.len().saturating_sub(1);
-        self.move_chart_to_sheet(ci, target_sheet)
+        self.move_chart_from_sheet(src_sheet, ci, target_sheet, prev_focus)
     }
 
     /// 立即从源工作表引用刷新指定图表的系列缓存。
@@ -2416,7 +2430,7 @@ impl SheetApp {
                 *ch = ch_copy;
                 true
             });
-            if ok {
+            if ok && (self.net.is_none() || self.doc.collab.room_lost) {
                 self.status = pick(
                     "已按引用刷新所有系列数据",
                     "Refreshed all series from cell references",
@@ -2455,7 +2469,7 @@ impl SheetApp {
                 || ch.analytics != before_analytics
                 || (ch.anchor, ch.placement, ch.lock_aspect) != before_layout
         });
-        if ok {
+        if ok && (self.net.is_none() || self.doc.collab.room_lost) {
             self.status = if is_en() {
                 format!("Applied chart template \"{}\"", tpl.name)
             } else {
@@ -9955,10 +9969,38 @@ mod tests {
 
         // 3) 迷你工具条与子菜单动作：自定义填充、轮廓颜色与线宽、整体字号、改图表类型、撤销/重做
         use crate::chart_ctx_menu::ChartCtxAction as A;
+        let fp0 = crate::grid_render_cache::single_chart_fingerprint(&app.wb.sheet(0).charts[ci]);
         app.apply_chart_ctx_action(ci, A::SetBgColor([15, 23, 42]));
+        let fp_bg = crate::grid_render_cache::single_chart_fingerprint(&app.wb.sheet(0).charts[ci]);
+        assert_ne!(fp0, fp_bg, "single_chart_fingerprint must change on bg_color edit");
+        app.apply_chart_ctx_action(ci, A::SetNoBorder);
+        let fp_no_border =
+            crate::grid_render_cache::single_chart_fingerprint(&app.wb.sheet(0).charts[ci]);
+        assert_ne!(
+            fp_bg, fp_no_border,
+            "single_chart_fingerprint must change on no_border edit"
+        );
         app.apply_chart_ctx_action(ci, A::SetBorderColor([37, 99, 235]));
+        let fp_border_color =
+            crate::grid_render_cache::single_chart_fingerprint(&app.wb.sheet(0).charts[ci]);
+        assert_ne!(
+            fp_no_border, fp_border_color,
+            "single_chart_fingerprint must change on border_color edit"
+        );
         app.apply_chart_ctx_action(ci, A::SetBorderWidthPt(2.25));
+        let fp_border_w =
+            crate::grid_render_cache::single_chart_fingerprint(&app.wb.sheet(0).charts[ci]);
+        assert_ne!(
+            fp_border_color, fp_border_w,
+            "single_chart_fingerprint must change on border_width_pt edit"
+        );
         app.apply_chart_ctx_action(ci, A::SetFontScalePct(115));
+        let fp_font_scale =
+            crate::grid_render_cache::single_chart_fingerprint(&app.wb.sheet(0).charts[ci]);
+        assert_ne!(
+            fp_border_w, fp_font_scale,
+            "single_chart_fingerprint must change on font_scale_pct edit"
+        );
         app.apply_chart_ctx_action(ci, A::ChangeKind(ChartKind::Line));
         let styled = &app.wb.sheet(0).charts[ci];
         assert_eq!(styled.style.bg_color, Some([15, 23, 42]));
@@ -10036,6 +10078,31 @@ mod tests {
         assert!(app.apply_undo(false), "undo move chart: {}", app.status);
         assert_eq!(app.wb.sheet(0).charts.len(), before_s0);
         assert!(app.wb.sheet(1).charts.is_empty());
+
+        // 6b) 移动到新工作表：append tab 切换焦点后仍必须从原源工作表移出图表，并支持撤销还原
+        app.switch_sheet_view(0);
+        let sheets_before_new = app.wb.sheets.len();
+        assert!(
+            app.move_chart_to_new_sheet(ci),
+            "move_chart_to_new_sheet must move chart from original source sheet: {}",
+            app.status
+        );
+        assert_eq!(app.wb.sheets.len(), sheets_before_new + 1);
+        let new_sheet_idx = app.wb.sheets.len() - 1;
+        assert_eq!(app.sheet_idx, new_sheet_idx);
+        assert_eq!(app.wb.sheet(0).charts.len(), before_s0 - 1);
+        assert_eq!(app.wb.sheet(new_sheet_idx).charts.len(), 1);
+        assert!(
+            app.wb.sheet(new_sheet_idx).charts[0]
+                .source_range
+                .contains('!'),
+            "moved chart on new sheet must keep qualified source sheet reference"
+        );
+        assert!(app.apply_undo(false), "undo move chart to new sheet: {}", app.status);
+        assert_eq!(app.wb.sheet(0).charts.len(), before_s0);
+        assert!(app.wb.sheet(new_sheet_idx).charts.is_empty());
+        assert!(app.apply_undo(false), "undo append chart sheet: {}", app.status);
+        assert_eq!(app.wb.sheets.len(), sheets_before_new);
 
         // 7) 保护工作表与只读 ChartEx 拒绝内容修改且不留脏态
         app.switch_sheet_view(0);
