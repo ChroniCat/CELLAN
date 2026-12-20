@@ -11602,8 +11602,30 @@ impl Net {
         true
     }
 
-    /// 广播格式变更（自动启用调色板字典编码，消除数十万格重复序列化 `CellStyle`）
+    /// 广播格式变更（自动启用调色板字典编码并按 `STYLE_PALETTE_CHUNK_ITEMS` 分片，
+    /// 避免 rejoin 回放或批量回滚产生单帧超大 `StylePaletteOp` 阻塞 `room_order` — F12）
     pub fn broadcast_style(&self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
+        if items.is_empty() {
+            return;
+        }
+        if items.len() > sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS {
+            let mut iter = items.into_iter();
+            loop {
+                let chunk: Vec<_> = iter
+                    .by_ref()
+                    .take(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS)
+                    .collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                self.send_style_batch_chunk(sheet, chunk);
+            }
+            return;
+        }
+        self.send_style_batch_chunk(sheet, items);
+    }
+
+    fn send_style_batch_chunk(&self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
         if items.is_empty() {
             return;
         }

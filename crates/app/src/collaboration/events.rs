@@ -1901,11 +1901,7 @@ impl SheetApp {
                     if !revert_by_sheet.is_empty() {
                         if let Some(net) = self.net.as_ref() {
                             for (sheet, rev) in revert_by_sheet {
-                                // F12: a large inbound batch must not come back as one
-                                // oversized style message.
-                                for chunk in rev.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
-                                    net.broadcast_style(sheet, chunk.to_vec());
-                                }
+                                net.broadcast_style(sheet, rev);
                             }
                         }
                     }
