@@ -1415,3 +1415,28 @@ fn compound_patch_rollback_and_collab_room_receipt_preserve_read_baselines() {
         );
     }
 }
+
+/// F45: finished tool calls drop their argument copies; nothing outlives the turn.
+#[test]
+fn runtime_turn_calls_only_keep_in_flight_arguments() {
+    let _env = TestEnv::new("turn_calls_bounded");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+    start(&server, &mut app, &ctx, "inspect_workbook", json!({}));
+    run_to(&mut app, &ctx, |a| {
+        a.ai.messages.last().is_some_and(|m| !m.tool_logs.is_empty()) || !a.ai.busy
+    });
+    assert!(app.ai.busy);
+    assert!(
+        app.ai.runtime_turn_calls.is_empty(),
+        "completed call must not stay resident: {:?}",
+        app.ai.runtime_turn_calls.keys().collect::<Vec<_>>()
+    );
+    let (s, _) = server.accept(&mut app, &ctx);
+    Llm::send_tool_call(s, "second", "inspect_workbook", &json!({}));
+    done(&server, &mut app, &ctx);
+    assert!(app.ai.runtime_turn_calls.is_empty());
+    assert_eq!(app.ai.messages.last().unwrap().tool_logs.len(), 2);
+}

@@ -8299,6 +8299,12 @@ impl SheetApp {
                                 &self.ai.runtime_turn_calls,
                             );
                         }
+                        // The call is finished: its arguments are no longer needed
+                        // (approval prompts precede the output), so only in-flight
+                        // calls stay resident for the rest of the turn.
+                        if let AgentItem::ToolOutput { call_id, .. } = &item {
+                            self.ai.runtime_turn_calls.remove(call_id);
+                        }
                         invalidate_last_card_height(&mut self.ai);
                         self.ai.round = self.ai.round.saturating_add(1);
                         self.ai.status_hint = format!("第 {} 轮推理中…", self.ai.round);
@@ -8568,6 +8574,7 @@ impl SheetApp {
                     self.ai.runtime_sandbox_running = false;
                     self.ai.runtime_active_turn_id = None;
                     self.ai.runtime_streaming_assistant_item_id = None;
+                    self.ai.runtime_turn_calls.clear();
                     if !matches!(status, TurnEndStatus::Failed { .. }) {
                         self.ai.runtime_turn_view = None;
                         self.ai.runtime_turn_reads.clear();
