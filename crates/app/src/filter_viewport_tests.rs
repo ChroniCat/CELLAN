@@ -996,3 +996,139 @@ fn split_pane_filter_reanchors_split_scroll_and_split_grid_quadrants_out_of_void
         }
     }
 }
+
+#[test]
+fn frozen_zero_match_filter_with_footer_or_second_table_below_stays_at_top_on_clear_disable_undo() {
+    let _env = crate::test_env::TestEnv::new("filter-viewport-zero-match-footer");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx);
+    populate_10k_sheet(&mut app, 0, 10_000, 0);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.freeze = Some((1, 0));
+        // Totals/footer row directly below filter range r2 = 10,000, plus a second summary table below it!
+        sh.set(10_001, 0, cell_text("Total"));
+        sh.set(10_001, 1, cell_num(999_999.0));
+        sh.set(10_005, 0, cell_text("SecondTableHeader"));
+        sh.set(10_006, 0, cell_text("SecondTableRow1"));
+    }
+    let range = (0, 0, 10_000, 2);
+
+    // Apply 0-match filter -> lands at scroll.y == 0.0, sel == (0, 1) (frozen header).
+    let (_, old_rows) = app.view_axes();
+    app.doc.view.scroll = egui::vec2(140.0, old_rows.pos(8_000));
+    app.sel = (8_000, 1);
+    app.sel_end = (8_000, 1);
+    open_popup_loaded(&mut app, &ctx, range, 0);
+    app.dialogs.data.filter_popup.as_mut().unwrap().crit_dlg =
+        Some((CmpOp::Eq, "NO_SUCH_VALUE".into(), String::new()));
+    let _ = run_filter_frame(&mut app, &ctx, vec![]);
+    let out = run_filter_frame(&mut app, &ctx, vec![]);
+    let ok_pos = find_label_center(&out, "确定");
+    let _ = click_pos(&mut app, &ctx, ok_pos);
+    assert_eq!(app.wb.sheet(0).hidden_rows.len(), 10_000);
+    assert_eq!(app.doc.view.scroll.y, 0.0);
+    assert_eq!(app.sel, (0, 1));
+
+    // 1. Undo 0-match filter with footer below r2: MUST stay at scroll.y == 0.0 (NOT jump to row 10,001!).
+    assert!(app.apply_undo(false));
+    assert!(app.wb.sheet(0).hidden_rows.is_empty());
+    assert_eq!(
+        app.doc.view.scroll.y, 0.0,
+        "undoing frozen 0-match filter with footer below r2 must stay at scroll.y == 0.0"
+    );
+    assert_eq!(app.doc.view.scroll.x, 140.0);
+
+    // 2. Redo 0-match filter, then clear_filter_criteria: MUST stay at scroll.y == 0.0!
+    assert!(app.apply_undo(true));
+    assert_eq!(app.wb.sheet(0).hidden_rows.len(), 10_000);
+    assert_eq!(app.doc.view.scroll.y, 0.0);
+    assert!(app.clear_filter_criteria());
+    assert!(app.wb.sheet(0).hidden_rows.is_empty());
+    assert_eq!(
+        app.doc.view.scroll.y, 0.0,
+        "clearing frozen 0-match filter with footer below r2 must stay at scroll.y == 0.0"
+    );
+    assert_eq!(app.doc.view.scroll.x, 140.0);
+
+    // 3. Undo clear (back to 0-match), then disable_filter: MUST stay at scroll.y == 0.0!
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).hidden_rows.len(), 10_000);
+    assert_eq!(app.doc.view.scroll.y, 0.0);
+    assert!(app.disable_filter());
+    assert!(app.wb.sheet(0).hidden_rows.is_empty());
+    assert_eq!(
+        app.doc.view.scroll.y, 0.0,
+        "disabling frozen 0-match filter with footer below r2 must stay at scroll.y == 0.0"
+    );
+    assert_eq!(app.doc.view.scroll.x, 140.0);
+}
+
+#[test]
+fn page_layout_and_page_break_preview_do_not_map_page_canvas_scroll_through_row_axes() {
+    let _env = crate::test_env::TestEnv::new("filter-viewport-page-modes");
+    let ctx = egui::Context::default();
+
+    for view_mode in [1u8, 2u8] {
+        let mut app = make_app(&ctx);
+        populate_10k_sheet(&mut app, 0, 2_000, 5);
+        app.doc.view.view_mode = view_mode;
+        let range = (0, 0, 2_000, 2);
+
+        // 1. Applying a filter in page view resets scroll.y = 0.0, preserves scroll.x, clears scroll_target, relocates hidden sel.
+        app.doc.view.scroll = egui::vec2(160.0, 2_500.0);
+        app.interaction.scroll_target = Some(egui::vec2(160.0, 3_000.0));
+        app.sel = (2, 1); // row 2 is "OTHER" -> becomes hidden
+        app.sel_end = (2, 1);
+        apply_popup_search_enter(&mut app, &ctx, range, 0, "MATCH");
+        assert_eq!(app.doc.view.scroll.y, 0.0, "view_mode={view_mode}: apply resets scroll.y to 0");
+        assert_eq!(app.doc.view.scroll.x, 160.0);
+        assert!(app.interaction.scroll_target.is_none());
+        assert_eq!(app.sel, (5, 1), "view_mode={view_mode}: hidden sel relocates to first match");
+
+        // 2. Clearing filter in page view preserves page-canvas scroll (does NOT feed page px into rows.pos/index_at!).
+        app.doc.view.scroll = egui::vec2(160.0, 1_450.0);
+        app.interaction.scroll_target = Some(egui::vec2(160.0, 1_500.0));
+        app.sel = (5, 1);
+        app.sel_end = (5, 1);
+        assert!(app.clear_filter_criteria());
+        assert_eq!(
+            app.doc.view.scroll,
+            egui::vec2(160.0, 1_450.0),
+            "view_mode={view_mode}: clear must not corrupt page-canvas scroll via normal-grid rows.pos"
+        );
+        assert!(app.interaction.scroll_target.is_none());
+
+        // 3. Undo clear (re-applies filter hiding row 2) in page view preserves page-canvas scroll and relocates hidden sel.
+        app.sel = (2, 1);
+        app.sel_end = (2, 1);
+        app.doc.view.scroll = egui::vec2(160.0, 1_234.0);
+        assert!(app.apply_undo(false));
+        assert_eq!(app.doc.view.scroll, egui::vec2(160.0, 1_234.0));
+        assert_eq!(app.sel, (5, 1), "view_mode={view_mode}: hidden sel still relocated on undo/redo");
+
+        // 4. Right-click cell filter in page view does NOT map page-canvas scroll through row axes.
+        assert!(app.clear_filter_criteria());
+        app.sel = (1_500, 0);
+        app.sel_end = (1_500, 0);
+        app.doc.view.scroll = egui::vec2(95.0, 888.0);
+        app.interaction.scroll_target = Some(egui::vec2(95.0, 900.0));
+        app.filter_by_cell_value();
+        assert_eq!(app.doc.view.scroll, egui::vec2(95.0, 888.0));
+        assert!(app.interaction.scroll_target.is_none());
+
+        // 5. Remote collab filter in page view does NOT corrupt page-canvas scroll or steal sel.
+        let before = app.wb.sheet(0).ordinary_filter().cloned();
+        let kind = SheetMetaKind::SheetFilter {
+            before: before.as_ref().map(|f| Box::new(OverlayFilter::capture(f))),
+            after: Some(Box::new(OverlayFilter::capture(&Filter::new(0, 0, 2_000, 2)))),
+            before_hidden: None,
+            after_hidden: None,
+        };
+        app.doc.view.scroll = egui::vec2(95.0, 777.0);
+        app.sel = (1_500, 0);
+        app.apply_remote_sheet_meta(0, kind, false, false, false);
+        assert_eq!(app.doc.view.scroll, egui::vec2(95.0, 777.0));
+        assert_eq!(app.sel, (1_500, 0));
+    }
+}
