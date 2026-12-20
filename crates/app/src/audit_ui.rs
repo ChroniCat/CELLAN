@@ -872,7 +872,7 @@ fn run_audit_sync_verify_slot(slot: &AuditSyncVerifySlot) {
     if cancelled_early || is_cancelled() {
         crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
     } else if let Ok(log) = AuditLog::decode_base64(&payload_b64) {
-        let arc = Arc::new(log);
+        let arc = log.into_shared();
         if is_cancelled() {
             crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
         } else {
@@ -2577,7 +2577,7 @@ impl SheetApp {
                     sheetcore::revision::now_ms(),
                 )
                 .map_err(|e| format!("升级严格防篡改失败：{e:#}"))?;
-            let arc = Arc::new(upgraded);
+            let arc = upgraded.into_shared();
             for sh in self.wb.sheets.iter_mut() {
                 sh.audit_sheet_idx = arc.resolve_sheet_slot_by_name(&sh.name);
             }
@@ -2614,7 +2614,7 @@ impl SheetApp {
             strict,
         )
         .map_err(|e| format!("开启防篡改审计失败：{e:#}"))?;
-        let arc = Arc::new(log);
+        let arc = log.into_shared();
         for sh in self.wb.sheets.iter_mut() {
             sh.audit_sheet_idx = arc.resolve_sheet_slot_by_name(&sh.name);
         }
@@ -2705,7 +2705,7 @@ impl SheetApp {
             strict,
         ) {
             Ok(log) => {
-                let arc = Arc::new(log);
+                let arc = log.into_shared();
                 arc.bind_workbook_sheets(&mut self.wb);
                 self.wb.audit.log = Some(arc.clone());
                 self.wb.audit.stripped_marker = None;

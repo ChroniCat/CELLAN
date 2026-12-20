@@ -1073,7 +1073,7 @@ pub fn verify_after_clean_save(
     my_pubkey: Option<&str>,
 ) -> AuditVerification {
     let path_hash = path.map(normalized_path_hash);
-    let embedded_bytes = log.encode_compact_bytes().map(|b| b.len()).unwrap_or(0);
+    let embedded_bytes = log.encoded_compact_len().unwrap_or(0);
     let mut verification = AuditVerification {
         severity: AuditSeverity::Verified,
         strict_tamper_alert: log.is_strict_tamper_alert(),

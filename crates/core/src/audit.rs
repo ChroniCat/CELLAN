@@ -1019,13 +1019,47 @@ pub struct AuditLog {
     compact_cache: CompactBytesCache,
 }
 
-#[derive(Default)]
-struct CompactBytesCache(std::sync::Mutex<Option<(u128, Arc<[u8]>)>>);
+#[derive(Clone)]
+struct CompactCacheEntry {
+    epoch: u64,
+    fp: Option<u128>,
+    bytes: Arc<[u8]>,
+}
+
+struct CompactBytesCache {
+    epoch: u64,
+    sealed: bool,
+    cached: std::sync::Mutex<Option<CompactCacheEntry>>,
+}
+
+impl Default for CompactBytesCache {
+    fn default() -> Self {
+        Self {
+            epoch: 1,
+            sealed: false,
+            cached: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl CompactBytesCache {
+    #[inline]
+    fn mark_mutated(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        self.sealed = false;
+        *self.cached.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 
 impl Clone for CompactBytesCache {
     fn clone(&self) -> Self {
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        Self(std::sync::Mutex::new(guard.clone()))
+        let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        let carried = guard.as_ref().filter(|e| e.fp.is_some()).cloned();
+        Self {
+            epoch: self.epoch.wrapping_add(1).max(1),
+            sealed: false,
+            cached: std::sync::Mutex::new(carried),
+        }
     }
 }
 
@@ -1039,6 +1073,12 @@ impl std::fmt::Debug for CompactBytesCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CompactBytesCache(..)")
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPACT_ENCODE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COMPACT_KEY_SCAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct FastFp128 {
@@ -3017,6 +3057,15 @@ impl AuditLog {
     /// 将当前审计链升级为严格防篡改告警模式（下一次保存签入 `strict_alert = true` 的不可抵赖提交）
     pub fn set_strict_tamper_alert(&mut self) {
         self.strict_tamper_alert = true;
+        self.compact_cache.mark_mutated();
+    }
+
+    /// 封装为不可变共享 `Arc<AuditLog>` 并封存紧凑字节缓存版本号：
+    /// 后续 `encode_base64` / `encoded_compact_len` / `encode_compact_bytes` 在 O(1) 校验版本号命中缓存，
+    /// 彻底省去 `compact_cache_key` 对 `commits + blame` 的线性全扫。
+    pub fn into_shared(mut self) -> Arc<Self> {
+        self.compact_cache.sealed = true;
+        Arc::new(self)
     }
 
     pub fn head_seq(&self) -> u64 {
@@ -3053,6 +3102,7 @@ impl AuditLog {
         let idx = self.author_dict.len().min(u16::MAX as usize) as u16;
         if self.author_dict.len() < u16::MAX as usize {
             self.author_dict.push(author);
+            self.compact_cache.mark_mutated();
         }
         idx
     }
@@ -3064,6 +3114,7 @@ impl AuditLog {
         let idx = self.author_dict.len().min(u16::MAX as usize) as u16;
         if self.author_dict.len() < u16::MAX as usize {
             self.author_dict.push(author.clone());
+            self.compact_cache.mark_mutated();
         }
         idx
     }
@@ -3082,6 +3133,7 @@ impl AuditLog {
         let idx = self.sheet_dict.len().min(u16::MAX as usize) as u16;
         if self.sheet_dict.len() < u16::MAX as usize {
             self.sheet_dict.push(name.to_string());
+            self.compact_cache.mark_mutated();
         }
         idx
     }
@@ -3155,6 +3207,7 @@ impl AuditLog {
         }
         next.sort_unstable_by_key(|b| (b.sheet_idx, b.row, b.col));
         self.blame = next;
+        self.compact_cache.mark_mutated();
     }
 
     /// 按表名同步平移 Blame 坐标（兼容旧调用方）
@@ -3481,6 +3534,7 @@ impl AuditLog {
 
         // 4. 归并有序 Blame（内存有界、百万格批量操作 O(MAX_BLAME_ENTRIES)）
         blame_collector.finish_into(&mut self.blame, seq);
+        self.compact_cache.mark_mutated();
 
         // 若超限，自动执行滚动折叠（保留链条连续性，同时产生可导出冷归档包）
         self.compact_if_needed(committer_idx, keypair, ts_ms)?;
@@ -3832,6 +3886,7 @@ impl AuditLog {
         self.commits.push(Arc::new(commit));
 
         blame_collector.finish_into(&mut self.blame, seq);
+        self.compact_cache.mark_mutated();
         self.compact_if_needed(committer_idx, keypair, ts_ms)?;
 
         Ok(Some(self.commits.last().map(Arc::as_ref).expect("commit just pushed")))
@@ -3850,8 +3905,13 @@ impl AuditLog {
 
         loop {
             let over_count = self.commits.len() > max_commits;
-            let cur_bytes = self.encoded_compact_len()?;
-            let over_bytes = cur_bytes > max_bytes;
+            // F50: Fold over-count commits BEFORE measuring compressed size so we never run a
+            // throwaway JSON + Varint + Level-6 DEFLATE pass on commits we are about to drain.
+            let over_bytes = if over_count {
+                false
+            } else {
+                self.encode_compact_shared_mut()?.len() > max_bytes
+            };
             if !over_count && !over_bytes {
                 break;
             }
@@ -3876,6 +3936,7 @@ impl AuditLog {
                         idx += 1;
                         keep
                     });
+                    self.compact_cache.mark_mutated();
                     compacted_any = true;
                     continue;
                 }
@@ -3934,6 +3995,7 @@ impl AuditLog {
                 commits: folded,
             }));
             self.rollups.push(rollup);
+            self.compact_cache.mark_mutated();
             compacted_any = true;
         }
 
@@ -4619,6 +4681,8 @@ impl AuditLog {
     }
 
     fn compact_cache_key(&self) -> u128 {
+        #[cfg(test)]
+        COMPACT_KEY_SCAN_CALLS.with(|c| c.set(c.get() + 1));
         let mut fp = FastFp128::new();
         fp.mix_u64(u64::from(self.version));
         fp.mix_str(&self.doc_id);
@@ -4725,26 +4789,73 @@ impl AuditLog {
         fp.finish()
     }
 
-    fn encode_compact_shared(&self) -> Result<Arc<[u8]>> {
-        let key = self.compact_cache_key();
-        {
-            let guard = self.compact_cache.0.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_key, bytes)) = guard.as_ref()
-                && *cached_key == key
-            {
-                return Ok(Arc::clone(bytes));
-            }
-        }
+    fn encode_compact_fresh(&self) -> Result<Arc<[u8]>> {
+        #[cfg(test)]
+        COMPACT_ENCODE_CALLS.with(|c| c.set(c.get() + 1));
         let mut out = Vec::with_capacity(PAYLOAD_MAGIC.len() + 1024);
         out.extend_from_slice(PAYLOAD_MAGIC);
         let out = self.encode_compact_into(out)?;
-        let shared: Arc<[u8]> = Arc::from(out);
-        let mut guard = self.compact_cache.0.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some((key, Arc::clone(&shared)));
+        Ok(Arc::from(out))
+    }
+
+    /// Mutable-receiver fast path (e.g. `compact_if_needed`): keys by monotonic mutation epoch
+    /// without linearly scanning `commits + blame` to compute a fingerprint.
+    fn encode_compact_shared_mut(&mut self) -> Result<Arc<[u8]>> {
+        let epoch = self.compact_cache.epoch;
+        if let Some(entry) = self.compact_cache.cached.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && entry.epoch == epoch
+        {
+            return Ok(Arc::clone(&entry.bytes));
+        }
+        let shared = self.encode_compact_fresh()?;
+        *self.compact_cache.cached.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(CompactCacheEntry {
+            epoch,
+            fp: None,
+            bytes: Arc::clone(&shared),
+        });
         Ok(shared)
     }
 
-    fn encoded_compact_len(&self) -> Result<usize> {
+    fn encode_compact_shared(&self) -> Result<Arc<[u8]>> {
+        if self.compact_cache.sealed {
+            let epoch = self.compact_cache.epoch;
+            {
+                let guard = self.compact_cache.cached.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.as_ref()
+                    && entry.epoch == epoch
+                {
+                    return Ok(Arc::clone(&entry.bytes));
+                }
+            }
+            let shared = self.encode_compact_fresh()?;
+            let mut guard = self.compact_cache.cached.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(CompactCacheEntry {
+                epoch,
+                fp: None,
+                bytes: Arc::clone(&shared),
+            });
+            return Ok(shared);
+        }
+        let key = self.compact_cache_key();
+        {
+            let guard = self.compact_cache.cached.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_ref()
+                && entry.fp == Some(key)
+            {
+                return Ok(Arc::clone(&entry.bytes));
+            }
+        }
+        let shared = self.encode_compact_fresh()?;
+        let mut guard = self.compact_cache.cached.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CompactCacheEntry {
+            epoch: self.compact_cache.epoch,
+            fp: Some(key),
+            bytes: Arc::clone(&shared),
+        });
+        Ok(shared)
+    }
+
+    pub fn encoded_compact_len(&self) -> Result<usize> {
         Ok(self.encode_compact_shared()?.len())
     }
 
@@ -4808,13 +4919,18 @@ impl AuditLog {
 
     fn repair_legacy_float_drift(&mut self) {
         let doc_id = self.doc_id.clone();
+        let mut repaired_any = false;
         for c in &mut self.commits {
             if c.cells
                 .iter()
                 .any(|ch| matches!(ch.before, AuditSnap::Num(_)) || matches!(ch.after, AuditSnap::Num(_)))
+                && repair_legacy_float_drift_commit(&doc_id, &self.author_dict, Arc::make_mut(c))
             {
-                let _ = repair_legacy_float_drift_commit(&doc_id, &self.author_dict, Arc::make_mut(c));
+                repaired_any = true;
             }
+        }
+        if repaired_any {
+            self.compact_cache.mark_mutated();
         }
     }
 
@@ -7989,5 +8105,80 @@ mod tests {
         let arch_json = serde_json::to_vec(arch_before.as_ref()).unwrap();
         let decoded_arch: AuditColdArchive = serde_json::from_slice(&arch_json).unwrap();
         assert!(log.verify_cold_archive(&decoded_arch).valid);
+    }
+
+    #[test]
+    fn compact_over_count_skips_pre_fold_encode_and_sealed_arc_skips_key_scan() {
+        let kp = generate_keypair().unwrap();
+        let alice = test_author("张三", &kp);
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        let mut log = AuditLog::enable(&wb, alice.clone(), &kp, 1_700_000_000_000).unwrap();
+        log.max_detailed_commits = 4;
+
+        // Bring commits right to max_detailed_commits = 4.
+        for step in 1..=3u32 {
+            let base = wb.clone();
+            wb.sheets[0].set(step, 0, Cell { value: Value::Number(step as f64), formula: None });
+            let diff = compute_net_diff(&base, &wb, &alice, &HashMap::new(), &[]);
+            log.append_commit(
+                &wb,
+                alice.clone(),
+                &kp,
+                "保存",
+                &diff,
+                &[],
+                None,
+                1_700_000_000_000 + step as u64 * 1000,
+            )
+            .unwrap();
+        }
+        assert_eq!(log.commits.len(), 4);
+
+        // Next commit triggers over_count (5 > 4): must fold BEFORE compressing, so only ONE
+        // DEFLATE encode runs (the post-fold size check) and ZERO linear compact_cache_key scans.
+        let base = wb.clone();
+        wb.sheets[0].set(4, 0, Cell { value: Value::Number(4.0), formula: None });
+        let diff = compute_net_diff(&base, &wb, &alice, &HashMap::new(), &[]);
+        let enc_before = COMPACT_ENCODE_CALLS.with(|c| c.get());
+        let scan_before = COMPACT_KEY_SCAN_CALLS.with(|c| c.get());
+        log.append_commit(&wb, alice, &kp, "保存", &diff, &[], None, 1_700_000_005_000)
+            .unwrap();
+        let enc_after_compact = COMPACT_ENCODE_CALLS.with(|c| c.get());
+        let scan_after_compact = COMPACT_KEY_SCAN_CALLS.with(|c| c.get());
+        assert_eq!(log.rollups.len(), 1);
+        assert_eq!(
+            enc_after_compact - enc_before,
+            1,
+            "over_count compaction must fold before encoding (1 encode instead of 2)"
+        );
+        assert_eq!(
+            scan_after_compact - scan_before,
+            0,
+            "compact_if_needed must not run linear compact_cache_key scan"
+        );
+
+        // Sealing into Arc<AuditLog> reuses the post-fold compressed bytes across encode_base64,
+        // encoded_compact_len, and encode_compact_bytes with 0 re-encodes and 0 key scans.
+        let shared = log.into_shared();
+        let b64 = shared.encode_base64().unwrap();
+        let len = shared.encoded_compact_len().unwrap();
+        let raw = shared.encode_compact_bytes().unwrap();
+        assert_eq!(len, raw.len());
+        assert_eq!(
+            COMPACT_ENCODE_CALLS.with(|c| c.get()),
+            enc_after_compact,
+            "sealed Arc<AuditLog> must hit epoch cache without re-encoding"
+        );
+        assert_eq!(
+            COMPACT_KEY_SCAN_CALLS.with(|c| c.get()),
+            scan_after_compact,
+            "sealed Arc<AuditLog> must validate by epoch without scanning commits/blame"
+        );
+        let decoded = AuditLog::decode_base64(&b64).unwrap();
+        assert_eq!(decoded.commits, shared.commits);
+        assert_eq!(decoded.rollups, shared.rollups);
+        assert_eq!(decoded.blame, shared.blame);
+        assert!(decoded.last_compacted.is_none());
     }
 }

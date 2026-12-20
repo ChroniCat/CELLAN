@@ -2399,7 +2399,7 @@ impl DocumentTasks {
                     match enable_res {
                         Ok(init_log) => {
                             init_log.bind_workbook_sheets(&mut snapshot);
-                            snapshot.audit.log = Some(std::sync::Arc::new(init_log));
+                            snapshot.audit.log = Some(init_log.into_shared());
                             snapshot.audit.stripped_marker = None;
                             snapshot.audit.parse_error = None;
                         }
@@ -2461,7 +2461,7 @@ impl DocumentTasks {
                         ) {
                             Ok(Some(_)) => {
                                 next_log.bind_workbook_sheets(&mut snapshot);
-                                snapshot.audit.log = Some(std::sync::Arc::new(next_log));
+                                snapshot.audit.log = Some(next_log.into_shared());
                                 snapshot.audit.stripped_marker = None;
                                 snapshot.audit.parse_error = None;
                             }
@@ -2523,7 +2523,7 @@ impl DocumentTasks {
                             ) {
                                 Ok(_) => {
                                     next_log.bind_workbook_sheets(&mut snapshot);
-                                    snapshot.audit.log = Some(std::sync::Arc::new(next_log));
+                                    snapshot.audit.log = Some(next_log.into_shared());
                                     snapshot.audit.stripped_marker = None;
                                     snapshot.audit.parse_error = None;
                                 }
