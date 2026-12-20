@@ -383,6 +383,25 @@ impl ReferenceResize {
         matches!(self.mode, ReferenceDragMode::Move { .. })
     }
 
+    /// 拖拽公式引用角柄缩放时返回当前覆盖的闭区间 `(r1, c1, r2, c2)`（平移模式返回 `None`）。
+    pub fn resize_rect(&self, point: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+        let ReferenceDragMode::Resize { fixed } = self.mode else {
+            return None;
+        };
+        let point = (point.0.min(MAX_REF_ROW), point.1.min(MAX_REF_COL));
+        let tail = self.token.rsplit('!').next().unwrap_or(&self.token);
+        match axis_pair(tail) {
+            Some((true, _, _)) => Some((0, fixed.1.min(point.1), MAX_REF_ROW, fixed.1.max(point.1))),
+            Some((false, _, _)) => Some((fixed.0.min(point.0), 0, fixed.0.max(point.0), MAX_REF_COL)),
+            None => Some((
+                fixed.0.min(point.0),
+                fixed.1.min(point.1),
+                fixed.0.max(point.0),
+                fixed.1.max(point.1),
+            )),
+        }
+    }
+
     pub fn should_update(&mut self, pointer: egui::Pos2) -> bool {
         if !self.committed && pointer.distance(self.press) >= 3.0 {
             self.committed = true;

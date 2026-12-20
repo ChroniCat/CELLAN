@@ -2367,6 +2367,149 @@ fn fx_expanded_wrap_width(ed_rect_w: f32, scroll_alloc_w: f32) -> f32 {
     (inner_w - scroll_alloc_w - 8.0).max(40.0)
 }
 
+fn expand_single_merge_for_name_box(
+    rd: &FramePipelineRef<'_>,
+    rect: (u32, u32, u32, u32),
+) -> (u32, u32, u32, u32) {
+    if rect.0 == rect.2 && rect.1 == rect.3 {
+        rd.caches
+            .cf_inputs
+            .merges
+            .at(rect.0, rect.1)
+            .unwrap_or(rect)
+    } else {
+        rect
+    }
+}
+
+/// 拖拽选区、拖选行号/列标、拖拽填充柄或拖选公式引用期间，在名称框实时显示紧凑行列维度；
+/// 松开按键或按 Esc 取消后立即返回 `None` 恢复单元格坐标或定义名称。
+fn active_drag_name_box_label(
+    ctx: &egui::Context,
+    rd: &FramePipelineRef<'_>,
+    sel_rect: (u32, u32, u32, u32),
+) -> Option<String> {
+    if rd.interaction.drag_cancelled_until_release
+        || rd.chrome.dialog_modal
+        || rd.chrome.palette_open
+        || rd.chrome.file_menu_open
+        || rd.interaction.col_drag.is_some()
+        || rd.interaction.row_drag.is_some()
+        || rd.interaction.chart_drag.is_some()
+        || rd.interaction.pic_drag.is_some()
+        || rd.interaction.tb_drag.is_some()
+        || rd.interaction.cell_move.is_some()
+        || rd.interaction.header_move.is_some()
+    {
+        return None;
+    }
+    let (primary_down, any_down) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.any_down()));
+    if let Some(drag) = rd.interaction.header_sel_drag.as_ref() {
+        if any_down && drag.deselect.is_none() {
+            return Some(if drag.is_row {
+                crate::grid::format_name_box_drag_dim(
+                    sel_rect.2 - sel_rect.0 + 1,
+                    0,
+                    true,
+                    false,
+                )
+            } else {
+                crate::grid::format_name_box_drag_dim(
+                    0,
+                    sel_rect.3 - sel_rect.1 + 1,
+                    false,
+                    true,
+                )
+            });
+        }
+        return None;
+    }
+    if !primary_down {
+        return None;
+    }
+    if let Some((dir, rr, cc)) = rd.interaction.fill_drag {
+        let (sr1, sc1, sr2, sc2) = expand_single_merge_for_name_box(rd, sel_rect);
+        if dir == 0 && (rr > sr2 || rr < sr1) {
+            let rows = if rr > sr2 { rr - sr1 + 1 } else { sr2 - rr + 1 };
+            return Some(crate::grid::format_name_box_drag_dim(
+                rows,
+                sc2 - sc1 + 1,
+                false,
+                false,
+            ));
+        }
+        if dir == 1 && (cc > sc2 || cc < sc1) {
+            let cols = if cc > sc2 { cc - sc1 + 1 } else { sc2 - cc + 1 };
+            return Some(crate::grid::format_name_box_drag_dim(
+                sr2 - sr1 + 1,
+                cols,
+                false,
+                false,
+            ));
+        }
+        return None;
+    }
+    if rd.editor.pick_drag != crate::grid::FormulaPickDrag::None
+        && let Some((r1, c1, r2, c2)) = rd.editor.pick_rect
+    {
+        if c1 == 0 && c2 >= sheetcore::sync::MAX_COLS - 1 {
+            return Some(crate::grid::format_name_box_drag_dim(
+                r2 - r1 + 1,
+                0,
+                true,
+                false,
+            ));
+        }
+        if r1 == 0 && r2 >= sheetcore::sync::MAX_ROWS - 1 {
+            return Some(crate::grid::format_name_box_drag_dim(
+                0,
+                c2 - c1 + 1,
+                false,
+                true,
+            ));
+        }
+        if r2 > r1 || c2 > c1 {
+            return Some(crate::grid::format_name_box_drag_dim(
+                r2 - r1 + 1,
+                c2 - c1 + 1,
+                false,
+                false,
+            ));
+        }
+        return None;
+    }
+    if rd.interaction.grid_press.is_some()
+        && !matches!(
+            rd.interaction.grid_press_mode,
+            crate::grid::GridPressMode::Hyperlink { .. }
+                | crate::grid::GridPressMode::CtrlDeselect { .. }
+        )
+    {
+        let rect = expand_single_merge_for_name_box(rd, sel_rect);
+        if rect.2 > rect.0 || rect.3 > rect.1 {
+            let same_as_anchor = match rd.interaction.grid_press_mode {
+                crate::grid::GridPressMode::Replace { anchor }
+                | crate::grid::GridPressMode::CtrlAdd { anchor } => {
+                    rect == expand_single_merge_for_name_box(
+                        rd,
+                        (anchor.0, anchor.1, anchor.0, anchor.1),
+                    )
+                }
+                _ => false,
+            };
+            if !same_as_anchor {
+                return Some(crate::grid::format_name_box_drag_dim(
+                    rect.2 - rect.0 + 1,
+                    rect.3 - rect.1 + 1,
+                    false,
+                    false,
+                ));
+            }
+        }
+    }
+    None
+}
+
 fn resolve_formula_bar_idle_text(
     host: &mut impl FramePipelineHost,
     r: u32,
@@ -3340,10 +3483,15 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 );
                 let (r, c) = host.ctx().sel;
                 if !host.ctx().editor.name_edit {
-                    let next_name = if let Some(def_name) = host.matching_defined_name_for_sel() {
+                    let sel_rect = host.sel_rect();
+                    let next_name = if let Some(drag_dim) =
+                        active_drag_name_box_label(ctx, &host.ctx(), sel_rect)
+                    {
+                        drag_dim
+                    } else if let Some(def_name) = host.matching_defined_name_for_sel() {
                         def_name
                     } else {
-                        let (r1, c1, r2, c2) = host.sel_rect();
+                        let (r1, c1, r2, c2) = sel_rect;
                         if (r1, c1) == (r2, c2) {
                             cell_name(r, c)
                         } else {

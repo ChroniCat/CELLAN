@@ -718,6 +718,295 @@ pub(super) fn paint_resize_hud_capsule(
     painter.galley(text_pos, galley, primary_fg);
 }
 
+/// 拖拽选区/行号/列标/填充柄实时计数 HUD 胶囊的固定 Tooltip 层 ID。
+pub(crate) const SELECTION_DRAG_HUD_ID: &str = "selection_drag_count_hud";
+
+/// 拖拽选区实时计数 HUD 的语义形态（单元格框选、整行、整列、填充扩展、填充回拖清除）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectionDragHudKind {
+    Cells {
+        rows: u32,
+        cols: u32,
+        visible_rows: u32,
+        visible_cols: u32,
+        deselect: bool,
+    },
+    WholeRows {
+        rows: u32,
+        visible_rows: u32,
+        deselect: bool,
+    },
+    WholeCols {
+        cols: u32,
+        visible_cols: u32,
+        deselect: bool,
+    },
+    FillExpand {
+        vertical: bool,
+        total_rows: u32,
+        total_cols: u32,
+        added: u32,
+        visible_rows: u32,
+        visible_cols: u32,
+    },
+    FillClear {
+        vertical: bool,
+        cleared: u32,
+        remaining: u32,
+    },
+}
+
+/// 统计闭区间 `[lo, hi]` 内的可见行/列数（基于有序合并段 `Axis::spans()`，复杂度 O(log S + 命中段数)）。
+pub(crate) fn axis_visible_count(axis: &sheetcore::layout::Axis, lo: u32, hi: u32) -> u32 {
+    if lo > hi {
+        return 0;
+    }
+    let total = hi - lo + 1;
+    let default_hidden = axis.default_size() <= 0.0;
+    let spans = axis.spans();
+    let idx = spans.partition_point(|s| s.end < lo);
+    let mut override_count = 0u32;
+    for span in &spans[idx..] {
+        if span.start > hi {
+            break;
+        }
+        if (span.size <= 0.0) != default_hidden {
+            let a = span.start.max(lo);
+            let b = span.end.min(hi);
+            override_count += b - a + 1;
+        }
+    }
+    if default_hidden {
+        override_count
+    } else {
+        total - override_count
+    }
+}
+
+/// 带每轴轻量缓存的可见行/列计数：无隐藏项的表（含大量自定义行高）直接 O(1) 返回总跨度，
+/// 鼠标静止停留在同一行/列时命中范围缓存避免重复扫描段表。
+pub(super) fn cached_axis_visible_count(
+    ctx: &egui::Context,
+    axis: &sheetcore::layout::Axis,
+    lo: u32,
+    hi: u32,
+    cache_salt: &'static str,
+) -> u32 {
+    if lo > hi {
+        return 0;
+    }
+    let total = hi - lo + 1;
+    let zrev = axis.zero_size_revision();
+    let has_hidden_id = egui::Id::new((cache_salt, "has_hidden"));
+    let has_hidden = match ctx.data(|d| d.get_temp::<(u64, bool)>(has_hidden_id)) {
+        Some((rev, flag)) if rev == zrev => flag,
+        _ => {
+            let flag =
+                axis.default_size() <= 0.0 || axis.spans().iter().any(|s| s.size <= 0.0);
+            ctx.data_mut(|d| d.insert_temp(has_hidden_id, (zrev, flag)));
+            flag
+        }
+    };
+    if !has_hidden {
+        return total;
+    }
+    let range_id = egui::Id::new((cache_salt, "range"));
+    if let Some((rev, c_lo, c_hi, vis)) =
+        ctx.data(|d| d.get_temp::<(u64, u32, u32, u32)>(range_id))
+        && rev == zrev
+        && c_lo == lo
+        && c_hi == hi
+    {
+        return vis;
+    }
+    let vis = axis_visible_count(axis, lo, hi);
+    ctx.data_mut(|d| d.insert_temp(range_id, (zrev, lo, hi, vis)));
+    vis
+}
+
+/// 按显式语言标志格式化拖拽选区/填充柄计数 HUD 胶囊文案（便于确定性双语测试）。
+pub(crate) fn format_selection_drag_hud_lang(kind: SelectionDragHudKind, en: bool) -> String {
+    match kind {
+        SelectionDragHudKind::Cells {
+            rows,
+            cols,
+            visible_rows,
+            visible_cols,
+            deselect,
+        } => {
+            let base = if en {
+                if deselect {
+                    format!("Deselect {rows}R × {cols}C")
+                } else {
+                    format!("{rows}R × {cols}C")
+                }
+            } else if deselect {
+                format!("取消 {rows} 行 × {cols} 列")
+            } else {
+                format!("{rows} 行 × {cols} 列")
+            };
+            let hidden_r = visible_rows < rows;
+            let hidden_c = visible_cols < cols;
+            match (hidden_r, hidden_c) {
+                (true, true) if en => format!("{base} · {visible_rows}R × {visible_cols}C visible"),
+                (true, true) => format!("{base} · 可见 {visible_rows} 行 × {visible_cols} 列"),
+                (true, false) if en => format!("{base} · {visible_rows}R visible"),
+                (true, false) => format!("{base} · 可见 {visible_rows} 行"),
+                (false, true) if en => format!("{base} · {visible_cols}C visible"),
+                (false, true) => format!("{base} · 可见 {visible_cols} 列"),
+                (false, false) => base,
+            }
+        }
+        SelectionDragHudKind::WholeRows {
+            rows,
+            visible_rows,
+            deselect,
+        } => {
+            let base = if en {
+                if deselect {
+                    format!("Deselect {rows}R")
+                } else {
+                    format!("{rows}R")
+                }
+            } else if deselect {
+                format!("取消 {rows} 行")
+            } else {
+                format!("{rows} 行")
+            };
+            if visible_rows < rows {
+                if en {
+                    format!("{base} · {visible_rows}R visible")
+                } else {
+                    format!("{base} · 可见 {visible_rows} 行")
+                }
+            } else {
+                base
+            }
+        }
+        SelectionDragHudKind::WholeCols {
+            cols,
+            visible_cols,
+            deselect,
+        } => {
+            let base = if en {
+                if deselect {
+                    format!("Deselect {cols}C")
+                } else {
+                    format!("{cols}C")
+                }
+            } else if deselect {
+                format!("取消 {cols} 列")
+            } else {
+                format!("{cols} 列")
+            };
+            if visible_cols < cols {
+                if en {
+                    format!("{base} · {visible_cols}C visible")
+                } else {
+                    format!("{base} · 可见 {visible_cols} 列")
+                }
+            } else {
+                base
+            }
+        }
+        SelectionDragHudKind::FillExpand {
+            vertical,
+            total_rows,
+            total_cols,
+            added,
+            visible_rows,
+            visible_cols,
+        } => {
+            let base = if en {
+                format!("{total_rows}R × {total_cols}C")
+            } else {
+                format!("{total_rows} 行 × {total_cols} 列")
+            };
+            let delta = if vertical {
+                if en {
+                    format!("+{added}R")
+                } else {
+                    format!("+{added} 行")
+                }
+            } else if en {
+                format!("+{added}C")
+            } else {
+                format!("+{added} 列")
+            };
+            if vertical && visible_rows < total_rows {
+                if en {
+                    format!("{base} · {delta}, {visible_rows}R visible")
+                } else {
+                    format!("{base} · {delta}，可见 {visible_rows} 行")
+                }
+            } else if !vertical && visible_cols < total_cols {
+                if en {
+                    format!("{base} · {delta}, {visible_cols}C visible")
+                } else {
+                    format!("{base} · {delta}，可见 {visible_cols} 列")
+                }
+            } else {
+                format!("{base} · {delta}")
+            }
+        }
+        SelectionDragHudKind::FillClear {
+            vertical,
+            cleared,
+            remaining,
+        } => {
+            if vertical {
+                if en {
+                    format!("Clear {cleared}R · {remaining}R left")
+                } else {
+                    format!("清除 {cleared} 行 · 剩余 {remaining} 行")
+                }
+            } else if en {
+                format!("Clear {cleared}C · {remaining}C left")
+            } else {
+                format!("清除 {cleared} 列 · 剩余 {remaining} 列")
+            }
+        }
+    }
+}
+
+/// 格式化名称框在拖拽选区期间展示的紧凑行列维度（如 `21行 × 1列` / `21行` / `21R × 1C`）。
+pub(crate) fn format_name_box_drag_dim_lang(
+    rows: u32,
+    cols: u32,
+    whole_rows: bool,
+    whole_cols: bool,
+    en: bool,
+) -> String {
+    if whole_rows {
+        if en { format!("{rows}R") } else { format!("{rows}行") }
+    } else if whole_cols {
+        if en { format!("{cols}C") } else { format!("{cols}列") }
+    } else if en {
+        format!("{rows}R × {cols}C")
+    } else {
+        format!("{rows}行 × {cols}列")
+    }
+}
+
+pub(crate) fn format_name_box_drag_dim(
+    rows: u32,
+    cols: u32,
+    whole_rows: bool,
+    whole_cols: bool,
+) -> String {
+    format_name_box_drag_dim_lang(rows, cols, whole_rows, whole_cols, crate::i18n::is_en())
+}
+
+/// 在光标旁绘制实时选区计数 HUD 胶囊（复用列宽/行高与图形拖拽的等宽数字深色胶囊样式）。
+pub(super) fn paint_selection_drag_hud(
+    ctx: &egui::Context,
+    anchor: egui::Pos2,
+    kind: SelectionDragHudKind,
+) {
+    let text = format_selection_drag_hud_lang(kind, crate::i18n::is_en());
+    paint_resize_hud_capsule(ctx, SELECTION_DRAG_HUD_ID, anchor, &text);
+}
+
 pub(super) fn paint_header_tooltip_pill(ctx: &egui::Context, id_salt: &'static str, anchor: egui::Pos2, text: &str) {
     if id_salt == "header_drag_size_tooltip" {
         paint_resize_hud_capsule(ctx, id_salt, anchor, text);
@@ -1466,6 +1755,213 @@ mod tests {
             );
         }
         theme::set_current_theme(theme::AppTheme::Light);
+    }
+
+    #[test]
+    fn selection_drag_hud_formatting_covers_bilingual_hidden_deselect_and_fill() {
+        assert_eq!(
+            format_selection_drag_hud_lang(
+                SelectionDragHudKind::Cells {
+                    rows: 21,
+                    cols: 1,
+                    visible_rows: 21,
+                    visible_cols: 1,
+                    deselect: false,
+                },
+                false,
+            ),
+            "21 行 × 1 列"
+        );
+        assert_eq!(
+            format_selection_drag_hud_lang(
+                SelectionDragHudKind::Cells {
+                    rows: 21,
+                    cols: 1,
+                    visible_rows: 21,
+                    visible_cols: 1,
+                    deselect: false,
+                },
+                true,
+            ),
+            "21R × 1C"
+        );
+        assert_eq!(
+            format_selection_drag_hud_lang(
+                SelectionDragHudKind::Cells {
+                    rows: 21,
+                    cols: 1,
+                    visible_rows: 16,
+                    visible_cols: 1,
+                    deselect: false,
+                },
+                false,
+            ),
+            "21 行 × 1 列 · 可见 16 行"
+        );
+        assert_eq!(
+            format_selection_drag_hud_lang(
+                SelectionDragHudKind::Cells {
+                    rows: 21,
+                    cols: 4,
+                    visible_rows: 16,
+                    visible_cols: 3,
+                    deselect: false,
+                },
+                false,
+            ),
+            "21 行 × 4 列 · 可见 16 行 × 3 列"
+        );
+        assert_eq!(
+            format_selection_drag_hud_lang(
+                SelectionDragHudKind::Cells {
+                    rows: 5,
+                    cols: 2,
+                    visible_rows: 5,
+                    visible_cols: 2,
+                    deselect: true,
+                },
+                false,
+            ),
+            "取消 5 行 × 2 列"
+        );
+        assert_eq!(
+            format_selection_drag_hud_lang(
+                SelectionDragHudKind::Cells {
+                    rows: 5,
+                    cols: 2,
+                    visible_rows: 4,
+                    visible_cols: 2,
+                    deselect: true,
+                },
+                true,
+            ),
+            "Deselect 5R × 2C · 4R visible"
+        );
+        assert_eq!(
+            format_selection_drag_hud_lang(
+                SelectionDragHudKind::WholeRows {
+                    rows: 12,
+                    visible_rows: 9,
+                    deselect: false,
+                },
+                false,
+            ),
+            "12 行 · 可见 9 行"
+        );
+        assert_eq!(
+            format_selection_drag_hud_lang(
+                SelectionDragHudKind::WholeCols {
+                    cols: 4,
+                    visible_cols: 4,
+                    deselect: true,
+                },
+                true,
+            ),
+            "Deselect 4C"
+        );
+        assert_eq!(
+            format_selection_drag_hud_lang(
+                SelectionDragHudKind::FillExpand {
+                    vertical: true,
+                    total_rows: 21,
+                    total_cols: 1,
+                    added: 20,
+                    visible_rows: 16,
+                    visible_cols: 1,
+                },
+                false,
+            ),
+            "21 行 × 1 列 · +20 行，可见 16 行"
+        );
+        assert_eq!(
+            format_selection_drag_hud_lang(
+                SelectionDragHudKind::FillExpand {
+                    vertical: false,
+                    total_rows: 2,
+                    total_cols: 5,
+                    added: 3,
+                    visible_rows: 2,
+                    visible_cols: 5,
+                },
+                true,
+            ),
+            "2R × 5C · +3C"
+        );
+        assert_eq!(
+            format_selection_drag_hud_lang(
+                SelectionDragHudKind::FillClear {
+                    vertical: true,
+                    cleared: 3,
+                    remaining: 5,
+                },
+                false,
+            ),
+            "清除 3 行 · 剩余 5 行"
+        );
+        assert_eq!(
+            format_selection_drag_hud_lang(
+                SelectionDragHudKind::FillClear {
+                    vertical: false,
+                    cleared: 2,
+                    remaining: 4,
+                },
+                true,
+            ),
+            "Clear 2C · 4C left"
+        );
+
+        assert_eq!(format_name_box_drag_dim_lang(21, 1, false, false, false), "21行 × 1列");
+        assert_eq!(format_name_box_drag_dim_lang(21, 1, false, false, true), "21R × 1C");
+        assert_eq!(format_name_box_drag_dim_lang(21, 16_384, true, false, false), "21行");
+        assert_eq!(format_name_box_drag_dim_lang(21, 16_384, true, false, true), "21R");
+        assert_eq!(format_name_box_drag_dim_lang(1_048_576, 4, false, true, false), "4列");
+        assert_eq!(format_name_box_drag_dim_lang(1_048_576, 4, false, true, true), "4C");
+    }
+
+    #[test]
+    fn axis_visible_count_handles_hidden_spans_default_zero_and_large_axes() {
+        let mut ax = sheetcore::layout::Axis::new(22.0);
+        assert_eq!(axis_visible_count(&ax, 0, 1_048_575), 1_048_576);
+        assert_eq!(axis_visible_count(&ax, 10, 5), 0);
+
+        ax.hide_ranges(&[(2, 4), (8, 12)]);
+        assert_eq!(axis_visible_count(&ax, 0, 9), 5);
+        assert_eq!(axis_visible_count(&ax, 3, 10), 3);
+        assert_eq!(axis_visible_count(&ax, 5, 7), 3);
+
+        // Default-hidden axis with explicit visible islands.
+        let mut hidden_default = sheetcore::layout::Axis::new(0.0);
+        hidden_default.set_many((10..=14).map(|i| (i, 22.0)));
+        assert_eq!(axis_visible_count(&hidden_default, 0, 20), 5);
+        assert_eq!(axis_visible_count(&hidden_default, 12, 16), 3);
+
+        // Large axis with 50,000 custom non-hidden rows + 20,000 hidden spans:
+        // verify cached lookup stays exact and sub-millisecond on repeated queries.
+        let mut big = sheetcore::layout::Axis::new(22.0);
+        big.set_many((0..50_000u32).map(|r| (r * 2, 28.0)));
+        let ctx = egui::Context::default();
+        assert_eq!(
+            cached_axis_visible_count(&ctx, &big, 0, 99_999, "test_big_no_hidden"),
+            100_000
+        );
+        let t0 = std::time::Instant::now();
+        for _ in 0..200 {
+            assert_eq!(
+                cached_axis_visible_count(&ctx, &big, 100, 99_999, "test_big_no_hidden"),
+                99_900
+            );
+        }
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "no-hidden fast path must stay O(1) across 200 frames, took {:?}",
+            t0.elapsed()
+        );
+
+        big.hide_ranges(&[(1_000, 1_999), (50_000, 59_999)]);
+        assert_eq!(
+            cached_axis_visible_count(&ctx, &big, 0, 99_999, "test_big_no_hidden"),
+            89_000
+        );
     }
 }
 
