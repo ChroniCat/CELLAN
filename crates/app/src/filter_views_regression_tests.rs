@@ -483,21 +483,19 @@ fn item17_ordinary_filtered_table_updates_and_unhides_from_non_empty_hidden_rows
             (1, ("keep", 1.0)),
             (2, ("drop", 10.0)),
             (3, ("drop", 10.0)),
-            (4, ("keep", 2.0)),
+            (4, ("keep", 1.0)),
+            (5, ("keep", 2.0)),
         ] {
             sh.set(r, 0, txt(k));
             sh.set(r, 1, num(a));
         }
-        let mut f = Filter::new(0, 0, 4, 1);
-        // Allow "keep" and blank so Dedup clearing duplicate row 3 makes it visible.
-        f.allows.insert(
-            0,
-            ["keep".to_string(), String::new()].into_iter().collect(),
-        );
+        let mut f = Filter::new(0, 0, 5, 1);
+        // Allow only "keep" so visible-row Dedup clearing trailing row 5 also refreshes hidden_rows.
+        f.allows.insert(0, ["keep".to_string()].into_iter().collect());
         sh.tables.push(Table {
             name: "Sales".into(),
             display: "Sales".into(),
-            range: (0, 0, 4, 1),
+            range: (0, 0, 5, 1),
             header_row: true,
             columns: vec!["Kind".into(), "Amt".into()],
             filter: Some(Box::new(f)),
@@ -511,26 +509,31 @@ fn item17_ordinary_filtered_table_updates_and_unhides_from_non_empty_hidden_rows
     assert!(!app.wb.sheet(0).in_place_advanced_filter);
     assert_eq!(app.wb.sheet(0).hidden_rows.intervals(), &[(2, 3)]);
 
-    // 1. Remove Duplicates shrinks hidden set {2, 3} -> {2} (strict subset!):
-    //    row 3 becomes ("keep", 2) and row 4 becomes blank (""), so row 3 MUST be unhidden!
+    // 1. Remove Duplicates (#26 preserves filter-hidden rows {2,3} in-place while deduplicating
+    //    visible rows {1,4,5}: row 4 gets ("keep", 2) and row 5 becomes blank -> hidden_rows updates
+    //    to {2, 3, 5}, proving ordinary filtered tables still refresh instead of being mistaken for AdvFilter).
     app.run_reorder(
-        (0, 0, 4, 1),
+        (0, 0, 5, 1),
         Operation::Dedup {
             cols: vec![0, 1],
             header: true,
-            total_data_rows: 4,
+            total_data_rows: 5,
         },
     );
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Text("drop".into()));
+    assert_eq!(app.wb.sheet(0).value(3, 0), Value::Text("drop".into()));
+    assert_eq!(app.wb.sheet(0).value(4, 1), Value::Number(2.0));
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Empty);
     assert_eq!(
         app.wb.sheet(0).hidden_rows.intervals(),
-        &[(2, 2)],
-        "Dedup shrinking table hidden rows from {{2,3}} to subset {{2}} must unhide row 3"
+        &[(2, 3), (5, 5)],
+        "Dedup on ordinary filtered table must preserve hidden rows {{2,3}} and refresh filter for cleared row 5"
     );
 
-    // 2. Sort shifts hidden row {2} -> {1} ("drop" < "keep"):
-    //    row 2 becomes visible and row 1 becomes hidden!
+    // 2. Sort shifts hidden rows {2, 3} -> {1, 2} ("drop" < "keep"):
+    //    row 3 becomes visible and row 1 becomes hidden!
     app.run_reorder(
-        (0, 0, 3, 1),
+        (0, 0, 4, 1),
         Operation::Rows {
             col: 0,
             asc: true,
@@ -539,26 +542,20 @@ fn item17_ordinary_filtered_table_updates_and_unhides_from_non_empty_hidden_rows
     );
     assert_eq!(
         app.wb.sheet(0).hidden_rows.intervals(),
-        &[(1, 1)],
-        "Sort shifting hidden row from 2 to 1 must update hidden_rows to {{1}}"
+        &[(1, 2), (5, 5)],
+        "Sort shifting hidden rows from {{2,3}} to {{1,2}} must unhide row 3 and hide row 1"
     );
 
-    // 3. Direct cell edit shrinking {1, 2} -> {2} (strict subset) + recalc_filter_hidden:
-    app.wb.sheet_mut(0).set(2, 0, txt("drop"));
-    app.recalc_filter_hidden();
-    assert_eq!(app.wb.sheet(0).hidden_rows.intervals(), &[(1, 2)]);
+    // 3. Direct cell edit shrinking {1, 2, 5} -> {2, 5} (strict subset) + recalc_filter_hidden:
     app.wb.sheet_mut(0).set(1, 0, txt("keep"));
     app.recalc_filter_hidden();
     assert_eq!(
         app.wb.sheet(0).hidden_rows.intervals(),
-        &[(2, 2)],
+        &[(2, 2), (5, 5)],
         "subset shrink via cell edit + recalc_filter_hidden must unhide row 1"
     );
 
-    // 4. Shrinking table range so previously hidden row 4 lies outside active table range:
-    app.wb.sheet_mut(0).set(4, 0, txt("drop"));
-    app.recalc_filter_hidden();
-    assert_eq!(app.wb.sheet(0).hidden_rows.intervals(), &[(2, 2), (4, 4)]);
+    // 4. Shrinking table range so previously hidden row 5 lies outside active table range:
     {
         let sh = app.wb.sheet_mut(0);
         sh.tables[0].range = (0, 0, 3, 1);
@@ -568,7 +565,7 @@ fn item17_ordinary_filtered_table_updates_and_unhides_from_non_empty_hidden_rows
     assert_eq!(
         app.wb.sheet(0).hidden_rows.intervals(),
         &[(2, 2)],
-        "shrinking table range must unhide row 4 that now lies outside the table"
+        "shrinking table range must unhide row 5 that now lies outside the table"
     );
 
     // 5. Clearing last active table filter criteria + recalc_filter_hidden must unhide ALL rows!

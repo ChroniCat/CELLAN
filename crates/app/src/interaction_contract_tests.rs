@@ -4912,7 +4912,8 @@ fn drag_selection_live_count_hud_headers_fill_handle_and_formula_pick() {
     );
     let out_rh_hold = fx.run_full_frame(vec![], Modifiers::NONE);
     assert!(find_text_rect(&out_rh_hold.shapes, "10 行 · 可见 8 行", true).is_some());
-    assert_eq!(fx.app.editor.name_buf, "10行");
+    // Item #24a: Name Box reports visible row count ("8行") while floating HUD shows "10 行 · 可见 8 行".
+    assert_eq!(fx.app.editor.name_buf, "8行");
     let out_rh_rel = fx.run_full_frame(
         vec![egui::Event::PointerButton {
             pos: rh_end,
