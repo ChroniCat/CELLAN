@@ -229,14 +229,13 @@ impl SheetApp {
         let mut annotations = self.move_range_comments(src, from, dst, anchor);
         annotations.links =
             sheetcore::hyperlinks::cut_links(&self.wb, src, from, dst, anchor, None, None, false);
-        for &(row, col) in source_cells.keys() {
+        source_cells.for_each_occupied(|row, col, _, _| {
             self.wb.sheets[src].remove(row, col);
             self.wb.sheets[src].set_style(row, col, 0);
-        }
-        for (&(row, col), (cell, style)) in &source_cells {
+        });
+        source_cells.for_each_occupied(|row, col, mut moved, style| {
             let (nr, nc) = (r + (row - from.0), c + (col - from.1));
-            let mut moved = cell.clone();
-            if let Some(f) = &cell.formula {
+            if let Some(f) = moved.formula.as_deref() {
                 moved.formula = Some(movement.moved_formula(f).into());
             }
             self.wb.sheets[dst].set_with_dynamic_declaration(
@@ -245,8 +244,8 @@ impl SheetApp {
                 moved,
                 dynamic.contains(&(row, col)),
             );
-            self.wb.sheets[dst].set_style(nr, nc, *style);
-        }
+            self.wb.sheets[dst].set_style(nr, nc, style);
+        });
         for (col, width) in widths {
             if let Some(width) = width {
                 self.wb.sheets[dst].cols.set(c + (col - from.1), width);
