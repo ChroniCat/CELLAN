@@ -236,6 +236,145 @@ pub struct InsertCopiedAxisIntent {
     pub clear_source: Option<(usize, Vec<u32>)>,
 }
 
+/// How a single pasted cell specifies its destination style without mutating
+/// the live `Workbook::styles` table during preflight.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PasteStyleWrite {
+    /// Existing style ID already interned in the target workbook.
+    Id(u16),
+    /// Style value to intern into `Workbook::styles` only after preflight succeeds.
+    Style {
+        style: crate::style::CellStyle,
+        quote_prefix: bool,
+    },
+}
+
+/// How a single pasted cell updates character-level rich text runs (`Sheet::rich`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PasteRichWrite {
+    /// Preserve existing target rich text runs untouched (e.g. Paste Formats / Comments).
+    Preserve,
+    /// Clear any existing target rich text runs (e.g. Paste Values / Plain Text / plain source).
+    Clear,
+    /// Install copied character-level rich text runs (only if literal cell text matches).
+    Set(Vec<crate::richtext::RichRun>),
+}
+
+/// Single destination cell write inside [`SheetPasteIntent`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PasteCellWrite {
+    pub row: u32,
+    pub col: u32,
+    pub cell: Option<Cell>,
+    /// `Some(true)` marks a declared dynamic array formula; `Some(false)` clears it;
+    /// `None` leaves the existing declaration flag unchanged (except normal `Sheet::set` clearing).
+    pub dynamic: Option<bool>,
+    pub style: Option<PasteStyleWrite>,
+    pub rich: PasteRichWrite,
+}
+
+/// Unified declarative single-sheet compound paste intent executed atomically through
+/// [`WorkbookTx`] (supporting cells, formulas, dynamic declarations, deferred style interning,
+/// character-level rich runs, merges, conditional formatting, data validations, notes,
+/// threaded comments, and column widths in one reversible step).
+#[derive(Clone, Debug)]
+pub struct SheetPasteIntent {
+    pub sheet: usize,
+    pub writes: Vec<PasteCellWrite>,
+    /// Optional merge changes `(removed, added)` applied atomically before cell writes.
+    pub merges: Option<(Vec<(u32, u32, u32, u32)>, Vec<(u32, u32, u32, u32)>)>,
+    /// When true, clears non-anchor cells covered by newly added merges.
+    pub clear_added_merge_interiors: bool,
+    /// Optional replacement conditional formatting sheet.
+    pub cf: Option<crate::cf::CfSheet>,
+    /// Optional replacement data validations.
+    pub dv: Option<Vec<crate::dv::DataValidation>>,
+    /// Per-cell legacy note updates `(coord, after_note)`.
+    pub notes: Vec<((u32, u32), Option<crate::notes::Note>)>,
+    /// Per-cell threaded comment updates `(coord, after_thread)`.
+    pub threads: Vec<((u32, u32), Option<crate::notes::ThreadedComment>)>,
+    /// Target column width updates `(col, new_width)`.
+    pub col_widths: Vec<(u32, f32)>,
+}
+
+impl SheetPasteIntent {
+    pub fn new(sheet: usize) -> Self {
+        Self {
+            sheet,
+            writes: Vec::new(),
+            merges: None,
+            clear_added_merge_interiors: false,
+            cf: None,
+            dv: None,
+            notes: Vec::new(),
+            threads: Vec::new(),
+            col_widths: Vec::new(),
+        }
+    }
+
+    /// Returns `true` when this paste touches only plain cell contents, already-interned styles,
+    /// and optionally uniform target rich-text stripping (no merges, CF, DV, notes, threads,
+    /// copied rich runs, dynamic declarations, deferred style values, or column widths).
+    pub fn is_simple_cell_batch(&self) -> bool {
+        if self.merges.is_some()
+            || self.cf.is_some()
+            || self.dv.is_some()
+            || !self.notes.is_empty()
+            || !self.threads.is_empty()
+            || !self.col_widths.is_empty()
+        {
+            return false;
+        }
+        let mut any_preserve = false;
+        let mut any_clear = false;
+        for w in &self.writes {
+            if w.dynamic == Some(true) {
+                return false;
+            }
+            if matches!(w.style, Some(PasteStyleWrite::Style { .. })) {
+                return false;
+            }
+            match w.rich {
+                PasteRichWrite::Preserve => any_preserve = true,
+                PasteRichWrite::Clear => {
+                    if w.cell.is_none() {
+                        return false;
+                    }
+                    any_clear = true;
+                }
+                PasteRichWrite::Set(_) => return false,
+            }
+        }
+        !(any_preserve && any_clear)
+    }
+
+    /// True if all rich instructions are `Clear` (only meaningful when `is_simple_cell_batch()`).
+    pub fn strips_rich_uniformly(&self) -> bool {
+        self.writes
+            .iter()
+            .any(|w| matches!(w.rich, PasteRichWrite::Clear))
+    }
+
+    /// Convert a simple cell paste into a [`CellBatchIntent`] (caller must check
+    /// `is_simple_cell_batch()`).
+    pub fn into_cell_batch(self) -> CellBatchIntent {
+        let writes = self
+            .writes
+            .into_iter()
+            .map(|w| CellWrite {
+                row: w.row,
+                col: w.col,
+                cell: w.cell,
+                style: match w.style {
+                    Some(PasteStyleWrite::Id(id)) => Some(id),
+                    _ => None,
+                },
+            })
+            .collect();
+        CellBatchIntent::new(self.sheet, writes)
+    }
+}
+
 /// Unified high-level workbook transaction intent covering coordinate
 /// transformations, sheet-tab operations, defined names, and cell batches.
 #[derive(Clone, Debug)]
@@ -254,6 +393,9 @@ pub enum TxIntent {
         batch: CellBatchIntent,
         rich: Vec<(u32, u32, Option<Vec<crate::richtext::RichRun>>)>,
     },
+    /// Single-sheet compound paste (cells, formulas, dynamic declarations, deferred styles,
+    /// rich runs, merges, CF, DV, notes/threads, column widths) executed in one atomic step.
+    SheetPaste(Box<SheetPasteIntent>),
     /// Atomic offline structural insert paired with styled cell writes in a single
     /// `StructureHistory` step (e.g. WPS header right-click "Insert Summary Row/Col").
     StructuralWithCells {
@@ -553,6 +695,7 @@ impl TxIntent {
             Self::CellBatch(_) | Self::CellBatchStripRich(_) | Self::CellBatchRich { .. } => {
                 "批量写入".into()
             }
+            Self::SheetPaste(_) => "粘贴".into(),
             Self::StructuralWithCells { op, .. } => op.label().into(),
             Self::InsertCopiedAxis(intent) => {
                 if intent.is_col {
@@ -1129,6 +1272,7 @@ impl TxPatch {
             TxIntent::CellBatch(_)
             | TxIntent::CellBatchStripRich(_)
             | TxIntent::CellBatchRich { .. }
+            | TxIntent::SheetPaste(_)
             | TxIntent::StructuralWithCells { .. }
             | TxIntent::InsertCopiedAxis(_)
             | TxIntent::DataTable { .. }
@@ -1539,6 +1683,9 @@ pub enum TxDelta {
         deltas: Arc<Vec<CellDelta>>,
         arrays: crate::undo::ArrayEdit,
     },
+    /// Page-level CoW snapshot diff produced by compound single-sheet paste transactions;
+    /// `UndoStack::push_tx` installs it directly as `Entry::CowBatch`.
+    CowBatch(Box<crate::undo::PreparedCowBatch>),
 }
 
 impl TxDelta {
@@ -1551,6 +1698,7 @@ impl TxDelta {
             Self::DataTable { deltas, arrays, .. } => {
                 deltas.is_empty() && arrays.before == arrays.after
             }
+            Self::CowBatch(_) => false,
             Self::Meta(edit) => edit.is_empty(),
             Self::DefinedNames { before, after } => before == after,
             Self::Table { patch, .. } => patch.is_empty(),
@@ -3159,6 +3307,49 @@ impl WorkbookTx {
                 }
                 Ok(())
             }
+            TxIntent::SheetPaste(paste) => {
+                let Some(sh) = wb.sheets.get(paste.sheet) else {
+                    return Err(TxError::InvalidSheet);
+                };
+                if paste
+                    .writes
+                    .iter()
+                    .any(|w| w.row >= crate::sync::MAX_ROWS || w.col >= crate::sync::MAX_COLS)
+                    || paste
+                        .notes
+                        .iter()
+                        .any(|&((r, c), _)| r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS)
+                    || paste
+                        .threads
+                        .iter()
+                        .any(|&((r, c), _)| r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS)
+                    || paste
+                        .col_widths
+                        .iter()
+                        .any(|&(col, w)| col >= crate::sync::MAX_COLS || !w.is_finite() || w < 0.0)
+                {
+                    return Err(TxError::InvalidCellCoord);
+                }
+                if let Some((removed, added)) = &paste.merges {
+                    for &(r1, c1, r2, c2) in added {
+                        if r1 > r2 || c1 > c2 || r2 >= crate::sync::MAX_ROWS || c2 >= crate::sync::MAX_COLS {
+                            return Err(TxError::InvalidCellCoord);
+                        }
+                    }
+                    let mut final_merges: Vec<(u32, u32, u32, u32)> = sh
+                        .merges
+                        .iter()
+                        .copied()
+                        .filter(|m| !removed.contains(m))
+                        .collect();
+                    final_merges.extend_from_slice(added);
+                    final_merges.sort_unstable();
+                    if !crate::transfer::rects_are_pairwise_disjoint(&final_merges) {
+                        return Err(TxError::Conflict(CellShiftConflict::PartialMerge));
+                    }
+                }
+                Ok(())
+            }
             TxIntent::DataTable {
                 sheet,
                 out_rect: (r1, c1, r2, c2),
@@ -3553,6 +3744,7 @@ impl WorkbookTx {
             TxIntent::CellBatchRich { batch, rich } => {
                 Self::execute_cell_batch_impl(wb, batch, label, focus, false, &rich)
             }
+            TxIntent::SheetPaste(paste) => Self::execute_sheet_paste(wb, *paste, label, focus),
             TxIntent::DataTable {
                 sheet,
                 out_rect,
@@ -5679,6 +5871,287 @@ impl WorkbookTx {
         Self::execute_cell_batch_impl(wb, batch, label.into(), focus, false, rich_updates)
     }
 
+    fn execute_sheet_paste(
+        wb: &mut Workbook,
+        intent: SheetPasteIntent,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        let si = intent.sheet;
+        let has_dynamic_clear_change = {
+            let sh = &wb.sheets[si];
+            !sh.dynamic_formula_declarations().is_empty()
+                && intent.writes.iter().any(|w| {
+                    w.dynamic == Some(false) && sh.is_declared_dynamic_formula(w.row, w.col)
+                })
+        };
+        if intent.is_simple_cell_batch() && !has_dynamic_clear_change {
+            let strip_rich = intent.strips_rich_uniformly();
+            let batch = intent.into_cell_batch();
+            return Self::execute_cell_batch_impl(wb, batch, label, focus, strip_rich);
+        }
+
+        let before_sheet = wb.sheets[si].clone();
+
+        if let Some((removed, added)) = intent.merges {
+            if let Some(edit) = crate::undo::MergeEdit::between(si, &removed, &added) {
+                let Some(changes) = edit.apply(&mut wb.sheets, true) else {
+                    wb.sheets[si] = before_sheet;
+                    return Err(TxError::Conflict(CellShiftConflict::PartialMerge));
+                };
+                if intent.clear_added_merge_interiors {
+                    let sh = &mut wb.sheets[si];
+                    for (sheet, (mr1, mc1, mr2, mc2), on) in changes {
+                        if sheet != si || !on || (mr1 == mr2 && mc1 == mc2) {
+                            continue;
+                        }
+                        for rr in mr1..=mr2 {
+                            for cc in mc1..=mc2 {
+                                if (rr, cc) == (mr1, mc1) {
+                                    continue;
+                                }
+                                if sh.get(rr, cc).is_some_and(|c| !c.is_blank()) {
+                                    sh.remove(rr, cc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut resolved_styles: Vec<Option<u16>> = Vec::with_capacity(intent.writes.len());
+        for w in &intent.writes {
+            let sid = match &w.style {
+                None => None,
+                Some(PasteStyleWrite::Id(id)) => Some(*id),
+                Some(PasteStyleWrite::Style { style, quote_prefix }) => {
+                    Some(wb.styles.intern_with_quote(style.clone(), *quote_prefix))
+                }
+            };
+            resolved_styles.push(sid);
+        }
+
+        {
+            let sh = &mut wb.sheets[si];
+            for (w, sid_opt) in intent.writes.into_iter().zip(resolved_styles) {
+                if let Some(cell) = w.cell {
+                    let key = CellRef::new(w.row, w.col);
+                    let is_spilled = sh.spilled.contains(&key);
+                    let skip_redundant_spill_clear = is_spilled
+                        && cell.is_blank()
+                        && !sh.rich.contains_key(&(w.row, w.col))
+                        && !matches!(w.rich, PasteRichWrite::Set(_));
+                    if !skip_redundant_spill_clear {
+                        if let Some(declared) = w.dynamic {
+                            sh.set_with_dynamic_declaration(w.row, w.col, cell, declared);
+                        } else {
+                            sh.set(w.row, w.col, cell);
+                        }
+                    }
+                }
+                if let Some(sid) = sid_opt
+                    && sh.style_of(w.row, w.col) != sid
+                {
+                    sh.set_style(w.row, w.col, sid);
+                }
+                match w.rich {
+                    PasteRichWrite::Preserve => {}
+                    PasteRichWrite::Clear => {
+                        if !sh.rich.is_empty() && sh.rich.remove(&(w.row, w.col)).is_some() {
+                            sh.rich_dirty = true;
+                            sh.bump_display_style_revision();
+                        }
+                    }
+                    PasteRichWrite::Set(runs) => {
+                        let text = crate::richtext::runs_text(&runs);
+                        if sh
+                            .get_view(w.row, w.col)
+                            .and_then(|v| v.literal_text())
+                            .is_some_and(|v| v.as_ref() == text)
+                        {
+                            if sh.rich.get(&(w.row, w.col)) != Some(&runs) {
+                                sh.rich.insert((w.row, w.col), runs);
+                                sh.rich_dirty = true;
+                                sh.bump_display_style_revision();
+                            }
+                        } else if !sh.rich.is_empty() && sh.rich.remove(&(w.row, w.col)).is_some() {
+                            sh.rich_dirty = true;
+                            sh.bump_display_style_revision();
+                        }
+                    }
+                }
+            }
+
+            if let Some(after_cf) = intent.cf
+                && sh.cf != after_cf
+            {
+                sh.cf = after_cf;
+                sh.cf_dirty = true;
+                sh.bump_display_style_revision();
+            }
+            if let Some(after_dv) = intent.dv
+                && sh.dv != after_dv
+            {
+                sh.dv = after_dv;
+                sh.dv_dirty = true;
+            }
+            let mut notes_changed = false;
+            for ((r, c), note_opt) in intent.notes {
+                let cref = CellRef::new(r, c);
+                if sh.notes.get(&cref) != note_opt.as_ref() {
+                    match note_opt {
+                        Some(mut n) => {
+                            n.r = r;
+                            n.c = c;
+                            sh.notes.insert(cref, n);
+                        }
+                        None => {
+                            sh.notes.remove(&cref);
+                        }
+                    }
+                    notes_changed = true;
+                }
+            }
+            if notes_changed {
+                sh.notes_dirty = true;
+                sh.bump_display_style_revision();
+            }
+            let mut threads_changed = false;
+            for ((r, c), thread_opt) in intent.threads {
+                let cref = CellRef::new(r, c);
+                if sh.threads.get(&cref) != thread_opt.as_ref() {
+                    match thread_opt {
+                        Some(mut t) => {
+                            t.r = r;
+                            t.c = c;
+                            sh.threads.insert(cref, t);
+                        }
+                        None => {
+                            sh.threads.remove(&cref);
+                        }
+                    }
+                    threads_changed = true;
+                }
+            }
+            if threads_changed {
+                sh.threads_dirty = true;
+                sh.bump_display_style_revision();
+            }
+        }
+
+        let mut width_deltas: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
+        if !intent.col_widths.is_empty() {
+            let mut dedup_widths = std::collections::BTreeMap::new();
+            for (col, w) in intent.col_widths {
+                dedup_widths.insert(col, w);
+            }
+            let sh = &mut wb.sheets[si];
+            let default_w = sh.cols.default_size();
+            let mut to_apply = Vec::new();
+            for (col, raw_w) in dedup_widths {
+                let new_w = if (raw_w - default_w).abs() < 0.01 {
+                    default_w
+                } else {
+                    raw_w
+                };
+                let old_w = sh.cols.size(col);
+                if (old_w - new_w).abs() >= 0.001 {
+                    width_deltas.push((col, Some(old_w), Some(new_w)));
+                    to_apply.push((col, new_w));
+                }
+            }
+            if !to_apply.is_empty() {
+                sh.cols.set_many(to_apply);
+                sh.layout_dirty = true;
+            }
+        }
+
+        let after_sheet = &wb.sheets[si];
+        if let Some(prepared) = crate::undo::PreparedCowBatch::from_sheets_with_col_widths(
+            label.clone(),
+            si,
+            &before_sheet,
+            after_sheet,
+            focus,
+            0,
+            width_deltas.clone(),
+        ) {
+            let safe_incremental = !wb.precision_as_displayed
+                && !after_sheet.has_pending_spill_invalidation()
+                && before_sheet.spilled == after_sheet.spilled
+                && before_sheet.spill_shapes == after_sheet.spill_shapes
+                && before_sheet.arrays == after_sheet.arrays
+                && before_sheet.dynamic_formula_declarations()
+                    == after_sheet.dynamic_formula_declarations()
+                && before_sheet.tables == after_sheet.tables;
+            let cell_changes = prepared.cell_change_count();
+            let recalc = if wb.precision_as_displayed && prepared.changed_count() > 0 {
+                RecalcScope::Full
+            } else if cell_changes > 0 {
+                if safe_incremental && cell_changes <= 4_096 {
+                    RecalcScope::Cells(prepared.cell_change_keys())
+                } else {
+                    RecalcScope::Full
+                }
+            } else {
+                RecalcScope::None
+            };
+            let invalidate_deps = matches!(recalc, RecalcScope::Full);
+            wb.dirty = true;
+            return Ok(TxCommit {
+                label,
+                focus,
+                delta: TxDelta::CowBatch(Box::new(prepared)),
+                changes: TxChangeSet::default(),
+                collab_sync: TxCollabSync::default(),
+                effects: TxEffects {
+                    recalc,
+                    invalidate_deps,
+                    invalidate_render_caches: true,
+                    coord_changed: false,
+                    structural: false,
+                    detached_sources: false,
+                    revision_deltas: Default::default(),
+                    touched_sheets: vec![si],
+                    new_focus: None,
+                },
+                delivery: TxDeliveryState::LocalCommitted,
+                by_site: 0,
+            });
+        }
+
+        if !width_deltas.is_empty() {
+            wb.dirty = true;
+            return Ok(TxCommit::from_meta(
+                label,
+                focus,
+                MetaEdit {
+                    sheet: si,
+                    col_widths: width_deltas,
+                    ..Default::default()
+                },
+            ));
+        }
+
+        Ok(TxCommit {
+            label,
+            focus,
+            delta: TxDelta::CellBatch {
+                deltas: Arc::new(Vec::new()),
+                sheet_ids: Vec::new(),
+                rich: Vec::new(),
+                overwritten_spills: Vec::new(),
+                inherited_before: Vec::new(),
+            },
+            changes: TxChangeSet::default(),
+            collab_sync: TxCollabSync::default(),
+            effects: TxEffects::default(),
+            delivery: TxDeliveryState::LocalCommitted,
+            by_site: 0,
+        })
+    }
+
     fn execute_cell_batch(
         wb: &mut Workbook,
         batch: CellBatchIntent,
@@ -7575,5 +8048,109 @@ mod tests {
         assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
         assert_eq!(wb.sheets[0].value(0, 0), Value::Number(10.0), "1-step undo must restore source sheet");
         assert!(!wb.sheets[1].merges.contains(&(0, 1, 0, 2)));
+    }
+
+    #[test]
+    fn sheet_paste_intent_commits_compound_payload_atomically_with_undo_redo_and_noop() {
+        let mut wb = Workbook::new_blank();
+        let mut undo = crate::undo::UndoStack::default();
+        let bold = crate::style::CellStyle {
+            bold: true,
+            format: "#,##0.00".into(),
+            ..Default::default()
+        };
+        let runs = vec![
+            crate::richtext::RichRun {
+                bold: true,
+                ..crate::richtext::RichRun::plain("Hi")
+            },
+            crate::richtext::RichRun::plain(" there"),
+        ];
+        let mut intent = SheetPasteIntent::new(0);
+        intent.writes.push(PasteCellWrite {
+            row: 0,
+            col: 1,
+            cell: Some(Cell {
+                value: Value::Text("Hi there".into()),
+                formula: None,
+            }),
+            dynamic: None,
+            style: Some(PasteStyleWrite::Style {
+                style: bold.clone(),
+                quote_prefix: false,
+            }),
+            rich: PasteRichWrite::Set(runs.clone()),
+        });
+        intent.writes.push(PasteCellWrite {
+            row: 2,
+            col: 3,
+            cell: Some(Cell {
+                value: Value::Number(42.0),
+                formula: None,
+            }),
+            dynamic: None,
+            style: Some(PasteStyleWrite::Style {
+                style: bold,
+                quote_prefix: false,
+            }),
+            rich: PasteRichWrite::Clear,
+        });
+        intent.merges = Some((Vec::new(), vec![(5, 0, 5, 1)]));
+        intent.notes.push(((2, 3), Some(crate::notes::Note {
+            r: 2,
+            c: 3,
+            author: "A".into(),
+            text: "memo".into(),
+        })));
+        intent.col_widths.push((3, 140.0));
+
+        let commit = WorkbookTx::execute_with_label(
+            &mut wb,
+            TxIntent::SheetPaste(Box::new(intent.clone())),
+            Some("粘贴".into()),
+            (0, 0, 1),
+        )
+        .expect("compound paste");
+        assert!(!commit.is_noop());
+        let id = undo.push_tx(commit);
+        assert!(id > 0);
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Text("Hi there".into()));
+        assert_eq!(wb.sheets[0].rich.get(&(0, 1)), Some(&runs));
+        assert_eq!(wb.sheets[0].value(2, 3), Value::Number(42.0));
+        assert!(wb.styles.get(wb.sheets[0].style_of(2, 3)).bold);
+        assert!(wb.sheets[0].merges.contains(&(5, 0, 5, 1)));
+        assert_eq!(wb.sheets[0].notes.get(&CellRef::new(2, 3)).unwrap().text, "memo");
+        assert!((wb.sheets[0].cols.size(3) - 140.0).abs() < 0.01);
+
+        // Re-running identical cell/style/rich/note/width payload (with merges already matching) is a strict NoOp.
+        intent.merges = None;
+        let noop = WorkbookTx::execute_with_label(
+            &mut wb,
+            TxIntent::SheetPaste(Box::new(intent)),
+            Some("粘贴".into()),
+            (0, 0, 1),
+        )
+        .expect("noop paste");
+        assert!(noop.is_noop());
+        assert_eq!(undo.depth(), (1, 0));
+
+        // 1-step Undo restores every field including rich runs, merges, notes, and column widths.
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Empty);
+        assert!(wb.sheets[0].rich.is_empty());
+        assert_eq!(wb.sheets[0].value(2, 3), Value::Empty);
+        assert!(!wb.styles.get(wb.sheets[0].style_of(2, 3)).bold);
+        assert!(wb.sheets[0].merges.is_empty());
+        assert!(wb.sheets[0].notes.is_empty());
+        assert!((wb.sheets[0].cols.size(3) - wb.sheets[0].cols.default_size()).abs() < 0.01);
+
+        // 1-step Redo replays every field.
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Text("Hi there".into()));
+        assert_eq!(wb.sheets[0].rich.get(&(0, 1)), Some(&runs));
+        assert_eq!(wb.sheets[0].value(2, 3), Value::Number(42.0));
+        assert!(wb.sheets[0].merges.contains(&(5, 0, 5, 1)));
+        assert_eq!(wb.sheets[0].notes.get(&CellRef::new(2, 3)).unwrap().text, "memo");
+        assert!((wb.sheets[0].cols.size(3) - 140.0).abs() < 0.01);
     }
 }

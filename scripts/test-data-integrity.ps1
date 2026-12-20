@@ -591,7 +591,9 @@ try {
         "xlsx::tests::verification_reload_skips_open_retain_but_document_load_keeps_it",
         "xlsx::tests::xls_open_with_native_source_skips_speculative_retain_and_plain_xls_still_retains",
         "undo::array_edit_tests::row_height_sidecar_single_step_undo_redo_and_meta_sync",
-        "xlsx::delta::tests::auto_row_heights_roundtrip_ooxml_fresh_delta_and_structural_shift")
+        "xlsx::delta::tests::auto_row_heights_roundtrip_ooxml_fresh_delta_and_structural_shift",
+        "transfer::tests::resolve_multi_selection_paste_covers_ctrl_select_visible_cells_blocks_and_limits",
+        "tx::tests::sheet_paste_intent_commits_compound_payload_atomically_with_undo_redo_and_noop")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",
@@ -2068,7 +2070,13 @@ try {
         "grid::headers::tests::selection_drag_hud_formatting_covers_bilingual_hidden_deselect_and_fill",
         "grid::headers::tests::axis_visible_count_handles_hidden_spans_default_zero_and_large_axes",
         "interaction_contract_tests::drag_selection_live_count_hud_and_name_box_cells_hidden_merges_and_reverse",
-        "interaction_contract_tests::drag_selection_live_count_hud_headers_fill_handle_and_formula_pick")
+        "interaction_contract_tests::drag_selection_live_count_hud_headers_fill_handle_and_formula_pick",
+        "clipboard::regression_tests::multi_select_paste_ctrl_scattered_blocks_formulas_metadata_external_and_roundtrip",
+        "clipboard::regression_tests::multi_select_paste_ctrl_g_visible_cells_and_blanks_skip_all_hidden_rows_and_cols",
+        "clipboard::regression_tests::multi_select_paste_special_wps_variants_and_paste_link",
+        "clipboard::regression_tests::multi_select_paste_rejections_noop_protection_pivots_arrays_and_partial_merges",
+        "clipboard::regression_tests::multi_select_paste_tcp_collab_convergence_and_hidden_vs_visible_leases",
+        "clipboard::regression_tests::multi_select_paste_fragmented_scale_cow_threshold_and_oversized_cap")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

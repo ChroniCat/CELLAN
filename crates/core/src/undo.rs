@@ -4483,6 +4483,7 @@ impl TxAction {
             | TxDelta::RoomPatch { .. }
             | TxDelta::Meta(_)
             | TxDelta::CellBatch { .. }
+            | TxDelta::CowBatch(_)
             | TxDelta::DataTable { .. } => None,
         }
     }
@@ -4724,6 +4725,17 @@ pub struct PreparedCowBatch {
     bytes: usize,
 }
 
+impl std::fmt::Debug for PreparedCowBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedCowBatch")
+            .field("sheet", &self.action.sheet)
+            .field("label", &self.action.label)
+            .field("changed_count", &self.changed_count())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
 impl PreparedCowBatch {
     pub fn from_sheets(
         label: impl Into<String>,
@@ -4734,6 +4746,43 @@ impl PreparedCowBatch {
         by_site: u32,
     ) -> Option<Self> {
         Self::from_sheets_with(label, sheet_idx, before, after, focus, by_site, None)
+    }
+
+    pub fn from_sheets_with_col_widths(
+        label: impl Into<String>,
+        sheet_idx: usize,
+        before: &Sheet,
+        after: &Sheet,
+        focus: (usize, u32, u32),
+        by_site: u32,
+        col_widths: Vec<(u32, Option<f32>, Option<f32>)>,
+    ) -> Option<Self> {
+        let (mut action, mut bytes) = CowBatchAction::from_sheets_with(
+            label.into(),
+            sheet_idx,
+            before,
+            after,
+            focus,
+            by_site,
+            None,
+        )?;
+        if !col_widths.is_empty() {
+            bytes += std::mem::size_of::<MetaEdit>()
+                + col_widths.capacity() * std::mem::size_of::<(u32, Option<f32>, Option<f32>)>();
+            action.paste_widths = Some(Box::new(MetaEdit {
+                sheet: sheet_idx,
+                col_widths,
+                ..Default::default()
+            }));
+        }
+        Some(Self {
+            action: Box::new(action),
+            bytes,
+        })
+    }
+
+    fn into_entry_parts(self) -> (Box<CowBatchAction>, usize) {
+        (self.action, self.bytes)
     }
 
     pub fn from_sheets_with(
@@ -9934,6 +9983,17 @@ impl UndoStack {
         if commit.by_site == 0 {
             commit.by_site = self.site;
         }
+        if let crate::tx::TxDelta::CowBatch(prepared) = commit.delta {
+            let (mut action, bytes) = prepared.into_entry_parts();
+            if action.by_site == 0 {
+                action.by_site = commit.by_site;
+            }
+            let stamp = next_entry(bytes);
+            let id = stamp.id;
+            self.push_done(Entry::CowBatch(stamp, action));
+            self.trim_history(HISTORY_PAYLOAD_BUDGET);
+            return id;
+        }
         if let crate::tx::TxDelta::CellBatch {
             ref deltas,
             ref sheet_ids,
@@ -10052,6 +10112,7 @@ impl UndoStack {
                     + overwritten_spills.capacity() * size_of::<(usize, u32, u32)>()
                     + inherited_before.iter().map(|(_, mask)| mask.payload_bytes()).sum::<usize>()
             }
+            TxDelta::CowBatch(prepared) => prepared.payload_bytes(),
             TxDelta::DataTable { deltas, arrays, .. } => {
                 let mut arcs = ArcHeapCounter::default();
                 for d in deltas.iter() {
@@ -11926,6 +11987,7 @@ impl UndoStack {
                     self.commit_undo_entry(keep.then_some(entry));
                     return Some(applied);
                 }
+                crate::tx::TxDelta::CowBatch(_) => return None,
                 crate::tx::TxDelta::DataTable { .. } => {
                     let mut entry = self.pop_done()?;
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
@@ -12232,6 +12294,7 @@ impl UndoStack {
                     self.commit_redo_entry(keep.then_some(entry));
                     return Some(applied);
                 }
+                crate::tx::TxDelta::CowBatch(_) => return None,
                 crate::tx::TxDelta::DataTable { .. } => {
                     let mut entry = self.pop_undone()?;
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };

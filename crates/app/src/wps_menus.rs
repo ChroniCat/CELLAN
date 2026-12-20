@@ -2171,7 +2171,23 @@ impl SheetApp {
         let mut paste_styles = self.wb.styles.clone();
         let mut xmlss_formulas = false;
         let (mut matrix, coords, src_col_widths) = if let Some(clip) = internal {
+            if !self.doc.view.extra_sel.is_empty() && clip.cut {
+                self.status = crate::i18n::pick(
+                    "剪切内容不支持粘贴到多个不连续区域",
+                    "Cut cells cannot be pasted into multiple non-contiguous selections",
+                )
+                .into();
+                return;
+            }
             if crate::office_clipboard::delayed::is_full_columns(clip.rect) {
+                if !self.doc.view.extra_sel.is_empty() {
+                    self.status = crate::i18n::pick(
+                        "整列不支持粘贴到多个不连续区域，请先选中具体数据区域后再复制",
+                        "Whole columns cannot be pasted into multiple non-contiguous selections",
+                    )
+                    .into();
+                    return;
+                }
                 if matches!(mode, PasteMode::Values) {
                     self.clip_paste(true, ext_text);
                 } else {
@@ -2220,6 +2236,110 @@ impl SheetApp {
         }
         if let Some(range) = deferred_remap.as_ref() {
             Self::remap_deferred_matrix_styles(&mut paste_styles, &mut matrix, range);
+        }
+        if !self.doc.view.extra_sel.is_empty() {
+            use sheetcore::transfer::{
+                AttributeTransferMode as AttrMode, CellTransferPolicy, TransferOpKind,
+            };
+            let policy = match mode {
+                PasteMode::Values => CellTransferPolicy::for_op(TransferOpKind::PasteValues),
+                PasteMode::ValuesNumFmt => {
+                    CellTransferPolicy::for_op(TransferOpKind::PasteValuesAndNumberFormats)
+                }
+                PasteMode::ValuesSourceFmt => {
+                    let mut p = CellTransferPolicy::for_op(TransferOpKind::PasteValues);
+                    p.style = AttrMode::Copy;
+                    p.conditional_format = AttrMode::Copy;
+                    p.rich_text = AttrMode::Copy;
+                    p
+                }
+                PasteMode::Formulas => CellTransferPolicy::for_op(TransferOpKind::PasteFormulas),
+                PasteMode::FormulasNumFmt => {
+                    CellTransferPolicy::for_op(TransferOpKind::PasteFormulasAndNumberFormats)
+                }
+                PasteMode::Formats => CellTransferPolicy::for_op(TransferOpKind::PasteFormats),
+                PasteMode::NoBorders => {
+                    let mut p = CellTransferPolicy::for_op(TransferOpKind::PasteAllExceptBorders);
+                    p.comment = AttrMode::Preserve;
+                    p
+                }
+                PasteMode::ColWidths => {
+                    let mut p = CellTransferPolicy::for_op(TransferOpKind::PasteAll);
+                    p.comment = AttrMode::Preserve;
+                    p.merge = AttrMode::Preserve;
+                    p
+                }
+                _ => CellTransferPolicy::for_op(TransferOpKind::PasteAll),
+            };
+            let cross_book = if !values_only_rich && mode != PasteMode::Formats {
+                deferred_remap
+                    .as_ref()
+                    .and_then(|range| self.cross_book_session_for_deferred(range))
+                    .or_else(|| xmlss_formulas.then(|| self.cross_book_session_for_xmlss()))
+            } else {
+                None
+            };
+            let clip_dynamic = coords.is_some().then(|| self.clipboard.clip_dynamic.clone());
+            let clip_runs = (coords.is_some() && self.clipboard.clip_metadata_captured)
+                .then(|| self.clipboard.clip_runs.clone());
+            let clip_cf = (coords.is_some() && policy.writes_conditional_format())
+                .then(|| self.clipboard.clip_cf.clone());
+            let clip_dv = (use_internal
+                && self.clipboard.clip_metadata_captured
+                && policy.writes_data_validation())
+            .then(|| self.clipboard.clip_dv.clone());
+            let widths_slice: &[f32] = if mode == PasteMode::ColWidths {
+                &src_col_widths
+            } else {
+                &[]
+            };
+            let source = crate::clipboard::multi_paste::MultiPasteSource {
+                sheet: self.sheet_idx,
+                policy,
+                matrix: &matrix,
+                pre_transpose_tile: (base_rows, base_cols),
+                source_styles: &paste_styles,
+                styles_already_in_wb: use_internal && deferred_remap.is_none(),
+                coords: coords.as_deref(),
+                xmlss_formulas,
+                ps_op: 0,
+                transpose: false,
+                skip_blanks: false,
+                handle_merges: false,
+                compact_merges: &[],
+                clear_added_merge_interiors: false,
+                dynamic_anchors: clip_dynamic.as_ref(),
+                copied_runs: clip_runs.as_ref(),
+                clip_cf: clip_cf.as_ref(),
+                clip_dv: clip_dv.as_ref(),
+                clip_notes: &[],
+                clip_threads: &[],
+                comments_only_notes: None,
+                comments_only_threads: None,
+                src_col_widths: widths_slice,
+            };
+            let (label_zh, label_en) = match mode {
+                PasteMode::Values => ("粘贴为数值", "Paste Values"),
+                PasteMode::ValuesNumFmt => ("粘贴值和数字格式", "Paste Values & Number Formatting"),
+                PasteMode::ValuesSourceFmt => ("粘贴值和源格式", "Paste Values & Source Formatting"),
+                PasteMode::Formulas => ("仅粘贴公式", "Paste Formulas"),
+                PasteMode::FormulasNumFmt => {
+                    ("粘贴公式和数字格式", "Paste Formulas & Number Formatting")
+                }
+                PasteMode::Formats => ("仅粘贴格式", "Paste Formatting"),
+                PasteMode::NoBorders => ("无边框粘贴", "Paste Without Borders"),
+                PasteMode::ColWidths => ("保留源列宽粘贴", "Paste Keeping Source Column Widths"),
+                _ => ("粘贴", "Paste"),
+            };
+            let label = crate::i18n::pick(label_zh, label_en);
+            let _ = self.paste_multi_selection_exec(
+                source,
+                cross_book,
+                label,
+                &format!("已{label_zh}"),
+                label_en,
+            );
+            return;
         }
         let si = self.sheet_idx;
         let (r0, c0) = self.sel;
@@ -2666,6 +2786,118 @@ impl SheetApp {
         }
         let si = self.sheet_idx;
         let src_sheet_name = self.wb.sheet(source_sheet).name.clone();
+        if !self.doc.view.extra_sel.is_empty() {
+            if clip.cut {
+                self.status = tr(
+                    "剪切内容不支持粘贴到多个不连续区域",
+                    "Cut cells cannot be pasted into multiple non-contiguous selections",
+                )
+                .into();
+                return;
+            }
+            let sel_rects = self.sel_rects();
+            let target = match sheetcore::transfer::resolve_multi_selection_paste(
+                self.wb.sheet(si),
+                rows,
+                cols,
+                &sel_rects,
+                sheetcore::transfer::RowFilterMode::FilterHiddenOnly,
+                200_000,
+            ) {
+                sheetcore::transfer::MultiPasteOutcome::Target(t) => t,
+                sheetcore::transfer::MultiPasteOutcome::NoVisibleCells => {
+                    self.status = "所选区域内没有可粘贴的可见单元格".into();
+                    return;
+                }
+                sheetcore::transfer::MultiPasteOutcome::OutOfBounds => {
+                    self.status = "粘贴链接超出工作表边界".into();
+                    return;
+                }
+                sheetcore::transfer::MultiPasteOutcome::Oversized { .. } => {
+                    self.status = "粘贴链接范围过大（最多 20 万格）".into();
+                    return;
+                }
+                sheetcore::transfer::MultiPasteOutcome::IncompatibleMultiSelection => {
+                    self.status = tr(
+                        "多重选区与剪贴板尺寸不匹配，无法粘贴链接",
+                        "Multi-selection dimensions do not match clipboard size for Paste Link",
+                    )
+                    .into();
+                    return;
+                }
+            };
+            if target
+                .physical_rects()
+                .into_iter()
+                .any(|rect| self.rect_overlaps_any_pivot(si, rect))
+            {
+                self.status = "不能粘贴覆盖数据透视表区域".into();
+                return;
+            }
+            let mut intent = sheetcore::tx::SheetPasteIntent::new(si);
+            let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
+            let mut rich_change = false;
+            {
+                let dst_sh = self.wb.sheet(si);
+                let src_sh = self.wb.sheet(source_sheet);
+                target.for_each_cell(rows, cols, |dr, dc, i, j| {
+                    let (sr, sc) = (clip.source_row(i as usize), clip.source_col(j as usize));
+                    let target_ref = if source_sheet == si {
+                        format!("={}", cell_name(sr, sc))
+                    } else {
+                        format!("={}!{}", quote_sheet_name(&src_sheet_name), cell_name(sr, sc))
+                    };
+                    let src_val = src_sh
+                        .get(sr, sc)
+                        .map(|c| c.value.clone())
+                        .unwrap_or(Value::Number(0.0));
+                    if !dst_sh.rich.is_empty() && dst_sh.rich.contains_key(&(dr, dc)) {
+                        rich_change = true;
+                    }
+                    req.content_cells.push((dr, dc));
+                    intent.writes.push(sheetcore::tx::PasteCellWrite {
+                        row: dr,
+                        col: dc,
+                        cell: Some(Cell {
+                            value: src_val,
+                            formula: Some(target_ref.into()),
+                        }),
+                        dynamic: Some(false),
+                        style: None,
+                        rich: sheetcore::tx::PasteRichWrite::Clear,
+                    });
+                });
+            }
+            req.content_cells.sort_unstable();
+            req.content_cells.dedup();
+            if rich_change {
+                req = req.with_format_cells();
+            }
+            let first_pos = target.bounds().map_or(self.sel, |(first, _)| first);
+            match self.execute_sheet_paste_edit(intent, &req, "粘贴链接", (si, first_pos.0, first_pos.1)) {
+                Ok(
+                    crate::tx_exec::ValuesBatchOutcome::Committed(_)
+                    | crate::tx_exec::ValuesBatchOutcome::QueuedInRoom,
+                ) => {
+                    self.editor.last_paste = None;
+                    let n = target.cell_count();
+                    self.status = if en {
+                        format!("Pasted link to {n} cells")
+                    } else {
+                        format!("已粘贴链接到 {n} 个单元格")
+                    };
+                }
+                Ok(crate::tx_exec::ValuesBatchOutcome::NoOp) => {
+                    self.editor.last_paste = None;
+                    self.status = tr("所选单元格内容无变化", "Selected cells unchanged").into();
+                }
+                Err(sheetcore::tx::TxError::WriteBlocked | sheetcore::tx::TxError::CollabRejected) => {}
+                Err(err) => {
+                    self.status = err.message().into();
+                }
+            }
+            return;
+        }
         let (top, left, bottom, right) = self.sel_rect();
         // Tile within the visible selection. A filter gap never contributes a repetition.
         let sh = self.wb.sheet(si);
