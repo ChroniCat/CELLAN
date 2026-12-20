@@ -1389,9 +1389,22 @@ impl SheetApp {
 
     /// 表头筛选下拉（照 Excel 那个面板做：排序 / 清除 / 文本筛选 / 搜索框 / 值列表 / 确定取消）
     pub(crate) fn filter_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut st) = self.dialogs.data.filter_popup.take() else {
+        let Some(st) = self.dialogs.data.filter_popup.take() else {
             return;
         };
+        self.filter_dialog_inner(ctx, st);
+        // 筛选面板关闭时立刻释放搜索框/弹窗控件焦点与文本输入态，
+        // 避免下一帧 Ctrl+Shift+方向键被悬空焦点吞掉或被 egui 方向键导航反弹到上方功能区控件。
+        if self.dialogs.data.filter_popup.is_none() {
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            ctx.memory_mut(|m| m.stop_text_input());
+            self.editor.idle_ime_composing = false;
+        }
+    }
+
+    fn filter_dialog_inner(&mut self, ctx: &egui::Context, mut st: crate::FilterPopup) {
         let en = crate::i18n::is_en();
         let tr = crate::i18n::pick;
         let bounds = ctx.screen_rect().shrink(4.0);

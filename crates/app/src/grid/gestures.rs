@@ -756,6 +756,9 @@ impl SheetApp {
                                     // Shift+按下未选列标并拖动：以原锚点连续扩选多列（防止手抖误触发移列）
                                     let anchor = self.sel.1;
                                     if self.select_axis_header(c, true, ctrl_held, true) {
+                                        if self.editing.is_none() && self.editor.wiz_pick.is_none() {
+                                            self.release_grid_widget_focus(ctx);
+                                        }
                                         self.interaction.header_sel_drag = Some(HeaderSelDrag {
                                             is_row: false,
                                             anchor,
@@ -782,6 +785,9 @@ impl SheetApp {
                                         None
                                     };
                                     if self.select_axis_header(c, true, ctrl_held, false) {
+                                        if self.editing.is_none() && self.editor.wiz_pick.is_none() {
+                                            self.release_grid_widget_focus(ctx);
+                                        }
                                         self.interaction.header_sel_drag = Some(HeaderSelDrag {
                                             is_row: false,
                                             anchor: c,
@@ -845,6 +851,9 @@ impl SheetApp {
                                     // Shift+按下未选行号并拖动：以原锚点连续扩选多行（防止手抖误触发移行）
                                     let anchor = self.sel.0;
                                     if self.select_axis_header(r, false, ctrl_held, true) {
+                                        if self.editing.is_none() && self.editor.wiz_pick.is_none() {
+                                            self.release_grid_widget_focus(ctx);
+                                        }
                                         self.interaction.header_sel_drag = Some(HeaderSelDrag {
                                             is_row: true,
                                             anchor,
@@ -871,6 +880,9 @@ impl SheetApp {
                                         None
                                     };
                                     if self.select_axis_header(r, false, ctrl_held, false) {
+                                        if self.editing.is_none() && self.editor.wiz_pick.is_none() {
+                                            self.release_grid_widget_focus(ctx);
+                                        }
                                         self.interaction.header_sel_drag = Some(HeaderSelDrag {
                                             is_row: true,
                                             anchor: r,
@@ -1024,6 +1036,9 @@ impl SheetApp {
                     if self.rect_sel_blocked((0, 0), (1_048_575, 16_383)) {
                         self.block_selection();
                     } else {
+                        if self.editing.is_none() && self.editor.wiz_pick.is_none() {
+                            self.release_grid_widget_focus(ctx);
+                        }
                         self.doc.view.extra_sel.clear();
                         self.doc.view.bump_extra_sel_rev();
                         self.interaction.nav_rect = None;
@@ -1062,6 +1077,9 @@ impl SheetApp {
                         None => {
                             let c = view.x.index_at((pos.x - 1.0).max(origin.x + head_w));
                             if self.select_axis_header(c, true, ctrl, shift) {
+                                if self.editing.is_none() && self.editor.wiz_pick.is_none() {
+                                    self.release_grid_widget_focus(ctx);
+                                }
                                 ctx.request_repaint();
                             }
                         }
@@ -1096,6 +1114,9 @@ impl SheetApp {
                         None => {
                             let r = view.y.index_at((pos.y - 1.0).max(origin.y + hh));
                             if self.select_axis_header(r, false, ctrl, shift) {
+                                if self.editing.is_none() && self.editor.wiz_pick.is_none() {
+                                    self.release_grid_widget_focus(ctx);
+                                }
                                 ctx.request_repaint();
                             }
                         }
@@ -1110,6 +1131,9 @@ impl SheetApp {
                 return true;
             }
             if let Some(p) = resp.interact_pointer_pos() {
+                if self.editing.is_none() && self.editor.wiz_pick.is_none() {
+                    self.release_grid_widget_focus(ctx);
+                }
                 // Excel：右击不在任意选区（含 Ctrl 多选区）里的格子时，才把选区挪过去再弹菜单
                 if p.x > origin.x + head_w && p.y > origin.y + hh {
                     let (cr, cc) = (view.y.index_at(p.y), view.x.index_at(p.x));
@@ -1357,6 +1381,9 @@ impl SheetApp {
                         });
                         let ctrl = ctrl && !painting;
                         if let Some(mode) = self.apply_cell_selection_press(hit, ctrl, shift, painting, now, p) {
+                            if self.editing.is_none() && self.editor.wiz_pick.is_none() {
+                                self.release_grid_widget_focus(ctx);
+                            }
                             if matches!(mode, GridPressMode::Hyperlink { .. }) {
                                 self.interaction.grid_press = None;
                                 self.interaction.grid_press_mode = mode;
@@ -1529,14 +1556,7 @@ impl SheetApp {
                 // 点到别人正在编辑的格子，直接告诉他
                 if let Some(pos) = cell_click_pos {
                     if pos.x > origin.x + head_w && pos.y > origin.y + hh {
-                        if let Some(id) = ctx.memory(|m| m.focused()) {
-                            ctx.memory_mut(|m| m.surrender_focus(id));
-                        }
-                        for id in [egui::Id::new("fx_edit"), egui::Id::new("grid_edit")] {
-                            ui_kit::reset_text_edit_ime_state(ctx, id);
-                        }
-                        self.editor.idle_ime_composing = false;
-                        ctx.memory_mut(|m| m.stop_text_input());
+                        self.release_grid_widget_focus(ctx);
                         let cc = view.x.index_at(pos.x);
                         let rr = view.y.index_at(pos.y);
                         if let Some(holder) = self.lock_holder(rr, cc) {
@@ -1906,6 +1926,19 @@ impl SheetApp {
         }
         self.select_single_cell_replace(hit);
         Some(GridPressMode::Replace { anchor: hit })
+    }
+
+    /// 鼠标落点切回表格单元格或表头时，立即释放残留的 egui 控件焦点与 IME 组字态，
+    /// 避免轻微拖选（未触发 `clicked()`）或表头选区后，旧控件继续占焦拦住方向键与 Ctrl+Shift+方向键。
+    fn release_grid_widget_focus(&mut self, ctx: &egui::Context) {
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        for id in [egui::Id::new("fx_edit"), egui::Id::new("grid_edit")] {
+            ui_kit::reset_text_edit_ime_state(ctx, id);
+        }
+        self.editor.idle_ime_composing = false;
+        ctx.memory_mut(|m| m.stop_text_input());
     }
 }
 

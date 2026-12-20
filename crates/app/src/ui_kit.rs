@@ -3510,6 +3510,7 @@ pub(crate) fn guard_ime_events(composing: &mut bool, events: &mut Vec<egui::Even
     let mut saw_preedit = false;
     let mut saw_commit = false;
     let mut saw_plain_text = false;
+    let mut saw_shortcut_key = false;
     let mut ime_event_this_frame = false;
 
     for ev in events.iter() {
@@ -3548,6 +3549,13 @@ pub(crate) fn guard_ime_events(composing: &mut bool, events: &mut Vec<egui::Even
                 if !text.is_empty() && !text.chars().next().unwrap().is_control() =>
             {
                 saw_plain_text = true;
+            }
+            egui::Event::Key {
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.command || modifiers.ctrl || modifiers.alt => {
+                saw_shortcut_key = true;
             }
             egui::Event::WindowFocused(false) | egui::Event::Paste(_) => {
                 *composing = false;
@@ -3598,8 +3606,14 @@ pub(crate) fn guard_ime_events(composing: &mut bool, events: &mut Vec<egui::Even
         }
     }
 
-    // 若系统输入法在焦点/布局切换期间静默退出组字，后续普通 `Event::Text` 自动解锁 `composing`。
-    if saw_plain_text && !saw_preedit && !saw_enabled && !saw_commit && *composing {
+    // 若系统输入法在焦点/布局切换期间静默退出组字，后续普通 `Event::Text` 或带 Ctrl/Cmd/Alt
+    // 修饰的组合快捷键（如 Ctrl+Shift+↑ 选区跳转）自动解锁卡死的 `composing`。
+    if (saw_plain_text || saw_shortcut_key)
+        && !saw_preedit
+        && !saw_enabled
+        && !saw_commit
+        && *composing
+    {
         *composing = false;
         return stripped_paired_key;
     }
@@ -3607,6 +3621,14 @@ pub(crate) fn guard_ime_events(composing: &mut bool, events: &mut Vec<egui::Even
     let active = was_composing || *composing || ime_event_this_frame;
     if active {
         events.retain(|event| {
+            let is_shortcut = matches!(
+                event,
+                egui::Event::Key { modifiers, .. }
+                    if modifiers.command || modifiers.ctrl || modifiers.alt
+            );
+            if is_shortcut {
+                return true;
+            }
             !matches!(
                 event,
                 egui::Event::Key {
@@ -10213,5 +10235,74 @@ mod state_tests {
         let mut plain = vec![egui::Event::Text("x".into())];
         assert!(!guard_ime_events(&mut composing, &mut plain));
         assert!(!composing);
+    }
+
+    #[test]
+    fn guard_ime_events_preserves_ctrl_shift_arrows_and_repeats_and_unlocks_stale_composing() {
+        let key_ev = |key: egui::Key, repeat: bool, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        let ctrl_shift = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+
+        // 1) Stale composing unlocks on Ctrl+Shift+ArrowUp and keeps the shortcut intact.
+        let mut composing = true;
+        let mut evs = vec![key_ev(egui::Key::ArrowUp, false, ctrl_shift)];
+        assert!(!guard_ime_events(&mut composing, &mut evs));
+        assert!(!composing, "Ctrl+Shift+↑ 应解锁卡死的空闲 IME 组字态");
+        assert_eq!(evs.len(), 1);
+
+        // 2) Same-frame ImeEvent::Enabled + Ctrl+Shift+ArrowUp (initial + repeat) + plain ArrowUp:
+        //    plain ArrowUp is stripped for IME candidate safety, while Ctrl+Shift+ArrowUp survives.
+        let mut mixed = vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            key_ev(egui::Key::ArrowUp, false, egui::Modifiers::NONE),
+            key_ev(egui::Key::ArrowUp, false, ctrl_shift),
+            key_ev(egui::Key::ArrowUp, true, ctrl_shift),
+        ];
+        assert!(guard_ime_events(&mut composing, &mut mixed));
+        assert!(composing);
+        let arrow_events: Vec<_> = mixed
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::Key {
+                    key: egui::Key::ArrowUp,
+                    repeat,
+                    modifiers,
+                    ..
+                } => Some((*repeat, *modifiers)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arrow_events, vec![(false, ctrl_shift), (true, ctrl_shift)]);
+
+        // 3) Active Preedit still strips unmodified repeat Backspace while keeping Ctrl+Shift+ArrowUp repeat.
+        let mut preedit_mix = vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+            key_ev(egui::Key::Backspace, true, egui::Modifiers::NONE),
+            key_ev(egui::Key::ArrowUp, true, ctrl_shift),
+        ];
+        assert!(guard_ime_events(&mut composing, &mut preedit_mix));
+        assert!(
+            !preedit_mix
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { key: egui::Key::Backspace, .. })),
+            "组字期无修饰重复 Backspace 仍须剥离"
+        );
+        assert!(
+            preedit_mix.iter().any(|e| matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::ArrowUp,
+                    repeat: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl && modifiers.shift
+            )),
+            "组字期带 Ctrl+Shift 修饰的重复方向键不得被误吞"
+        );
     }
 }

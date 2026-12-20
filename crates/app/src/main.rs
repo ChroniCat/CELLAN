@@ -9043,12 +9043,38 @@ impl SheetApp {
                 return;
             }
             PostKeyTipsIntent::JumpUsedCorner { home, extend } => {
+                self.editor.idle_ime_composing = false;
+                ctx.input_mut(|i| {
+                    i.events.retain(|ev| {
+                        !matches!(
+                            ev,
+                            egui::Event::Key {
+                                key: Key::Home | Key::End,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    });
+                });
                 self.commit_edit(None);
                 let target = if home { (0, 0) } else { self.used_end() };
                 self.navigate_grid_to(target, extend);
                 return;
             }
             PostKeyTipsIntent::JumpRowStart { extend } => {
+                self.editor.idle_ime_composing = false;
+                ctx.input_mut(|i| {
+                    i.events.retain(|ev| {
+                        !matches!(
+                            ev,
+                            egui::Event::Key {
+                                key: Key::Home,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    });
+                });
                 self.commit_edit(None);
                 let r = if extend { self.sel_end.0 } else { self.sel.0 };
                 self.navigate_grid_to((r, 0), extend);
@@ -9059,11 +9085,40 @@ impl SheetApp {
                 return;
             }
             PostKeyTipsIntent::PageMove { down, extend } => {
+                self.editor.idle_ime_composing = false;
+                ctx.input_mut(|i| {
+                    i.events.retain(|ev| {
+                        !matches!(
+                            ev,
+                            egui::Event::Key {
+                                key: Key::PageUp | Key::PageDown,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    });
+                });
                 self.commit_edit(None);
                 self.page_move(down, extend);
                 return;
             }
             PostKeyTipsIntent::JumpDataEdge { dr, dc, extend } => {
+                self.editor.idle_ime_composing = false;
+                ctx.input_mut(|i| {
+                    i.events.retain(|ev| {
+                        !matches!(
+                            ev,
+                            egui::Event::Key {
+                                key: Key::ArrowUp
+                                    | Key::ArrowDown
+                                    | Key::ArrowLeft
+                                    | Key::ArrowRight,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    });
+                });
                 self.commit_edit(None);
                 let whole_rows = extend
                     && self.sel.1 == 0

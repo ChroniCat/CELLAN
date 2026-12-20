@@ -387,6 +387,9 @@ pub(crate) fn show_with_usage(
     if dismiss || run.is_some() {
         *state.open = false;
         ctx.data_mut(|d| d.remove::<bool>(session_id));
+        if ctx.memory(|m| m.has_focus(input_id)) {
+            ctx.memory_mut(|m| m.surrender_focus(input_id));
+        }
         ctx.memory_mut(|m| m.stop_text_input());
         if dismiss {
             actions.push(CommandPaletteAction::ClearGridFocus);

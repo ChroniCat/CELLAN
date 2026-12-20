@@ -37,6 +37,10 @@ pub(crate) struct KeyDispatchContext {
 pub(crate) struct KeyFrameSnapshot {
     pub(crate) modifiers: egui::Modifiers,
     pub(crate) pressed_keys: Vec<Key>,
+    /// 各按下按键对应 `Event::Key { pressed: true, modifiers, .. }` 的事件级修饰键。
+    /// 合成/远端/快速组合键释放帧中，帧末 `InputState.modifiers` 可能落后或已提前松开，
+    /// 分类时与帧级修饰键合并，单测直接构造 `pressed_keys` 时回退到 `modifiers`。
+    pub(crate) key_modifiers: Vec<(Key, egui::Modifiers)>,
     /// 任一 `Event::Key { key: ArrowDown, pressed: true, modifiers, .. }` 自带 `modifiers.alt`。
     /// 合成/远端会话里 `InputState.modifiers` 可能未同步，因此保留事件级判定。
     pub(crate) event_alt_down: bool,
@@ -51,6 +55,7 @@ impl KeyFrameSnapshot {
     pub(crate) fn from_egui(ctx: &egui::Context) -> Self {
         ctx.input(|i| {
             let mut pressed_keys = Vec::new();
+            let mut key_modifiers: Vec<(Key, egui::Modifiers)> = Vec::new();
             let mut event_alt_down = false;
             let mut copy_evt = false;
             let mut cut_evt = false;
@@ -65,6 +70,11 @@ impl KeyFrameSnapshot {
                     } => {
                         if !pressed_keys.contains(key) {
                             pressed_keys.push(*key);
+                            key_modifiers.push((*key, *modifiers));
+                        } else if let Some((_, existing)) =
+                            key_modifiers.iter_mut().find(|(k, _)| k == key)
+                        {
+                            *existing = *existing | *modifiers;
                         }
                         if *key == Key::ArrowDown && modifiers.alt {
                             event_alt_down = true;
@@ -79,6 +89,7 @@ impl KeyFrameSnapshot {
             Self {
                 modifiers: i.modifiers,
                 pressed_keys,
+                key_modifiers,
                 event_alt_down,
                 copy_evt,
                 cut_evt,
@@ -94,8 +105,21 @@ impl KeyFrameSnapshot {
     }
 
     #[inline]
+    pub(crate) fn modifiers_for(&self, key: Key) -> egui::Modifiers {
+        self.key_modifiers
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map_or(self.modifiers, |(_, ev_m)| self.modifiers | *ev_m)
+    }
+
+    #[inline]
+    pub(crate) fn has_ctrl(m: egui::Modifiers) -> bool {
+        m.command || (!cfg!(target_os = "macos") && m.ctrl)
+    }
+
+    #[inline]
     pub(crate) fn ctrl_shortcut(&self) -> bool {
-        self.modifiers.command && !self.modifiers.alt
+        Self::has_ctrl(self.modifiers) && !self.modifiers.alt
     }
 }
 
@@ -811,33 +835,53 @@ pub(crate) fn classify_post_keytips(snap: &KeyFrameSnapshot) -> PostKeyTipsDecis
     } else if m.command && m.alt && snap.key_pressed(Key::V) {
         PostKeyTipsIntent::OpenPasteSpecial
     } else {
-        let ctrl = m.command;
         let home = snap.key_pressed(Key::Home);
         let end = snap.key_pressed(Key::End);
         let pgup = snap.key_pressed(Key::PageUp);
         let pgdn = snap.key_pressed(Key::PageDown);
-        if ctrl && (home || end) {
+        let home_end_mods = [Key::Home, Key::End]
+            .into_iter()
+            .filter(|&k| snap.key_pressed(k))
+            .fold(m, |acc, k| acc | snap.modifiers_for(k));
+        let home_end_ctrl = KeyFrameSnapshot::has_ctrl(home_end_mods);
+        let page_mods = [Key::PageUp, Key::PageDown]
+            .into_iter()
+            .filter(|&k| snap.key_pressed(k))
+            .fold(m, |acc, k| acc | snap.modifiers_for(k));
+        let page_ctrl = KeyFrameSnapshot::has_ctrl(page_mods);
+        let any_arrow = snap.key_pressed(Key::ArrowUp)
+            || snap.key_pressed(Key::ArrowDown)
+            || snap.key_pressed(Key::ArrowLeft)
+            || snap.key_pressed(Key::ArrowRight);
+        let arrow_mods = [
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+        ]
+        .into_iter()
+        .filter(|&k| snap.key_pressed(k))
+        .fold(m, |acc, k| acc | snap.modifiers_for(k));
+        let arrow_ctrl = KeyFrameSnapshot::has_ctrl(arrow_mods);
+        if home_end_ctrl && (home || end) {
             PostKeyTipsIntent::JumpUsedCorner {
                 home,
-                extend: m.shift,
+                extend: home_end_mods.shift,
             }
-        } else if !ctrl && home {
-            PostKeyTipsIntent::JumpRowStart { extend: m.shift }
-        } else if ctrl && (pgup || pgdn) {
+        } else if !home_end_ctrl && home {
+            PostKeyTipsIntent::JumpRowStart {
+                extend: home_end_mods.shift,
+            }
+        } else if page_ctrl && (pgup || pgdn) {
             PostKeyTipsIntent::SwitchSheetRelative {
                 delta: if pgdn { 1 } else { -1 },
             }
         } else if pgup || pgdn {
             PostKeyTipsIntent::PageMove {
                 down: pgdn,
-                extend: m.shift,
+                extend: page_mods.shift,
             }
-        } else if ctrl
-            && (snap.key_pressed(Key::ArrowUp)
-                || snap.key_pressed(Key::ArrowDown)
-                || snap.key_pressed(Key::ArrowLeft)
-                || snap.key_pressed(Key::ArrowRight))
-        {
+        } else if arrow_ctrl && any_arrow {
             let dr = if snap.key_pressed(Key::ArrowDown) {
                 1i64
             } else if snap.key_pressed(Key::ArrowUp) {
@@ -855,7 +899,7 @@ pub(crate) fn classify_post_keytips(snap: &KeyFrameSnapshot) -> PostKeyTipsDecis
             PostKeyTipsIntent::JumpDataEdge {
                 dr,
                 dc,
-                extend: m.shift,
+                extend: arrow_mods.shift,
             }
         } else if m.command && !m.shift && snap.key_pressed(Key::Num1) {
             PostKeyTipsIntent::OpenFormatDialog
@@ -891,8 +935,17 @@ pub(crate) struct GridMotionPlan {
 }
 
 pub(crate) fn classify_grid_motion(snap: &KeyFrameSnapshot) -> GridMotionPlan {
+    let arrow_shift = [
+        Key::ArrowUp,
+        Key::ArrowDown,
+        Key::ArrowLeft,
+        Key::ArrowRight,
+    ]
+    .into_iter()
+    .filter(|&k| snap.key_pressed(k))
+    .any(|k| snap.modifiers_for(k).shift);
     let mut plan = GridMotionPlan {
-        extend: snap.modifiers.shift,
+        extend: snap.modifiers.shift || arrow_shift,
         ..GridMotionPlan::default()
     };
     if snap.key_pressed(Key::ArrowDown) {
@@ -1411,5 +1464,99 @@ mod tests {
             idle_typed_precedes_motion(&[press(Key::Enter)]),
             (false, usize::MAX)
         );
+    }
+
+    #[test]
+    fn post_keytips_uses_event_modifiers_and_ctrl_flag_for_jump_data_edge() {
+        let ctx = egui::Context::default();
+        let ctrl_shift = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+
+        let capture = |events: Vec<egui::Event>, frame_mods: egui::Modifiers| -> KeyFrameSnapshot {
+            let mut snap = KeyFrameSnapshot::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    modifiers: frame_mods,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    snap = KeyFrameSnapshot::from_egui(ctx);
+                },
+            );
+            snap
+        };
+
+        // 1) Event-level CTRL|SHIFT survives even when frame-end InputState.modifiers is NONE.
+        let snap_up = capture(
+            vec![egui::Event::Key {
+                key: Key::ArrowUp,
+                physical_key: Some(Key::ArrowUp),
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl_shift,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            classify_post_keytips(&snap_up).intent,
+            PostKeyTipsIntent::JumpDataEdge {
+                dr: -1,
+                dc: 0,
+                extend: true,
+            }
+        );
+
+        // 2) Held repeat Ctrl+Shift+ArrowUp also classifies as JumpDataEdge.
+        let snap_repeat = capture(
+            vec![egui::Event::Key {
+                key: Key::ArrowUp,
+                physical_key: Some(Key::ArrowUp),
+                pressed: true,
+                repeat: true,
+                modifiers: ctrl_shift,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            classify_post_keytips(&snap_repeat).intent,
+            PostKeyTipsIntent::JumpDataEdge {
+                dr: -1,
+                dc: 0,
+                extend: true,
+            }
+        );
+
+        // 3) Event-level CTRL|SHIFT on Home classifies as JumpUsedCorner { home: true, extend: true }.
+        let snap_home = capture(
+            vec![egui::Event::Key {
+                key: Key::Home,
+                physical_key: Some(Key::Home),
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl_shift,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            classify_post_keytips(&snap_home).intent,
+            PostKeyTipsIntent::JumpUsedCorner {
+                home: true,
+                extend: true,
+            }
+        );
+
+        // 4) Event-level SHIFT on ArrowUp still extends selection in classify_grid_motion.
+        let snap_shift = capture(
+            vec![egui::Event::Key {
+                key: Key::ArrowUp,
+                physical_key: Some(Key::ArrowUp),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+            egui::Modifiers::NONE,
+        );
+        let motion = classify_grid_motion(&snap_shift);
+        assert_eq!((motion.dr, motion.dc, motion.extend), (-1, 0, true));
     }
 }

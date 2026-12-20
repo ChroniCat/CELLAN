@@ -1386,6 +1386,9 @@ fn show_compact_find_bar(
         if let Some(id) = ctx.data(|d| d.get_temp::<egui::Id>(find_input_id_key)) {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
         ctx.memory_mut(|m| m.stop_text_input());
     }
     actions
@@ -2575,6 +2578,9 @@ pub(crate) fn show_find_dialog(
         ui_ctx.find.focus_select_query = false;
         // 对话框关闭后把键盘焦点还给网格；否则 Esc/× 后第一次键入仍被隐藏的查找框吃掉。
         if let Some(id) = ctx.data(|d| d.get_temp::<egui::Id>(find_input_id_key)) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        if let Some(id) = ctx.memory(|m| m.focused()) {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
         ctx.memory_mut(|m| m.stop_text_input());

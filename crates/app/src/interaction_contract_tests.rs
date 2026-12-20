@@ -3749,3 +3749,256 @@ fn interaction_contract_single_click_ime_and_enter_stays_on_clicked_cell() {
     assert_eq!(fx.app.wb.sheet(0).value(c7.0, c7.1), Value::Number(5.0));
     assert_eq!(fx.app.sel, (c7.0 + 1, c7.1));
 }
+
+#[test]
+fn ctrl_shift_arrow_up_reaches_top_after_filter_focus_drag_press_and_ime() {
+    let mut fx = DirtyFinanceSheetFixture::new("ctrl-shift-up-regression", 1.0);
+    // Construct a realistic second sheet mirroring the reported layout:
+    // - Rows 1..11 frozen (fy = 11), merged title A2:J2, C5..C10 + C11 filled
+    // - AutoFilter on A11:C12093 hiding rows 12..12093 (0-based 11..=12092)
+    // - Blank tail starting at row 12094, active cell C12100 (0-based (12099, 2)), Spotlight ON
+    let mut report = Sheet::new("客户销售明细账");
+    report.set(0, 0, cell_text("预收款"));
+    report.set(0, 1, cell_text("462.3万元"));
+    report.set(1, 0, cell_text("货柜跟踪表-客户销售明细账"));
+    report.merge_range(1, 0, 1, 9);
+    report.set(2, 0, cell_text("单位：美金"));
+    report.set(3, 0, cell_text("货柜整行红字表示缺少销售折扣单据等"));
+    for (idx, label) in [
+        "1月结转",
+        "2月结转",
+        "3月结转",
+        "4月结转",
+        "5月结转",
+        "6月结转",
+    ]
+    .iter()
+    .enumerate()
+    {
+        report.set(4 + idx as u32, 2, cell_text(label));
+    }
+    report.set(10, 0, cell_text("客户"));
+    report.set(10, 1, cell_text("订货单号"));
+    report.set(10, 2, cell_text("预计到港时间"));
+    report.set(11, 0, cell_text("客户甲"));
+    report.set(12, 0, cell_text("客户乙"));
+    report.set(12092, 0, cell_text("客户甲"));
+    let mut flt = Filter::new(10, 0, 12092, 2);
+    flt.allows
+        .insert(0, std::collections::HashSet::from(["不存在的客户".to_string()]));
+    report.filter = Some(flt);
+    for r in 11..=12092u32 {
+        report.hidden_rows.insert(r);
+    }
+    report.freeze = Some((11, 0));
+
+    let report_si = fx.app.wb.sheets.len();
+    fx.app.wb.sheets.push(report);
+    fx.app.switch_sheet_view(report_si);
+    fx.app.app.prefs.spotlight = true;
+    fx.app.sel = (12099, 2);
+    fx.app.sel_end = (12099, 2);
+    fx.app.ensure_visible();
+    let _ = fx.settle(2);
+
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+    let arrow_up = |repeat: bool, modifiers: Modifiers| egui::Event::Key {
+        key: Key::ArrowUp,
+        physical_key: Some(Key::ArrowUp),
+        pressed: true,
+        repeat,
+        modifiers,
+    };
+
+    // 1) Opening and confirming AutoFilter popup must release its search box focus immediately
+    //    so held Ctrl+Shift+ArrowUp jumps straight to C11 -> C5 -> row 1 instead of stalling at C12100.
+    let filter_range = fx.app.wb.sheet(report_si).filter.as_ref().unwrap().range;
+    fx.app.dialogs.data.filter_popup = FilterPopup::open_for_range(
+        fx.app.wb.sheet(report_si),
+        &fx.app.wb.styles,
+        fx.app.wb.date_system,
+        fx.app.doc_gen,
+        filter_range,
+        0,
+        egui::pos2(120.0, 240.0),
+        Some(fx.ctx.clone()),
+    );
+    let start = Instant::now();
+    loop {
+        let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+        let ready = fx
+            .app
+            .dialogs
+            .data
+            .filter_popup
+            .as_ref()
+            .is_some_and(|p| p.loading.is_none() && p.meta.is_some());
+        if ready {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    }
+    let mut prev_area = None;
+    let mut out = fx.run_full_frame(vec![], Modifiers::NONE);
+    for _ in 0..15 {
+        out = fx.run_full_frame(vec![], Modifiers::NONE);
+        let cur_area = fx.ctx.memory(|m| m.area_rect(egui::Id::new("filter_dd")));
+        if cur_area.is_some() && cur_area == prev_area {
+            break;
+        }
+        prev_area = cur_area;
+    }
+    assert!(
+        fx.ctx.wants_keyboard_input(),
+        "筛选弹窗打开后搜索框应自动获焦"
+    );
+    let ok_rect = find_text_rect(&out.shapes, "确定", true)
+        .or_else(|| find_a11y_rect(&out, "确定"))
+        .expect("筛选弹窗确定按钮应可见");
+    let ok_pos = ok_rect.center();
+    let _ = fx.click_pos(ok_pos, Modifiers::NONE);
+    assert!(
+        fx.app.dialogs.data.filter_popup.is_none(),
+        "点击确定后筛选弹窗应关闭: ok_rect={ok_rect:?}, area={:?}",
+        fx.ctx.memory(|m| m.area_rect(egui::Id::new("filter_dd"))),
+    );
+    assert!(
+        !fx.ctx.wants_keyboard_input(),
+        "关闭筛选弹窗后必须立刻交出键盘焦点，不得残留至下一帧拦截方向键"
+    );
+
+    let _ = fx.run_full_frame(vec![arrow_up(false, ctrl_shift)], ctrl_shift);
+    assert_eq!(fx.app.sel, (12099, 2));
+    assert_eq!(
+        fx.app.sel_end,
+        (10, 2),
+        "第 1 次 Ctrl+Shift+↑ 应跨过筛选隐藏行跳选到 C11"
+    );
+    assert!(!fx.ctx.wants_keyboard_input());
+
+    let _ = fx.run_full_frame(vec![arrow_up(true, ctrl_shift)], ctrl_shift);
+    assert_eq!(fx.app.sel, (12099, 2));
+    assert_eq!(
+        fx.app.sel_end,
+        (4, 2),
+        "长按重复 Ctrl+Shift+↑ 应沿连续数据块跳选到 C5"
+    );
+
+    let _ = fx.run_full_frame(vec![arrow_up(true, ctrl_shift)], ctrl_shift);
+    assert_eq!(fx.app.sel, (12099, 2));
+    assert_eq!(
+        fx.app.sel_rect(),
+        (0, 0, 12099, 9),
+        "继续按住 Ctrl+Shift+↑ 应直达第 1 行并自动闭合 A2:J2 合并标题"
+    );
+
+    // 2) Stale widget focus + slight-drag press (!resp.clicked()) onto C12100 + column header click
+    //    must surrender widget focus immediately so Ctrl+Shift+ArrowUp works on the very next frame.
+    let search_btn_id = egui::Id::new("title_command_search");
+    fx.ctx.memory_mut(|m| m.request_focus(search_btn_id));
+    let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+    assert!(fx.ctx.wants_keyboard_input());
+
+    let c12100 = fx.cell_center(12099, 2);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(c12100)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: c12100,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    // Slight 7px pointer jitter before release so egui treats it as a tiny drag rather than clicked().
+    let jitter = c12100 + Vec2::new(7.0, 2.0);
+    let _ = fx.run_full_frame(vec![egui::Event::PointerMoved(jitter)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![egui::Event::PointerButton {
+            pos: jitter,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert_eq!(fx.app.sel, (12099, 2));
+    assert!(
+        !fx.ctx.wants_keyboard_input(),
+        "网格按下带轻微位移时仍须立即释放旧控件焦点"
+    );
+    let _ = fx.run_full_frame(vec![arrow_up(false, ctrl_shift)], ctrl_shift);
+    assert_eq!(fx.app.sel_end, (10, 2));
+
+    // Column header click must also release stale focus.
+    fx.ctx.memory_mut(|m| m.request_focus(search_btn_id));
+    let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+    assert!(fx.ctx.wants_keyboard_input());
+    let _ = fx.click_pos(fx.col_header_center(2), Modifiers::NONE);
+    assert!(!fx.ctx.wants_keyboard_input());
+
+    // 3) Chinese Windows IME active/stuck state must still protect unmodified ArrowUp,
+    //    yet allow Ctrl+Shift+ArrowUp (initial, same-frame repeat, and event-only modifiers).
+    let _ = fx.click_pos(fx.cell_center(12099, 2), Modifiers::NONE);
+    assert_eq!((fx.app.sel, fx.app.sel_end), ((12099, 2), (12099, 2)));
+
+    let _ = fx.run_full_frame(
+        vec![egui::Event::Ime(egui::ImeEvent::Enabled)],
+        Modifiers::NONE,
+    );
+    assert!(fx.app.editor.idle_ime_composing);
+
+    // Unmodified ArrowUp remains guarded during IME composition.
+    let _ = fx.run_full_frame(vec![arrow_up(false, Modifiers::NONE)], Modifiers::NONE);
+    assert_eq!(
+        (fx.app.sel, fx.app.sel_end),
+        ((12099, 2), (12099, 2)),
+        "IME 组字态下无修饰方向键仍应受保护"
+    );
+
+    // Ctrl+Shift+ArrowUp unlocks stale idle_ime_composing and jumps immediately.
+    let _ = fx.run_full_frame(vec![arrow_up(false, ctrl_shift)], ctrl_shift);
+    assert_eq!(fx.app.sel_end, (10, 2));
+    assert!(!fx.app.editor.idle_ime_composing);
+
+    // Same-frame ImeEvent::Enabled + held repeat Ctrl+Shift+ArrowUp still jumps to C5.
+    let _ = fx.run_full_frame(
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            arrow_up(true, ctrl_shift),
+        ],
+        ctrl_shift,
+    );
+    assert_eq!(fx.app.sel_end, (4, 2));
+
+    // Event-level CTRL|SHIFT with frame-end Modifiers::NONE (fast modifier release / RDP) reaches row 0.
+    let _ = fx.run_full_frame(vec![arrow_up(true, ctrl_shift)], Modifiers::NONE);
+    assert_eq!(fx.app.sel_rect().0, 0);
+
+    // 4) Closing PivotTable grid filter popup via Esc must also surrender focus before next Ctrl+Shift+ArrowUp.
+    fx.app.switch_sheet_view(0);
+    fx.app.sel = (9, 0);
+    fx.app.sel_end = (9, 0);
+    let _ = fx.settle(2);
+    fx.app.open_pivot_grid_filter(
+        fx.pivot_id,
+        sheetcore::pivot_engine::PivotFilterTarget::RowField(0),
+        egui::pos2(200.0, 240.0),
+    );
+    let _ = fx.settle(2);
+    assert!(fx.app.pivot_ui.grid_filter.is_some());
+    assert!(fx.ctx.wants_keyboard_input());
+    let _ = fx.run_full_frame(vec![key_ev(Key::Escape, true, Modifiers::NONE)], Modifiers::NONE);
+    assert!(fx.app.pivot_ui.grid_filter.is_none());
+    assert!(
+        !fx.ctx.wants_keyboard_input(),
+        "透视表筛选弹窗关闭后必须立刻交出键盘焦点"
+    );
+    let _ = fx.run_full_frame(vec![arrow_up(false, ctrl_shift)], ctrl_shift);
+    assert!(
+        fx.app.sel_end.0 < 9,
+        "关闭透视表筛选弹窗后立即按 Ctrl+Shift+↑ 应向上扩展选区，实际 sel_end={:?}",
+        fx.app.sel_end
+    );
+}
