@@ -1063,12 +1063,19 @@ function Compare-AgainstBaseline {
                     if ($null -eq $bProp) { continue }
                     $curVal = [double]$prop.Value
                     $baseVal = [double]$bProp.Value
-                    if ($baseVal -le 0.0) { continue }
-                    if (($k -like "*_ms" -or $k -eq "ms") -and $baseVal -lt $MinMs) { continue }
-                    $pct = (($curVal - $baseVal) / $baseVal) * 100.0
+                    $isMs = ($k -like "*_ms" -or $k -eq "ms")
+                    if (!$isMs -and $baseVal -le 0.0) { continue }
+                    # Time uses the joint threshold max(base * (1 + pct), base + MinMs), so sub-ms and zero baselines stay bounded.
+                    $pct = if ($baseVal -gt 0.0) { (($curVal - $baseVal) / $baseVal) * 100.0 } else { 0.0 }
                     $limit = if ($k -like "*_mb") { $MemWarnPct } else { $TimeWarnPct }
-                    if (Test-CellanPerformanceLimit $curVal $baseVal $limit) {
-                        $msg = ("Perf warning [{0}.{1}]: {2:F2} -> {3:F2} (+{4:F1}%, threshold >{5:F0}%)" -f $benchName, $k, $baseVal, $curVal, $pct, $limit)
+                    $floorAbs = if ($isMs) { $MinMs } else { 0.0 }
+                    if (Test-CellanPerformanceRegression $curVal $baseVal $limit $floorAbs) {
+                        $msg = if ($baseVal -gt 0.0) {
+                            $threshText = if ($isMs) { ">{0:F0}% & >+{1:F1} ms" -f $limit, $floorAbs } else { ">{0:F0}%" -f $limit }
+                            ("Perf warning [{0}.{1}]: {2:F2} -> {3:F2} (+{4:F1}%, threshold {5})" -f $benchName, $k, $baseVal, $curVal, $pct, $threshText)
+                        } else {
+                            ("Perf warning [{0}.{1}]: {2:F2} -> {3:F2} (threshold >+{4:F1} ms)" -f $benchName, $k, $baseVal, $curVal, $floorAbs)
+                        }
                         Write-Host ("  [WARN]   " + $msg) -ForegroundColor Yellow
                         $perfWarnings.Add($msg)
                         $allWarnings.Add($msg)

@@ -4,7 +4,10 @@ param(
     [string]$OutDirectory,
     [string]$ExpectedCommit,
     [string]$FixedBaseline,
-    [string]$StableBaseline
+    [string]$StableBaseline,
+    # Main release machine only: explain loudly when relative comparisons are void because the
+    # machine, Windows build, Rust toolchain or build flags changed. Never turns ENVIRONMENT into NO-GO.
+    [switch]$RequireSameEnvironment
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -26,11 +29,19 @@ if (Test-Path -LiteralPath $out) { throw "Use a fresh performance output directo
 [void][IO.Directory]::CreateDirectory($out)
 Write-Host "Performance reports in $out"
 
-function Invoke-PerformanceSample([int]$Index) {
-    $script:phase = "wave-$Index"
+# Confirmation runs measure only the parts with first-run outliers. Other parts carry the first run
+# unchanged, so their median equals the measured value and they cannot produce TRANSIENT or FAIL.
+function Invoke-PerformanceSample([int]$Index, [string[]]$Parts = @('wave','shared','blindspot'), $First = $null) {
+    $metrics = [ordered]@{}
+    $carried = @()
     $wavePath = Join-Path $out "wave-$Index.json"
     $sharedPath = Join-Path $out "shared-$Index.json"
     $blindspotPath = Join-Path $out "blindspot-$Index.json"
+    if ('wave' -cnotin $Parts) {
+        $carried += 'wave'
+        foreach ($p in $First.metrics.PSObject.Properties) { if ((Get-CellanMetricPart $p.Name) -ceq 'wave') { $metrics.Add($p.Name, $p.Value) } }
+    } else {
+    $script:phase = "wave-$Index"
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'arch-baseline.ps1') -Mode Perf -OutJson $wavePath |
         Out-Host
     if ($LASTEXITCODE) { throw "Performance benchmarks or assertions failed ($LASTEXITCODE)" }
@@ -41,8 +52,14 @@ function Invoke-PerformanceSample([int]$Index) {
         [int]$coreBlindspot[0].failed -ne 0 -or [int]$coreBlindspot[0].ignored -ne 0 -or [int]$coreBlindspot[0].passed -lt 5) {
         throw 'Missing or failed core anti-blind-spot performance regressions (perf_blindspot_regressions)'
     }
-    $metrics = Get-CellanWaveMetrics $wave
+    foreach ($p in (Get-CellanWaveMetrics $wave).GetEnumerator()) { $metrics.Add($p.Key, $p.Value) }
+    }
 
+    if ('shared' -cnotin $Parts) {
+        $carried += 'shared'
+        $shared = [pscustomobject]@{ metrics = $First.shared }
+        foreach ($p in $First.metrics.PSObject.Properties) { if ((Get-CellanMetricPart $p.Name) -ceq 'shared') { $metrics.Add($p.Name, $p.Value) } }
+    } else {
     $script:phase = "shared-$Index"
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test-shared-performance.ps1') -OutJson $sharedPath |
         Out-Host
@@ -52,7 +69,13 @@ function Invoke-PerformanceSample([int]$Index) {
     if ($shared.metrics.join_peak_ms -gt 50 -or $shared.metrics.frame_p95_ms -gt 50) {
         throw 'Shared workbook measurements exceed the 50 ms admission limit'
     }
+    }
 
+    if ('blindspot' -cnotin $Parts) {
+        $carried += 'blindspot'
+        $blindspot = $First.blindspot
+        Add-CellanBlindspotMetrics $metrics $blindspot
+    } else {
     $script:phase = "blindspot-$Index"
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test-blindspot-performance.ps1') -OutJson $blindspotPath |
         Out-Host
@@ -61,9 +84,11 @@ function Invoke-PerformanceSample([int]$Index) {
     if ($blindspot.schema_version -ne 1 -or !$blindspot.passed -or [int]$blindspot.case_count -lt 7) {
         throw 'Incomplete or failed anti-blind-spot performance sample'
     }
+    Add-CellanBlindspotMetrics $metrics $blindspot
+    }
 
     $script:phase = "comparison-$Index"
-    [pscustomobject]@{index=$Index; metrics=[pscustomobject]$metrics; shared=$shared.metrics; blindspot=$blindspot}
+    [pscustomobject]@{index=$Index; metrics=[pscustomobject]$metrics; shared=$shared.metrics; blindspot=$blindspot; carried=$carried}
 }
 
 # Keep the official Release profile unchanged outside this child process.
@@ -93,14 +118,21 @@ try {
         Assert-CellanReferenceCoverage $stable -WaveOnly:$legacy
     }
     if (!$stable) { Write-Warning 'No measured reference for the archived version. Stable comparison unavailable.' }
+    $alert = Get-CellanEnvironmentAlert $machine $fixed $stable
+    if ($alert) {
+        if ($RequireSameEnvironment) { Write-CellanEnvironmentAlert $alert }
+        else { Write-Warning "Performance environment differs from the references; relative comparisons are informational only." }
+    }
     $rules = @(Read-CellanCalibrations (Join-Path $repo 'docs\performance-calibration.json'))
     $runs = @(Invoke-PerformanceSample 1)
     $report = New-CellanPerformanceReport $sha $dirty $machine $runs $fixed $stable $rules
     if ($report.needs_confirmation) {
-        Write-Host 'Repeating calibrated outliers twice. All raw samples will be retained.'
-        $runs += @(Invoke-PerformanceSample 2; Invoke-PerformanceSample 3)
+        $parts = @(Get-CellanRecheckParts $report)
+        Write-Host "Repeating first-run outliers twice ($($parts -join ', ')). All raw samples will be retained."
+        $runs += @(Invoke-PerformanceSample 2 $parts $runs[0]; Invoke-PerformanceSample 3 $parts $runs[0])
         $report = New-CellanPerformanceReport $sha $dirty $machine $runs $fixed $stable $rules
     }
+    if ($alert) { $report | Add-Member -NotePropertyName environment_alert -NotePropertyValue $alert }
     $phase = 'candidate'
     $head = & git -C $repo rev-parse --verify HEAD
     if ($LASTEXITCODE -or $head -cne $sha) { throw 'HEAD changed during performance tests' }
@@ -112,6 +144,10 @@ try {
         $comparison = $report.comparisons[$kind]
         Write-Host ("[performance] {0} {1}: compared={2}, alerts={3}, missing or incomparable={4}" -f $kind, $comparison.commit,
             $comparison.compared, $comparison.warnings, $comparison.unverified)
+    }
+    $severe = @(foreach ($kind in 'fixed','stable') { $report.comparisons[$kind].rows | Where-Object state -eq 'SEVERE' | ForEach-Object { "$kind $($_.metric) $($_.change_pct)%" } })
+    if ($severe.Count) {
+        Write-Warning ("[performance] Confirmed uncalibrated regressions above 50% need manual review: " + ($severe -join '; '))
     }
     Write-Host "[performance] $($report.verdict) $sha"
 } catch {

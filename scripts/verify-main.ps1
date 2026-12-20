@@ -1,7 +1,11 @@
 #requires -Version 5.1
 # Run from a trusted, clean Windows checkout. No credential is passed to builds.
 [CmdletBinding()]
-param([switch]$Publish)
+param(
+    [switch]$Publish,
+    # On the main release machine: explain loudly when the scorecard environment differs from the references.
+    [switch]$RequireSameEnvironment
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -76,7 +80,7 @@ try {
         $perfReport = ''
         if (Test-CellanPerformanceImpact $changes) {
             Assert-Candidate
-            $perfVerdict = Invoke-CellanPerformanceAdmission $sha (Join-Path $out 'performance')
+            $perfVerdict = Invoke-CellanPerformanceAdmission $sha (Join-Path $out 'performance') -RequireSameEnvironment:$RequireSameEnvironment
             $perfReport = Join-Path $out 'performance\report.json'
         }
         Assert-Candidate

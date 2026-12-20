@@ -34,10 +34,10 @@ $base = [pscustomobject]@{ commit=('b' * 40); environment=$machine; metrics=[psc
     'example.ms'=100; 'example.small_ms'=0.5; 'example.zero_ms'=0; 'shared.rss_peak_mb'=100; 'example.rss_delta_mb'=-5
 }}
 $rule = [pscustomobject]@{ environment=$machine.id; commit=$base.commit; metrics=@('example.ms') }
-function New-Sample([double]$Time, [double]$Memory = 100) {
+function New-Sample([double]$Time, [double]$Memory = 100, [double]$Small = 1.4, [double]$Zero = 0.9) {
     [pscustomobject]@{
         index=1; metrics=[pscustomobject]@{
-            'example.ms'=$Time; 'example.small_ms'=4; 'example.zero_ms'=2; 'shared.rss_peak_mb'=$Memory; 'example.rss_delta_mb'=4
+            'example.ms'=$Time; 'example.small_ms'=$Small; 'example.zero_ms'=$Zero; 'shared.rss_peak_mb'=$Memory; 'example.rss_delta_mb'=4
         }
         shared=[pscustomobject]@{join_peak_ms=2; pairs=12; frames=24; gt50=0; frame_peak_ms=5; frame_p95_ms=3; converge_p95_ms=5; rss_peak_mb=$Memory}
     }
@@ -46,10 +46,25 @@ $normal = New-Sample 110 115
 $slow = New-Sample 111
 $fast = New-Sample 90
 $ok = New-CellanPerformanceReport $commit $false $machine @($normal) $base $base
-Assert-ReportTest ($ok.verdict -ceq 'GO' -and $ok.comparisons.fixed.compared -eq 2) 'exact thresholds'
-Assert-ReportTest ($ok.comparisons.fixed.rows.state -contains 'SMALL' -and $ok.comparisons.fixed.rows.state -contains 'NONPOSITIVE') 'invalid divisors'
+Assert-ReportTest ($ok.verdict -ceq 'GO' -and $ok.comparisons.fixed.compared -eq 4) 'exact thresholds'
+Assert-ReportTest ($ok.comparisons.fixed.rows.state -notcontains 'SMALL' -and $ok.comparisons.fixed.rows.state -contains 'NONPOSITIVE') 'joint floor compares sub-millisecond and zero baselines'
 $warn = New-CellanPerformanceReport $commit $false $machine @((New-Sample 111 116)) $base $null
-Assert-ReportTest ($warn.verdict -ceq 'GO_WITH_WARNINGS' -and !$warn.needs_confirmation -and $warn.comparisons.fixed.warnings -eq 2) 'uncalibrated warnings'
+Assert-ReportTest ($warn.verdict -ceq 'GO_WITH_WARNINGS' -and $warn.needs_confirmation -and $warn.comparisons.fixed.warnings -eq 2) 'uncalibrated outliers are rechecked'
+Assert-ReportTest (@(Get-CellanRecheckParts $warn) -join ',' -ceq 'wave,shared') 'recheck only the parts with outliers'
+# F65: sub-millisecond and zero baselines can no longer regress without bound.
+$smallSlow = New-Sample 100 100 1.6 1.1
+$floorFirst = New-CellanPerformanceReport $commit $false $machine @($smallSlow) $base $base
+Assert-ReportTest ($floorFirst.needs_confirmation -and @($floorFirst.comparisons.fixed.rows | Where-Object state -eq 'RECHECK').Count -eq 2) 'small and zero baselines exceed the 1 ms floor'
+Assert-ReportTest ((@(Get-CellanRecheckParts $floorFirst) -join ',') -ceq 'wave') 'wave-only recheck'
+$floorEdge = New-CellanPerformanceReport $commit $false $machine @((New-Sample 100 100 1.5 1.0)) $base $base
+Assert-ReportTest ($floorEdge.verdict -ceq 'GO' -and !$floorEdge.needs_confirmation) 'joint floor equality is not a regression'
+$severe = New-CellanPerformanceReport $commit $false $machine @($smallSlow,$smallSlow,$smallSlow) $base $base
+$severeRow = $severe.comparisons.fixed.rows | Where-Object metric -eq 'example.small_ms'
+Assert-ReportTest ($severe.verdict -ceq 'GO_WITH_WARNINGS' -and $severeRow.state -ceq 'SEVERE' -and $severe.comparisons.fixed.severe -eq 1) 'confirmed large uncalibrated regression is SEVERE, not NO-GO'
+$zeroRow = $severe.comparisons.fixed.rows | Where-Object metric -eq 'example.zero_ms'
+Assert-ReportTest ($zeroRow.state -ceq 'WARN' -and $null -eq $zeroRow.change_pct) 'zero baseline bounded by the floor'
+$moderate = New-CellanPerformanceReport $commit $false $machine @((New-Sample 120),(New-Sample 125),(New-Sample 140)) $base $base
+Assert-ReportTest (($moderate.comparisons.fixed.rows | Where-Object metric -eq 'example.ms').state -ceq 'WARN' -and $moderate.verdict -ceq 'GO_WITH_WARNINGS') 'moderate uncalibrated regression warns'
 Assert-ReportTest ($warn.comparisons.stable.unverified -eq 5) 'missing previous release'
 $diff = New-CellanPerformanceReport $commit $false $other @($slow) $base $base @($rule)
 Assert-ReportTest ($diff.comparisons.fixed.compared -eq 0 -and $diff.comparisons.fixed.unverified -eq 5 -and !$diff.needs_confirmation) 'different hardware'
@@ -61,14 +76,26 @@ $failed = New-CellanPerformanceReport $commit $false $machine @($slow,(New-Sampl
 Assert-ReportTest ($failed.verdict -ceq 'NO-GO' -and $failed.metrics.'example.ms' -eq 116) 'three confirmed samples'
 $transient = New-CellanPerformanceReport $commit $false $machine @($slow,$fast,$fast) $base $null @($rule)
 Assert-ReportTest ($transient.comparisons.fixed.transient -eq 1 -and $transient.comparisons.fixed.rows[0].state -eq 'TRANSIENT') 'preserve initial outlier'
-$base.metrics.'example.ms' = 1.20
-$edge = New-Sample 1.32
-$above = New-Sample 1.321
+$base.metrics.'example.ms' = 12.0
+$edge = New-Sample 13.2
+$above = New-Sample 13.201
 $exact = New-CellanPerformanceReport $commit $false $machine @($edge,$edge,$edge) $base $base @($rule)
 Assert-ReportTest ($exact.verdict -eq 'GO' -and $exact.comparisons.fixed.rows[0].change_pct -eq 10) 'fractional threshold equality'
 $justAbove = New-CellanPerformanceReport $commit $false $machine @($above,$above,$above) $base $base @($rule)
 Assert-ReportTest ($justAbove.verdict -eq 'NO-GO') 'fractional threshold exceeded'
 $base.metrics.'example.ms' = 100
+# F69: blindspot ms/MiB measurements join the relative comparison; counts stay hard limits only.
+$bsMetrics = [ordered]@{}
+Add-CellanBlindspotMetrics $bsMetrics ([pscustomobject]@{ cases=@([pscustomobject]@{ case='ctrl_a_axis_anti_explosion'; metrics=[pscustomobject]@{ elapsed_ms=58.9; rss_delta_mb=3; explicit_tail_styles=0 } }) })
+Assert-ReportTest (($bsMetrics.Keys -join ',') -ceq 'blindspot_ctrl_a_axis_anti_explosion.elapsed_ms,blindspot_ctrl_a_axis_anti_explosion.rss_delta_mb') 'blindspot metric names'
+Assert-ReportTest ((Get-CellanMetricPart 'blindspot_x.frame_p95_ms') -ceq 'blindspot' -and (Get-CellanMetricPart 'shared.frame_p95_ms') -ceq 'shared' -and (Get-CellanMetricPart 'sort_200k_x10.total_ms') -ceq 'wave') 'metric parts'
+# F64: an environment change is explained, never turned into NO-GO.
+$moved = [pscustomobject]@{ id=('e' * 64); cpu='Test'; processors=8; ram_gib=16; os='Other'; rustc='compiler'; build='test' }
+$alert = Get-CellanEnvironmentAlert $moved $base $null
+Assert-ReportTest ($alert -and $alert.references[0].kind -ceq 'fixed' -and @($alert.references[0].differences.field) -contains 'os') 'environment alert lists differing fields'
+Assert-ReportTest ($null -eq (Get-CellanEnvironmentAlert $machine $base $base)) 'no alert on the same environment'
+$movedReport = New-CellanPerformanceReport $commit $false $moved @((New-Sample 500)) $base $base
+Assert-ReportTest ($movedReport.verdict -ceq 'GO_WITH_WARNINGS' -and !$movedReport.needs_confirmation) 'ENVIRONMENT never blocks'
 $missing = New-Sample 100
 $missing.metrics.PSObject.Properties.Remove('example.ms')
 Assert-ReportFailure { New-CellanPerformanceReport $commit $false $machine @($missing) $base $base @($rule) } 'Missing calibrated'
@@ -85,9 +112,9 @@ Write-TestRules @()
 Assert-ReportTest (@(Read-CellanCalibrations $calibration).Count -eq 0) 'no calibration'
 Write-TestRules @($rule)
 Assert-ReportFailure { Read-CellanCalibrations $calibration } 'Unknown calibration metric'
-$rule.metrics = @('shared.frame_p95_ms')
+$rule.metrics = @('shared.frame_p95_ms', 'blindspot_ctrl_a_axis_anti_explosion.elapsed_ms', 'autofilter_50k_x6.filter_apply_ms', 'app_real_single_edit_30frames.frame_p95_ms')
 Write-TestRules @($rule)
-Assert-ReportTest (@(Read-CellanCalibrations $calibration).Count -eq 1) 'valid calibration'
+Assert-ReportTest (@(Read-CellanCalibrations $calibration).Count -eq 1) 'valid calibration (core/shared/blindspot/extended)'
 Write-TestRules @($rule,$rule)
 Assert-ReportFailure { Read-CellanCalibrations $calibration } 'Duplicate calibration'
 $rule.environment = 'any'
@@ -119,6 +146,43 @@ $bsReport = New-CellanPerformanceReport $commit $false $machine @($withBlindspot
 Write-CellanPerformanceReport $bsReport $root
 $bsMd = Get-Content -LiteralPath (Join-Path $root 'report.md') -Raw -Encoding UTF8
 Assert-ReportTest ($bsMd -match '## 反盲区专项门禁' -and $bsMd -match 'rich_collab_host_idle_frames' -and $bsMd -match 'idle_rehash_count=0') 'Markdown blindspot gate section'
+# Verify SEVERE table includes source column and environment_alert renders cleanly
+$severe | Add-Member -NotePropertyName environment_alert -NotePropertyValue $alert
+Write-CellanPerformanceReport $severe $root
+$severeMd = Get-Content -LiteralPath (Join-Path $root 'report.md') -Raw -Encoding UTF8
+Assert-ReportTest ($severeMd -match '## 需人工复核的大幅退化' -and $severeMd -match '\| 固定 \| example\.small_ms \|' -and $severeMd -match '\| 稳定 \| example\.small_ms \|') 'SEVERE table separates fixed and stable sources'
+Assert-ReportTest ($severeMd -match '## 环境变更提醒' -and $severeMd -match 'os') 'Markdown environment alert section'
+# F64: test-performance-ab.ps1 dry-run and same-commit rejection
+function Invoke-ScriptExpectFailure([string]$ScriptPath, [string[]]$ScriptArgs, [string]$Expected) {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $ScriptPath @ScriptArgs 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    $text = ($out | Out-String)
+    Assert-ReportTest ($code -ne 0 -and $text -match $Expected) "expected failure '$Expected' for $(Split-Path -Leaf $ScriptPath) (exit=$code, out=$text)"
+}
+$abOut = Join-Path $root 'ab-dryrun'
+$abScript = Join-Path $PSScriptRoot 'test-performance-ab.ps1'
+& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $abScript -BaseRef 'HEAD~1' -HeadRef 'HEAD' -OutDirectory $abOut -DryRun | Out-Null
+Assert-ReportTest ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath (Join-Path $abOut 'plan.json') -PathType Leaf)) 'A/B dry-run writes plan.json'
+$abPlan = Get-Content -LiteralPath (Join-Path $abOut 'plan.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+Assert-ReportTest ($abPlan.mode -ceq 'same_host_ab' -and $abPlan.base_commit -cne $abPlan.head_commit) 'A/B plan resolves distinct commits'
+$abSameOut = Join-Path $root 'ab-same'
+Invoke-ScriptExpectFailure $abScript @('-BaseRef', 'HEAD', '-HeadRef', 'HEAD', '-OutDirectory', $abSameOut, '-DryRun') 'same commit'
+# F71: publish.ps1 enforces -SkipReason with -SkipAdmission
+$pubScript = Join-Path $PSScriptRoot 'publish.ps1'
+Invoke-ScriptExpectFailure $pubScript @('-SkipAdmission') '-SkipAdmission requires -SkipReason'
+Invoke-ScriptExpectFailure $pubScript @('-SkipReason', 'urgent') '-SkipReason is only valid together with -SkipAdmission'
+# Syntax parse verification for modified PowerShell scripts
+foreach ($psName in 'arch-baseline.ps1','performance-inventory.ps1','performance-report.ps1','test-performance.ps1','test-performance-ab.ps1','verify-main.ps1','publish.ps1') {
+    $parseErrs = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $psName), [ref]$null, [ref]$parseErrs)
+    Assert-ReportTest ($parseErrs.Count -eq 0) "PowerShell syntax check failed for $psName"
+}
 Write-CellanPerformanceReport $ok $root
 Assert-ReportFailure { Save-CellanReleasePerformance $root $commit $summary } 'Missing required reference metric'
 $complete = $legacy.metrics
@@ -135,6 +199,20 @@ $archive = Join-Path $root 'dist\CELLAN\版本.txt'
 Assert-ReportTest ((Get-CellanPreviousRelease $root).commit -ceq $commit) 'select by archived commit'
 [IO.File]::WriteAllText($archive, "Git: $($base.commit)`n")
 Assert-ReportTest ($null -eq (Get-CellanPreviousRelease $root)) 'do not select another version'
+# F70/F71: a release published without admission names the stable commit it carried forward.
+$unmeasured = 'c' * 40
+[IO.File]::WriteAllText($archive, "CELLAN v9.99`nGit: $unmeasured`nAdmission: SKIPPED`nPerformanceStable: $commit`n")
+$carried = Get-CellanPreviousRelease $root
+Assert-ReportTest ($carried.commit -ceq $commit -and $carried.carried_for -ceq $unmeasured) 'follow the explicit stable pointer'
+$carriedReport = New-CellanPerformanceReport $commit $false $machine @((New-Sample 100)) $base $carried
+Assert-ReportTest ($carriedReport.comparisons.stable.carried_pointer -ceq $unmeasured) 'report names the unmeasured release'
+[IO.File]::WriteAllText($archive, "CELLAN v9.99`nGit: $unmeasured`nAdmission: SKIPPED`nPerformanceStable: $($base.commit)`n")
+Assert-ReportTest ($null -eq (Get-CellanPreviousRelease $root)) 'pointer without a scorecard stays unavailable'
+[IO.File]::WriteAllText($archive, "CELLAN v9.99`nGit: $unmeasured`n")
+Assert-ReportTest ($null -eq (Get-CellanPreviousRelease $root)) 'no pointer, no fallback to the newest report'
+$bundled = @(Get-CellanBundledStableReferences (Join-Path $PSScriptRoot '..'))
+Assert-ReportTest ($bundled.Count -eq 2 -and $bundled[0].commit -ceq '0059d6773fe97fbc4a28563063ab2ccf96118b66') 'bundled default is the archived v2.11 scorecard'
+Assert-CellanReferenceCoverage $bundled[0]
 
 # Shared verification target resolution & cargo PATH helper checks
 $expectedVerifyTarget = [IO.Path]::GetFullPath((Join-Path $root '.worktrees\.release-cache\verify-target'))
