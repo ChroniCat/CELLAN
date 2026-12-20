@@ -1240,6 +1240,86 @@ impl StylePage {
     }
 }
 
+/// Copy-on-write directory of page slots shared by `Store` and `CellStyles`.
+///
+/// Cloning a store (undo snapshots, background recalc and dependency builds clone the
+/// whole workbook) shares the directory with a single reference-count increment instead
+/// of copying every slot and bumping each page's count. Empty stores hold `None` (zero
+/// heap allocation). There is intentionally no `DerefMut`: every write site checks its
+/// preconditions read-only before calling [`PageDir::make_mut`] so no-op writes never
+/// unshare a cloned directory. Once `make_mut` returns `&mut Vec<Option<Arc<T>>>`, the
+/// directory is uniquely owned, so every page still referenced by another store has
+/// `Arc::strong_count > 1` and preserves exact per-page CoW semantics.
+pub(crate) struct PageDir<T>(Option<Arc<Vec<Option<Arc<T>>>>>);
+
+impl<T> PageDir<T> {
+    /// Whether this directory is currently shared with another live store or snapshot.
+    #[inline]
+    pub(crate) fn is_shared(&self) -> bool {
+        self.0.as_ref().is_some_and(|arc| Arc::strong_count(arc) > 1)
+    }
+
+    /// Whether both directories point to the same allocation (or are both empty).
+    #[inline]
+    pub(crate) fn shares_with(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.as_ref().map_or(0, |v| v.capacity())
+    }
+
+    #[inline]
+    pub(crate) fn make_mut(&mut self) -> &mut Vec<Option<Arc<T>>> {
+        Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(Vec::new())))
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl<T> Clone for PageDir<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.as_ref().map(Arc::clone))
+    }
+}
+
+impl<T> Default for PageDir<T> {
+    #[inline]
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for PageDir<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_ref().fmt(f)
+    }
+}
+
+impl<T> AsRef<[Option<Arc<T>>]> for PageDir<T> {
+    #[inline]
+    fn as_ref(&self) -> &[Option<Arc<T>>] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
+impl<T> std::ops::Deref for PageDir<T> {
+    type Target = [Option<Arc<T>>];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_ref()
+    }
+}
+
 /// Explicit styles, including style zero overriding a row or column default.
 /// Mirrors `Store`'s direct-indexed page directory (`< 8192` pages = 2.09M rows) +
 /// `page_bits` bitmap for zero-hash O(1) lookups and page-bounded range queries.
@@ -1247,7 +1327,7 @@ impl StylePage {
 /// or packs its sparse `u16` IDs in row order using a 256-bit occupancy bitmap.
 #[derive(Clone, Debug, Default)]
 pub struct CellStyles {
-    pages: Vec<Option<Arc<StylePage>>>,
+    pages: PageDir<StylePage>,
     page_bits: Vec<u64>,
     far_pages: Option<Box<BTreeMap<u32, Arc<StylePage>>>>,
     pub(crate) version: CellVersion,
@@ -1826,11 +1906,12 @@ impl CellStyles {
     fn page_mut_or_insert(&mut self, pi: u32) -> &mut StylePage {
         if pi < DIRECT_PAGE_LIMIT {
             let idx = pi as usize;
-            if self.pages.len() <= idx {
-                self.pages.resize(idx + 1, None);
-            }
             self.set_page_bit(pi);
-            let arc = self.pages[idx].get_or_insert_with(|| Arc::new(StylePage::default()));
+            let pages = self.pages.make_mut();
+            if pages.len() <= idx {
+                pages.resize(idx + 1, None);
+            }
+            let arc = pages[idx].get_or_insert_with(|| Arc::new(StylePage::default()));
             Arc::make_mut(arc)
         } else {
             let map = self.far_pages.get_or_insert_with(|| Box::new(BTreeMap::new()));
@@ -1844,7 +1925,10 @@ impl CellStyles {
     #[inline]
     fn page_mut_existing(&mut self, pi: u32) -> Option<&mut StylePage> {
         if pi < DIRECT_PAGE_LIMIT {
-            let arc = self.pages.get_mut(pi as usize)?.as_mut()?;
+            if self.pages.get(pi as usize)?.is_none() {
+                return None;
+            }
+            let arc = self.pages.make_mut().get_mut(pi as usize)?.as_mut()?;
             Some(Arc::make_mut(arc))
         } else {
             let arc = self.far_pages.as_mut()?.get_mut(&pi)?;
@@ -1860,10 +1944,11 @@ impl CellStyles {
         }
         if pi < DIRECT_PAGE_LIMIT {
             let idx = pi as usize;
-            if self.pages.len() <= idx {
-                self.pages.resize(idx + 1, None);
+            let pages = self.pages.make_mut();
+            if pages.len() <= idx {
+                pages.resize(idx + 1, None);
             }
-            self.pages[idx] = Some(page);
+            pages[idx] = Some(page);
             self.set_page_bit(pi);
         } else {
             self.far_pages
@@ -1875,8 +1960,8 @@ impl CellStyles {
     #[inline]
     fn remove_page(&mut self, pi: u32) {
         if pi < DIRECT_PAGE_LIMIT {
-            if let Some(slot) = self.pages.get_mut(pi as usize) {
-                *slot = None;
+            if self.pages.get(pi as usize).is_some_and(Option::is_some) {
+                self.pages.make_mut()[pi as usize] = None;
             }
             self.clear_page_bit(pi);
         } else if let Some(map) = self.far_pages.as_mut() {
@@ -2659,8 +2744,8 @@ impl CellStyles {
                     let tz = bits.trailing_zeros();
                     bits &= bits - 1;
                     let pi = w as u32 * 64 + tz;
-                    if let Some(slot) = self.pages.get_mut(pi as usize)
-                        && let Some(page) = slot.take()
+                    if self.pages.get(pi as usize).is_some_and(Option::is_some)
+                        && let Some(page) = self.pages.make_mut()[pi as usize].take()
                     {
                         source_pages.push((pi, page));
                     }
@@ -3824,6 +3909,12 @@ impl CellStyles {
     /// Retained heap bytes of style pages/columns forked between `self` and `other`
     /// (for accurate CoW undo memory accounting).
     pub(crate) fn forked_payload_bytes(&self, other: &Self) -> usize {
+        if self.pages.shares_with(&other.pages)
+            && self.far_pages.is_none()
+            && other.far_pages.is_none()
+        {
+            return 0;
+        }
         let mut seen_cols = std::collections::HashSet::new();
         let mut bytes = 0usize;
         let mut account_col = |sc: &Arc<StyleColumn>| {
@@ -4026,7 +4117,7 @@ impl CellStyles {
         {
             let needed = max_direct as usize + 1;
             if self.pages.len() < needed {
-                self.pages.resize(needed, None);
+                self.pages.make_mut().resize(needed, None);
             }
             let needed_w = (max_direct / 64) as usize + 1;
             if self.page_bits.len() < needed_w {
@@ -11524,7 +11615,7 @@ pub(crate) struct GatheredColumn {
 
 #[derive(Clone, Debug)]
 pub struct Store {
-    pages: Vec<Option<Arc<Page>>>,
+    pages: PageDir<Page>,
     page_bits: Vec<u64>,
     far_pages: Option<Box<BTreeMap<u32, Arc<Page>>>>,
     pub(crate) version: CellVersion,
@@ -11543,7 +11634,7 @@ pub struct Store {
 impl Default for Store {
     fn default() -> Self {
         Self {
-            pages: Vec::new(),
+            pages: PageDir::default(),
             page_bits: Vec::new(),
             far_pages: None,
             version: CellVersion::default(),
@@ -11594,11 +11685,12 @@ impl Store {
     fn page_mut_or_insert(&mut self, pi: u32) -> &mut Page {
         if pi < DIRECT_PAGE_LIMIT {
             let idx = pi as usize;
-            if self.pages.len() <= idx {
-                self.pages.resize(idx + 1, None);
-            }
             self.set_page_bit(pi);
-            let arc = self.pages[idx].get_or_insert_with(|| Arc::new(Page::default()));
+            let pages = self.pages.make_mut();
+            if pages.len() <= idx {
+                pages.resize(idx + 1, None);
+            }
+            let arc = pages[idx].get_or_insert_with(|| Arc::new(Page::default()));
             Arc::make_mut(arc)
         } else {
             let map = self.far_pages.get_or_insert_with(|| Box::new(BTreeMap::new()));
@@ -11610,7 +11702,10 @@ impl Store {
     #[inline]
     fn page_mut_existing(&mut self, pi: u32) -> Option<&mut Page> {
         if pi < DIRECT_PAGE_LIMIT {
-            let arc = self.pages.get_mut(pi as usize)?.as_mut()?;
+            if self.pages.get(pi as usize)?.is_none() {
+                return None;
+            }
+            let arc = self.pages.make_mut().get_mut(pi as usize)?.as_mut()?;
             Some(Arc::make_mut(arc))
         } else {
             let arc = self.far_pages.as_mut()?.get_mut(&pi)?;
@@ -11626,10 +11721,11 @@ impl Store {
         }
         if pi < DIRECT_PAGE_LIMIT {
             let idx = pi as usize;
-            if self.pages.len() <= idx {
-                self.pages.resize(idx + 1, None);
+            let pages = self.pages.make_mut();
+            if pages.len() <= idx {
+                pages.resize(idx + 1, None);
             }
-            self.pages[idx] = Some(page);
+            pages[idx] = Some(page);
             self.set_page_bit(pi);
         } else {
             self.far_pages
@@ -11641,8 +11737,8 @@ impl Store {
     #[inline]
     fn remove_page(&mut self, pi: u32) {
         if pi < DIRECT_PAGE_LIMIT {
-            if let Some(slot) = self.pages.get_mut(pi as usize) {
-                *slot = None;
+            if self.pages.get(pi as usize).is_some_and(Option::is_some) {
+                self.pages.make_mut()[pi as usize] = None;
             }
             self.clear_page_bit(pi);
         } else if let Some(map) = self.far_pages.as_mut() {
@@ -11714,11 +11810,43 @@ impl Store {
     }
 
     pub(crate) fn same_page(&self, other: &Self, pi: u32) -> bool {
+        if pi < DIRECT_PAGE_LIMIT && self.pages.shares_with(&other.pages) {
+            return true;
+        }
         match (self.page(pi), other.page(pi)) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
         }
+    }
+
+    /// Lower bound on heap bytes pinned in `self` that are not CoW-shared with `other`.
+    /// O(pages + unshared slabs) with zero allocations and no per-cell scan.
+    pub(crate) fn unshared_slab_bytes(&self, other: &Self) -> usize {
+        if self.pages.shares_with(&other.pages)
+            && self.far_pages.is_none()
+            && other.far_pages.is_none()
+        {
+            return 0;
+        }
+        let mut bytes = 0usize;
+        for (pi, page) in self.iter_pages() {
+            let other_page = other.page(pi);
+            if other_page.is_some_and(|op| Arc::ptr_eq(page, op)) {
+                continue;
+            }
+            bytes = bytes.saturating_add(std::mem::size_of::<Page>());
+            for (col, slab) in page.cols.iter_entries() {
+                if other_page
+                    .and_then(|op| op.cols.get(col))
+                    .is_some_and(|os| Arc::ptr_eq(slab, os))
+                {
+                    continue;
+                }
+                bytes = bytes.saturating_add(slab.payload_bytes());
+            }
+        }
+        bytes
     }
 
     /// Compare only changed column slabs inside a query's rectangles. A COW
@@ -11910,6 +12038,7 @@ impl Store {
 
     pub fn clear(&mut self) {
         self.bump_input_and_version();
+        // Detach rather than unshare-then-clear a directory another snapshot still uses.
         self.pages.clear();
         self.page_bits.clear();
         self.far_pages = None;
@@ -12011,21 +12140,21 @@ impl Store {
     pub(crate) fn set_formula_cache(&mut self, r: u32, c: u32, value: Value) {
         self.finish_cell_edit();
         let (pi, ro) = Self::split(r);
-        let page = if (pi as usize) < self.pages.len() {
-            let Some(arc) = self.pages[pi as usize].as_mut() else {
+        let Some(view) = self.page(pi).and_then(|p| p.get_view(ro, c)) else {
+            return;
+        };
+        if view.same_stored_value(&CellView::Value(&value)) {
+            return;
+        }
+        let page = if pi < DIRECT_PAGE_LIMIT {
+            let Some(arc) = self.pages.make_mut()[pi as usize].as_mut() else {
                 return;
             };
-            if Arc::strong_count(arc) > 1 && !arc.contains(ro, c) {
-                return;
-            }
             Arc::make_mut(arc)
         } else {
             let Some(arc) = self.far_pages.as_mut().and_then(|m| m.get_mut(&pi)) else {
                 return;
             };
-            if Arc::strong_count(arc) > 1 && !arc.contains(ro, c) {
-                return;
-            }
             Arc::make_mut(arc)
         };
         let Some(slot) = page.cols.get_mut(c) else {
@@ -13509,8 +13638,8 @@ impl Store {
                     let tz = bits.trailing_zeros();
                     bits &= bits - 1;
                     let pi = w as u32 * 64 + tz;
-                    if let Some(slot) = self.pages.get_mut(pi as usize)
-                        && let Some(page) = slot.take()
+                    if self.pages.get(pi as usize).is_some_and(Option::is_some)
+                        && let Some(page) = self.pages.make_mut()[pi as usize].take()
                     {
                         source_pages.push((pi, page));
                     }
@@ -15332,169 +15461,236 @@ impl Store {
                     .is_some_and(|esc| contains_ascii_ci(prefix, esc.as_bytes()))
         };
 
-        let mut candidates: Vec<(u32, &mut Arc<Page>)> = Vec::new();
-        for (pi, slot) in self.pages.iter_mut().enumerate() {
-            if let Some(page) = slot.as_mut()
-                && page.may_have_formula
-                && (foreign_sheet.is_none() || page.may_have_qualified_formula)
-            {
-                candidates.push((pi as u32, page));
-            }
-        }
-        if let Some(far) = self.far_pages.as_deref_mut() {
-            for (&pi, page) in far.iter_mut() {
-                if page.may_have_formula
-                    && (foreign_sheet.is_none() || page.may_have_qualified_formula)
-                {
-                    candidates.push((pi, page));
-                }
-            }
-        }
-        if candidates.is_empty() {
+        if !self.iter_pages().any(|(_, page)| {
+            page.may_have_formula && (foreign_sheet.is_none() || page.may_have_qualified_formula)
+        }) {
             return (false, Vec::new());
         }
 
-        let process_page = |pi: u32,
-                            page_arc: &mut Arc<Page>,
-                            scratch: &mut S,
-                            local_log: &mut Vec<(CellRef, Arc<str>, Arc<str>)>|
-         -> (bool, Option<(u32, Arc<Page>)>) {
+        let process_shared_page = |pi: u32,
+                                   page_arc: &Arc<Page>,
+                                   scratch: &mut S,
+                                   local_log: &mut Vec<(CellRef, Arc<str>, Arc<str>)>|
+         -> Option<(u32, Arc<Page>)> {
             let base = pi * PAGE_ROWS;
-            if let Some(page) = Arc::get_mut(page_arc) {
-                let mut page_changed = false;
-                let mut any_qual = page.may_have_qualified_formula;
-                page.cols.for_each_entry_mut(|col, slab_arc| {
-                    if !matches!(slab_arc.as_ref(), ColSlab::Mixed(_)) {
-                        return;
-                    }
-                    if let Some(ColSlab::Mixed(ms)) = Arc::get_mut(slab_arc) {
-                        if rewrite_slab(
-                            ms,
-                            base,
-                            col,
-                            scratch,
-                            &matches_foreign,
-                            &mut any_qual,
-                            if collect { Some(local_log) } else { None },
-                        ) {
-                            page_changed = true;
-                        }
-                    } else if let ColSlab::Mixed(cs) = slab_arc.as_ref() {
-                        if !cs.dirty_mut && cs.formula_mask == [0; 4] {
-                            return;
-                        }
-                        let mut cloned = cs.clone();
-                        if rewrite_slab(
-                            &mut cloned,
-                            base,
-                            col,
-                            scratch,
-                            &matches_foreign,
-                            &mut any_qual,
-                            if collect { Some(local_log) } else { None },
-                        ) {
-                            *slab_arc = Arc::new(ColSlab::Mixed(cloned));
-                            page_changed = true;
-                        }
-                    }
-                });
-                if page_changed {
-                    page.may_have_qualified_formula = any_qual;
+            let mut updated_cols: Vec<(u32, Arc<ColSlab>)> = Vec::new();
+            let mut any_qual = page_arc.may_have_qualified_formula;
+            for (col, slab) in page_arc.cols.iter_entries() {
+                let ColSlab::Mixed(cs) = slab.as_ref() else {
+                    continue;
+                };
+                if !cs.dirty_mut && cs.formula_mask == [0; 4] {
+                    continue;
                 }
-                (page_changed, None)
-            } else {
-                let mut updated_cols: Vec<(u32, Arc<ColSlab>)> = Vec::new();
-                let mut any_qual = page_arc.may_have_qualified_formula;
-                for (col, slab) in page_arc.cols.iter_entries() {
-                    let ColSlab::Mixed(cs) = slab.as_ref() else {
-                        continue;
-                    };
-                    if !cs.dirty_mut && cs.formula_mask == [0; 4] {
-                        continue;
-                    }
-                    let mut cloned = cs.clone();
-                    if rewrite_slab(
-                        &mut cloned,
-                        base,
-                        col,
-                        scratch,
-                        &matches_foreign,
-                        &mut any_qual,
-                        if collect { Some(local_log) } else { None },
-                    ) {
-                        updated_cols.push((col, Arc::new(ColSlab::Mixed(cloned))));
-                    }
+                let mut cloned = cs.clone();
+                if rewrite_slab(
+                    &mut cloned,
+                    base,
+                    col,
+                    scratch,
+                    &matches_foreign,
+                    &mut any_qual,
+                    if collect { Some(local_log) } else { None },
+                ) {
+                    updated_cols.push((col, Arc::new(ColSlab::Mixed(cloned))));
                 }
-                if updated_cols.is_empty() {
-                    return (false, None);
-                }
-                let mut new_page = page_arc.as_ref().clone();
-                new_page.may_have_qualified_formula = any_qual;
-                for (col, slab) in updated_cols {
-                    new_page.cols.set(col, slab);
-                }
-                (false, Some((pi, Arc::new(new_page))))
             }
+            if updated_cols.is_empty() {
+                return None;
+            }
+            let mut new_page = page_arc.as_ref().clone();
+            new_page.may_have_qualified_formula = any_qual;
+            for (col, slab) in updated_cols {
+                new_page.cols.set(col, slab);
+            }
+            Some((pi, Arc::new(new_page)))
         };
 
         let mut all_changes: Vec<(CellRef, Arc<str>, Arc<str>)> = Vec::new();
         let mut deferred_updates: Vec<(u32, Arc<Page>)> = Vec::new();
         let mut in_place_changed = false;
-        if candidates.len() < 8 {
-            let mut scratch = init_worker();
-            for (pi, page_arc) in &mut candidates {
-                let (mutated, deferred) =
-                    process_page(*pi, page_arc, &mut scratch, &mut all_changes);
-                in_place_changed |= mutated;
-                if let Some(upd) = deferred {
-                    deferred_updates.push(upd);
-                }
-            }
-        } else {
-            let max_w = crate::formula::pool::max_workers().min(16);
-            let workers = max_w.min(candidates.len().div_ceil(4)).max(1);
-            let chunk_size = (candidates.len() / (workers * 4)).clamp(1, 16);
-            let any_in_place = std::sync::atomic::AtomicBool::new(false);
-            let work = std::sync::Mutex::new(candidates.chunks_mut(chunk_size));
-            let shared_updates = std::sync::Mutex::new(Vec::<(u32, Arc<Page>)>::new());
-            let shared_changes = std::sync::Mutex::new(Vec::<(CellRef, Arc<str>, Arc<str>)>::new());
-            crate::formula::pool::run_parallel(workers, |_| {
+        if self.pages.is_shared() {
+            let candidates: Vec<(u32, &Arc<Page>)> = self
+                .iter_pages()
+                .filter(|(_, page)| {
+                    page.may_have_formula
+                        && (foreign_sheet.is_none() || page.may_have_qualified_formula)
+                })
+                .collect();
+            if candidates.len() < 8 {
                 let mut scratch = init_worker();
-                let mut local_in_place = false;
-                let mut local_updates = Vec::new();
-                let mut local_log = Vec::new();
-                loop {
-                    let chunk = {
-                        let mut guard = work.lock().unwrap();
-                        guard.next()
-                    };
-                    let Some(chunk) = chunk else {
-                        break;
-                    };
-                    for (pi, page_arc) in chunk.iter_mut() {
-                        let (mutated, deferred) =
-                            process_page(*pi, page_arc, &mut scratch, &mut local_log);
-                        local_in_place |= mutated;
-                        if let Some(upd) = deferred {
-                            local_updates.push(upd);
-                        }
+                for &(pi, page_arc) in &candidates {
+                    if let Some(upd) =
+                        process_shared_page(pi, page_arc, &mut scratch, &mut all_changes)
+                    {
+                        deferred_updates.push(upd);
                     }
                 }
-                if local_in_place {
-                    any_in_place.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                let max_w = crate::formula::pool::max_workers().min(16);
+                let workers = max_w.min(candidates.len().div_ceil(4)).max(1);
+                let chunk_size = (candidates.len() / (workers * 4)).clamp(1, 16);
+                let work = std::sync::Mutex::new(candidates.chunks(chunk_size));
+                let shared_updates = std::sync::Mutex::new(Vec::<(u32, Arc<Page>)>::new());
+                let shared_changes =
+                    std::sync::Mutex::new(Vec::<(CellRef, Arc<str>, Arc<str>)>::new());
+                crate::formula::pool::run_parallel(workers, |_| {
+                    let mut scratch = init_worker();
+                    let mut local_updates = Vec::new();
+                    let mut local_log = Vec::new();
+                    loop {
+                        let chunk = {
+                            let mut guard = work.lock().unwrap();
+                            guard.next()
+                        };
+                        let Some(chunk) = chunk else {
+                            break;
+                        };
+                        for &(pi, page_arc) in chunk {
+                            if let Some(upd) =
+                                process_shared_page(pi, page_arc, &mut scratch, &mut local_log)
+                            {
+                                local_updates.push(upd);
+                            }
+                        }
+                    }
+                    if !local_updates.is_empty() {
+                        shared_updates.lock().unwrap().extend(local_updates);
+                    }
+                    if collect && !local_log.is_empty() {
+                        shared_changes.lock().unwrap().extend(local_log);
+                    }
+                });
+                deferred_updates = shared_updates.into_inner().unwrap();
+                all_changes = shared_changes.into_inner().unwrap();
+            }
+        } else {
+            let mut candidates: Vec<(u32, &mut Arc<Page>)> = Vec::new();
+            for (pi, slot) in self.pages.make_mut().iter_mut().enumerate() {
+                if let Some(page) = slot.as_mut()
+                    && page.may_have_formula
+                    && (foreign_sheet.is_none() || page.may_have_qualified_formula)
+                {
+                    candidates.push((pi as u32, page));
                 }
-                if !local_updates.is_empty() {
-                    shared_updates.lock().unwrap().extend(local_updates);
+            }
+            if let Some(far) = self.far_pages.as_deref_mut() {
+                for (&pi, page) in far.iter_mut() {
+                    if page.may_have_formula
+                        && (foreign_sheet.is_none() || page.may_have_qualified_formula)
+                    {
+                        candidates.push((pi, page));
+                    }
                 }
-                if collect && !local_log.is_empty() {
-                    shared_changes.lock().unwrap().extend(local_log);
+            }
+            let process_page = |pi: u32,
+                                page_arc: &mut Arc<Page>,
+                                scratch: &mut S,
+                                local_log: &mut Vec<(CellRef, Arc<str>, Arc<str>)>|
+             -> (bool, Option<(u32, Arc<Page>)>) {
+                let base = pi * PAGE_ROWS;
+                if let Some(page) = Arc::get_mut(page_arc) {
+                    let mut page_changed = false;
+                    let mut any_qual = page.may_have_qualified_formula;
+                    page.cols.for_each_entry_mut(|col, slab_arc| {
+                        if !matches!(slab_arc.as_ref(), ColSlab::Mixed(_)) {
+                            return;
+                        }
+                        if let Some(ColSlab::Mixed(ms)) = Arc::get_mut(slab_arc) {
+                            if rewrite_slab(
+                                ms,
+                                base,
+                                col,
+                                scratch,
+                                &matches_foreign,
+                                &mut any_qual,
+                                if collect { Some(local_log) } else { None },
+                            ) {
+                                page_changed = true;
+                            }
+                        } else if let ColSlab::Mixed(cs) = slab_arc.as_ref() {
+                            if !cs.dirty_mut && cs.formula_mask == [0; 4] {
+                                return;
+                            }
+                            let mut cloned = cs.clone();
+                            if rewrite_slab(
+                                &mut cloned,
+                                base,
+                                col,
+                                scratch,
+                                &matches_foreign,
+                                &mut any_qual,
+                                if collect { Some(local_log) } else { None },
+                            ) {
+                                *slab_arc = Arc::new(ColSlab::Mixed(cloned));
+                                page_changed = true;
+                            }
+                        }
+                    });
+                    if page_changed {
+                        page.may_have_qualified_formula = any_qual;
+                    }
+                    (page_changed, None)
+                } else {
+                    (false, process_shared_page(pi, page_arc, scratch, local_log))
                 }
-            });
-            in_place_changed = any_in_place.load(std::sync::atomic::Ordering::Relaxed);
-            deferred_updates = shared_updates.into_inner().unwrap();
-            all_changes = shared_changes.into_inner().unwrap();
+            };
+            if candidates.len() < 8 {
+                let mut scratch = init_worker();
+                for (pi, page_arc) in &mut candidates {
+                    let (mutated, deferred) =
+                        process_page(*pi, page_arc, &mut scratch, &mut all_changes);
+                    in_place_changed |= mutated;
+                    if let Some(upd) = deferred {
+                        deferred_updates.push(upd);
+                    }
+                }
+            } else {
+                let max_w = crate::formula::pool::max_workers().min(16);
+                let workers = max_w.min(candidates.len().div_ceil(4)).max(1);
+                let chunk_size = (candidates.len() / (workers * 4)).clamp(1, 16);
+                let any_in_place = std::sync::atomic::AtomicBool::new(false);
+                let work = std::sync::Mutex::new(candidates.chunks_mut(chunk_size));
+                let shared_updates = std::sync::Mutex::new(Vec::<(u32, Arc<Page>)>::new());
+                let shared_changes =
+                    std::sync::Mutex::new(Vec::<(CellRef, Arc<str>, Arc<str>)>::new());
+                crate::formula::pool::run_parallel(workers, |_| {
+                    let mut scratch = init_worker();
+                    let mut local_in_place = false;
+                    let mut local_updates = Vec::new();
+                    let mut local_log = Vec::new();
+                    loop {
+                        let chunk = {
+                            let mut guard = work.lock().unwrap();
+                            guard.next()
+                        };
+                        let Some(chunk) = chunk else {
+                            break;
+                        };
+                        for (pi, page_arc) in chunk.iter_mut() {
+                            let (mutated, deferred) =
+                                process_page(*pi, page_arc, &mut scratch, &mut local_log);
+                            local_in_place |= mutated;
+                            if let Some(upd) = deferred {
+                                local_updates.push(upd);
+                            }
+                        }
+                    }
+                    if local_in_place {
+                        any_in_place.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if !local_updates.is_empty() {
+                        shared_updates.lock().unwrap().extend(local_updates);
+                    }
+                    if collect && !local_log.is_empty() {
+                        shared_changes.lock().unwrap().extend(local_log);
+                    }
+                });
+                in_place_changed = any_in_place.load(std::sync::atomic::Ordering::Relaxed);
+                deferred_updates = shared_updates.into_inner().unwrap();
+                all_changes = shared_changes.into_inner().unwrap();
+            }
         }
-        drop(candidates);
 
         let changed = in_place_changed || !deferred_updates.is_empty();
         if !deferred_updates.is_empty() {
@@ -15647,199 +15843,270 @@ impl Store {
                     .is_some_and(|esc| contains_ascii_ci(prefix, esc.as_bytes()))
         };
 
-        let mut candidates: Vec<(u32, &mut Arc<Page>)> = Vec::new();
-        for (pi, slot) in self.pages.iter_mut().enumerate() {
-            if let Some(page) = slot.as_mut()
-                && page.may_have_formula
-                && (foreign_sheet.is_none() || page.may_have_qualified_formula)
-            {
-                candidates.push((pi as u32, page));
-            }
-        }
-        if let Some(far) = self.far_pages.as_deref_mut() {
-            for (&pi, page) in far.iter_mut() {
-                if page.may_have_formula
-                    && (foreign_sheet.is_none() || page.may_have_qualified_formula)
-                {
-                    candidates.push((pi, page));
-                }
-            }
-        }
-        if candidates.is_empty() {
+        if !self.iter_pages().any(|(_, page)| {
+            page.may_have_formula && (foreign_sheet.is_none() || page.may_have_qualified_formula)
+        }) {
             return (false, Vec::new());
         }
 
-        // Returns `(mutated_in_place, deferred_replacement_page)`.
-        // Shared pages (`Arc::strong_count > 1`) and calls with `allow_in_place == false`
-        // NEVER overwrite `*page_arc` during worker execution so a worker panic leaves
-        // `self` completely untouched.
-        let process_page = |pi: u32,
-                            page_arc: &mut Arc<Page>,
-                            scratch: &mut S,
-                            local_log: &mut Vec<(CellRef, Arc<str>, Arc<str>)>|
-         -> (bool, Option<(u32, Arc<Page>)>) {
+        let process_shared_page = |pi: u32,
+                                   page_arc: &Arc<Page>,
+                                   scratch: &mut S,
+                                   local_log: &mut Vec<(CellRef, Arc<str>, Arc<str>)>|
+         -> Option<(u32, Arc<Page>)> {
             let base = pi * PAGE_ROWS;
-            if allow_in_place && let Some(page) = Arc::get_mut(page_arc) {
-                let mut page_changed = false;
-                let mut any_qual = page.may_have_qualified_formula;
-                page.cols.for_each_entry_mut(|col, slab_arc| {
-                    if !matches!(slab_arc.as_ref(), ColSlab::Mixed(_)) {
-                        return;
-                    }
-                    if let Some(ColSlab::Mixed(ms)) = Arc::get_mut(slab_arc) {
-                        if ms.rewrite_formulas_in_place(
-                            base,
-                            col,
-                            scratch,
-                            &matches_foreign,
-                            &rewrite_one,
-                            &mut any_qual,
-                            if collect { Some(local_log) } else { None },
-                        ) {
-                            page_changed = true;
-                        }
-                    } else if let ColSlab::Mixed(cs) = slab_arc.as_ref() {
-                        if !cs.dirty_mut && cs.formula_mask == [0; 4] {
-                            return;
-                        }
-                        let mut cloned: Option<MixedSlab> = None;
-                        for (cell_ref, view) in
-                            MixedFormulaIter::new(base, col, slab_arc.as_ref())
-                        {
-                            let Some(old_cow) = view.formula_cow() else {
-                                continue;
-                            };
-                            if !matches_foreign(&old_cow) {
-                                continue;
-                            }
-                            if let Some(new_f) = rewrite_one(scratch, &old_cow) {
-                                any_qual |= new_f.contains('!');
-                                if collect {
-                                    let prev = match view {
-                                        CellView::Cell(c) => c.formula.as_ref().unwrap().clone(),
-                                        _ => Arc::<str>::from(old_cow.as_ref()),
-                                    };
-                                    local_log.push((cell_ref, prev, Arc::clone(&new_f)));
-                                }
-                                let ms = cloned.get_or_insert_with(|| cs.clone());
-                                ms.set_formula_in_place(cell_ref.row - base, new_f);
-                            }
-                        }
-                        if let Some(ms) = cloned {
-                            *slab_arc = Arc::new(ColSlab::Mixed(ms));
-                            page_changed = true;
-                        }
-                    }
-                });
-                if page_changed {
-                    page.may_have_qualified_formula = any_qual;
+            let mut updated_cols: Vec<(u32, Arc<ColSlab>)> = Vec::new();
+            let mut any_qual = page_arc.may_have_qualified_formula;
+            for (col, slab) in page_arc.cols.iter_entries() {
+                let ColSlab::Mixed(cs) = slab.as_ref() else {
+                    continue;
+                };
+                if !cs.dirty_mut && cs.formula_mask == [0; 4] {
+                    continue;
                 }
-                (page_changed, None)
-            } else {
-                let mut updated_cols: Vec<(u32, Arc<ColSlab>)> = Vec::new();
-                let mut any_qual = page_arc.may_have_qualified_formula;
-                for (col, slab) in page_arc.cols.iter_entries() {
-                    let ColSlab::Mixed(cs) = slab.as_ref() else {
+                let mut cloned: Option<MixedSlab> = None;
+                for (cell_ref, view) in MixedFormulaIter::new(base, col, slab.as_ref()) {
+                    let Some(old_cow) = view.formula_cow() else {
                         continue;
                     };
-                    if !cs.dirty_mut && cs.formula_mask == [0; 4] {
+                    if !matches_foreign(&old_cow) {
                         continue;
                     }
-                    let mut cloned: Option<MixedSlab> = None;
-                    for (cell_ref, view) in MixedFormulaIter::new(base, col, slab.as_ref()) {
-                        let Some(old_cow) = view.formula_cow() else {
-                            continue;
-                        };
-                        if !matches_foreign(&old_cow) {
-                            continue;
+                    if let Some(new_f) = rewrite_one(scratch, &old_cow) {
+                        any_qual |= new_f.contains('!');
+                        if collect {
+                            let prev = match view {
+                                CellView::Cell(c) => c.formula.as_ref().unwrap().clone(),
+                                _ => Arc::<str>::from(old_cow.as_ref()),
+                            };
+                            local_log.push((cell_ref, prev, Arc::clone(&new_f)));
                         }
-                        if let Some(new_f) = rewrite_one(scratch, &old_cow) {
-                            any_qual |= new_f.contains('!');
-                            if collect {
-                                let prev = match view {
-                                    CellView::Cell(c) => c.formula.as_ref().unwrap().clone(),
-                                    _ => Arc::<str>::from(old_cow.as_ref()),
-                                };
-                                local_log.push((cell_ref, prev, Arc::clone(&new_f)));
-                            }
-                            let ms = cloned.get_or_insert_with(|| cs.clone());
-                            ms.set_formula_in_place(cell_ref.row - base, new_f);
-                        }
-                    }
-                    if let Some(ms) = cloned {
-                        updated_cols.push((col, Arc::new(ColSlab::Mixed(ms))));
+                        let ms = cloned.get_or_insert_with(|| cs.clone());
+                        ms.set_formula_in_place(cell_ref.row - base, new_f);
                     }
                 }
-                if updated_cols.is_empty() {
-                    return (false, None);
+                if let Some(ms) = cloned {
+                    updated_cols.push((col, Arc::new(ColSlab::Mixed(ms))));
                 }
-                let mut new_page = page_arc.as_ref().clone();
-                new_page.may_have_qualified_formula = any_qual;
-                for (col, slab) in updated_cols {
-                    new_page.cols.set(col, slab);
-                }
-                (false, Some((pi, Arc::new(new_page))))
             }
+            if updated_cols.is_empty() {
+                return None;
+            }
+            let mut new_page = page_arc.as_ref().clone();
+            new_page.may_have_qualified_formula = any_qual;
+            for (col, slab) in updated_cols {
+                new_page.cols.set(col, slab);
+            }
+            Some((pi, Arc::new(new_page)))
         };
 
         let mut all_changes: Vec<(CellRef, Arc<str>, Arc<str>)> = Vec::new();
         let mut deferred_updates: Vec<(u32, Arc<Page>)> = Vec::new();
         let mut in_place_changed = false;
-        if candidates.len() < 8 {
-            let mut scratch = init_worker();
-            for (pi, page_arc) in &mut candidates {
-                let (mutated, deferred) =
-                    process_page(*pi, page_arc, &mut scratch, &mut all_changes);
-                in_place_changed |= mutated;
-                if let Some(upd) = deferred {
-                    deferred_updates.push(upd);
-                }
-            }
-        } else {
-            let max_w = crate::formula::pool::max_workers().min(16);
-            let workers = max_w.min(candidates.len().div_ceil(4)).max(1);
-            let chunk_size = (candidates.len() / (workers * 4)).clamp(1, 16);
-            let any_in_place = std::sync::atomic::AtomicBool::new(false);
-            let work = std::sync::Mutex::new(candidates.chunks_mut(chunk_size));
-            let shared_updates = std::sync::Mutex::new(Vec::<(u32, Arc<Page>)>::new());
-            let shared_changes = std::sync::Mutex::new(Vec::<(CellRef, Arc<str>, Arc<str>)>::new());
-            crate::formula::pool::run_parallel(workers, |_| {
+        if !allow_in_place || self.pages.is_shared() {
+            let candidates: Vec<(u32, &Arc<Page>)> = self
+                .iter_pages()
+                .filter(|(_, page)| {
+                    page.may_have_formula
+                        && (foreign_sheet.is_none() || page.may_have_qualified_formula)
+                })
+                .collect();
+            if candidates.len() < 8 {
                 let mut scratch = init_worker();
-                let mut local_in_place = false;
-                let mut local_updates = Vec::new();
-                let mut local_log = Vec::new();
-                loop {
-                    let chunk = {
-                        let mut guard = work.lock().unwrap();
-                        guard.next()
-                    };
-                    let Some(chunk) = chunk else {
-                        break;
-                    };
-                    for (pi, page_arc) in chunk.iter_mut() {
-                        let (mutated, deferred) =
-                            process_page(*pi, page_arc, &mut scratch, &mut local_log);
-                        local_in_place |= mutated;
-                        if let Some(upd) = deferred {
-                            local_updates.push(upd);
-                        }
+                for &(pi, page_arc) in &candidates {
+                    if let Some(upd) =
+                        process_shared_page(pi, page_arc, &mut scratch, &mut all_changes)
+                    {
+                        deferred_updates.push(upd);
                     }
                 }
-                if local_in_place {
-                    any_in_place.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                let max_w = crate::formula::pool::max_workers().min(16);
+                let workers = max_w.min(candidates.len().div_ceil(4)).max(1);
+                let chunk_size = (candidates.len() / (workers * 4)).clamp(1, 16);
+                let work = std::sync::Mutex::new(candidates.chunks(chunk_size));
+                let shared_updates = std::sync::Mutex::new(Vec::<(u32, Arc<Page>)>::new());
+                let shared_changes =
+                    std::sync::Mutex::new(Vec::<(CellRef, Arc<str>, Arc<str>)>::new());
+                crate::formula::pool::run_parallel(workers, |_| {
+                    let mut scratch = init_worker();
+                    let mut local_updates = Vec::new();
+                    let mut local_log = Vec::new();
+                    loop {
+                        let chunk = {
+                            let mut guard = work.lock().unwrap();
+                            guard.next()
+                        };
+                        let Some(chunk) = chunk else {
+                            break;
+                        };
+                        for &(pi, page_arc) in chunk {
+                            if let Some(upd) =
+                                process_shared_page(pi, page_arc, &mut scratch, &mut local_log)
+                            {
+                                local_updates.push(upd);
+                            }
+                        }
+                    }
+                    if !local_updates.is_empty() {
+                        shared_updates.lock().unwrap().extend(local_updates);
+                    }
+                    if collect && !local_log.is_empty() {
+                        shared_changes.lock().unwrap().extend(local_log);
+                    }
+                });
+                deferred_updates = shared_updates.into_inner().unwrap();
+                all_changes = shared_changes.into_inner().unwrap();
+            }
+        } else {
+            let mut candidates: Vec<(u32, &mut Arc<Page>)> = Vec::new();
+            for (pi, slot) in self.pages.make_mut().iter_mut().enumerate() {
+                if let Some(page) = slot.as_mut()
+                    && page.may_have_formula
+                    && (foreign_sheet.is_none() || page.may_have_qualified_formula)
+                {
+                    candidates.push((pi as u32, page));
                 }
-                if !local_updates.is_empty() {
-                    shared_updates.lock().unwrap().extend(local_updates);
+            }
+            if let Some(far) = self.far_pages.as_deref_mut() {
+                for (&pi, page) in far.iter_mut() {
+                    if page.may_have_formula
+                        && (foreign_sheet.is_none() || page.may_have_qualified_formula)
+                    {
+                        candidates.push((pi, page));
+                    }
                 }
-                if collect && !local_log.is_empty() {
-                    shared_changes.lock().unwrap().extend(local_log);
+            }
+
+            // Returns `(mutated_in_place, deferred_replacement_page)`.
+            // Shared pages (`Arc::strong_count > 1`) and calls with `allow_in_place == false`
+            // NEVER overwrite `*page_arc` during worker execution so a worker panic leaves
+            // `self` completely untouched.
+            let process_page = |pi: u32,
+                                page_arc: &mut Arc<Page>,
+                                scratch: &mut S,
+                                local_log: &mut Vec<(CellRef, Arc<str>, Arc<str>)>|
+             -> (bool, Option<(u32, Arc<Page>)>) {
+                let base = pi * PAGE_ROWS;
+                if let Some(page) = Arc::get_mut(page_arc) {
+                    let mut page_changed = false;
+                    let mut any_qual = page.may_have_qualified_formula;
+                    page.cols.for_each_entry_mut(|col, slab_arc| {
+                        if !matches!(slab_arc.as_ref(), ColSlab::Mixed(_)) {
+                            return;
+                        }
+                        if let Some(ColSlab::Mixed(ms)) = Arc::get_mut(slab_arc) {
+                            if ms.rewrite_formulas_in_place(
+                                base,
+                                col,
+                                scratch,
+                                &matches_foreign,
+                                &rewrite_one,
+                                &mut any_qual,
+                                if collect { Some(local_log) } else { None },
+                            ) {
+                                page_changed = true;
+                            }
+                        } else if let ColSlab::Mixed(cs) = slab_arc.as_ref() {
+                            if !cs.dirty_mut && cs.formula_mask == [0; 4] {
+                                return;
+                            }
+                            let mut cloned: Option<MixedSlab> = None;
+                            for (cell_ref, view) in
+                                MixedFormulaIter::new(base, col, slab_arc.as_ref())
+                            {
+                                let Some(old_cow) = view.formula_cow() else {
+                                    continue;
+                                };
+                                if !matches_foreign(&old_cow) {
+                                    continue;
+                                }
+                                if let Some(new_f) = rewrite_one(scratch, &old_cow) {
+                                    any_qual |= new_f.contains('!');
+                                    if collect {
+                                        let prev = match view {
+                                            CellView::Cell(c) => {
+                                                c.formula.as_ref().unwrap().clone()
+                                            }
+                                            _ => Arc::<str>::from(old_cow.as_ref()),
+                                        };
+                                        local_log.push((cell_ref, prev, Arc::clone(&new_f)));
+                                    }
+                                    let ms = cloned.get_or_insert_with(|| cs.clone());
+                                    ms.set_formula_in_place(cell_ref.row - base, new_f);
+                                }
+                            }
+                            if let Some(ms) = cloned {
+                                *slab_arc = Arc::new(ColSlab::Mixed(ms));
+                                page_changed = true;
+                            }
+                        }
+                    });
+                    if page_changed {
+                        page.may_have_qualified_formula = any_qual;
+                    }
+                    (page_changed, None)
+                } else {
+                    (false, process_shared_page(pi, page_arc, scratch, local_log))
                 }
-            });
-            in_place_changed = any_in_place.load(std::sync::atomic::Ordering::Relaxed);
-            deferred_updates = shared_updates.into_inner().unwrap();
-            all_changes = shared_changes.into_inner().unwrap();
+            };
+
+            if candidates.len() < 8 {
+                let mut scratch = init_worker();
+                for (pi, page_arc) in &mut candidates {
+                    let (mutated, deferred) =
+                        process_page(*pi, page_arc, &mut scratch, &mut all_changes);
+                    in_place_changed |= mutated;
+                    if let Some(upd) = deferred {
+                        deferred_updates.push(upd);
+                    }
+                }
+            } else {
+                let max_w = crate::formula::pool::max_workers().min(16);
+                let workers = max_w.min(candidates.len().div_ceil(4)).max(1);
+                let chunk_size = (candidates.len() / (workers * 4)).clamp(1, 16);
+                let any_in_place = std::sync::atomic::AtomicBool::new(false);
+                let work = std::sync::Mutex::new(candidates.chunks_mut(chunk_size));
+                let shared_updates = std::sync::Mutex::new(Vec::<(u32, Arc<Page>)>::new());
+                let shared_changes =
+                    std::sync::Mutex::new(Vec::<(CellRef, Arc<str>, Arc<str>)>::new());
+                crate::formula::pool::run_parallel(workers, |_| {
+                    let mut scratch = init_worker();
+                    let mut local_in_place = false;
+                    let mut local_updates = Vec::new();
+                    let mut local_log = Vec::new();
+                    loop {
+                        let chunk = {
+                            let mut guard = work.lock().unwrap();
+                            guard.next()
+                        };
+                        let Some(chunk) = chunk else {
+                            break;
+                        };
+                        for (pi, page_arc) in chunk.iter_mut() {
+                            let (mutated, deferred) =
+                                process_page(*pi, page_arc, &mut scratch, &mut local_log);
+                            local_in_place |= mutated;
+                            if let Some(upd) = deferred {
+                                local_updates.push(upd);
+                            }
+                        }
+                    }
+                    if local_in_place {
+                        any_in_place.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if !local_updates.is_empty() {
+                        shared_updates.lock().unwrap().extend(local_updates);
+                    }
+                    if collect && !local_log.is_empty() {
+                        shared_changes.lock().unwrap().extend(local_log);
+                    }
+                });
+                in_place_changed = any_in_place.load(std::sync::atomic::Ordering::Relaxed);
+                deferred_updates = shared_updates.into_inner().unwrap();
+                all_changes = shared_changes.into_inner().unwrap();
+            }
         }
-        drop(candidates);
 
         let changed = in_place_changed || !deferred_updates.is_empty();
         if !deferred_updates.is_empty() {
@@ -15919,7 +16186,7 @@ impl Store {
         if p_hi < DIRECT_PAGE_LIMIT {
             let needed = p_hi as usize + 1;
             if self.pages.len() < needed {
-                self.pages.resize(needed, None);
+                self.pages.make_mut().resize(needed, None);
             }
             let needed_w = (p_hi / 64) as usize + 1;
             if self.page_bits.len() < needed_w {
@@ -16749,7 +17016,7 @@ impl Store {
         {
             let needed = max_direct as usize + 1;
             if self.pages.len() < needed {
-                self.pages.resize(needed, None);
+                self.pages.make_mut().resize(needed, None);
             }
             let needed_w = (max_direct / 64) as usize + 1;
             if self.page_bits.len() < needed_w {
@@ -19460,5 +19727,119 @@ mod wave5_storage_tests {
             weaks.iter().all(|w| w.strong_count() == 0),
             "all burst offloaded items must be dropped cleanly"
         );
+    }
+}
+
+#[cfg(test)]
+mod page_dir_tests {
+    use super::*;
+    use crate::model::{Cell, Value};
+
+    fn num(n: f64) -> Cell {
+        Cell { value: Value::Number(n), formula: None }
+    }
+
+    #[test]
+    fn cloned_store_shares_its_page_directory_until_a_write_unshares_it() {
+        let mut live = Store::default();
+        for row in (0..40 * PAGE_ROWS).step_by(7) {
+            live.set(row, 0, num(f64::from(row)));
+        }
+        let page0 = Arc::as_ptr(live.page(0).unwrap());
+        let snapshot = live.clone();
+        // O(1) clone: one directory reference, no per-page count bumps.
+        assert!(snapshot.pages.shares_with(&live.pages));
+        assert_eq!(Arc::strong_count(live.page(0).unwrap()), 1);
+
+        live.set(7, 0, num(-1.0));
+        assert!(!snapshot.pages.shares_with(&live.pages));
+        // The snapshot still owns the original page; the writer copied it on write.
+        assert_eq!(Arc::as_ptr(snapshot.page(0).unwrap()), page0);
+        assert_ne!(Arc::as_ptr(live.page(0).unwrap()), page0);
+        assert_eq!(snapshot.get(7, 0).map(|c| c.value.clone()), Some(Value::Number(7.0)));
+        assert_eq!(live.get(7, 0).map(|c| c.value.clone()), Some(Value::Number(-1.0)));
+        // Untouched pages stay shared between the two directories.
+        assert!(Arc::ptr_eq(snapshot.page(20).unwrap(), live.page(20).unwrap()));
+
+        let mut formula_snapshot = snapshot.clone();
+        formula_snapshot.set(PAGE_ROWS * 3, 1, Cell { value: Value::Empty, formula: Some("=A1".into()) });
+        formula_snapshot.set_formula_cache(PAGE_ROWS * 3, 1, Value::Number(2.0));
+        assert!(!formula_snapshot.pages.shares_with(&snapshot.pages));
+        assert!(snapshot.get(PAGE_ROWS * 3, 1).is_none());
+
+        let mut cleared = snapshot.clone();
+        cleared.clear();
+        assert_eq!(cleared.len(), 0);
+        assert_eq!(snapshot.len(), live.len());
+    }
+
+    #[test]
+    fn cloned_cell_styles_share_their_page_directory_until_a_write_unshares_it() {
+        let mut live = CellStyles::default();
+        for row in (0..20 * PAGE_ROWS).step_by(5) {
+            live.insert(CellRef::new(row, 2), 3);
+        }
+        let snapshot = live.clone();
+        assert!(snapshot.pages.shares_with(&live.pages));
+        assert_eq!(snapshot.forked_payload_bytes(&live), 0);
+        // Removing a non-existent page must not unshare the directory.
+        live.remove_page(999);
+        assert!(snapshot.pages.shares_with(&live.pages));
+        live.insert(CellRef::new(5, 2), 9);
+        assert!(!snapshot.pages.shares_with(&live.pages));
+        assert_eq!(snapshot.get(&CellRef::new(5, 2)), Some(&3));
+        assert_eq!(live.get(&CellRef::new(5, 2)), Some(&9));
+    }
+
+    #[test]
+    fn noop_formula_cache_and_noop_rewrite_preserve_shared_page_directory() {
+        let mut live = Store::default();
+        live.set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(42.0),
+                formula: Some("=Sheet3!A1".into()),
+            },
+        );
+        for row in (PAGE_ROWS..12 * PAGE_ROWS).step_by(11) {
+            live.set(row, 1, num(f64::from(row)));
+        }
+        let snapshot = live.clone();
+        assert!(snapshot.pages.shares_with(&live.pages));
+        assert_eq!(live.unshared_slab_bytes(&snapshot), 0);
+
+        // No-op formula cache writes (missing cell or bit-identical value) keep PageDir shared.
+        live.set_formula_cache(9_999, 0, Value::Number(1.0));
+        assert!(snapshot.pages.shares_with(&live.pages));
+        live.set_formula_cache(0, 0, Value::Number(42.0));
+        assert!(snapshot.pages.shares_with(&live.pages));
+
+        // No-op foreign formula rewrite keeps PageDir shared.
+        assert!(!live.rewrite_formulas_parallel(Some("Unrelated"), |_| Some("=1".into())));
+        assert!(snapshot.pages.shares_with(&live.pages));
+        assert!(!live.rewrite_formulas_parallel(Some("Sheet3"), |_| None));
+        assert!(snapshot.pages.shares_with(&live.pages));
+
+        // Removing a missing page keeps PageDir shared.
+        live.remove_page(500);
+        assert!(snapshot.pages.shares_with(&live.pages));
+
+        // Real formula cache update forks only on change and leaves snapshot untouched.
+        live.set_formula_cache(0, 0, Value::Number(99.0));
+        assert!(!snapshot.pages.shares_with(&live.pages));
+        assert_eq!(snapshot.value(0, 0), Value::Number(42.0));
+        assert_eq!(live.value(0, 0), Value::Number(99.0));
+        assert!(live.unshared_slab_bytes(&snapshot) > 0);
+    }
+
+    #[test]
+    fn empty_page_dir_default_has_zero_capacity_and_shares_empty() {
+        let a = Store::default();
+        let b = a.clone();
+        assert_eq!(a.pages.capacity(), 0);
+        assert!(a.pages.shares_with(&b.pages));
+        assert!(!a.pages.is_shared());
+        assert_eq!(std::mem::size_of::<PageDir<Page>>(), std::mem::size_of::<usize>());
     }
 }

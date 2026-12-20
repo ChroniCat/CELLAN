@@ -55,8 +55,51 @@ impl Snapshots {
             side.target.source_cells = None;
             side.target.saved_cells = None;
             side.target.shared_lookup = Default::default();
+            side.after_scan = None;
         }
         bytes
+    }
+}
+
+impl Snapshots {
+    /// Cheap (no cell scan) conservative lower bound on the memory held by a `Pending`
+    /// structural snapshot before the worker finishes `compact()`:
+    /// - `retained_cells`: every cell without a preimage under the injective axis map
+    ///   (`|before.len - after.len|`) must become a `(CellRef, Cell)` exception after
+    ///   compaction.
+    /// - `in_flight_slabs`: while `Pending`, `before.target` pins every `Page`/`ColSlab`
+    ///   that is not CoW-shared with `after.target` (important for `InsertRows`/moves where
+    ///   `before.len == after.len` yet tens of MiB of unshared pages remain live until
+    ///   `compact()` drops the raw stores).
+    /// - Reference uses, foreign cell slices and changed source bindings are kept verbatim.
+    ///
+    /// `settle()` replaces this estimate with the exact post-compaction retained byte count.
+    fn pending_lower_bound(&self) -> usize {
+        let (before, after) = (&self.before, &self.after);
+        let lost_cells = before.target.len().abs_diff(after.target.len());
+        let retained_cell_bytes =
+            lost_cells.saturating_mul(std::mem::size_of::<(crate::CellRef, crate::Cell)>());
+        let in_flight_slab_bytes = before
+            .target
+            .cells()
+            .unshared_slab_bytes(after.target.cells());
+        let changed_sources = before
+            .sources
+            .iter()
+            .zip(&after.sources)
+            .filter(|(old, new)| old != new)
+            .count();
+        let foreign_slice_bytes = before
+            .foreign
+            .iter()
+            .chain(&after.foreign)
+            .fold(0usize, |acc, f| acc.saturating_add(std::mem::size_of_val(f.cells.as_slice())));
+        retained_cell_bytes
+            .max(in_flight_slab_bytes)
+            .saturating_add(before.reference_uses.bytes())
+            .saturating_add(after.reference_uses.bytes())
+            .saturating_add(changed_sources.saturating_mul(2 * std::mem::size_of::<crate::external::Source>()))
+            .saturating_add(foreign_slice_bytes)
     }
 }
 
@@ -116,6 +159,9 @@ impl History {
             let bytes = snapshots.compact();
             return (Self::Ready(snapshots), bytes);
         }
+        // Account a pending job immediately so budget trimming sees in-flight memory before
+        // the worker finishes. `settle()` replaces this with the exact retained size.
+        let estimate = snapshots.pending_lower_bound();
         type Queue = mpsc::SyncSender<Weak<Job>>;
         static WORKER: OnceLock<Option<Queue>> = OnceLock::new();
         let queue = WORKER.get_or_init(|| {
@@ -144,8 +190,11 @@ impl History {
             .is_some_and(|q| q.send(Arc::downgrade(&job)).is_ok())
         {
             job.run(); // Also preserve undo if the OS cannot start a worker.
+            if let Some((snapshots, bytes)) = job.result(false) {
+                return (Self::Ready(snapshots), bytes);
+            }
         }
-        (Self::Pending(job), 0)
+        (Self::Pending(job), estimate)
     }
 
     pub fn pending(&self) -> bool {
@@ -183,6 +232,106 @@ mod tests {
         apply_structural_wb(wb, 0, &op);
         let after = before.capture_after(wb);
         stack.push_structure(op.label(), before, after, (0, 0, 0));
+    }
+
+    #[test]
+    fn pending_lower_bound_covers_delete_exceptions_and_in_flight_insert_slabs() {
+        let mut wb = Workbook::new_blank();
+        for row in 0..=ASYNC_CELLS as u32 {
+            for col in 0..2 {
+                wb.sheets[0].set(row, col, Cell { value: Value::Number(f64::from(row)), formula: None });
+            }
+        }
+
+        // 1) InsertRows shifts existing pages: `before.len == after.len`, so a deleted-cell-only
+        //    bound would be 0, but `pending_lower_bound` accounts the unshared in-flight slabs.
+        let ins = Structural::InsertRows { at: 3, n: 7 };
+        let mut wb_ins = wb.clone();
+        let before = snapshot_structure(&wb_ins, 0, &ins);
+        apply_structural_wb(&mut wb_ins, 0, &ins);
+        let after = before.capture_after(&wb_ins);
+        let unshared = before.target.cells().unshared_slab_bytes(after.target.cells());
+        let mut snaps = Snapshots { before, after };
+        let ins_est = snaps.pending_lower_bound();
+        assert!(unshared >= 100_000, "shifted sheet must hold substantial unshared slabs, got {unshared}");
+        assert!(ins_est >= unshared, "insert pending estimate {ins_est} must cover unshared slabs {unshared}");
+        let ins_exact = snaps.compact();
+        assert!(ins_exact < ins_est, "compaction drops raw stores so settled bytes {ins_exact} < in-flight {ins_est}");
+
+        // 2) DeleteRows: pending bound covers both deleted-cell exceptions and unshared slabs,
+        //    and settles to exact post-compaction bytes on UndoStack.
+        let del = Structural::DeleteRows { at: 10, n: 4_000 };
+        let mut wb_del = wb.clone();
+        let before_del = snapshot_structure(&wb_del, 0, &del);
+        apply_structural_wb(&mut wb_del, 0, &del);
+        let after_del = before_del.capture_after(&wb_del);
+        let mut del_snaps = Snapshots { before: before_del.clone(), after: after_del.clone() };
+        let del_est = del_snaps.pending_lower_bound();
+        let min_lost = 8_000 * std::mem::size_of::<(crate::CellRef, Cell)>();
+        assert!(del_est >= min_lost, "delete estimate {del_est} must cover lost cells >= {min_lost}");
+        let del_exact = del_snaps.compact();
+        assert!(del_exact >= min_lost, "settled delete bytes {del_exact} must cover lost cells");
+
+        // 3) End-to-end UndoStack: pending accounting is non-zero before settlement and
+        //    backfills the exact compacted byte count once `poll_compaction()` completes.
+        let mut stack = UndoStack::new();
+        stack.push_structure(del.label(), before_del, after_del, (0, 0, 0));
+        let initial = stack.total_payload_bytes();
+        assert!(initial >= min_lost, "initial accounted bytes {initial} must not be 0");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while stack.poll_compaction() {
+            assert!(std::time::Instant::now() < deadline, "background compression did not complete");
+            std::thread::yield_now();
+        }
+        assert_eq!(stack.total_payload_bytes(), del_exact);
+
+        // 4) InsertRows below all occupied cells shares 100% of pages with live workbook -> 0 extra RAM.
+        let tail_ins = Structural::InsertRows { at: ASYNC_CELLS as u32 + 1_000, n: 5 };
+        let mut wb_tail = wb.clone();
+        let b_tail = snapshot_structure(&wb_tail, 0, &tail_ins);
+        apply_structural_wb(&mut wb_tail, 0, &tail_ins);
+        let a_tail = b_tail.capture_after(&wb_tail);
+        let tail_snaps = Snapshots { before: b_tail, after: a_tail };
+        assert_eq!(tail_snaps.pending_lower_bound(), 0);
+
+        // 5) Pushing a pending InsertRows onto a stack near HISTORY_PAYLOAD_BUDGET trims old
+        //    history immediately using its non-zero pending estimate instead of counting it as 0.
+        let mut budget_stack = UndoStack::new();
+        let old_action = super::super::Action {
+            label: "old".into(),
+            deltas: Vec::new(),
+            focus: (0, 0, 0),
+            by_site: 0,
+            snap_before: None,
+            snap_after: None,
+            shapes: None,
+            pictures: None,
+            merges: None,
+            refresh_sizes: None,
+        };
+        budget_stack.done.push(super::super::Entry::Cells(
+            super::super::next_entry(super::super::HISTORY_PAYLOAD_BUDGET - 1_024),
+            old_action,
+            None,
+            None,
+            None,
+        ));
+        let mut wb_b = wb;
+        let b_ins = snapshot_structure(&wb_b, 0, &ins);
+        apply_structural_wb(&mut wb_b, 0, &ins);
+        let a_ins = b_ins.capture_after(&wb_b);
+        budget_stack.push_structure(ins.label(), b_ins, a_ins, (0, 0, 0));
+        assert_eq!(
+            budget_stack.depth(),
+            (1, 0),
+            "pending InsertRows lower bound must push total over 256 MiB and evict the old entry"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while budget_stack.poll_compaction() {
+            assert!(std::time::Instant::now() < deadline, "background compression did not complete");
+            std::thread::yield_now();
+        }
+        assert_eq!(budget_stack.total_payload_bytes(), ins_exact);
     }
 
     #[test]
