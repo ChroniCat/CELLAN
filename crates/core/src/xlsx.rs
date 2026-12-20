@@ -1385,56 +1385,95 @@ fn load_rust_inner<'a>(
             || injected(&INJECT_SIDE_PANIC, path));
     let t_all = std::time::Instant::now();
     // 仅在未能走单遍 quick-xml 快速头解析（header.is_none()）时才回退多遍旧解析路径。
-    let (theme_book, ext_book, ooxml_styles, fallback_dxfs, fallback_dxf_ext) = if header.is_some() {
-        (
-            crate::style_theme::ThemeBook::default(),
-            crate::style_ext::StyleExt::default(),
-            Vec::new(),
-            Vec::new(),
-            false,
-        )
-    } else if is_ooxml {
-        let styles_xml = if zip_has_styles {
-            shared_zip
-                .as_mut()
-                .and_then(|zip| read_zip_text(zip, "xl/styles.xml").ok())
-                .unwrap_or_default()
+    // F24：回退路径同样优先单遍解析 `xl/styles.xml`（只解压一次、只解析一次），
+    // 仅在样式表 XML 畸形无法通过严格流式解析时回退至容错旧解析并复用已解压文本。
+    let (fallback_parsed, theme_book, ext_book, ooxml_styles, fallback_dxfs, fallback_dxf_ext) =
+        if header.is_some() {
+            (
+                None,
+                crate::style_theme::ThemeBook::default(),
+                crate::style_ext::StyleExt::default(),
+                Vec::new(),
+                Vec::new(),
+                false,
+            )
+        } else if is_ooxml {
+            let styles_xml = if zip_has_styles {
+                shared_zip
+                    .as_mut()
+                    .and_then(|zip| read_zip_text(zip, "xl/styles.xml").ok())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let theme_xml = if zip_has_theme {
+                shared_zip
+                    .as_mut()
+                    .and_then(|zip| sheets::read_theme_xml_from_zip(zip))
+            } else {
+                None
+            };
+            if let Ok(parsed) =
+                sheets::ParsedStylesBook::parse_xml(&styles_xml, theme_xml.as_deref())
+            {
+                let theme_book = crate::style_theme::ThemeBook {
+                    palette: parsed.theme_palette.clone(),
+                    ..Default::default()
+                };
+                let dxfs = parsed.dxfs.clone();
+                let dxf_ext = parsed.dxf_ext;
+                (
+                    Some(parsed),
+                    theme_book,
+                    crate::style_ext::StyleExt::default(),
+                    Vec::new(),
+                    dxfs,
+                    dxf_ext,
+                )
+            } else {
+                let theme_book = if zip_has_styles || zip_has_theme {
+                    let reuse_styles = (!styles_xml.is_empty()).then_some(styles_xml.as_str());
+                    shared_zip
+                        .as_mut()
+                        .map(|zip| {
+                            crate::style_theme::load_from_zip_with_preloaded(
+                                zip,
+                                &[],
+                                theme_xml.as_deref(),
+                                reuse_styles,
+                            )
+                        })
+                        .unwrap_or_else(|| crate::style_theme::load(path, &[]))
+                } else {
+                    Default::default()
+                };
+                let ext_book = if !styles_xml.is_empty() {
+                    crate::style_ext::parse(&styles_xml)
+                } else {
+                    Default::default()
+                };
+                let ooxml_styles = if let Some(calamine::Sheets::Xlsx(xr)) = &mut reader {
+                    names
+                        .iter()
+                        .find_map(|n| xr.worksheet_cells_reader(n).ok().map(|cr| cr.styles().to_vec()))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let dxfs = crate::cf::parse_dxfs_with_theme(&styles_xml, &theme_book);
+                let dxf_ext = crate::cf::dxfs_unsupported(&styles_xml);
+                (None, theme_book, ext_book, ooxml_styles, dxfs, dxf_ext)
+            }
         } else {
-            String::new()
+            (
+                None,
+                crate::style_theme::ThemeBook::default(),
+                crate::style_ext::StyleExt::default(),
+                Vec::new(),
+                Vec::new(),
+                false,
+            )
         };
-        let theme_book = if zip_has_styles || zip_has_theme {
-            shared_zip
-                .as_mut()
-                .map(|zip| crate::style_theme::load_from_zip(zip, &[]))
-                .unwrap_or_else(|| crate::style_theme::load(path, &[]))
-        } else {
-            Default::default()
-        };
-        let ext_book = if !styles_xml.is_empty() {
-            crate::style_ext::parse(&styles_xml)
-        } else {
-            Default::default()
-        };
-        let ooxml_styles = if let Some(calamine::Sheets::Xlsx(xr)) = &mut reader {
-            names
-                .iter()
-                .find_map(|n| xr.worksheet_cells_reader(n).ok().map(|cr| cr.styles().to_vec()))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let dxfs = crate::cf::parse_dxfs_with_theme(&styles_xml, &theme_book);
-        let dxf_ext = crate::cf::dxfs_unsupported(&styles_xml);
-        (theme_book, ext_book, ooxml_styles, dxfs, dxf_ext)
-    } else {
-        (
-            crate::style_theme::ThemeBook::default(),
-            crate::style_ext::StyleExt::default(),
-            Vec::new(),
-            Vec::new(),
-            false,
-        )
-    };
     let mut style_ids = std::collections::HashMap::<u16, u16>::new();
     let mut page_names = std::collections::HashMap::new();
     if workbook_xml.contains("Print_Area") || workbook_xml.contains("Print_Titles") {
@@ -1553,6 +1592,9 @@ fn load_rust_inner<'a>(
             } else if let Some(reader) = &mut reader {
                 let mut intern_xf = |idx: u16, styles: &mut crate::style::StyleTable| {
                     *style_ids.entry(idx).or_insert_with(|| {
+                        if let Some(parsed) = &fallback_parsed {
+                            return parsed.intern_xf(styles, idx);
+                        }
                         let mut cs = ooxml_styles.get(idx as usize).map(convert_style)
                             .unwrap_or_else(|| crate::style::CellStyle { size: 11.0, color: [0, 0, 0], ..Default::default() });
                         let xf = theme_book.xfs.get(idx as usize);
@@ -1716,6 +1758,8 @@ fn load_rust_inner<'a>(
             *style_ids.entry(idx).or_insert_with(|| {
                 if let Some(h) = &header {
                     h.parsed_styles.intern_xf(styles, idx)
+                } else if let Some(parsed) = &fallback_parsed {
+                    parsed.intern_xf(styles, idx)
                 } else {
                     let mut cs = ooxml_styles.get(idx as usize).map(convert_style)
                         .unwrap_or_else(|| crate::style::CellStyle { size: 11.0, color: [0, 0, 0], ..Default::default() });

@@ -100,22 +100,40 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     sheet_parts: &[String],
 ) -> ThemeBook {
+    load_from_zip_with_preloaded(zip, sheet_parts, None, None)
+}
+
+/// 同 [`load_from_zip`]，但可直接复用调用方已解压的 `xl/theme/*.xml` 与 `xl/styles.xml`（F24），
+/// 避免回退路径二次解压样式与主题部件。
+pub(crate) fn load_from_zip_with_preloaded<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    sheet_parts: &[String],
+    preloaded_theme: Option<&str>,
+    preloaded_styles: Option<&str>,
+) -> ThemeBook {
     let mut out = ThemeBook::default();
-    let theme_xml = read_zip_str(zip, "xl/theme/theme1.xml").or_else(|| {
-        let alt_name = zip
-            .file_names()
-            .find(|n| n.starts_with("xl/theme/") && n.ends_with(".xml"))
-            .map(str::to_owned)?;
-        read_zip_str(zip, &alt_name)
-    });
-    if let Some(theme) = theme_xml {
-        out.palette = parse_palette(&theme);
+    let owned_theme = match preloaded_theme {
+        Some(_) => None,
+        None => read_zip_str(zip, "xl/theme/theme1.xml").or_else(|| {
+            let alt_name = zip
+                .file_names()
+                .find(|n| n.starts_with("xl/theme/") && n.ends_with(".xml"))
+                .map(str::to_owned)?;
+            read_zip_str(zip, &alt_name)
+        }),
+    };
+    if let Some(theme) = preloaded_theme.or(owned_theme.as_deref()) {
+        out.palette = parse_palette(theme);
     }
     if out.palette.is_empty() {
         out.palette = DEFAULT_THEME_PALETTE.to_vec();
     }
-    if let Some(styles) = read_zip_str(zip, "xl/styles.xml") {
-        let (xfs, resolved) = parse_styles_with_palette(&styles, &out.palette);
+    let owned_styles = match preloaded_styles {
+        Some(_) => None,
+        None => read_zip_str(zip, "xl/styles.xml"),
+    };
+    if let Some(styles) = preloaded_styles.or(owned_styles.as_deref()) {
+        let (xfs, resolved) = parse_styles_with_palette(styles, &out.palette);
         out.xfs = xfs;
         out.resolved = resolved;
     }
@@ -835,5 +853,114 @@ mod tests {
         assert_eq!(via_path.palette, via_zip.palette);
         assert_eq!(via_zip.palette[4], [0x12, 0xAB, 0x34]);
         assert_eq!(via_zip.xfs.len(), 1);
+    }
+
+    #[test]
+    fn f24_fallback_open_matches_fast_path_styles_and_dxfs() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let fast_path = dir.path().join("f24_fast.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                value: crate::model::Value::Number(42.0),
+                formula: None,
+            },
+        );
+        let mut cs = CellStyle {
+            bold: true,
+            size: 12.0,
+            color: [0x12, 0x34, 0x56],
+            fill: Some([0xFF, 0xEE, 0xAA]),
+            diagonal: Some(crate::style_ext::DiagBorder {
+                style: "thin".into(),
+                color: [0x11, 0x22, 0x33],
+                color_theme: None,
+                up: true,
+                down: false,
+            }),
+            ..Default::default()
+        };
+        cs.format = "#,##0.00".into();
+        let sid = wb.styles.intern(cs);
+        wb.sheets[0]
+            .styles
+            .insert(crate::model::CellRef::new(0, 0), sid);
+        wb.sheets[0].cf.dxfs.push(crate::cf::Dxf {
+            bold: true,
+            fill: Some([0xAA, 0xBB, 0xCC]),
+            ..Default::default()
+        });
+        wb.sheets[0].cf.blocks.push(crate::cf::CfBlock {
+            ranges: vec![(0, 0, 0, 0)],
+            rules: vec![crate::cf::CfRule {
+                priority: 1,
+                stop: false,
+                kind: crate::cf::CfKind::CellIs {
+                    op: crate::cf::CfOp::Greater,
+                    a: "10".into(),
+                    b: String::new(),
+                    dxf: 0,
+                },
+            }],
+            pivot: false,
+        });
+        wb.sheets[0].styles_dirty = true;
+        wb.sheets[0].cf_dirty = true;
+        crate::xlsx::save(&fast_path, &wb).unwrap();
+
+        // Build a fallback copy whose workbook.xml.rels worksheet relationship has
+        // TargetMode="External": `xlsx_load::header()` conservatively rejects external targets
+        // (returning `Ok(None)`), while `calamine` + `sheet_targets_xml` open it via the
+        // `header.is_none() && is_ooxml` fallback path.
+        let fallback_path = dir.path().join("f24_fallback.xlsx");
+        let raw = std::fs::read(&fast_path).unwrap();
+        {
+            let mut src = zip::ZipArchive::new(std::io::Cursor::new(&raw)).unwrap();
+            let mut dst = zip::ZipWriter::new(std::fs::File::create(&fallback_path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            for i in 0..src.len() {
+                let mut entry = src.by_index(i).unwrap();
+                let name = entry.name().to_owned();
+                if name == "xl/_rels/workbook.xml.rels" {
+                    let xml = crate::fixups::read_zip_entry_string_limited(
+                        &mut entry,
+                        crate::fixups::MAX_META_PART_BYTES,
+                    )
+                    .unwrap();
+                    let patched = xml.replacen(
+                        "relationships/worksheet\"",
+                        "relationships/worksheet\" TargetMode=\"External\"",
+                        1,
+                    );
+                    assert_ne!(patched, xml);
+                    dst.start_file(&name, opts).unwrap();
+                    dst.write_all(patched.as_bytes()).unwrap();
+                } else {
+                    dst.raw_copy_file(entry).unwrap();
+                }
+            }
+            dst.finish().unwrap();
+        }
+
+        let wb_fast = crate::xlsx::load(&fast_path).unwrap();
+        let wb_fallback = crate::xlsx::load(&fallback_path).unwrap();
+        assert_eq!(wb_fast.sheets[0].value(0, 0), wb_fallback.sheets[0].value(0, 0));
+        let fast_sid = wb_fast.sheets[0].style_of(0, 0);
+        let fb_sid = wb_fallback.sheets[0].style_of(0, 0);
+        assert_eq!(wb_fast.styles.get(fast_sid), wb_fallback.styles.get(fb_sid));
+        assert_eq!(wb_fast.sheets[0].cf.blocks, wb_fallback.sheets[0].cf.blocks);
+        assert_eq!(wb_fast.sheets[0].cf.dxfs, wb_fallback.sheets[0].cf.dxfs);
+
+        // Verify `load_from_zip_with_preloaded` matches `load_from_zip` without re-reading styles.
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&raw)).unwrap();
+        let styles_xml = read_zip_str(&mut zip, "xl/styles.xml").unwrap();
+        let direct = load_from_zip(&mut zip, &[]);
+        let reused = load_from_zip_with_preloaded(&mut zip, &[], None, Some(&styles_xml));
+        assert_eq!(direct.palette, reused.palette);
+        assert_eq!(direct.xfs, reused.xfs);
+        assert_eq!(direct.resolved, reused.resolved);
     }
 }
