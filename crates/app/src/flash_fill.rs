@@ -588,6 +588,7 @@ impl FlashFillSession {
                 || sh.hidden_rows_user.contains(&row)
                 || !local(row, c)
                 || sh.rich.contains_key(&(row, c))
+                || sh.has_source_character_data(row, c)
             {
                 continue;
             }

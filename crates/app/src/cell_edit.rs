@@ -94,9 +94,13 @@ impl SheetApp {
         if self.edit_blocked() {
             return;
         }
-        self.begin_nav_rect();
         // 落在合并单元格内部被覆盖格时，自动归位到左上角主格，避免盲打写进不可见格
         let (r, c) = self.merge_anchor_at(self.sel.0, self.sel.1);
+        if self.wb.sheet(self.sheet_idx).hidden_rows.contains(&r) {
+            self.status = "当前单元格位于筛选隐藏行，无法编辑（筛选隐藏行已保留）".into();
+            return;
+        }
+        self.begin_nav_rect();
         if (r, c) != self.sel {
             self.sel = (r, c);
             if self.interaction.nav_rect.is_none() {

@@ -180,6 +180,8 @@ mod xls_perf_ux_tests;
 #[cfg(test)]
 mod edit_regression_tests;
 #[cfg(test)]
+mod edit_filter_regression_tests;
+#[cfg(test)]
 mod wps_regression_tests;
 #[cfg(test)]
 mod flash_result_tests;
@@ -10001,6 +10003,69 @@ impl SheetApp {
         self.after_clear_wrap_shrink(before_id);
     }
 
+    /// 填充柄向内拖回清除尾部矩形：走统一 `visible_rects_for_filter` + `AccessRequirements` +
+    /// `execute_cell_batch_values_edit`（自动尊重筛选隐藏行、透视表/CSE 数组、保护/锁与富文本清理）。
+    pub(crate) fn clear_fill_drag_tail_rect(&mut self, rect: (u32, u32, u32, u32)) -> bool {
+        let si = self.sheet_idx;
+        let vis_rects = self.visible_rects_for_filter(&[rect]);
+        if vis_rects.is_empty() {
+            self.status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
+            return false;
+        }
+        if vis_rects
+            .iter()
+            .any(|&vr| self.rect_overlaps_any_pivot(si, vr))
+        {
+            self.status =
+                "不能直接清除数据透视表的局部内容（请全选透视表按 Delete 或右键「删除透视表」）"
+                    .into();
+            return false;
+        }
+        let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
+        req.content_rects = vis_rects.clone();
+        if !self.preflight_access(&req, "填充柄清除").is_ok() {
+            return false;
+        }
+        let writes: Vec<sheetcore::tx::CellWrite> = {
+            let sh = self.wb.sheet(si);
+            let mut out = Vec::new();
+            for &vr in &vis_rects {
+                for (pos, _) in sh.iter_rect(vr) {
+                    if sh.authored_input(pos.row, pos.col).is_some()
+                        || sh.rich.contains_key(&(pos.row, pos.col))
+                    {
+                        out.push(sheetcore::tx::CellWrite::cell(
+                            pos.row,
+                            pos.col,
+                            sheetcore::Cell::default(),
+                        ));
+                    }
+                }
+            }
+            out
+        };
+        if writes.is_empty() {
+            return false;
+        }
+        let focus = (si, writes[0].row, writes[0].col);
+        match self.execute_cell_batch_values_edit(
+            sheetcore::tx::CellBatchIntent::new(si, writes),
+            "填充柄清除",
+            focus,
+        ) {
+            Ok(crate::tx_exec::ValuesBatchOutcome::Committed(_))
+            | Ok(crate::tx_exec::ValuesBatchOutcome::QueuedInRoom) => true,
+            Ok(crate::tx_exec::ValuesBatchOutcome::NoOp) => false,
+            Err(sheetcore::tx::TxError::WriteBlocked | sheetcore::tx::TxError::CollabRejected) => {
+                false
+            }
+            Err(err) => {
+                self.status = err.message().into();
+                false
+            }
+        }
+    }
+
     /// 单元格样式库的 5 个预设（真写入 CellStyle）
     fn apply_style_preset(&mut self, kind: &str) {
         fill_ops::apply_style_preset(self, kind);
@@ -10022,22 +10087,39 @@ impl SheetApp {
 
     /// 拖动选区移动（dr/dc 可正可负）：值、样式、批注、富文本、超链接一起搬
     fn move_selection_by(&mut self, dr: i64, dc: i64) {
+        let before = (self.sel, self.sel_end);
         fill_ops::move_selection_by(self, dr, dc);
+        if (self.sel, self.sel_end) != before {
+            self.interaction.nav_rect = None;
+        }
     }
 
     // An insert-and-move records its own combined structural history after this step.
     fn move_selection_with_history(&mut self, dr: i64, dc: i64, record_history: bool) -> bool {
-        fill_ops::move_selection_with_history(self, dr, dc, record_history)
+        let before = (self.sel, self.sel_end);
+        let ok = fill_ops::move_selection_with_history(self, dr, dc, record_history);
+        if ok && (self.sel, self.sel_end) != before {
+            self.interaction.nav_rect = None;
+        }
+        ok
     }
 
     /// Shift+拖动：把选区「插」到目标位置（整行下移 / 整列右移），Excel 的 shift 拖放
     fn shift_insert_by(&mut self, dr: i64, dc: i64) {
+        let before = (self.sel, self.sel_end);
         fill_ops::shift_insert_by(self, dr, dc);
+        if (self.sel, self.sel_end) != before {
+            self.interaction.nav_rect = None;
+        }
     }
 
     /// Ctrl+拖动选区边框：复制到新位置（源保留）
     fn copy_selection_by(&mut self, dr: i64, dc: i64) {
+        let before = (self.sel, self.sel_end);
         fill_ops::copy_selection_by(self, dr, dc);
+        if (self.sel, self.sel_end) != before {
+            self.interaction.nav_rect = None;
+        }
     }
     /// 算一遍简转繁的差异（不动数据），供预览对话框显示
     fn zh_preview_scan(&mut self) {
@@ -10414,6 +10496,40 @@ impl cell_edit_ops::CellStyleHost for SheetApp {
             recalc,
             invalidate_render_caches,
         )
+    }
+
+    fn commit_cell_action_with_refs_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        refs: sheetcore::undo::MoveReferences,
+        record_revision: bool,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+    ) -> Option<u64> {
+        SheetApp::commit_fill_move_references_tx(
+            self,
+            action,
+            None,
+            refs,
+            record_revision,
+            recalc,
+            invalidate_render_caches,
+            &[],
+            false,
+        )
+    }
+
+    fn room_paste_original(&self, carry: bool) -> Option<sheetcore::Workbook> {
+        SheetApp::room_paste_original(self, carry)
+    }
+
+    fn submit_room_paste(
+        &mut self,
+        original: sheetcore::Workbook,
+        cut: bool,
+        rich_edit: bool,
+    ) -> bool {
+        SheetApp::submit_room_paste(self, original, cut, rich_edit)
     }
 
     fn commit_meta_tx(

@@ -736,6 +736,7 @@ impl SheetApp {
         let (base_cols, base_rows) = axes;
         let ctrl_held_now = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
         let editing_formula = self.can_mouse_pick_formula_ref(ctrl_held_now);
+        let mut header_painter_applied = false;
         // 表头边界拖拽：列宽 / 行高（含隐藏双线展开与拉到最小隐藏）；表头本体：点选 / Shift+点连续多选 / Ctrl+点追加 / 拖选 / Shift+拖已选整行整列移动
         if grid_input_enabled {
             let edge_zone = 4.5;
@@ -1135,6 +1136,16 @@ impl SheetApp {
                     }
                 } else {
                     self.interaction.header_sel_drag = None;
+                    header_painter_applied = true;
+                    if self.clipboard.format_painter.is_some()
+                        && !editing_formula
+                        && self.editing.is_none()
+                        && self.editor.wiz_pick.is_none()
+                        && drag.deselect.is_none()
+                    {
+                        self.apply_format_painter();
+                        ctx.request_repaint();
+                    }
                 }
             }
             if self.interaction.col_drag.is_some() || self.interaction.row_drag.is_some() {
@@ -1184,6 +1195,12 @@ impl SheetApp {
                         self.sel = (0, 0);
                         self.sel_end = (1_048_575, 16_383);
                         self.status = "已选中全表".into();
+                        if self.clipboard.format_painter.is_some()
+                            && self.editing.is_none()
+                            && self.editor.wiz_pick.is_none()
+                        {
+                            self.apply_format_painter();
+                        }
                         ctx.request_repaint();
                     }
                 } else if view.in_col_header(pos) {
@@ -1215,9 +1232,22 @@ impl SheetApp {
                         }
                         None => {
                             let c = view.x.index_at((pos.x - 1.0).max(origin.x + head_w));
+                            let target = (0, c, sheetcore::sync::MAX_ROWS - 1, c);
+                            let was_deselect = ctrl
+                                && !shift
+                                && self.editor.wiz_pick.is_none()
+                                && rect_fully_covered_by(target, &self.expanded_sel_rects());
                             if self.select_axis_header(c, true, ctrl, shift) {
                                 if self.editing.is_none() && self.editor.wiz_pick.is_none() {
                                     self.release_grid_widget_focus(ctx);
+                                }
+                                if !header_painter_applied
+                                    && !was_deselect
+                                    && self.clipboard.format_painter.is_some()
+                                    && self.editing.is_none()
+                                    && self.editor.wiz_pick.is_none()
+                                {
+                                    self.apply_format_painter();
                                 }
                                 ctx.request_repaint();
                             }
@@ -1252,9 +1282,22 @@ impl SheetApp {
                         }
                         None => {
                             let r = view.y.index_at((pos.y - 1.0).max(origin.y + hh));
+                            let target = (r, 0, r, sheetcore::sync::MAX_COLS - 1);
+                            let was_deselect = ctrl
+                                && !shift
+                                && self.editor.wiz_pick.is_none()
+                                && rect_fully_covered_by(target, &self.expanded_sel_rects());
                             if self.select_axis_header(r, false, ctrl, shift) {
                                 if self.editing.is_none() && self.editor.wiz_pick.is_none() {
                                     self.release_grid_widget_focus(ctx);
+                                }
+                                if !header_painter_applied
+                                    && !was_deselect
+                                    && self.clipboard.format_painter.is_some()
+                                    && self.editing.is_none()
+                                    && self.editor.wiz_pick.is_none()
+                                {
+                                    self.apply_format_painter();
                                 }
                                 ctx.request_repaint();
                             }
@@ -1897,11 +1940,21 @@ impl SheetApp {
             }
             }
         }
-        // 拖选目标区域后松手再套格式（按下时选区还没长完）
+        // 拖选目标区域后松手再套格式（按下时选区还没长完；边缘自动滚动松手时裁剪到视口内）
         if grid_input_enabled && self.clipboard.format_painter.is_some() && resp.drag_stopped()
             && let Some(anchor) = painter_anchor
-            && let Some(pos) = resp.interact_pointer_pos().filter(|p| grid_clip.contains(*p))
+            && let Some(raw_pos) = resp
+                .interact_pointer_pos()
+                .or_else(|| ui.ctx().pointer_interact_pos())
         {
+            let pos = egui::pos2(
+                raw_pos
+                    .x
+                    .clamp(grid_clip.left() + 1.0, (grid_clip.right() - 1.0).max(grid_clip.left() + 1.0)),
+                raw_pos
+                    .y
+                    .clamp(grid_clip.top() + 1.0, (grid_clip.bottom() - 1.0).max(grid_clip.top() + 1.0)),
+            );
             self.finish_painter_gesture(anchor, (view.y.index_at(pos.y), view.x.index_at(pos.x)), was_press_modifier);
         }
 

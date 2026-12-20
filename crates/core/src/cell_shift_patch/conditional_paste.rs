@@ -502,6 +502,37 @@ impl PasteSheet {
         !self.rich.is_empty()
     }
 
+    pub fn rich_positions(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.rich.iter().map(|p| (p.row, p.col))
+    }
+
+    /// Returns `true` when any rich-text edit introduces new character formatting runs
+    /// that were not already present in that cell's prior rich runs (distinguishing
+    /// character-formatting edits from pure content edits inside an existing rich cell).
+    pub fn rich_changes_formatting(&self) -> bool {
+        fn run_style_key(
+            r: &RichRun,
+        ) -> (bool, bool, bool, bool, u8, Option<[u8; 3]>, Option<u32>, Option<&str>) {
+            (
+                r.bold,
+                r.italic,
+                r.underline,
+                r.strikethrough,
+                r.vert_align,
+                r.color,
+                r.size.map(f32::to_bits),
+                r.font.as_deref().filter(|f| !f.is_empty()),
+            )
+        }
+        self.rich.iter().any(|p| match (&p.before, &p.after) {
+            (None, Some(_)) => true,
+            (Some(prev), Some(next)) => next
+                .iter()
+                .any(|nr| !prev.iter().any(|pr| run_style_key(pr) == run_style_key(nr))),
+            (_, None) => false,
+        })
+    }
+
     pub(crate) fn estimated_bytes(&self) -> usize {
         use std::mem::size_of;
         size_of::<Self>()

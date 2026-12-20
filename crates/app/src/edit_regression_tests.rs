@@ -19499,8 +19499,10 @@ fn format_painter_click_copies_source_rectangle_and_drag_respects_smaller_target
     assert_eq!(app.undo.depth(), (2, 0));
     let outside = egui::pos2(840., start.y);
     drag_grid(&mut app, &ctx, start, outside);
-    assert_eq!(app.undo.depth(), (2, 0), "拖出网格后松开应放弃本次刷格式");
+    assert_eq!(app.undo.depth(), (3, 0), "边缘拖出网格松开时应裁剪到视口边缘并完成刷格式");
+    assert_eq!(app.wb.sheet(0).style_of(7, 5), app.wb.sheet(0).style_of(0, 0));
     assert!(app.clipboard.format_painter.is_some());
+    app.do_undo(false);
     app.do_undo(false);
     app.do_undo(false);
     for r in 3..=4 {
@@ -19508,6 +19510,7 @@ fn format_painter_click_copies_source_rectangle_and_drag_respects_smaller_target
             assert_eq!(app.wb.sheet(0).style_of(r, c), 0);
         }
     }
+    assert_eq!(app.wb.sheet(0).style_of(7, 5), 0);
 }
 
 

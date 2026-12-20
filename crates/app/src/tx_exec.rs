@@ -2689,11 +2689,14 @@ impl SheetApp {
         if existing_sheet {
             let mut req = AccessRequirements::from_cell_batch(&intent);
             if strip_rich
-                && !self.wb.sheet(sheet).rich.is_empty()
-                && intent
-                    .writes
-                    .iter()
-                    .any(|w| w.cell.is_some() && self.wb.sheet(sheet).rich.contains_key(&(w.row, w.col)))
+                && {
+                    let sh = self.wb.sheet(sheet);
+                    intent.writes.iter().any(|w| {
+                        w.cell.is_some()
+                            && (sh.rich.contains_key(&(w.row, w.col))
+                                || sh.has_source_character_data(w.row, w.col))
+                    })
+                }
                 && self.needs_format_cells_permission(sheet, |_, _| true)
             {
                 req = req.with_format_cells();
@@ -2892,11 +2895,14 @@ impl SheetApp {
     ) -> Result<ValuesBatchOutcome, TxError> {
         let sheet = intent.sheet;
         let clears_target_rich = sheet < self.wb.sheets.len()
-            && !self.wb.sheet(sheet).rich.is_empty()
-            && intent
-                .writes
-                .iter()
-                .any(|w| w.cell.is_some() && self.wb.sheet(sheet).rich.contains_key(&(w.row, w.col)));
+            && {
+                let sh = self.wb.sheet(sheet);
+                intent.writes.iter().any(|w| {
+                    w.cell.is_some()
+                        && (sh.rich.contains_key(&(w.row, w.col))
+                            || sh.has_source_character_data(w.row, w.col))
+                })
+            };
         let prepared = self.prepare_cell_batch_tx_with_options(intent, label, None, true)?;
         if clears_target_rich && (self.net.is_some() || self.doc.collab.room_lost) {
             prepared.guard.verify(self)?;
@@ -3085,12 +3091,85 @@ impl SheetApp {
     /// safety, strict no-op, undo/redo, dirty/doc_gen, recalculation, and commit-ordered
     /// `CollabOutbox` broadcast entirely to `execute_text_transform_in_rect(s)`.
     pub(crate) fn trim_selected_cells(&mut self) {
-        let rects = self.sel_rects();
-        let res = self.execute_text_transform_in_rects(self.sheet_idx, &rects, "去除首尾空格", |s| {
-            let trimmed = s.trim();
-            (trimmed.len() != s.len()).then(|| trimmed.to_owned())
-        });
-        match res {
+        let label = "去除首尾空格";
+        let mut rich_updates: Vec<(u32, u32, Option<Vec<sheetcore::richtext::RichRun>>)> = Vec::new();
+        let writes = match self.selection_writes(|sh, r, c, _| {
+            let style = self.wb.styles.get(sh.style_of(r, c));
+            let Some((next_cell, next_rich)) = sh.plan_trim_whitespace_cell(r, c, style) else {
+                return Ok(None);
+            };
+            if next_rich.is_some() || sh.rich.contains_key(&(r, c)) {
+                rich_updates.push((r, c, next_rich));
+            }
+            Ok(Some(CellWrite::cell(r, c, next_cell)))
+        }) {
+            Ok(writes) => writes,
+            Err(err) => {
+                match err {
+                    EditError::Invalid(msg) => self.status = msg.into(),
+                    EditError::Transaction(TxError::WriteBlocked | TxError::CollabRejected) => {}
+                    EditError::Transaction(error) => self.status = error.message().into(),
+                }
+                return;
+            }
+        };
+        let Some(first) = writes.first() else {
+            self.status = "所选区域没有需要去除首尾空格的文本单元格".into();
+            return;
+        };
+        let focus = (self.sheet_idx, first.row, first.col);
+        let count = writes.len();
+        let intent = CellBatchIntent::new(self.sheet_idx, writes);
+        if rich_updates.is_empty() {
+            match self.execute_cell_batch_edit(intent, label, focus) {
+                Ok(outcome) if outcome.entry_id > 0 => {
+                    let n = outcome.effects.revision_deltas.len();
+                    self.status = format!("已去除 {n} 个单元格的首尾空格");
+                }
+                Ok(_) => self.status = "所选区域没有需要去除首尾空格的文本单元格".into(),
+                Err(TxError::WriteBlocked | TxError::CollabRejected) => {}
+                Err(err) => self.status = err.message().into(),
+            }
+            return;
+        }
+        let mut prepared = match self.prepare_cell_batch_edit(intent, label) {
+            Ok(prepared) => prepared,
+            Err(TxError::WriteBlocked | TxError::CollabRejected) => return,
+            Err(err) => {
+                self.status = err.message().into();
+                return;
+            }
+        };
+        if self.net.is_some() || self.doc.collab.room_lost {
+            if let Err(err) = prepared.guard.verify(self) {
+                self.status = err.message().into();
+                return;
+            }
+            let mut draft = self.wb.clone();
+            let commit = match WorkbookTx::execute_cell_batch_with_rich(
+                &mut draft,
+                prepared.intent,
+                &rich_updates,
+                label,
+                focus,
+            ) {
+                Ok(commit) => commit,
+                Err(err) => {
+                    self.status = err.message().into();
+                    return;
+                }
+            };
+            if commit.is_noop() {
+                self.status = "所选区域没有需要去除首尾空格的文本单元格".into();
+                return;
+            }
+            if self.submit_room_paste_draft(draft, false, true) {
+                self.status = format!("已去除 {count} 个单元格的首尾空格");
+            }
+            return;
+        }
+        prepared.rich_updates = rich_updates;
+        match self.commit_prepared_edit(prepared, Some(label.into()), focus, false, false) {
             Ok(outcome) if outcome.entry_id > 0 => {
                 let n = outcome.effects.revision_deltas.len();
                 self.status = format!("已去除 {n} 个单元格的首尾空格");

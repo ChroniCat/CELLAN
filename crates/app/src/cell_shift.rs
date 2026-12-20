@@ -3008,9 +3008,11 @@ impl SheetApp {
                             && !protection.can(sheetcore::protection::ProtOp::EditObjects) {
                             return Err("工作表受保护，不能插入单元格图片".into());
                         }
+                        let rich_requires_format_perm = s.changes_rich_text()
+                            && (!p.rich_edit || s.rich_changes_formatting());
                         if (s.rules.is_some()
                             || s.merges.is_some()
-                            || s.changes_rich_text()
+                            || rich_requires_format_perm
                             || p.cells
                                 .iter()
                                 .any(|c| c.sheet == s.sheet && c.changes_style()))
@@ -3039,8 +3041,17 @@ impl SheetApp {
                         }
                         if p.cells
                             .iter()
-                            .filter(|c| c.sheet == s.sheet)
-                            .any(|c| self.cell_locked_on(c.sheet, c.row, c.col))
+                            .enumerate()
+                            .filter(|(_, c)| c.sheet == s.sheet)
+                            .any(|(idx, c)| {
+                                (c.before != c.after
+                                    || p.declaration_at(idx, false)
+                                        != p.declaration_at(idx, true))
+                                    && self.cell_locked_on(c.sheet, c.row, c.col)
+                            })
+                            || (p.rich_edit
+                                && s.rich_positions()
+                                    .any(|(r, c)| self.cell_locked_on(s.sheet, r, c)))
                             || s.notes
                                 .iter()
                                 .any(|p| self.cell_locked_on(s.sheet, p.row, p.col))
