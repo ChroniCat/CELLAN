@@ -248,6 +248,12 @@ pub enum TxIntent {
     /// Single-sheet value batch that explicitly strips target character-level rich text runs
     /// (`Sheet::rich`) even when plain text is unchanged (e.g. Paste Values to Visible Cells).
     CellBatchStripRich(CellBatchIntent),
+    /// Single-sheet cell batch paired with explicit per-cell character-level rich text run
+    /// updates (`Sheet::rich`) in one atomic transaction / undo step.
+    CellBatchRich {
+        batch: CellBatchIntent,
+        rich: Vec<(u32, u32, Option<Vec<crate::richtext::RichRun>>)>,
+    },
     /// Atomic offline structural insert paired with styled cell writes in a single
     /// `StructureHistory` step (e.g. WPS header right-click "Insert Summary Row/Col").
     StructuralWithCells {
@@ -544,7 +550,9 @@ impl TxIntent {
                 DefinedNameIntent::Remove { .. } => "删除名称".into(),
                 DefinedNameIntent::ReplaceAll { .. } => "更新名称".into(),
             },
-            Self::CellBatch(_) | Self::CellBatchStripRich(_) => "批量写入".into(),
+            Self::CellBatch(_) | Self::CellBatchStripRich(_) | Self::CellBatchRich { .. } => {
+                "批量写入".into()
+            }
             Self::StructuralWithCells { op, .. } => op.label().into(),
             Self::InsertCopiedAxis(intent) => {
                 if intent.is_col {
@@ -1118,6 +1126,7 @@ impl TxPatch {
             TxIntent::SheetTabPatchLocal(patch) => Some(Self::SheetTab((**patch).clone())),
             TxIntent::CellBatch(_)
             | TxIntent::CellBatchStripRich(_)
+            | TxIntent::CellBatchRich { .. }
             | TxIntent::StructuralWithCells { .. }
             | TxIntent::InsertCopiedAxis(_)
             | TxIntent::DataTable { .. }
@@ -3127,6 +3136,22 @@ impl WorkbookTx {
                 }
                 Ok(())
             }
+            TxIntent::CellBatchRich { batch, rich } => {
+                if wb.sheets.get(batch.sheet).is_none() {
+                    return Err(TxError::InvalidSheet);
+                }
+                if batch
+                    .writes
+                    .iter()
+                    .any(|w| w.row >= crate::sync::MAX_ROWS || w.col >= crate::sync::MAX_COLS)
+                    || rich
+                        .iter()
+                        .any(|&(r, c, _)| r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS)
+                {
+                    return Err(TxError::InvalidCellCoord);
+                }
+                Ok(())
+            }
             TxIntent::DataTable {
                 sheet,
                 out_rect: (r1, c1, r2, c2),
@@ -3489,7 +3514,10 @@ impl WorkbookTx {
             TxIntent::DefinedNames(names) => Self::execute_defined_names(wb, names, label, focus),
             TxIntent::CellBatch(batch) => Self::execute_cell_batch(wb, batch, label, focus),
             TxIntent::CellBatchStripRich(batch) => {
-                Self::execute_cell_batch_impl(wb, batch, label, focus, true)
+                Self::execute_cell_batch_impl(wb, batch, label, focus, true, &[])
+            }
+            TxIntent::CellBatchRich { batch, rich } => {
+                Self::execute_cell_batch_impl(wb, batch, label, focus, false, &rich)
             }
             TxIntent::DataTable {
                 sheet,
@@ -5416,7 +5444,28 @@ impl WorkbookTx {
         let tx = TxIntent::CellBatch(batch);
         Self::preflight(wb, &tx)?;
         let TxIntent::CellBatch(batch) = tx else { unreachable!() };
-        Self::execute_cell_batch_impl(wb, batch, label.into(), focus, true)
+        Self::execute_cell_batch_impl(wb, batch, label.into(), focus, true, &[])
+    }
+
+    /// Execute a single-sheet cell batch while atomically updating or clearing per-cell
+    /// character-level rich text runs (`Sheet::rich`) in the same `TxCommit` / undo step.
+    pub fn execute_cell_batch_with_rich(
+        wb: &mut Workbook,
+        batch: CellBatchIntent,
+        rich_updates: &[(u32, u32, Option<Vec<crate::richtext::RichRun>>)],
+        label: impl Into<String>,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        if rich_updates
+            .iter()
+            .any(|&(r, c, _)| r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS)
+        {
+            return Err(TxError::InvalidCellCoord);
+        }
+        let tx = TxIntent::CellBatch(batch);
+        Self::preflight(wb, &tx)?;
+        let TxIntent::CellBatch(batch) = tx else { unreachable!() };
+        Self::execute_cell_batch_impl(wb, batch, label.into(), focus, false, rich_updates)
     }
 
     fn execute_cell_batch(
@@ -5425,7 +5474,7 @@ impl WorkbookTx {
         label: String,
         focus: (usize, u32, u32),
     ) -> Result<TxCommit, TxError> {
-        Self::execute_cell_batch_impl(wb, batch, label, focus, false)
+        Self::execute_cell_batch_impl(wb, batch, label, focus, false, &[])
     }
 
     fn execute_cell_batch_impl(
@@ -5434,6 +5483,7 @@ impl WorkbookTx {
         label: String,
         focus: (usize, u32, u32),
         strip_rich: bool,
+        rich_updates: &[(u32, u32, Option<Vec<crate::richtext::RichRun>>)],
     ) -> Result<TxCommit, TxError> {
         let sheet_idx = batch.sheet;
         // Flash fill produces one strictly increasing run per column. A
@@ -5447,6 +5497,7 @@ impl WorkbookTx {
         // coordinates, metadata and style edits keep the general capture path.
         let sh = &wb.sheets[sheet_idx];
         if ordered && batch.writes.len() >= 256
+            && rich_updates.is_empty()
             && sh.spilled.is_empty() && sh.rich.is_empty()
             && sh.dynamic_formula_declarations().is_empty()
             && batch.writes.iter().all(|w| {
@@ -5508,15 +5559,44 @@ impl WorkbookTx {
         });
         let mut before_rich: Vec<((u32, u32), Cell, Option<Vec<crate::richtext::RichRun>>)> =
             Vec::new();
-        if !wb.sheets[sheet_idx].rich.is_empty() {
+        if !wb.sheets[sheet_idx].rich.is_empty() || !rich_updates.is_empty() {
             let sh = &wb.sheets[sheet_idx];
-            for &pos in &keys {
-                if let Some(runs) = sh.rich.get(&pos) {
-                    let before_cell = sh
-                        .get(pos.0, pos.1)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_default();
-                    before_rich.push((pos, before_cell, Some(runs.clone())));
+            if rich_updates.is_empty() {
+                for &pos in &keys {
+                    if let Some(runs) = sh.rich.get(&pos) {
+                        let before_cell = sh
+                            .get(pos.0, pos.1)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_default();
+                        before_rich.push((pos, before_cell, Some(runs.clone())));
+                    }
+                }
+            } else {
+                let mut captured = std::collections::HashSet::with_capacity(
+                    keys.len().min(sh.rich.len()) + rich_updates.len(),
+                );
+                if !sh.rich.is_empty() {
+                    for &pos in &keys {
+                        if let Some(runs) = sh.rich.get(&pos)
+                            && captured.insert(pos)
+                        {
+                            let before_cell = sh
+                                .get(pos.0, pos.1)
+                                .map(|c| c.into_owned())
+                                .unwrap_or_default();
+                            before_rich.push((pos, before_cell, Some(runs.clone())));
+                        }
+                    }
+                }
+                for &(r, c, _) in rich_updates {
+                    let pos = (r, c);
+                    if captured.insert(pos) {
+                        let before_cell = sh
+                            .get(r, c)
+                            .map(|v| v.into_owned())
+                            .unwrap_or_default();
+                        before_rich.push((pos, before_cell, sh.rich.get(&pos).cloned()));
+                    }
                 }
             }
         }
@@ -5560,6 +5640,24 @@ impl WorkbookTx {
                             .insert(CellRef::new(w.row, w.col));
                     }
                     sh.set_style(w.row, w.col, style);
+                }
+            }
+            for (r, c, runs_opt) in rich_updates {
+                let pos = (*r, *c);
+                match runs_opt {
+                    Some(runs) if !runs.is_empty() => {
+                        if sh.rich.get(&pos) != Some(runs) {
+                            sh.rich.insert(pos, runs.clone());
+                            sh.rich_dirty = true;
+                            sh.bump_display_style_revision();
+                        }
+                    }
+                    _ => {
+                        if !sh.rich.is_empty() && sh.rich.remove(&pos).is_some() {
+                            sh.rich_dirty = true;
+                            sh.bump_display_style_revision();
+                        }
+                    }
                 }
             }
         }

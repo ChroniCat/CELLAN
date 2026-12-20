@@ -38,6 +38,72 @@ impl BiffText {
         self.runs.iter().any(|(_, font)| font.has_unmodeled())
     }
 
+    /// Slice source character runs, phonetic guides, and projection runs to the UTF-8 byte
+    /// range `[start_byte, end_byte)` of `text`. Returns `None` when no source character
+    /// resources survive on the sliced range (e.g. a blank Excel phonetic header or runs
+    /// that only covered trimmed whitespace).
+    pub(crate) fn trim_slice(
+        &self,
+        text: &str,
+        start_byte: usize,
+        end_byte: usize,
+        keep_plain_projection: bool,
+    ) -> Option<Arc<Self>> {
+        if start_byte >= end_byte
+            || end_byte > text.len()
+            || !text.is_char_boundary(start_byte)
+            || !text.is_char_boundary(end_byte)
+        {
+            return None;
+        }
+        let lead_u16 = u16::try_from(text[..start_byte].encode_utf16().count()).ok()?;
+        let trim_u16 = u16::try_from(text[start_byte..end_byte].encode_utf16().count()).ok()?;
+        let end_u16 = lead_u16.checked_add(trim_u16)?;
+
+        let mut runs = Vec::with_capacity(self.runs.len());
+        let mut active_before: Option<&Arc<BiffFont>> = None;
+        for (offset, font) in &self.runs {
+            if *offset <= lead_u16 {
+                active_before = Some(font);
+            } else if *offset < end_u16 {
+                if let Some(prev) = active_before.take() {
+                    runs.push((0, Arc::clone(prev)));
+                }
+                runs.push((*offset - lead_u16, Arc::clone(font)));
+            }
+        }
+        if let Some(prev) = active_before {
+            runs.push((0, Arc::clone(prev)));
+        }
+        let phonetics = self
+            .phonetics
+            .as_ref()
+            .and_then(|p| p.trim_slice(lead_u16, end_u16));
+        if runs.is_empty() && phonetics.is_none() {
+            return None;
+        }
+        let projection = if self.projection.is_empty() || runs.is_empty() {
+            Vec::new()
+        } else {
+            let sliced = crate::richtext::slice_runs_bytes(
+                &self.projection,
+                text,
+                start_byte,
+                end_byte,
+            )?;
+            if !keep_plain_projection && sliced.iter().all(RichRun::is_plain) {
+                Vec::new()
+            } else {
+                sliced
+            }
+        };
+        Some(Arc::new(Self {
+            runs,
+            phonetics,
+            projection,
+        }))
+    }
+
     /// Split an authored run only where the source FONT actually changes. The
     /// usual aligned case borrows the original slice. UTF-8 byte cuts are found
     /// in one forward pass and copying text is linear in the cell length.
@@ -435,6 +501,48 @@ impl BiffPhonetics {
             && self.bytes[8..] == other.bytes[8..]
     }
 
+    /// Shift explicit phonetic run offsets for the UTF-16 slice `[lead_u16, end_u16)`.
+    /// Blank 16-byte Excel placeholder headers and guides overlapping trimmed whitespace
+    /// return `None`.
+    pub(crate) fn trim_slice(&self, lead_u16: u16, end_u16: u16) -> Option<Self> {
+        let trim_u16 = end_u16.checked_sub(lead_u16)?;
+        if trim_u16 == 0 {
+            return None;
+        }
+        let runs = usize::from(word(&self.bytes, 8)?);
+        let chars = usize::from(word(&self.bytes, 10)?);
+        if runs == 0 && chars == 0 {
+            return None;
+        }
+        if runs == 0 {
+            return Some(self.clone());
+        }
+        let run_start = 14 + 2 * chars;
+        if self.bytes.len() != run_start + 6 * runs {
+            return None;
+        }
+        let mut bytes = self.bytes.clone();
+        let mut total = 0usize;
+        for at in (run_start..run_start + 6 * runs).step_by(6) {
+            let mom = word(&bytes, at + 2)?;
+            let len = word(&bytes, at + 4)?;
+            let mom_end = mom.checked_add(len)?;
+            if mom < lead_u16 || mom >= end_u16 || mom_end > end_u16 {
+                return None;
+            }
+            total = total.checked_add(usize::from(len))?;
+            if total > usize::from(trim_u16) {
+                return None;
+            }
+            let shifted = mom - lead_u16;
+            bytes[at + 2..at + 4].copy_from_slice(&shifted.to_le_bytes());
+        }
+        Some(Self {
+            bytes,
+            font: Arc::clone(&self.font),
+        })
+    }
+
     /// Validate the nested lengths, both UTF-16 texts and all run ranges before
     /// accepting a resource for export. Excel may pad an empty ExtRst by a word.
     pub(crate) fn read(
@@ -711,5 +819,90 @@ mod character_resource_tests {
         assert!(checked_runs(&nine, &[(10, 0)]).is_none());
         assert!(checked_runs(&nine, &[(0, 0), (10, 1), (10, 2)]).is_none());
         assert!(checked_runs(&surrogate, &[(0, 0), (2, 1), (2, 2)]).is_none());
+    }
+
+    #[test]
+    fn biff_text_trim_slice_shifts_runs_phonetics_and_drops_blank_header() {
+        let mut fonts = TextFonts::default();
+        let f_a = font(8);
+        let f_b = font(9);
+        fonts.observe(0x31, &f_a);
+        fonts.observe(0x31, &f_b);
+        let font_a = fonts.get(0).unwrap();
+        let font_b = fonts.get(1).unwrap();
+
+        // 1) Blank 16-byte Excel ExtRst placeholder header with no format runs collapses to None.
+        let blank_ext: Vec<u8> = [1u16, 12, 0, 0x37, 0, 0, 0, 0]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let base_ws: Vec<u16> = "  华东  ".encode_utf16().collect();
+        let blank_ph = BiffPhonetics::read(blank_ext, &base_ws, &mut fonts).unwrap();
+        let blank_src = BiffText {
+            runs: Vec::new(),
+            phonetics: Some(blank_ph),
+            projection: Vec::new(),
+        };
+        assert!(blank_src.trim_slice("  华东  ", 2, 8, false).is_none());
+
+        // 2) Explicit phonetic runs and BIFF format runs shift cleanly to the trimmed UTF-16 range.
+        let text = "  日本  ";
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut ext = Vec::new();
+        for w in [1u16, 28, 0, 0x37, 2, 3, 3] {
+            ext.extend(w.to_le_bytes());
+        }
+        // Readings: に (0), ほん (1..3); base offsets in "  日本  ": 日 at 2 (len 1), 本 at 3 (len 1).
+        for w in "にほん".encode_utf16().chain([0, 2, 1, 1, 3, 1]) {
+            ext.extend(w.to_le_bytes());
+        }
+        let ph = BiffPhonetics::read(ext, &units, &mut fonts).unwrap();
+        let src = BiffText {
+            runs: vec![(0, Arc::clone(&font_a)), (3, Arc::clone(&font_b))],
+            phonetics: Some(ph),
+            projection: vec![
+                RichRun { bold: true, ..RichRun::plain("  日") },
+                RichRun { underline: true, ..RichRun::plain("本  ") },
+            ],
+        };
+        let trimmed = src.trim_slice(text, 2, 8, false).unwrap();
+        assert_eq!(trimmed.runs.len(), 2);
+        assert_eq!(trimmed.runs[0].0, 0);
+        assert_eq!(trimmed.runs[0].1, font_a);
+        assert_eq!(trimmed.runs[1].0, 1);
+        assert_eq!(trimmed.runs[1].1, font_b);
+        assert_eq!(trimmed.projection.len(), 2);
+        assert_eq!(trimmed.projection[0].text, "日");
+        assert_eq!(trimmed.projection[1].text, "本");
+        let shifted_ph = trimmed.phonetics.as_ref().unwrap();
+        let trimmed_units: Vec<u16> = "日本".encode_utf16().collect();
+        let mut verify_bytes = shifted_ph.bytes.clone();
+        verify_bytes[4..6].copy_from_slice(&0u16.to_le_bytes());
+        let reparsed = BiffPhonetics::read(verify_bytes, &trimmed_units, &mut fonts).unwrap();
+        assert!(shifted_ph.same_content(&reparsed));
+        assert_eq!(word(&shifted_ph.bytes, 22), Some(0));
+        assert_eq!(word(&shifted_ph.bytes, 28), Some(1));
+
+        // 3) Phonetic guide overlapping trimmed leading whitespace is dropped cleanly.
+        let mut bad_ext = Vec::new();
+        for w in [1u16, 20, 0, 0x37, 1, 2, 2] {
+            bad_ext.extend(w.to_le_bytes());
+        }
+        for w in "にほ".encode_utf16().chain([0, 1, 2]) {
+            bad_ext.extend(w.to_le_bytes());
+        }
+        let overlap_ph = BiffPhonetics::read(bad_ext, &units, &mut fonts).unwrap();
+        assert!(overlap_ph.trim_slice(2, 4).is_none());
+
+        // 4) Format run solely on trimmed trailing spaces collapses to None.
+        let trailing_only = BiffText {
+            runs: vec![(2, Arc::clone(&font_b))],
+            phonetics: None,
+            projection: vec![
+                RichRun::plain("日本"),
+                RichRun { underline: true, ..RichRun::plain("  ") },
+            ],
+        };
+        assert!(trailing_only.trim_slice("日本  ", 0, 6, false).is_none());
     }
 }

@@ -2685,6 +2685,73 @@ impl Sheet {
             .is_some()
     }
 
+    /// Plan a leading/trailing whitespace trim for an authored literal text cell at `(row, col)`,
+    /// preserving character-level `RichRun`s and BIFF8 source character resources (`BiffText`) on
+    /// the remaining characters.
+    ///
+    /// Returns `None` if `(row, col)` is not an authored text literal with leading or trailing
+    /// whitespace. Otherwise returns `Some((next_cell, next_rich))`.
+    pub fn plan_trim_whitespace_cell(
+        &self,
+        row: u32,
+        col: u32,
+        cell_style: &crate::style::CellStyle,
+    ) -> Option<(Cell, Option<Vec<crate::richtext::RichRun>>)> {
+        let input = self.authored_input(row, col)?;
+        if input.formula.is_some() {
+            return None;
+        }
+        let Value::Text(cell_text) = &input.value else {
+            return None;
+        };
+        let raw = cell_text.as_ref();
+        let trimmed = raw.trim();
+        if trimmed.len() == raw.len() {
+            return None;
+        }
+        if trimmed.is_empty() {
+            return Some((Cell::default(), None));
+        }
+        let start_byte = raw.len() - raw.trim_start().len();
+        let end_byte = raw.trim_end().len();
+        let old_rich = self.rich.get(&(row, col));
+        if let Some(source) = cell_text.biff_text() {
+            let user_edited_rich = old_rich.is_some()
+                && old_rich.map(Vec::as_slice).unwrap_or_default() != source.projection.as_slice();
+            if let Some(next_biff) = source.trim_slice(raw, start_byte, end_byte, user_edited_rich) {
+                let next_rich = if !user_edited_rich {
+                    (!next_biff.projection.is_empty()).then(|| next_biff.projection.clone())
+                } else {
+                    old_rich
+                        .and_then(|cur| crate::richtext::slice_runs_bytes(cur, raw, start_byte, end_byte))
+                        .and_then(|sliced| {
+                            if !next_biff.projection.is_empty() {
+                                Some(sliced)
+                            } else if sliced.is_empty()
+                                || sliced.iter().all(crate::richtext::RichRun::is_plain)
+                                || crate::richtext::runs_match_cell_style(&sliced, cell_style)
+                            {
+                                None
+                            } else {
+                                Some(sliced)
+                            }
+                        })
+                };
+                let value = Value::Text(CellText::with_biff_text(trimmed.into(), next_biff));
+                return Some((Cell { value, formula: None }, next_rich));
+            }
+        }
+        let next_rich = old_rich
+            .and_then(|runs| crate::richtext::trim_runs_whitespace(runs, raw, cell_style));
+        Some((
+            Cell {
+                value: Value::text(trimmed),
+                formula: None,
+            },
+            next_rich,
+        ))
+    }
+
     fn set_biff_projection(&mut self, pos: (u32, u32), runs: Vec<crate::richtext::RichRun>) {
         if runs.is_empty() {
             self.rich_dirty |= self.rich.remove(&pos).is_some();
