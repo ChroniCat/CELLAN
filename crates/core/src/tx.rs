@@ -6619,8 +6619,34 @@ impl WorkbookTx {
                 SheetMetaKind::RowHeights(updates) => {
                     let sh = &mut wb.sheets[*si];
                     for &(r, h) in updates {
-                        if (sh.rows.size(r) - h).abs() > 0.01 {
+                        let height_diff = (sh.rows.size(r) - h).abs() > 0.01;
+                        if height_diff {
                             sh.rows.set(r, h);
+                        }
+                        let auto_diff = sh.auto_row_heights.remove(&r);
+                        if height_diff || auto_diff {
+                            sh.layout_dirty = true;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        sh.bump_display_style_revision();
+                    }
+                }
+                SheetMetaKind::RowHeightsAuto(updates) => {
+                    let sh = &mut wb.sheets[*si];
+                    for &(r, h, is_auto) in updates {
+                        let height_diff = (sh.rows.size(r) - h).abs() > 0.01;
+                        if height_diff {
+                            sh.rows.set(r, h);
+                        }
+                        let target_auto = is_auto && sh.rows.custom_size_at(r).is_some();
+                        let auto_diff = if target_auto {
+                            sh.auto_row_heights.insert(r)
+                        } else {
+                            sh.auto_row_heights.remove(&r)
+                        };
+                        if height_diff || auto_diff {
                             sh.layout_dirty = true;
                             changed = true;
                         }

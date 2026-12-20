@@ -4360,6 +4360,13 @@ impl ExternalRefChange {
             transform,
         })
     }
+
+    pub fn from_conditional_paste_patch(
+        patch: &crate::cell_shift_patch::ConditionalPastePatch,
+        forward: bool,
+    ) -> Option<Self> {
+        patch.external_ref_change(forward)
+    }
 }
 
 /// 单个受影响工作表的外部引用传播可逆快照（采用 Store CoW 共享与版本 CAS 保护）。
@@ -4387,11 +4394,17 @@ pub struct ExternalRefRollback {
     pub link_sheets: Vec<(usize, Vec<String>, Vec<String>)>,
 }
 
-/// `Workbook::apply_external_ref_changes` 的返回结果。
+/// `Workbook::apply_external_ref_changes` 与 `replay_external_ref_rollback_detailed` 的返回结果。
 #[derive(Debug, Default)]
 pub struct ExternalRefApplyResult {
     pub changed: bool,
     pub changed_cells: Vec<(usize, u32, u32)>,
+    pub changed_cf_sheets: Vec<usize>,
+    pub changed_cf_ranges: Vec<(usize, (u32, u32, u32, u32))>,
+    pub changed_dv_sheets: Vec<usize>,
+    pub changed_table_sheets: Vec<usize>,
+    pub names_changed: bool,
+    pub links_changed: bool,
     pub rollback: Option<ExternalRefRollback>,
 }
 
@@ -4801,12 +4814,19 @@ impl Workbook {
                     }
                 }
                 for blk in &mut sh.cf.blocks {
+                    let mut blk_changed = false;
                     for rule in &mut blk.rules {
                         if rule.kind.rewrite_formulas(|f| {
                             rewrite_formula_for_external_change(f, change, &ext)
                         }) {
+                            blk_changed = true;
                             sh.cf_dirty = true;
                             sheet_cf_changed[si] = true;
+                        }
+                    }
+                    if blk_changed {
+                        for &rect in &blk.ranges {
+                            res.changed_cf_ranges.push((si, rect));
                         }
                     }
                 }
@@ -4855,12 +4875,27 @@ impl Workbook {
                 sh.edited = true;
                 any_sheet_changed = true;
             }
-            if sheet_cf_changed[si] || sheet_dv_changed[si] || sheet_calc_cols_changed[si] {
+            if sheet_cf_changed[si] {
+                res.changed_cf_sheets.push(si);
+                any_sheet_changed = true;
+            }
+            if sheet_dv_changed[si] {
+                res.changed_dv_sheets.push(si);
+                any_sheet_changed = true;
+            }
+            if sheet_calc_cols_changed[si] {
+                res.changed_table_sheets.push(si);
                 any_sheet_changed = true;
             }
         }
         if names_changed {
             self.names_dirty = true;
+        }
+        res.names_changed = names_changed;
+        res.links_changed = links_changed;
+        if res.changed_cf_ranges.len() > 1 {
+            res.changed_cf_ranges.sort_unstable();
+            res.changed_cf_ranges.dedup();
         }
         let any_changed = any_sheet_changed || names_changed || links_changed;
         if !any_changed {
@@ -4938,8 +4973,19 @@ impl Workbook {
         forward: bool,
         collect_cells: bool,
     ) -> (bool, Vec<(usize, u32, u32)>) {
+        let res = self.replay_external_ref_rollback_detailed(rb, forward, collect_cells);
+        (res.changed, res.changed_cells)
+    }
+
+    /// 完整版外部引用传播撤销/重做回放，同时报告受影响的单元格、条件格式、数据验证、表格计算列、定义名称与外部链接。
+    pub fn replay_external_ref_rollback_detailed(
+        &mut self,
+        rb: &mut ExternalRefRollback,
+        forward: bool,
+        collect_cells: bool,
+    ) -> ExternalRefApplyResult {
+        let mut res = ExternalRefApplyResult::default();
         let mut any_changed = false;
-        let mut changed_cells = Vec::new();
 
         for sr in &mut rb.sheets {
             let Some(si) = self
@@ -4961,7 +5007,7 @@ impl Workbook {
                     let mut journal = crate::CellJournal::default();
                     expected_cells.diff_into_journal(target_cells, &mut journal);
                     for cref in journal.iter() {
-                        changed_cells.push((si, cref.row, cref.col));
+                        res.changed_cells.push((si, cref.row, cref.col));
                     }
                 }
                 sh.cells = target_cells.clone();
@@ -4993,7 +5039,7 @@ impl Workbook {
                         sh.cells.set(cref.row, cref.col, updated);
                         cells_changed = true;
                         if collect_cells {
-                            changed_cells.push((si, cref.row, cref.col));
+                            res.changed_cells.push((si, cref.row, cref.col));
                         }
                     }
                 }
@@ -5006,8 +5052,22 @@ impl Workbook {
             if let (Some(b_cf), Some(a_cf)) = (&sr.before_cf, &sr.after_cf) {
                 let (tgt, exp) = if forward { (a_cf, b_cf) } else { (b_cf, a_cf) };
                 if sh.cf == *exp {
+                    for i in 0..exp.blocks.len().max(tgt.blocks.len()) {
+                        let eb = exp.blocks.get(i);
+                        let tb = tgt.blocks.get(i);
+                        if eb != tb {
+                            for &rect in eb
+                                .into_iter()
+                                .chain(tb)
+                                .flat_map(|b| b.ranges.iter())
+                            {
+                                res.changed_cf_ranges.push((si, rect));
+                            }
+                        }
+                    }
                     sh.cf = tgt.clone();
                     sh.cf_dirty = true;
+                    res.changed_cf_sheets.push(si);
                     any_changed = true;
                 }
             }
@@ -5016,6 +5076,7 @@ impl Workbook {
                 if sh.dv == *exp {
                     sh.dv = tgt.clone();
                     sh.dv_dirty = true;
+                    res.changed_dv_sheets.push(si);
                     any_changed = true;
                 }
             }
@@ -5034,6 +5095,7 @@ impl Workbook {
                         t.calculated_columns = new_cc.clone();
                     }
                     sh.tables_dirty = true;
+                    res.changed_table_sheets.push(si);
                     any_changed = true;
                 }
             }
@@ -5044,6 +5106,7 @@ impl Workbook {
             if self.names == *exp {
                 self.names = tgt.clone();
                 self.names_dirty = true;
+                res.names_changed = true;
                 any_changed = true;
             }
         }
@@ -5053,20 +5116,26 @@ impl Workbook {
                 if link.sheets == *exp {
                     link.sheets = tgt.clone();
                     link.refreshed = true;
+                    res.links_changed = true;
                     any_changed = true;
                 }
             }
         }
 
         if any_changed {
-            if collect_cells && changed_cells.len() > 1 {
-                changed_cells.sort_unstable();
-                changed_cells.dedup();
+            if collect_cells && res.changed_cells.len() > 1 {
+                res.changed_cells.sort_unstable();
+                res.changed_cells.dedup();
+            }
+            if res.changed_cf_ranges.len() > 1 {
+                res.changed_cf_ranges.sort_unstable();
+                res.changed_cf_ranges.dedup();
             }
             self.dirty = true;
             self.bump_coord_epoch();
+            res.changed = true;
         }
-        (any_changed, changed_cells)
+        res
     }
 }
 

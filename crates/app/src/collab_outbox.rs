@@ -242,6 +242,10 @@ fn shift_meta(kind: &mut SheetMetaKind, shift: &CoordTransform) -> bool {
             items.retain_mut(|(index, _)| map(index));
             !items.is_empty()
         }
+        RowHeightsAuto(items) => {
+            items.retain_mut(|(index, _, _)| map(index));
+            !items.is_empty()
+        }
         HiddenRows(items) | HiddenCols(items) => {
             items.retain_mut(|(index, _)| map(index));
             !items.is_empty()
@@ -1324,7 +1328,7 @@ impl CollabOutbox {
                 use SheetMetaKind::*;
                 match (&*kind, shift.axis()) {
                     (ColWidths(_) | HiddenCols(_), sheetcore::refs::Axis::Row)
-                    | (RowHeights(_) | HiddenRows(_), sheetcore::refs::Axis::Col) => true,
+                    | (RowHeights(_) | RowHeightsAuto(_) | HiddenRows(_), sheetcore::refs::Axis::Col) => true,
                     _ => shift_meta(kind, shift),
                 }
             },

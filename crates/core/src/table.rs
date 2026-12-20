@@ -644,7 +644,7 @@ fn attach_with_tables_inner(
                     .unwrap_or(0);
                 let tp_open = format!("<{pfx}tableParts");
                 if !xml[tail_off..].contains(&tp_open) && !xml[tail_off..].contains("<tableParts") {
-                    let has_r_ns = xml[..xml.len().min(2048)].contains("xmlns:r=");
+                    let has_r_ns = sheet_root_open_tag(&xml).contains("xmlns:r=");
                     let r_ns_attr = if has_r_ns {
                         ""
                     } else {
@@ -2308,6 +2308,32 @@ fn attr_of(tag: &str, key: &str) -> Option<String> {
     Some(rest[..j].to_string())
 }
 
+fn sheet_root_open_tag(xml: &str) -> &str {
+    let mut s = xml.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("<?") {
+            let Some(end) = rest.find("?>") else {
+                return "";
+            };
+            s = rest[end + 2..].trim_start();
+        } else if let Some(rest) = s.strip_prefix("<!--") {
+            let Some(end) = rest.find("-->") else {
+                return "";
+            };
+            s = rest[end + 3..].trim_start();
+        } else {
+            break;
+        }
+    }
+    if !s.starts_with('<') {
+        return "";
+    }
+    match s.find('>') {
+        Some(end) => &s[..=end],
+        None => s,
+    }
+}
+
 fn sheet_root_prefix(xml: &str) -> &str {
     let trimmed = xml.trim_start_matches('\u{feff}').trim_start();
     let after_decl = if let Some(rest) = trimmed.strip_prefix("<?xml") {
@@ -2716,4 +2742,56 @@ fn wave5_rename_table_column_keeps_numeric_slabs_unpromoted_and_rewrites_structu
     assert_eq!(wb.sheets[1].formula_of(0, 0), Some("=SUM(Orders[净价])"));
     // Column 0 on page 0 only changed its row-0 text header; rows 1..=20 + header remain Values (not Mixed!)
     assert!(!wb.sheets[0].cells().page(0).unwrap().cols.get(0).unwrap().is_mixed());
+}
+
+#[test]
+fn attach_tables_cjk_straddling_byte_2048_does_not_panic_and_checks_root_ns() {
+    let dir = std::env::temp_dir().join("sheets_native_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("table_utf8_2048_{}.xlsx", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut wb = crate::model::Workbook::new_blank();
+    wb.sheets[0].set(0, 0, crate::model::Cell { value: crate::model::Value::Text("列A".into()), formula: None });
+    wb.sheets[0].set(1, 0, crate::model::Cell { value: crate::model::Value::Number(42.0), formula: None });
+    crate::xlsx::save(&path, &wb).unwrap();
+
+    // Rewrite sheet1.xml so multi-byte CJK text straddles byte offset 2048 AND
+    // `<worksheet>` itself does NOT declare `xmlns:r=` (while a nested element does).
+    let targets = crate::patch::sheet_targets(&path).unwrap();
+    let part = targets.get(&wb.sheets[0].name).unwrap().clone();
+    crate::patch::rewrite_zip_where(&path, |n| n == part, |_, _| {
+        let mut xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>",
+        );
+        // Pad with ASCII so the next 3-byte CJK character straddles byte 2048 (bytes 2047..2050).
+        while xml.len() < 2047 {
+            xml.push('x');
+        }
+        xml.push_str("中文表格边界测试</t></is></c></row></sheetData></worksheet>");
+        assert!(!xml.is_char_boundary(2048), "fixture must straddle byte 2048 mid-UTF-8 char");
+        xml.into_bytes()
+    })
+    .unwrap();
+
+    let t = Table {
+        name: "表2048".into(),
+        display: "表2048".into(),
+        range: (0, 0, 1, 0),
+        columns: vec!["列A".into()],
+        column_ids: Vec::new(),
+        header_row: true,
+        totals_row: false,
+        ..Default::default()
+    };
+    attach(&path, &wb.sheets[0].name, std::slice::from_ref(&t)).unwrap();
+
+    let file = std::fs::File::open(&path).unwrap();
+    let mut zip = zip::ZipArchive::new(file).unwrap();
+    let mut sheet_xml = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name(&part).unwrap(), &mut sheet_xml).unwrap();
+    assert!(
+        sheet_xml.contains("<tableParts count=\"1\"><tablePart xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rIdTable1\"/></tableParts>"),
+        "missing root xmlns:r must emit xmlns:r on tablePart without panicking: {sheet_xml}"
+    );
+    let _ = std::fs::remove_file(&path);
 }

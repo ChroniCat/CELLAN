@@ -1,6 +1,6 @@
 //! Portable compare-and-swap history for a partial row or column shift in a room.
 mod conditional_paste;
-pub use conditional_paste::ConditionalPastePatch;
+pub use conditional_paste::{ConditionalPastePatch, PortableMoveRange};
 mod merge_history;
 mod overlay;
 use merge_history::MergeHistory;

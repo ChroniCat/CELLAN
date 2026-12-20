@@ -577,3 +577,625 @@ fn cross_book_unsaved_binding_and_parked_collab_structural_propagation() {
     drain_silent_recalc(&mut app);
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("OK".into()));
 }
+
+#[cfg(test)]
+fn start_collab_pair_for_xlink_test(
+    wb: sheetcore::Workbook,
+    title: &str,
+) -> (Box<crate::SheetApp>, Box<crate::SheetApp>) {
+    let (host_net, port) = crate::net::host_for_test(1, "Host", title, "pw");
+    let host_ctx = egui::Context::default();
+    let mut host = crate::SheetApp::new_with_context(&host_ctx, None);
+    host.workspace.show_start = false;
+    host.workspace.has_open_workbook = true;
+    host.wb = wb.clone();
+    let mut host_peer = sheetcore::sync::Peer::new(1);
+    host_peer.seed_workbook(&host.wb);
+    host_net.seed_snapshot(
+        &host_peer,
+        &host.wb,
+        sheetcore::sync::Cursor {
+            site: 1,
+            name: "Host".into(),
+            color: 1,
+            sheet: 0,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+    host.net = Some(host_net);
+    host.doc.collab.peer = Some(host_peer);
+    host.doc.collab.joined_doc = true;
+
+    let guest_net = crate::net::join(
+        2,
+        "Guest".into(),
+        title.into(),
+        &format!("127.0.0.1:{port}"),
+        "pw".into(),
+    )
+    .expect("guest join");
+    let guest_ctx = egui::Context::default();
+    let mut guest = crate::SheetApp::new_with_context(&guest_ctx, None);
+    guest.workspace.show_start = false;
+    guest.workspace.has_open_workbook = true;
+    guest.wb = wb;
+    guest.net = Some(guest_net);
+    guest.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while (!guest.doc.collab.joined_doc || guest.doc.collab.in_snapshot)
+        && std::time::Instant::now() < deadline
+    {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(guest.doc.collab.joined_doc, "guest must finish joining room");
+    (host, guest)
+}
+
+#[cfg(test)]
+fn poll_pair_until(
+    a: &mut crate::SheetApp,
+    b: &mut crate::SheetApp,
+    pred: impl Fn(&crate::SheetApp, &crate::SheetApp) -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        a.poll_net();
+        b.poll_net();
+        if pred(a, b) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    a.poll_net();
+    b.poll_net();
+    pred(a, b)
+}
+
+#[test]
+fn cross_book_collab_destructive_room_tx_undo_and_redo_recovers_ref_error() {
+    let env = crate::test_env::TestEnv::new("xlink-collab-destructive-undo");
+    let src_path = env.path("book_a.xlsx");
+    let dep_path = env.path("book_b.xlsx");
+
+    let mut wb_a = sheetcore::Workbook::new_blank();
+    wb_a.path = Some(src_path.clone());
+    wb_a.sheets[0].name = "Data".into();
+    for r in 0..5u32 {
+        wb_a.sheets[0].set(
+            r,
+            0,
+            Cell {
+                value: Value::Number(f64::from((r + 1) * 10)),
+                formula: None,
+            },
+        );
+    }
+
+    let (mut host, mut guest) = start_collab_pair_for_xlink_test(wb_a, "book_a.xlsx");
+    let src_uid = host.doc_uid;
+    let (target, abs) = xlink_file_targets(Some(&dep_path), &src_path).unwrap();
+
+    // Open dependent Book B in Tab 1 on Host.
+    host.open_in_new_tab(PathBuf::new());
+    host.wb.path = Some(dep_path.clone());
+    host.wb.links.push(ExternalBook {
+        index: 1,
+        target,
+        abs: Some(abs),
+        sheets: vec!["Data".into()],
+        ..Default::default()
+    });
+    host.app.xlink_tab_uids.insert((host.doc_uid, 1), src_uid);
+    host.wb.sheets[0].set(
+        0,
+        0,
+        Cell {
+            value: Value::Empty,
+            formula: Some("=[1]Data!A2".into()),
+        },
+    );
+    host.wb.sheets[0].set(
+        1,
+        0,
+        Cell {
+            value: Value::Empty,
+            formula: Some("=SUM([1]Data!A2:A4)".into()),
+        },
+    );
+    // Return to Tab 0 (Book A Host).
+    crate::doc_io::tabs::switch_tab(&mut *host, 0);
+
+    let dep_formulas = |h: &crate::SheetApp| -> (Option<String>, Option<String>) {
+        let crate::doc_session::TabSlot::Parked(doc) = &h.workspace.tabs[1] else {
+            panic!("tab 1 must be parked Book B");
+        };
+        (
+            doc.core.wb.sheets[0].formula_of(0, 0).map(str::to_owned),
+            doc.core.wb.sheets[0].formula_of(1, 0).map(str::to_owned),
+        )
+    };
+
+    // 1. Host destructive RoomTx: DeleteRows row 1 (A2) -> Book B turns to #REF!, then RoomTx Undo recovers!
+    host.sel = (1, 0);
+    host.sel_end = (1, 0);
+    host.structural(sheetcore::structural::Structural::DeleteRows { at: 1, n: 1 });
+    assert!(
+        poll_pair_until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(1, 0) == Value::Number(30.0)
+                && g.wb.sheets[0].value(1, 0) == Value::Number(30.0)
+                && dep_formulas(h).0.as_deref() == Some("=[1]Data!#REF!")
+        }),
+        "destructive AxisStructural DeleteRows must propagate #REF! to Book B, got {:?}",
+        dep_formulas(&host)
+    );
+    assert_eq!(dep_formulas(&host).1.as_deref(), Some("=SUM([1]Data!A2:A3)"));
+
+    // RoomTx Undo on Host -> Book B MUST recover `=[1]Data!A2` and `=SUM([1]Data!A2:A4)`!
+    assert!(crate::structural_ops::apply_undo(&mut *host, false));
+    assert!(
+        poll_pair_until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(1, 0) == Value::Number(20.0)
+                && g.wb.sheets[0].value(1, 0) == Value::Number(20.0)
+                && dep_formulas(h).0.as_deref() == Some("=[1]Data!A2")
+        }),
+        "RoomTx Undo of DeleteRows must recover Book B from #REF!, got {:?}",
+        dep_formulas(&host)
+    );
+    assert_eq!(dep_formulas(&host).1.as_deref(), Some("=SUM([1]Data!A2:A4)"));
+
+    // RoomTx Redo on Host -> Book B returns to #REF! cleanly.
+    assert!(crate::structural_ops::apply_undo(&mut *host, true));
+    assert!(
+        poll_pair_until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(1, 0) == Value::Number(30.0)
+                && g.wb.sheets[0].value(1, 0) == Value::Number(30.0)
+                && dep_formulas(h).0.as_deref() == Some("=[1]Data!#REF!")
+        }),
+        "RoomTx Redo of DeleteRows must re-apply #REF! to Book B, got {:?}",
+        dep_formulas(&host)
+    );
+    // Undo back to baseline.
+    assert!(crate::structural_ops::apply_undo(&mut *host, false));
+    assert!(poll_pair_until(&mut host, &mut guest, |h, g| {
+        h.wb.sheets[0].value(1, 0) == Value::Number(20.0)
+            && g.wb.sheets[0].value(1, 0) == Value::Number(20.0)
+            && dep_formulas(h).0.as_deref() == Some("=[1]Data!A2")
+    }));
+
+    // 2. Remote Guest destructive RoomTx: DeleteRows row 1 -> Host's Book B turns to #REF!,
+    //    then Guest Undo -> Host's Book B ALSO recovers cleanly via RoomTx(tx_id) history!
+    guest.sel = (1, 0);
+    guest.sel_end = (1, 0);
+    guest.structural(sheetcore::structural::Structural::DeleteRows { at: 1, n: 1 });
+    assert!(
+        poll_pair_until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(1, 0) == Value::Number(30.0)
+                && g.wb.sheets[0].value(1, 0) == Value::Number(30.0)
+                && dep_formulas(h).0.as_deref() == Some("=[1]Data!#REF!")
+        }),
+        "remote Guest destructive DeleteRows must propagate #REF! to Host's Book B"
+    );
+    assert!(crate::structural_ops::apply_undo(&mut *guest, false));
+    assert!(
+        poll_pair_until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(1, 0) == Value::Number(20.0)
+                && g.wb.sheets[0].value(1, 0) == Value::Number(20.0)
+                && dep_formulas(h).0.as_deref() == Some("=[1]Data!A2")
+        }),
+        "remote Guest RoomTx Undo must recover Host's Book B from #REF!, got {:?}",
+        dep_formulas(&host)
+    );
+
+    // 3. Destructive CellShift (Delete cells shift up on A2) -> #REF!, Undo recovers, Redo re-applies.
+    host.sel = (1, 0);
+    host.sel_end = (1, 0);
+    host.shift_cells(false, false);
+    assert!(
+        poll_pair_until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(1, 0) == Value::Number(30.0)
+                && g.wb.sheets[0].value(1, 0) == Value::Number(30.0)
+                && dep_formulas(h).0.as_deref() == Some("=[1]Data!#REF!")
+        }),
+        "destructive CellShift must propagate #REF! to Book B, got {:?}",
+        dep_formulas(&host)
+    );
+    assert!(crate::structural_ops::apply_undo(&mut *host, false));
+    assert!(
+        poll_pair_until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(1, 0) == Value::Number(20.0)
+                && g.wb.sheets[0].value(1, 0) == Value::Number(20.0)
+                && dep_formulas(h).0.as_deref() == Some("=[1]Data!A2")
+        }),
+        "CellShift RoomTx Undo must recover Book B from #REF!, got {:?}",
+        dep_formulas(&host)
+    );
+    if let Some(n) = host.net.take() { n.shutdown(); }
+    if let Some(n) = guest.net.take() { n.shutdown(); }
+}
+
+#[test]
+fn cross_book_collab_cut_paste_and_drag_move_propagate_forward_undo_redo() {
+    let env = crate::test_env::TestEnv::new("xlink-collab-cut-drag-move");
+    let src_path = env.path("source_move.xlsx");
+    let dep_host_path = env.path("dep_host.xlsx");
+    let dep_guest_path = env.path("dep_guest.xlsx");
+
+    let mut wb_a = sheetcore::Workbook::new_blank();
+    wb_a.path = Some(src_path.clone());
+    wb_a.sheets[0].name = "Sheet1".into();
+    wb_a.sheets[0].set(1, 0, Cell { value: Value::Number(100.0), formula: None });
+    wb_a.sheets[0].set(1, 1, Cell { value: Value::Number(200.0), formula: None });
+
+    let (mut host, mut guest) = start_collab_pair_for_xlink_test(wb_a, "source_move.xlsx");
+
+    // Attach a parked Book B tab to BOTH Host AND Guest!
+    for (peer_app, dep_path) in [(&mut host, &dep_host_path), (&mut guest, &dep_guest_path)] {
+        let src_uid = peer_app.doc_uid;
+        let (target, abs) = xlink_file_targets(Some(dep_path), &src_path).unwrap();
+        peer_app.open_in_new_tab(PathBuf::new());
+        peer_app.wb.path = Some(dep_path.clone());
+        peer_app.wb.links.push(ExternalBook {
+            index: 1,
+            target,
+            abs: Some(abs),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        });
+        peer_app.app.xlink_tab_uids.insert((peer_app.doc_uid, 1), src_uid);
+        peer_app.wb.sheets[0].set(
+            0,
+            0,
+            Cell { value: Value::Empty, formula: Some("=[1]Sheet1!A2".into()) },
+        );
+        peer_app.wb.sheets[0].set(
+            1,
+            0,
+            Cell { value: Value::Empty, formula: Some("=SUM([1]Sheet1!A2:B2)".into()) },
+        );
+        crate::doc_io::tabs::switch_tab(&mut **peer_app, 0);
+    }
+
+    let dep_f = |app: &crate::SheetApp| -> (Option<String>, Option<String>) {
+        let crate::doc_session::TabSlot::Parked(doc) = &app.workspace.tabs[1] else {
+            panic!("tab 1 must be parked Book B");
+        };
+        (
+            doc.core.wb.sheets[0].formula_of(0, 0).map(str::to_owned),
+            doc.core.wb.sheets[0].formula_of(1, 0).map(str::to_owned),
+        )
+    };
+
+    // 1. Collab Cut-Paste on Host: move A2:B2 -> D5:E5 (dr=3, dc=3)
+    let ctx = egui::Context::default();
+    host.sel = (1, 0);
+    host.sel_end = (1, 1);
+    host.clip_copy(true, &ctx);
+    host.sel = (4, 3);
+    host.sel_end = (4, 3);
+    host.clip_paste(false, None);
+    assert!(
+        poll_pair_until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(4, 3) == Value::Number(100.0)
+                && g.wb.sheets[0].value(4, 3) == Value::Number(100.0)
+                && dep_f(h) == (Some("=[1]Sheet1!D5".into()), Some("=SUM([1]Sheet1!D5:E5)".into()))
+                && dep_f(g) == (Some("=[1]Sheet1!D5".into()), Some("=SUM([1]Sheet1!D5:E5)".into()))
+        }),
+        "collab cut-paste must shift Book B on BOTH Host and Guest: host={:?}, guest={:?}",
+        dep_f(&host),
+        dep_f(&guest)
+    );
+
+    // Undo collab cut-paste on Host -> BOTH Host and Guest Book B revert to A2:B2
+    assert!(crate::structural_ops::apply_undo(&mut *host, false));
+    assert!(
+        poll_pair_until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(1, 0) == Value::Number(100.0)
+                && g.wb.sheets[0].value(1, 0) == Value::Number(100.0)
+                && dep_f(h) == (Some("=[1]Sheet1!A2".into()), Some("=SUM([1]Sheet1!A2:B2)".into()))
+                && dep_f(g) == (Some("=[1]Sheet1!A2".into()), Some("=SUM([1]Sheet1!A2:B2)".into()))
+        }),
+        "collab cut-paste Undo must revert Book B on BOTH Host and Guest: host={:?}, guest={:?}",
+        dep_f(&host),
+        dep_f(&guest)
+    );
+
+    // Redo collab cut-paste on Host -> BOTH Host and Guest Book B shift back to D5:E5
+    assert!(crate::structural_ops::apply_undo(&mut *host, true));
+    assert!(
+        poll_pair_until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(4, 3) == Value::Number(100.0)
+                && g.wb.sheets[0].value(4, 3) == Value::Number(100.0)
+                && dep_f(h) == (Some("=[1]Sheet1!D5".into()), Some("=SUM([1]Sheet1!D5:E5)".into()))
+                && dep_f(g) == (Some("=[1]Sheet1!D5".into()), Some("=SUM([1]Sheet1!D5:E5)".into()))
+        }),
+        "collab cut-paste Redo must shift Book B back to D5:E5: host={:?}, guest={:?}",
+        dep_f(&host),
+        dep_f(&guest)
+    );
+    // Undo back to A2:B2 before drag test.
+    assert!(crate::structural_ops::apply_undo(&mut *host, false));
+    assert!(poll_pair_until(&mut host, &mut guest, |h, g| {
+        h.wb.sheets[0].value(1, 0) == Value::Number(100.0)
+            && g.wb.sheets[0].value(1, 0) == Value::Number(100.0)
+            && dep_f(h).0.as_deref() == Some("=[1]Sheet1!A2")
+            && dep_f(g).0.as_deref() == Some("=[1]Sheet1!A2")
+    }));
+
+    // 2. Collab Drag-Move on Guest: move A2:B2 -> C4:D4 (dr=2, dc=2)
+    guest.sel = (1, 0);
+    guest.sel_end = (1, 1);
+    crate::fill_ops::move_selection_by(&mut *guest, 2, 2);
+    assert!(
+        poll_pair_until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(3, 2) == Value::Number(100.0)
+                && g.wb.sheets[0].value(3, 2) == Value::Number(100.0)
+                && dep_f(h) == (Some("=[1]Sheet1!C4".into()), Some("=SUM([1]Sheet1!C4:D4)".into()))
+                && dep_f(g) == (Some("=[1]Sheet1!C4".into()), Some("=SUM([1]Sheet1!C4:D4)".into()))
+        }),
+        "collab drag-move must shift Book B on BOTH Host and Guest: host={:?}, guest={:?}",
+        dep_f(&host),
+        dep_f(&guest)
+    );
+    // Guest Undo drag-move -> BOTH revert to A2:B2
+    assert!(crate::structural_ops::apply_undo(&mut *guest, false));
+    assert!(
+        poll_pair_until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(1, 0) == Value::Number(100.0)
+                && g.wb.sheets[0].value(1, 0) == Value::Number(100.0)
+                && dep_f(h) == (Some("=[1]Sheet1!A2".into()), Some("=SUM([1]Sheet1!A2:B2)".into()))
+                && dep_f(g) == (Some("=[1]Sheet1!A2".into()), Some("=SUM([1]Sheet1!A2:B2)".into()))
+        }),
+        "collab drag-move Undo must revert Book B on BOTH Host and Guest: host={:?}, guest={:?}",
+        dep_f(&host),
+        dep_f(&guest)
+    );
+    // Guest Redo drag-move -> BOTH shift back to C4:D4
+    assert!(crate::structural_ops::apply_undo(&mut *guest, true));
+    assert!(
+        poll_pair_until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(3, 2) == Value::Number(100.0)
+                && g.wb.sheets[0].value(3, 2) == Value::Number(100.0)
+                && dep_f(h) == (Some("=[1]Sheet1!C4".into()), Some("=SUM([1]Sheet1!C4:D4)".into()))
+                && dep_f(g) == (Some("=[1]Sheet1!C4".into()), Some("=SUM([1]Sheet1!C4:D4)".into()))
+        }),
+        "collab drag-move Redo must shift Book B back to C4:D4: host={:?}, guest={:?}",
+        dep_f(&host),
+        dep_f(&guest)
+    );
+    if let Some(n) = host.net.take() { n.shutdown(); }
+    if let Some(n) = guest.net.take() { n.shutdown(); }
+}
+
+#[test]
+fn cross_book_collab_book_b_protection_external_links_and_non_cell_sync() {
+    use sheetcore::structural::Structural;
+    use sheetcore::transform::CoordTransform;
+    use sheetcore::tx::{SheetTabIntent, TxIntent};
+
+    let env = crate::test_env::TestEnv::new("xlink-collab-book-b-prot-sync");
+    let src_path = env.path("book_a_src.xlsx");
+    let dep_path = env.path("book_b_room.xlsx");
+
+    let (target, abs) = xlink_file_targets(Some(&dep_path), &src_path).unwrap();
+    let mut wb_b = sheetcore::Workbook::new_blank();
+    wb_b.path = Some(dep_path.clone());
+    wb_b.links.push(ExternalBook {
+        index: 1,
+        target,
+        abs: Some(abs),
+        sheets: vec!["Sheet1".into()],
+        ..Default::default()
+    });
+    wb_b.sheets[0].set(
+        0,
+        0,
+        Cell { value: Value::Empty, formula: Some("=[1]Sheet1!A2".into()) },
+    );
+    wb_b.names.push(("ExtVal".into(), None, "[1]Sheet1!$A$2".into()));
+    wb_b.sheets[0].cf.dxfs.push(sheetcore::cf::Dxf::default());
+    wb_b.sheets[0].cf.blocks.push(sheetcore::cf::CfBlock {
+        ranges: vec![(0, 0, 0, 0)],
+        pivot: false,
+        rules: vec![sheetcore::cf::CfRule {
+            priority: 1,
+            stop: false,
+            kind: sheetcore::cf::CfKind::Expr {
+                formula: "=[1]Sheet1!A2>0".into(),
+                dxf: 0,
+            },
+        }],
+    });
+    // Start Book B protected (locked cells + format_cells=false).
+    wb_b.sheets[0].protection = Some(sheetcore::protection::SheetProtection {
+        algorithm: String::new(),
+        hash: String::new(),
+        salt: String::new(),
+        spin: 0,
+        legacy: None,
+        sheet: true,
+        objects: true,
+        scenarios: true,
+        perms: sheetcore::protection::ProtPerms::select_only(),
+    });
+
+    // Book B is a collaborative room (Host + Guest).
+    let (mut dep_host, mut dep_guest) = start_collab_pair_for_xlink_test(wb_b, "book_b_room.xlsx");
+    let dep_host_uid = dep_host.doc_uid;
+
+    // Open Book A as a second tab (Tab 1) in dep_host's window and bind Book B's link to Book A.
+    dep_host.open_in_new_tab(PathBuf::new());
+    dep_host.wb.path = Some(src_path.clone());
+    dep_host.wb.sheets[0].name = "Sheet1".into();
+    dep_host.wb.sheets[0].set(1, 0, Cell { value: Value::Number(42.0), formula: None });
+    let src_uid = dep_host.doc_uid;
+    dep_host.app.xlink_tab_uids.insert((dep_host_uid, 1), src_uid);
+
+    // Helper to poll Book B parked tab on dep_host together with dep_guest.
+    let poll_book_b = |h: &mut crate::SheetApp, g: &mut crate::SheetApp| {
+        let _ = h.with_parked_doc_shielded(0, |b_app| b_app.poll_net());
+        g.poll_net();
+    };
+    let book_b_host_state = |h: &crate::SheetApp| -> (Option<String>, Vec<String>, String, String) {
+        let crate::doc_session::TabSlot::Parked(doc) = &h.workspace.tabs[0] else {
+            panic!("tab 0 must be parked Book B Host");
+        };
+        let cell_f = doc.core.wb.sheets[0].formula_of(0, 0).map(str::to_owned);
+        let link_sheets = doc.core.wb.links[0].sheets.clone();
+        let name_f = doc.core.wb.names[0].2.clone();
+        let cf_f = match &doc.core.wb.sheets[0].cf.blocks[0].rules[0].kind {
+            sheetcore::cf::CfKind::Expr { formula, .. } => formula.clone(),
+            _ => String::new(),
+        };
+        (cell_f, link_sheets, name_f, cf_f)
+    };
+    let book_b_guest_state = |g: &crate::SheetApp| -> (Option<String>, Vec<String>, String, String) {
+        let cell_f = g.wb.sheets[0].formula_of(0, 0).map(str::to_owned);
+        let link_sheets = g.wb.links[0].sheets.clone();
+        let name_f = g.wb.names[0].2.clone();
+        let cf_f = match &g.wb.sheets[0].cf.blocks[0].rules[0].kind {
+            sheetcore::cf::CfKind::Expr { formula, .. } => formula.clone(),
+            _ => String::new(),
+        };
+        (cell_f, link_sheets, name_f, cf_f)
+    };
+
+    // 1. Protected Book B MUST reject cross-book ref shift cleanly (zero mutation, zero Host/Guest split-brain).
+    dep_host
+        .execute_local_tx(
+            TxIntent::Transform(CoordTransform::from_structural(
+                0,
+                &Structural::InsertRows { at: 0, n: 1 },
+            )),
+            Some("插入行".into()),
+            (0, 0, 0),
+        )
+        .expect("book A insert row");
+    for _ in 0..20 {
+        poll_book_b(&mut dep_host, &mut dep_guest);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let expected_unmodified = (
+        Some("=[1]Sheet1!A2".to_string()),
+        vec!["Sheet1".to_string()],
+        "[1]Sheet1!$A$2".to_string(),
+        "=[1]Sheet1!A2>0".to_string(),
+    );
+    assert_eq!(
+        book_b_host_state(&dep_host),
+        expected_unmodified,
+        "protected Book B Host must roll back cleanly without mutating formulas/CF/names"
+    );
+    assert_eq!(
+        book_b_guest_state(&dep_guest),
+        expected_unmodified,
+        "protected Book B Guest must stay identical to Host (no split-brain)"
+    );
+    // Undo Book A insert so Sheet1!A2 is back to baseline.
+    assert!(crate::structural_ops::apply_undo(&mut *dep_host, false));
+
+    // 2. Unprotect Book B on Host & Guest, then test RenameSheet -> ExternalLinks + Cell + CF + Name sync!
+    let _ = dep_host.with_parked_doc_shielded(0, |b_app| {
+        b_app.wb.sheets[0].protection = None;
+    });
+    dep_guest.wb.sheets[0].protection = None;
+
+    dep_host
+        .execute_local_tx(
+            TxIntent::SheetTab(SheetTabIntent::Rename {
+                index: 0,
+                name: "DataNew".into(),
+            }),
+            Some("重命名工作表".into()),
+            (0, 0, 0),
+        )
+        .expect("book A rename sheet");
+    let expected_renamed = (
+        Some("=[1]DataNew!A2".to_string()),
+        vec!["DataNew".to_string()],
+        "[1]DataNew!$A$2".to_string(),
+        "=[1]DataNew!A2>0".to_string(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        poll_book_b(&mut dep_host, &mut dep_guest);
+        if book_b_host_state(&dep_host) == expected_renamed
+            && book_b_guest_state(&dep_guest) == expected_renamed
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        book_b_host_state(&dep_host),
+        expected_renamed,
+        "Book B Host must converge on renamed cell, ExternalLinks, DefinedName, and CF"
+    );
+    assert_eq!(
+        book_b_guest_state(&dep_guest),
+        expected_renamed,
+        "Book B Guest must converge on renamed cell, ExternalLinks, DefinedName, and CF"
+    );
+
+    // 3. Book A InsertRows -> Book B Host & Guest converge on cell + DefinedName + CF,
+    //    then Book A Undo -> BOTH Host & Guest cleanly revert!
+    dep_host
+        .execute_local_tx(
+            TxIntent::Transform(CoordTransform::from_structural(
+                0,
+                &Structural::InsertRows { at: 0, n: 1 },
+            )),
+            Some("插入行".into()),
+            (0, 0, 0),
+        )
+        .expect("book A insert row 2");
+    let expected_shifted = (
+        Some("=[1]DataNew!A3".to_string()),
+        vec!["DataNew".to_string()],
+        "[1]DataNew!$A$3".to_string(),
+        "=[1]DataNew!A3>0".to_string(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        poll_book_b(&mut dep_host, &mut dep_guest);
+        if book_b_host_state(&dep_host) == expected_shifted
+            && book_b_guest_state(&dep_guest) == expected_shifted
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(book_b_host_state(&dep_host), expected_shifted);
+    assert_eq!(book_b_guest_state(&dep_guest), expected_shifted);
+
+    assert!(crate::structural_ops::apply_undo(&mut *dep_host, false));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        poll_book_b(&mut dep_host, &mut dep_guest);
+        if book_b_host_state(&dep_host) == expected_renamed
+            && book_b_guest_state(&dep_guest) == expected_renamed
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        book_b_host_state(&dep_host),
+        expected_renamed,
+        "Book B Host must revert cell + DefinedName + CF on Book A Undo"
+    );
+    assert_eq!(
+        book_b_guest_state(&dep_guest),
+        expected_renamed,
+        "Book B Guest must revert cell + DefinedName + CF on Book A Undo"
+    );
+    let _ = dep_host.with_parked_doc_shielded(0, |b_app| {
+        if let Some(n) = b_app.net.take() { n.shutdown(); }
+    });
+    if let Some(n) = dep_guest.net.take() { n.shutdown(); }
+}

@@ -99,6 +99,153 @@ impl TableEdit {
     }
 }
 
+/// Portable cut-paste / drag-move range geometry carried on a collaborative
+/// `ConditionalPastePatch` so peers with open downstream workbooks propagate
+/// and replay cross-book external reference shifts symmetrically.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortableMoveRange {
+    pub src_sheet: String,
+    pub src_rect: Rect,
+    pub dst_sheet: String,
+    pub dr: i64,
+    pub dc: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest_rows: Option<Vec<u32>>,
+}
+
+impl PortableMoveRange {
+    pub fn from_external_ref_change(change: crate::xlinks::ExternalRefChange) -> Option<Self> {
+        let crate::xlinks::ExternalRefChange::MoveRange {
+            src_sheet,
+            src_rect,
+            dst_sheet,
+            dr,
+            dc,
+            rows,
+            dest_rows,
+        } = change
+        else {
+            return None;
+        };
+        let out = Self {
+            src_sheet,
+            src_rect,
+            dst_sheet,
+            dr,
+            dc,
+            rows,
+            dest_rows,
+        };
+        out.valid().then_some(out)
+    }
+
+    pub fn valid(&self) -> bool {
+        if self.src_sheet.is_empty()
+            || self.src_sheet.len() > crate::sync::MAX_SHORT_TEXT
+            || self.dst_sheet.is_empty()
+            || self.dst_sheet.len() > crate::sync::MAX_SHORT_TEXT
+            || !valid_rect(&self.src_rect)
+        {
+            return false;
+        }
+        let (sr1, sc1, sr2, sc2) = self.src_rect;
+        if let Some(rows) = &self.rows {
+            if rows.is_empty()
+                || rows.len() > MAX_ENTRIES
+                || !rows.windows(2).all(|w| w[0] < w[1])
+                || rows[0] < sr1
+                || *rows.last().unwrap() > sr2
+            {
+                return false;
+            }
+        }
+        let n_rows = self
+            .rows
+            .as_ref()
+            .map_or_else(|| (sr2 - sr1 + 1) as usize, Vec::len);
+        if let Some(dest_rows) = &self.dest_rows {
+            if dest_rows.len() != n_rows
+                || dest_rows.len() > MAX_ENTRIES
+                || !dest_rows.windows(2).all(|w| w[0] < w[1])
+                || *dest_rows.last().unwrap() >= crate::sync::MAX_ROWS
+            {
+                return false;
+            }
+        } else {
+            let Some(dst_r1) = i64::from(sr1).checked_add(self.dr) else {
+                return false;
+            };
+            let Some(dst_r2) = dst_r1.checked_add(n_rows as i64 - 1) else {
+                return false;
+            };
+            if dst_r1 < 0 || dst_r2 >= i64::from(crate::sync::MAX_ROWS) {
+                return false;
+            }
+        }
+        let Some(dst_c1) = i64::from(sc1).checked_add(self.dc) else {
+            return false;
+        };
+        let Some(dst_c2) = i64::from(sc2).checked_add(self.dc) else {
+            return false;
+        };
+        dst_c1 >= 0 && dst_c2 < i64::from(crate::sync::MAX_COLS)
+    }
+
+    pub fn to_external_ref_change(&self, forward: bool) -> Option<crate::xlinks::ExternalRefChange> {
+        if !self.valid() {
+            return None;
+        }
+        if forward {
+            return Some(crate::xlinks::ExternalRefChange::MoveRange {
+                src_sheet: self.src_sheet.clone(),
+                src_rect: self.src_rect,
+                dst_sheet: self.dst_sheet.clone(),
+                dr: self.dr,
+                dc: self.dc,
+                rows: self.rows.clone(),
+                dest_rows: self.dest_rows.clone(),
+            });
+        }
+        let (sr1, sc1, sr2, sc2) = self.src_rect;
+        let n_rows = self
+            .rows
+            .as_ref()
+            .map_or_else(|| (sr2 - sr1 + 1) as u32, |v| v.len() as u32);
+        let (dst_r1, dst_r2) = if let Some(d) = &self.dest_rows {
+            (d[0], *d.last().unwrap())
+        } else {
+            let r1 = i64::from(sr1).checked_add(self.dr)?;
+            let r2 = r1.checked_add(i64::from(n_rows) - 1)?;
+            (u32::try_from(r1).ok()?, u32::try_from(r2).ok()?)
+        };
+        let dst_c1 = u32::try_from(i64::from(sc1).checked_add(self.dc)?).ok()?;
+        let dst_c2 = u32::try_from(i64::from(sc2).checked_add(self.dc)?).ok()?;
+        Some(crate::xlinks::ExternalRefChange::MoveRange {
+            src_sheet: self.dst_sheet.clone(),
+            src_rect: (dst_r1, dst_c1, dst_r2, dst_c2),
+            dst_sheet: self.src_sheet.clone(),
+            dr: i64::from(sr1) - i64::from(dst_r1),
+            dc: -self.dc,
+            rows: self.dest_rows.clone(),
+            dest_rows: self.rows.clone(),
+        })
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<Self>()
+            + self.src_sheet.len()
+            + self.dst_sheet.len()
+            + self.rows.as_ref().map_or(0, |v| v.capacity() * size_of::<u32>())
+            + self
+                .dest_rows
+                .as_ref()
+                .map_or(0, |v| v.capacity() * size_of::<u32>())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "ConditionalPastePatchWire")]
 pub struct ConditionalPastePatch {
@@ -112,6 +259,8 @@ pub struct ConditionalPastePatch {
     references: PasteReferences,
     pub cut: bool,
     pub rich_edit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    move_range: Option<Box<PortableMoveRange>>,
     #[serde(skip_serializing)]
     pub style_palette: Arc<[ShiftStylePaletteEntry]>,
     #[serde(serialize_with = "serialize_inline_cells")]
@@ -138,6 +287,8 @@ struct ConditionalPastePatchWire {
     cut: bool,
     rich_edit: bool,
     #[serde(default)]
+    move_range: Option<Box<PortableMoveRange>>,
+    #[serde(default)]
     style_palette: Vec<ShiftStylePaletteEntry>,
     cells: Vec<ShiftCell>,
     #[serde(default)]
@@ -156,6 +307,7 @@ impl From<ConditionalPastePatchWire> for ConditionalPastePatch {
             references: w.references,
             cut: w.cut,
             rich_edit: w.rich_edit,
+            move_range: w.move_range,
             style_palette,
             cells: w.cells,
             declarations: w.declarations,
@@ -185,6 +337,10 @@ impl ConditionalPastePatch {
             .sum();
         size_of::<Self>()
             + self.reorder.as_ref().map_or(0, ReorderGuard::estimated_bytes)
+            + self
+                .move_range
+                .as_deref()
+                .map_or(0, PortableMoveRange::estimated_bytes)
             + images_bytes
             + added_bytes
             + self.references.estimated_bytes()
@@ -742,6 +898,7 @@ impl ConditionalPastePatch {
             references,
             cut,
             rich_edit,
+            move_range: None,
             style_palette: palette,
             cells,
             declarations,
@@ -765,6 +922,28 @@ impl ConditionalPastePatch {
                 }
             }
         }
+    }
+
+    pub fn with_move_range(mut self, move_range: Option<PortableMoveRange>) -> Option<Self> {
+        if let Some(m) = move_range {
+            if !self.cut || !m.valid() {
+                return None;
+            }
+            self.move_range = Some(Box::new(m));
+        } else {
+            self.move_range = None;
+        }
+        Some(self)
+    }
+
+    pub fn move_range(&self) -> Option<&PortableMoveRange> {
+        self.move_range.as_deref()
+    }
+
+    pub fn external_ref_change(&self, forward: bool) -> Option<crate::xlinks::ExternalRefChange> {
+        self.move_range
+            .as_deref()
+            .and_then(|m| m.to_external_ref_change(forward))
     }
 
     pub fn needs_dynamic_array_sync(&self) -> bool {
@@ -838,6 +1017,7 @@ impl ConditionalPastePatch {
         let ordered = self.sheets.windows(2).all(|ss| ss[0].sheet < ss[1].sheet);
         ordered
             && self.reorder.as_ref().is_none_or(|g| valid_rect(&g.rect) && !self.cut && !self.rich_edit)
+            && self.move_range.as_deref().is_none_or(|m| self.cut && m.valid())
             && self.references.valid()
             && self.images.len() <= MAX_ENTRIES
             && self.added_images.iter().all(|id| self.images.contains_key(id))
@@ -1340,6 +1520,106 @@ mod tests {
         let mut wrong = patch;
         wrong.cells[0].before.formula = Some("1+2".into());
         assert!(!wrong.wire_valid());
+    }
+
+    #[test]
+    fn portable_move_range_roundtrip_validation_and_inversion() {
+        let ext = crate::refs::ExternalBookMatcher {
+            indices: vec![1],
+            file_names: vec!["booka.xlsx".into()],
+            ..Default::default()
+        };
+        // 1. Contiguous move across sheets
+        let mr = PortableMoveRange {
+            src_sheet: "Sheet1".into(),
+            src_rect: (1, 0, 3, 1),
+            dst_sheet: "Sheet2".into(),
+            dr: 4,
+            dc: 2,
+            rows: None,
+            dest_rows: None,
+        };
+        assert!(mr.valid());
+        let fwd = mr.to_external_ref_change(true).unwrap();
+        let inv = mr.to_external_ref_change(false).unwrap();
+        let f0 = "=SUM([1]Sheet1!A2:B4)";
+        let f1 = match &fwd {
+            crate::xlinks::ExternalRefChange::MoveRange {
+                src_sheet, src_rect, dst_sheet, dr, dc, rows, dest_rows,
+            } => crate::refs::relocate_external_moved_range(
+                f0, src_sheet, *src_rect, dst_sheet, *dr, *dc, rows.as_deref(), dest_rows.as_deref(), &ext,
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(f1, "=SUM([1]Sheet2!C6:D8)");
+        let f2 = match &inv {
+            crate::xlinks::ExternalRefChange::MoveRange {
+                src_sheet, src_rect, dst_sheet, dr, dc, rows, dest_rows,
+            } => crate::refs::relocate_external_moved_range(
+                &f1, src_sheet, *src_rect, dst_sheet, *dr, *dc, rows.as_deref(), dest_rows.as_deref(), &ext,
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(f2, f0);
+
+        // 2. Filtered non-contiguous rows -> filtered dest_rows roundtrip inversion
+        let filt = PortableMoveRange {
+            src_sheet: "Sheet1".into(),
+            src_rect: (1, 0, 5, 0),
+            dst_sheet: "Sheet1".into(),
+            dr: 9,
+            dc: 1,
+            rows: Some(vec![1, 3, 5]),
+            dest_rows: Some(vec![10, 12, 15]),
+        };
+        assert!(filt.valid());
+        let fwd_f = filt.to_external_ref_change(true).unwrap();
+        let inv_f = filt.to_external_ref_change(false).unwrap();
+        let s0 = "=[1]Sheet1!A2+[1]Sheet1!A4+[1]Sheet1!A6";
+        let s1 = match &fwd_f {
+            crate::xlinks::ExternalRefChange::MoveRange {
+                src_sheet, src_rect, dst_sheet, dr, dc, rows, dest_rows,
+            } => crate::refs::relocate_external_moved_range(
+                s0, src_sheet, *src_rect, dst_sheet, *dr, *dc, rows.as_deref(), dest_rows.as_deref(), &ext,
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(s1, "=[1]Sheet1!B11+[1]Sheet1!B13+[1]Sheet1!B16");
+        let s2 = match &inv_f {
+            crate::xlinks::ExternalRefChange::MoveRange {
+                src_sheet, src_rect, dst_sheet, dr, dc, rows, dest_rows,
+            } => crate::refs::relocate_external_moved_range(
+                &s1, src_sheet, *src_rect, dst_sheet, *dr, *dc, rows.as_deref(), dest_rows.as_deref(), &ext,
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(s2, s0);
+
+        // 3. Invalid geometries rejected
+        let mut bad = filt.clone();
+        bad.dest_rows = Some(vec![10, 12]);
+        assert!(!bad.valid());
+        let mut bad_oob = mr.clone();
+        bad_oob.dc = -1;
+        assert!(!bad_oob.valid());
+
+        // 4. Patch serialization omits move_range when None, preserves when Some(cut=true)
+        let mut before = Workbook::new_blank();
+        before.sheet_mut(0).set(1, 0, Cell { value: crate::Value::Number(10.), formula: None });
+        let mut after = before.clone();
+        after.sheet_mut(0).set(1, 0, Cell::default());
+        after.sheet_mut(0).set(5, 2, Cell { value: crate::Value::Number(10.), formula: None });
+        let plain = ConditionalPastePatch::between(&before, &after, 0, false, false).unwrap();
+        assert!(serde_json::to_value(&plain).unwrap().get("move_range").is_none());
+        assert!(plain.with_move_range(Some(mr.clone())).is_none(), "non-cut patch must reject move_range");
+        let cut_patch = ConditionalPastePatch::between(&before, &after, 0, true, false)
+            .unwrap()
+            .with_move_range(Some(mr.clone()))
+            .unwrap();
+        let decoded: ConditionalPastePatch =
+            serde_json::from_slice(&serde_json::to_vec(&cut_patch).unwrap()).unwrap();
+        assert_eq!(decoded.move_range(), Some(&mr));
+        assert!(decoded.wire_valid());
     }
 }
 

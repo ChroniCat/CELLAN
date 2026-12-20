@@ -529,9 +529,9 @@ impl SheetApp {
         if changes.is_empty() {
             return false;
         }
-        let wire_heights: Vec<(u32, f32)> = changes
+        let wire_heights: Vec<(u32, f32, bool)> = changes
             .iter()
-            .map(|ch| (ch.row, ch.after.unwrap_or(def_h)))
+            .map(|ch| (ch.row, ch.after.unwrap_or(def_h), ch.after_auto))
             .collect();
         match undo_mode {
             WrapUndoMode::StandaloneMeta => {
@@ -549,7 +549,7 @@ impl SheetApp {
                 let sync_kinds = if wire_heights.is_empty() {
                     Vec::new()
                 } else {
-                    vec![(si, sheetcore::sync::SheetMetaKind::RowHeights(wire_heights))]
+                    vec![(si, sheetcore::sync::SheetMetaKind::RowHeightsAuto(wire_heights))]
                 };
                 self.commit_meta_tx(
                     "自动换行调整行高",
@@ -565,7 +565,7 @@ impl SheetApp {
                 if self.net.is_some() && !self.doc.collab.room_lost {
                     let seq = self.enqueue_collab_sheet_meta(
                         si,
-                        sheetcore::sync::SheetMetaKind::RowHeights(wire_heights),
+                        sheetcore::sync::SheetMetaKind::RowHeightsAuto(wire_heights),
                     );
                     if seq > 0 && layout_ok_before {
                         self.mark_sheet_layout_synced(si, true);
@@ -579,7 +579,7 @@ impl SheetApp {
                 if self.net.is_some() && !self.doc.collab.room_lost {
                     let seq = self.enqueue_collab_sheet_meta(
                         si,
-                        sheetcore::sync::SheetMetaKind::RowHeights(wire_heights),
+                        sheetcore::sync::SheetMetaKind::RowHeightsAuto(wire_heights),
                     );
                     if seq > 0 && layout_ok_before {
                         self.mark_sheet_layout_synced(si, true);

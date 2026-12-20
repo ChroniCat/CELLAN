@@ -102,6 +102,7 @@ impl SheetApp {
         badge: Option<LastPasteState>,
         cut_targets: impl IntoIterator<Item = (u32, u32)>,
     ) -> bool {
+        let move_range = self.doc.collab.shift_intro.pending_room_move_range.take();
         let Some(net) = &self.net else {
             self.status = "协作会话已关闭，已保留输入".into();
             return false;
@@ -112,7 +113,8 @@ impl SheetApp {
         }
         let Some(p) = ConditionalPastePatch::between_with_cut_targets(
             &self.wb, &draft, self.sheet_idx, cut, rich_edit, cut_targets,
-        ) else {
+        )
+        .and_then(|patch| patch.with_move_range(move_range)) else {
             self.status = "编辑超出协作事务范围，未写入".into();
             return false;
         };
@@ -137,13 +139,15 @@ impl SheetApp {
     /// A drag is the same guarded source/target move as a cut, without clipboard ownership.
     pub(crate) fn submit_room_drag(&mut self, original: Workbook, keys: Vec<(u32,u32)>) -> bool {
         let draft = std::mem::replace(&mut self.wb, original);
+        let move_range = self.doc.collab.shift_intro.pending_room_move_range.take();
         if self.net.is_none() {
             self.status = "协作会话已关闭，源与目标已保留".into();
             return false;
         }
         let Some(patch) = ConditionalPastePatch::between_with_cut_targets(
             &self.wb, &draft, self.sheet_idx, true, false, keys,
-        ) else {
+        )
+        .and_then(|patch| patch.with_move_range(move_range)) else {
             self.status = "协作会话无法完整提交本次移动，源与目标已保留".into();
             return false;
         };
@@ -155,8 +159,14 @@ impl SheetApp {
         if !self.queue_room_paste(id, CellShiftPhase::Forward, Arc::new(RoomTxPatch::ConditionalPaste(patch)), None) {
             return false;
         }
-        if let Some(job) = self.doc.collab.shift_intro.conditional_queue.back_mut() { job.preserve_clipboard = true; }
+        self.mark_last_queued_paste_preserve_clipboard();
         true
+    }
+
+    pub(crate) fn mark_last_queued_paste_preserve_clipboard(&mut self) {
+        if let Some(job) = self.doc.collab.shift_intro.conditional_queue.back_mut() {
+            job.preserve_clipboard = true;
+        }
     }
 
     pub(crate) fn queue_room_paste(

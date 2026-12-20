@@ -1345,3 +1345,427 @@ fn b2_zero_host_only_functional_edit_restrictions_sweep() {
         "wps_menus.rs must have zero guest-only edit restriction messages"
     );
 }
+
+#[test]
+fn auto_row_heights_collab_sync_snapshot_duplicate_structural_and_xlsx_custom_height() {
+    let env = crate::test_env::TestEnv::new("auto-row-heights-collab-full");
+    let mut wb = Workbook::new_blank();
+    let wrap_sid = wb.styles.intern(sheetcore::style::CellStyle {
+        wrap: true,
+        ..Default::default()
+    });
+    {
+        let sh = &mut wb.sheets[0];
+        sh.set(1, 0, cell_text("line1\nline2"));
+        sh.set_style(1, 0, wrap_sid);
+        sh.set(2, 0, cell_text("manual"));
+        sh.set(3, 0, cell_text("wrap1\nwrap2\nwrap3"));
+        sh.set_style(3, 0, wrap_sid);
+        sh.rows.set(1, 42.0);
+        sh.auto_row_heights.insert(1);
+        sh.rows.set(2, 36.0);
+        // Row 2 is manual (not in auto_row_heights).
+    }
+
+    let (mut host, mut guest, port) = connect_room(wb, "auto-rh.xlsx", None);
+    assert!(host.net.as_ref().unwrap().supports_auto_row_heights());
+    assert!(guest.net.as_ref().unwrap().supports_auto_row_heights());
+
+    // 1. Initial seed_snapshot / CellShiftOverlay converges auto_row_heights ownership.
+    assert!((guest.wb.sheet(0).rows.size(1) - 42.0).abs() < 0.05);
+    assert!(
+        guest.wb.sheet(0).auto_row_heights.contains(&1),
+        "guest must inherit auto_row_heights ownership from initial snapshot"
+    );
+    assert!((guest.wb.sheet(0).rows.size(2) - 36.0).abs() < 0.05);
+    assert!(
+        !guest.wb.sheet(0).auto_row_heights.contains(&2),
+        "manual row 2 must remain manual on guest"
+    );
+
+    // 2. Host live wrap auto-grow on row 3 -> Guest receives height AND auto ownership.
+    host.autofit_row_for_wrap(3);
+    let h3_auto = host.wb.sheet(0).rows.size(3);
+    assert!(h3_auto > host.wb.sheet(0).rows.default_size() + 4.0);
+    assert!(host.wb.sheet(0).auto_row_heights.contains(&3));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest receives live RowHeightsAuto from host wrap auto-grow",
+        |p| {
+            (p[1].wb.sheet(0).rows.size(3) - h3_auto).abs() < 0.05
+                && p[1].wb.sheet(0).auto_row_heights.contains(&3)
+        },
+    );
+
+    // 3. Guest manually overrides row 3 (flips auto=true -> false) -> Host converges to manual!
+    guest.wb.apply_row_height_changes(0, &[(3, 55.0, false)]);
+    assert!(guest.send_ordered_sheet_meta(0, SheetMetaKind::RowHeightsAuto(vec![(3, 55.0, false)])));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "host receives guest manual override clearing auto_row_heights",
+        |p| {
+            (p[0].wb.sheet(0).rows.size(3) - 55.0).abs() < 0.05
+                && !p[0].wb.sheet(0).auto_row_heights.contains(&3)
+        },
+    );
+
+    // 4. Sheet duplicate (`PortableNewSheet`) preserves auto_row_heights across Host & Guest.
+    host.duplicate_sheet(0);
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "duplicated sheet preserves auto_row_heights on Host & Guest",
+        |p| {
+            p[0].wb.sheets.len() == 2
+                && p[1].wb.sheets.len() == 2
+                && p[0].wb.sheet(1).auto_row_heights.contains(&1)
+                && p[1].wb.sheet(1).auto_row_heights.contains(&1)
+                && !p[1].wb.sheet(1).auto_row_heights.contains(&2)
+                && !p[1].wb.sheet(1).auto_row_heights.contains(&3)
+        },
+    );
+
+    // 5. AxisStructural InsertRows + Undo shifts and restores auto_row_heights identically on Host & Guest.
+    host.sheet_idx = 0;
+    host.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "AxisStructural InsertRows shifts auto_row_heights on Host & Guest",
+        |p| {
+            p[0].wb.sheet(0).auto_row_heights.contains(&2)
+                && !p[0].wb.sheet(0).auto_row_heights.contains(&1)
+                && p[1].wb.sheet(0).auto_row_heights.contains(&2)
+                && !p[1].wb.sheet(0).auto_row_heights.contains(&1)
+        },
+    );
+    assert!(crate::structural_ops::apply_undo(&mut *host, false));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "AxisStructural Undo restores auto_row_heights on Host & Guest",
+        |p| {
+            p[0].wb.sheet(0).auto_row_heights.contains(&1)
+                && !p[0].wb.sheet(0).auto_row_heights.contains(&2)
+                && p[1].wb.sheet(0).auto_row_heights.contains(&1)
+                && !p[1].wb.sheet(0).auto_row_heights.contains(&2)
+        },
+    );
+
+    // 6. Late-joining modern Guest converges on exact auto_row_heights across both sheets.
+    let mut late = make_app(Workbook::new_blank(), "LateGuest");
+    late.net = Some(
+        net::join(
+            4,
+            "LateGuest".into(),
+            "auto-rh.xlsx".into(),
+            &format!("127.0.0.1:{port}"),
+            "b2pw".into(),
+        )
+        .expect("late guest join"),
+    );
+    late.doc.collab.peer = Some(Peer::new(4));
+    late.doc.collab.in_snapshot = true;
+    late.undo.set_site(4);
+    poll_until(
+        &mut [&mut host, &mut guest, &mut late],
+        8000,
+        "late guest completes snapshot with exact auto_row_heights",
+        |p| p[2].doc.collab.joined_doc && !p[2].doc.collab.in_snapshot,
+    );
+    for si in [0usize, 1usize] {
+        assert!(late.wb.sheet(si).auto_row_heights.contains(&1), "sheet {si} row 1 auto");
+        assert!(!late.wb.sheet(si).auto_row_heights.contains(&2), "sheet {si} row 2 manual");
+        assert!(!late.wb.sheet(si).auto_row_heights.contains(&3), "sheet {si} row 3 manual");
+        assert!((late.wb.sheet(si).rows.size(1) - 42.0).abs() < 0.05);
+        assert!((late.wb.sheet(si).rows.size(2) - 36.0).abs() < 0.05);
+        assert!((late.wb.sheet(si).rows.size(3) - 55.0).abs() < 0.05);
+    }
+
+    // 7. Save `.xlsx` on Host and Late Guest -> reload and verify `customHeight="1"` roundtrip parity!
+    //    (xlsx_load marks rows WITH `ht` and WITHOUT `customHeight="1"` as auto_row_heights,
+    //    and rows WITH `customHeight="1"` as manual.)
+    let host_xlsx = env.path("host_auto_rh.xlsx");
+    let guest_xlsx = env.path("guest_auto_rh.xlsx");
+    sheetcore::xlsx::save_atomic(&host_xlsx, &host.wb).expect("save host xlsx");
+    sheetcore::xlsx::save_atomic(&guest_xlsx, &late.wb).expect("save guest xlsx");
+    for (who, path) in [("host", &host_xlsx), ("late_guest", &guest_xlsx)] {
+        let reloaded = sheetcore::xlsx::load(path).expect("reload saved xlsx");
+        let sh = reloaded.sheet(0);
+        assert!(
+            sh.auto_row_heights.contains(&1),
+            "{who}: auto-grown row 1 must omit customHeight=\"1\" and reload as auto"
+        );
+        assert!(
+            !sh.auto_row_heights.contains(&2),
+            "{who}: manual row 2 must carry customHeight=\"1\" and reload as manual"
+        );
+        assert!(
+            !sh.auto_row_heights.contains(&3),
+            "{who}: manually overridden row 3 must carry customHeight=\"1\" and reload as manual"
+        );
+        assert!((sh.rows.size(1) - 42.0).abs() < 0.25);
+        assert!((sh.rows.size(2) - 36.0).abs() < 0.25);
+        assert!((sh.rows.size(3) - 55.0).abs() < 0.25);
+    }
+
+    late.leave_session();
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn auto_row_heights_mixed_room_downgrades_wire_for_legacy_peer_and_enforces_protection() {
+    let _env = crate::test_env::TestEnv::new("auto-row-heights-legacy-downgrade");
+    let mut wb = Workbook::new_blank();
+    let wrap_sid = wb.styles.intern(sheetcore::style::CellStyle {
+        wrap: true,
+        ..Default::default()
+    });
+    wb.sheets[0].rows.set(1, 40.0);
+    wb.sheets[0].auto_row_heights.insert(1);
+    wb.sheets[0].set(2, 0, cell_text("a\nb\nc"));
+    wb.sheets[0].set_style(2, 0, wrap_sid);
+    wb.sheets[0].set(4, 0, cell_text("w1\nw2\nw3\nw4"));
+    wb.sheets[0].set_style(4, 0, wrap_sid);
+
+    let (mut host, mut guest, port) = connect_room(wb, "auto-rh-mix.xlsx", None);
+
+    // Emit one RowHeightsAuto before legacy peer joins so it lands in host_meta_log for SheetMetaSnapshot!
+    host.autofit_row_for_wrap(2);
+    let h2 = host.wb.sheet(0).rows.size(2);
+    assert!(host.wb.sheet(0).auto_row_heights.contains(&2));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "modern guest gets RowHeightsAuto before legacy peer connects",
+        |p| {
+            (p[1].wb.sheet(0).rows.size(2) - h2).abs() < 0.05
+                && p[1].wb.sheet(0).auto_row_heights.contains(&2)
+        },
+    );
+
+    // Connect a legacy Gen 10 peer that omits `row_height_wire_version` (= 0), keeping the
+    // SAME BufReader across Welcome -> Snapshot so post-Welcome frames are never lost in a
+    // dropped buffer.
+    let jh = std::thread::spawn(move || {
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut w = stream.try_clone().unwrap();
+        let mut r = BufReader::new(stream);
+        let mut ch_line = String::new();
+        r.read_line(&mut ch_line).unwrap();
+        let ch: serde_json::Value = serde_json::from_str(ch_line.trim()).unwrap();
+        let salt = sheetcore::wire::b64_decode(ch["salt"].as_str().unwrap()).unwrap();
+        let room_salt = sheetcore::wire::b64_decode(ch["room_salt"].as_str().unwrap()).unwrap();
+        let rk = sheetcore::wire::RoomKey::derive("b2pw", &room_salt);
+        let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
+        let hello = json!({
+            "t": "Hello", "site": 5, "name": "LegacyGen10", "doc": "auto-rh-mix.xlsx",
+            "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": "g10-legacy-rh-5",
+            "protocol_gen": sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            "min_protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
+            "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
+            "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
+            "table_filter_sync": true, "sort_permutation": true, "palette_styles": true,
+            "binary_v3": false, "compact_v3": false
+        });
+        let mut sealed = sess.seal(&hello.to_string());
+        sealed.push('\n');
+        w.write_all(sealed.as_bytes()).unwrap();
+        w.flush().unwrap();
+        let mut resp_line = String::new();
+        r.read_line(&mut resp_line).unwrap();
+        let welcome: serde_json::Value =
+            serde_json::from_str(&sess.open(resp_line.trim()).unwrap()).unwrap();
+        (r, w, sess, welcome)
+    });
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !jh.is_finished() {
+        host.poll_net();
+        guest.poll_net();
+        assert!(Instant::now() < deadline, "legacy peer handshake timeout");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (mut reader, _writer, mut sess, welcome) = jh.join().unwrap();
+    assert_eq!(welcome["t"], "Welcome", "{welcome}");
+    assert!(
+        welcome.get("row_height_wire_version").is_none(),
+        "Welcome to legacy peer must negotiate row_height_wire_version=0 (omitted), got {welcome}"
+    );
+
+    // Drain initial snapshot frames on legacy peer and assert SheetMetaSnapshot downgraded RowHeightsAuto -> RowHeights!
+    let mut saw_snapshot_row_heights = false;
+    let mut saw_snapshot_done = false;
+    while !saw_snapshot_done {
+        host.poll_net();
+        guest.poll_net();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let plain = sess.open(line.trim()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        if v["t"] == "SheetMetaSnapshot" {
+            let text = v.to_string();
+            assert!(
+                !text.contains("RowHeightsAuto"),
+                "SheetMetaSnapshot to legacy peer must downgrade RowHeightsAuto -> RowHeights, got {text}"
+            );
+            if text.contains("RowHeights") {
+                saw_snapshot_row_heights = true;
+            }
+        }
+        if v["t"] == "Snapshot" && v["ops"].as_array().is_some_and(|a| a.is_empty()) {
+            saw_snapshot_done = true;
+        }
+    }
+    assert!(saw_snapshot_row_heights, "legacy peer must receive downgraded RowHeights in SheetMetaSnapshot");
+
+    // Host emits a live RowHeightsAuto update: modern Guest gets auto ownership, legacy peer gets downgraded RowHeights!
+    host.autofit_row_for_wrap(4);
+    let h4 = host.wb.sheet(0).rows.size(4);
+    assert!(host.wb.sheet(0).auto_row_heights.contains(&4));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "modern guest still receives live RowHeightsAuto in mixed room",
+        |p| {
+            (p[1].wb.sheet(0).rows.size(4) - h4).abs() < 0.05
+                && p[1].wb.sheet(0).auto_row_heights.contains(&4)
+        },
+    );
+    let mut saw_live_downgraded = false;
+    let live_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_live_downgraded && Instant::now() < live_deadline {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let plain = sess.open(line.trim()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        if v["t"] == "SheetMetaOp" {
+            let text = v.to_string();
+            assert!(
+                !text.contains("RowHeightsAuto"),
+                "live SheetMetaOp to legacy peer must downgrade RowHeightsAuto -> RowHeights, got {text}"
+            );
+            if v["kind"].get("RowHeights").is_some() {
+                saw_live_downgraded = true;
+            }
+        }
+    }
+    assert!(saw_live_downgraded, "legacy peer must receive downgraded live RowHeights frame");
+    drop(reader);
+    drop(_writer);
+
+    // Host protects sheet (FormatRows=false) -> Guest sending RowHeightsAuto is rejected and reverted!
+    host.wb.sheets[0].protection = Some(SheetProtection {
+        algorithm: String::new(),
+        hash: String::new(),
+        salt: String::new(),
+        spin: 0,
+        legacy: None,
+        sheet: true,
+        objects: true,
+        scenarios: true,
+        perms: sheetcore::protection::ProtPerms::select_only(),
+    });
+    guest.wb.apply_row_height_changes(0, &[(1, 88.0, false)]);
+    assert!(guest.send_ordered_sheet_meta(0, SheetMetaKind::RowHeightsAuto(vec![(1, 88.0, false)])));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "protected host rejects Guest RowHeightsAuto and reverts both height and auto ownership",
+        |p| {
+            (p[0].wb.sheet(0).rows.size(1) - 40.0).abs() < 0.05
+                && p[0].wb.sheet(0).auto_row_heights.contains(&1)
+                && (p[1].wb.sheet(0).rows.size(1) - 40.0).abs() < 0.05
+                && p[1].wb.sheet(0).auto_row_heights.contains(&1)
+        },
+    );
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn auto_row_heights_meta_edit_same_height_auto_only_undo_redo_collab_sync() {
+    let env = crate::test_env::TestEnv::new("auto-row-heights-meta-auto-only-undo");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(1, 0, cell_text("line1\nline2"));
+    wb.sheets[0].rows.set(1, 42.0);
+    wb.sheets[0].auto_row_heights.insert(1);
+
+    let (mut host, mut guest, _port) = connect_room(wb, "auto-rh-meta-undo.xlsx", None);
+    assert!(host.wb.sheet(0).auto_row_heights.contains(&1));
+    assert!(guest.wb.sheet(0).auto_row_heights.contains(&1));
+
+    // Host performs a same-height manual override on row 1 (42px auto -> 42px manual):
+    // `row_heights` is empty; only `row_height_auto` changes!
+    let changes = host.wb.apply_row_height_changes(0, &[(1, 42.0, false)]);
+    assert_eq!(changes.len(), 1);
+    assert!(!host.wb.sheet(0).auto_row_heights.contains(&1));
+    host.commit_meta_tx(
+        "调整行高",
+        (0, 1, 0),
+        sheetcore::undo::MetaEdit {
+            sheet: 0,
+            row_height_auto: vec![(1, true, false)],
+            ..Default::default()
+        },
+        sheetcore::tx::RecalcScope::None,
+        false,
+        vec![(0, SheetMetaKind::RowHeightsAuto(vec![(1, 42.0, false)]))],
+    );
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest receives same-height auto->manual flip",
+        |p| {
+            (p[1].wb.sheet(0).rows.size(1) - 42.0).abs() < 0.05
+                && !p[1].wb.sheet(0).auto_row_heights.contains(&1)
+        },
+    );
+
+    // Undo on Host -> MetaEdit::apply_with_guard MUST emit RowHeightsAuto(1, 42.0, true) so Guest converges!
+    assert!(crate::structural_ops::apply_undo(&mut *host, false));
+    assert!(host.wb.sheet(0).auto_row_heights.contains(&1));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest restores auto_row_heights on auto-only MetaEdit Undo",
+        |p| {
+            (p[1].wb.sheet(0).rows.size(1) - 42.0).abs() < 0.05
+                && p[1].wb.sheet(0).auto_row_heights.contains(&1)
+        },
+    );
+
+    // Redo on Host -> MetaEdit::apply_with_guard MUST emit RowHeightsAuto(1, 42.0, false) so Guest converges!
+    assert!(crate::structural_ops::apply_undo(&mut *host, true));
+    assert!(!host.wb.sheet(0).auto_row_heights.contains(&1));
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest clears auto_row_heights on auto-only MetaEdit Redo",
+        |p| {
+            (p[1].wb.sheet(0).rows.size(1) - 42.0).abs() < 0.05
+                && !p[1].wb.sheet(0).auto_row_heights.contains(&1)
+        },
+    );
+
+    // Saved .xlsx parity on Host and Guest after Redo (manual -> customHeight="1").
+    let host_xlsx = env.path("host_auto_only_redo.xlsx");
+    let guest_xlsx = env.path("guest_auto_only_redo.xlsx");
+    sheetcore::xlsx::save_atomic(&host_xlsx, &host.wb).expect("save host");
+    sheetcore::xlsx::save_atomic(&guest_xlsx, &guest.wb).expect("save guest");
+    for (who, path) in [("host", &host_xlsx), ("guest", &guest_xlsx)] {
+        let reloaded = sheetcore::xlsx::load(path).expect("reload");
+        assert!(
+            !reloaded.sheet(0).auto_row_heights.contains(&1),
+            "{who}: manual row 1 after Redo must persist customHeight=\"1\""
+        );
+    }
+
+    guest.leave_session();
+    host.leave_session();
+}

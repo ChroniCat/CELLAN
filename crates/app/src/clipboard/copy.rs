@@ -164,6 +164,11 @@ fn compact_selection_merges(
     Some(out)
 }
 
+pub(crate) fn utf8_preview_prefix(text: &str, max_bytes: usize) -> &str {
+    let end = text.floor_char_boundary(text.len().min(max_bytes));
+    &text[..end]
+}
+
 impl SheetApp {
     /// 选区 → Excel/WPS 可粘贴的 HTML 表格（含合并、字体、填充、边框、对齐、公式）。
     pub(crate) fn selection_html(&self, si: usize, rect: (u32, u32, u32, u32)) -> String {
@@ -803,7 +808,7 @@ impl SheetApp {
             }
         }
         if std::env::var("SC_CLIP_LOG").is_ok() {
-            eprintln!("[clip-xmlss] {}", &xmlss[..xmlss.len().min(400)]);
+            eprintln!("[clip-xmlss] {}", utf8_preview_prefix(&xmlss, 400));
         }
         let html_ok = office_clipboard::write_office_clipboard(&xmlss, &html, &tsv);
         if !html_ok {
@@ -919,5 +924,18 @@ mod tests {
         app.do_undo(true);
         assert_eq!(app.wb.sheets[1].value(0, 2), Value::Number(1.0));
         assert_eq!(app.wb.sheets[1].value(18, 2), Value::Number(51.0));
+    }
+
+    #[test]
+    fn xmlss_debug_preview_cjk_straddling_byte_400_does_not_panic() {
+        // 398 ASCII bytes + 3-byte CJK char ('中') straddles byte 400 (bytes 398..401).
+        let mut s = "a".repeat(398);
+        s.push_str("中文表格数据");
+        assert!(!s.is_char_boundary(400));
+        let prefix = utf8_preview_prefix(&s, 400);
+        assert_eq!(prefix.len(), 398);
+        assert!(prefix.is_ascii());
+        // Exact boundary at 401 includes '中'.
+        assert_eq!(utf8_preview_prefix(&s, 401), format!("{}中", "a".repeat(398)));
     }
 }

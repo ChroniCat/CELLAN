@@ -320,6 +320,8 @@ impl TextBoxGeometry {
 struct OverlayLayout {
     #[serde(default = "default_row_axis", skip_serializing_if = "is_default_row_axis")]
     rows: OverlayAxis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_row_heights: Option<Vec<(u32, u32)>>,
     #[serde(default = "default_col_axis", skip_serializing_if = "is_default_col_axis")]
     cols: OverlayAxis,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -352,6 +354,7 @@ impl Default for OverlayLayout {
     fn default() -> Self {
         Self {
             rows: default_row_axis(),
+            auto_row_heights: None,
             cols: default_col_axis(),
             hidden_rows: Vec::new(),
             hidden_rows_user: Vec::new(),
@@ -372,6 +375,7 @@ impl Default for OverlayLayout {
 impl OverlayLayout {
     fn is_default(&self) -> bool {
         is_default_row_axis(&self.rows)
+            && self.auto_row_heights.as_deref().is_none_or(<[_]>::is_empty)
             && is_default_col_axis(&self.cols)
             && self.hidden_rows.is_empty()
             && self.hidden_rows_user.is_empty()
@@ -391,6 +395,7 @@ impl OverlayLayout {
         self.rows
             .spans
             .len()
+            .saturating_add(self.auto_row_heights.as_ref().map_or(0, Vec::len))
             .saturating_add(self.cols.spans.len())
             .saturating_add(self.hidden_rows.len())
             .saturating_add(self.hidden_rows_user.len())
@@ -405,6 +410,10 @@ impl OverlayLayout {
 
     fn valid(&self) -> bool {
         self.rows.valid(crate::sync::MAX_ROWS)
+            && self
+                .auto_row_heights
+                .as_deref()
+                .is_none_or(|v| valid_intervals(v, crate::sync::MAX_ROWS))
             && self.cols.valid(crate::sync::MAX_COLS)
             && valid_intervals(&self.hidden_rows, crate::sync::MAX_ROWS)
             && valid_intervals(&self.hidden_rows_user, crate::sync::MAX_ROWS)
@@ -450,8 +459,22 @@ impl OverlayLayout {
             .map(TextBoxGeometry::read)
             .filter(TextBoxGeometry::valid)
             .collect();
+        let rows = OverlayAxis::capture(&sh.rows);
+        let auto_intervals: Vec<(u32, u32)> = sh
+            .auto_row_heights
+            .intervals()
+            .iter()
+            .copied()
+            .filter(|&(lo, hi)| lo <= hi && hi < crate::sync::MAX_ROWS)
+            .collect();
+        let auto_row_heights = if !is_default_row_axis(&rows) || !auto_intervals.is_empty() {
+            Some(auto_intervals)
+        } else {
+            None
+        };
         Self {
-            rows: OverlayAxis::capture(&sh.rows),
+            rows,
+            auto_row_heights,
             cols: OverlayAxis::capture(&sh.cols),
             hidden_rows: sh
                 .hidden_rows
@@ -495,6 +518,39 @@ impl OverlayLayout {
         if sh.rows != desired_rows {
             sh.rows = desired_rows;
             layout_changed = true;
+        }
+        let clip_to_custom_rows = |intervals: &[(u32, u32)], rows: &crate::layout::Axis| -> HiddenIndices {
+            let mut out = Vec::new();
+            let spans = rows.spans();
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < intervals.len() && j < spans.len() {
+                let (a1, a2) = intervals[i];
+                let (b1, b2) = (spans[j].start, spans[j].end);
+                let lo = a1.max(b1);
+                let hi = a2.min(b2);
+                if lo <= hi {
+                    out.push((lo, hi));
+                }
+                if a2 < b2 {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            HiddenIndices::from_intervals(out)
+        };
+        if let Some(arh) = &self.auto_row_heights {
+            let desired_arh = clip_to_custom_rows(arh, &sh.rows);
+            if sh.auto_row_heights != desired_arh {
+                sh.auto_row_heights = desired_arh;
+                layout_changed = true;
+            }
+        } else if !sh.auto_row_heights.is_empty() {
+            let pruned = clip_to_custom_rows(sh.auto_row_heights.intervals(), &sh.rows);
+            if sh.auto_row_heights != pruned {
+                sh.auto_row_heights = pruned;
+                layout_changed = true;
+            }
         }
         let desired_cols = self.cols.to_axis();
         if sh.cols != desired_cols {
@@ -1796,6 +1852,8 @@ impl SheetOverlay {
             && (!sheet.page_dirty || layout.page == sanitize_page_setup(&sheet.page))
             && (!sheet.layout_dirty
                 || (layout.rows == OverlayAxis::capture(&sheet.rows)
+                    && layout.auto_row_heights.as_deref().unwrap_or(&[])
+                        == sheet.auto_row_heights.intervals()
                     && layout.cols == OverlayAxis::capture(&sheet.cols)
                     && layout.hidden_rows_user == sheet.hidden_rows_user.intervals()
                     && layout.hidden_cols == sheet.hidden_cols.intervals()

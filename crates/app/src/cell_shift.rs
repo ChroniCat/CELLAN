@@ -189,6 +189,12 @@ pub(super) struct ShiftIntro {
     pub(crate) applying_room_subtotal: bool,
     /// True only while applying a host-confirmed `RoomTxPatch::DeleteBandRows` through `execute_local_tx`.
     pub(crate) applying_room_band_delete: bool,
+    /// Active `(room_tx_id, phase)` while applying a RoomTx via `execute_local_tx` so
+    /// `finalize_local_commit` records / replays `xlink_ref_history` under `RoomTx(id)`.
+    pub(crate) active_room_tx_xlink: Option<(u64, CellShiftPhase)>,
+    /// Optional `PortableMoveRange` staged by cut-paste / drag-move right before
+    /// `submit_room_paste_to_cells` / `submit_room_drag`, consumed when building the patch.
+    pub(crate) pending_room_move_range: Option<sheetcore::cell_shift_patch::PortableMoveRange>,
     /// Single-slot Host-local cache of the just-prepared or just-validated `RoomTxPatch`
     /// (`AxisStructural` Forward/Undo/Redo and `ConditionalPaste` Forward/Undo/Redo) so
     /// immediate loopback `NetEvent::CheckRoomTx` (and inline `queue_room_paste` self-check)
@@ -232,6 +238,8 @@ impl ShiftIntro {
         self.applying_room_axis_structural = false;
         self.applying_room_subtotal = false;
         self.applying_room_band_delete = false;
+        self.active_room_tx_xlink = None;
+        self.pending_room_move_range = None;
         self.host_validated_room_tx = None;
         self.history_patch_preverified = false;
         self.clear_peer_shift_tracking();
@@ -1383,11 +1391,11 @@ impl SheetApp {
                 return false;
             }
             self.finish_shift_edit();
-            if let Some(chg) =
+            let ext_changes: Vec<_> =
                 sheetcore::xlinks::ExternalRefChange::from_cell_shift_patch(&patch, redo)
-            {
-                self.propagate_external_ref_changes(&[chg], None);
-            }
+                    .into_iter()
+                    .collect();
+            self.apply_room_tx_external_ref_changes(id, phase, &ext_changes);
             self.finish_room_shift_history(id, phase, patch);
             self.status = if redo {
                 "已重做单元格位移"
@@ -1582,11 +1590,11 @@ impl SheetApp {
             !newer_on_target.contains(&(row, col))
         });
         self.finish_shift_edit();
-        if let Some(chg) =
+        let ext_changes: Vec<_> =
             sheetcore::xlinks::ExternalRefChange::from_cell_shift_patch(&patch, forward)
-        {
-            self.propagate_external_ref_changes(&[chg], None);
-        }
+                .into_iter()
+                .collect();
+        self.apply_room_tx_external_ref_changes(id, phase, &ext_changes);
         if local {
             if let Some(net) = &self.net {
                 net.finish_structure();
@@ -2337,6 +2345,18 @@ impl SheetApp {
         }
     }
 
+    fn with_active_room_tx_xlink<R>(
+        &mut self,
+        id: u64,
+        phase: CellShiftPhase,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let prev = self.doc.collab.shift_intro.active_room_tx_xlink.replace((id, phase));
+        let out = f(self);
+        self.doc.collab.shift_intro.active_room_tx_xlink = prev;
+        out
+    }
+
     fn apply_room_axis_structural_locally(
         &mut self,
         patch: &Arc<RoomTxPatch>,
@@ -2525,7 +2545,9 @@ impl SheetApp {
             let label = patch.label().to_owned();
             if let RoomTxPatch::SheetTab(st) = &*patch {
                 if !st.matches_replica(&self.wb, redo)
-                    || !self.apply_room_sheet_tab_locally(st, redo, &label)
+                    || !self.with_active_room_tx_xlink(id, phase, |app| {
+                        app.apply_room_sheet_tab_locally(st, redo, &label)
+                    })
                 {
                     self.status = "关联工作表已更改，已保留历史记录".into();
                     return false;
@@ -2589,7 +2611,9 @@ impl SheetApp {
                 return false;
             }
             if matches!(*patch, RoomTxPatch::AxisStructural(_)) {
-                if !self.apply_room_axis_structural_locally(&patch, redo, &label) {
+                if !self.with_active_room_tx_xlink(id, phase, |app| {
+                    app.apply_room_axis_structural_locally(&patch, redo, &label)
+                }) {
                     self.status = "关联行列或公式已更改，已保留历史记录".into();
                     return false;
                 }
@@ -2607,7 +2631,9 @@ impl SheetApp {
                     return false;
                 }
                 if !sp.matches_replica(&self.wb, redo)
-                    || !self.apply_room_subtotal_locally(sp, redo, &label)
+                    || !self.with_active_room_tx_xlink(id, phase, |app| {
+                        app.apply_room_subtotal_locally(sp, redo, &label)
+                    })
                 {
                     self.status = "分类汇总区域或关联内容已更改，已保留历史记录".into();
                     return false;
@@ -2622,7 +2648,13 @@ impl SheetApp {
             }
             if let RoomTxPatch::DeleteBandRows(bd) = &*patch {
                 let checked = self.check_band_delete(bd, redo);
-                if checked.is_err() || self.apply_room_band_delete_locally(bd, redo, &label).is_none() {
+                if checked.is_err()
+                    || self
+                        .with_active_room_tx_xlink(id, phase, |app| {
+                            app.apply_room_band_delete_locally(bd, redo, &label)
+                        })
+                        .is_none()
+                {
                     self.status = checked
                         .err()
                         .unwrap_or_else(|| "关联工作表已更改，已保留历史记录".into());
@@ -2644,7 +2676,7 @@ impl SheetApp {
             }
             if is_coord {
                 self.finish_shift_edit();
-                let ext_chg = match &*patch {
+                let ext_changes: Vec<_> = match &*patch {
                     RoomTxPatch::AxisPermute(ap) => {
                         sheetcore::xlinks::ExternalRefChange::from_axis_permute_patch(ap, redo)
                     }
@@ -2652,10 +2684,10 @@ impl SheetApp {
                         sheetcore::xlinks::ExternalRefChange::from_cell_shift_patch(cs, redo)
                     }
                     _ => None,
-                };
-                if let Some(chg) = ext_chg {
-                    self.propagate_external_ref_changes(&[chg], None);
                 }
+                .into_iter()
+                .collect();
+                self.apply_room_tx_external_ref_changes(id, phase, &ext_changes);
             } else {
                 let effects = TxEffects {
                     recalc: RecalcScope::Full,
@@ -2664,6 +2696,15 @@ impl SheetApp {
                     ..TxEffects::default()
                 };
                 self.apply_tx_effects(&label, &effects);
+                if let RoomTxPatch::ConditionalPaste(cp) = &*patch
+                    && cp.move_range().is_some()
+                {
+                    let ext_changes: Vec<_> =
+                        sheetcore::xlinks::ExternalRefChange::from_conditional_paste_patch(cp, redo)
+                            .into_iter()
+                            .collect();
+                    self.apply_room_tx_external_ref_changes(id, phase, &ext_changes);
+                }
             }
             self.finish_room_tx_history_owned(id, phase, patch, false);
             self.status = if redo {
@@ -3401,7 +3442,9 @@ impl SheetApp {
             let names_before: Vec<String> =
                 self.wb.sheets.iter().map(|s| s.name.clone()).collect();
             let biff8 = self.wb.biff8_source.is_some();
-            if !self.apply_room_axis_structural_locally(&patch, forward, &label) {
+            if !self.with_active_room_tx_xlink(id, phase, |app| {
+                app.apply_room_axis_structural_locally(&patch, forward, &label)
+            }) {
                 self.resync_room_cell_shift();
                 return false;
             }
@@ -3533,6 +3576,15 @@ impl SheetApp {
                 if p.reorder_rect().is_some() {
                     self.recalc_filter_hidden_on(p.destination);
                 }
+                if p.move_range().is_some() {
+                    let ext_changes: Vec<_> =
+                        sheetcore::xlinks::ExternalRefChange::from_conditional_paste_patch(
+                            p, forward,
+                        )
+                        .into_iter()
+                        .collect();
+                    self.apply_room_tx_external_ref_changes(id, phase, &ext_changes);
+                }
                 if local {
                     if let Some(net) = &self.net {
                         net.finish_structure();
@@ -3622,11 +3674,11 @@ impl SheetApp {
                 }
                 self.on_live_axis_permute_committed(ap, phase, seq, old_seq, pre_clock);
                 self.finish_shift_edit();
-                if let Some(chg) =
+                let ext_changes: Vec<_> =
                     sheetcore::xlinks::ExternalRefChange::from_axis_permute_patch(ap, forward)
-                {
-                    self.propagate_external_ref_changes(&[chg], None);
-                }
+                        .into_iter()
+                        .collect();
+                self.apply_room_tx_external_ref_changes(id, phase, &ext_changes);
                 if local {
                     if let Some(net) = &self.net {
                         net.finish_structure();
@@ -3663,7 +3715,9 @@ impl SheetApp {
                 let pre_sheets: Vec<String> =
                     self.wb.sheets.iter().map(|s| s.name.clone()).collect();
                 let pre_edit_sheet = self.editor.edit_sheet.unwrap_or(self.sheet_idx);
-                if !self.apply_room_sheet_tab_locally(st, forward, label) {
+                if !self.with_active_room_tx_xlink(id, phase, |app| {
+                    app.apply_room_sheet_tab_locally(st, forward, label)
+                }) {
                     self.resync_room_cell_shift();
                     return false;
                 }
@@ -3856,7 +3910,9 @@ impl SheetApp {
                 let names_before: Vec<String> =
                     self.wb.sheets.iter().map(|s| s.name.clone()).collect();
                 let biff8 = self.wb.biff8_source.is_some();
-                if !self.apply_room_delete_row_intervals_locally(dr, label) {
+                if !self.with_active_room_tx_xlink(id, phase, |app| {
+                    app.apply_room_delete_row_intervals_locally(dr, label)
+                }) {
                     self.resync_room_cell_shift();
                     return false;
                 }
@@ -3907,7 +3963,9 @@ impl SheetApp {
                 let still_selected = self.sheet_idx == sheet
                     && (bd.deletes_within(self.sel_rect())
                         || self.doc.view.extra_sel.iter().any(|&rect| bd.deletes_within(rect)));
-                let Some(detached) = self.apply_room_band_delete_locally(bd, forward, label) else {
+                let Some(detached) = self.with_active_room_tx_xlink(id, phase, |app| {
+                    app.apply_room_band_delete_locally(bd, forward, label)
+                }) else {
                     self.resync_room_cell_shift();
                     return false;
                 };
@@ -3983,7 +4041,9 @@ impl SheetApp {
                 } else {
                     Vec::new()
                 };
-                if !self.apply_room_subtotal_locally(sp, forward, label) {
+                if !self.with_active_room_tx_xlink(id, phase, |app| {
+                    app.apply_room_subtotal_locally(sp, forward, label)
+                }) {
                     self.resync_room_cell_shift();
                     return false;
                 }
