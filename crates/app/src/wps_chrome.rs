@@ -416,6 +416,121 @@ struct SheetTabDrag {
     sheet_id: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SheetTabDropAction {
+    Move { from: usize, to: usize },
+    Copy { from: usize, target: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SheetTabDropTarget {
+    action: SheetTabDropAction,
+    /// 可见落点插入边界在内容坐标系（相对 `scroll_rect.left() - tab_scroll`）中的 X 坐标。
+    indicator_local_x: f32,
+    /// 仅移动模式下用于驱动兄弟标签弹簧让位的悬停可见标签序号。
+    hover_vis: Option<usize>,
+}
+
+fn compute_sheet_tab_drop_impl(
+    len: usize,
+    span: impl Fn(usize) -> (usize, f32, f32),
+    wb_sheet_len: usize,
+    from_vis: usize,
+    local_x: f32,
+    ctrl_copy: bool,
+) -> Option<SheetTabDropTarget> {
+    if len == 0 || from_vis >= len {
+        return None;
+    }
+    let (from, _, _) = span(from_vis);
+    if ctrl_copy {
+        // 按每个可见标签的水平中点划分 `0..=len` 个插入缝隙，对齐 WPS/Excel Ctrl+拖拽复制落点语义
+        let mut lo = 0usize;
+        let mut hi = len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (_, start, width) = span(mid);
+            if start + width * 0.5 < local_x {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let insert_vis = lo;
+        let (target, indicator_local_x) = if insert_vis < len {
+            let (idx, start, _) = span(insert_vis);
+            (idx, start)
+        } else {
+            let (_, last_start, last_w) = span(len - 1);
+            (wb_sheet_len, last_start + last_w)
+        };
+        return Some(SheetTabDropTarget {
+            action: SheetTabDropAction::Copy { from, target },
+            indicator_local_x,
+            hover_vis: None,
+        });
+    }
+
+    for vis_i in 0..len {
+        let (to, start, width) = span(vis_i);
+        if local_x >= start && local_x <= start + width {
+            if vis_i == from_vis {
+                return None;
+            }
+            let indicator_local_x = if from < to {
+                start + width - 1.0
+            } else {
+                start + 1.0
+            };
+            return Some(SheetTabDropTarget {
+                action: SheetTabDropAction::Move { from, to },
+                indicator_local_x,
+                hover_vis: Some(vis_i),
+            });
+        }
+    }
+    let (last_idx, last_start, last_w) = span(len - 1);
+    if local_x > last_start + last_w && from_vis + 1 < len {
+        return Some(SheetTabDropTarget {
+            action: SheetTabDropAction::Move {
+                from,
+                to: last_idx,
+            },
+            indicator_local_x: last_start + last_w - 1.0,
+            hover_vis: Some(len - 1),
+        });
+    }
+    let (first_idx, first_start, _) = span(0);
+    if local_x < first_start && from_vis > 0 {
+        return Some(SheetTabDropTarget {
+            action: SheetTabDropAction::Move {
+                from,
+                to: first_idx,
+            },
+            indicator_local_x: first_start + 1.0,
+            hover_vis: Some(0),
+        });
+    }
+    None
+}
+
+fn compute_sheet_tab_drop(
+    tabs: &[SheetTabLayout],
+    wb_sheet_len: usize,
+    from_vis: usize,
+    local_x: f32,
+    ctrl_copy: bool,
+) -> Option<SheetTabDropTarget> {
+    compute_sheet_tab_drop_impl(
+        tabs.len(),
+        |i| (tabs[i].index, tabs[i].start, tabs[i].width()),
+        wb_sheet_len,
+        from_vis,
+        local_x,
+        ctrl_copy,
+    )
+}
+
 struct SheetTabLayout {
     index: usize,
     label: std::sync::Arc<egui::Galley>,
@@ -1435,6 +1550,561 @@ mod sheet_tab_tests {
         frame(&ctx, &mut app, button_event(plus, true));
         frame(&ctx, &mut app, button_event(plus, false));
         assert_eq!(names(&app), ["B", "C", "A", "D"]);
+    }
+
+    #[test]
+    fn sheet_tab_ctrl_drag_drop_geometry_handles_single_multi_and_hidden_sheets() {
+        let resolve = |spans: &[(usize, f32, f32)], wb_len: usize, from_vis: usize, x: f32, ctrl: bool| {
+            compute_sheet_tab_drop_impl(spans.len(), |i| spans[i], wb_len, from_vis, x, ctrl)
+        };
+
+        // 1) 单工作表：Ctrl+拖到左半边插前、拖到右半边或右侧空白插后；非 Ctrl 无移动目标
+        let single = [(0, 0.0, 80.0)];
+        assert_eq!(
+            resolve(&single, 1, 0, 12.0, true),
+            Some(SheetTabDropTarget {
+                action: SheetTabDropAction::Copy { from: 0, target: 0 },
+                indicator_local_x: 0.0,
+                hover_vis: None,
+            })
+        );
+        assert_eq!(
+            resolve(&single, 1, 0, 52.0, true),
+            Some(SheetTabDropTarget {
+                action: SheetTabDropAction::Copy { from: 0, target: 1 },
+                indicator_local_x: 80.0,
+                hover_vis: None,
+            })
+        );
+        assert_eq!(
+            resolve(&single, 1, 0, 160.0, true),
+            Some(SheetTabDropTarget {
+                action: SheetTabDropAction::Copy { from: 0, target: 1 },
+                indicator_local_x: 80.0,
+                hover_vis: None,
+            })
+        );
+        assert_eq!(resolve(&single, 1, 0, 160.0, false), None);
+
+        // 2) 多工作表：按中点划分所有缝隙，并覆盖末表右侧空白复制与移动
+        let multi = [(0, 0.0, 60.0), (1, 60.0, 60.0), (2, 120.0, 60.0)];
+        assert_eq!(
+            resolve(&multi, 3, 0, 20.0, true).map(|t| (t.action, t.indicator_local_x)),
+            Some((SheetTabDropAction::Copy { from: 0, target: 0 }, 0.0))
+        );
+        assert_eq!(
+            resolve(&multi, 3, 0, 45.0, true).map(|t| (t.action, t.indicator_local_x)),
+            Some((SheetTabDropAction::Copy { from: 0, target: 1 }, 60.0))
+        );
+        assert_eq!(
+            resolve(&multi, 3, 0, 105.0, true).map(|t| (t.action, t.indicator_local_x)),
+            Some((SheetTabDropAction::Copy { from: 0, target: 2 }, 120.0))
+        );
+        assert_eq!(
+            resolve(&multi, 3, 0, 165.0, true).map(|t| (t.action, t.indicator_local_x)),
+            Some((SheetTabDropAction::Copy { from: 0, target: 3 }, 180.0))
+        );
+        assert_eq!(
+            resolve(&multi, 3, 2, 240.0, true).map(|t| (t.action, t.indicator_local_x)),
+            Some((SheetTabDropAction::Copy { from: 2, target: 3 }, 180.0))
+        );
+        // 普通移动语义：拖回自身无操作，拖到 C 中央换位至 2，拖到末表右侧空白换位至末尾，末表拖向右侧无操作
+        assert_eq!(resolve(&multi, 3, 0, 30.0, false), None);
+        assert_eq!(
+            resolve(&multi, 3, 0, 150.0, false).map(|t| (t.action, t.hover_vis)),
+            Some((SheetTabDropAction::Move { from: 0, to: 2 }, Some(2)))
+        );
+        assert_eq!(
+            resolve(&multi, 3, 0, 220.0, false).map(|t| (t.action, t.hover_vis)),
+            Some((SheetTabDropAction::Move { from: 0, to: 2 }, Some(2)))
+        );
+        assert_eq!(resolve(&multi, 3, 2, 220.0, false), None);
+        assert_eq!(
+            resolve(&multi, 3, 2, -4.0, false).map(|t| (t.action, t.hover_vis)),
+            Some((SheetTabDropAction::Move { from: 2, to: 0 }, Some(0)))
+        );
+
+        // 3) 中间夹隐藏表：[Hidden0(0), A(1), Hidden1(2), B(3), Hidden2(4)]
+        let with_hidden = [(1, 0.0, 60.0), (3, 60.0, 60.0)];
+        assert_eq!(
+            resolve(&with_hidden, 5, 0, 10.0, true).map(|t| t.action),
+            Some(SheetTabDropAction::Copy { from: 1, target: 1 })
+        );
+        assert_eq!(
+            resolve(&with_hidden, 5, 0, 75.0, true).map(|t| t.action),
+            Some(SheetTabDropAction::Copy { from: 1, target: 3 })
+        );
+        assert_eq!(
+            resolve(&with_hidden, 5, 0, 160.0, true).map(|t| t.action),
+            Some(SheetTabDropAction::Copy { from: 1, target: 5 })
+        );
+    }
+
+    #[test]
+    fn sheet_tab_ctrl_drag_duplicates_single_and_multi_sheets_with_visual_feedback_undo_and_roundtrip() {
+        use sheetcore::model::{Cell, CellRef};
+        use sheetcore::notes::Note;
+        use sheetcore::style::CellStyle;
+        use sheetcore::Value;
+
+        let env = crate::test_env::TestEnv::new("sheet-tab-ctrl-drag-dup");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        app.wb.sheets[0].name = "财务汇总".into();
+        app.wb.sheets[0].tab_color = Some([0x21, 0x73, 0x46]);
+        let bold_sid = app.wb.styles.intern(CellStyle { bold: true, ..Default::default() });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(125.0), formula: None });
+            sh.set_style(0, 0, bold_sid);
+            sh.set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*2".into()) });
+            sh.notes.insert(
+                CellRef::new(0, 0),
+                Note { r: 0, c: 0, text: "核心指标".into(), author: "会计".into() },
+            );
+        }
+        sheetcore::formula::recalc_all(&mut app.wb);
+        let orig_id = app.wb.sheets[0].identity;
+
+        let ctrl_mods = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
+        let run_bar = |app: &mut SheetApp, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 420.0))),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| app.draw_wps_bottom_bar(ctx),
+            )
+        };
+        let btn = |pos: egui::Pos2, pressed: bool, modifiers: egui::Modifiers| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers,
+                },
+            ]
+        };
+        let names = |app: &SheetApp| app.wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        let settle = |app: &mut SheetApp| {
+            let mut out = run_bar(app, Vec::new(), egui::Modifiers::NONE);
+            for _ in 0..24 {
+                out = run_bar(app, Vec::new(), egui::Modifiers::NONE);
+            }
+            out
+        };
+
+        // 1) 单工作表 Ctrl+拖向右侧（越过标签落到 + 按钮/右侧空白区）
+        let init = run_bar(&mut app, Vec::new(), egui::Modifiers::NONE);
+        let (tab0_rect, _, _) = text_rect(&init, "财务汇总").expect("single sheet tab visible");
+        let plus_rect = ctx.read_response(egui::Id::new("newsheet")).unwrap().rect;
+        let start = tab0_rect.center();
+        let drop_right = egui::pos2(plus_rect.center().x + 6.0, start.y);
+
+        run_bar(&mut app, btn(start, true, ctrl_mods), ctrl_mods);
+        run_bar(&mut app, vec![egui::Event::PointerMoved(start + Vec2::new(14.0, 0.0))], ctrl_mods);
+        let dragging = run_bar(&mut app, vec![egui::Event::PointerMoved(drop_right)], ctrl_mods);
+
+        // 拖拽中尚未提前落盘，但应显示 Copy 光标、+ 徽标圆、落点向下箭头且原标签保持可见（非幽灵隐身）
+        assert_eq!(names(&app), ["财务汇总"], "未松手前不得提前创建副本");
+        assert_eq!(
+            dragging.platform_output.cursor_icon,
+            egui::CursorIcon::Copy,
+            "Ctrl+拖拽工作表期间应显示 Copy 光标"
+        );
+        let label_copies = dragging
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "财务汇总"))
+            .count();
+        assert_eq!(
+            label_copies, 2,
+            "Ctrl+拖拽复制期间应同时渲染原槽位标签与悬浮复制胶囊（不隐身原标签）"
+        );
+        let pal = crate::theme::palette();
+        assert!(
+            dragging.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.fill == pal.accent && c.radius >= 5.0)),
+            "悬浮复制胶囊应绘制主题色圆形 + 复制徽标"
+        );
+        assert!(
+            dragging.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.fill == pal.accent && p.points.len() == 3)),
+            "Ctrl+拖拽复制落点指示条顶部应绘制三角落点箭头"
+        );
+
+        // 松手提交：在右侧复制出一张新表并自动激活，同时不得误触 + 新建空白表
+        run_bar(&mut app, btn(drop_right, false, ctrl_mods), ctrl_mods);
+        assert_eq!(names(&app), ["财务汇总", "财务汇总 (2)"]);
+        assert_eq!(app.sheet_idx, 1, "复制后应自动切换至新工作表");
+        assert_eq!(app.wb.sheets[0].identity, orig_id);
+        assert_ne!(app.wb.sheets[1].identity, orig_id);
+        assert_eq!(app.wb.sheets[1].tab_color, Some([0x21, 0x73, 0x46]));
+        assert_eq!(app.wb.sheets[1].value(0, 0), Value::Number(125.0));
+        assert!(app.wb.styles.get(app.wb.sheets[1].style_of(0, 0)).bold);
+        assert_eq!(app.wb.sheets[1].formula_of(0, 1), Some("=A1*2"));
+        assert_eq!(app.wb.sheets[1].value(0, 1), Value::Number(250.0));
+        assert_eq!(
+            app.wb.sheets[1].notes.get(&CellRef::new(0, 0)).map(|n| n.text.as_str()),
+            Some("核心指标")
+        );
+        assert!(app.status.contains("财务汇总 (2)"), "{}", app.status);
+
+        // 单步撤销与重做均完整可逆
+        assert!(app.apply_undo(false), "Ctrl+Z 应撤销拖出的副本");
+        assert_eq!(names(&app), ["财务汇总"]);
+        assert_eq!(app.sheet_idx, 0);
+        assert!(app.apply_undo(true), "Ctrl+Y 应重做恢复副本");
+        assert_eq!(names(&app), ["财务汇总", "财务汇总 (2)"]);
+        assert_eq!(app.sheet_idx, 1);
+        assert_eq!(app.wb.sheets[1].value(0, 1), Value::Number(250.0));
+
+        // 2) 多工作表任意位置复制：中间插空、末表右侧复制、拖至最前复制
+        app.wb.sheets.push(sheetcore::Sheet::new("利润表"));
+        app.wb.sheets.push(sheetcore::Sheet::new("资产负债表"));
+        let multi_out = settle(&mut app);
+        let tab_rect = |out: &egui::FullOutput, label: &str| text_rect(out, label).unwrap().0;
+
+        // 把「财务汇总」Ctrl+拖到「利润表」右半边 -> 插在「利润表」与「资产负债表」之间
+        let src_sum = tab_rect(&multi_out, "财务汇总").center();
+        let profit = tab_rect(&multi_out, "利润表");
+        let after_profit = egui::pos2(profit.right() - 2.0, profit.center().y);
+        run_bar(&mut app, btn(src_sum, true, ctrl_mods), ctrl_mods);
+        run_bar(&mut app, vec![egui::Event::PointerMoved(src_sum + Vec2::new(14.0, 0.0))], ctrl_mods);
+        run_bar(&mut app, vec![egui::Event::PointerMoved(after_profit)], ctrl_mods);
+        run_bar(&mut app, btn(after_profit, false, ctrl_mods), ctrl_mods);
+        assert_eq!(names(&app), ["财务汇总", "财务汇总 (2)", "利润表", "财务汇总 (3)", "资产负债表"]);
+        assert_eq!(app.sheet_idx, 3);
+
+        // 把最后一张表「资产负债表」Ctrl+拖到其右侧空白区 -> 追加在最末位
+        let after_mid = settle(&mut app);
+        let bs = tab_rect(&after_mid, "资产负债表");
+        let past_last = egui::pos2(bs.right() + 36.0, bs.center().y);
+        run_bar(&mut app, btn(bs.center(), true, ctrl_mods), ctrl_mods);
+        run_bar(&mut app, vec![egui::Event::PointerMoved(bs.center() + Vec2::new(12.0, 0.0))], ctrl_mods);
+        run_bar(&mut app, vec![egui::Event::PointerMoved(past_last)], ctrl_mods);
+        run_bar(&mut app, btn(past_last, false, ctrl_mods), ctrl_mods);
+        assert_eq!(
+            names(&app),
+            ["财务汇总", "财务汇总 (2)", "利润表", "财务汇总 (3)", "资产负债表", "资产负债表 (2)"]
+        );
+        assert_eq!(app.sheet_idx, 5);
+
+        // 先完成新表自动显露，再手动滚回首表位置，把「利润表」Ctrl+拖到首表左边缘 -> 复制到首位（index 0）
+        settle(&mut app);
+        app.doc.view.tab_scroll = 0.0;
+        let before_front = settle(&mut app);
+        let profit_src = tab_rect(&before_front, "利润表").center();
+        let first_left = egui::pos2(tab_rect(&before_front, "财务汇总").left() + 2.0, profit_src.y);
+        run_bar(&mut app, btn(profit_src, true, ctrl_mods), ctrl_mods);
+        run_bar(&mut app, vec![egui::Event::PointerMoved(profit_src - Vec2::new(12.0, 0.0))], ctrl_mods);
+        run_bar(&mut app, vec![egui::Event::PointerMoved(first_left)], ctrl_mods);
+        run_bar(&mut app, btn(first_left, false, ctrl_mods), ctrl_mods);
+        assert_eq!(
+            names(&app),
+            ["利润表 (2)", "财务汇总", "财务汇总 (2)", "利润表", "财务汇总 (3)", "资产负债表", "资产负债表 (2)"]
+        );
+        assert_eq!(app.sheet_idx, 0);
+
+        // 3) 保存并重新打开 .xlsx：顺序、公式、值、样式、批注、标签颜色完整保留
+        let out_path = env.path("ctrl_drag_copied_sheets.xlsx");
+        sheetcore::xlsx::save(&out_path, &app.wb).expect("保存 Ctrl+拖拽复制后的工作簿");
+        let reloaded = sheetcore::xlsx::load(&out_path).expect("重新加载工作簿");
+        let reloaded_names: Vec<String> = reloaded.sheets.iter().map(|s| s.name.clone()).collect();
+        assert_eq!(reloaded_names, names(&app));
+        assert_eq!(reloaded.sheets[2].value(0, 0), Value::Number(125.0));
+        assert_eq!(reloaded.sheets[2].formula_of(0, 1), Some("=A1*2"));
+        assert_eq!(reloaded.sheets[2].tab_color, Some([0x21, 0x73, 0x46]));
+        assert_eq!(
+            reloaded.sheets[2].notes.get(&CellRef::new(0, 0)).map(|n| n.text.as_str()),
+            Some("核心指标")
+        );
+        assert!(reloaded.styles.get(reloaded.sheets[2].style_of(0, 0)).bold);
+    }
+
+    #[test]
+    fn sheet_tab_ctrl_drag_toggles_mid_drag_cancels_cleanly_and_respects_guards() {
+        let env = crate::test_env::TestEnv::new("sheet-tab-ctrl-drag-guards");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        app.wb.sheets = ["A", "B", "C"].map(sheetcore::Sheet::new).into();
+
+        let ctrl_mods = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
+        let run_bar = |app: &mut SheetApp, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(820.0, 420.0))),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| app.draw_wps_bottom_bar(ctx),
+            )
+        };
+        let btn = |pos: egui::Pos2, pressed: bool, modifiers: egui::Modifiers| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers,
+                },
+            ]
+        };
+        let names = |app: &SheetApp| app.wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        let settle = |app: &mut SheetApp| {
+            let mut out = run_bar(app, Vec::new(), egui::Modifiers::NONE);
+            for _ in 0..24 {
+                out = run_bar(app, Vec::new(), egui::Modifiers::NONE);
+            }
+            out
+        };
+
+        // 1) 无 Ctrl 起拖 -> 中途按下 Ctrl 转为复制 -> 松手复制而非移动
+        let out0 = settle(&mut app);
+        let a = text_rect(&out0, "A").unwrap().0.center();
+        let c_rect = text_rect(&out0, "C").unwrap().0;
+        let past_c = egui::pos2(c_rect.right() + 24.0, a.y);
+        run_bar(&mut app, btn(a, true, egui::Modifiers::NONE), egui::Modifiers::NONE);
+        let move_mid = run_bar(
+            &mut app,
+            vec![egui::Event::PointerMoved(a + Vec2::new(14.0, 0.0))],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(move_mid.platform_output.cursor_icon, egui::CursorIcon::Grabbing);
+        let copy_mid = run_bar(&mut app, vec![egui::Event::PointerMoved(past_c)], ctrl_mods);
+        assert_eq!(copy_mid.platform_output.cursor_icon, egui::CursorIcon::Copy);
+        run_bar(&mut app, btn(past_c, false, ctrl_mods), ctrl_mods);
+        assert_eq!(names(&app), ["A", "B", "C", "A (2)"]);
+
+        // 2) 带 Ctrl 起拖 -> 松手前松开 Ctrl 切回移动 -> 仅移动不复制
+        let out1 = settle(&mut app);
+        let a1 = text_rect(&out1, "A").unwrap().0.center();
+        let c1 = text_rect(&out1, "C").unwrap().0.center();
+        run_bar(&mut app, btn(a1, true, ctrl_mods), ctrl_mods);
+        let copy_start = run_bar(&mut app, vec![egui::Event::PointerMoved(a1 + Vec2::new(14.0, 0.0))], ctrl_mods);
+        assert_eq!(copy_start.platform_output.cursor_icon, egui::CursorIcon::Copy);
+        let reverted = run_bar(&mut app, vec![egui::Event::PointerMoved(c1)], egui::Modifiers::NONE);
+        assert_eq!(reverted.platform_output.cursor_icon, egui::CursorIcon::Grabbing);
+        run_bar(&mut app, btn(c1, false, egui::Modifiers::NONE), egui::Modifiers::NONE);
+        assert_eq!(names(&app), ["B", "C", "A", "A (2)"]);
+
+        // 构造一个已存在的重做分支，验证取消/拒绝路径均不破坏重做分支且不推进 doc_gen/历史
+        assert!(app.apply_undo(false));
+        assert_eq!(names(&app), ["A", "B", "C", "A (2)"]);
+        assert!(app.undo.can_redo());
+
+        // 3) Ctrl+拖拽期间按 Esc 取消：原表、doc_gen、历史与重做分支均不变
+        let out2 = settle(&mut app);
+        let gen_before = app.doc_gen;
+        let undo_before = app.undo.depth();
+        let a2 = text_rect(&out2, "A").unwrap().0.center();
+        let c2 = text_rect(&out2, "C").unwrap().0;
+        let right2 = egui::pos2(c2.right() + 20.0, a2.y);
+        run_bar(&mut app, btn(a2, true, ctrl_mods), ctrl_mods);
+        run_bar(&mut app, vec![egui::Event::PointerMoved(right2)], ctrl_mods);
+        run_bar(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl_mods,
+            }],
+            ctrl_mods,
+        );
+        run_bar(&mut app, btn(right2, false, ctrl_mods), ctrl_mods);
+        assert_eq!(names(&app), ["A", "B", "C", "A (2)"]);
+        assert_eq!(app.doc_gen, gen_before);
+        assert_eq!(app.undo.depth(), undo_before);
+        assert!(app.undo.can_redo(), "Esc 取消不得清空重做分支");
+
+        // 4) Ctrl+拖到标签栏外（上方网格区域）释放：取消且保留重做分支
+        run_bar(&mut app, btn(a2, true, ctrl_mods), ctrl_mods);
+        run_bar(&mut app, vec![egui::Event::PointerMoved(a2 + Vec2::new(14.0, 0.0))], ctrl_mods);
+        run_bar(&mut app, btn(egui::pos2(20.0, 60.0), false, ctrl_mods), ctrl_mods);
+        assert_eq!(names(&app), ["A", "B", "C", "A (2)"]);
+        assert_eq!(app.doc_gen, gen_before);
+        assert!(app.undo.can_redo(), "拖出底栏取消不得清空重做分支");
+
+        // 5) Ctrl+单击（无拖动）仍触发工作组多选，不得误复制
+        app.switch_sheet_view(0);
+        let out3 = settle(&mut app);
+        let b3 = text_rect(&out3, "B").unwrap().0.center();
+        run_bar(&mut app, btn(b3, true, ctrl_mods), ctrl_mods);
+        run_bar(&mut app, btn(b3, false, ctrl_mods), ctrl_mods);
+        assert_eq!(names(&app), ["A", "B", "C", "A (2)"], "Ctrl+单击不得触发复制");
+        assert!(app.interaction.selected_sheets.contains(&0) && app.interaction.selected_sheets.contains(&1));
+        app.interaction.clear_sheet_group();
+
+        // 6) 工作簿结构保护开启时，Ctrl+拖拽被拒绝且不推进 doc_gen/不破坏重做分支
+        app.wb.protection = Some(sheetcore::protection::WorkbookProtection {
+            lock_structure: true,
+            ..Default::default()
+        });
+        let out4 = settle(&mut app);
+        let gen_locked = app.doc_gen;
+        let a4 = text_rect(&out4, "A").unwrap().0.center();
+        let right4 = egui::pos2(text_rect(&out4, "A (2)").unwrap().0.right() + 20.0, a4.y);
+        run_bar(&mut app, btn(a4, true, ctrl_mods), ctrl_mods);
+        run_bar(&mut app, vec![egui::Event::PointerMoved(right4)], ctrl_mods);
+        run_bar(&mut app, btn(right4, false, ctrl_mods), ctrl_mods);
+        assert_eq!(names(&app), ["A", "B", "C", "A (2)"]);
+        assert_eq!(app.doc_gen, gen_locked);
+        assert!(app.undo.can_redo());
+        app.wb.protection = None;
+
+        // 7) 公式点选引用模式（=1+）下，Ctrl+拖拽标签不会误复制或破坏公式草稿
+        app.begin_edit(Some("=1+".into()));
+        let out5 = settle(&mut app);
+        let a5 = text_rect(&out5, "A").unwrap().0.center();
+        let right5 = egui::pos2(text_rect(&out5, "A (2)").unwrap().0.right() + 20.0, a5.y);
+        run_bar(&mut app, btn(a5, true, ctrl_mods), ctrl_mods);
+        run_bar(&mut app, vec![egui::Event::PointerMoved(right5)], ctrl_mods);
+        run_bar(&mut app, btn(right5, false, ctrl_mods), ctrl_mods);
+        assert_eq!(names(&app), ["A", "B", "C", "A (2)"]);
+        assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=1+"));
+        app.cancel_edit();
+
+        // 8) 中间存在隐藏工作表时，Ctrl+拖放到两张可见表之间正确插入且保留隐藏表
+        app.wb.sheets = ["一月", "隐藏表", "二月"].map(sheetcore::Sheet::new).into();
+        app.wb.sheets[1].hidden = true;
+        app.sheet_idx = 0;
+        let out6 = settle(&mut app);
+        let m1 = text_rect(&out6, "一月").unwrap().0;
+        let m2 = text_rect(&out6, "二月").unwrap().0;
+        let between = egui::pos2(m2.left() + 2.0, m1.center().y);
+        run_bar(&mut app, btn(m1.center(), true, ctrl_mods), ctrl_mods);
+        run_bar(&mut app, vec![egui::Event::PointerMoved(m1.center() + Vec2::new(14.0, 0.0))], ctrl_mods);
+        run_bar(&mut app, vec![egui::Event::PointerMoved(between)], ctrl_mods);
+        run_bar(&mut app, btn(between, false, ctrl_mods), ctrl_mods);
+        let visible_names: Vec<String> = app
+            .wb
+            .sheets
+            .iter()
+            .filter(|s| !s.hidden)
+            .map(|s| s.name.clone())
+            .collect();
+        assert_eq!(visible_names, ["一月", "一月 (2)", "二月"]);
+        assert!(app.wb.sheets.iter().any(|s| s.name == "隐藏表" && s.hidden));
+    }
+
+    #[test]
+    fn sheet_tab_ctrl_drag_tcp_collab_converges_and_respects_structure_lock() {
+        use sheetcore::model::Cell;
+        use sheetcore::Value;
+        let env = crate::test_env::TestEnv::new("sheet-tab-ctrl-drag-collab");
+        let baseline = |wb: &mut sheetcore::Workbook| {
+            // `sort_apps_with_baseline` 预置了 A1=2（粗体）、A2=1，这里在 B1 增加公式验证跨端复制重算
+            wb.sheet_mut(0).set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*3".into()) });
+            sheetcore::formula::recalc_all(wb);
+        };
+        let (mut host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&env, baseline);
+        assert!(guest.net.as_ref().unwrap().supports_sheet_tab_tx());
+
+        let guest_ctx = egui::Context::default();
+        let host_ctx = egui::Context::default();
+        let ctrl_mods = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
+        let run_bar = |ctx: &egui::Context, app: &mut SheetApp, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(820.0, 420.0))),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| app.draw_wps_bottom_bar(ctx),
+            )
+        };
+        let btn = |pos: egui::Pos2, pressed: bool, modifiers: egui::Modifiers| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers,
+                },
+            ]
+        };
+
+        // 1) 访客端通过真实底栏手势按住 Ctrl 将唯一工作表 Sheet1 拖到右侧复制
+        let init = run_bar(&guest_ctx, &mut guest, Vec::new(), egui::Modifiers::NONE);
+        let tab0 = text_rect(&init, "Sheet1").expect("Sheet1 tab visible").0;
+        let drop_right = egui::pos2(tab0.right() + 28.0, tab0.center().y);
+        run_bar(&guest_ctx, &mut guest, btn(tab0.center(), true, ctrl_mods), ctrl_mods);
+        run_bar(&guest_ctx, &mut guest, vec![egui::Event::PointerMoved(tab0.center() + Vec2::new(14.0, 0.0))], ctrl_mods);
+        run_bar(&guest_ctx, &mut guest, vec![egui::Event::PointerMoved(drop_right)], ctrl_mods);
+        run_bar(&guest_ctx, &mut guest, btn(drop_right, false, ctrl_mods), ctrl_mods);
+
+        crate::data_reorder::until(&mut host, &mut guest, |h, g| {
+            [h, g].iter().all(|app| {
+                app.wb.sheets.len() == 2
+                    && app.wb.sheets[0].name == "Sheet1"
+                    && app.wb.sheets[1].name == "Sheet1 (2)"
+                    && app.wb.sheets[1].value(0, 0) == Value::Number(2.0)
+                    && app.wb.sheets[1].value(0, 1) == Value::Number(6.0)
+                    && !app.net.as_ref().unwrap().pending_structure()
+            })
+        });
+        assert_eq!(guest.sheet_idx, 1, "协作确认后发起方应切换至新复制的工作表");
+        assert!(
+            guest.status.contains("协作期间不支持结构撤销"),
+            "SheetTabOp::Duplicate 遵循既有房间拓扑不可逆契约: {}",
+            guest.status
+        );
+        assert!(!guest.undo.can_undo());
+
+        // 2) 主持端通过真实底栏手势按住 Ctrl 将 Sheet1 (2) 拖到首位之前复制，两端收敛一致
+        let host_init = run_bar(&host_ctx, &mut host, Vec::new(), egui::Modifiers::NONE);
+        let h_tab0 = text_rect(&host_init, "Sheet1").expect("host Sheet1 visible").0;
+        let h_tab1 = text_rect(&host_init, "Sheet1 (2)").expect("host Sheet1 (2) visible").0;
+        let drop_front = egui::pos2(h_tab0.left() + 2.0, h_tab0.center().y);
+        run_bar(&host_ctx, &mut host, btn(h_tab1.center(), true, ctrl_mods), ctrl_mods);
+        run_bar(&host_ctx, &mut host, vec![egui::Event::PointerMoved(h_tab1.center() - Vec2::new(14.0, 0.0))], ctrl_mods);
+        run_bar(&host_ctx, &mut host, vec![egui::Event::PointerMoved(drop_front)], ctrl_mods);
+        run_bar(&host_ctx, &mut host, btn(drop_front, false, ctrl_mods), ctrl_mods);
+
+        crate::data_reorder::until(&mut host, &mut guest, |h, g| {
+            [h, g].iter().all(|app| {
+                app.wb.sheets.len() == 3
+                    && app.wb.sheets[0].name == "Sheet1 (2) (2)"
+                    && app.wb.sheets[1].name == "Sheet1"
+                    && app.wb.sheets[2].name == "Sheet1 (2)"
+                    && app.wb.sheets[0].value(0, 1) == Value::Number(6.0)
+                    && !app.net.as_ref().unwrap().pending_structure()
+            })
+        });
+
+        // 3) 工作簿结构保护开启后，访客端 Ctrl+拖拽被拒绝且两端均无副作用
+        host.wb.protection = Some(sheetcore::protection::WorkbookProtection {
+            lock_structure: true,
+            ..Default::default()
+        });
+        guest.wb.protection = host.wb.protection.clone();
+        let locked_out = run_bar(&guest_ctx, &mut guest, Vec::new(), egui::Modifiers::NONE);
+        let tab2 = text_rect(&locked_out, "Sheet1 (2)").unwrap().0;
+        let drop_far = egui::pos2(tab2.right() + 28.0, tab2.center().y);
+        run_bar(&guest_ctx, &mut guest, btn(tab2.center(), true, ctrl_mods), ctrl_mods);
+        run_bar(&guest_ctx, &mut guest, vec![egui::Event::PointerMoved(drop_far)], ctrl_mods);
+        run_bar(&guest_ctx, &mut guest, btn(drop_far, false, ctrl_mods), ctrl_mods);
+        for _ in 0..8 {
+            host.poll_net();
+            guest.poll_net();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(host.wb.sheets.len(), 3);
+        assert_eq!(guest.wb.sheets.len(), 3);
+        guest.leave_session();
+        host.leave_session();
     }
 
     #[test]
@@ -5195,8 +5865,11 @@ impl SheetApp {
                 );
                 let mut goto: Option<usize> = None;
                 let mut ren: Option<(usize, String)> = None;
-                let mut move_sheet = None;
+                let mut pending_drop: Option<(SheetTabDropAction, u64, f32)> = None;
                 let structure_unavailable = self.sheet_structure_unavailable_reason();
+                let can_drag_sheets = structure_unavailable.is_none()
+                    && !self.can_switch_target_for_formula_ref()
+                    && self.editor.wiz_pick.is_none();
 
                 let split_x = (rect.left() + rect.width() * ratio)
                     .clamp(rect.left() + 180.0, (rect.right() - 160.0).max(rect.left() + 180.0));
@@ -5397,8 +6070,8 @@ impl SheetApp {
                     self.doc.view.tab_scroll = dest.clamp(0.0, max_tab_scroll);
                 }
 
-                // 底栏工作表标签拖拽微动效状态：兄弟标签弹簧让位 + 悬浮拖拽胶囊 + 松手丝滑落位
-                // 保持“松手才提交一次 swap_sheet_positions”的不变量，不破坏撤销栈与局域网协同协议。
+                // 底栏工作表标签拖拽微动效状态：兄弟标签弹簧让位 + 悬浮拖拽胶囊 + Ctrl+拖拽复制 + 松手丝滑落位
+                // 保持“松手才提交一次 swap_sheet_positions / copy_sheet_to”的不变量，不破坏撤销栈与局域网协同协议。
                 let sheet_anim_id = egui::Id::new("wps_sheet_tab_anim_state");
                 let mut sheet_anim = ctx.data_mut(|d| {
                     d.get_temp::<SheetTabAnimState>(sheet_anim_id).unwrap_or_default()
@@ -5421,22 +6094,54 @@ impl SheetApp {
                     }
                 }
 
-                let (pointer_pos, press_origin, dt) = ctx.input(|i| {
+                let (pointer_pos, press_origin, dt, ctrl_copy, primary_down, primary_released, esc_pressed) = ctx.input(|i| {
+                    let release_ctrl = i.events.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            egui::Event::PointerButton {
+                                button: egui::PointerButton::Primary,
+                                pressed: false,
+                                modifiers,
+                                ..
+                            } if modifiers.ctrl || modifiers.command
+                        )
+                    });
                     (
                         i.pointer.interact_pos(),
                         i.pointer.press_origin(),
                         i.unstable_dt,
+                        i.modifiers.ctrl || i.modifiers.command || release_ctrl,
+                        i.pointer.primary_down(),
+                        i.pointer.button_released(egui::PointerButton::Primary),
+                        i.key_pressed(Key::Escape),
                     )
                 });
-                let active_drag_id = if structure_unavailable.is_none() {
+                let mut active_drag_id = if can_drag_sheets {
                     egui::DragAndDrop::payload::<SheetTabDrag>(ctx)
                         .filter(|s| s.doc_uid == self.doc_uid)
                         .map(|s| s.sheet_id)
                 } else {
                     None
                 };
+                if active_drag_id.is_some() && (esc_pressed || (!primary_down && !primary_released)) {
+                    egui::DragAndDrop::clear_payload(ctx);
+                    if esc_pressed {
+                        ctx.input_mut(|i| {
+                            let mods = i.modifiers;
+                            i.consume_key(mods, Key::Escape);
+                        });
+                    }
+                    active_drag_id = None;
+                    sheet_anim.dragged_sheet_id = None;
+                }
 
-                // 若上一帧刚完成松手换位，用上一帧视觉 X 与新槽位 X 的差值作为初始弹簧偏移，让松手落位完全无跳变
+                // 落点区域覆盖标签滚动区、右侧新建按钮槽位及底栏右延伸区（含上下 12px 水平拖动容差）；拖出至上方网格区释放则取消。
+                let tab_drop_rect = Rect::from_min_max(
+                    egui::pos2(scroll_rect.left() - 8.0, left_rect.top() - 12.0),
+                    egui::pos2(rect.right(), left_rect.bottom() + 12.0),
+                );
+
+                // 若上一帧刚完成松手换位或复制，用上一帧视觉 X 与新槽位 X 的差值作为初始弹簧偏移，让松手落位完全无跳变
                 if !sheet_anim.pending_settle_x.is_empty() {
                     let pending = std::mem::take(&mut sheet_anim.pending_settle_x);
                     for tab in &sheet_tabs {
@@ -5448,9 +6153,9 @@ impl SheetApp {
                     }
                 }
 
-                // 拖拽至长标签条左右边缘时自动缓速平移，方便跨多表重排
+                // 拖拽至长标签条左右边缘时自动缓速平移，方便跨多表重排或跨表复制
                 if active_drag_id.is_some() && overflow {
-                    if let Some(p) = pointer_pos.filter(|p| scroll_rect.expand2(Vec2::new(8.0, 12.0)).contains(*p)) {
+                    if let Some(p) = pointer_pos.filter(|p| tab_drop_rect.contains(*p)) {
                         let edge = 26.0;
                         let step_dt = dt.clamp(0.0, 0.05);
                         if p.x < scroll_rect.left() + edge && self.doc.view.tab_scroll > 0.0 {
@@ -5468,12 +6173,14 @@ impl SheetApp {
                 let from_vis = active_drag_id.and_then(|sid| {
                     sheet_tabs.iter().position(|t| self.wb.sheets[t.index].identity == sid)
                 });
-                let hover_vis = from_vis.and_then(|_| {
-                    let p = pointer_pos.filter(|p| scroll_rect.contains(*p))?;
+                let hover_vis = from_vis.and_then(|from| {
+                    if ctrl_copy {
+                        return None;
+                    }
+                    let p = pointer_pos.filter(|p| tab_drop_rect.contains(*p))?;
                     let local_x = p.x - scroll_rect.left() + self.doc.view.tab_scroll;
-                    sheet_tabs
-                        .iter()
-                        .position(|t| local_x >= t.start && local_x <= t.start + t.width())
+                    compute_sheet_tab_drop(&sheet_tabs, self.wb.sheets.len(), from, local_x, false)
+                        .and_then(|t| t.hover_vis)
                 });
                 let dragged_w = from_vis.map_or(0.0, |idx| sheet_tabs[idx].width());
                 // 仅在拖拽让位或已有未收敛弹簧偏移时才写入/步进 `sheet_anim.offsets`，
@@ -5502,7 +6209,6 @@ impl SheetApp {
                 } else {
                     Vec::new()
                 };
-                let mut drop_indicator: Option<(f32, Rect)> = None;
                 let mut dragged_source_rect: Option<Rect> = None;
                 let tab_scroll_gliding = tab_scroll_state
                     .target
@@ -5558,6 +6264,7 @@ impl SheetApp {
                                 let is_grouped = self.interaction.selected_sheets.len() > 1
                                     && self.interaction.selected_sheets.contains(&i);
                                 let is_dragged_tab = active_drag_id == Some(sid);
+                                let ghost_source = is_dragged_tab && !ctrl_copy;
                                 let visual_dx = if is_dragged_tab {
                                     0.0
                                 } else {
@@ -5574,7 +6281,7 @@ impl SheetApp {
                                             is_grouped,
                                             tab_color,
                                             visual_dx,
-                                            is_dragged_tab,
+                                            ghost_source,
                                             suppress_tab_hover,
                                         )
                                     })
@@ -5588,21 +6295,9 @@ impl SheetApp {
                                 if resp.gained_focus() {
                                     resp.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
                                 }
-                                if structure_unavailable.is_none() {
-                                    if resp.drag_started_by(egui::PointerButton::Primary) {
-                                        resp.dnd_set_drag_payload(SheetTabDrag { doc_uid: self.doc_uid, sheet_id: sid });
-                                        newly_started_drag = Some((vis_i, resp.rect));
-                                    }
-                                    if let Some(source) = resp.dnd_hover_payload::<SheetTabDrag>().filter(|s| s.doc_uid == self.doc_uid) {
-                                        if let Some(from) = self.wb.sheets.iter().position(|sheet| sheet.identity == source.sheet_id).filter(|&from| from != i) {
-                                            let x = if from < i { resp.rect.right() - 1.0 } else { resp.rect.left() + 1.0 };
-                                            drop_indicator = Some((x, resp.rect));
-                                            if ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
-                                                && resp.dnd_release_payload::<SheetTabDrag>().is_some() {
-                                                move_sheet = Some((from, i));
-                                            }
-                                        }
-                                    }
+                                if can_drag_sheets && !esc_pressed && resp.drag_started_by(egui::PointerButton::Primary) {
+                                    resp.dnd_set_drag_payload(SheetTabDrag { doc_uid: self.doc_uid, sheet_id: sid });
+                                    newly_started_drag = Some((vis_i, resp.rect));
                                 }
                                 if resp.clicked() {
                                     let (ctrl, shift) = ui.input(|ip| (ip.modifiers.command, ip.modifiers.shift));
@@ -5718,7 +6413,6 @@ impl SheetApp {
                     }
                 }
 
-                // 渲染工作表拖拽悬浮胶囊 + 柔和落点预览与圆头插入指示条
                 let effective_drag_vis = if let Some((vis_i, src_rect)) = newly_started_drag {
                     let sid = self.wb.sheets[sheet_tabs[vis_i].index].identity;
                     let start_px = press_origin.or(pointer_pos).map_or(src_rect.center().x, |p| p.x);
@@ -5730,64 +6424,52 @@ impl SheetApp {
                 } else {
                     from_vis
                 };
-
-                let is_sheet_dragging = effective_drag_vis.is_some() && move_sheet.is_none();
+                let drop_target = effective_drag_vis.and_then(|drag_vis| {
+                    let p = pointer_pos.filter(|p| tab_drop_rect.contains(*p))?;
+                    let local_x = p.x - scroll_rect.left() + self.doc.view.tab_scroll;
+                    compute_sheet_tab_drop(&sheet_tabs, self.wb.sheets.len(), drag_vis, local_x, ctrl_copy)
+                });
+                let is_sheet_dragging = effective_drag_vis.is_some() && !primary_released;
                 let sheet_lift_t = ui_kit::anim_drag_lift(
                     ctx,
                     egui::Id::new(("wps_sheet_drag_lift", self.doc_uid)),
                     is_sheet_dragging,
                 );
+                let mut drag_overlay: Option<(usize, f32, f32, Option<f32>)> = None;
                 if let Some(drag_vis) = effective_drag_vis {
                     let tab = &sheet_tabs[drag_vis];
                     let i = tab.index;
                     let sid = self.wb.sheets[i].identity;
                     let w = tab.width();
                     let min_x = scroll_rect.left() - 2.0;
-                    let max_x = (scroll_rect.left() + tab_end - w + 2.0)
-                        .min(scroll_rect.right() - w + 2.0)
-                        .max(min_x);
-                    let default_x = dragged_source_rect.map_or(scroll_rect.left() - self.doc.view.tab_scroll + tab.start, |r| r.left());
+                    let max_x = if ctrl_copy {
+                        (scroll_rect.left() - self.doc.view.tab_scroll + tab_end + 2.0)
+                            .min(left_rect.right() - w + 2.0)
+                            .max(min_x)
+                    } else {
+                        (scroll_rect.left() - self.doc.view.tab_scroll + tab_end - w + 2.0)
+                            .min(scroll_rect.right() - w + 2.0)
+                            .max(min_x)
+                    };
+                    let default_x = dragged_source_rect
+                        .map_or(scroll_rect.left() - self.doc.view.tab_scroll + tab.start, |r| r.left());
                     let pill_x = pointer_pos
                         .map_or(default_x, |p| p.x - sheet_anim.grab_offset_x)
                         .clamp(min_x, max_x);
                     sheet_anim.pill_x = pill_x;
 
-                    let overlay_painter = ui.painter().with_clip_rect(scroll_rect.expand2(Vec2::new(6.0, 6.0)));
-                    if let Some((ind_x, ind_rect)) = drop_indicator {
-                        let ind = Rect::from_min_max(
-                            egui::pos2(ind_x - 1.25, ind_rect.top() + 5.0),
-                            egui::pos2(ind_x + 1.25, ind_rect.bottom() - 5.0),
-                        );
-                        overlay_painter.rect_filled(ind, 1.25, pal.accent);
-                    }
-                    if move_sheet.is_none() {
-                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                        let pill_rect = Rect::from_min_size(
-                            egui::pos2(pill_x, scroll_rect.top()),
-                            Vec2::new(w, tokens::size::SHEET_TAB_H),
-                        );
-                        let is_grouped = self.interaction.selected_sheets.len() > 1 && self.interaction.selected_sheets.contains(&i);
-                        ui_kit::paint_sheet_tab_face(
-                            &overlay_painter,
-                            pill_rect,
-                            tab.label.clone(),
-                            self.sheet_idx == i,
-                            is_grouped,
-                            0.0,
-                            sheet_lift_t.max(0.15),
-                            self.wb.sheets[i].tab_color,
-                        );
-                    } else {
-                        // 松手提交移动：保存所有标签当前视觉 X，下一帧无缝接力弹簧落位
-                        for (rec_sid, rec_rect, rec_dx) in &tab_rects {
-                            let vx = if *rec_sid == sid {
-                                pill_x
-                            } else {
-                                rec_rect.left() + *rec_dx
-                            };
-                            sheet_anim.pending_settle_x.insert(*rec_sid, vx);
+                    if primary_released {
+                        let _ = egui::DragAndDrop::take_payload::<SheetTabDrag>(ctx);
+                        if let Some(target) = drop_target {
+                            pending_drop = Some((target.action, sid, pill_x));
                         }
                         sheet_anim.dragged_sheet_id = None;
+                    } else {
+                        let ind_x = drop_target.map(|t| {
+                            (scroll_rect.left() - self.doc.view.tab_scroll + t.indicator_local_x)
+                                .clamp(scroll_rect.left() + 1.5, scroll_rect.right() - 1.5)
+                        });
+                        drag_overlay = Some((drag_vis, pill_x, w, ind_x));
                     }
                 } else {
                     sheet_anim.dragged_sheet_id = None;
@@ -5916,11 +6598,19 @@ impl SheetApp {
                 let plus_x = (scroll_rect.left() + tab_end).min(content_right);
                 let nb = Rect::from_min_size(egui::pos2(plus_x, left_rect.top() + 1.0), Vec2::new(28.0, 30.0));
                 let can_add = structure_unavailable.is_none();
-                let nresp = ui.interact(nb, egui::Id::new("newsheet"), if can_add { Sense::click() } else { Sense::hover() });
+                let nresp = ui.interact(
+                    nb,
+                    egui::Id::new("newsheet"),
+                    if can_add && !is_sheet_dragging { Sense::click() } else { Sense::hover() },
+                );
                 ui_kit::a11y_name(&nresp, crate::i18n::pick("新建工作表", "New worksheet"), can_add, None);
                 ui_kit::focus_ring(ui, &nresp, nb.shrink(3.0), 3.0);
-                let add_hov = ui_kit::anim_hover(ctx, nresp.id.with("hov"), nresp.hovered() && can_add);
-                let add_bg = if nresp.is_pointer_button_down_on() && can_add {
+                let add_hov = ui_kit::anim_hover(
+                    ctx,
+                    nresp.id.with("hov"),
+                    !is_sheet_dragging && nresp.hovered() && can_add,
+                );
+                let add_bg = if !is_sheet_dragging && nresp.is_pointer_button_down_on() && can_add {
                     pal.pressed
                 } else {
                     ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover_on_page, add_hov)
@@ -5939,12 +6629,51 @@ impl SheetApp {
                     Icon::Plus,
                     add_col,
                 );
-                if nresp
-                    .on_hover_text(structure_unavailable.unwrap_or_else(|| crate::i18n::pick("新建工作表", "New worksheet")))
-                    .clicked()
+                if !is_sheet_dragging
+                    && nresp
+                        .on_hover_text(structure_unavailable.unwrap_or_else(|| crate::i18n::pick("新建工作表", "New worksheet")))
+                        .clicked()
                     && can_add
                 {
                     self.add_sheet();
+                }
+
+                // 在 `+` 新建按钮之后绘制工作表拖拽悬浮胶囊、复制 `+` 徽标与落点指示条，保证拖至末表右侧时清晰浮于最顶层
+                if let Some((drag_vis, pill_x, w, ind_x)) = drag_overlay {
+                    let tab = &sheet_tabs[drag_vis];
+                    let i = tab.index;
+                    let overlay_clip = Rect::from_min_max(
+                        egui::pos2(scroll_rect.left() - 6.0, scroll_rect.top() - 6.0),
+                        egui::pos2(left_rect.right() + 4.0, scroll_rect.bottom() + 6.0),
+                    );
+                    let overlay_painter = ui.painter().with_clip_rect(overlay_clip);
+                    if let Some(x) = ind_x {
+                        ui_kit::paint_sheet_tab_drop_indicator(&overlay_painter, x, scroll_rect, ctrl_copy);
+                    }
+                    ctx.set_cursor_icon(if ctrl_copy {
+                        egui::CursorIcon::Copy
+                    } else {
+                        egui::CursorIcon::Grabbing
+                    });
+                    let pill_rect = Rect::from_min_size(
+                        egui::pos2(pill_x, scroll_rect.top()),
+                        Vec2::new(w, tokens::size::SHEET_TAB_H),
+                    );
+                    let is_grouped = self.interaction.selected_sheets.len() > 1
+                        && self.interaction.selected_sheets.contains(&i);
+                    ui_kit::paint_sheet_tab_face(
+                        &overlay_painter,
+                        pill_rect,
+                        tab.label.clone(),
+                        self.sheet_idx == i,
+                        is_grouped,
+                        0.0,
+                        sheet_lift_t.max(0.15),
+                        self.wb.sheets[i].tab_color,
+                    );
+                    if ctrl_copy {
+                        ui_kit::paint_sheet_tab_copy_badge(&overlay_painter, pill_rect);
+                    }
                 }
 
                 // 中央可拖动分割条
@@ -6043,8 +6772,53 @@ impl SheetApp {
                         .on_external_scroll(true, clamped_sx, hb.content_max_scroll);
                 }
 
-                if let Some((from, to)) = move_sheet {
-                    self.swap_sheet_positions(from, to);
+                if let Some((drop_action, dragged_sid, drop_pill_x)) = pending_drop {
+                    match drop_action {
+                        SheetTabDropAction::Move { from, to } => {
+                            if self.swap_sheet_positions(from, to)
+                                && self.wb.sheets.get(to).is_some_and(|s| s.identity == dragged_sid)
+                            {
+                                ctx.data_mut(|d| {
+                                    let mut anim = d
+                                        .get_temp::<SheetTabAnimState>(sheet_anim_id)
+                                        .unwrap_or_default();
+                                    if anim.doc_uid == self.doc_uid {
+                                        for (rec_sid, rec_rect, rec_dx) in &tab_rects {
+                                            let vx = if *rec_sid == dragged_sid {
+                                                drop_pill_x
+                                            } else {
+                                                rec_rect.left() + *rec_dx
+                                            };
+                                            anim.pending_settle_x.insert(*rec_sid, vx);
+                                        }
+                                        d.insert_temp(sheet_anim_id, anim);
+                                    }
+                                });
+                            }
+                        }
+                        SheetTabDropAction::Copy { from, target } => {
+                            let prev_len = self.wb.sheets.len();
+                            if self.copy_sheet_to(from, target) && self.wb.sheets.len() == prev_len + 1 {
+                                let inserted_idx = target.min(prev_len);
+                                let new_sid = self.wb.sheets.get(inserted_idx).map(|s| s.identity);
+                                ctx.data_mut(|d| {
+                                    let mut anim = d
+                                        .get_temp::<SheetTabAnimState>(sheet_anim_id)
+                                        .unwrap_or_default();
+                                    if anim.doc_uid == self.doc_uid {
+                                        for (rec_sid, rec_rect, rec_dx) in &tab_rects {
+                                            anim.pending_settle_x
+                                                .insert(*rec_sid, rec_rect.left() + *rec_dx);
+                                        }
+                                        if let Some(nsid) = new_sid {
+                                            anim.pending_settle_x.insert(nsid, drop_pill_x);
+                                        }
+                                        d.insert_temp(sheet_anim_id, anim);
+                                    }
+                                });
+                            }
+                        }
+                    }
                 }
                 if let Some(i) = goto {
                     if i != self.sheet_idx {
