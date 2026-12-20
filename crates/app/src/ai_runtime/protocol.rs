@@ -9,9 +9,29 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+
+mod arc_serde {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<T: Serialize, S: Serializer>(
+        value: &Arc<T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_ref().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<T>, D::Error> {
+        T::deserialize(deserializer).map(Arc::new)
+    }
+}
 
 use super::patch::PatchPreview;
 
@@ -647,7 +667,8 @@ pub enum EventMsg {
     },
     ItemStarted {
         turn_id: TurnId,
-        item: AgentItem,
+        #[serde(with = "arc_serde")]
+        item: Arc<AgentItem>,
     },
     ItemDelta {
         turn_id: TurnId,
@@ -657,7 +678,8 @@ pub enum EventMsg {
     },
     ItemCompleted {
         turn_id: TurnId,
-        item: AgentItem,
+        #[serde(with = "arc_serde")]
+        item: Arc<AgentItem>,
     },
     ApprovalRequested {
         request: ApprovalRequest,

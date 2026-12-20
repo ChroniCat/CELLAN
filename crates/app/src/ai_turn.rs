@@ -8086,7 +8086,7 @@ impl SheetApp {
                     self.ai.round = 1;
                     self.ai.status_hint = format!("{} 正在分析请求…", self.ai.cfg.display_name);
                 }
-                EventMsg::ItemStarted { item, .. } => match item {
+                EventMsg::ItemStarted { item, .. } => match item.as_ref() {
                     AgentItem::ToolCall {
                         call_id,
                         name,
@@ -8109,14 +8109,14 @@ impl SheetApp {
                             let exists = last.timeline.iter().any(|e| {
                                 matches!(
                                     &e.kind,
-                                    AiTimelineKind::ToolCall { call_id: cid, .. } if cid == &call_id
+                                    AiTimelineKind::ToolCall { call_id: cid, .. } if cid == call_id
                                 )
                             });
                             if !exists {
                                 last.timeline.push(build_tool_call_timeline_entry(
-                                    call_id,
-                                    name,
-                                    &arguments,
+                                    call_id.clone(),
+                                    name.clone(),
+                                    arguments,
                                     AiTimelineToolStatus::Running,
                                 ));
                             }
@@ -8124,6 +8124,7 @@ impl SheetApp {
                         invalidate_last_card_height(&mut self.ai);
                     }
                     AgentItem::Reasoning { id, .. } => {
+                        let id = *id;
                         promote_streaming_assistant_note(&mut self.ai, suppress_live_prose);
                         self.ai.status_hint = "正在思考分析…".into();
                         if let Some(last) = self.ai.messages.last_mut()
@@ -8158,7 +8159,7 @@ impl SheetApp {
                         invalidate_last_card_height(&mut self.ai);
                     }
                     AgentItem::AssistantMessage { id, .. } => {
-                        self.ai.runtime_streaming_assistant_item_id = Some(id);
+                        self.ai.runtime_streaming_assistant_item_id = Some(*id);
                         self.ai.status_hint = "正在生成回复…".into();
                         if let Some(last) = self.ai.messages.last_mut()
                             && last.role == AiRole::Assistant
@@ -8232,17 +8233,18 @@ impl SheetApp {
                         self.ai.status_hint = "正在准备工具调用…".into();
                     }
                 },
-                EventMsg::ItemCompleted { item, .. } => match item {
+                EventMsg::ItemCompleted { item, .. } => match item.as_ref() {
                     AgentItem::Reasoning {
                         id,
                         raw_content,
                         summary,
                         ..
                     } => {
+                        let id = *id;
                         let completed_text = raw_content
                             .as_deref()
                             .filter(|s| !s.is_empty())
-                            .unwrap_or(&summary);
+                            .unwrap_or(summary.as_str());
                         if let Some(last) = self.ai.messages.last_mut()
                             && last.role == AiRole::Assistant
                         {
@@ -8299,19 +8301,19 @@ impl SheetApp {
                         invalidate_last_card_height(&mut self.ai);
                     }
                     AgentItem::AssistantMessage { id, text, .. } => {
-                        self.ai.runtime_streaming_assistant_item_id = Some(id);
+                        self.ai.runtime_streaming_assistant_item_id = Some(*id);
                         if suppress_live_prose {
-                            self.ai.runtime_buffered_room_text = text;
+                            self.ai.runtime_buffered_room_text = text.clone();
                         } else if let Some(last) = self.ai.messages.last_mut()
                             && last.content.is_empty()
                             && !text.is_empty()
                         {
-                            last.content = text;
+                            last.content = text.clone();
                         }
                     }
                     item @ AgentItem::ToolOutput { .. } => {
                         let (tool_name_str, ok, summary_str, is_denied, undo_ids, exported_files) =
-                            match &item {
+                            match item {
                                 AgentItem::ToolOutput {
                                     tool_name,
                                     ok,
@@ -8346,14 +8348,14 @@ impl SheetApp {
                             merge_exported_records(&mut last.exported_files, exported_files);
                             apply_tool_output_to_timeline(
                                 last,
-                                &item,
+                                item,
                                 &self.ai.runtime_turn_calls,
                             );
                         }
                         // The call is finished: its arguments are no longer needed
                         // (approval prompts precede the output), so only in-flight
                         // calls stay resident for the rest of the turn.
-                        if let AgentItem::ToolOutput { call_id, .. } = &item {
+                        if let AgentItem::ToolOutput { call_id, .. } = item {
                             self.ai.runtime_turn_calls.remove(call_id);
                         }
                         invalidate_last_card_height(&mut self.ai);

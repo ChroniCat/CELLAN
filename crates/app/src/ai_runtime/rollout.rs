@@ -560,7 +560,24 @@ fn sanitize_json_value(val: &mut JsonValue) {
     }
 }
 
-fn serialize_sanitized_value_and_line(record: &RolloutRecord) -> Result<(JsonValue, String), String> {
+#[derive(serde::Serialize)]
+struct BorrowedItemRecord<'a> {
+    schema_version: u32,
+    seq: u64,
+    timestamp_ms: u64,
+    session_id: &'a str,
+    payload: BorrowedItemPayload<'a>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum BorrowedItemPayload<'a> {
+    Item(&'a AgentItem),
+}
+
+fn serialize_sanitized_value_and_line<T: serde::Serialize>(
+    record: &T,
+) -> Result<(JsonValue, String), String> {
     let mut val =
         serde_json::to_value(record).map_err(|e| format!("序列化会话日志失败: {e}"))?;
     sanitize_json_value(&mut val);
@@ -892,10 +909,49 @@ impl RolloutRecorder {
         self.policy
     }
 
-    fn record_inner(&mut self, payload: RolloutPayload) -> Result<JsonValue, String> {
+    fn enqueue_serialized_line(
+        &mut self,
+        line: String,
+        is_compaction_summary: bool,
+        flush_now: bool,
+    ) -> Result<(), String> {
         let Some(tx) = &self.tx else {
             return Err("会话日志记录器已关闭".to_owned());
         };
+        tx.send(WriterCmd::Append { line, flush_now })
+            .map_err(|_| "会话日志写入线程已退出".to_owned())?;
+        self.next_seq = self.next_seq.saturating_add(1);
+        if is_compaction_summary {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn prepare_record_line<T: serde::Serialize>(
+        record: &T,
+        is_compaction_summary: bool,
+    ) -> Result<(JsonValue, String), String> {
+        let (mut val, mut line) = serialize_sanitized_value_and_line(record)?;
+        if line.len().saturating_add(1) > MAX_ROLLOUT_LINE_BYTES {
+            // A skipped compaction would shift the prefix consumed by every
+            // subsequent compaction. Keep its boundary even if its window
+            // cannot fit after JSON escaping and credential redaction.
+            if is_compaction_summary
+                && let Some(shrunk) = shrink_oversized_compaction_json(&mut val)?
+            {
+                line = shrunk;
+            }
+            if line.len().saturating_add(1) > MAX_ROLLOUT_LINE_BYTES {
+                return Err("会话记录超过单条上限，已保留此前的历史。恢复后请重新核对数据。".into());
+            }
+        }
+        Ok((val, line))
+    }
+
+    fn record_inner(&mut self, payload: RolloutPayload) -> Result<JsonValue, String> {
+        if self.tx.is_none() {
+            return Err("会话日志记录器已关闭".to_owned());
+        }
         let is_compaction_summary = matches!(
             &payload,
             RolloutPayload::Item(AgentItem::CompactionSummary { .. })
@@ -912,27 +968,29 @@ impl RolloutRecorder {
         let seq = self.next_seq;
         let raw_record =
             RolloutRecord::new(seq, now_unix_ms(), self.session_id.clone(), payload);
-        let (mut val, mut line) = serialize_sanitized_value_and_line(&raw_record)?;
-        if line.len().saturating_add(1) > MAX_ROLLOUT_LINE_BYTES {
-            // A skipped compaction would shift the prefix consumed by every
-            // subsequent compaction. Keep its boundary even if its window
-            // cannot fit after JSON escaping and credential redaction.
-            if is_compaction_summary
-                && let Some(shrunk) = shrink_oversized_compaction_json(&mut val)?
-            {
-                line = shrunk;
-            }
-            if line.len().saturating_add(1) > MAX_ROLLOUT_LINE_BYTES {
-                return Err("会话记录超过单条上限，已保留此前的历史。恢复后请重新核对数据。".into());
-            }
-        }
-        tx.send(WriterCmd::Append { line, flush_now })
-            .map_err(|_| "会话日志写入线程已退出".to_owned())?;
-        self.next_seq = self.next_seq.saturating_add(1);
-        if is_compaction_summary {
-            self.flush()?;
-        }
+        let (val, line) = Self::prepare_record_line(&raw_record, is_compaction_summary)?;
+        self.enqueue_serialized_line(line, is_compaction_summary, flush_now)?;
         Ok(val)
+    }
+
+    /// Appends one borrowed [`AgentItem`] without cloning it into a [`RolloutPayload`].
+    pub fn record_item_entry(&mut self, item: &AgentItem) -> Result<(), String> {
+        if self.tx.is_none() {
+            return Err("会话日志记录器已关闭".to_owned());
+        }
+        let is_compaction_summary = matches!(item, AgentItem::CompactionSummary { .. });
+        let seq = self.next_seq;
+        let (_, line) = {
+            let raw_record = BorrowedItemRecord {
+                schema_version: super::protocol::ROLLOUT_SCHEMA_VERSION,
+                seq,
+                timestamp_ms: now_unix_ms(),
+                session_id: &self.session_id,
+                payload: BorrowedItemPayload::Item(item),
+            };
+            Self::prepare_record_line(&raw_record, is_compaction_summary)?
+        };
+        self.enqueue_serialized_line(line, is_compaction_summary, is_compaction_summary)
     }
 
     /// Appends one [`RolloutPayload`] entry without paying a wasted `serde_json::from_value`

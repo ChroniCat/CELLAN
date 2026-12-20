@@ -695,28 +695,45 @@ impl SessionWorker {
         }
     }
 
-    fn emit_and_record_item(&mut self, turn_id: TurnId, item: AgentItem) {
-        self.transcript.append(item.clone());
+    fn emit_and_record_item(&mut self, turn_id: TurnId, item: AgentItem) -> Arc<AgentItem> {
+        let shared = Arc::new(item);
+        self.transcript.append((*shared).clone());
         self.emitter.emit(
             Some(turn_id),
             EventMsg::ItemStarted {
                 turn_id,
-                item: item.clone(),
+                item: Arc::clone(&shared),
             },
         );
         self.emitter.emit(
             Some(turn_id),
             EventMsg::ItemCompleted {
                 turn_id,
-                item: item.clone(),
+                item: Arc::clone(&shared),
             },
         );
-        self.record_rollout(Some(turn_id), RolloutPayload::Item(item));
+        self.record_rollout_item(Some(turn_id), &shared);
+        shared
     }
 
     fn record_rollout(&self, turn_id: Option<TurnId>, payload: RolloutPayload) {
         if let Some(rollout) = &self.deps.rollout {
             record_rollout_entry(rollout, payload, &self.emitter, turn_id);
+        }
+    }
+
+    fn record_rollout_item(&self, turn_id: Option<TurnId>, item: &AgentItem) {
+        if let Some(rollout) = &self.deps.rollout {
+            let mut guard = rollout.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = guard.record_item_entry(item) {
+                self.emitter.emit(
+                    turn_id,
+                    EventMsg::Warning {
+                        message: format!("会话日志写入失败：{err}"),
+                        code: Some("rollout_write_error".to_owned()),
+                    },
+                );
+            }
         }
     }
 
@@ -849,10 +866,7 @@ impl SessionWorker {
                     tokens_after: done.tokens_after,
                 },
             );
-            self.record_rollout(
-                Some(turn_id),
-                RolloutPayload::Item(done.summary_item.clone()),
-            );
+            self.record_rollout_item(Some(turn_id), &done.summary_item);
 
             self.emitter.emit(
                 Some(turn_id),
@@ -1263,12 +1277,12 @@ impl SessionWorker {
                                 Some(turn_id),
                                 EventMsg::ItemStarted {
                                     turn_id,
-                                    item: AgentItem::Reasoning {
+                                    item: Arc::new(AgentItem::Reasoning {
                                         id: new_id,
                                         summary: String::new(),
                                         raw_content: None,
                                         encrypted_content: None,
-                                    },
+                                    }),
                                 },
                             );
                             new_id
@@ -1293,11 +1307,11 @@ impl SessionWorker {
                                 Some(turn_id),
                                 EventMsg::ItemStarted {
                                     turn_id,
-                                    item: AgentItem::AssistantMessage {
+                                    item: Arc::new(AgentItem::AssistantMessage {
                                         id: new_id,
                                         text: String::new(),
                                         phase: None,
-                                    },
+                                    }),
                                 },
                             );
                             new_id
@@ -1484,12 +1498,12 @@ impl SessionWorker {
                             Some(turn_id),
                             EventMsg::ItemStarted {
                                 turn_id,
-                                item: AgentItem::Reasoning {
+                                item: Arc::new(AgentItem::Reasoning {
                                     id: fresh,
                                     summary: String::new(),
                                     raw_content: None,
                                     encrypted_content: None,
-                                },
+                                }),
                             },
                         );
                         fresh
@@ -1500,21 +1514,21 @@ impl SessionWorker {
                     .as_deref()
                     .map(|r| preview_chars(r, 240))
                     .unwrap_or_default();
-                let reasoning_item = AgentItem::Reasoning {
+                let reasoning_item = Arc::new(AgentItem::Reasoning {
                     id,
                     summary: summary_text,
                     raw_content: completed.reasoning,
                     encrypted_content: completed.encrypted_reasoning,
-                };
-                self.transcript.append(reasoning_item.clone());
+                });
+                self.transcript.append((*reasoning_item).clone());
                 self.emitter.emit(
                     Some(turn_id),
                     EventMsg::ItemCompleted {
                         turn_id,
-                        item: reasoning_item.clone(),
+                        item: Arc::clone(&reasoning_item),
                     },
                 );
-                self.record_rollout(Some(turn_id), RolloutPayload::Item(reasoning_item));
+                self.record_rollout_item(Some(turn_id), &reasoning_item);
             }
 
             if response_messages.is_empty()
@@ -1533,27 +1547,27 @@ impl SessionWorker {
                             Some(turn_id),
                             EventMsg::ItemStarted {
                                 turn_id,
-                                item: AgentItem::AssistantMessage {
+                                item: Arc::new(AgentItem::AssistantMessage {
                                     id: fresh,
                                     text: String::new(),
                                     phase: None,
-                                },
+                                }),
                             },
                         );
                         fresh
                     }
                 };
                 last_assistant_text.clone_from(&text);
-                let assistant_item = AgentItem::AssistantMessage { id, text, phase };
-                self.transcript.append(assistant_item.clone());
+                let assistant_item = Arc::new(AgentItem::AssistantMessage { id, text, phase });
+                self.transcript.append((*assistant_item).clone());
                 self.emitter.emit(
                     Some(turn_id),
                     EventMsg::ItemCompleted {
                         turn_id,
-                        item: assistant_item.clone(),
+                        item: Arc::clone(&assistant_item),
                     },
                 );
-                self.record_rollout(Some(turn_id), RolloutPayload::Item(assistant_item));
+                self.record_rollout_item(Some(turn_id), &assistant_item);
             }
 
             // 7. Handle malformed tool-call parse errors before terminal completion.
@@ -1685,7 +1699,7 @@ impl SessionWorker {
             // 10. Commit every ToolOutput to transcript & rollout (preserving committed
             //     undo_ids and exported_files even if interrupted mid-batch).
             let mut any_mutated = false;
-            let mut obs_pairs: Vec<(bool, serde_json::Value)> = Vec::with_capacity(outcomes.len());
+            let mut emitted_outputs: Vec<Arc<AgentItem>> = Vec::with_capacity(outcomes.len());
             let mut all_failed_non_denied = !outcomes.is_empty();
 
             for outcome in outcomes {
@@ -1735,8 +1749,6 @@ impl SessionWorker {
                     );
                 }
 
-                obs_pairs.push((res.ok, res.output.clone()));
-
                 let mut summary = res.summary;
                 if outcome.tool_name == "load_skill"
                     && res.ok
@@ -1760,7 +1772,7 @@ impl SessionWorker {
                 }
 
                 let out_item_id = self.transcript.allocate_item_id();
-                self.emit_and_record_item(
+                let shared_out = self.emit_and_record_item(
                     turn_id,
                     AgentItem::ToolOutput {
                         id: out_item_id,
@@ -1775,6 +1787,7 @@ impl SessionWorker {
                         exported_files: res.exported_files,
                     },
                 );
+                emitted_outputs.push(shared_out);
             }
 
             if cancel.is_cancelled() || self.control.stopping.load(Ordering::Acquire) {
@@ -1790,8 +1803,13 @@ impl SessionWorker {
             }
 
             // 12. Evaluate unbounded-round loop guard (nudge-before-break).
-            let obs_refs: Vec<(bool, &serde_json::Value)> =
-                obs_pairs.iter().map(|(ok, val)| (*ok, val)).collect();
+            let obs_refs: Vec<(bool, &serde_json::Value)> = emitted_outputs
+                .iter()
+                .filter_map(|item| match item.as_ref() {
+                    AgentItem::ToolOutput { ok, output, .. } => Some((*ok, output)),
+                    _ => None,
+                })
+                .collect();
             let obs_sig = hash_tool_observations(&obs_refs);
             match loop_guard.observe_round(
                 &completed.tool_calls,
@@ -2629,10 +2647,8 @@ mod tests {
         let has_user_item = events.iter().any(|m| {
             matches!(
                 m,
-                EventMsg::ItemCompleted {
-                    item: AgentItem::UserMessage { text, .. },
-                    ..
-                } if text == "长耗时分析"
+                EventMsg::ItemCompleted { item, .. }
+                    if matches!(item.as_ref(), AgentItem::UserMessage { text, .. } if text == "长耗时分析")
             )
         });
         assert!(has_user_item, "committed user item must be preserved");
@@ -3489,15 +3505,14 @@ mod tests {
             .iter()
             .enumerate()
             .filter_map(|(idx, msg)| match msg {
-                EventMsg::ItemCompleted {
-                    item:
-                        AgentItem::Reasoning {
-                            id,
-                            raw_content: Some(raw),
-                            ..
-                        },
-                    ..
-                } => Some((idx, *id, raw.clone())),
+                EventMsg::ItemCompleted { item, .. } => match item.as_ref() {
+                    AgentItem::Reasoning {
+                        id,
+                        raw_content: Some(raw),
+                        ..
+                    } => Some((idx, *id, raw.clone())),
+                    _ => None,
+                },
                 _ => None,
             })
             .collect();
@@ -3518,16 +3533,17 @@ mod tests {
             .iter()
             .enumerate()
             .find_map(|(idx, msg)| match msg {
-                EventMsg::ItemCompleted {
-                    item:
-                        item @ AgentItem::ToolOutput {
-                            call_id,
-                            tool_name,
-                            ok: true,
-                            ..
-                        },
-                    ..
-                } if call_id == "c_skill" && tool_name == "load_skill" => Some((idx, item)),
+                EventMsg::ItemCompleted { item, .. } => match item.as_ref() {
+                    AgentItem::ToolOutput {
+                        call_id,
+                        tool_name,
+                        ok: true,
+                        ..
+                    } if call_id == "c_skill" && tool_name == "load_skill" => {
+                        Some((idx, item.as_ref()))
+                    }
+                    _ => None,
+                },
                 _ => None,
             })
             .expect("load_skill ToolOutput");
@@ -3543,16 +3559,15 @@ mod tests {
             .iter()
             .enumerate()
             .find_map(|(idx, msg)| match msg {
-                EventMsg::ItemCompleted {
-                    item:
-                        AgentItem::ToolOutput {
-                            call_id,
-                            ok: true,
-                            duration_ms,
-                            ..
-                        },
-                    ..
-                } if call_id == "c_read" => Some((idx, *duration_ms)),
+                EventMsg::ItemCompleted { item, .. } => match item.as_ref() {
+                    AgentItem::ToolOutput {
+                        call_id,
+                        ok: true,
+                        duration_ms,
+                        ..
+                    } if call_id == "c_read" => Some((idx, *duration_ms)),
+                    _ => None,
+                },
                 _ => None,
             })
             .expect("mock_read ToolOutput");
@@ -3599,17 +3614,16 @@ mod tests {
             .iter()
             .enumerate()
             .find_map(|(idx, msg)| match msg {
-                EventMsg::ItemCompleted {
-                    item:
-                        item @ AgentItem::ToolOutput {
-                            call_id,
-                            ok: false,
-                            is_denied: true,
-                            duration_ms: 0,
-                            ..
-                        },
-                    ..
-                } if call_id == "c_write_b2" => Some((idx, item)),
+                EventMsg::ItemCompleted { item, .. } => match item.as_ref() {
+                    AgentItem::ToolOutput {
+                        call_id,
+                        ok: false,
+                        is_denied: true,
+                        duration_ms: 0,
+                        ..
+                    } if call_id == "c_write_b2" => Some((idx, item.as_ref())),
+                    _ => None,
+                },
                 _ => None,
             })
             .expect("denied ToolOutput");
@@ -3643,10 +3657,8 @@ mod tests {
             .position(|msg| {
                 matches!(
                     msg,
-                    EventMsg::ItemCompleted {
-                        item: AgentItem::AssistantMessage { text, .. },
-                        ..
-                    } if text == "已避开公式列并完成分析"
+                    EventMsg::ItemCompleted { item, .. }
+                        if matches!(item.as_ref(), AgentItem::AssistantMessage { text, .. } if text == "已避开公式列并完成分析")
                 )
             })
             .expect("final AssistantMessage");
@@ -3677,5 +3689,113 @@ mod tests {
         assert!(idx_compacted < reasoning_completed[2].0);
         assert!(reasoning_completed[2].0 < idx_assistant);
         assert!(idx_assistant < idx_turn_done);
+    }
+
+    /// F44: `EventMsg::ItemStarted` and `EventMsg::ItemCompleted` share a single
+    /// `Arc<AgentItem>` allocation and preserve serde wire compatibility.
+    #[test]
+    fn event_msg_item_lifecycle_shares_arc_and_roundtrips_json() {
+        let env = TestEnv::new("f44-event-arc");
+        let rollout_path = env.path("rollout.jsonl");
+        let host = Arc::new(MockHost::new());
+        let router = Arc::new(ToolRouter::new());
+        router.register(Arc::new(MockReadTool {
+            delay_ms: 0,
+            on_start: None,
+        }));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Box::new(|_req, _cancel, on_event| {
+                on_event(ProviderEvent::Completed {
+                    response_id: Some("r1".to_owned()),
+                    visible_text: String::new(),
+                    reasoning: None,
+                    encrypted_reasoning: None,
+                    tool_calls: vec![ProviderToolCall {
+                        call_id: "call_f44".to_owned(),
+                        name: "mock_read".to_owned(),
+                        arguments: json!({"sheet": "Sheet1"}),
+                    }],
+                    parse_errors: Vec::new(),
+                    finish_reason: Some("tool_calls".to_owned()),
+                    usage: TokenUsage::default(),
+                });
+                Ok(())
+            }),
+            Box::new(|_req, _cancel, on_event| {
+                on_event(ProviderEvent::TextDelta("完成".to_owned()));
+                on_event(ProviderEvent::Completed {
+                    response_id: Some("r2".to_owned()),
+                    visible_text: "完成".to_owned(),
+                    reasoning: None,
+                    encrypted_reasoning: None,
+                    tool_calls: Vec::new(),
+                    parse_errors: Vec::new(),
+                    finish_reason: Some("stop".to_owned()),
+                    usage: TokenUsage::default(),
+                });
+                Ok(())
+            }),
+        ]));
+        let recorder = RolloutRecorder::open("sess-f44", rollout_path.clone()).unwrap();
+        let handle = AgentSession::spawn(
+            "sess-f44".to_owned(),
+            base_deps(provider, host, router, Some(Arc::new(Mutex::new(recorder)))),
+        );
+
+        handle
+            .submit(Op::SubmitTurn {
+                turn_id: Some(1),
+                input: UserInput {
+                    display_text: "你好".to_owned(),
+                    wire_text: "你好".to_owned(),
+                    ..UserInput::default()
+                },
+                config: TurnConfig::default(),
+            })
+            .unwrap();
+
+        let events = drain_until_turn_completed(&handle);
+        handle.stop_and_join();
+
+        let started_out = events.iter().find_map(|m| match m {
+            EventMsg::ItemStarted { item, .. }
+                if matches!(item.as_ref(), AgentItem::ToolOutput { call_id, .. } if call_id == "call_f44") =>
+            {
+                Some(Arc::clone(item))
+            }
+            _ => None,
+        });
+        let completed_out = events.iter().find_map(|m| match m {
+            EventMsg::ItemCompleted { item, .. }
+                if matches!(item.as_ref(), AgentItem::ToolOutput { call_id, .. } if call_id == "call_f44") =>
+            {
+                Some(Arc::clone(item))
+            }
+            _ => None,
+        });
+        let started_out = started_out.expect("ItemStarted(ToolOutput)");
+        let completed_out = completed_out.expect("ItemCompleted(ToolOutput)");
+        assert!(
+            Arc::ptr_eq(&started_out, &completed_out),
+            "ItemStarted and ItemCompleted must share one Arc<AgentItem>"
+        );
+
+        let ev = EventMsg::ItemCompleted {
+            turn_id: 1,
+            item: Arc::clone(&completed_out),
+        };
+        let encoded = serde_json::to_string(&ev).expect("serialize EventMsg");
+        let decoded: EventMsg = serde_json::from_str(&encoded).expect("deserialize EventMsg");
+        assert_eq!(decoded, ev);
+
+        let resumed = RolloutRecorder::resume_session(&rollout_path).unwrap();
+        assert!(resumed.transcript.items().iter().any(|i| matches!(
+            i,
+            AgentItem::ToolOutput { call_id, .. } if call_id == "call_f44"
+        )));
+        assert!(resumed.transcript.items().iter().any(|i| matches!(
+            i,
+            AgentItem::AssistantMessage { text, .. } if text == "完成"
+        )));
     }
 }
