@@ -4715,6 +4715,57 @@ pub fn paint_sheet_tab_face(
     painter.galley_with_override_text_color(text_pos, galley, text_color);
 }
 
+/// 在 Ctrl+拖拽复制工作表时，为悬浮标签胶囊右上角绘制紧凑的圆形 `+` 复制徽标。
+pub fn paint_sheet_tab_copy_badge(painter: &egui::Painter, pill_rect: Rect) {
+    let pal = crate::theme::palette();
+    let center = egui::pos2(pill_rect.right() - 4.0, pill_rect.top() + 5.5);
+    let radius = 6.5_f32;
+    painter.circle(
+        center,
+        radius,
+        pal.accent,
+        Stroke::new(1.25_f32, pal.card_bg),
+    );
+    let arm = 3.0_f32;
+    let stroke = Stroke::new(1.5_f32, pal.on_accent());
+    painter.line_segment(
+        [egui::pos2(center.x - arm, center.y), egui::pos2(center.x + arm, center.y)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(center.x, center.y - arm), egui::pos2(center.x, center.y + arm)],
+        stroke,
+    );
+}
+
+/// 绘制工作表标签拖拽落点指示条；复制模式下在顶部附加 WPS/Excel 风格向下三角落点箭头。
+pub fn paint_sheet_tab_drop_indicator(
+    painter: &egui::Painter,
+    x: f32,
+    strip_rect: Rect,
+    is_copy: bool,
+) {
+    let pal = crate::theme::palette();
+    let ind = Rect::from_min_max(
+        egui::pos2(x - 1.25, strip_rect.top() + 5.0),
+        egui::pos2(x + 1.25, strip_rect.bottom() - 5.0),
+    );
+    painter.rect_filled(ind, 1.25, pal.accent);
+    if is_copy {
+        let tip_y = strip_rect.top() + 5.5;
+        let top_y = (strip_rect.top() + 0.5).min(tip_y - 4.0);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(x - 4.5, top_y),
+                egui::pos2(x + 4.5, top_y),
+                egui::pos2(x, tip_y),
+            ],
+            pal.accent,
+            Stroke::NONE,
+        ));
+    }
+}
+
 /// 分配工作表标签交互槽位并支持水平让位偏移动画（`visual_dx`）与拖拽隐身（`ghost_source`）。
 pub fn sheet_tab_animated(
     ui: &mut egui::Ui,
