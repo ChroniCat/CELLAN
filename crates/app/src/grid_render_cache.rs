@@ -1978,6 +1978,8 @@ pub(super) struct Rules {
     pub(crate) chart_fp_computations: u64,
     #[cfg(test)]
     pub(crate) chart_screen_translations: u64,
+    #[cfg(test)]
+    pub(crate) chart_screen_inplace_reuses: u64,
     /// Bounded per-sheet render LRU keyed by globally unique `sheet.identity` so switching sheets
     /// and workbook tabs reuses `RuleIndex`, `CfStats`, `cf_cache`, `MergeCache`, `RetainedGridCache`,
     /// and `charts` in O(1) while strictly rejecting any mutation via `(doc_uid, coord_epoch, doc_gen, CellVersion)`.
@@ -3061,6 +3063,7 @@ impl Rules {
         let delta = rect.min.to_vec2();
         let origin = [rect.min.x.to_bits(), rect.min.y.to_bits()];
         let mut translated_now = false;
+        let mut reused_in_place = false;
         let result = {
             let entry = self.ensure_chart_entry(
                 painter,
@@ -3076,10 +3079,40 @@ impl Rules {
             );
             if entry.local.is_empty() || delta == Vec2::ZERO {
                 entry.local.clone()
-            } else if let Some((cached_origin, cached_screen)) = &entry.screen
-                && *cached_origin == origin
-            {
-                cached_screen.clone()
+            } else if let Some((cached_origin, cached_screen)) = &mut entry.screen {
+                if *cached_origin == origin {
+                    cached_screen.clone()
+                } else if let Some(dst_slice) = Arc::get_mut(cached_screen)
+                    && dst_slice.len() == entry.local.len()
+                {
+                    // Previous frame released its screen handle (`strong_count == 1`):
+                    // rewrite screen shapes in place directly from immutable `entry.local`
+                    // so scrolling performs zero outer-slice and zero `Mesh` heap allocations
+                    // with zero floating-point drift. Inner `Shape::Mesh` still checks
+                    // `Arc::get_mut` per mesh so split panes drawing at two origins in the
+                    // same frame never clobber each other's painted meshes.
+                    for (dst, src) in dst_slice.iter_mut().zip(entry.local.iter()) {
+                        translate_shape_in_place(dst, src, delta);
+                    }
+                    *cached_origin = origin;
+                    reused_in_place = true;
+                    translated_now = true;
+                    cached_screen.clone()
+                } else {
+                    let translated: Arc<[Shape]> = entry
+                        .local
+                        .iter()
+                        .map(|s| {
+                            let mut s = s.clone();
+                            s.translate(delta);
+                            s
+                        })
+                        .collect();
+                    *cached_origin = origin;
+                    *cached_screen = translated.clone();
+                    translated_now = true;
+                    translated
+                }
             } else {
                 let translated: Arc<[Shape]> = entry
                     .local
@@ -3098,9 +3131,12 @@ impl Rules {
         #[cfg(test)]
         if translated_now {
             self.chart_screen_translations = self.chart_screen_translations.wrapping_add(1);
+            if reused_in_place {
+                self.chart_screen_inplace_reuses = self.chart_screen_inplace_reuses.wrapping_add(1);
+            }
         }
         #[cfg(not(test))]
-        let _ = translated_now;
+        let _ = (translated_now, reused_in_place);
         result
     }
 
@@ -3222,6 +3258,75 @@ fn pre_tessellate_chart_paths(ctx: &egui::Context, shapes: Vec<Shape>) -> Vec<Sh
     }
     flush_mesh(&mut pending_mesh, &mut out);
     out
+}
+
+/// 就地将 `src`（局部坐标基准）平移 `delta` 并写回 `dst`，避免滚动帧重复分配 `Mesh` / `Path` 缓冲与浮点漂移。
+/// 若某个 `Shape::Mesh` 仍被本帧其他绘制列表持有（如拆分窗格同帧绘制同一图表），`Arc::get_mut` 自动回退到独立克隆。
+fn translate_shape_in_place(dst: &mut Shape, src: &Shape, delta: Vec2) {
+    match (dst, src) {
+        (Shape::Noop, Shape::Noop) => {}
+        (Shape::Vec(dv), Shape::Vec(sv)) if dv.len() == sv.len() => {
+            for (d, s) in dv.iter_mut().zip(sv.iter()) {
+                translate_shape_in_place(d, s, delta);
+            }
+        }
+        (Shape::Circle(dc), Shape::Circle(sc)) => {
+            dc.center = sc.center + delta;
+        }
+        (Shape::Ellipse(de), Shape::Ellipse(se)) => {
+            de.center = se.center + delta;
+        }
+        (
+            Shape::LineSegment { points: dp, .. },
+            Shape::LineSegment { points: sp, .. },
+        ) => {
+            dp[0] = sp[0] + delta;
+            dp[1] = sp[1] + delta;
+        }
+        (Shape::Path(dp), Shape::Path(sp)) if dp.points.len() == sp.points.len() => {
+            for (d, s) in dp.points.iter_mut().zip(sp.points.iter()) {
+                *d = *s + delta;
+            }
+        }
+        (Shape::Rect(dr), Shape::Rect(sr)) => {
+            dr.rect = sr.rect.translate(delta);
+        }
+        (Shape::Text(dt), Shape::Text(st)) => {
+            dt.pos = st.pos + delta;
+        }
+        (Shape::Mesh(dm), Shape::Mesh(sm)) => {
+            if !Arc::ptr_eq(dm, sm)
+                && let Some(m) = Arc::get_mut(dm)
+                && m.vertices.len() == sm.vertices.len()
+            {
+                for (dv, sv) in m.vertices.iter_mut().zip(sm.vertices.iter()) {
+                    dv.pos = sv.pos + delta;
+                }
+            } else {
+                let mut cloned = (**sm).clone();
+                cloned.translate(delta);
+                *dm = Arc::new(cloned);
+            }
+        }
+        (Shape::QuadraticBezier(db), Shape::QuadraticBezier(sb)) => {
+            for (d, s) in db.points.iter_mut().zip(sb.points.iter()) {
+                *d = *s + delta;
+            }
+        }
+        (Shape::CubicBezier(db), Shape::CubicBezier(sb)) => {
+            for (d, s) in db.points.iter_mut().zip(sb.points.iter()) {
+                *d = *s + delta;
+            }
+        }
+        (Shape::Callback(dc), Shape::Callback(sc)) => {
+            dc.rect = sc.rect.translate(delta);
+        }
+        (dst_slot, src_ref) => {
+            let mut s = src_ref.clone();
+            s.translate(delta);
+            *dst_slot = s;
+        }
+    }
 }
 
 /// 把局部坐标系 `(0, 0, w, h)` 缓存的图表 `Shape` 平移到屏幕位置 `delta = rect.min.to_vec2()` 绘制。
@@ -6491,6 +6596,191 @@ mod tests {
         rules.clear_charts_cache();
         assert!(!rules.has_charts_cache());
         assert!(rules.charts.is_empty());
+    }
+
+    #[test]
+    fn chart_screen_cache_reuses_mesh_buffers_in_place_across_scroll_frames() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let fonts_gen = crate::system_fonts::generation();
+        let mut sh = Sheet::new("ChartScroll");
+        sh.charts.push(sheetcore::charts::Chart {
+            kind: sheetcore::charts::ChartKind::Line,
+            title: "Scroll Reuse".into(),
+            series: vec![sheetcore::charts::Series {
+                name: "S1".into(),
+                cats: (0..64).map(|i| format!("P{i}")).collect(),
+                vals: (0..64).map(|i| (i as f64 * 1.75).sin() * 100.0).collect(),
+                marker: sheetcore::charts::MarkerStyle::Diamond,
+                ..Default::default()
+            }],
+            legend: true,
+            legend_pos: "r".into(),
+            ..Default::default()
+        });
+        let mut rules = Rules::default();
+        let size = Vec2::new(420.0, 260.0);
+        let run_scroll = |rules: &mut Rules, origin: Pos2, keep_shapes: bool| -> (usize, Vec<usize>, Option<Arc<[Shape]>>) {
+            let mut slice_ptr = 0usize;
+            let mut mesh_ptrs = Vec::new();
+            let mut kept = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let painter = ui.painter();
+                    let rect = Rect::from_min_size(origin, size);
+                    let shapes = rules.chart_screen_shapes_for_surface(
+                        painter,
+                        &sh,
+                        1,
+                        0,
+                        fonts_gen,
+                        0,
+                        rect,
+                        &sh.charts[0],
+                        DateSystem::D1900,
+                        false,
+                    );
+                    slice_ptr = Arc::as_ptr(&shapes) as *const Shape as usize;
+                    for s in shapes.iter() {
+                        if let Shape::Mesh(m) = s {
+                            mesh_ptrs.push(Arc::as_ptr(m) as usize);
+                        }
+                    }
+                    painter.extend(shapes.iter().cloned());
+                    if keep_shapes {
+                        kept = Some(shapes);
+                    }
+                });
+            });
+            (slice_ptr, mesh_ptrs, kept)
+        };
+
+        // Frame 1: cold build + initial screen allocation.
+        let (ptr1, meshes1, _) = run_scroll(&mut rules, Pos2::new(20.0, 30.0), false);
+        assert!(!meshes1.is_empty(), "pre-tessellated chart must have Mesh shapes");
+        assert_eq!(rules.chart_screen_inplace_reuses, 0);
+
+        // Snapshot local vertices to verify zero mutation and zero drift.
+        let local_snap: Vec<Vec<Pos2>> = rules
+            .charts
+            .values()
+            .next()
+            .expect("cached chart")
+            .local
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Mesh(m) => Some(m.vertices.iter().map(|v| v.pos).collect()),
+                _ => None,
+            })
+            .collect();
+
+        // Frames 2..=20: consecutive scroll frames reuse the exact same Arc<[Shape]> and Arc<Mesh> buffers.
+        let mut last_origin = Pos2::new(20.0, 30.0);
+        for step in 1..20 {
+            last_origin = Pos2::new(20.0 + step as f32 * 13.25, 30.0 + step as f32 * 7.5);
+            let (ptr_n, meshes_n, _) = run_scroll(&mut rules, last_origin, false);
+            assert_eq!(ptr_n, ptr1, "scroll step {step} must reuse outer Arc<[Shape]> in place");
+            assert_eq!(meshes_n, meshes1, "scroll step {step} must reuse inner Arc<Mesh> buffers with zero allocation");
+        }
+        assert_eq!(rules.chart_screen_inplace_reuses, 19);
+
+        // Verify exact vertex coordinates (zero floating-point drift) and immutable `entry.local`.
+        let entry = rules.charts.values().next().expect("cached chart");
+        let delta = last_origin.to_vec2();
+        let mut mi = 0usize;
+        for (l, s) in entry.local.iter().zip(entry.screen.as_ref().unwrap().1.iter()) {
+            if let (Shape::Mesh(lm), Shape::Mesh(sm)) = (l, s) {
+                assert_eq!(lm.vertices.len(), local_snap[mi].len());
+                for (vi, (lv, sv)) in lm.vertices.iter().zip(sm.vertices.iter()).enumerate() {
+                    assert_eq!(lv.pos, local_snap[mi][vi], "entry.local must remain untouched");
+                    assert_eq!(sv.pos, lv.pos + delta, "zero float drift on vertex {vi}");
+                }
+                mi += 1;
+            }
+        }
+        assert_eq!(mi, local_snap.len());
+
+        // Split-pane safety: drawing the same chart at two different origins within ONE frame
+        // must detach the second mesh instead of clobbering the first pane's already-submitted mesh.
+        let local_first_mesh = rules
+            .charts
+            .values()
+            .next()
+            .unwrap()
+            .local
+            .iter()
+            .find_map(|s| match s {
+                Shape::Mesh(m) => Some(m.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+            ..Default::default()
+        };
+        let o_a = Pos2::new(10.0, 10.0);
+        let o_b = Pos2::new(310.0, 210.0);
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                let s_a = rules.chart_screen_shapes_for_surface(
+                    painter,
+                    &sh,
+                    1,
+                    0,
+                    fonts_gen,
+                    0,
+                    Rect::from_min_size(o_a, size),
+                    &sh.charts[0],
+                    DateSystem::D1900,
+                    false,
+                );
+                let first_mesh_a = s_a
+                    .iter()
+                    .find_map(|s| match s {
+                        Shape::Mesh(m) => Some(m.clone()),
+                        _ => None,
+                    })
+                    .unwrap();
+                let bounds_a_before = first_mesh_a.calc_bounds();
+                // Drop `s_a` (like `canvas.rs` does after `painter.extend`), keeping only the
+                // painted `first_mesh_a` clone alive as egui's paint list does during the frame.
+                drop(s_a);
+                let s_b = rules.chart_screen_shapes_for_surface(
+                    painter,
+                    &sh,
+                    1,
+                    0,
+                    fonts_gen,
+                    0,
+                    Rect::from_min_size(o_b, size),
+                    &sh.charts[0],
+                    DateSystem::D1900,
+                    false,
+                );
+                let first_mesh_b = s_b
+                    .iter()
+                    .find_map(|s| match s {
+                        Shape::Mesh(m) => Some(m.clone()),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(!Arc::ptr_eq(&first_mesh_a, &first_mesh_b), "in-frame split pane must detach mesh");
+                assert_eq!(first_mesh_a.calc_bounds(), bounds_a_before, "pane A mesh must not be clobbered");
+                assert_eq!(first_mesh_b.vertices.len(), local_first_mesh.vertices.len());
+                for (bv, lv) in first_mesh_b.vertices.iter().zip(local_first_mesh.vertices.iter()) {
+                    assert_eq!(
+                        bv.pos,
+                        lv.pos + o_b.to_vec2(),
+                        "pane B mesh must match its own origin with zero drift"
+                    );
+                }
+            });
+        });
     }
 
     #[test]
