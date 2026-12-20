@@ -1440,3 +1440,119 @@ fn runtime_turn_calls_only_keep_in_flight_arguments() {
     assert!(app.ai.runtime_turn_calls.is_empty());
     assert_eq!(app.ai.messages.last().unwrap().tool_logs.len(), 2);
 }
+
+fn set_cells_patch(ops: usize, edits_per_op: u32) -> WorkbookPatch {
+    use crate::ai_runtime::patch::{CellInputValue, CellPatch};
+    let op = PatchOp::SetCells {
+        sheet: None,
+        edits: (0..edits_per_op)
+            .map(|r| CellPatch {
+                cell: format!("A{}", r + 1),
+                value: Some(CellInputValue::Number(1.0)),
+                ..CellPatch::default()
+            })
+            .collect(),
+    };
+    WorkbookPatch::new("limit", vec![op; ops])
+}
+
+/// F11: oversized patches are refused by both host entry points before any
+/// per-op work runs on the UI thread, and nothing is written.
+#[test]
+fn host_preview_and_commit_reject_oversized_patches() {
+    use crate::ai_runtime::patch::{MAX_PATCH_OPS, MAX_PATCH_SET_CELLS};
+    let _env = TestEnv::new("patch_size_limits");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let too_many_ops = set_cells_patch(MAX_PATCH_OPS + 1, 1);
+    let too_many_cells = set_cells_patch(MAX_PATCH_SET_CELLS / 2000 + 1, 2000);
+    assert!(set_cells_patch(MAX_PATCH_SET_CELLS / 2000, 2000).check_size_limits().is_ok());
+    for (patch, needle) in [(too_many_ops, "项操作"), (too_many_cells, "个单元格")] {
+        let (tx, rx) = mpsc::sync_channel(1);
+        app.execute_host_preview_patch_checked(patch.clone(), CancelToken::new(), tx, &ctx);
+        let err = rx.try_recv().expect("preview replies synchronously").unwrap_err();
+        assert!(err.contains(needle), "{err}");
+
+        let mut patch = patch;
+        patch.expected_revision = Some(WorkbookRevision::from_triple(app.ai_calc_revision()));
+        let (tx, rx) = mpsc::sync_channel(1);
+        app.execute_host_commit_patch_checked(patch, CancelToken::new(), tx, &ctx);
+        let err = rx.try_recv().expect("commit replies synchronously").unwrap_err();
+        assert!(err.contains(needle), "{err}");
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert!(!app.undo.can_undo() && !app.wb.dirty);
+    }
+}
+
+/// F11: one frame answers queued host RPCs only within its budget; the rest
+/// stay queued in order for the next frame.
+#[test]
+fn host_rpc_drain_respects_frame_budget_and_fifo() {
+    let _env = TestEnv::new("rpc_frame_budget");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let (tx, rx) = mpsc::channel();
+    app.ai.runtime_rpc_rx = Some(rx);
+    let replies: Vec<_> = (0..3)
+        .map(|_| {
+            let (reply, reply_rx) = mpsc::sync_channel(1);
+            tx.send(HostRpcRequest { op: HostRpcOp::CurrentRevision { reply } }).unwrap();
+            reply_rx
+        })
+        .collect();
+    // Budget already spent: exactly the guaranteed minimum is served.
+    assert_eq!(app.drain_ai_host_rpc_until(&ctx, Instant::now(), 1), 1);
+    assert!(replies[0].try_recv().is_ok());
+    assert!(replies[1].try_recv().is_err() && replies[2].try_recv().is_err());
+    // The second drain of a frame has no guaranteed minimum.
+    assert_eq!(app.drain_ai_host_rpc_until(&ctx, Instant::now(), 0), 0);
+    assert_eq!(app.drain_ai_host_rpc_until(&ctx, Instant::now() + Duration::from_secs(5), 1), 2);
+    assert!(replies[1].try_recv().is_ok() && replies[2].try_recv().is_ok());
+}
+
+/// F11: the baseline refresh shares one search budget. Once it is spent, a
+/// search that needs a rescan drops its cache and keeps its old hash (so drift
+/// is rejected later), while an unchanged search still re-verifies.
+#[test]
+fn search_baseline_refresh_shares_one_budget() {
+    use super::sheet_results::{PreparedSearchQuery, SearchCacheState};
+    let _env = TestEnv::new("search_refresh_budget");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheet_mut(0).set(0, 0, number(42.));
+    let sheet_id = app.wb.sheet(0).identity;
+    let obs = |hash: u64| RuntimeReadObs::Search {
+        query: "42".into(),
+        target_sheet_id: Some(sheet_id),
+        prepared: PreparedSearchQuery::new("42"),
+        cache: std::cell::RefCell::new(Some(SearchCacheState {
+            entries: Vec::new(),
+            stopped_early: false,
+            cached_hash: hash,
+        })),
+        result_hash: hash,
+        read_rev: (0, 0),
+    };
+    app.ai.runtime_turn_reads = vec![obs(7), obs(9)];
+    app.refresh_runtime_read_baselines_until(Instant::now());
+    for (obs, old) in app.ai.runtime_turn_reads.iter().zip([7, 9]) {
+        let RuntimeReadObs::Search { cache, result_hash, .. } = obs else { panic!() };
+        assert!(cache.borrow().is_none(), "skipped search must drop its cache");
+        assert_eq!(*result_hash, old, "unverified hash must not advance");
+    }
+
+    app.ai.runtime_turn_reads = vec![obs(7)];
+    app.refresh_runtime_read_baselines();
+    let RuntimeReadObs::Search { cache, result_hash, .. } = &app.ai.runtime_turn_reads[0] else {
+        panic!()
+    };
+    let verified = cache.borrow().as_ref().map(|s| s.cached_hash).expect("verified within budget");
+    assert_eq!(*result_hash, verified);
+    // Unchanged sheet: O(1) re-verify succeeds even with no budget left.
+    app.refresh_runtime_read_baselines_until(Instant::now());
+    let RuntimeReadObs::Search { cache, result_hash: h2, .. } = &app.ai.runtime_turn_reads[0] else {
+        panic!()
+    };
+    assert!(cache.borrow().is_some());
+    assert_eq!(*h2, verified);
+}

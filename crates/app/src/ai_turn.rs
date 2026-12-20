@@ -399,6 +399,10 @@ fn hash_single_cell_with_styles(
 }
 
 const LARGE_READ_DRIFT_AREA_THRESHOLD: u64 = 50_000;
+/// UI-frame time budget for answering queued AI host RPCs (F11).
+const AI_HOST_RPC_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+/// Shared budget for re-verifying every `Search` read baseline after one AI write (F11).
+const AI_SEARCH_BASELINE_REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
 
 fn effective_rect_area(sheet: &sheetcore::model::Sheet, rect: Rect) -> u64 {
     let (mut r1, mut c1, mut r2, mut c2) = rect;
@@ -839,9 +843,12 @@ impl SheetApp {
                 }
                 return;
             }
-            self.drain_ai_host_rpc(ctx);
+            // One shared per-frame budget for both drains: requests left over
+            // stay queued in FIFO order and are answered on the next frame.
+            let deadline = std::time::Instant::now() + AI_HOST_RPC_FRAME_BUDGET;
+            self.drain_ai_host_rpc_until(ctx, deadline, 1);
             self.poll_ai_runtime_events(ctx);
-            self.drain_ai_host_rpc(ctx);
+            self.drain_ai_host_rpc_until(ctx, deadline, 0);
         }
     }
 
@@ -3466,6 +3473,20 @@ impl SheetApp {
     }
 
     fn drain_ai_host_rpc(&mut self, ctx: &egui::Context) {
+        let deadline = std::time::Instant::now() + AI_HOST_RPC_FRAME_BUDGET;
+        self.drain_ai_host_rpc_until(ctx, deadline, 1);
+    }
+
+    /// Answers queued host RPCs until `deadline`, always handling at least
+    /// `min_requests` of them. Each request is still served synchronously (a
+    /// single heavy request is not split); the budget only stops one frame from
+    /// serving a whole backlog. Returns the number of requests handled.
+    fn drain_ai_host_rpc_until(
+        &mut self,
+        ctx: &egui::Context,
+        deadline: std::time::Instant,
+        min_requests: usize,
+    ) -> usize {
         if let Ok(mut guard) = self.ai.runtime_bootstrap_snapshot.lock()
             && let Some((rev, _)) = guard.as_ref()
             && *rev != WorkbookRevision::from_triple(self.ai_calc_revision())
@@ -3473,13 +3494,25 @@ impl SheetApp {
             *guard = None;
         }
         self.advance_pending_host_ops(ctx);
-        let mut incoming = Vec::new();
-        if let Some(rx) = &self.ai.runtime_rpc_rx {
-            while let Ok(req) = rx.try_recv() {
-                incoming.push(req);
+        let mut handled = 0usize;
+        loop {
+            if handled >= min_requests && std::time::Instant::now() >= deadline {
+                // Possibly more queued: come back next frame instead of
+                // stretching this one.
+                if self.ai.runtime_rpc_rx.is_some() {
+                    ctx.request_repaint();
+                }
+                break;
             }
-        }
-        for req in incoming {
+            let Some(req) = self
+                .ai
+                .runtime_rpc_rx
+                .as_ref()
+                .and_then(|rx| rx.try_recv().ok())
+            else {
+                break;
+            };
+            handled += 1;
             match req.op {
                 HostRpcOp::CurrentRevision { reply } => {
                     let _ = reply.send(Ok(WorkbookRevision::from_triple(self.ai_calc_revision())));
@@ -3597,6 +3630,7 @@ impl SheetApp {
         if !self.ai.runtime_pending_host_ops.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
+        handled
     }
 
     fn advance_pending_host_ops(&mut self, ctx: &egui::Context) {
@@ -5458,6 +5492,17 @@ impl SheetApp {
     }
 
     fn refresh_runtime_read_baselines(&mut self) {
+        let deadline = std::time::Instant::now() + AI_SEARCH_BASELINE_REFRESH_BUDGET;
+        self.refresh_runtime_read_baselines_until(deadline);
+    }
+
+    /// `search_deadline` is one total budget shared by every `Search`
+    /// observation. Searches whose sheets did not change still re-verify in
+    /// O(1) after it expires; any that would need a rescan drop their cache
+    /// (`None`) and keep the old `result_hash`, so a later external change
+    /// rejects dependent writes and asks for a new search instead of trusting
+    /// an unverified baseline.
+    fn refresh_runtime_read_baselines_until(&mut self, search_deadline: std::time::Instant) {
         let cur_rev = (self.doc_gen, self.workspace.wb_epoch);
         let mut updated = Vec::with_capacity(self.ai.runtime_turn_reads.len());
         for obs in std::mem::take(&mut self.ai.runtime_turn_reads) {
@@ -5503,14 +5548,12 @@ impl SheetApp {
                         if let Some(wb) = self.ai_calculated_workbook()
                             && let Some(mut state) = cache_inner.take()
                         {
-                            let deadline = std::time::Instant::now()
-                                + std::time::Duration::from_millis(25);
                             match super::sheet_results::verify_or_update_search_cache(
                                 wb,
                                 &indices,
                                 &prepared,
                                 &mut state,
-                                deadline,
+                                search_deadline,
                             ) {
                                 super::sheet_results::SearchVerifyOutcome::Computed { hash } => {
                                     result_hash = hash;
@@ -5899,6 +5942,10 @@ impl SheetApp {
     ) {
         if patch.ops.is_empty() {
             let _ = reply.send(Err("补丁操作列表 ops 不能为空".to_owned()));
+            return;
+        }
+        if let Err(err) = patch.check_size_limits() {
+            let _ = reply.send(Err(err));
             return;
         }
         if let Err(err) = self.validate_compound_patch_room_ops(&patch) {
@@ -6850,6 +6897,10 @@ impl SheetApp {
         }
         if patch.ops.is_empty() {
             let _ = reply.send(Err("补丁操作列表 ops 不能为空".to_owned()));
+            return;
+        }
+        if let Err(err) = patch.check_size_limits() {
+            let _ = reply.send(Err(err));
             return;
         }
         if let Err(err) = self.validate_compound_patch_room_ops(&patch) {

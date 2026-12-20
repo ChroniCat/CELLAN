@@ -1508,7 +1508,7 @@ pub(super) fn verify_or_update_search_cache(
                     || (sh.same_cells_in(&entry.snapshot, &rect, false)
                         && sh.same_cells_in(&entry.snapshot, &rect, true)));
             if !reuse_band {
-                if std::time::Instant::now() > deadline {
+                if std::time::Instant::now() >= deadline {
                     // Restore untouched entries without advancing `cached_hash`
                     // so we never falsely claim the timed-out state matches.
                     next_entries.push(entry);
