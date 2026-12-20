@@ -3658,3 +3658,116 @@ fn cross_track_parallel_arrays_byrow_filter_xlookup_chinese_search_subtotal_and_
     assert_eq!(open_wb.sheets[2].value(0, 0), oracle.sheets[2].value(0, 0));
     assert_eq!(open_wb.sheets[2].value(1, 0), oracle.sheets[2].value(1, 0));
 }
+
+/// F15: `SharedCalcCaches` caches 1M–4M multi-column ranges, keeps same-shard large ranges
+/// without thrashing, and evicts per-entry under a unified cross-shard element budget.
+#[test]
+fn shared_calc_caches_range_budget_and_per_entry_eviction() {
+    let shared = SharedCalcCaches::default();
+
+    // 1. A 1.2M-element multi-column range (previously rejected by SHARD_VAL_CAP = 1,048,576)
+    //    enters SharedCalcCaches and is shared across Calc instances by Arc pointer identity.
+    let big_key: RangeKey = (0, 0, 0, 599_999, 1);
+    let big_vals = std::sync::Arc::new(vec![FValue::Empty; 1_200_000]);
+    shared.put_range(big_key, &big_vals);
+    let got = shared.get_range(big_key).expect("1.2M multi-col range must be cached");
+    assert!(std::sync::Arc::ptr_eq(&big_vals, &got));
+
+    // 2. Two 600k-element columns hashing to the same shard coexist (previously wiped each other).
+    let shard0 = SharedCalcCaches::shard_idx(&(0usize, 0i64, 0i64, 599_999i64, 0i64));
+    let mut same_shard_keys = Vec::new();
+    for col in 0i64..1000 {
+        let k: RangeKey = (0, 0, col, 599_999, col);
+        if SharedCalcCaches::shard_idx(&k) == shard0 {
+            same_shard_keys.push(k);
+            if same_shard_keys.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(same_shard_keys.len(), 2);
+    let col_a = std::sync::Arc::new(vec![FValue::Empty; 600_000]);
+    let col_b = std::sync::Arc::new(vec![FValue::Empty; 600_000]);
+    shared.put_range(same_shard_keys[0], &col_a);
+    shared.put_range(same_shard_keys[1], &col_b);
+    assert!(shared.get_range(same_shard_keys[0]).is_some(), "first 600k col evicted by sibling");
+    assert!(shared.get_range(same_shard_keys[1]).is_some(), "second 600k col missing");
+
+    // 3. Unified cross-shard budget evicts cold entries per-entry while preserving hot entries
+    //    and keeping `total_range_vals` exact across inserts, invalidations, and clear_all.
+    let budgeted = SharedCalcCaches::with_range_budget(400, 1_000);
+    let mut keys = Vec::new();
+    for c in 0i64..10 {
+        let k: RangeKey = (0, 0, c, 99, c);
+        budgeted.put_range(k, &std::sync::Arc::new(vec![FValue::Empty; 100]));
+        keys.push(k);
+    }
+    // Mark first two entries hot via get_range.
+    assert!(budgeted.get_range(keys[0]).is_some());
+    assert!(budgeted.get_range(keys[1]).is_some());
+    // Insert a 300-element range -> must evict cold entries per-entry, not clear everything.
+    let extra_k: RangeKey = (0, 0, 50, 299, 50);
+    budgeted.put_range(extra_k, &std::sync::Arc::new(vec![FValue::Empty; 300]));
+    assert!(budgeted.get_range(extra_k).is_some());
+    let surviving_initial = keys.iter().filter(|&&k| budgeted.get_range(k).is_some()).count();
+    assert!(
+        surviving_initial >= 4,
+        "expected per-entry eviction to keep warm entries, only {surviving_initial} survived"
+    );
+    let shard_sum: usize = budgeted
+        .shards
+        .iter()
+        .map(|s| s.read().unwrap().range_vals)
+        .sum();
+    assert_eq!(
+        budgeted
+            .total_range_vals
+            .load(std::sync::atomic::Ordering::Relaxed),
+        shard_sum
+    );
+    assert!(shard_sum <= 1_000);
+
+    // Invalidate one column and verify accounting remains exact.
+    budgeted.invalidate_cells(&[(0, 0, 50)]);
+    assert!(budgeted.get_range(extra_k).is_none());
+    let after_inv: usize = budgeted
+        .shards
+        .iter()
+        .map(|s| s.read().unwrap().range_vals)
+        .sum();
+    assert_eq!(
+        budgeted
+            .total_range_vals
+            .load(std::sync::atomic::Ordering::Relaxed),
+        after_inv
+    );
+    budgeted.clear_all();
+    assert_eq!(
+        budgeted
+            .total_range_vals
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+
+    // 4. Count-bounded shard maps (`sorted_nums`) evict oldest entry instead of wiping the shard.
+    let target_shard = SharedCalcCaches::shard_idx(&(0usize, 0i64, 0i64, 1i64, 0i64));
+    let mut same_shard = Vec::new();
+    for col in 0i64..10_000 {
+        let k: RangeKey = (0, 0, col, 1, col);
+        if SharedCalcCaches::shard_idx(&k) == target_shard {
+            same_shard.push(k);
+            if same_shard.len() == 65 {
+                break;
+            }
+        }
+    }
+    assert_eq!(same_shard.len(), 65);
+    for &k in &same_shard {
+        budgeted.put_sorted_nums(k, None);
+    }
+    assert!(budgeted.get_sorted_nums(same_shard[0]).is_none(), "oldest should be evicted");
+    assert!(
+        same_shard[1..].iter().all(|&k| budgeted.get_sorted_nums(k).is_some()),
+        "all 63 newer entries must remain cached (no whole-shard clear)"
+    );
+}
