@@ -399,10 +399,10 @@ impl SheetApp {
             );
         }
         let keep_cm = self.dialogs.page_setup.ui.margin_unit_cm;
-        self.dialogs.page_setup.ui = PageSetupUiState {
+        self.dialogs.page_setup.ui = Box::new(PageSetupUiState {
             margin_unit_cm: keep_cm,
             ..PageSetupUiState::default()
-        };
+        });
         sync_ui_from_draft(&mut self.dialogs.page_setup.ui, &page, sel);
         self.dialogs.page_setup.page_setup_draft = page;
         self.dialogs.page_setup.pagination_cache = None;

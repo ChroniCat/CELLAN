@@ -251,7 +251,7 @@ pub(crate) struct ChartStudioState {
     /// 大图表异步 SVG 导出后台回传通道
     pub bg_svg_export_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     /// 图表右侧竖排快捷按钮弹出的悬浮面板（图表元素 / 图表样式 / 图表筛选器）
-    pub active_popover: Option<ChartPopoverState>,
+    pub active_popover: Option<Box<ChartPopoverState>>,
     /// 最近一帧选中图表的屏幕矩形与右侧竖排浮钮条矩形
     pub last_selected_chart_rect: Option<Rect>,
     pub last_side_bar_rect: Option<Rect>,
@@ -5202,13 +5202,13 @@ impl SheetApp {
             .or(self.chart_studio.last_side_bar_rect)
             .or(self.chart_studio.last_selected_chart_rect)
             .unwrap_or_else(|| Rect::from_min_size(Pos2::new(140.0, 120.0), Vec2::new(28.0, 124.0)));
-        self.chart_studio.active_popover = Some(ChartPopoverState {
+        self.chart_studio.active_popover = Some(Box::new(ChartPopoverState {
             chart_idx: ci,
             chart_uid: ch.uid.raw(),
             anchor_rect: resolved_anchor,
             opened_pass: self.chart_studio.last_ui_pass,
             body,
-        });
+        }));
         true
     }
 

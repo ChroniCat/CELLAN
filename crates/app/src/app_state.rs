@@ -1272,7 +1272,7 @@ pub(crate) struct PageSetupDialogState {
     pub(crate) preview_zoom: f32,
     pub(crate) hf_dlg: bool,
     pub(crate) pagination_cache: Option<PageSetupPaginationCache>,
-    pub(crate) ui: PageSetupUiState,
+    pub(crate) ui: Box<PageSetupUiState>,
     #[cfg(test)]
     pub(crate) pagination_recompute_count: u64,
 }
@@ -1497,7 +1497,7 @@ impl DialogsState {
 
         self.page_setup.page_setup_open = false;
         self.page_setup.pagination_cache = None;
-        self.page_setup.ui = PageSetupUiState::default();
+        self.page_setup.ui = Box::default();
         self.page_setup.hf_dlg = false;
         self.page_setup.print_preview = false;
 

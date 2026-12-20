@@ -2974,7 +2974,7 @@ impl SheetApp {
                     preview_zoom: 1.0,
                     hf_dlg: false,
                     pagination_cache: None,
-                    ui: crate::app_state::PageSetupUiState::default(),
+                    ui: Box::default(),
                     #[cfg(test)]
                     pagination_recompute_count: 0,
                 },
