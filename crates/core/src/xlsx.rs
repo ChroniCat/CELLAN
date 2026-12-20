@@ -89,6 +89,7 @@ pub(crate) use delta::SourceCells;
 mod structure;
 #[path = "xlsx_pivots.rs"]
 mod pivots;
+pub(crate) use pivots::is_session_pivot_cache_xml;
 
 fn data_to_value(d: &Data, sys: DateSystem) -> Value {
     match d {
@@ -2598,6 +2599,8 @@ pub struct SaveReceipt {
         std::collections::BTreeSet<(String, Option<usize>)>,
     )>,
     ooxml_committed_protection: Option<Option<crate::protection::WorkbookProtection>>,
+    ooxml_committed_pivots: Vec<SavedPivot>,
+    ooxml_committed_removed_pivots: Vec<String>,
     source_encryption: Option<crate::crypto::EncryptionSettings>,
     package_revision: Option<crate::model::PackageSource>,
     xlsb_source: Option<[u8;32]>,
@@ -2628,6 +2631,14 @@ struct SavedSheet {
     source_cells: Option<SourceCells>,
     cleared: crate::model::CellJournal,
     dirty: OoxmlSheetDirtySnapshot,
+}
+
+#[derive(Debug, Clone)]
+struct SavedPivot {
+    id: u64,
+    table_part: String,
+    cache_part: String,
+    content_sig: u64,
 }
 
 #[derive(Debug)]
@@ -3076,7 +3087,68 @@ impl SaveReceipt {
                 any_charts_still_dirty |= dirty;
             }
         }
-        if any_charts_still_dirty {
+        let mut any_pivots_still_dirty = false;
+        if !wb.sheets.is_empty()
+            && (!self.ooxml_committed_pivots.is_empty()
+                || !self.ooxml_committed_removed_pivots.is_empty())
+        {
+            let live_sigs: Vec<u64> = wb
+                .pivots
+                .iter()
+                .map(|p| crate::pivot_parts2::pivot_content_sig(p, wb))
+                .collect();
+            for sp in &self.ooxml_committed_pivots {
+                if let Some((idx, live)) = wb
+                    .pivots
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, p)| p.id == sp.id)
+                {
+                    live.imported_part = Some(sp.table_part.clone());
+                    live.imported_cache = Some(sp.cache_part.clone());
+                    if live_sigs[idx] == sp.content_sig {
+                        live.modified = false;
+                    } else {
+                        live.modified = true;
+                        any_pivots_still_dirty = true;
+                    }
+                } else {
+                    // 后台保存期间该透视表已被并发删除：补登待移除部件，确保下次保存彻底剥离
+                    if !wb.pivots_removed_parts.contains(&sp.table_part) {
+                        wb.pivots_removed_parts.push(sp.table_part.clone());
+                    }
+                    any_pivots_still_dirty = true;
+                }
+            }
+            if !self.ooxml_committed_removed_pivots.is_empty() {
+                let mut pending: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::new();
+                for part in &self.ooxml_committed_removed_pivots {
+                    *pending.entry(part.as_str()).or_insert(0) += 1;
+                }
+                wb.pivots_removed_parts.retain(|part| {
+                    if let Some(cnt) = pending.get_mut(part.as_str())
+                        && *cnt > 0
+                    {
+                        *cnt -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            let any_live_rebuild = wb.pivots.iter().any(|p| {
+                let source_exists = wb.sheets.iter().any(|s| {
+                    p.source_sheet_id == Some(s.identity)
+                        || s.name.eq_ignore_ascii_case(&p.source_sheet)
+                });
+                source_exists && p.needs_rebuild(wb)
+            });
+            if !wb.pivots_removed_parts.is_empty() || any_live_rebuild {
+                any_pivots_still_dirty = true;
+            }
+        }
+        if any_charts_still_dirty || any_pivots_still_dirty {
             wb.dirty = true;
         }
         (package_template, package_current, displaced_xlsb_baseline)
@@ -3567,6 +3639,8 @@ struct CellWrite {
     used_delta: bool,
     cell_xfs_preserved: bool,
     created_charts: std::collections::HashMap<(u64, usize), (String, String)>,
+    committed_pivots: Vec<SavedPivot>,
+    committed_removed_pivots: Vec<String>,
     trusted_parts: std::collections::HashMap<String, (u32, u64)>,
     style_xf_updates: std::collections::HashMap<
         u64,
@@ -3730,6 +3804,8 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
             .names_dirty
             .then(|| (wb.names.clone(), wb.hidden_names.clone())),
         ooxml_committed_protection: wb.protection_dirty.then(|| wb.protection.clone()),
+        ooxml_committed_pivots: write.committed_pivots,
+        ooxml_committed_removed_pivots: write.committed_removed_pivots,
         source_encryption: wb.encryption.clone(),
         package_revision:None,
         xlsb_source:None,
@@ -6523,6 +6599,7 @@ fn try_save_encrypted_delta_in_memory(
         style_xf_updates,
         rebuilt_non_canonical_xfs: std::collections::HashMap::new(),
         updated_clean_shells: std::collections::HashMap::new(),
+        ..Default::default()
     };
     let mut out_zip = zip::ZipArchive::new(std::io::Cursor::new(plain_bytes.as_slice()))?;
     let receipt = package_receipt_from_zip(&mut out_zip, wb, write)?;
@@ -7961,6 +8038,7 @@ fn save_plain_at(
             style_xf_updates: std::collections::HashMap::new(),
             rebuilt_non_canonical_xfs: fresh_res.rebuilt_non_canonical_xfs,
             updated_clean_shells: fresh_res.updated_clean_shells,
+            ..Default::default()
         });
     }
 
@@ -8028,6 +8106,7 @@ fn save_plain_at(
     }) || wb.links_removed
         || wb.links.iter().any(|l| l.part.is_empty())
         || wb.pivots.iter().any(|p| p.needs_rebuild(wb))
+        || !prepared_base.removed_pivot_parts.is_empty()
         || !wb.pivot_shifts.is_empty()
         || !wb.external_pivots.is_empty();
     let external_rels = if fresh_base || (can_bypass && !fail_step_active && !any_rels_dirty) {
@@ -8220,20 +8299,25 @@ fn save_plain_at(
                 })
                 .collect();
             let mut defs_changed = false;
+            let session_token = wb.pivot_session.token();
             for (name, body) in &wb.pivot_cache_base.definitions {
                 // The package builder already removed these caches and their relationships.
                 // Restoring an old definition here would leave an unregistered duplicate.
                 if prepared_base.removed_pivot_parts.contains(name) {
                     continue;
                 }
+                // F10：仅更新基准包中仍然存在且非本会话已落盘的旧导入缓存；
+                // 不再对已不存在的条目 `definitions.push`（避免复活已删除缓存），
+                // 也不得用打开时的旧缓存字节覆盖本会话已更新并保留的新缓存。
+                let Some((_, old)) = definitions.iter_mut().find(|(part, _)| part == name) else {
+                    continue;
+                };
+                if is_session_pivot_cache_xml(old, session_token) {
+                    continue;
+                }
                 let body = structure::rewrite_pivot_source(body, &changes)?;
-                if let Some((_, old)) = definitions.iter_mut().find(|(part, _)| part == name) {
-                    if *old != body {
-                        *old = body;
-                        defs_changed = true;
-                    }
-                } else {
-                    definitions.push((name.clone(), body));
+                if *old != body {
+                    *old = body;
                     defs_changed = true;
                 }
             }
@@ -8283,7 +8367,14 @@ fn save_plain_at(
             must_save!("external-pivot-location", crate::pivot_parse::external::write_locations(path, wb));
         }
         if !wb.pivot_shifts.is_empty() {
-            must_save!("pivot-shifts", crate::patch::shift_pivot_caches(path, &wb.pivot_shifts));
+            must_save!(
+                "pivot-shifts",
+                crate::patch::shift_pivot_caches_skip_session(
+                    path,
+                    &wb.pivot_shifts,
+                    wb.pivot_session.token(),
+                )
+            );
         }
 
         // 自定义名称（新建簿绕过 write_direct 时骨架不含 definedNames，需同步写出）
@@ -8816,7 +8907,41 @@ fn save_plain_at(
     // 透视表的 numFmtId 引用最终写入的样式表，须在流式工作表落盘后注册。
     // 将所有需要重建的透视表、计算字段与新建图表并入同一个 PATCH_STAGE 窗口，
     // 避免每张透视表/新图表各自整包重写一次 ZIP。
-    let any_pivot_rebuild = wb.pivots.iter().any(|m| m.needs_rebuild(wb));
+    let existing_pivot_parts: std::collections::HashSet<String> =
+        if fresh_base || wb.pivots.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            crate::fixups::entries_of(path)
+                .into_iter()
+                .filter(|n| n.starts_with("xl/pivot"))
+                .collect()
+        };
+    let mut models_to_rebuild: Vec<(usize, &crate::pivot_engine::PivotTableModel)> = Vec::new();
+    for (idx, model) in wb.pivots.iter().enumerate() {
+        // 源工作表已被删除时，保留目标表静态数值而不阻断整个工作簿保存
+        let source_exists = wb.sheets.iter().any(|s| {
+            model.source_sheet_id == Some(s.identity)
+                || s.name.eq_ignore_ascii_case(&model.source_sheet)
+        });
+        if !source_exists {
+            continue;
+        }
+        let part_missing_or_stripped = model.imported_part.as_deref().is_none_or(|part| {
+            let p = part.trim_start_matches('/');
+            p.is_empty()
+                || prepared_base.removed_pivot_parts.contains(p)
+                || !existing_pivot_parts.contains(p)
+        });
+        let cache_missing_or_stripped = model.imported_cache.as_deref().is_some_and(|part| {
+            let p = part.trim_start_matches('/');
+            !p.is_empty()
+                && (prepared_base.removed_pivot_parts.contains(p)
+                    || !existing_pivot_parts.contains(p))
+        });
+        if model.needs_rebuild(wb) || part_missing_or_stripped || cache_missing_or_stripped {
+            models_to_rebuild.push((idx, model));
+        }
+    }
     let mut pending_new_charts: Vec<(usize, Vec<(usize, &crate::charts::Chart)>)> = Vec::new();
     for (si, sheet) in wb.sheets.iter().enumerate() {
         let new_charts: Vec<_> = sheet
@@ -8835,29 +8960,40 @@ fn save_plain_at(
         }
     }
     let mut created_charts = std::collections::HashMap::new();
-    if any_pivot_rebuild || !pending_new_charts.is_empty() {
+    let mut committed_pivots: Vec<SavedPivot> = Vec::new();
+    if !models_to_rebuild.is_empty() || !pending_new_charts.is_empty() {
         crate::patch::begin_stage_for(path);
         let stage_res: Result<()> = (|| {
-            // 一等公民数据透视表对象：仅对新建或已修改的透视表写出真 pivotTable 部件（未改动的导入透视表原样保留）
-            for model in &wb.pivots {
-                if !model.needs_rebuild(wb) {
-                    continue;
+            // F10：按同源共享键对需重建的一等公民透视表分组，同组一次构建并共享单一 pivotCache 部件
+            let mut grouped: Vec<(
+                crate::pivot_parts2::CacheShareKey,
+                Vec<(usize, &crate::pivot_engine::PivotTableModel)>,
+            )> = Vec::new();
+            for (idx, model) in &models_to_rebuild {
+                let key = crate::pivot_parts2::cache_share_key(model, wb);
+                if let Some((_, group)) = grouped.iter_mut().find(|(k, _)| *k == key) {
+                    group.push((*idx, *model));
+                } else {
+                    grouped.push((key, vec![(*idx, *model)]));
                 }
-                // 源工作表已被删除时，保留目标表静态数值而不阻断整个工作簿保存
-                let source_exists = wb.sheets.iter().any(|s| {
-                    model.source_sheet_id == Some(s.identity)
-                        || s.name.eq_ignore_ascii_case(&model.source_sheet)
-                });
-                if !source_exists {
-                    continue;
-                }
-                crate::pivot_xml::attach_model_for_session_wb(
+            }
+            for (_, group) in grouped {
+                let attached = crate::pivot_xml::attach_shared_group_for_session_wb(
                     path,
                     wb,
-                    model,
+                    &group,
                     wb.pivot_session.token(),
                 )
                 .context("数据透视表部件写入失败")?;
+                for (model_idx, att) in attached {
+                    let model = &wb.pivots[model_idx];
+                    committed_pivots.push(SavedPivot {
+                        id: model.id,
+                        table_part: att.table_part,
+                        cache_part: att.cache_part,
+                        content_sig: crate::pivot_parts2::pivot_content_sig(model, wb),
+                    });
+                }
             }
             for (si, new_charts) in &pending_new_charts {
                 let sheet = &wb.sheets[*si];
@@ -8883,8 +9019,40 @@ fn save_plain_at(
         }
         crate::patch::commit_stage(path).context("透视表与新图表补丁落盘失败")?;
     }
-    crate::pivot_parse::controls::share(path,wb).context("共享透视缓存更新失败")?;
-    crate::pivot_parse::controls::prune(path,wb).context("透视表控件关系更新失败")?;
+    let remapped_caches =
+        crate::pivot_parse::controls::share(path, wb).context("共享透视缓存更新失败")?;
+    if !remapped_caches.is_empty() {
+        let mut affected_caches: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for (table_part, canonical_cache) in &remapped_caches {
+            for sp in &mut committed_pivots {
+                if sp.table_part == *table_part {
+                    sp.cache_part.clone_from(canonical_cache);
+                }
+            }
+            affected_caches.insert(canonical_cache.clone());
+        }
+        let session_token = wb.pivot_session.token();
+        for canonical_cache in affected_caches {
+            let member_sigs: Vec<(&str, u64)> = committed_pivots
+                .iter()
+                .filter(|sp| sp.cache_part == canonical_cache)
+                .map(|sp| (sp.table_part.as_str(), sp.content_sig))
+                .collect();
+            if !member_sigs.is_empty() {
+                let group_sig = crate::pivot_parts2::cache_group_sig(&member_sigs);
+                let marker = format!("sheetcore:{session_token}:{group_sig:016x}");
+                crate::pivot_xml::update_cache_refreshed_by(path, &canonical_cache, &marker)?;
+            }
+        }
+    }
+    crate::pivot_parse::controls::prune(
+        path,
+        wb,
+        has_restore_base
+            .then_some((original_base.as_path(), &prepared_base.removed_pivot_parts)),
+    )
+    .context("透视表控件关系更新失败")?;
     let layout_sheets: Vec<(&crate::model::Sheet, Vec<crate::charts::Chart>)> = wb
         .sheets
         .iter()
@@ -8969,7 +9137,7 @@ fn save_plain_at(
     if !handled_audit {
         crate::audit::sync_package_audit(path, wb)?;
     }
-    let any_pivot_rebuilt = wb.pivots.iter().any(|p| p.needs_rebuild(wb));
+    let any_pivot_rebuilt = !committed_pivots.is_empty();
     if any_pivot_rebuilt {
         rebuilt_non_canonical_xfs.clear();
     }
@@ -8978,6 +9146,8 @@ fn save_plain_at(
         used_delta: patched,
         cell_xfs_preserved: (can_bypass || rebuild_xfs_preserved) && !any_pivot_rebuilt,
         created_charts,
+        committed_pivots,
+        committed_removed_pivots: wb.pivots_removed_parts.clone(),
         trusted_parts,
         style_xf_updates: if patched {
             delta_summary.style_xf_updates

@@ -3715,6 +3715,15 @@ pub fn shift_pivot_caches(
     path: &Path,
     shifts: &[(String, u8, u32, u32, bool)],
 ) -> Result<()> {
+    shift_pivot_caches_skip_session(path, shifts, "")
+}
+
+/// 同 [`shift_pivot_caches`]，但跳过当前会话已按最新内存坐标生成的缓存（避免二次保存对会话缓存重复位移）。
+pub fn shift_pivot_caches_skip_session(
+    path: &Path,
+    shifts: &[(String, u8, u32, u32, bool)],
+    session: &str,
+) -> Result<()> {
     let targets: Vec<String> = stage_entries(path)
         .into_iter()
         .filter(|n| n.starts_with("xl/pivotCache/pivotCacheDefinition") && n.ends_with(".xml"))
@@ -3728,6 +3737,9 @@ pub fn shift_pivot_caches(
             continue;
         };
         if (raw.len() as u64) > crate::fixups::MAX_META_PART_BYTES {
+            continue;
+        }
+        if !session.is_empty() && crate::xlsx::is_session_pivot_cache_xml(&raw, session) {
             continue;
         }
         let Ok(s) = String::from_utf8(raw) else {
