@@ -5605,6 +5605,21 @@ impl Workbook {
         self.clone_for_eval_scoped(usize::MAX, true, true)
     }
 
+    /// Lightweight snapshot for background recalculation (`CalculatedSnapshot` /
+    /// [`Sheet::take_calculation`]): preserves all formula evaluation fields plus per-sheet
+    /// `cleared` journals (O(1) `Arc` clone) and `displayed_precision_rev`, while omitting
+    /// heavy non-calculation presentation metadata (`cf`, `dv`, `charts`, `pictures`,
+    /// `textboxes`, `threads`, `notes`, `hyperlinks`, `rich`, `scenarios`, `sparklines`,
+    /// `sources`).
+    pub fn clone_for_bg_recalc(&self) -> Self {
+        let mut snap = self.clone_for_calc();
+        for (dst, src) in snap.sheets.iter_mut().zip(&self.sheets) {
+            dst.cleared = src.cleared.clone();
+            dst.displayed_precision_rev = src.displayed_precision_rev;
+        }
+        snap
+    }
+
     /// Monotonic coordinate/sheet-layout epoch for cache invalidation and stale-work detection.
     #[inline]
     pub fn coord_epoch(&self) -> u64 {
@@ -7864,5 +7879,47 @@ mod store_edit_perf_regression_tests {
         let p_a = sh.styles.page(30).expect("page 30");
         let p_b = sh.styles.page(3000).expect("page 3000");
         assert!(std::sync::Arc::ptr_eq(p_a, p_b));
+    }
+
+    #[test]
+    fn clone_for_bg_recalc_shares_pages_preserves_calc_state_and_omits_presentation_meta() {
+        let mut wb = Workbook::new_blank();
+        wb.names.push(("Rate".into(), None, "Sheet1!$A$1".into()));
+        wb.precision_as_displayed = true;
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Empty, formula: Some("=Rate*2".into()) });
+            sh.cleared.insert(CellRef::new(9, 0));
+            sh.displayed_precision_rev = Some(sh.display_style_revision);
+            sh.notes.insert(
+                CellRef::new(0, 0),
+                crate::notes::Note { r: 0, c: 0, author: "a".into(), text: "note".into() },
+            );
+            sh.dv.push(crate::dv::DataValidation {
+                ranges: vec![(0, 0, 10, 0)],
+                kind: crate::dv::DvKind::Whole,
+                op: crate::dv::DvOp::Between,
+                f1: "1".into(),
+                f2: "100".into(),
+                allow_blank: true,
+                show_dropdown: true,
+                multi_select: false,
+                error_style: crate::dv::DvStyle::Stop,
+                show_error: true,
+                show_prompt: false,
+                error_title: String::new(),
+                error_msg: String::new(),
+                prompt_title: String::new(),
+                prompt_msg: String::new(),
+            });
+        }
+        let snap = wb.clone_for_bg_recalc();
+        assert!(snap.sheets[0].cells.same_page(&wb.sheets[0].cells, 0));
+        assert!(snap.sheets[0].cleared.contains(&CellRef::new(9, 0)));
+        assert_eq!(snap.sheets[0].displayed_precision_rev, wb.sheets[0].displayed_precision_rev);
+        assert_eq!(snap.names, wb.names);
+        assert!(snap.sheets[0].notes.is_empty(), "bg recalc clone must omit notes");
+        assert!(snap.sheets[0].dv.is_empty(), "bg recalc clone must omit dv rules");
     }
 }

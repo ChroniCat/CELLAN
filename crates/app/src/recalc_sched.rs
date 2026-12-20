@@ -645,7 +645,7 @@ pub(crate) fn ensure_deps_ready_or_bg(host: &mut impl RecalcSchedHost) {
         return;
     }
     if ctx.calc.bg_deps_rx.is_none() {
-        let sk = ctx.wb.clone();
+        let sk = ctx.wb.clone_for_calc();
         let uid = ctx.doc_uid;
         let epoch = ctx.tasks.schedule.calculation_epoch(ctx.wb_epoch);
         let generation = *ctx.doc_gen;
@@ -1240,7 +1240,7 @@ pub(crate) fn spawn_silent_recalc_worker(
     ctx.calc.bg_recalc_first_dirty = None;
     ctx.tasks.bg_recalc_last_dispatch = Some(Instant::now());
     ctx.tasks.bg_recalc_debouncing = false;
-    let wb_now = ctx.wb.clone();
+    let wb_now = ctx.wb.clone_for_bg_recalc();
     let revisions = wb_now.sheets.iter().map(|sh| sh.cell_revision()).collect();
     let incremental = (!ctx.tasks.needs_full && ctx.calc.deps_built).then(|| {
         let seeds: Vec<_> = ctx.tasks.dirty_recalc_seeds.iter().copied().collect();
@@ -4396,6 +4396,73 @@ mod tests {
         assert!(
             !host.status.is_empty(),
             "jump_precedents_or_dependents should inform user that background index is building"
+        );
+    }
+
+    #[test]
+    fn bg_deps_and_silent_recalc_adopt_results_with_lightweight_clones_preserving_cleared_and_meta() {
+        let _env = crate::test_env::TestEnv::new("bg-lightweight-clones");
+        let mut host = MockRecalcHost::new();
+        for r in 0..1_300u32 {
+            host.wb.sheet_mut(0).set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number(f64::from(r + 1)),
+                    formula: None,
+                },
+            );
+        }
+        host.wb.sheet_mut(0).set(
+            0,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SUM(A1:A1300)".into()),
+            },
+        );
+        host.wb.sheet_mut(0).cleared.insert(CellRef::new(5_000, 0));
+        host.wb.sheet_mut(0).notes.insert(
+            CellRef::new(0, 0),
+            sheetcore::notes::Note {
+                r: 0,
+                c: 0,
+                author: "u".into(),
+                text: "keep-me".into(),
+            },
+        );
+        host.calc.deps_built = false;
+        ensure_deps_ready_or_bg(&mut host);
+        assert!(host.calc.bg_deps_rx.is_some(), "expected background dependency build");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !host.calc.deps_built {
+            assert!(Instant::now() < deadline, "bg deps build timed out");
+            poll_silent_recalc(&mut host);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            host.calc.deps.edit_closure(&[(0, 0, 0)]).contains(&(0, 0, 1)),
+            "bg deps built from clone_for_calc must track SUM formula"
+        );
+
+        host.tasks.needs_full = true;
+        spawn_silent_recalc_worker(&mut host, None);
+        assert!(host.calc.bg_recalc_rx.is_some(), "expected silent bg recalc");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while host.calc.bg_recalc_rx.is_some() {
+            assert!(Instant::now() < deadline, "silent bg recalc timed out");
+            poll_silent_recalc(&mut host);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(host.wb.sheet(0).value(0, 1), Value::Number(845_650.0));
+        assert!(
+            host.wb.sheet(0).cleared.contains(&CellRef::new(5_000, 0)),
+            "take_calculation must preserve pre-existing cleared journal"
+        );
+        assert_eq!(
+            host.wb.sheet(0).notes.get(&CellRef::new(0, 0)).map(|n| n.text.as_str()),
+            Some("keep-me"),
+            "live workbook presentation metadata must remain intact after bg recalc adoption"
         );
     }
 }
