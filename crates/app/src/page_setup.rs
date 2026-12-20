@@ -370,10 +370,10 @@ impl SheetApp {
             self.dialogs.page_setup.pagination_recompute_count += 1;
         }
         self.dialogs.page_setup.pagination_cache =
-            Some(crate::app_state::PageSetupPaginationCache {
+            Some(Box::new(crate::app_state::PageSetupPaginationCache {
                 key,
                 layout: layout.clone(),
-            });
+            }));
         layout
     }
 

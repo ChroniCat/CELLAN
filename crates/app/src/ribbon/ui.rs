@@ -4740,7 +4740,7 @@ mod compact_tests {
 
     struct RibbonProbe {
         ctx: egui::Context,
-        app: SheetApp,
+        app: Box<SheetApp>,
         width: f32,
     }
 
@@ -4767,7 +4767,7 @@ mod compact_tests {
                     ui.horizontal(|ui| tabs(&mut self.app, ui));
                     if self.app.chrome.ribbon_collapsed { return; }
                     if self.app.app.prefs.compact_ribbon {
-                        let row = ui.vertical(|ui| draw_compact_ribbon_bar(&mut self.app, ui));
+                        let row = ui.vertical(|ui| draw_compact_ribbon_bar(&mut *self.app, ui));
                         assert!((row.response.rect.height() - ui_kit::COMPACT_RIBBON_H).abs() < 1.0);
                     } else {
                         ui.horizontal_top(|ui| body(&mut self.app, ui));
@@ -4849,7 +4849,7 @@ mod compact_tests {
                 events, modifiers, ..Default::default()
             };
             let mut frame = eframe::Frame::_new_kittest();
-            p.ctx.run(input, |ctx| eframe::App::update(&mut p.app, ctx, &mut frame))
+            p.ctx.run(input, |ctx| eframe::App::update(&mut *p.app, ctx, &mut frame))
         };
         let bounds = |out: &egui::FullOutput, name: &str| {
             let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
@@ -5883,7 +5883,7 @@ mod compact_tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let resp = ui.vertical(|ui| draw_compact_ribbon_bar(&mut app, ui)).response;
+                        let resp = ui.vertical(|ui| draw_compact_ribbon_bar(&mut *app, ui)).response;
                         bar_h = resp.rect.height();
                     });
                 },

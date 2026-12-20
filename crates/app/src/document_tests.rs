@@ -13,7 +13,7 @@ use super::*;
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
-fn app() -> SheetApp {
+fn app() -> Box<SheetApp> {
     SheetApp::new_with_context(&egui::Context::default(), None)
 }
 
@@ -269,7 +269,7 @@ fn join_local_workbook_copy(
     env: &crate::test_env::TestEnv,
     initial: &Workbook,
     deferred: bool,
-) -> (SheetApp, SheetApp, PathBuf, PathBuf) {
+) -> (Box<SheetApp>, Box<SheetApp>, PathBuf, PathBuf) {
     env.sc("SC_HOST_ADDR", "127.0.0.1");
     let original = env.path("host.xlsx");
     let local = env.path("local.xlsx");
@@ -1230,7 +1230,7 @@ fn ctrl_s_during_background_recalc_saves_once_the_result_is_adopted() {
     put(&mut app.wb, 41.0);
     let (bg_tx, bg_rx) = mpsc::channel();
     app.doc.calc.bg_recalc_rx = Some(bg_rx);
-    crate::doc_io::save::save(&mut app, false);
+    crate::doc_io::save::save(&mut *app, false);
     assert!(!app.has_pending_save());
     assert!(app.tasks.save_after_recalc);
     let ctx = egui::Context::default();
@@ -1274,7 +1274,7 @@ fn deferred_ctrl_s_leaves_the_next_uncommitted_draft_alone() {
     assert_eq!(app.wb.sheets[0].value(0, 2), Value::Number(777.0));
 }
 
-fn start_deferred_formula_save(path: &std::path::Path, ctx: &egui::Context) -> SheetApp {
+fn start_deferred_formula_save(path: &std::path::Path, ctx: &egui::Context) -> Box<SheetApp> {
     let mut app = app();
     queue_deferred_formula_save(&mut app, path, ctx);
     assert!(!app.has_pending_save());
@@ -2843,7 +2843,7 @@ fn edits_made_while_disconnected_survive_the_rejoin_snapshot_and_reach_the_host(
     host.shutdown();
 }
 
-fn review_183_start_host(name: &str, pw: &str) -> (SheetApp, u16) {
+fn review_183_start_host(name: &str, pw: &str) -> (Box<SheetApp>, u16) {
     let mut h = app();
     h.app.my_name = name.into();
     h.doc.collab.room_password = pw.into();
@@ -2872,7 +2872,7 @@ fn review_183_start_host(name: &str, pw: &str) -> (SheetApp, u16) {
     (h, port)
 }
 
-fn review_183_join_guest(site: u32, name: &str, port: u16, pw: &str, host: &mut SheetApp) -> SheetApp {
+fn review_183_join_guest(site: u32, name: &str, port: u16, pw: &str, host: &mut SheetApp) -> Box<SheetApp> {
     let mut g = app();
     g.app.my_name = name.into();
     g.doc.collab.room_password = pw.into();
@@ -7745,7 +7745,7 @@ fn parked_calculation_survives_unrelated_switch_but_not_replacement() {
     // The same tab's actual reload still changes its calculation epoch.
     put(&mut app.wb, 99.0);
     app.tasks.needs_full = true;
-    crate::recalc_sched::spawn_silent_recalc_worker(&mut app, Some(ctx));
+    crate::recalc_sched::spawn_silent_recalc_worker(&mut *app, Some(ctx));
     assert!(app.doc.calc.bg_recalc_rx.is_some());
     app.workspace.wb_epoch += 1;
     drain(&mut app);

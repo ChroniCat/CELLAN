@@ -2019,8 +2019,8 @@ mod stagger_tests {
         session_lock::set_dir_marked_shared(&shared_path, true).unwrap();
 
         let ctx = egui::Context::default();
-        let mut host = Box::new(SheetApp::new_with_context(&ctx, None));
-        let mut guest = Box::new(SheetApp::new_with_context(&ctx, None));
+        let mut host = SheetApp::new_with_context(&ctx, None);
+        let mut guest = SheetApp::new_with_context(&ctx, None);
         host.app.my_name = "host".into();
         guest.app.my_name = "guest".into();
         for p in [&mut host, &mut guest] {

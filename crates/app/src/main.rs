@@ -1295,29 +1295,29 @@ struct SheetApp {
     sel_end: (u32, u32),
     doc_gen: u64,
     pub(crate) doc_uid: u64,
-    tasks: DocumentTasks,
+    tasks: Box<DocumentTasks>,
     net: Option<net::Net>,
     // ---- 统一单文档生命周期状态域（切文档标签原子换入换出）----
-    pub(crate) doc: DocState,
+    pub(crate) doc: Box<DocState>,
     // ---- 既有 8 个高频子域/核心状态 ----
     status: String,
     editing: Option<EditState>,
     find: FindState,
-    ai: ai_agent::AiState,
-    pivot_ui: pivot_ui::PivotUiState,
-    chart_studio: chart_ui::ChartStudioState,
+    ai: Box<ai_agent::AiState>,
+    pivot_ui: Box<pivot_ui::PivotUiState>,
+    chart_studio: Box<chart_ui::ChartStudioState>,
     comments_panel: comments_panel::CommentsPanelState,
-    print_studio: print_studio::PrintStudioState,
+    print_studio: Box<print_studio::PrintStudioState>,
     // ---- 按生命周期收敛的 10 个独立子状态域（原生字段级 split-borrow）----
     pub(crate) workspace: AppWorkspaceState,
-    pub(crate) app: AppRuntimeState,
-    pub(crate) editor: EditorSessionState,
-    pub(crate) clipboard: ClipboardState,
+    pub(crate) app: Box<AppRuntimeState>,
+    pub(crate) editor: Box<EditorSessionState>,
+    pub(crate) clipboard: Box<ClipboardState>,
     pub(crate) find_jobs: FindJobsState,
-    pub(crate) interaction: GridInteractionState,
+    pub(crate) interaction: Box<GridInteractionState>,
     pub(crate) chrome: ChromeState,
-    pub(crate) dialogs: DialogsState,
-    pub(crate) caches: RenderCacheState,
+    pub(crate) dialogs: Box<DialogsState>,
+    pub(crate) caches: Box<RenderCacheState>,
     pub(crate) probes: ProbeState,
 }
 
@@ -2453,11 +2453,10 @@ impl FrameProbe {
 }
 
 impl SheetApp {
-    fn new_with_paths(cc: &eframe::CreationContext<'_>, initial_paths: Vec<PathBuf>) -> Self {
-        let app = Self::new_with_context_paths(&cc.egui_ctx, initial_paths);
+    fn new_with_paths(cc: &eframe::CreationContext<'_>, initial_paths: Vec<PathBuf>) -> Box<Self> {
+        let mut app = Self::new_with_context_paths(&cc.egui_ctx, initial_paths);
         #[cfg(feature = "glow")]
         if cc.gl.is_some() && (app.tasks.open_rx.is_some() || app.wb.path.is_some()) {
-            let mut app = app;
             app.prepare_glow_open_workers(&cc.egui_ctx);
             return app;
         }
@@ -2483,7 +2482,7 @@ impl SheetApp {
         self.app.tree.prepare_readers(ctx);
     }
 
-    fn new_with_context_paths(ctx: &egui::Context, initial_paths: Vec<PathBuf>) -> Self {
+    fn new_with_context_paths(ctx: &egui::Context, initial_paths: Vec<PathBuf>) -> Box<Self> {
         let mut iter = initial_paths.into_iter();
         let first = iter.next();
         let mut app = Self::new_with_context(ctx, first);
@@ -2494,11 +2493,11 @@ impl SheetApp {
         app
     }
 
-    fn new_with_context(ctx: &egui::Context, initial: Option<PathBuf>) -> Self {
+    fn new_with_context(ctx: &egui::Context, initial: Option<PathBuf>) -> Box<Self> {
         Self::new_with_prefs(ctx,initial,None)
     }
 
-    fn new_with_prefs(ctx:&egui::Context, initial:Option<PathBuf>, view_prefs:Option<ui_prefs::UiPrefs>) -> Self {
+    fn new_with_prefs(ctx:&egui::Context, initial:Option<PathBuf>, view_prefs:Option<ui_prefs::UiPrefs>) -> Box<Self> {
         let canvas_only = view_prefs.is_some();
         if !canvas_only {
             install_fonts(ctx);
@@ -2540,11 +2539,11 @@ impl SheetApp {
         }
         if let Some(p) = debug_flags::var("SC_COMPARE") {
             if let Ok(wb) = sheetcore::xlsx::load(std::path::Path::new(&p)) {
-                initial_doc.compare.compare = Some((wb, 0, Vec2::ZERO));
+                initial_doc.compare.compare = Some((Box::new(wb), 0, Vec2::ZERO));
             }
         }
         initial_doc.compare.compare_window = debug_flags::is_set("SC_WIN");
-        let mut app = Self {
+        let mut app = Box::new(Self {
             wb: initial_wb,
             undo: sheetcore::undo::UndoStack::new(),
             sheet_idx: 0,
@@ -2573,17 +2572,17 @@ impl SheetApp {
             },
             doc_gen: 0,
             doc_uid: next_doc_uid(),
-            tasks: DocumentTasks::default(),
+            tasks: Box::default(),
             net: None,
-            doc: initial_doc,
+            doc: Box::new(initial_doc),
             status: "就绪".into(),
             editing: None,
             find: FindState::default(),
-            ai: ai_agent::AiState::default(),
-            pivot_ui: pivot_ui::PivotUiState::default(),
-            chart_studio: chart_ui::ChartStudioState::default(),
+            ai: Box::default(),
+            pivot_ui: Box::default(),
+            chart_studio: Box::default(),
             comments_panel: comments_panel::CommentsPanelState::default(),
-            print_studio: print_studio::PrintStudioState::default(),
+            print_studio: Box::default(),
             workspace: AppWorkspaceState {
                 tabs: vec![TabSlot::Active],
                 active_tab: 0,
@@ -2615,7 +2614,7 @@ impl SheetApp {
                 batch_close_queue: std::collections::VecDeque::new(),
                 doc_tab_menu: None,
             },
-            app: AppRuntimeState {
+            app: Box::new(AppRuntimeState {
                 prefs: loaded_prefs,
                 ec: ErrorCheckOptions::load(),
                 my_name: init_my_name,
@@ -2689,8 +2688,8 @@ impl SheetApp {
                 csv_job: None,
                 last_collab_exit: None,
                 active_non_ai_sidebar: app_state::NonAiSidebarSlot::default(),
-            },
-            editor: EditorSessionState {
+            }),
+            editor: Box::new(EditorSessionState {
                 edit_doc_uid: None,
                 edit_sheet: None,
                 edit_sel: None,
@@ -2724,8 +2723,8 @@ impl SheetApp {
                 dv_alert: None,
                 dv_force_once: false,
                 idle_ime_composing: false,
-            },
-            clipboard: ClipboardState {
+            }),
+            clipboard: Box::new(ClipboardState {
                 clip: None,
                 clip_notes: Vec::new(),
                 clip_threads: Vec::new(),
@@ -2757,12 +2756,12 @@ impl SheetApp {
                 last_fill_color: [255, 242, 0],
                 last_font_color: [216, 59, 1],
                 recent_colors: Vec::new(),
-            },
+            }),
             find_jobs: FindJobsState {
                 find_scan: None,
                 find_navigation: None,
             },
-            interaction: GridInteractionState {
+            interaction: Box::new(GridInteractionState {
                 nav_rect: None,
                 selected_sheets: std::collections::BTreeSet::new(),
                 clear_grid_focus: false,
@@ -2807,7 +2806,7 @@ impl SheetApp {
                 scroll_target: None,
                 wheel_soft_stop: grid::scroll_bounds::WheelSoftStopState::default(),
                 paint_scale: 1.0,
-            },
+            }),
             chrome: ChromeState {
                 ribbon: ribbon::load(),
                 ribbon_tab: debug_flags::var("SC_TAB").and_then(|v| v.parse().ok()).unwrap_or(1),
@@ -2835,7 +2834,7 @@ impl SheetApp {
                 undo_history_popup: None,
                 error_badge_open: false,
             },
-            caches: RenderCacheState {
+            caches: Box::new(RenderCacheState {
                 view_axes_cache: Default::default(),
                 cf_stats: sheetcore::cf::CfStats::default(),
                 cf_stats_gen: u64::MAX,
@@ -2868,7 +2867,7 @@ impl SheetApp {
                 img_cache: ImgCache::default(),
                 image_links: Default::default(),
                 ui_ctx: Some(ctx.clone()),
-            },
+            }),
             probes: ProbeState {
                 reveal_probe_selection: false,
                 dump_once: true,
@@ -2930,7 +2929,7 @@ impl SheetApp {
                 shot_frames: 0,
                 shot_sent: false,
             },
-            dialogs: DialogsState {
+            dialogs: Box::new(DialogsState {
                 format: FormatDialogState {
                     fmt_dlg: false,
                     rich_edit_mode: false,
@@ -2986,7 +2985,7 @@ impl SheetApp {
                     note_editor_ui: comments_panel::NoteEditorUiState::default(),
                     note_reply_buf: String::new(),
                 },
-                data: DataDialogsState {
+                data: Box::new(DataDialogsState {
                     filter_popup: None,
                     filter_expanded_years: std::collections::HashSet::new(),
                     filter_expanded_months: std::collections::HashSet::new(),
@@ -3005,7 +3004,7 @@ impl SheetApp {
                     dv_edit: None,
                     dv_edit_meta: DvEditMeta::default(),
                     dv_quick: false,
-                },
+                }),
                 what_if: WhatIfDialogsState {
                     goal_dlg: false,
                     solver: None,
@@ -3125,8 +3124,8 @@ impl SheetApp {
                     name_onboarding: None,
                     delete_sheet_confirm: None,
                 },
-            },
-        };
+            }),
+        });
         if canvas_only {
             app.workspace.show_start=false;
             app.workspace.has_open_workbook=true;
@@ -10911,8 +10910,8 @@ impl SheetApp {
             sheetcore::sync::SheetMetaKind::ThreadReply {
                 row: r,
                 col: c,
-                seed_root,
-                entry,
+                seed_root: seed_root.map(Box::new),
+                entry: Box::new(entry),
             },
         )
     }
@@ -10930,7 +10929,7 @@ impl SheetApp {
             sheetcore::sync::SheetMetaKind::ThreadResolve {
                 row: r,
                 col: c,
-                seed_root,
+                seed_root: seed_root.map(Box::new),
                 resolved,
             },
         )
@@ -11549,7 +11548,7 @@ impl SheetApp {
         let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
         let was_collab = self.net.is_some();
         let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-            sheetcore::tx::SheetTabIntent::Append { sheet: sh },
+            sheetcore::tx::SheetTabIntent::Append { sheet: Box::new(sh) },
         );
         self.execute_local_tx(intent, Some("生成预测工作表".into()), prev_focus)
             .map_err(|_| {
@@ -12955,6 +12954,10 @@ impl SheetApp {
         self.dialogs.collab_chart_app.pic_crop_dlg = None;
         self.chart_studio.inline_title_modal = None;
         self.chart_studio.active_popover = None;
+        self.print_studio.clear_sheet_drafts();
+        if let Some(ctx) = self.caches.ui_ctx.as_ref() {
+            frame_pipeline::close_status_zoom_popover(ctx);
+        }
         self.clear_canvas_focus();
     }
 
@@ -14685,6 +14688,10 @@ fn elide(s: &str, max_chars: usize) -> String {
             self.close_non_ai_sidebar(slot, app_state::CloseReason::Preempted);
         }
         self.pivot_ui.clear_transient_on_doc_switch();
+        self.print_studio.on_doc_switch_reset();
+        if let Some(ctx) = self.caches.ui_ctx.as_ref() {
+            frame_pipeline::close_status_zoom_popover(ctx);
+        }
         self.cancel_layout_drags();
         self.drop_merge_confirmation();
         self.interaction.on_doc_switch_reset();
@@ -17266,7 +17273,7 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
     ) -> Result<bool, String> {
         let was_collab = self.net.is_some();
         let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-            sheetcore::tx::SheetTabIntent::Append { sheet },
+            sheetcore::tx::SheetTabIntent::Append { sheet: Box::new(sheet) },
         );
         self.execute_local_tx(intent, Some(label.to_owned()), focus)
             .map_err(|_| {
@@ -18961,6 +18968,7 @@ impl doc_io::DocIoHost for SheetApp {
         self.caches.cf_inputs.forget_document(doc_uid);
         self.caches.normal_page_breaks.forget_document(doc_uid);
         self.caches.diagnostics.forget_document(doc_uid);
+        self.print_studio.forget_document(doc_uid);
         crate::recalc_sched::collect_current_thread_heap_light();
     }
     fn set_reveal_probe_selection(&mut self, reveal: bool) { self.probes.reveal_probe_selection = reveal; }
@@ -19649,7 +19657,7 @@ fn run_app(
                     app.dialogs.collab_chart_app.join_addr = addr;
                     app.join_shared();
                 }
-                Ok(Box::new(app))
+                Ok(app)
             })
         },
     )

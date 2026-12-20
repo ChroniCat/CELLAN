@@ -5123,7 +5123,7 @@ mod tests {
             let room_dec: RoomTxPatch = serde_json::from_str(&room_json).unwrap();
             assert_eq!(room_dec, room_patch);
 
-            let tx_patch = TxPatch::AxisStructural(patch.clone());
+            let tx_patch = TxPatch::from_axis_structural(patch.clone());
             let tx_json = serde_json::to_string(&tx_patch).unwrap();
             let tx_dec: TxPatch = serde_json::from_str(&tx_json).unwrap();
             assert_eq!(tx_dec, tx_patch);
@@ -5354,7 +5354,7 @@ mod tests {
         // Wire roundtrip (RoomTxPatch, TxPatch, Msg::RoomTxCommitted v3).
         let room_patch = RoomTxPatch::Subtotal(patch.clone());
         assert!(room_patch.needs_peer_eq_gen6());
-        let tx_patch = TxPatch::Subtotal(patch.clone());
+        let tx_patch = TxPatch::from_subtotal(patch.clone());
         assert_eq!(
             serde_json::from_str::<RoomTxPatch>(&serde_json::to_string(&room_patch).unwrap()).unwrap(),
             room_patch

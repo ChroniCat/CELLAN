@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::*;
 use crate::{SheetApp, frame_pipeline::FramePipelineHost};
 use crate::{UpdateWorkerMsg, test_env::TestEnv};
@@ -104,7 +105,7 @@ fn locks_real_frame_before_input_and_requires_explicit_update_click() {
     })
     .unwrap();
     let _ = frame(
-        &mut app,
+        &mut *app,
         &ctx,
         RawInput {
             events: vec![
@@ -126,7 +127,7 @@ fn locks_real_frame_before_input_and_requires_explicit_update_click() {
         Event::Text("bypass".into()),
     ] {
         let _ = frame(
-            &mut app,
+            &mut *app,
             &ctx,
             RawInput {
                 events: vec![ev],
@@ -138,10 +139,10 @@ fn locks_real_frame_before_input_and_requires_explicit_update_click() {
     assert!(app.editing.is_none() && !app.wb.dirty);
     assert!(!app.app.update_ui.downloading && app.app.update_ui.error.is_none());
     // No session is connected. An explicit click must start the attempt and keep the failure locked.
-    click(&mut app, &ctx, tr("立即更新", "Update now"));
+    click(&mut *app, &ctx, tr("立即更新", "Update now"));
     assert!(app.app.update_ui.error.is_some());
     assert!(app.app.update_ui.required());
-    click(&mut app, &ctx, tr("重试更新", "Retry update"));
+    click(&mut *app, &ctx, tr("重试更新", "Retry update"));
     assert!(app.app.update_ui.required() && !app.app.update_ui.downloading);
 
     app.app.update_ui.downloading = true;
@@ -152,7 +153,7 @@ fn locks_real_frame_before_input_and_requires_explicit_update_click() {
         .unwrap()
         .events
         .push(egui::ViewportEvent::Close);
-    let out = frame(&mut app, &ctx, close);
+    let out = frame(&mut *app, &ctx, close);
     assert!(
         out.viewport_output[&egui::ViewportId::ROOT]
             .commands
@@ -173,17 +174,17 @@ fn protects_pending_input_and_saves_before_restart_without_unlocking() {
     app.begin_edit(Some("123".into()));
     app.app.update_ui.installed_ready_version = Some("99.2".into());
     assert!(!app.can_manual_restart_after_update());
-    click(&mut app, &ctx, tr("确认输入", "Confirm input"));
+    click(&mut *app, &ctx, tr("确认输入", "Confirm input"));
     assert!(app.editing.is_none() && app.wb.dirty);
     assert!(!app.can_manual_restart_after_update());
     app.doc.collab.delegated_save_pending =
         Some((app.doc_uid, Instant::now() - Duration::from_secs(9)));
-    let _ = frame(&mut app, &ctx, RawInput::default());
+    let _ = frame(&mut *app, &ctx, RawInput::default());
     assert!(app.doc.collab.delegated_save_pending.is_none() && app.wb.dirty);
-    click(&mut app, &ctx, tr("保存更改", "Save changes"));
+    click(&mut *app, &ctx, tr("保存更改", "Save changes"));
     let limit = Instant::now() + Duration::from_secs(12);
     while !app.can_manual_restart_after_update() && Instant::now() < limit {
-        let _ = frame(&mut app, &ctx, RawInput::default());
+        let _ = frame(&mut *app, &ctx, RawInput::default());
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(app.can_manual_restart_after_update(), "{}", app.status);

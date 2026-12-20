@@ -62,7 +62,7 @@ fn write_fixture(
     }
 }
 
-fn start_open(path: &Path) -> (SheetApp, egui::Context) {
+fn start_open(path: &Path) -> (Box<SheetApp>, egui::Context) {
     let ctx = egui::Context::default();
     install_fonts(&ctx);
     let mut app = SheetApp::new_with_context(&ctx, None);

@@ -8,7 +8,6 @@ use sheetcore::Workbook;
 
 use crate::debug_flags;
 use crate::doc_session::{DocCore, DocSession, DocState, TabSlot};
-use crate::document_tasks::DocumentTasks;
 use crate::recent;
 use crate::single_instance;
 use crate::templates;
@@ -924,9 +923,9 @@ pub(crate) fn install_blank_doc_state(host: &mut impl DocIoHost, wb: Workbook) {
         std::mem::take(c.undo),
         std::mem::take(&mut c.doc.calc.deps),
     );
-    *c.tasks = DocumentTasks::default();
+    *c.tasks = Box::default();
     *c.net = None;
-    *c.doc = DocState::new_for_blank(c.wb);
+    *c.doc = Box::new(DocState::new_for_blank(c.wb));
     c.doc.load.notice = carry_global_notice;
 }
 
@@ -1097,21 +1096,31 @@ pub(crate) fn park_current_inner(host: &mut impl DocIoHost, preserve_edit: bool)
         }
         None
     };
-    let core = DocCore {
-        wb: std::mem::replace(c.wb, Workbook::new_blank()),
-        undo: std::mem::replace(c.undo, sheetcore::undo::UndoStack::new()),
-        sheet_idx: std::mem::replace(c.sheet_idx, 0),
-        sel: std::mem::replace(c.sel, (0, 0)),
-        sel_end: std::mem::replace(c.sel_end, (0, 0)),
-        doc_gen: std::mem::replace(c.doc_gen, 0),
-        doc_uid: *c.doc_uid,
-        tasks: std::mem::take(c.tasks),
-        net: c.net.take(),
-    };
-    let mut fresh_state = DocState::new_for_blank(c.wb);
-    fresh_state.load.notice = carry_global_notice;
-    let state = std::mem::replace(c.doc, fresh_state);
-    Box::new(DocSession { title, core, state })
+    let mut parked = DocSession::new_blank_boxed(title);
+    let DocSession { core, state, .. } = parked.as_mut();
+    let DocCore {
+        wb,
+        undo,
+        sheet_idx,
+        sel,
+        sel_end,
+        doc_gen,
+        doc_uid,
+        tasks,
+        net,
+    } = core;
+    std::mem::swap(c.wb, wb);
+    std::mem::swap(c.undo, undo);
+    std::mem::swap(c.sheet_idx, sheet_idx);
+    std::mem::swap(c.sel, sel);
+    std::mem::swap(c.sel_end, sel_end);
+    std::mem::swap(c.doc_gen, doc_gen);
+    *doc_uid = *c.doc_uid;
+    std::mem::swap(c.tasks, tasks);
+    std::mem::swap(c.net, net);
+    std::mem::swap(c.doc, state);
+    c.doc.load.notice = carry_global_notice;
+    parked
 }
 
 /// 把一份挂起的文档装到活动槽位上。
@@ -1121,7 +1130,7 @@ pub(crate) fn activate_parked(host: &mut impl DocIoHost, doc: Box<DocSession>) {
 
 pub(crate) fn activate_parked_inner(
     host: &mut impl DocIoHost,
-    doc: Box<DocSession>,
+    mut doc: Box<DocSession>,
     preserve_edit: bool,
 ) {
     host.clear_transient_on_doc_switch(preserve_edit);
@@ -1134,40 +1143,43 @@ pub(crate) fn activate_parked_inner(
             .notice
             .take()
             .filter(|n| n.target_doc_uid.is_none());
-        let DocSession {
-            title: _,
-            core,
-            mut state,
-        } = *doc;
-        let DocCore {
-            wb,
-            undo,
-            sheet_idx,
-            sel,
-            sel_end,
-            doc_gen,
-            doc_uid,
-            tasks,
-            net,
-        } = core;
-        state.calc.manual_calc = wb.calc_manual;
-        state.calc.open_edited_keys.clear();
-        state.calc.open_edited_keys_overflow = false;
-        state.view.zoom = state.view.zoom.clamp(0.1, 4.0);
-        state.collab.clear_transient_on_park();
-        if state.load.notice.is_none() {
-            state.load.notice = carry_global_notice;
+        {
+            let DocSession {
+                title: _,
+                core,
+                state,
+            } = doc.as_mut();
+            let DocCore {
+                wb,
+                undo,
+                sheet_idx,
+                sel,
+                sel_end,
+                doc_gen,
+                doc_uid,
+                tasks,
+                net,
+            } = core;
+            state.calc.manual_calc = wb.calc_manual;
+            state.calc.open_edited_keys.clear();
+            state.calc.open_edited_keys_overflow = false;
+            state.view.zoom = state.view.zoom.clamp(0.1, 4.0);
+            state.collab.clear_transient_on_park();
+            if state.load.notice.is_none() {
+                state.load.notice = carry_global_notice;
+            }
+            std::mem::swap(c.wb, wb);
+            std::mem::swap(c.undo, undo);
+            std::mem::swap(c.sheet_idx, sheet_idx);
+            std::mem::swap(c.sel, sel);
+            std::mem::swap(c.sel_end, sel_end);
+            std::mem::swap(c.doc_gen, doc_gen);
+            *c.doc_uid = *doc_uid;
+            std::mem::swap(c.tasks, tasks);
+            std::mem::swap(c.net, net);
+            std::mem::swap(c.doc, state);
         }
-        *c.wb = wb;
-        *c.undo = undo;
-        *c.sheet_idx = sheet_idx;
-        *c.sel = sel;
-        *c.sel_end = sel_end;
-        *c.doc_gen = doc_gen;
-        *c.doc_uid = doc_uid;
-        *c.tasks = tasks;
-        *c.net = net;
-        *c.doc = state;
+        drop(doc);
         c.workspace.wb_epoch = c.workspace.wb_epoch.wrapping_add(1);
         c.tasks.schedule.activate(c.workspace.wb_epoch);
         if let Some(pending) = c.doc.collab.pending_host_start.as_mut() {
@@ -1612,7 +1624,7 @@ pub(crate) fn can_rename_tab(host: &impl DocIoHost, uid: u64) -> Result<(), Stri
         TabSlot::Parked(doc) => (
             false,
             &doc.core.wb,
-            &doc.core.tasks,
+            doc.core.tasks.as_ref(),
             doc.core.net.as_ref(),
             &doc.state.collab,
             doc.state.calc.parked_pivot.is_some(),
@@ -1786,7 +1798,7 @@ pub(crate) fn rename_tab_by_uid<H: DocIoHost>(
         c.workspace.tabs.iter().any(|tab| {
             let (other_uid, wb, tasks) = match tab {
                 TabSlot::Active => (c.doc_uid, c.wb, c.tasks),
-                TabSlot::Parked(doc) => (doc.core.doc_uid, &doc.core.wb, &doc.core.tasks),
+                TabSlot::Parked(doc) => (doc.core.doc_uid, &doc.core.wb, doc.core.tasks.as_ref()),
             };
             if other_uid == uid {
                 return false;
@@ -2153,7 +2165,7 @@ pub(crate) fn reload_tab_from_disk(host: &mut impl DocIoHost, uid: u64) -> bool 
             TabSlot::Active => (c.wb, c.tasks, c.net.as_ref(), &c.doc.collab),
             TabSlot::Parked(doc) => (
                 &doc.core.wb,
-                &doc.core.tasks,
+                doc.core.tasks.as_ref(),
                 doc.core.net.as_ref(),
                 &doc.state.collab,
             ),
@@ -2239,7 +2251,7 @@ pub(crate) fn build_doc_tab_menu_snapshot(
             TabSlot::Active => (c.wb, c.tasks, c.net.as_ref(), &c.doc.collab),
             TabSlot::Parked(doc) => (
                 &doc.core.wb,
-                &doc.core.tasks,
+                doc.core.tasks.as_ref(),
                 doc.core.net.as_ref(),
                 &doc.state.collab,
             ),

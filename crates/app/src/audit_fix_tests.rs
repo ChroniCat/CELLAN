@@ -7,7 +7,7 @@ use super::*;
 use crate::test_env::TestEnv;
 use sheetcore::{Cell, Value};
 
-fn new_app(ctx: &egui::Context) -> SheetApp {
+fn new_app(ctx: &egui::Context) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(ctx, None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
@@ -566,7 +566,7 @@ fn reg_h4_modeless_collab_panel_enter_does_not_trigger_share() {
         ..Default::default()
     };
     let mut frame = eframe::Frame::_new_kittest();
-    let _ = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(raw, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     assert!(
         app.net.is_none(),
         "非模态协作面板打开时在表格中按回车不得触发「开启局域网共享」"
@@ -596,7 +596,7 @@ fn reg_h5_l1_l2_f2_arrows_point_ref_ime_and_autocomplete_case() {
         ..Default::default()
     };
     let mut frame = eframe::Frame::_new_kittest();
-    let _ = ctx.run(raw_f2, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(raw_f2, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     assert_eq!(app.editing.as_ref().map(|e| e.mode), Some(EditMode::Edit));
 
     // 2) 编辑已有公式时，光标在 `+` 后按方向键不得误插单元格引用
@@ -615,7 +615,7 @@ fn reg_h5_l1_l2_f2_arrows_point_ref_ime_and_autocomplete_case() {
         }],
         ..Default::default()
     };
-    let _ = ctx.run(raw_down, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(raw_down, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=A1+A2"));
     app.cancel_edit();
 
@@ -653,7 +653,7 @@ fn reg_h5_l1_l2_f2_arrows_point_ref_ime_and_autocomplete_case() {
         }],
         ..Default::default()
     };
-    let _ = ctx.run(raw_down2, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(raw_down2, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SUM(C2"));
     app.cancel_edit();
 
@@ -666,7 +666,7 @@ fn reg_h5_l1_l2_f2_arrows_point_ref_ime_and_autocomplete_case() {
         events: vec![egui::Event::Ime(egui::ImeEvent::Preedit("ni".into()))],
         ..Default::default()
     };
-    let _ = ctx.run(raw_preedit, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(raw_preedit, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     assert!(app.editing.as_ref().is_some_and(|e| e.ime_composing));
     let raw_cand_down = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0))),
@@ -679,7 +679,7 @@ fn reg_h5_l1_l2_f2_arrows_point_ref_ime_and_autocomplete_case() {
         }],
         ..Default::default()
     };
-    let _ = ctx.run(raw_cand_down, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(raw_cand_down, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     assert!(app.editing.is_some(), "输入法候选词翻页时不得误提交拼音");
     app.cancel_edit();
 
@@ -734,7 +734,7 @@ fn reg_h6_h7_repeat_action_tracking_and_keyboard_zoom_disabled() {
         ..Default::default()
     };
     let mut frame = eframe::Frame::_new_kittest();
-    let _ = ctx.run(raw_minus, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(raw_minus, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     assert!(app.dialogs.cell_sheet.shift_cells_dlg.is_some());
     assert_eq!(ctx.zoom_factor(), z_before);
 }
@@ -1078,7 +1078,7 @@ fn p0_bleeding_fixes_app_regression_suite() {
         ..Default::default()
     };
     let mut frame = eframe::Frame::_new_kittest();
-    let _ = ctx.run(raw_z.clone(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(raw_z.clone(), |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     assert_eq!(app.wb.sheet(0).value(3, 0), Value::Empty, "first Ctrl+Z undoes A4");
     assert_eq!(
         app.wb.sheet(0).value(2, 0),
@@ -1087,7 +1087,7 @@ fn p0_bleeding_fixes_app_regression_suite() {
     );
     // Clear key press for subsequent frames
     raw_z.events.clear();
-    let _ = ctx.run(raw_z, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(raw_z, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
 
     // #24 ProtectSheet from CtxAct & hidden formula blocks Evaluate Formula + ProtOp guards
     app.wb.sheet_mut(0).set(4, 0, Cell { value: Value::Number(30.0), formula: Some("=10+20".into()) });

@@ -39,7 +39,7 @@ fn cell_formula(f: &str) -> Cell {
     }
 }
 
-pub(super) fn make_app(wb: Workbook, name: &str) -> SheetApp {
+pub(super) fn make_app(wb: Workbook, name: &str) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
@@ -81,7 +81,7 @@ pub(super) fn connect_room(
     wb: Workbook,
     doc_title: &str,
     guest_shared_path: Option<std::path::PathBuf>,
-) -> (SheetApp, SheetApp, u16) {
+) -> (Box<SheetApp>, Box<SheetApp>, u16) {
     let mut host = make_app(wb, "Host");
     let (host_net, port) = net::host_for_test(1, "Host", doc_title, "b3pw");
     let mut host_peer = Peer::new(1);
@@ -138,7 +138,7 @@ pub(super) fn connect_room(
     (host, guest, port)
 }
 
-pub(super) fn join_late_gen6(port: u16, doc_title: &str, site: u32, name: &str, host: &mut SheetApp) -> SheetApp {
+pub(super) fn join_late_gen6(port: u16, doc_title: &str, site: u32, name: &str, host: &mut SheetApp) -> Box<SheetApp> {
     let mut late = make_app(Workbook::new_blank(), name);
     late.net = Some(
         net::join(
@@ -243,7 +243,7 @@ fn b3_axis_structural_host_and_guest_undo_redo_convergence_and_delegated_save() 
 
     // 1. Guest inserts 2 rows at row 1 (0-based) -> Report!A1 shifts =Data!B3 -> =Data!B5.
     guest.sheet_idx = 0;
-    crate::structural_ops::structural(&mut guest, Structural::InsertRows { at: 1, n: 2 });
+    crate::structural_ops::structural(&mut *guest, Structural::InsertRows { at: 1, n: 2 });
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -264,7 +264,7 @@ fn b3_axis_structural_host_and_guest_undo_redo_convergence_and_delegated_save() 
     assert!(guest.host_receipt_covers_workbook(), "guest insert must remain covered for delegated save");
 
     // 2. Guest Undo restores row 2 & =Data!B3 on BOTH host and guest!
-    assert!(crate::structural_ops::apply_undo(&mut guest, false));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, false));
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -278,7 +278,7 @@ fn b3_axis_structural_host_and_guest_undo_redo_convergence_and_delegated_save() 
     );
 
     // 3. Guest Redo re-inserts the 2 rows cleanly!
-    assert!(crate::structural_ops::apply_undo(&mut guest, true));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, true));
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -294,7 +294,7 @@ fn b3_axis_structural_host_and_guest_undo_redo_convergence_and_delegated_save() 
     // 4. Host deletes row 4 (containing B=25, bold style, height=30, turning Report!A1 -> #REF!),
     //    then Host Undoes it -> restores B=25, bold style, height=30, AND =Data!B5 on BOTH!
     host.sheet_idx = 0;
-    crate::structural_ops::structural(&mut host, Structural::DeleteRows { at: 4, n: 1 });
+    crate::structural_ops::structural(&mut *host, Structural::DeleteRows { at: 4, n: 1 });
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -306,7 +306,7 @@ fn b3_axis_structural_host_and_guest_undo_redo_convergence_and_delegated_save() 
                 && p[1].wb.sheet(1).formula_of(0, 0).is_some_and(|f| f.contains("#REF!"))
         },
     );
-    assert!(crate::structural_ops::apply_undo(&mut host, false));
+    assert!(crate::structural_ops::apply_undo(&mut *host, false));
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -322,7 +322,7 @@ fn b3_axis_structural_host_and_guest_undo_redo_convergence_and_delegated_save() 
     assert!((guest.wb.sheet(0).rows.size(4) - 30.0).abs() < 0.01);
 
     // 5. Guest inserts & undoes a column cleanly (InsertCols + Undo).
-    crate::structural_ops::structural(&mut guest, Structural::InsertCols { at: 1, n: 1 });
+    crate::structural_ops::structural(&mut *guest, Structural::InsertCols { at: 1, n: 1 });
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -334,7 +334,7 @@ fn b3_axis_structural_host_and_guest_undo_redo_convergence_and_delegated_save() 
                 && p[1].wb.sheet(1).formula_of(0, 0) == Some("=Data!C5")
         },
     );
-    assert!(crate::structural_ops::apply_undo(&mut guest, false));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, false));
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -382,7 +382,7 @@ fn b3_axis_structural_lease_protection_cas_and_gen5_fallback() {
         "guest observes host lease at A3",
         |p| p[0].doc.collab.my_lock == Some((0, 2, 0)) && p[1].lock_holder_on(0, 2, 0).is_some(),
     );
-    crate::structural_ops::structural(&mut guest, Structural::InsertRows { at: 1, n: 1 });
+    crate::structural_ops::structural(&mut *guest, Structural::InsertRows { at: 1, n: 1 });
     assert!(guest.status.contains("正在编辑"), "lease must block guest InsertRows: {}", guest.status);
     assert_eq!(host.wb.sheet(0).value(2, 0), Value::Text("Row3".into()));
     host.cancel_edit();
@@ -395,7 +395,7 @@ fn b3_axis_structural_lease_protection_cas_and_gen5_fallback() {
 
     // 2. Guest inserts 1 row at row 1 -> Host writes into the newly inserted row (1, 0) ->
     //    Guest Undo MUST be rejected (CAS + LWW guard) without wiping Host's cell!
-    crate::structural_ops::structural(&mut guest, Structural::InsertRows { at: 1, n: 1 });
+    crate::structural_ops::structural(&mut *guest, Structural::InsertRows { at: 1, n: 1 });
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -411,7 +411,7 @@ fn b3_axis_structural_lease_protection_cas_and_gen5_fallback() {
         "guest receives host edit in inserted row",
         |p| p[1].wb.sheet(0).value(1, 0) == Value::Text("HostEditedInInsertedRow".into()),
     );
-    let undo_accepted = crate::structural_ops::apply_undo(&mut guest, false);
+    let undo_accepted = crate::structural_ops::apply_undo(&mut *guest, false);
     if undo_accepted {
         poll_until(
             &mut [&mut host, &mut guest],
@@ -449,7 +449,7 @@ fn b3_axis_structural_lease_protection_cas_and_gen5_fallback() {
         "guest observes sheet protection",
         |p| p[1].wb.sheet(0).protection.as_ref().is_some_and(|pr| pr.sheet),
     );
-    crate::structural_ops::structural(&mut guest, Structural::InsertRows { at: 0, n: 1 });
+    crate::structural_ops::structural(&mut *guest, Structural::InsertRows { at: 0, n: 1 });
     assert_eq!(host.wb.sheet(0).value(0, 0), Value::Text("Row1".into()));
 
     // 4. A Gen 7 peer lacking RoomTx requires legacy Msg::Structural in a fresh room.
@@ -472,7 +472,7 @@ fn b3_axis_structural_lease_protection_cas_and_gen5_fallback() {
         "host registers limited Gen 7 peer in roster",
         |p| !p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
     );
-    crate::structural_ops::structural(&mut h5, Structural::InsertRows { at: 1, n: 1 });
+    crate::structural_ops::structural(&mut *h5, Structural::InsertRows { at: 1, n: 1 });
     poll_until(
         &mut [&mut h5, &mut g5],
         6000,
@@ -565,7 +565,7 @@ fn b3_subtotal_host_and_guest_apply_replace_remove_undo_redo_and_xlsx() {
     assert!(guest.host_receipt_covers_workbook(), "delegated save must cover subtotal layout + breaks + cells");
 
     // 2. Guest Undo restores exact pre-subtotal state on BOTH!
-    assert!(crate::structural_ops::apply_undo(&mut guest, false));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, false));
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -583,7 +583,7 @@ fn b3_subtotal_host_and_guest_apply_replace_remove_undo_redo_and_xlsx() {
     assert!(guest.wb.sheet(0).page.row_breaks.is_empty());
 
     // 3. Guest Redo restores subtotals cleanly!
-    assert!(crate::structural_ops::apply_undo(&mut guest, true));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, true));
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -637,7 +637,7 @@ fn b3_subtotal_host_and_guest_apply_replace_remove_undo_redo_and_xlsx() {
                 && p[1].wb.sheet(0).row_levels.is_empty()
         },
     );
-    assert!(crate::structural_ops::apply_undo(&mut guest, false));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, false));
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -704,7 +704,7 @@ fn b3_parked_collab_tab_sheet_transfer_copy_move_and_zero_data_loss_on_reject() 
 
     // 1. COPY sheet "MoveMe" to collaborating parked tab -> both TargetHost & parked tab receive it, source keeps it!
     assert!(
-        crate::structural_ops::transfer_sheet_to_workbook(&mut workspace, 1, target_tab_idx, true),
+        crate::structural_ops::transfer_sheet_to_workbook(&mut *workspace, 1, target_tab_idx, true),
         "copy to parked collab tab must submit: {}",
         workspace.status
     );
@@ -730,7 +730,7 @@ fn b3_parked_collab_tab_sheet_transfer_copy_move_and_zero_data_loss_on_reject() 
     //    - Must NOT delete source sheet BEFORE target host confirms
     //    - Must delete source sheet ONLY AFTER target host confirms!
     assert!(
-        crate::structural_ops::transfer_sheet_to_workbook(&mut workspace, 1, target_tab_idx, false),
+        crate::structural_ops::transfer_sheet_to_workbook(&mut *workspace, 1, target_tab_idx, false),
         "move to parked collab tab must submit: {}",
         workspace.status
     );
@@ -765,7 +765,7 @@ fn b3_parked_collab_tab_sheet_transfer_copy_move_and_zero_data_loss_on_reject() 
         .unwrap();
     assert!(
         crate::structural_ops::transfer_sheet_to_workbook(
-            &mut workspace,
+            &mut *workspace,
             stay_idx,
             target_tab_idx,
             false
@@ -928,14 +928,14 @@ fn b3_external_csv_sources_and_legacy_cse_arrays_live_sync_undo_redo() {
     assert!(guest.host_receipt_covers_workbook(), "synced ExternalSources covered for delegated save");
 
     // Undo & Redo link registration syncs ExternalSources live across peers!
-    assert!(crate::structural_ops::apply_undo(&mut guest, false));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, false));
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
         "host observes ExternalSources Undo",
         |p| p[0].wb.sources.is_empty() && p[1].wb.sources.is_empty(),
     );
-    assert!(crate::structural_ops::apply_undo(&mut guest, true));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, true));
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -1000,7 +1000,7 @@ fn b3_external_csv_sources_and_legacy_cse_arrays_live_sync_undo_redo() {
     );
 
     // Undo in-place edit first so subsequent Undo removes sh.arrays cleanly.
-    assert!(crate::structural_ops::apply_undo(&mut guest, false));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, false));
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -1012,14 +1012,14 @@ fn b3_external_csv_sources_and_legacy_cse_arrays_live_sync_undo_redo() {
     );
 
     // Guest Undo removes `sh.arrays` on BOTH Host & Guest; Redo restores it on BOTH!
-    assert!(crate::structural_ops::apply_undo(&mut guest, false));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, false));
     poll_until(
         &mut [&mut host, &mut guest],
         6000,
         "host observes LegacyArrays Undo",
         |p| p[0].wb.sheet(0).arrays.is_empty() && p[1].wb.sheet(0).arrays.is_empty(),
     );
-    assert!(crate::structural_ops::apply_undo(&mut guest, true));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, true));
     poll_until(
         &mut [&mut host, &mut guest],
         6000,

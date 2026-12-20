@@ -553,7 +553,7 @@ mod tests {
     use crate::test_env::TestEnv;
     use sheetcore::pivot::member_key;
 
-    fn report() -> (SheetApp, u64) {
+    fn report() -> (Box<SheetApp>, u64) {
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
         app.workspace.show_start = false;
         app.workspace.has_open_workbook = true;

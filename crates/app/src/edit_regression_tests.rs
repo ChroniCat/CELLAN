@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn app() -> SheetApp {
+fn app() -> Box<SheetApp> {
     // Start with an empty thread-local clipboard for each case.
     crate::clear_test_clipboard();
     SheetApp::new_with_context(&egui::Context::default(), None)
@@ -4937,7 +4937,7 @@ fn closing_the_window_commits_pending_edit() {
         egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() },
     );
     let mut frame = eframe::Frame::_new_kittest();
-    let _ = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(input, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(123.0), "关窗口不能把草稿丢了");
     assert!(app.editing.is_none());
 }
@@ -4958,7 +4958,7 @@ fn closing_the_window_keeps_a_rejected_draft() {
         egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() },
     );
     let mut frame = eframe::Frame::_new_kittest();
-    let _ = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(input, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty, "非法值不能写");
     assert_eq!(
         app.editing.as_ref().map(|e| e.buf.clone()).as_deref(),
@@ -6435,7 +6435,7 @@ fn refresh_is_one_undo_step_that_restores_values_rect_and_source_size() {
     assert_eq!((app.wb.sources[0].rows, app.wb.sources[0].cols), (2, 2), "源尺寸要回滚");
     drop(env);
 }
-fn seeded_app(_env: &crate::test_env::TestEnv) -> SheetApp {
+fn seeded_app(_env: &crate::test_env::TestEnv) -> Box<SheetApp> {
     crate::clear_test_clipboard();
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
@@ -9149,7 +9149,7 @@ fn app_with_rule(
     ctx: &egui::Context,
     style: sheetcore::dv::DvStyle,
     show_error: bool,
-) -> SheetApp {
+) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(ctx, None);
     app.wb.sheets[0].dv.push(dv_rule(style, show_error));
     app.wb.sheets[0].dv_dirty = true;
@@ -9266,7 +9266,7 @@ fn key_event_alt(key: egui::Key) -> egui::Event {
     }
 }
 
-fn app_with_list(ratings: &str) -> (egui::Context, SheetApp) {
+fn app_with_list(ratings: &str) -> (egui::Context, Box<SheetApp>) {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
     app.wb.sheets[0].dv.push(sheetcore::dv::DataValidation {
@@ -13895,7 +13895,7 @@ fn a11y_secondary_menu_items_appear_when_open() {
             },
         ];
         let mut frame = eframe::Frame::_new_kittest();
-        let _ = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+        let _ = ctx.run(input, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     }
     let after = a11y_nodes(&mut app, &ctx);
     let names: Vec<String> = after.iter().map(|(_, l, _)| l.clone()).filter(|l| !l.is_empty()).collect();
@@ -13933,12 +13933,12 @@ fn a11y_open_by_label(group: &str) -> Option<(usize, usize, Vec<String>)> {
         egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
     ];
     let mut frame = eframe::Frame::_new_kittest();
-    let _ = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(input, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     let idle = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0))),
         ..Default::default()
     };
-    let _ = ctx.run(idle, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(idle, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     let after = a11y_nodes(&mut app, &ctx);
     let names: Vec<String> = after.iter().map(|(_, l, _)| l.clone()).filter(|l| !l.is_empty()).collect();
     let after_n = names.len();
@@ -18066,7 +18066,7 @@ fn review_interaction_native_file_drop_opens_workbook_then_csv_in_separate_tabs(
         })
         .collect();
     let mut frame = eframe::Frame::_new_kittest();
-    let _ = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(raw, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while app.dialogs.data.csv_dlg.is_none() {
         ui_frame(&mut app, &ctx, vec![]);

@@ -53,7 +53,7 @@ fn run_full_frame(app: &mut SheetApp, ctx: &egui::Context) -> f64 {
     ms(t0.elapsed())
 }
 
-fn new_app(ctx: &egui::Context) -> SheetApp {
+fn new_app(ctx: &egui::Context) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(ctx, None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
@@ -404,7 +404,7 @@ fn e2e_04_close_save_recalc_stall() {
     crate::clear_test_clipboard();
     let ctx = egui::Context::default();
 
-    let build_saved_app = |tag: &str| -> (SheetApp, std::path::PathBuf) {
+    let build_saved_app = |tag: &str| -> (Box<SheetApp>, std::path::PathBuf) {
         let mut app = new_app(&ctx);
         let src_rows = 15_000u32;
         let q_rows = 20_000u32;

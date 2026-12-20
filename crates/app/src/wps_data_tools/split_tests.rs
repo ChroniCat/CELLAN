@@ -32,7 +32,7 @@ fn open_split(app: &mut SheetApp, ctx: &egui::Context) -> ToolsDialog {
     d
 }
 
-fn new_app(ctx: &egui::Context) -> SheetApp {
+fn new_app(ctx: &egui::Context) -> Box<SheetApp> {
     SheetApp::new_with_context(ctx, None)
 }
 

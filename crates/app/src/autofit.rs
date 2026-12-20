@@ -2860,10 +2860,10 @@ mod tests {
         app.undo.clear();
         app.sel = (4, 1);
         app.sel_end = (4, 1);
-        crate::cell_edit_ops::open_format_dialog(&mut app);
+        crate::cell_edit_ops::open_format_dialog(&mut *app);
         app.dialogs.format.fmt_state.wrap = true;
         app.dialogs.format.fmt_touched.wrap = true;
-        crate::cell_edit_ops::apply_format_dialog(&mut app);
+        crate::cell_edit_ops::apply_format_dialog(&mut *app);
         let st4 = app.wb.styles.get(app.wb.sheet(0).style_of(4, 1));
         assert!(st4.wrap && !st4.shrink_to_fit, "Format dialog wrap=true must clear shrink_to_fit");
         assert!(app.wb.sheet(0).rows.size(4) > default_h + 10.0, "Format dialog must expand wrapped row");

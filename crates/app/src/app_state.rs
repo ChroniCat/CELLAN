@@ -1271,7 +1271,7 @@ pub(crate) struct PageSetupDialogState {
     pub(crate) preview_page: usize,
     pub(crate) preview_zoom: f32,
     pub(crate) hf_dlg: bool,
-    pub(crate) pagination_cache: Option<PageSetupPaginationCache>,
+    pub(crate) pagination_cache: Option<Box<PageSetupPaginationCache>>,
     pub(crate) ui: Box<PageSetupUiState>,
     #[cfg(test)]
     pub(crate) pagination_recompute_count: u64,
@@ -1419,7 +1419,7 @@ pub(crate) struct CollabChartAppDialogsState {
     pub(crate) join_addr: String,
     /// 加入其他共享表格时独立输入的口令（与当前标签自身的 `doc.collab.room_password` 隔离）
     pub(crate) join_password: String,
-    pub(crate) chart_edit: Option<sheetcore::charts::Chart>,
+    pub(crate) chart_edit: Option<Box<sheetcore::charts::Chart>>,
     pub(crate) chart_src: String,
     pub(crate) chart_reload_src: bool,
     pub(crate) chart_mgr: bool,
@@ -1446,7 +1446,7 @@ pub(crate) struct DialogsState {
     pub(crate) format: FormatDialogState,
     pub(crate) page_setup: PageSetupDialogState,
     pub(crate) note: NoteDialogState,
-    pub(crate) data: DataDialogsState,
+    pub(crate) data: Box<DataDialogsState>,
     pub(crate) what_if: WhatIfDialogsState,
     pub(crate) formula: FormulaDialogsState,
     pub(crate) cell_sheet: CellSheetDialogsState,

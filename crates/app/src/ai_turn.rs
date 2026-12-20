@@ -8951,7 +8951,7 @@ mod tests {
         }
     }
 
-    pub(super) fn runtime_app(ctx: &egui::Context, base_url: &str) -> SheetApp {
+    pub(super) fn runtime_app(ctx: &egui::Context, base_url: &str) -> Box<SheetApp> {
         let mut app = SheetApp::new_with_context(ctx, None);
         app.ai.cfg.base_url = base_url.to_owned();
         app.ai.cfg.api_key = "test".into();

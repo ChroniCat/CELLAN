@@ -13,17 +13,17 @@ use crate::test_env::TestEnv;
 use std::time::{Duration, Instant};
 
 struct TestDriver {
-    app: SheetApp,
+    app: Box<SheetApp>,
     harness: RuntimeToolHarness,
 }
 
 impl TestDriver {
-    fn attach(mut app: SheetApp, ctx: &egui::Context) -> Self {
+    fn attach(mut app: Box<SheetApp>, ctx: &egui::Context) -> Self {
         let harness = RuntimeToolHarness::attach(&mut app, ctx);
         Self { app, harness }
     }
 
-    fn room(mut app: SheetApp, ctx: &egui::Context) -> Self {
+    fn room(mut app: Box<SheetApp>, ctx: &egui::Context) -> Self {
         app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
         Self::attach(app, ctx)
     }

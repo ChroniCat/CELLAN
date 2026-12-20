@@ -610,7 +610,7 @@ fn perf_typing_dialog_shortcuts_sync_same_frame_and_preserve_dialog_tab_focus_re
         ..Default::default()
     };
     let mut frame = eframe::Frame::_new_kittest();
-    let out_ctrl_f = ctx.run(raw_ctrl_f.take(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let out_ctrl_f = ctx.run(raw_ctrl_f.take(), |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     assert!(app.find.open, "Ctrl+F 必须打开查找对话框");
     assert!(
         ui_kit::any_overlay_or_side_panel_open(&ctx),
@@ -653,7 +653,7 @@ fn perf_typing_dialog_shortcuts_sync_same_frame_and_preserve_dialog_tab_focus_re
         events: vec![ctrl_1],
         ..Default::default()
     };
-    let _ = ctx.run(raw_ctrl_1, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(raw_ctrl_1, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     assert!(app.dialogs.format.fmt_dlg, "Ctrl+1 必须打开单元格格式对话框");
     assert!(
         ui_kit::is_dialog_blocking(&ctx),

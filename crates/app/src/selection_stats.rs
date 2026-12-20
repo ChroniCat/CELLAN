@@ -2707,7 +2707,7 @@ mod perf_tests {
                 events, ..Default::default()
             };
             let mut window = eframe::Frame::_new_kittest();
-            let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut window));
+            let out = ctx.run(input, |ctx| eframe::App::update(&mut *app, ctx, &mut window));
             (out, app.editing.as_ref().map(|ed| (ed.mode, ed.buf.clone(), ed.caret)))
         };
         let key = |key| vec![egui::Event::Key {

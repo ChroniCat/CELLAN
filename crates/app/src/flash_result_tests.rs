@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 use sheetcore::{Cell, Value};
 
-fn fixture(ctx: &Context, source: &[&str], example: &str) -> SheetApp {
+fn fixture(ctx: &Context, source: &[&str], example: &str) -> Box<SheetApp> {
     ctx.enable_accesskit();
     let mut app = SheetApp::new_with_context(ctx, None);
     app.workspace.show_start = false;

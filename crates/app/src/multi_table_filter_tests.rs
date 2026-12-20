@@ -1,7 +1,7 @@
 use super::*;
 use sheetcore::sort_filter::Filter;
 
-fn two_tables() -> SheetApp {
+fn two_tables() -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
     app.workspace.has_open_workbook = true;
     let sh = app.wb.sheet_mut(0);

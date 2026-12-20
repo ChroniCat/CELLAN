@@ -758,7 +758,7 @@ fn win11_mica_backdrop_capability_toggle_hc_fallback_and_opaque_grid() {
     let out_mica = step(&mut app);
     let light_pal = theme::palette_for_accent(theme::AppTheme::Light, theme::AppAccent::Cobalt);
     assert_eq!(
-        eframe::App::clear_color(&app, &ctx.style().visuals),
+        eframe::App::clear_color(&*app, &ctx.style().visuals),
         egui::Rgba::TRANSPARENT.to_array(),
         "clear_color must be transparent when Mica is active on a transparent viewport"
     );
@@ -809,7 +809,7 @@ fn win11_mica_backdrop_capability_toggle_hc_fallback_and_opaque_grid() {
         "disabling mica_backdrop must clear titlebar mica flag"
     );
     assert_eq!(
-        eframe::App::clear_color(&app, &ctx.style().visuals)[3],
+        eframe::App::clear_color(&*app, &ctx.style().visuals)[3],
         1.0,
         "clear_color must be fully opaque when mica_backdrop is disabled"
     );
@@ -829,7 +829,7 @@ fn win11_mica_backdrop_capability_toggle_hc_fallback_and_opaque_grid() {
         "HighContrast must force Mica inactive"
     );
     assert_eq!(
-        eframe::App::clear_color(&app, &ctx.style().visuals)[3],
+        eframe::App::clear_color(&*app, &ctx.style().visuals)[3],
         1.0,
         "HighContrast must force opaque clear_color"
     );
@@ -844,7 +844,7 @@ fn win11_mica_backdrop_capability_toggle_hc_fallback_and_opaque_grid() {
         "non-transparent viewport must disable titlebar Mica tint"
     );
     assert_eq!(
-        eframe::App::clear_color(&app, &ctx.style().visuals)[3],
+        eframe::App::clear_color(&*app, &ctx.style().visuals)[3],
         1.0,
         "non-transparent viewport must return opaque clear_color"
     );

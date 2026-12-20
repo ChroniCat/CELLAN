@@ -1503,8 +1503,8 @@ pub(crate) fn draw_compare_pane<H: CompareWindowHost>(
         let Some(mut cmp) = c.compare.compare.take() else {
             return;
         };
-        let (cmp_wb, cmp_sheet, cmp_scroll) = (std::mem::take(&mut cmp.0), cmp.1, cmp.2);
-        let saved_wb = std::mem::replace(c.wb, cmp_wb);
+        let (cmp_sheet, cmp_scroll) = (cmp.1, cmp.2);
+        std::mem::swap(c.wb, cmp.0.as_mut());
         let saved_sheet = *c.sheet_idx;
         let saved_scroll = *c.scroll;
         let saved_sel = *c.sel;
@@ -1531,7 +1531,6 @@ pub(crate) fn draw_compare_pane<H: CompareWindowHost>(
         }
         (
             cmp,
-            saved_wb,
             saved_sheet,
             saved_scroll,
             saved_sel,
@@ -1544,7 +1543,6 @@ pub(crate) fn draw_compare_pane<H: CompareWindowHost>(
     };
     let (
         mut cmp,
-        saved_wb,
         saved_sheet,
         saved_scroll,
         saved_sel,
@@ -1559,7 +1557,7 @@ pub(crate) fn draw_compare_pane<H: CompareWindowHost>(
 
     let c = host.compare_ctx_mut();
     let used_scroll = *c.scroll;
-    cmp.0 = std::mem::replace(c.wb, saved_wb);
+    std::mem::swap(c.wb, cmp.0.as_mut());
     cmp.2 = used_scroll;
     *c.sheet_idx = saved_sheet;
     *c.scroll = saved_scroll;
@@ -1681,7 +1679,7 @@ pub(crate) fn open_compare(
     match sheetcore::xlsx::load(&path) {
         Ok(wb) => {
             let n = wb.sheets.len();
-            compare.compare = Some((wb, 0, Vec2::ZERO));
+            compare.compare = Some((Box::new(wb), 0, Vec2::ZERO));
             caches.normal_page_breaks.reset_compare_cache();
             *status = if en {
                 let unit = if n == 1 { "sheet" } else { "sheets" };

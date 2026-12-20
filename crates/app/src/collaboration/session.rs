@@ -3407,7 +3407,7 @@ mod collab_outbox_session_tests {
         }
     }
 
-    fn three_outboxes(ctx: &egui::Context) -> SheetApp {
+    fn three_outboxes(ctx: &egui::Context) -> Box<SheetApp> {
         let mut app = SheetApp::new_with_context(ctx, None);
         app.workspace.has_open_workbook = true;
         app.workspace.show_start = false;
@@ -3446,7 +3446,7 @@ mod collab_outbox_session_tests {
         // Drive the real phase. A duplicate drain after poll_find_scan would
         // incorrectly use a second allowance even with no find job.
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            crate::frame_pipeline::FramePipelineHost::run_phase2_chart_and_find_scan(&mut app, ctx);
+            crate::frame_pipeline::FramePipelineHost::run_phase2_chart_and_find_scan(&mut *app, ctx);
         });
         app.find.find = "no matching cell".into();
         app.start_replace_scan();

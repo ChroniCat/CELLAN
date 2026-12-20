@@ -174,7 +174,7 @@ fn dropping_document_tasks_or_closing_loading_tab_cancels_open_control() {
         ..Default::default()
     };
     let mut frame = eframe::Frame::_new_kittest();
-    let _ = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(input, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     assert!(active_ctrl.is_cancelled());
     assert!(!app.tasks.busy && app.tasks.open_rx.is_none() && app.tasks.base_hash_rx.is_none());
     assert_eq!(app.status, "已取消打开");
@@ -413,7 +413,7 @@ fn copy_xls_fixture(env: &TestEnv, fixture_rel: &str, dest_rel: &str) -> PathBuf
     dest
 }
 
-fn new_test_app(name: &str) -> SheetApp {
+fn new_test_app(name: &str) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
     app.app.my_name = name.into();
     app.app.autosave = true;
@@ -777,7 +777,7 @@ fn biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again(
     app.open_note_editor(None);
     assert!(app.dialogs.note.note_edit.take().is_some());
     apply_note_dialog_actions(
-        &mut app,
+        &mut *app,
         None,
         target,
         vec![NoteDialogAction::CommitNote {
@@ -790,7 +790,7 @@ fn biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again(
     app.open_note_editor(None);
     let (_, _, text) = app.dialogs.note.note_edit.take().unwrap();
     apply_note_dialog_actions(
-        &mut app,
+        &mut *app,
         None,
         target,
         vec![NoteDialogAction::SendReply {
@@ -799,7 +799,7 @@ fn biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again(
         }],
     );
     assert!(app.dialogs.note.note_edit.take().is_some());
-    apply_note_dialog_actions(&mut app, None, target, vec![NoteDialogAction::Cancel]);
+    apply_note_dialog_actions(&mut *app, None, target, vec![NoteDialogAction::Cancel]);
     let thread = app.wb.sheet(1).threads[&key].clone();
     assert_eq!(thread.entries.len(), 2);
     assert_eq!(thread.entries[1].text, "已核对");
@@ -1461,7 +1461,7 @@ fn biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race() {
         // Duplicate / delayed Saved(prev=d0, new=d1, committed=[op1]) must be a strict no-op
         // and MUST NOT corrupt op2 or clear dirty even with clock=u64::MAX!
         doc_io::save::receive_host_save_with_biff8(
-            &mut peer_b,
+            &mut *peer_b,
             u64::MAX,
             None,
             Some(sheetcore::sync::Biff8SaveReceipt {

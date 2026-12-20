@@ -22,6 +22,8 @@ use crate::{native_print, ui_kit, SheetApp, FONT_SANS, FONT_SANS_BOLD};
 /// 可视化三区页眉页脚设计器草稿
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HfDraft {
+    pub doc_uid: u64,
+    pub wb_epoch: u64,
     pub sheet_id: u64,
     /// 0 = 常规，1 = 首页，2 = 偶数页
     pub tab: u8,
@@ -37,10 +39,17 @@ pub(crate) struct HfDraft {
     pub even_footer: [String; 3],
 }
 
+impl HfDraft {
+    #[inline]
+    pub(crate) fn matches_key(&self, key: (u64, u64, u64)) -> bool {
+        (self.doc_uid, self.wb_epoch, self.sheet_id) == key
+    }
+}
+
 /// 打印工作室持久 UI 状态
 /// 打印预览嵌入图片有界 LRU 纹理与已解码位图缓存：
 /// - 容量 >= 128，逐条淘汰最久未使用项，彻底消除 49+ 张图文档 60 FPS 全清重解码抖动；
-/// - 退出打印预览 / 切换工作簿标签时整表清空并释放 `TextureHandle` 显存。
+/// - 退出打印预览 / 切换工作簿标签 / 原位恢复 / 关闭标签时整表清空并释放 `TextureHandle` 显存。
 pub(crate) const PREVIEW_TEXTURE_LRU_CAP: usize = 160;
 
 pub(crate) struct PreviewTextureCache {
@@ -48,7 +57,7 @@ pub(crate) struct PreviewTextureCache {
     tick: u64,
     textures: HashMap<String, (u64, egui::TextureHandle)>,
     decoded: HashMap<String, (u64, std::sync::Arc<egui::ColorImage>)>,
-    owner_doc_uid: Option<u64>,
+    owner_doc: Option<(u64, u64)>,
 }
 
 impl Default for PreviewTextureCache {
@@ -64,7 +73,7 @@ impl PreviewTextureCache {
             tick: 0,
             textures: HashMap::new(),
             decoded: HashMap::new(),
-            owner_doc_uid: None,
+            owner_doc: None,
         }
     }
 
@@ -81,13 +90,19 @@ impl PreviewTextureCache {
         self.textures.shrink_to_fit();
         self.decoded.clear();
         self.decoded.shrink_to_fit();
-        self.owner_doc_uid = None;
+        self.owner_doc = None;
     }
 
-    pub(crate) fn sync_doc(&mut self, doc_uid: u64) {
-        if self.owner_doc_uid != Some(doc_uid) {
+    pub(crate) fn sync_doc(&mut self, doc_uid: u64, wb_epoch: u64) {
+        if self.owner_doc != Some((doc_uid, wb_epoch)) {
             self.clear();
-            self.owner_doc_uid = Some(doc_uid);
+            self.owner_doc = Some((doc_uid, wb_epoch));
+        }
+    }
+
+    pub(crate) fn forget_document(&mut self, doc_uid: u64) {
+        if self.owner_doc.is_some_and(|(uid, _)| uid == doc_uid) {
+            self.clear();
         }
     }
 
@@ -169,12 +184,12 @@ pub(crate) struct PrintStudioState {
     pub devmode_override: Option<native_print::DriverSettings>,
     /// 预览中嵌入图片的有界 LRU GPU 纹理缓存
     pub preview_textures: PreviewTextureCache,
-    /// 可视化三区页眉页脚设计器草稿
-    pub hf_draft: Option<HfDraft>,
-    /// 纸面拖拽页边距期间的本地草稿 `(sheet_id, [left, right, top, bottom])`（仅松手时提交一次 `set_page`）
-    pub drag_margins: Option<(u64, [f32; 4])>,
-    /// 水印滑杆/文本实时拖拽草稿 `(sheet_id, WatermarkConfig)`（拖拽中画布即时预览，松手/失焦提交一次 `set_page`）
-    pub watermark_draft: Option<(u64, sheetcore::page::WatermarkConfig)>,
+    /// 可视化三区页眉页脚设计器草稿（堆上分配，按 `(doc_uid, wb_epoch, sheet_id)` 严格绑定）
+    pub hf_draft: Option<Box<HfDraft>>,
+    /// 纸面拖拽页边距期间的本地草稿 `((doc_uid, wb_epoch, sheet_id), [left, right, top, bottom])`（仅松手时提交一次 `set_page`）
+    pub drag_margins: Option<((u64, u64, u64), [f32; 4])>,
+    /// 水印滑杆/文本实时拖拽草稿 `((doc_uid, wb_epoch, sheet_id), WatermarkConfig)`（拖拽中画布即时预览，松手/失焦提交一次 `set_page`）
+    pub watermark_draft: Option<((u64, u64, u64), sheetcore::page::WatermarkConfig)>,
     #[cfg(test)]
     pub last_paper_rect: Option<Rect>,
     #[cfg(test)]
@@ -968,10 +983,53 @@ pub(crate) fn sheet_print_objects_fingerprint(sheet: &sheetcore::Sheet) -> u64 {
     h.finish()
 }
 
+impl PrintStudioState {
+    pub(crate) fn clear_sheet_drafts(&mut self) {
+        self.drag_margins = None;
+        self.watermark_draft = None;
+        self.hf_draft = None;
+    }
+
+    /// 切换文档 / 原位恢复 / 关闭活动标签时统一释放预览 GPU 纹理与全部未提交草稿。
+    pub(crate) fn on_doc_switch_reset(&mut self) {
+        self.clear_sheet_drafts();
+        self.preview_textures.clear();
+    }
+
+    /// 关闭标签页时精准释放归属于 `doc_uid` 的预览 GPU 纹理与草稿，不误伤其他活动文档。
+    pub(crate) fn forget_document(&mut self, doc_uid: u64) {
+        self.preview_textures.forget_document(doc_uid);
+        if self.drag_margins.is_some_and(|((uid, _, _), _)| uid == doc_uid) {
+            self.drag_margins = None;
+        }
+        if self
+            .watermark_draft
+            .as_ref()
+            .is_some_and(|((uid, _, _), _)| *uid == doc_uid)
+        {
+            self.watermark_draft = None;
+        }
+        if self
+            .hf_draft
+            .as_ref()
+            .is_some_and(|draft| draft.doc_uid == doc_uid)
+        {
+            self.hf_draft = None;
+        }
+    }
+}
+
 impl SheetApp {
+    #[inline]
+    fn print_studio_draft_key(&self) -> (u64, u64, u64) {
+        let sheet_id = self.wb.sheets.get(self.sheet_idx).map_or(0, |s| s.identity);
+        (self.doc_uid, self.workspace.wb_epoch, sheet_id)
+    }
+
     /// 计算打印工作室当前作用域下的 `(base_setup, effective_setup)`，
     /// 供实时预览与后台单页 PNG 导出共享完全一致的缓存键。
     fn current_studio_effective_setup(&self) -> (PageSetup, PageSetup) {
+        let draft_key = self.print_studio_draft_key();
         let sheet = self.wb.sheet(self.sheet_idx);
         let mut base_setup = if self.dialogs.page_setup.page_setup_open
             && self.dialogs.page_setup.page_setup_sheet == sheet.identity
@@ -982,7 +1040,7 @@ impl SheetApp {
         };
         if self.dialogs.page_setup.hf_dlg
             && let Some(hf) = self.print_studio.hf_draft.as_ref()
-            && hf.sheet_id == sheet.identity
+            && hf.matches_key(draft_key)
         {
             base_setup.different_first_page = hf.different_first;
             base_setup.different_odd_even = hf.different_odd_even;
@@ -1047,13 +1105,13 @@ impl SheetApp {
                 self.caches.normal_page_breaks.print_preview_renderer_builds += 1;
             }
             self.caches.normal_page_breaks.print_preview =
-                Some(crate::grid_render_cache::PrintPreviewCache {
+                Some(Box::new(crate::grid_render_cache::PrintPreviewCache {
                     key: cache_key,
                     layout: built,
                     renderer,
                     page_ops: std::collections::HashMap::new(),
                     access_clock: 0,
-                });
+                }));
         }
         let layout = self
             .caches
@@ -1475,9 +1533,9 @@ impl SheetApp {
     }
 
     fn flush_watermark_draft(&mut self) {
-        let sheet_id = self.wb.sheet(self.sheet_idx).identity;
-        if let Some((sid, wm)) = self.print_studio.watermark_draft.take()
-            && sid == sheet_id
+        let draft_key = self.print_studio_draft_key();
+        if let Some((key, wm)) = self.print_studio.watermark_draft.take()
+            && key == draft_key
             && self.wb.sheet(self.sheet_idx).page.watermark != wm
         {
             self.set_page(move |p| p.watermark = wm.clone());
@@ -1498,12 +1556,14 @@ impl SheetApp {
         if self.dialogs.page_setup.page_setup_open && self.dialogs.page_setup.ui.picking.is_some() {
             return;
         }
-        self.print_studio.preview_textures.sync_doc(self.doc_uid);
-        let sheet_id = self.wb.sheet(self.sheet_idx).identity;
+        self.print_studio
+            .preview_textures
+            .sync_doc(self.doc_uid, self.workspace.wb_epoch);
+        let draft_key = self.print_studio_draft_key();
         if self
             .print_studio
             .drag_margins
-            .is_some_and(|(sid, _)| sid != sheet_id)
+            .is_some_and(|(key, _)| key != draft_key)
         {
             self.print_studio.drag_margins = None;
         }
@@ -1511,7 +1571,7 @@ impl SheetApp {
             .print_studio
             .watermark_draft
             .as_ref()
-            .is_some_and(|(sid, _)| *sid != sheet_id)
+            .is_some_and(|(key, _)| *key != draft_key)
         {
             self.print_studio.watermark_draft = None;
         }
@@ -2445,7 +2505,7 @@ impl SheetApp {
                                                 .print_studio
                                                 .watermark_draft
                                                 .as_ref()
-                                                .filter(|(sid, _)| *sid == sheet_id)
+                                                .filter(|(key, _)| *key == draft_key)
                                                 .map(|(_, d)| d.clone())
                                                 .unwrap_or_else(|| base_setup.watermark.clone());
                                             let mut draft_changed = false;
@@ -2628,7 +2688,7 @@ impl SheetApp {
                                                     && self.print_studio.watermark_draft.is_some())
                                             {
                                                 self.print_studio.watermark_draft =
-                                                    Some((sheet_id, wm));
+                                                    Some((draft_key, wm));
                                             }
                                         }
                                     });
@@ -2736,7 +2796,7 @@ impl SheetApp {
                         .print_studio
                         .watermark_draft
                         .as_ref()
-                        .filter(|(sid, _)| *sid == sheet_id)
+                        .filter(|(key, _)| *key == draft_key)
                         .map(|(_, wm)| {
                             sheetcore::print::watermark_ops(wm, eff_setup.black_and_white, pw, ph)
                         })
@@ -3162,9 +3222,9 @@ impl SheetApp {
                                                         );
 
                                                         let mut active_margins = margins;
-                                                        if let Some((sid, dm)) =
+                                                        if let Some((key, dm)) =
                                                             self.print_studio.drag_margins
-                                                            && sid == sheet_id
+                                                            && key == draft_key
                                                         {
                                                             active_margins[0..4]
                                                                 .copy_from_slice(&dm);
@@ -3309,7 +3369,7 @@ impl SheetApp {
                                                                     active_margins[idx] = inches;
                                                                     self.print_studio.drag_margins =
                                                                         Some((
-                                                                            sheet_id,
+                                                                            draft_key,
                                                                             [
                                                                                 active_margins[0],
                                                                                 active_margins[1],
@@ -3325,8 +3385,8 @@ impl SheetApp {
                                                                         .print_studio
                                                                         .drag_margins
                                                                         .take()
-                                                                        .filter(|(sid, _)| {
-                                                                            *sid == sheet_id
+                                                                        .filter(|(key, _)| {
+                                                                            *key == draft_key
                                                                         })
                                                                         .map(|(_, d)| d)
                                                                         .unwrap_or([
@@ -3537,16 +3597,18 @@ impl SheetApp {
             self.print_studio.hf_draft = None;
             return;
         }
-        let sheet_id = self.wb.sheet(self.sheet_idx).identity;
+        let draft_key = self.print_studio_draft_key();
         let need_init = self
             .print_studio
             .hf_draft
             .as_ref()
-            .is_none_or(|d| d.sheet_id != sheet_id);
+            .is_none_or(|d| !d.matches_key(draft_key));
         if need_init {
             let p = &self.wb.sheet(self.sheet_idx).page;
-            self.print_studio.hf_draft = Some(HfDraft {
-                sheet_id,
+            self.print_studio.hf_draft = Some(Box::new(HfDraft {
+                doc_uid: draft_key.0,
+                wb_epoch: draft_key.1,
+                sheet_id: draft_key.2,
                 tab: 0,
                 active_zone: 1,
                 different_first: p.different_first_page,
@@ -3557,10 +3619,10 @@ impl SheetApp {
                 first_footer: split_hf_zones(&p.first_footer),
                 even_header: split_hf_zones(&p.even_header),
                 even_footer: split_hf_zones(&p.even_footer),
-            });
+            }));
         }
         let hctx = make_header_ctx(&self.wb, self.sheet_idx);
-        let mut draft = self.print_studio.hf_draft.clone().unwrap();
+        let mut draft = self.print_studio.hf_draft.take().unwrap();
         let mut open = true;
         let mut ok = false;
         let en = crate::i18n::is_en();
@@ -3814,7 +3876,6 @@ impl SheetApp {
                 }
             });
 
-        self.print_studio.hf_draft = Some(draft.clone());
         if ok {
             let si = self.sheet_idx;
             if let Some(before) = self.wb.capture_page_setup(si) {
@@ -3842,10 +3903,10 @@ impl SheetApp {
                 }
             }
             self.dialogs.page_setup.hf_dlg = false;
-            self.print_studio.hf_draft = None;
         } else if !open {
             self.dialogs.page_setup.hf_dlg = false;
-            self.print_studio.hf_draft = None;
+        } else {
+            self.print_studio.hf_draft = Some(draft);
         }
     }
 }
@@ -4435,11 +4496,11 @@ mod tests {
         );
 
         // 4) 折叠水印面板时必须立即提交未落地的 watermark_draft，防止悬空残留。
-        let sheet_id = app.wb.sheets[0].identity;
+        let draft_key = app.print_studio_draft_key();
         let undo_before_collapse = app.undo.depth().0;
         let mut collapse_draft = app.wb.sheets[0].page.watermark.clone();
         collapse_draft.text = "折叠前草稿".into();
-        app.print_studio.watermark_draft = Some((sheet_id, collapse_draft));
+        app.print_studio.watermark_draft = Some((draft_key, collapse_draft));
         let (wm_hdr_rect, wm_hdr_clip) = app
             .print_studio
             .last_wm_header_rect
@@ -4487,7 +4548,7 @@ mod tests {
         // 5) 点击「高级页面设置…」前必须先提交 watermark_draft，使页面设置草稿拿到最新水印。
         let mut ps_wm_draft = app.wb.sheets[0].page.watermark.clone();
         ps_wm_draft.text = "进页面设置前草稿".into();
-        app.print_studio.watermark_draft = Some((sheet_id, ps_wm_draft));
+        app.print_studio.watermark_draft = Some((draft_key, ps_wm_draft));
         for k in 0..4 {
             let (btn_r, btn_clip) = app.print_studio.last_page_setup_btn_rect.unwrap();
             if btn_clip.contains(btn_r.center()) {
@@ -4631,7 +4692,7 @@ mod tests {
         app.export_current_page_png_to(&parked_png);
         assert!(app.tasks.png_export.is_some());
         crate::doc_io::tabs::open_detached_workbook_in_new_tab(
-            &mut app,
+            &mut *app,
             sheetcore::Workbook::new_blank(),
             String::new(),
             None,
@@ -4680,7 +4741,7 @@ mod tests {
         app.tasks.png_export = Some(rx);
 
         crate::doc_io::tabs::open_detached_workbook_in_new_tab(
-            &mut app,
+            &mut *app,
             sheetcore::Workbook::new_blank(),
             String::new(),
             None,
@@ -4837,7 +4898,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut cache = PreviewTextureCache::default();
         assert!(PREVIEW_TEXTURE_LRU_CAP >= 128);
-        cache.sync_doc(1);
+        cache.sync_doc(1, 1);
 
         // Load 100 distinct keys (> old 48-entry wipe threshold): none may be evicted.
         for i in 0..100usize {
@@ -4859,12 +4920,291 @@ mod tests {
         assert!(cache.textures.contains_key("pic_0"), "recently touched key must survive LRU eviction");
         assert!(!cache.textures.contains_key("pic_1"), "oldest untouched key must be evicted first");
 
-        // Switching workbook tabs or exiting print preview must release all GPU textures immediately.
-        cache.sync_doc(2);
+        // Switching workbook tabs or bumping wb_epoch (in-place restore) must release all GPU textures immediately.
+        cache.sync_doc(1, 2);
+        assert!(cache.is_empty());
+        assert!(cache.get_or_load(&ctx, "pic_epoch2", PNG_1X1).is_some());
+        cache.sync_doc(2, 1);
         assert!(cache.is_empty());
         assert!(cache.get_or_load(&ctx, "pic_after", PNG_1X1).is_some());
         assert_eq!(cache.len(), 1);
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn transient_ui_and_gpu_lifecycle_zero_residual_across_sheet_switch_delete_restore_and_tab_close() {
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+            0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let _env = TestEnv::new("transient-ui-gpu-lifecycle-unified");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+        app.wb.sheets.push(sheetcore::Sheet::new("Sheet3"));
+
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0));
+        let mut t = 1.0_f64;
+        let mut step = |app: &mut SheetApp| {
+            t += 0.05;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |c| eframe::App::update(app, c, &mut frame),
+            );
+        };
+        // Prime `app.caches.ui_ctx` via a real frame.
+        step(&mut *app);
+        assert!(app.caches.ui_ctx.is_some());
+
+        let seed_all = |app: &mut SheetApp, with_texture: bool| {
+            let key = app.print_studio_draft_key();
+            crate::frame_pipeline::open_status_zoom_popover_for_test(
+                &ctx,
+                key.0,
+                key.1,
+                key.2,
+                app.doc.view.zoom,
+            );
+            if with_texture {
+                app.print_studio.preview_textures.sync_doc(key.0, key.1);
+                assert!(app
+                    .print_studio
+                    .preview_textures
+                    .get_or_load(&ctx, "pic_live", PNG_1X1)
+                    .is_some());
+            }
+            app.print_studio.drag_margins = Some((key, [0.4, 0.4, 0.6, 0.6]));
+            app.print_studio.watermark_draft = Some((
+                key,
+                sheetcore::page::WatermarkConfig {
+                    text: "机密草稿".into(),
+                    ..Default::default()
+                },
+            ));
+            app.dialogs.page_setup.hf_dlg = true;
+            app.print_studio.hf_draft = Some(Box::new(HfDraft {
+                doc_uid: key.0,
+                wb_epoch: key.1,
+                sheet_id: key.2,
+                header: ["左侧页眉".into(), "中央标题".into(), "右侧页眉".into()],
+                ..Default::default()
+            }));
+            app.chart_studio.active_popover = Some(Box::new(crate::chart_ui::ChartPopoverState {
+                chart_idx: 0,
+                chart_uid: 77,
+                anchor_rect: Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(40.0, 40.0)),
+                opened_pass: 1,
+                body: crate::chart_ui::ChartPopoverBody::Elements,
+            }));
+            app.chart_studio.inline_title_modal = Some((0, "旧标题".into(), "旧副标题".into()));
+            assert!(crate::frame_pipeline::status_zoom_popover_open(&ctx));
+        };
+
+        // 1) Sheet switch: actively closes zoom popover, sheet print drafts, and chart transient overlays.
+        seed_all(&mut *app, true);
+        assert!(app.switch_sheet_view(1));
+        assert!(
+            !crate::frame_pipeline::status_zoom_popover_open(&ctx),
+            "sheet switch must actively close StatusZoomPopoverState"
+        );
+        assert!(app.print_studio.drag_margins.is_none());
+        assert!(app.print_studio.watermark_draft.is_none());
+        assert!(app.print_studio.hf_draft.is_none());
+        assert!(app.chart_studio.active_popover.is_none());
+        assert!(app.chart_studio.inline_title_modal.is_none());
+
+        // 2) Sheet delete (same sheet_idx == 0, DIFFERENT sheet.identity):
+        //    active close + defensive stale-identity rejection.
+        assert!(app.switch_sheet_view(0));
+        let deleted_sheet_id = app.wb.sheet(0).identity;
+        seed_all(&mut *app, false);
+        app.chart_studio.pending_undo = Some((0, "chart drag".into(), Default::default(), Vec::new()));
+        app.delete_sheet_immediate(0);
+        assert_eq!(app.sheet_idx, 0);
+        assert_ne!(app.wb.sheet(0).identity, deleted_sheet_id);
+        assert!(
+            !crate::frame_pipeline::status_zoom_popover_open(&ctx),
+            "deleting active sheet must close StatusZoomPopoverState even when sheet_idx stays 0"
+        );
+        assert!(app.print_studio.drag_margins.is_none());
+        assert!(app.print_studio.watermark_draft.is_none());
+        assert!(app.print_studio.hf_draft.is_none());
+        assert!(app.chart_studio.active_popover.is_none());
+        assert!(app.chart_studio.inline_title_modal.is_none());
+        assert!(app.chart_studio.pending_undo.is_none());
+
+        // Defensive guard: stale sheet_identity injected for zoom popover or hf_draft must not leak.
+        let stale_key = (app.doc_uid, app.workspace.wb_epoch, deleted_sheet_id);
+        crate::frame_pipeline::open_status_zoom_popover_for_test(
+            &ctx,
+            stale_key.0,
+            stale_key.1,
+            stale_key.2,
+            1.0,
+        );
+        app.dialogs.page_setup.hf_dlg = true;
+        app.print_studio.hf_draft = Some(Box::new(HfDraft {
+            doc_uid: stale_key.0,
+            wb_epoch: stale_key.1,
+            sheet_id: stale_key.2,
+            header: ["LEAKED".into(), String::new(), String::new()],
+            ..Default::default()
+        }));
+        let (eff_base, _) = app.current_studio_effective_setup();
+        assert!(
+            !eff_base.header.contains("LEAKED"),
+            "stale sheet_id HfDraft must not bleed into surviving sheet's effective PageSetup"
+        );
+        step(&mut *app);
+        assert!(
+            !crate::frame_pipeline::status_zoom_popover_open(&ctx),
+            "draw-time sheet_identity guard must auto-close stale zoom popover"
+        );
+        app.dialogs.page_setup.hf_dlg = false;
+        app.print_studio.hf_draft = None;
+
+        // 3) In-place restore (same doc_uid, bumped wb_epoch):
+        //    must release GPU preview textures and all drafts + zoom popover.
+        let uid_before = app.doc_uid;
+        let epoch_before = app.workspace.wb_epoch;
+        seed_all(&mut *app, true);
+        assert_eq!(app.print_studio.preview_textures.len(), 1);
+        app.chart_studio.pending_undo = Some((0, "restore test".into(), Default::default(), Vec::new()));
+        crate::doc_io::tabs::replace_active_workbook_with_restored(
+            &mut *app,
+            sheetcore::Workbook::new_blank(),
+            "restored".into(),
+            None,
+        );
+        assert_eq!(app.doc_uid, uid_before, "in-place restore preserves doc_uid");
+        assert_ne!(app.workspace.wb_epoch, epoch_before, "in-place restore bumps wb_epoch");
+        assert!(
+            app.print_studio.preview_textures.is_empty(),
+            "in-place restore must release GPU preview textures"
+        );
+        assert!(app.print_studio.drag_margins.is_none());
+        assert!(app.print_studio.watermark_draft.is_none());
+        assert!(app.print_studio.hf_draft.is_none());
+        assert!(!crate::frame_pipeline::status_zoom_popover_open(&ctx));
+        assert!(app.chart_studio.active_popover.is_none());
+        assert!(app.chart_studio.pending_undo.is_none());
+
+        // Defensive wb_epoch guard: stale epoch with same doc_uid & sheet_id auto-closes on draw.
+        let cur_sid = app.wb.sheet(0).identity;
+        crate::frame_pipeline::open_status_zoom_popover_for_test(
+            &ctx,
+            uid_before,
+            epoch_before,
+            cur_sid,
+            1.0,
+        );
+        step(&mut *app);
+        assert!(
+            !crate::frame_pipeline::status_zoom_popover_open(&ctx),
+            "draw-time wb_epoch guard must auto-close zoom popover after in-place restore"
+        );
+
+        // 4) Tab close (active tab close, parked tab close, and last tab close):
+        // 4a. Open tab 2, seed all state including GPU textures, close active tab 2.
+        crate::doc_io::tabs::open_in_new_tab(&mut *app, std::path::PathBuf::new());
+        assert_eq!(app.workspace.tabs.len(), 2);
+        seed_all(&mut *app, true);
+        assert_eq!(app.print_studio.preview_textures.len(), 1);
+        let active_idx = app.workspace.active_tab;
+        crate::doc_io::tabs::force_close_tab(&mut *app, active_idx);
+        assert_eq!(app.workspace.tabs.len(), 1);
+        assert!(
+            app.print_studio.preview_textures.is_empty(),
+            "closing active tab must release GPU preview textures"
+        );
+        assert!(app.print_studio.drag_margins.is_none());
+        assert!(app.print_studio.watermark_draft.is_none());
+        assert!(app.print_studio.hf_draft.is_none());
+        assert!(!crate::frame_pipeline::status_zoom_popover_open(&ctx));
+
+        // 4b. Open tab 2, switch back to tab 1 (so tab 2 is parked), load GPU texture on tab 1,
+        //     close parked tab 2 -> tab 1's live GPU texture stays intact.
+        crate::doc_io::tabs::open_in_new_tab(&mut *app, std::path::PathBuf::new());
+        assert_eq!(app.workspace.tabs.len(), 2);
+        crate::doc_io::tabs::switch_tab(&mut *app, 0);
+        let tab1_uid = app.doc_uid;
+        let tab1_epoch = app.workspace.wb_epoch;
+        app.print_studio.preview_textures.sync_doc(tab1_uid, tab1_epoch);
+        assert!(app
+            .print_studio
+            .preview_textures
+            .get_or_load(&ctx, "tab1_live", PNG_1X1)
+            .is_some());
+        crate::doc_io::tabs::force_close_tab(&mut *app, 1);
+        assert_eq!(app.workspace.tabs.len(), 1);
+        assert_eq!(
+            app.print_studio.preview_textures.len(),
+            1,
+            "closing an unrelated parked tab must not wipe the active tab's live preview textures"
+        );
+
+        // 4c. Close the final remaining tab -> must wipe GPU textures, drafts, and zoom popover.
+        seed_all(&mut *app, true);
+        crate::doc_io::tabs::force_close_tab(&mut *app, 0);
+        assert!(
+            app.print_studio.preview_textures.is_empty(),
+            "closing the final tab must release GPU preview textures"
+        );
+        assert!(app.print_studio.drag_margins.is_none());
+        assert!(app.print_studio.watermark_draft.is_none());
+        assert!(app.print_studio.hf_draft.is_none());
+        assert!(!crate::frame_pipeline::status_zoom_popover_open(&ctx));
+
+        // 5) In-place `.take()` header/footer dialog roundtrip preserves edits without per-frame cloning.
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.dialogs.page_setup.hf_dlg = true;
+        let expected_key = app.print_studio_draft_key();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t + 0.1),
+                ..Default::default()
+            },
+            |c| app.draw_modern_header_footer_dialog(c),
+        );
+        let hf = app
+            .print_studio
+            .hf_draft
+            .as_mut()
+            .expect("hf_draft must be initialized and restored after first frame");
+        assert!(hf.matches_key(expected_key));
+        hf.header[1] = "合并利润表".into();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t + 0.2),
+                ..Default::default()
+            },
+            |c| app.draw_modern_header_footer_dialog(c),
+        );
+        assert_eq!(
+            app.print_studio
+                .hf_draft
+                .as_ref()
+                .expect("hf_draft must stay alive while hf_dlg is open")
+                .header[1],
+            "合并利润表"
+        );
     }
 }

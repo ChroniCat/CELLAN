@@ -2093,7 +2093,7 @@ mod tests {
         // 1. Atomic ApplyTheme on non-table selection creates table + paints header/stripes in ONE tx!
         let commit1 = WorkbookTx::execute(
             &mut wb,
-            TxIntent::Table(TableIntent::ApplyTheme {
+            TxIntent::from_table(TableIntent::ApplyTheme {
                 sheet: 0,
                 table_name: None,
                 range: (0, 0, 2, 2),
@@ -2113,7 +2113,7 @@ mod tests {
         // 2. Atomic SetTotalsFn when totals_row == false enables totals row AND sets average in ONE tx!
         let commit2 = WorkbookTx::execute(
             &mut wb,
-            TxIntent::Table(TableIntent::SetTotalsFn {
+            TxIntent::from_table(TableIntent::SetTotalsFn {
                 sheet: 0,
                 table_name: "Table1".into(),
                 col: 1,
@@ -2143,7 +2143,7 @@ mod tests {
         // 3. RenameColumn updates header cell + columns + cross-sheet formula atomically, with Undo/Redo!
         let commit3 = WorkbookTx::execute(
             &mut wb,
-            TxIntent::Table(TableIntent::RenameColumn {
+            TxIntent::from_table(TableIntent::RenameColumn {
                 sheet: 0,
                 table_name: "Table1".into(),
                 col_index: 1,
@@ -2190,7 +2190,7 @@ mod tests {
         // 4. ConvertToRange expands cross-sheet structured ref to A1 & removes table, with Undo/Redo!
         let commit4 = WorkbookTx::execute(
             &mut wb,
-            TxIntent::Table(TableIntent::ConvertToRange {
+            TxIntent::from_table(TableIntent::ConvertToRange {
                 sheet: 0,
                 table_name: "Table1".into(),
             }),
@@ -2224,7 +2224,7 @@ mod tests {
         .unwrap();
 
         // Untagged TxPatch and tagged RoomTxPatch roundtrip unambiguously!
-        let tx_patch = TxPatch::Table(make.clone());
+        let tx_patch = TxPatch::from_table(make.clone());
         let tx_json = serde_json::to_string(&tx_patch).unwrap();
         let tx_back: TxPatch = serde_json::from_str(&tx_json).unwrap();
         assert_eq!(tx_back, tx_patch);
@@ -2311,7 +2311,7 @@ mod tests {
         let mut undo = UndoStack::new();
         let c1 = WorkbookTx::execute(
             &mut wb,
-            TxIntent::Table(TableIntent::MakeTable {
+            TxIntent::from_table(TableIntent::MakeTable {
                 sheet: 0,
                 range: (0, 0, 2, 2),
                 style_name: None,
@@ -2323,7 +2323,7 @@ mod tests {
         undo.push_tx(c1);
         let c2 = WorkbookTx::execute(
             &mut wb,
-            TxIntent::Table(TableIntent::MakeTable {
+            TxIntent::from_table(TableIntent::MakeTable {
                 sheet: 0,
                 range: (0, 4, 2, 5),
                 style_name: None,

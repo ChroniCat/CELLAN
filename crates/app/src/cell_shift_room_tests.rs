@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::{SheetApp, sort_apps, sort_apps_with_baseline, until};
 use std::sync::mpsc;
 
@@ -5,7 +6,7 @@ fn late_join(
     env: &crate::test_env::TestEnv,
     guest: &SheetApp,
     baseline: impl FnOnce(&mut sheetcore::Workbook),
-) -> SheetApp {
+) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
     app.wb.path = Some(env.path("late.xlsx"));
     baseline(&mut app.wb);
@@ -5054,7 +5055,7 @@ fn join_extra_peer(
     name: &str,
     baseline: Option<&sheetcore::Workbook>,
     shared_path: Option<&std::path::Path>,
-) -> SheetApp {
+) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
     if let Some(wb) = baseline {
         app.wb = wb.clone();

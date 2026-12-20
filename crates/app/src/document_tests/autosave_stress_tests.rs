@@ -323,8 +323,8 @@ fn paired_disk_apps_from_template(
     prefix: &str,
     count: usize,
 ) -> ([Box<SheetApp>; 2], Vec<PathBuf>, PathBuf) {
-    let mut host = Box::new(start(&contexts[0]));
-    let mut guest = Box::new(start(&contexts[1]));
+    let mut host = start(&contexts[0]);
+    let mut guest = start(&contexts[1]);
     configure_realistic_prefs(&mut host, true);
     configure_realistic_prefs(&mut guest, false);
 

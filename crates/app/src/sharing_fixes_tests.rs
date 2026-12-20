@@ -1192,7 +1192,7 @@ fn collab_ux_fix_connect_pair(
     env: &crate::test_env::TestEnv,
     wb: sheetcore::Workbook,
     invite_blank_guest: bool,
-) -> (SheetApp, SheetApp) {
+) -> (Box<SheetApp>, Box<SheetApp>) {
     env.sc("SC_HOST_ADDR", "127.0.0.1");
     let mut host = app();
     host.workspace.show_start = false;
@@ -1325,7 +1325,7 @@ fn collab_ux_fix_2a_live_cf_sync_format_painter_and_undo() {
         .as_ref()
         .and_then(|n| n.current_watermark_cursor())
         .map(|(w, _)| w);
-    doc_io::save::receive_host_save_with_watermark(&mut guest, clock, wm);
+    doc_io::save::receive_host_save_with_watermark(&mut *guest, clock, wm);
     assert!(
         !guest.wb.sheet(0).cf_dirty,
         "delegated host save receipt must clear synced cf_dirty"
@@ -1477,7 +1477,7 @@ fn collab_ux_fix_3_outline_visibility_hyperlinks_and_unsynced_guards() {
     );
     guest.sel = (1, 0);
     guest.sel_end = (2, 0);
-    structural_ops::toggle_detail(&mut guest, false);
+    structural_ops::toggle_detail(&mut *guest, false);
     review_183_poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -1492,7 +1492,7 @@ fn collab_ux_fix_3_outline_visibility_hyperlinks_and_unsynced_guards() {
     // 2. Gen 6 Batch 1: group_rows and PageBreakInsert now live-sync symmetrically for guest & host!
     guest.sel = (5, 0);
     guest.sel_end = (6, 0);
-    structural_ops::group_rows(&mut guest);
+    structural_ops::group_rows(&mut *guest);
     review_183_poll_until(
         &mut [&mut host, &mut guest],
         6000,
@@ -1570,7 +1570,7 @@ fn collab_ux_fix_3_outline_visibility_hyperlinks_and_unsynced_guards() {
     // 4. Host group_rows and PageBreakInsert also live-sync to guest without stale unsynced warnings.
     host.sel = (7, 0);
     host.sel_end = (8, 0);
-    structural_ops::group_rows(&mut host);
+    structural_ops::group_rows(&mut *host);
     assert!(!host.status.contains("暂不同步"), "{}", host.status);
     review_183_poll_until(
         &mut [&mut host, &mut guest],
@@ -2080,7 +2080,7 @@ fn connect_shared_drive_delegated_pair(
     env: &crate::test_env::TestEnv,
     file_name: &str,
     wb: sheetcore::Workbook,
-) -> (PathBuf, SheetApp, SheetApp) {
+) -> (PathBuf, Box<SheetApp>, Box<SheetApp>) {
     env.sc("SC_HOST_ADDR", "127.0.0.1");
     let path = env.path(file_name);
     sheetcore::xlsx::save_atomic(&path, &wb).expect("save baseline shared xlsx");
@@ -2544,7 +2544,7 @@ fn guest_delegated_save_m10_negative_guards_unsynced_local_and_stale_receipts() 
     assert!(peer_clock > 0);
     // Simulate a stale Host Saved receipt with acked_op_ts below the guest's batch clock.
     crate::doc_io::save::receive_host_save_with_receipts(
-        &mut guest2,
+        &mut *guest2,
         peer_clock - 1,
         peer_clock,
         None,

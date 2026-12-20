@@ -3616,7 +3616,7 @@ impl SheetApp {
                         }
                     } else {
                         if !self.doc.collab.room_lost && self.doc.collab.rejoin_style_baseline.is_none() {
-                            self.doc.collab.rejoin_style_baseline = Some(self.wb.clone());
+                            self.doc.collab.rejoin_style_baseline = Some(Box::new(self.wb.clone()));
                         }
                         let recorded_session = closing_session.or_else(|| {
                             self.net
@@ -4390,7 +4390,7 @@ mod frame_budget_tests {
     use crate::net::NetEvent;
     use sheetcore::sync::{LIVE_OP_BATCH, Op, Peer, ValueWire};
 
-    fn host(ctx: &egui::Context) -> SheetApp {
+    fn host(ctx: &egui::Context) -> Box<SheetApp> {
         let mut app = SheetApp::new_with_context(ctx, None);
         app.workspace.has_open_workbook = true;
         app.workspace.show_start = false;
@@ -5158,7 +5158,7 @@ mod ux_safety_collab_tests {
         let host_addr = host_addr.expect("host addr");
         let link = crate::session_lock::format_share_link(&host_addr, &share_secret);
 
-        let connect_guest = |host: &mut SheetApp, name: &str| -> SheetApp {
+        let connect_guest = |host: &mut SheetApp, name: &str| -> Box<SheetApp> {
             let mut g = SheetApp::new_with_context(&ctx, None);
             g.workspace.has_open_workbook = true;
             g.workspace.show_start = false;
@@ -5449,7 +5449,7 @@ mod ux_safety_collab_tests {
         let host_addr = host_addr.expect("host addr");
         let link = crate::session_lock::format_share_link(&host_addr, &share_secret);
 
-        let join_snapshot = |host: &mut SheetApp, name: &str| -> SheetApp {
+        let join_snapshot = |host: &mut SheetApp, name: &str| -> Box<SheetApp> {
             let mut g = SheetApp::new_with_context(&ctx, None);
             g.workspace.has_open_workbook = true;
             g.workspace.show_start = false;
@@ -5807,7 +5807,7 @@ mod ux_safety_collab_tests {
         ctx: &egui::Context,
         file_name: &str,
         two_sheets: bool,
-    ) -> (std::path::PathBuf, SheetApp, SheetApp) {
+    ) -> (std::path::PathBuf, Box<SheetApp>, Box<SheetApp>) {
         env.sc("SC_HOST_ADDR", "127.0.0.1");
         let path = env.path(file_name);
         if let Some(parent) = path.parent() {
@@ -6173,7 +6173,7 @@ mod ux_safety_collab_tests {
 
         // M10 check: a stale older Host receipt (acked=0, wm=Some(0)) MUST NOT clear guest dirty!
         doc_io::save::receive_host_save_with_receipts(
-            &mut guest,
+            &mut *guest,
             0,
             u64::MAX,
             Some(0),
@@ -6248,7 +6248,7 @@ mod ux_safety_collab_tests {
             !h.wb.dirty && h.tasks.saving.is_none()
         });
         doc_io::save::receive_host_save_with_receipts(
-            &mut guest,
+            &mut *guest,
             u64::MAX,
             u64::MAX,
             Some(u64::MAX),

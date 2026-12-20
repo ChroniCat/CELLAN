@@ -392,7 +392,7 @@ fn copied_texts(out: &egui::FullOutput) -> Vec<String> {
 
 struct StatefulHarness {
     ctx: egui::Context,
-    app: SheetApp,
+    app: Box<SheetApp>,
     frame: eframe::Frame,
     screen: Rect,
     time: f64,
@@ -437,7 +437,7 @@ impl StatefulHarness {
             events,
             ..Default::default()
         };
-        let app = &mut self.app;
+        let app = &mut *self.app;
         let frame = &mut self.frame;
         let t0 = Instant::now();
         let out = self

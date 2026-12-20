@@ -1,0 +1,7 @@
+# Swarm arch-infra (#38, #39, #40): stack-safety size_of ratchets, boxed core enum wire-compat,
+# dynamic M6 base fallback, and unified transient UI/GPU lifecycle cleanup.
+core-lib xlfn_table_tests::core_enum_size_of_ratchets
+core-lib xlfn_table_tests::core_boxed_enums_serde_wire_compat
+app-bin arch_guard_tests::app_struct_size_of_ratchets
+app-bin arch_guard_tests::m6_base_dynamic_merge_base_and_non_git_fallback
+app-bin print_studio::tests::transient_ui_and_gpu_lifecycle_zero_residual_across_sheet_switch_delete_restore_and_tab_close

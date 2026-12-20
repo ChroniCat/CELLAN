@@ -1781,7 +1781,7 @@ mod tests {
         app.doc.view.scroll.x = 2_400.0;
         app.interaction.scroll_target = Some(Vec2::new(2_600.0, 0.0));
         crate::structural_ops::structural(
-            &mut app,
+            &mut *app,
             sheetcore::structural::Structural::DeleteCols {
                 at: 10,
                 n: MAX_COLS - 10,
@@ -1806,7 +1806,7 @@ mod tests {
         app.sel_end = (MAX_ROWS - 1, MAX_COLS - 1);
         app.doc.view.scroll.y = 9_000.0;
         app.interaction.scroll_target = Some(Vec2::new(0.0, 9_500.0));
-        crate::structural_ops::delete_rows_range(&mut app, 499, MAX_ROWS - 1);
+        crate::structural_ops::delete_rows_range(&mut *app, 499, MAX_ROWS - 1);
         assert!(
             app.sel.0 <= 19 && app.sel_end.0 <= 19,
             "deleting 500:1048576 must collapse selection within data rows 0..=19, got sel={:?} end={:?}",
@@ -1824,7 +1824,7 @@ mod tests {
         app.sel = (0, 12);
         app.sel_end = (MAX_ROWS - 1, 20);
         app.doc.view.scroll.x = 1_500.0;
-        crate::structural_ops::delete_axis_intervals(&mut app, true, vec![(12, 14), (17, 20)]);
+        crate::structural_ops::delete_axis_intervals(&mut *app, true, vec![(12, 14), (17, 20)]);
         assert!(app.sel.1 <= 9 && app.sel_end.1 <= 9);
         assert!(app.doc.view.scroll.x < 500.0);
 
@@ -1832,7 +1832,7 @@ mod tests {
         app.sel = (0, 2);
         app.sel_end = (MAX_ROWS - 1, 2);
         crate::structural_ops::structural(
-            &mut app,
+            &mut *app,
             sheetcore::structural::Structural::DeleteCols { at: 2, n: 1 },
         );
         assert_eq!(app.sel, (0, 2));
@@ -2088,7 +2088,7 @@ mod tests {
         app.sel_end = (MAX_ROWS - 1, 12);
         app.doc.view.scroll = Vec2::new(850.0, 1_250.0);
         crate::structural_ops::structural(
-            &mut app,
+            &mut *app,
             sheetcore::structural::Structural::DeleteCols { at: 6, n: 7 },
         );
         // Selection collapses cleanly, while PageGeo scroll coordinates are NOT clamped against normal-grid bounds.
@@ -2105,7 +2105,7 @@ mod tests {
                 time: Some(1.0),
                 ..Default::default()
             },
-            |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+            |ctx| eframe::App::update(&mut *app, ctx, &mut frame),
         );
         let vsb_x = screen.right() - crate::SB * 0.5;
         let grab_pt = Pos2::new(vsb_x, 200.0);
@@ -2124,7 +2124,7 @@ mod tests {
                 ],
                 ..Default::default()
             },
-            |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+            |ctx| eframe::App::update(&mut *app, ctx, &mut frame),
         );
         let out_drag = ctx.run(
             egui::RawInput {
@@ -2133,7 +2133,7 @@ mod tests {
                 events: vec![egui::Event::PointerMoved(Pos2::new(vsb_x, 260.0))],
                 ..Default::default()
             },
-            |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+            |ctx| eframe::App::update(&mut *app, ctx, &mut frame),
         );
         let mut texts = Vec::new();
         collect_shape_texts(&out_drag.shapes, &mut texts);

@@ -2101,16 +2101,16 @@ impl From<DeleteBandRowsPatch> for RoomTxPatch {
 impl From<TxPatch> for RoomTxPatch {
     fn from(patch: TxPatch) -> Self {
         match patch {
-            TxPatch::CellShift(p) => Self::CellShift(p),
+            TxPatch::CellShift(p) => Self::CellShift(*p),
             TxPatch::DefinedNames(p) => Self::DefinedNames(p),
             TxPatch::AxisPermute(p) => Self::AxisPermute(p),
-            TxPatch::ConditionalPaste(p) => Self::ConditionalPaste(p),
+            TxPatch::ConditionalPaste(p) => Self::ConditionalPaste(*p),
             TxPatch::SheetTab(p) => Self::SheetTab(p),
-            TxPatch::CanvasObjects(p) => Self::CanvasObjects(p),
-            TxPatch::Table(p) => Self::Table(p),
+            TxPatch::CanvasObjects(p) => Self::CanvasObjects(*p),
+            TxPatch::Table(p) => Self::Table(*p),
             TxPatch::DeleteRowIntervals(p) => Self::DeleteRowIntervals(p),
-            TxPatch::AxisStructural(p) => Self::AxisStructural(p),
-            TxPatch::Subtotal(p) => Self::Subtotal(p),
+            TxPatch::AxisStructural(p) => Self::AxisStructural(*p),
+            TxPatch::Subtotal(p) => Self::Subtotal(*p),
             TxPatch::DeleteBandRows(p) => Self::DeleteBandRows(p),
         }
     }
@@ -2119,16 +2119,16 @@ impl From<TxPatch> for RoomTxPatch {
 impl From<RoomTxPatch> for TxPatch {
     fn from(patch: RoomTxPatch) -> Self {
         match patch {
-            RoomTxPatch::CellShift(p) => Self::CellShift(p),
+            RoomTxPatch::CellShift(p) => Self::CellShift(Box::new(p)),
             RoomTxPatch::DefinedNames(p) => Self::DefinedNames(p),
             RoomTxPatch::AxisPermute(p) => Self::AxisPermute(p),
-            RoomTxPatch::ConditionalPaste(p) => Self::ConditionalPaste(p),
+            RoomTxPatch::ConditionalPaste(p) => Self::ConditionalPaste(Box::new(p)),
             RoomTxPatch::SheetTab(p) => Self::SheetTab(p),
-            RoomTxPatch::CanvasObjects(p) => Self::CanvasObjects(p),
-            RoomTxPatch::Table(p) => Self::Table(p),
+            RoomTxPatch::CanvasObjects(p) => Self::CanvasObjects(Box::new(p)),
+            RoomTxPatch::Table(p) => Self::Table(Box::new(p)),
             RoomTxPatch::DeleteRowIntervals(p) => Self::DeleteRowIntervals(p),
-            RoomTxPatch::AxisStructural(p) => Self::AxisStructural(p),
-            RoomTxPatch::Subtotal(p) => Self::Subtotal(p),
+            RoomTxPatch::AxisStructural(p) => Self::AxisStructural(Box::new(p)),
+            RoomTxPatch::Subtotal(p) => Self::Subtotal(Box::new(p)),
             RoomTxPatch::DeleteBandRows(p) => Self::DeleteBandRows(p),
         }
     }

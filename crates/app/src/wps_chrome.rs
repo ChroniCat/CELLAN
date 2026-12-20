@@ -3443,7 +3443,7 @@ mod sheet_tab_tests {
         assert!(app.workspace.tab_close_confirm.is_none());
 
         // Advance queue -> CleanMid closes automatically and pauses on Dirty2
-        crate::doc_io::save::advance_save_and_exit(&mut app, &ctx);
+        crate::doc_io::save::advance_save_and_exit(&mut *app, &ctx);
         assert_eq!(app.workspace.tabs.len(), 2, "CleanMid should have closed automatically");
         assert_eq!(app.workspace.tab_close_confirm, Some(uid_d2));
 

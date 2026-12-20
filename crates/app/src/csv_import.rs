@@ -1462,7 +1462,7 @@ mod tests {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 800.))),
                 ..Default::default()
             };
-            let out = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            let out = ctx.run(raw, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
             shown |= out.shapes.iter().any(|s| has_prompt(&s.shape));
         }
         assert!(shown, "the ribbon command must show the dialog on a normal application frame");

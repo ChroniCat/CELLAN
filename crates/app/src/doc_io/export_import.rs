@@ -418,7 +418,7 @@ mod tests {
         }
 
         let t0 = std::time::Instant::now();
-        finish_import_workbook(&mut app, other);
+        finish_import_workbook(&mut *app, other);
         assert!(
             t0.elapsed() < std::time::Duration::from_millis(200),
             "compressed remap of 1M styled rows/cells must run in O(runs), took {:?}",

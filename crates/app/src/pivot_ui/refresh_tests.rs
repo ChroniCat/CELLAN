@@ -64,7 +64,7 @@ fn formula(expression: &str) -> Cell {
     }
 }
 
-fn report_app(auto_refresh: bool) -> SheetApp {
+fn report_app(auto_refresh: bool) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
@@ -797,13 +797,13 @@ fn parked_refresh_switches_before_completion_and_saves_only_the_original_report(
     let front = app.doc_uid;
     assert_eq!(app.workspace.active_tab, 1);
     assert!(app.pivot_ui.bg_rx.is_none());
-    assert!(crate::doc_io::save::has_pending_save(&app));
+    assert!(crate::doc_io::save::has_pending_save(&*app));
     app.poll_parked_pivot_refreshes(&ctx);
     assert!(!path.exists());
     release.send(()).unwrap();
     worker.join().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while crate::doc_io::save::has_pending_save(&app) {
+    while crate::doc_io::save::has_pending_save(&*app) {
         app.poll_parked_pivot_refreshes(&ctx);
         app.poll_save();
         assert!(Instant::now() < deadline, "save did not complete");
@@ -888,7 +888,7 @@ fn pivot_refresh_resolves_new_item_outside_previously_watched_output() {
     assert_eq!(app.wb.sheet(1).value(0, 4), Value::Number(50.));
 }
 
-fn two_reports_with_pending_source_growth(auto: bool) -> SheetApp {
+fn two_reports_with_pending_source_growth(auto: bool) -> Box<SheetApp> {
     let mut app = report_app(auto);
     let mut second = app.wb.pivots[0].clone();
     second.id = next_pivot_id();
@@ -1966,7 +1966,7 @@ fn pivot_operations_have_zero_collab_restrictions_across_all_session_modes() {
         let charts_before = app.wb.sheet(p0_sheet).charts.len();
         assert!(app.run_pivot_command("PivotChart"));
         if matches!(mode, Mode::SoloHost | Mode::MultiHost | Mode::CollabGuest) {
-            poll_room_until(&mut app, other.as_mut(), |app, peer| {
+            poll_room_until(&mut app, other.as_deref_mut(), |app, peer| {
                 app.wb.sheet(p0_sheet).charts.len() == charts_before + 1
                     && peer.is_none_or(|p| p.wb.sheet(p0_sheet).charts.len() == charts_before + 1)
             });
@@ -2574,7 +2574,7 @@ fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
     assert!(hdr_rows.iter().any(|r| r.label == "删除“Region”"));
 
     // 驱动右键菜单直达标签筛选与值筛选弹窗
-    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotFilterOpenPopup(2), 0, &ctx);
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut *app, crate::CtxAct::PivotFilterOpenPopup(2), 0, &ctx);
     assert_eq!(
         app.pivot_ui
             .grid_filter
@@ -2584,7 +2584,7 @@ fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
     );
     app.pivot_ui.grid_filter = None;
 
-    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotFilterOpenPopup(3), 0, &ctx);
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut *app, crate::CtxAct::PivotFilterOpenPopup(3), 0, &ctx);
     assert_eq!(
         app.pivot_ui
             .grid_filter
@@ -2596,7 +2596,7 @@ fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
 
     // 切换为表格形式布局
     crate::ctx_menu_ops::run_ctx_menu_action(
-        &mut app,
+        &mut *app,
         crate::CtxAct::PivotReportLayout(ReportLayout::Tabular),
         0,
         &ctx,
@@ -2617,13 +2617,13 @@ fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
     app.sel = tab_reg_hdr;
     app.sel_end = tab_reg_hdr;
     crate::ctx_menu_ops::run_ctx_menu_action(
-        &mut app,
+        &mut *app,
         crate::CtxAct::PivotSubtotalCustomAgg(Agg::Sum),
         0,
         &ctx,
     );
     crate::ctx_menu_ops::run_ctx_menu_action(
-        &mut app,
+        &mut *app,
         crate::CtxAct::PivotSubtotalCustomAgg(Agg::Avg),
         0,
         &ctx,
@@ -2639,20 +2639,20 @@ fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
 
     // 位置切换 Top -> Off -> Auto 自动恢复 Bottom，再恢复自定义 [Sum, Avg]
     crate::ctx_menu_ops::run_ctx_menu_action(
-        &mut app,
+        &mut *app,
         crate::CtxAct::PivotSubtotalPos(SubtotalPos::Top),
         0,
         &ctx,
     );
     assert_eq!(app.wb.pivots[0].options.subtotal_pos, SubtotalPos::Top);
     crate::ctx_menu_ops::run_ctx_menu_action(
-        &mut app,
+        &mut *app,
         crate::CtxAct::PivotSubtotalPos(SubtotalPos::Off),
         0,
         &ctx,
     );
     assert_eq!(app.wb.pivots[0].options.subtotal_pos, SubtotalPos::Off);
-    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotSubtotalAuto, 0, &ctx);
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut *app, crate::CtxAct::PivotSubtotalAuto, 0, &ctx);
     assert_eq!(app.wb.pivots[0].options.subtotal_pos, SubtotalPos::Bottom);
     assert_eq!(
         app.wb.pivots[0].options.row_ext[0].effective_subtotal_mode(),
@@ -2660,20 +2660,20 @@ fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
     );
     // 重新设为自定义 [Sum, Avg] 并从表头直接折叠整个字段 / 按级展开
     crate::ctx_menu_ops::run_ctx_menu_action(
-        &mut app,
+        &mut *app,
         crate::CtxAct::PivotSubtotalCustomAgg(Agg::Sum),
         0,
         &ctx,
     );
     crate::ctx_menu_ops::run_ctx_menu_action(
-        &mut app,
+        &mut *app,
         crate::CtxAct::PivotSubtotalCustomAgg(Agg::Avg),
         0,
         &ctx,
     );
     let bottom_before_cf = app.wb.pivots[0].rect.2;
     crate::ctx_menu_ops::run_ctx_menu_action(
-        &mut app,
+        &mut *app,
         crate::CtxAct::PivotCollapseEntireField,
         0,
         &ctx,
@@ -2681,7 +2681,7 @@ fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
     assert!(!app.wb.pivots[0].options.row_ext[0].collapsed_items.is_empty());
     assert!(app.wb.pivots[0].rect.2 < bottom_before_cf);
     crate::ctx_menu_ops::run_ctx_menu_action(
-        &mut app,
+        &mut *app,
         crate::CtxAct::PivotExpandEntireField,
         0,
         &ctx,
@@ -2690,7 +2690,7 @@ fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
     assert!(app.wb.pivots[0].options.row_ext[0].collapsed_items.is_empty());
     assert_eq!(app.wb.pivots[0].rect.2, bottom_before_cf);
     crate::ctx_menu_ops::run_ctx_menu_action(
-        &mut app,
+        &mut *app,
         crate::CtxAct::PivotExpandToLevel(true, 1),
         0,
         &ctx,
@@ -2751,10 +2751,10 @@ fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
     assert!(pf_rows.iter().any(|r| r.label == "布局与显示"));
     assert!(pf_rows.iter().any(|r| r.label == "删除“Channel”"));
 
-    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotFilterClearField, 0, &ctx);
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut *app, crate::CtxAct::PivotFilterClearField, 0, &ctx);
     assert!(app.wb.pivots[0].spec.filters[0].keep.is_empty());
 
-    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotMoveField(10), 0, &ctx);
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut *app, crate::CtxAct::PivotMoveField(10), 0, &ctx);
     assert!(app.wb.pivots[0].spec.filters.is_empty());
     assert_eq!(app.wb.pivots[0].spec.rows.len(), 4);
     app.do_undo(false);
@@ -2763,7 +2763,7 @@ fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
 
     app.sel = pf_cell;
     app.sel_end = pf_cell;
-    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotRemoveField, 0, &ctx);
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut *app, crate::CtxAct::PivotRemoveField, 0, &ctx);
     assert!(app.wb.pivots[0].spec.filters.is_empty());
     app.do_undo(false);
     assert_eq!(app.wb.pivots[0].spec.filters.len(), 1);
@@ -2777,7 +2777,7 @@ fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
     let vh_rows = app.cell_ctx_menu_rows();
     assert!(vh_rows.iter().any(|r| r.label == "值汇总方式"));
     assert!(vh_rows.iter().any(|r| r.label == "移动字段"));
-    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotAgg(Agg::Max), 0, &ctx);
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut *app, crate::CtxAct::PivotAgg(Agg::Max), 0, &ctx);
     assert_eq!(app.wb.pivots[0].spec.values[0].agg, Agg::Max);
     app.do_undo(false);
     assert_eq!(app.wb.pivots[0].spec.values[0].agg, Agg::Sum);
@@ -2800,9 +2800,9 @@ fn pivot_wps_header_page_filter_and_subtotal_ctx_menus_roundtrip_and_undo() {
         .any(|r| r.label == "展开/折叠" && !r.enabled));
     let depth_before_prot = app.undo.depth();
     let mode_before_prot = app.wb.pivots[0].options.row_ext[0].effective_subtotal_mode();
-    crate::ctx_menu_ops::run_ctx_menu_action(&mut app, crate::CtxAct::PivotCollapseAll, 0, &ctx);
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut *app, crate::CtxAct::PivotCollapseAll, 0, &ctx);
     crate::ctx_menu_ops::run_ctx_menu_action(
-        &mut app,
+        &mut *app,
         crate::CtxAct::PivotSubtotalCustomAgg(Agg::Max),
         0,
         &ctx,

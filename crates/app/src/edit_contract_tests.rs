@@ -88,7 +88,7 @@ fn formula(text: &str) -> Cell {
     }
 }
 
-fn app() -> SheetApp {
+fn app() -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
     app.workspace.has_open_workbook = true;
     app
@@ -117,7 +117,7 @@ fn seed(case: &EditContract, wb: &mut Workbook) {
     }
 }
 
-fn fixture(case: &EditContract) -> SheetApp {
+fn fixture(case: &EditContract) -> Box<SheetApp> {
     let mut app = app();
     seed(case, &mut app.wb);
     select(&mut app);
@@ -888,7 +888,7 @@ fn m6_contract_large_history_at_batch_boundary() {
     }
 }
 
-fn format_inherited_selection() -> (SheetApp, u16, u16) {
+fn format_inherited_selection() -> (Box<SheetApp>, u16, u16) {
     let mut app = app();
     let mut style = app.wb.styles.get(0).clone();
     style.bold = true;

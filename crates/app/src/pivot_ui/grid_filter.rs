@@ -3769,7 +3769,7 @@ mod tests {
         assert_eq!(app.wb.sheet(2).value(2, 4), Value::Empty);
     }
 
-    fn sample(ctx: &egui::Context) -> (SheetApp, u64) {
+    fn sample(ctx: &egui::Context) -> (Box<SheetApp>, u64) {
         let mut app = SheetApp::new_with_context(ctx, None);
         let source = app.wb.sheet_mut(0);
         source.name = "Sales".into();
@@ -4204,7 +4204,7 @@ mod tests {
         assert!(matches!(click(top("0"), true, "清除此筛选"), RuleDialogOutcome::ClearRule));
     }
 
-    fn sample_wps_months(ctx: &egui::Context) -> (SheetApp, u64) {
+    fn sample_wps_months(ctx: &egui::Context) -> (Box<SheetApp>, u64) {
         let mut app = SheetApp::new_with_context(ctx, None);
         let src = app.wb.sheet_mut(0);
         src.name = "收款明细".into();

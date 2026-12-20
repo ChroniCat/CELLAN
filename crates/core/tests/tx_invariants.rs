@@ -1569,13 +1569,13 @@ fn invariant_1_transaction_failure_atomicity() {
                         0 => (
                             "FAIL Append duplicate sheet".into(),
                             TxIntent::from_sheet_tab(SheetTabIntent::Append {
-                                sheet: Sheet::new("data"),
+                                sheet: Box::new(Sheet::new("data")),
                             }),
                         ),
                         1 => (
                             "FAIL Append invalid chars".into(),
                             TxIntent::from_sheet_tab(SheetTabIntent::Append {
-                                sheet: Sheet::new("Bad/Sheet*"),
+                                sheet: Box::new(Sheet::new("Bad/Sheet*")),
                             }),
                         ),
                         2 => (
@@ -1674,7 +1674,7 @@ fn invariant_1_transaction_failure_atomicity() {
                         (
                             format!("OK Append sheet {sname}"),
                             TxIntent::from_sheet_tab(SheetTabIntent::Append {
-                                sheet: Sheet::new(sname),
+                                sheet: Box::new(Sheet::new(sname)),
                             }),
                         )
                     }
@@ -2072,7 +2072,7 @@ fn invariant_2_apply_undo_redo_undo_business_state_equivalence() {
                         sh.set(0, 0, num(serial as f64));
                         (
                             format!("SheetTab::Append {name}"),
-                            TxIntent::from_sheet_tab(SheetTabIntent::Append { sheet: sh }),
+                            TxIntent::from_sheet_tab(SheetTabIntent::Append { sheet: Box::new(sh) }),
                         )
                     }
                     1 => {
@@ -2082,7 +2082,7 @@ fn invariant_2_apply_undo_redo_undo_business_state_equivalence() {
                             format!("SheetTab::Insert[{idx}] '{name}'"),
                             TxIntent::from_sheet_tab(SheetTabIntent::Insert {
                                 index: idx,
-                                sheet: Sheet::new(name),
+                                sheet: Box::new(Sheet::new(name)),
                             }),
                         )
                     }
@@ -2127,7 +2127,7 @@ fn invariant_2_apply_undo_redo_undo_business_state_equivalence() {
                         (
                             format!("SheetTab::Append(fallback) {name}"),
                             TxIntent::from_sheet_tab(SheetTabIntent::Append {
-                                sheet: Sheet::new(name),
+                                sheet: Box::new(Sheet::new(name)),
                             }),
                         )
                     }

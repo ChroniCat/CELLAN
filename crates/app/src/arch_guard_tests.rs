@@ -3796,7 +3796,6 @@ fn m5_migrated_families_and_visibility_boundary_ratchet() {
 // exception to its original owner and location, not just a per-file count.
 // ============================================================================
 
-const M6_BASE: &str = "c8000a033b98ead5669683e872611cf44a4d07b4";
 const M6_SELECTION: &str = "crates/app/src/selection_edit.rs";
 const M6_GUARDS: &str = "crates/app/src/arch_guard_tests.rs";
 const M6_RECALC_HOST: &str = "crates/app/src/recalc_sched.rs";
@@ -3975,17 +3974,36 @@ fn m6_git(root: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).expect("git output must be UTF-8")
 }
 
+fn m6_base_git_fallback(root: &Path) -> Option<String> {
+    // Standalone source archives may not have a Git history (or may be unpacked
+    // beneath an unrelated parent repository). Require `.git` at `root` itself
+    // (directory in primary clones or pointer file in git worktrees).
+    if !root.join(".git").exists() {
+        return None;
+    }
+    // CI passes an explicit base via CELLAN_ARCH_DIFF_BASE and fails closed if missing.
+    let probe = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let sha = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+        (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
+    };
+    probe(&["merge-base", "HEAD", "origin/main"]).or_else(|| probe(&["rev-parse", "--verify", "HEAD^"]))
+}
+
 fn m6_base(root: &Path) -> Option<String> {
     if let Ok(base) = std::env::var("CELLAN_ARCH_DIFF_BASE") {
         assert!(base.len() == 40 && base.bytes().all(|b| b.is_ascii_hexdigit()),
             "CELLAN_ARCH_DIFF_BASE must be a full commit ID");
         return Some(base);
     }
-    // Standalone source archives may not have a Git history. CI passes an
-    // explicit base and must fail closed if the commit is missing.
-    std::process::Command::new("git").current_dir(root)
-        .args(["cat-file", "-e", M6_BASE]).output().ok()
-        .filter(|out| out.status.success()).map(|_| M6_BASE.to_owned())
+    m6_base_git_fallback(root)
 }
 
 fn m6_relaxed_caps(before: &str, table: &str, current: &[(&str, usize)]) -> Vec<String> {
@@ -4794,5 +4812,115 @@ mod tests {
             ".tree_open",
         ],
         "unexpected legacy focus/sidebar hits: {hits:?}"
+    );
+}
+
+#[test]
+fn m6_base_dynamic_merge_base_and_non_git_fallback() {
+    let root = repo_root();
+    let resolved = m6_base_git_fallback(&root)
+        .expect("git checkout must dynamically resolve a 40-char M6 fallback base");
+    assert_eq!(resolved.len(), 40);
+    assert!(resolved.bytes().all(|b| b.is_ascii_hexdigit()));
+    // Must match `git merge-base HEAD origin/main` when origin/main exists, else `HEAD^`.
+    let expected = std::process::Command::new("git")
+        .current_dir(&root)
+        .args(["merge-base", "HEAD", "origin/main"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .or_else(|| {
+            std::process::Command::new("git")
+                .current_dir(&root)
+                .args(["rev-parse", "--verify", "HEAD^"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+        })
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .expect("repo must have origin/main or HEAD^");
+    assert_eq!(resolved, expected);
+
+    // Outside any Git repository: must gracefully return None.
+    let env = crate::test_env::TestEnv::new("m6-base-dynamic-fallback");
+    let non_git = env.path("standalone-src");
+    fs::create_dir_all(&non_git).expect("create non-git dir");
+    assert_eq!(
+        m6_base_git_fallback(&non_git),
+        None,
+        "non-git source archive directory must yield None"
+    );
+
+    // Git repo without origin/main: single commit yields None; 2 commits falls back to HEAD^.
+    let git_dir = env.path("local-repo");
+    fs::create_dir_all(&git_dir).expect("create git dir");
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&git_dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@cellan.local"]);
+    run_git(&["config", "user.name", "CELLAN Test"]);
+    fs::write(git_dir.join("a.txt"), "v1\n").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-q", "-m", "c1"]);
+    let c1 = run_git(&["rev-parse", "HEAD"]);
+    assert_eq!(
+        m6_base_git_fallback(&git_dir),
+        None,
+        "single-commit repo without origin/main or HEAD^ must return None"
+    );
+    fs::write(git_dir.join("a.txt"), "v2\n").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-q", "-m", "c2"]);
+    assert_eq!(
+        m6_base_git_fallback(&git_dir).as_deref(),
+        Some(c1.as_str()),
+        "repo without origin/main must fall back dynamically to HEAD^"
+    );
+}
+
+#[test]
+fn app_struct_size_of_ratchets() {
+    use std::mem::size_of;
+
+    // Measured after boxing large inline sub-states (#38):
+    //   SheetApp:         73,656 B -> 6,664 B (11.1x smaller; constructors return Box<SheetApp>)
+    //   DocSession:       14,024 B -> 2,704 B (5.2x smaller; parked tabs swap in place)
+    //   DocCore:           5,296 B -> 2,672 B
+    //   DocState:          8,704 B -> 6,272 B (rejoin_style_baseline & compare boxed)
+    //   DialogsState:     13,264 B -> 5,240 B (data, pagination_cache, chart_edit boxed)
+    //   PrintStudioState:    872 B ->   472 B (hf_draft boxed)
+    //   PageBreaks:        3,160 B -> 1,432 B (print_preview boxed)
+    let checks: &[(&str, usize, usize)] = &[
+        ("SheetApp", size_of::<crate::SheetApp>(), 8_192),
+        ("DocSession", size_of::<crate::doc_session::DocSession>(), 3_584),
+        ("DocCore", size_of::<crate::doc_session::DocCore>(), 3_584),
+        ("DocState", size_of::<crate::doc_session::DocState>(), 7_168),
+        ("DialogsState", size_of::<crate::app_state::DialogsState>(), 6_144),
+        ("PrintStudioState", size_of::<crate::print_studio::PrintStudioState>(), 640),
+        ("PageBreaks", size_of::<crate::grid_render_cache::PageBreaks>(), 1_792),
+        ("TabSlot", size_of::<crate::doc_session::TabSlot>(), 24),
+    ];
+    for &(name, actual, cap) in checks {
+        assert!(
+            actual <= cap,
+            "stack-safety size_of ratchet breached for {name}: actual {actual} B > cap {cap} B \
+             (Box large inline fields instead of growing stack-copied app structs)"
+        );
+    }
+    assert_eq!(
+        size_of::<Box<crate::SheetApp>>(),
+        size_of::<usize>(),
+        "Box<SheetApp> must stay a single pointer on the stack"
     );
 }

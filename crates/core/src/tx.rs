@@ -36,10 +36,10 @@ pub use crate::room_tx::{
 /// Sheet-tab structural mutation intent.
 #[derive(Clone, Debug)]
 pub enum SheetTabIntent {
-    Append { sheet: Sheet },
+    Append { sheet: Box<Sheet> },
     /// Append prepared worksheets after the last tab as one atomic, single-undo change.
     AppendMany { sheets: Vec<Sheet> },
-    Insert { index: usize, sheet: Sheet },
+    Insert { index: usize, sheet: Box<Sheet> },
     Delete { index: usize },
     Move { from: usize, to: usize },
     Rename { index: usize, name: String },
@@ -405,7 +405,7 @@ pub enum TxIntent {
     },
     /// Atomic offline insertion of copied or cross-sheet-cut whole rows/columns
     /// (single `StructureHistory` undo/redo step).
-    InsertCopiedAxis(InsertCopiedAxisIntent),
+    InsertCopiedAxis(Box<InsertCopiedAxisIntent>),
     /// Atomic data table write: updates the `{=TABLE(...)}` output cells and registers
     /// `(CellRef::new(r1, c1), out_rect)` in `Sheet::arrays` within one single undoable transaction.
     DataTable {
@@ -429,7 +429,7 @@ pub enum TxIntent {
         shapes: Vec<usize>,
     },
     /// Collaborative or offline Excel Table (`ListObject`) design/lifecycle transaction.
-    Table(TableIntent),
+    Table(Box<TableIntent>),
     /// Pre-prepared offline [`TablePatch`] (avoids duplicate `TablePatch::prepare` + `Workbook::clone`).
     TablePrepared(Arc<TablePatch>),
     /// Offline batched discontiguous row deletion (closed `(lo, hi)` intervals, 1-step undoable).
@@ -488,7 +488,7 @@ impl From<SubtotalIntent> for TxIntent {
 
 impl From<TableIntent> for TxIntent {
     fn from(table: TableIntent) -> Self {
-        Self::Table(table)
+        Self::Table(Box::new(table))
     }
 }
 
@@ -576,11 +576,11 @@ impl TxIntent {
     }
 
     pub fn from_table(table: TableIntent) -> Self {
-        Self::Table(table)
+        Self::Table(Box::new(table))
     }
 
     pub fn from_table_patch(patch: Arc<TablePatch>, forward: bool) -> Self {
-        Self::Table(TableIntent::ApplyRoomPatch { patch, forward })
+        Self::Table(Box::new(TableIntent::ApplyRoomPatch { patch, forward }))
     }
 
     pub fn from_prepared_table_patch(patch: TablePatch) -> Self {
@@ -1115,22 +1115,22 @@ pub enum SheetTabChange {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum TxPatch {
-    ConditionalPaste(crate::cell_shift_patch::ConditionalPastePatch),
-    CellShift(CellShiftPatch),
+    ConditionalPaste(Box<crate::cell_shift_patch::ConditionalPastePatch>),
+    CellShift(Box<CellShiftPatch>),
     AxisPermute(AxisPermutePatch),
     DefinedNames(DefinedNamesPatch),
     SheetTab(SheetTabPatch),
-    CanvasObjects(CanvasObjectsPatch),
-    Table(TablePatch),
+    CanvasObjects(Box<CanvasObjectsPatch>),
+    Table(Box<TablePatch>),
     DeleteRowIntervals(DeleteRowIntervalsPatch),
-    AxisStructural(AxisStructuralPatch),
-    Subtotal(SubtotalPatch),
+    AxisStructural(Box<AxisStructuralPatch>),
+    Subtotal(Box<SubtotalPatch>),
     DeleteBandRows(DeleteBandRowsPatch),
 }
 
 impl From<CellShiftPatch> for TxPatch {
     fn from(patch: CellShiftPatch) -> Self {
-        Self::CellShift(patch)
+        Self::CellShift(Box::new(patch))
     }
 }
 
@@ -1154,13 +1154,13 @@ impl From<SheetTabPatch> for TxPatch {
 
 impl From<CanvasObjectsPatch> for TxPatch {
     fn from(patch: CanvasObjectsPatch) -> Self {
-        Self::CanvasObjects(patch)
+        Self::CanvasObjects(Box::new(patch))
     }
 }
 
 impl From<TablePatch> for TxPatch {
     fn from(patch: TablePatch) -> Self {
-        Self::Table(patch)
+        Self::Table(Box::new(patch))
     }
 }
 
@@ -1172,13 +1172,13 @@ impl From<DeleteRowIntervalsPatch> for TxPatch {
 
 impl From<AxisStructuralPatch> for TxPatch {
     fn from(patch: AxisStructuralPatch) -> Self {
-        Self::AxisStructural(patch)
+        Self::AxisStructural(Box::new(patch))
     }
 }
 
 impl From<SubtotalPatch> for TxPatch {
     fn from(patch: SubtotalPatch) -> Self {
-        Self::Subtotal(patch)
+        Self::Subtotal(Box::new(patch))
     }
 }
 
@@ -1195,7 +1195,9 @@ impl TxPatch {
             TxIntent::Transform(tx) | TxIntent::InsertWithBorders(tx) => match tx {
                 CoordTransform::AxisShift { band: Some(_), .. } => {
                     let cs = tx.as_cell_shift()?;
-                    CellShiftPatch::prepare(wb, tx.target_sheet(), cs).map(Self::CellShift)
+                    CellShiftPatch::prepare(wb, tx.target_sheet(), cs)
+                        .map(Box::new)
+                        .map(Self::CellShift)
                 }
                 CoordTransform::AxisShift {
                     sheet_idx,
@@ -1217,6 +1219,7 @@ impl TxPatch {
                         AxisStructuralPatch::prepare(wb, *sheet_idx, op)
                     })
                         .ok()
+                        .map(Box::new)
                         .map(Self::AxisStructural)
                 }
                 CoordTransform::AxisPermute {
@@ -1233,7 +1236,9 @@ impl TxPatch {
                 DefinedNamesPatch::prepare(wb, names).map(Self::DefinedNames)
             }
             TxIntent::SheetTab(tab) => SheetTabPatch::prepare_intent(wb, tab).map(Self::SheetTab),
-            TxIntent::CanvasObjects { patch, .. } => Some(Self::CanvasObjects((**patch).clone())),
+            TxIntent::CanvasObjects { patch, .. } => {
+                Some(Self::CanvasObjects(Box::new((**patch).clone())))
+            }
             TxIntent::DeleteCanvasObjects {
                 sheet,
                 charts,
@@ -1241,9 +1246,13 @@ impl TxPatch {
                 shapes,
             } => CanvasObjectsPatch::prepare_delete_objects(wb, *sheet, charts, pictures, shapes, "删除对象")
                 .ok()
+                .map(Box::new)
                 .map(Self::CanvasObjects),
-            TxIntent::Table(table) => TablePatch::prepare(wb, table).ok().map(Self::Table),
-            TxIntent::TablePrepared(patch) => Some(Self::Table((**patch).clone())),
+            TxIntent::Table(table) => TablePatch::prepare(wb, table)
+                .ok()
+                .map(Box::new)
+                .map(Self::Table),
+            TxIntent::TablePrepared(patch) => Some(Self::Table(Box::new((**patch).clone()))),
             TxIntent::DeleteRowIntervals { sheet, intervals } => {
                 DeleteRowIntervalsPatch::prepare(wb, *sheet, intervals.clone(), None)
                     .ok()
@@ -1261,13 +1270,16 @@ impl TxPatch {
                 Some(Self::DeleteBandRows((**patch).clone()))
             }
             TxIntent::AxisStructuralPatch { patch, .. } => {
-                Some(Self::AxisStructural((**patch).clone()))
+                Some(Self::AxisStructural(Box::new((**patch).clone())))
             }
             TxIntent::CommittedRoomAxisStructural { patch, .. } => Some(patch.to_tx_patch()),
             TxIntent::Subtotal(intent) => SubtotalPatch::prepare(wb, intent)
                 .ok()
+                .map(Box::new)
                 .map(Self::Subtotal),
-            TxIntent::ApplySubtotalPatch { patch, .. } => Some(Self::Subtotal((**patch).clone())),
+            TxIntent::ApplySubtotalPatch { patch, .. } => {
+                Some(Self::Subtotal(Box::new((**patch).clone())))
+            }
             TxIntent::SheetTabPatchLocal(patch) => Some(Self::SheetTab((**patch).clone())),
             TxIntent::CellBatch(_)
             | TxIntent::CellBatchStripRich(_)
@@ -1281,7 +1293,7 @@ impl TxPatch {
     }
 
     pub fn from_cell_shift(patch: CellShiftPatch) -> Self {
-        Self::CellShift(patch)
+        Self::CellShift(Box::new(patch))
     }
 
     pub fn from_defined_names(patch: DefinedNamesPatch) -> Self {
@@ -1297,11 +1309,11 @@ impl TxPatch {
     }
 
     pub fn from_canvas_objects(patch: CanvasObjectsPatch) -> Self {
-        Self::CanvasObjects(patch)
+        Self::CanvasObjects(Box::new(patch))
     }
 
     pub fn from_table(patch: TablePatch) -> Self {
-        Self::Table(patch)
+        Self::Table(Box::new(patch))
     }
 
     pub fn from_delete_row_intervals(patch: DeleteRowIntervalsPatch) -> Self {
@@ -1309,16 +1321,16 @@ impl TxPatch {
     }
 
     pub fn from_axis_structural(patch: AxisStructuralPatch) -> Self {
-        Self::AxisStructural(patch)
+        Self::AxisStructural(Box::new(patch))
     }
 
     pub fn from_subtotal(patch: SubtotalPatch) -> Self {
-        Self::Subtotal(patch)
+        Self::Subtotal(Box::new(patch))
     }
 
     pub fn into_cell_shift(self) -> Option<CellShiftPatch> {
         match self {
-            Self::CellShift(p) => Some(p),
+            Self::CellShift(p) => Some(*p),
             _ => None,
         }
     }
@@ -1381,7 +1393,7 @@ impl TxPatch {
 
     pub fn into_table(self) -> Option<TablePatch> {
         match self {
-            Self::Table(p) => Some(p),
+            Self::Table(p) => Some(*p),
             _ => None,
         }
     }
@@ -1409,7 +1421,7 @@ impl TxPatch {
 
     pub fn into_axis_structural(self) -> Option<AxisStructuralPatch> {
         match self {
-            Self::AxisStructural(p) => Some(p),
+            Self::AxisStructural(p) => Some(*p),
             _ => None,
         }
     }
@@ -1430,7 +1442,7 @@ impl TxPatch {
 
     pub fn into_subtotal(self) -> Option<SubtotalPatch> {
         match self {
-            Self::Subtotal(p) => Some(p),
+            Self::Subtotal(p) => Some(*p),
             _ => None,
         }
     }
@@ -1501,16 +1513,16 @@ impl TxPatch {
 
     pub fn canonical_forward(&self, wb: &Workbook) -> Option<Self> {
         match self {
-            Self::CellShift(p) => p.canonical_forward(wb).map(Self::CellShift),
+            Self::CellShift(p) => p.canonical_forward(wb).map(Box::new).map(Self::CellShift),
             Self::DefinedNames(p) => p.canonical_forward(wb).map(Self::DefinedNames),
             Self::AxisPermute(p) => p.canonical_forward(wb).map(Self::AxisPermute),
-            Self::ConditionalPaste(p) => p.canonical_forward(wb).map(Self::ConditionalPaste),
+            Self::ConditionalPaste(p) => p.canonical_forward(wb).map(Box::new).map(Self::ConditionalPaste),
             Self::SheetTab(p) => p.canonical_forward(wb).map(Self::SheetTab),
-            Self::CanvasObjects(p) => p.canonical_forward(wb).map(Self::CanvasObjects),
-            Self::Table(p) => p.canonical_forward(wb).map(Self::Table),
+            Self::CanvasObjects(p) => p.canonical_forward(wb).map(Box::new).map(Self::CanvasObjects),
+            Self::Table(p) => p.canonical_forward(wb).map(Box::new).map(Self::Table),
             Self::DeleteRowIntervals(p) => p.canonical_forward(wb).map(Self::DeleteRowIntervals),
-            Self::AxisStructural(p) => p.canonical_forward(wb).map(Self::AxisStructural),
-            Self::Subtotal(p) => p.canonical_forward(wb).map(Self::Subtotal),
+            Self::AxisStructural(p) => p.canonical_forward(wb).map(Box::new).map(Self::AxisStructural),
+            Self::Subtotal(p) => p.canonical_forward(wb).map(Box::new).map(Self::Subtotal),
             Self::DeleteBandRows(p) => p.canonical_forward(wb).map(Self::DeleteBandRows),
         }
     }
@@ -3382,15 +3394,17 @@ impl WorkbookTx {
                 pictures,
                 shapes,
             } => validate_delete_canvas_objects(wb, *sheet, charts, pictures, shapes),
-            TxIntent::Table(TableIntent::ApplyRoomPatch { patch, .. }) => {
-                if !patch.can_install(wb) {
-                    return Err(TxError::CollabRejected);
+            TxIntent::Table(intent) => match intent.as_ref() {
+                TableIntent::ApplyRoomPatch { patch, .. } => {
+                    if !patch.can_install(wb) {
+                        return Err(TxError::CollabRejected);
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            TxIntent::Table(intent) => TablePatch::prepare(wb, intent)
-                .map(|_| ())
-                .map_err(TxError::from),
+                intent => TablePatch::prepare(wb, intent)
+                    .map(|_| ())
+                    .map_err(TxError::from),
+            },
             TxIntent::TablePrepared(patch) => {
                 if !patch.can_install(wb) {
                     return Err(TxError::CollabRejected);
@@ -3759,7 +3773,7 @@ impl WorkbookTx {
                 pictures,
                 shapes,
             } => Self::execute_delete_canvas_objects(wb, sheet, charts, pictures, shapes, label, focus),
-            TxIntent::Table(table) => Self::execute_table(wb, table, label, focus),
+            TxIntent::Table(table) => Self::execute_table(wb, *table, label, focus),
             TxIntent::TablePrepared(patch) => {
                 Self::execute_prepared_table_patch(wb, patch, label, focus)
             }
@@ -3773,7 +3787,7 @@ impl WorkbookTx {
                 Self::execute_structural_with_cells(wb, sheet, op, writes, label, focus)
             }
             TxIntent::InsertCopiedAxis(intent) => {
-                Self::execute_insert_copied_axis(wb, intent, label, focus)
+                Self::execute_insert_copied_axis(wb, *intent, label, focus)
             }
             TxIntent::DeleteColIntervals { sheet, intervals } => {
                 Self::execute_delete_col_intervals(wb, sheet, intervals, label, focus)
@@ -3898,7 +3912,7 @@ impl WorkbookTx {
             focus,
             delta: TxDelta::RoomPatch {
                 transaction: 0,
-                patch: Arc::new(TxPatch::AxisStructural((*patch).clone())),
+                patch: Arc::new(TxPatch::AxisStructural(Box::new((*patch).clone()))),
                 sheet_ids,
                 ownership_conflict: false,
             },
@@ -4085,7 +4099,7 @@ impl WorkbookTx {
             focus,
             delta: TxDelta::RoomPatch {
                 transaction: 0,
-                patch: Arc::new(TxPatch::Subtotal((*patch).clone())),
+                patch: Arc::new(TxPatch::Subtotal(Box::new((*patch).clone()))),
                 sheet_ids,
                 ownership_conflict: false,
             },
@@ -4171,7 +4185,7 @@ impl WorkbookTx {
                     focus,
                     delta: TxDelta::RoomPatch {
                         transaction: 0,
-                        patch: Arc::new(TxPatch::Table((*patch).clone())),
+                        patch: Arc::new(TxPatch::Table(Box::new((*patch).clone()))),
                         sheet_ids,
                         ownership_conflict: false,
                     },
@@ -4759,7 +4773,7 @@ impl WorkbookTx {
             focus,
             delta: TxDelta::RoomPatch {
                 transaction: 0,
-                patch: Arc::new(TxPatch::CanvasObjects((*patch).clone())),
+                patch: Arc::new(TxPatch::CanvasObjects(Box::new((*patch).clone()))),
                 sheet_ids,
                 ownership_conflict: false,
             },
@@ -5207,7 +5221,7 @@ impl WorkbookTx {
             SheetTabIntent::Append { sheet } => {
                 let index = wb.sheets.len();
                 let tab_name = sheet.name.clone();
-                if !crate::sheet_ops::insert_sheet(wb, index, sheet) {
+                if !crate::sheet_ops::insert_sheet(wb, index, *sheet) {
                     return Err(TxError::InvalidSheetName);
                 }
                 let identity = wb.sheets[index].identity;
@@ -5301,7 +5315,7 @@ impl WorkbookTx {
             }
             SheetTabIntent::Insert { index, sheet } => {
                 let tab_name = sheet.name.clone();
-                if !crate::sheet_ops::insert_sheet(wb, index, sheet) {
+                if !crate::sheet_ops::insert_sheet(wb, index, *sheet) {
                     return Err(TxError::InvalidSheetName);
                 }
                 let identity = wb.sheets[index].identity;
@@ -8020,7 +8034,7 @@ mod tests {
 
         // 3) InsertCopiedAxis: cross-sheet cut + custom height + merge + 1-step undo restores both sheets
         wb.sheets[0].rows.set(0, 36.0);
-        let copy_intent = TxIntent::InsertCopiedAxis(InsertCopiedAxisIntent {
+        let copy_intent = TxIntent::InsertCopiedAxis(Box::new(InsertCopiedAxisIntent {
             sheet: 1,
             is_col: false,
             target: 0,
@@ -8039,7 +8053,7 @@ mod tests {
             axis_styles: Vec::new(),
             style_runs: Vec::new(),
             clear_source: Some((0, vec![0])),
-        });
+        }));
         let commit = WorkbookTx::execute(&mut wb, copy_intent, (1, 0, 0)).expect("insert copied axis");
         undo.push_tx(commit);
         assert_eq!(wb.sheets[1].value(0, 0), Value::Number(10.0));

@@ -120,7 +120,7 @@ fn create_ntfs_junction(link: &Path, target: &Path) -> bool {
 /// Mock-LLM conversation harness mirroring `ai_agent/workflow_tests.rs` for full UI+Turn E2E tests.
 struct MockAiSession {
     ctx: egui::Context,
-    app: SheetApp,
+    app: Box<SheetApp>,
     listener: TcpListener,
     env: TestEnv,
 }

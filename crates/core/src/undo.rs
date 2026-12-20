@@ -1351,7 +1351,10 @@ impl NoteUndoEdit {
             let before_note = before.is_none().then(|| notes.and_then(|(n, _)| n.as_ref()).cloned()).flatten();
             let legacy_note = after.is_none().then(|| notes.and_then(|(_, n)| n.as_ref()).cloned()).flatten();
             syncs.push((sheet, SheetMetaKind::ThreadChange { row, col,
-                before: before.clone(), after: after.clone(), before_note, legacy_note,
+                before: before.clone().map(Box::new),
+                after: after.clone().map(Box::new),
+                before_note: before_note.map(Box::new),
+                legacy_note: legacy_note.map(Box::new),
             }));
         }
         syncs
@@ -1379,7 +1382,7 @@ impl NoteUndoEdit {
                 SheetMetaKind::ThreadChange { row, col, before, after, before_note, legacy_note } => {
                     let key = CellRef::new(*row, *col);
                     let summary = notes.get(&(*si, (*row, *col))).copied().unwrap_or_else(|| sh.notes.contains_key(&key));
-                    if !apply_thread_change(sh, key, before.as_ref(), before_note.as_ref(), after.as_ref(), legacy_note.as_ref(), summary) { return false; }
+                    if !apply_thread_change(sh, key, before.as_deref(), before_note.as_deref(), after.as_deref(), legacy_note.as_deref(), summary) { return false; }
                 }
                 _ => unreachable!(),
             }
@@ -1797,7 +1800,12 @@ impl MetaEdit {
                 }
                 sh.bump_display_style_revision();
                 syncs.push((self.sheet, SheetMetaKind::ThreadChange {
-                    row: pos.0, col: pos.1, before: source.clone(), after: target.clone(), before_note, legacy_note,
+                    row: pos.0,
+                    col: pos.1,
+                    before: source.clone().map(Box::new),
+                    after: target.clone().map(Box::new),
+                    before_note: before_note.map(Box::new),
+                    legacy_note: legacy_note.map(Box::new),
                 }));
             }
         }
@@ -2983,22 +2991,60 @@ impl ChartDiffAction {
     }
 }
 
+struct CellsEntry {
+    action: Action,
+    permutation: Option<crate::data_tools::LinePermutation>,
+    arrays: Option<ArrayEdit>,
+    notes: Option<NoteUndoEdit>,
+}
+
 enum Entry {
-    Cells(EntryStamp, Action, Option<crate::data_tools::LinePermutation>, Option<ArrayEdit>, Option<NoteUndoEdit>),
-    Tx(EntryStamp, TxAction),
+    Cells(EntryStamp, Box<CellsEntry>),
+    Tx(EntryStamp, Box<TxAction>),
     CompactPivot(EntryStamp, Box<CompactPivotAction>),
     ShapeDiff(EntryStamp, Box<ShapeDiffAction>),
     ChartDiff(EntryStamp, Box<ChartDiffAction>),
     CowBatch(EntryStamp, Box<CowBatchAction>),
-    NumericSort(EntryStamp, NumericSortAction),
+    NumericSort(EntryStamp, Box<NumericSortAction>),
+}
+
+#[cfg(test)]
+pub(crate) fn entry_size_diagnostics() -> Vec<(&'static str, usize)> {
+    vec![
+        ("Entry", std::mem::size_of::<Entry>()),
+        ("EntryStamp", std::mem::size_of::<EntryStamp>()),
+        ("CellsEntry", std::mem::size_of::<CellsEntry>()),
+        ("Action", std::mem::size_of::<Action>()),
+        ("TxAction", std::mem::size_of::<TxAction>()),
+        ("TxDelta", std::mem::size_of::<crate::tx::TxDelta>()),
+        ("NumericSortAction", std::mem::size_of::<NumericSortAction>()),
+    ]
 }
 
 impl Entry {
+    fn cells(
+        stamp: EntryStamp,
+        action: Action,
+        permutation: Option<crate::data_tools::LinePermutation>,
+        arrays: Option<ArrayEdit>,
+        notes: Option<NoteUndoEdit>,
+    ) -> Self {
+        Self::Cells(
+            stamp,
+            Box::new(CellsEntry {
+                action,
+                permutation,
+                arrays,
+                notes,
+            }),
+        )
+    }
+
     fn id(&self) -> u64 { self.stamp().id }
 
     fn stamp(&self) -> &EntryStamp {
         match self {
-            Self::Cells(s, _, _, _, _)
+            Self::Cells(s, _)
             | Self::Tx(s, _)
             | Self::CompactPivot(s, _)
             | Self::ShapeDiff(s, _)
@@ -3010,7 +3056,7 @@ impl Entry {
 
     fn stamp_mut(&mut self) -> &mut EntryStamp {
         match self {
-            Self::Cells(s, _, _, _, _)
+            Self::Cells(s, _)
             | Self::Tx(s, _)
             | Self::CompactPivot(s, _)
             | Self::ShapeDiff(s, _)
@@ -3034,9 +3080,12 @@ impl Entry {
             return false;
         }
         match self {
-            Self::Tx(_, TxAction { delta: crate::tx::TxDelta::CellBatch {
-                deltas, sheet_ids, rich, overwritten_spills, inherited_before,
-            }, .. }) => {
+            Self::Tx(_, tx) => {
+                let crate::tx::TxDelta::CellBatch {
+                    deltas, sheet_ids, rich, overwritten_spills, inherited_before,
+                } = &tx.delta else {
+                    return true;
+                };
                 sheet_ids.iter().all(|(i, id)| wb.sheets.get(*i).is_some_and(|s| s.identity == *id))
                     && deltas.iter().all(|d| {
                         let Some(sh) = wb.sheets.get(d.sheet) else { return false };
@@ -3062,8 +3111,8 @@ impl Entry {
     /// input before undoing the first cell or removing the history entry.
     fn can_replay_move(&self, wb: &Workbook, redo: bool, guard: &mut impl FnMut(usize,u32,u32,&Cell) -> bool) -> bool {
         let Some(refs) = &self.stamp().move_refs else { return true };
-        let Self::Cells(_, action, ..) = self else { return false };
-        refs.matches(wb, redo) && action.deltas.iter().all(|d|
+        let Self::Cells(_, cell_entry) = self else { return false };
+        refs.matches(wb, redo) && cell_entry.action.deltas.iter().all(|d|
             wb.sheets.get(d.sheet).is_some_and(|sh| d.can_replay(sh,redo,guard)))
     }
 
@@ -3072,12 +3121,25 @@ impl Entry {
         if self.stamp().move_refs.is_some() { return None; }
         if self.stamp().row_heights.is_some() { return None; }
         match self {
-            Self::Cells(_, a, _, None, None) if a.snap_before.is_none() && a.snap_after.is_none()
-                && a.merges.is_none() && a.shapes.is_none() && a.pictures.is_none()
-                && a.refresh_sizes.is_none() => Some(Box::new(a.deltas.iter().map(|d| (d.sheet, d.row, d.col)))),
-            Self::Tx(_, TxAction { delta: crate::tx::TxDelta::CellBatch { deltas, rich, .. }, .. }) =>
-                Some(Box::new(deltas.iter().map(|d| (d.sheet, d.row, d.col))
-                    .chain(rich.iter().map(|d| (d.sheet, d.row, d.col))))),
+            Self::Cells(_, c)
+                if c.arrays.is_none()
+                    && c.notes.is_none()
+                    && c.action.snap_before.is_none()
+                    && c.action.snap_after.is_none()
+                    && c.action.merges.is_none()
+                    && c.action.shapes.is_none()
+                    && c.action.pictures.is_none()
+                    && c.action.refresh_sizes.is_none() =>
+            {
+                Some(Box::new(c.action.deltas.iter().map(|d| (d.sheet, d.row, d.col))))
+            }
+            Self::Tx(_, tx) => match &tx.delta {
+                crate::tx::TxDelta::CellBatch { deltas, rich, .. } => {
+                    Some(Box::new(deltas.iter().map(|d| (d.sheet, d.row, d.col))
+                        .chain(rich.iter().map(|d| (d.sheet, d.row, d.col)))))
+                }
+                _ => None,
+            },
             Self::CowBatch(_, a)
                 if a.row_style_deltas.is_empty()
                     && a.col_style_deltas.is_empty()
@@ -3107,7 +3169,7 @@ impl Entry {
             Self::CompactPivot(_, a) => &a.label,
             Self::ShapeDiff(_, a) => &a.label,
             Self::ChartDiff(_, a) => &a.label,
-            Self::Cells(_, a, _, _, _) => &a.label,
+            Self::Cells(_, c) => &c.action.label,
             Self::CowBatch(_, a) => &a.label,
             Self::NumericSort(_, a) => &a.label,
         }
@@ -3118,7 +3180,7 @@ impl Entry {
             Self::CompactPivot(_, a) => a.by_site,
             Self::ShapeDiff(_, a) => a.by_site,
             Self::ChartDiff(_, a) => a.by_site,
-            Self::Cells(_, a, _, _, _) => a.by_site,
+            Self::Cells(_, c) => c.action.by_site,
             Self::CowBatch(_, a) => a.by_site,
             Self::NumericSort(_, a) => a.by_site,
         }
@@ -9858,13 +9920,13 @@ impl UndoStack {
         };
         let is_pivot = matches!(
             &stack[last_idx],
-            Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Pivot(_), .. })
+            Entry::Tx(_, tx) if matches!(tx.delta, crate::tx::TxDelta::Pivot(_))
         );
         if !is_pivot {
             return;
         }
         let reuse_pool = Self::collect_pivot_pool(&stack[..last_idx]);
-        let placeholder = Entry::Cells(
+        let placeholder = Entry::cells(
             next_entry(0),
             Action {
                 label: String::new(),
@@ -9891,7 +9953,7 @@ impl UndoStack {
             let delta = std::mem::replace(&mut tx_action.delta, dummy_delta);
             if let crate::tx::TxDelta::Pivot(edit) = delta {
                 let (compact, compact_bytes) =
-                    CompactPivotAction::from_tx_action(tx_action, *edit, &reuse_pool);
+                    CompactPivotAction::from_tx_action(*tx_action, *edit, &reuse_pool);
                 stamp.payload_bytes = compact_bytes;
                 stack[last_idx] = Entry::CompactPivot(stamp, Box::new(compact));
             }
@@ -9905,7 +9967,7 @@ impl UndoStack {
         if !matches!(&stack[last_idx], Entry::CompactPivot(_, _)) {
             return;
         }
-        let placeholder = Entry::Cells(
+        let placeholder = Entry::cells(
             next_entry(0),
             Action {
                 label: String::new(),
@@ -9927,7 +9989,7 @@ impl UndoStack {
         if let Entry::CompactPivot(mut stamp, compact) = old {
             let tx_action = compact.into_tx_action();
             stamp.payload_bytes = Self::tx_delta_bytes_of(&tx_action.delta);
-            stack[last_idx] = Entry::Tx(stamp, tx_action);
+            stack[last_idx] = Entry::Tx(stamp, Box::new(tx_action));
         }
     }
 
@@ -9966,7 +10028,7 @@ impl UndoStack {
             self.push_done(Entry::ShapeDiff(next_entry(diff_bytes), Box::new(diff)));
         } else {
             let bytes = action.payload_bytes();
-            self.push_done(Entry::Cells(next_entry(bytes), action, None, None, None));
+            self.push_done(Entry::cells(next_entry(bytes), action, None, None, None));
         }
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
     }
@@ -10067,12 +10129,12 @@ impl UndoStack {
         let id = stamp.id;
         self.push_done(Entry::Tx(
             stamp,
-            TxAction {
+            Box::new(TxAction {
                 label: commit.label,
                 focus: commit.focus,
                 by_site: commit.by_site,
                 delta: commit.delta,
-            },
+            }),
         ));
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
         id
@@ -10269,7 +10331,7 @@ impl UndoStack {
             action.by_site = self.site;
         }
         let bytes = action.payload_bytes();
-        self.push_done(Entry::Cells(next_entry(bytes), action, None, arrays, None));
+        self.push_done(Entry::cells(next_entry(bytes), action, None, arrays, None));
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
     }
 
@@ -10291,7 +10353,7 @@ impl UndoStack {
             self.push_done(Entry::ShapeDiff(next_entry(diff_bytes), Box::new(diff)));
         } else {
             let bytes = action.payload_bytes() + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
-            self.push_done(Entry::Cells(next_entry(bytes), action, None, None, notes));
+            self.push_done(Entry::cells(next_entry(bytes), action, None, None, notes));
         }
         if !refs.is_empty() {
             let stamp = self.done.last_mut().unwrap().stamp_mut();
@@ -10323,9 +10385,8 @@ impl UndoStack {
         let images = entry.stamp().added_images.as_deref()?;
         if !matches!(
             entry,
-            Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::CellBatch { .. }, .. })
-                | Entry::CowBatch(_, _)
-        ) {
+            Entry::Tx(_, tx) if matches!(tx.delta, crate::tx::TxDelta::CellBatch { .. })
+        ) && !matches!(entry, Entry::CowBatch(_, _)) {
             return Some(Err("图片历史记录不完整"));
         }
         if !entry.image_replay_matches(wb, true, &mut |_, _, _, _| true) {
@@ -10334,8 +10395,10 @@ impl UndoStack {
         let mut draft = wb.clone();
         entry.stamp().replay_image(&mut draft, true);
         let destination = match entry {
-            Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::CellBatch {
-                deltas, overwritten_spills, .. }, .. }) => {
+            Entry::Tx(_, tx) => {
+                let crate::tx::TxDelta::CellBatch {
+                    deltas, overwritten_spills, ..
+                } = &tx.delta else { unreachable!() };
                 let mut style_changes = Vec::new();
                 for d in deltas.iter() {
                     let spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
@@ -10403,8 +10466,10 @@ impl UndoStack {
     /// recorded between the room acknowledgement and the next UI poll.
     pub fn room_tx_undo_id(&self, transaction: u64) -> Option<u64> {
         self.done.iter().rev().find_map(|entry| match entry {
-            Entry::Tx(stamp, TxAction { delta: crate::tx::TxDelta::RoomPatch { transaction: id, .. }, .. })
-                if *id == transaction => Some(stamp.id),
+            Entry::Tx(stamp, tx) => match &tx.delta {
+                crate::tx::TxDelta::RoomPatch { transaction: id, .. } if *id == transaction => Some(stamp.id),
+                _ => None,
+            },
             _ => None,
         })
     }
@@ -10499,11 +10564,11 @@ impl UndoStack {
         }
         let add_bytes = edit.payload_bytes();
         match self.done.last_mut() {
-            Some(Entry::Cells(stamp, _, _, _, slot)) => {
+            Some(Entry::Cells(stamp, cell_entry)) => {
                 stamp.payload_bytes += add_bytes;
-                match slot {
+                match &mut cell_entry.notes {
                     Some(existing) => existing.extend(edit),
-                    None => *slot = Some(edit),
+                    None => cell_entry.notes = Some(edit),
                 }
             }
             Some(Entry::CowBatch(stamp, action)) => {
@@ -10533,7 +10598,7 @@ impl UndoStack {
                 label: "从另一张表取数".into(), deltas: Vec::new(), focus, by_site: self.site,
                 snap_before: None, snap_after: None, shapes: None, pictures: None, merges: None, refresh_sizes: None,
             };
-            self.push_done(Entry::Cells(next_entry(0), action, None, None, None));
+            self.push_done(Entry::cells(next_entry(0), action, None, None, None));
         }
         let stamp = self.done.last_mut().unwrap().stamp_mut();
         stamp.payload_bytes += size_of::<crate::external::Source>() + source.to_name_text().len();
@@ -10633,7 +10698,7 @@ impl UndoStack {
                 offload_action = true;
             } else {
                 let total_bytes = bytes + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
-                self.push_done(Entry::Cells(next_entry(total_bytes), action, None, None, notes));
+                self.push_done(Entry::cells(next_entry(total_bytes), action, None, None, notes));
                 self.trim_history(HISTORY_PAYLOAD_BUDGET);
                 return;
             }
@@ -10641,7 +10706,7 @@ impl UndoStack {
             self.push_done(Entry::ShapeDiff(next_entry(diff_bytes), Box::new(diff)));
         } else {
             let total_bytes = bytes + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
-            self.push_done(Entry::Cells(next_entry(total_bytes), action, None, None, notes));
+            self.push_done(Entry::cells(next_entry(total_bytes), action, None, None, notes));
             self.trim_history(HISTORY_PAYLOAD_BUDGET);
             return;
         }
@@ -10932,7 +10997,8 @@ impl UndoStack {
         if extra.is_empty() {
             return;
         }
-        if let Some(Entry::Cells(stamp, action, _, _, _)) = self.done.last_mut() {
+        if let Some(Entry::Cells(stamp, cell_entry)) = self.done.last_mut() {
+            let action = &mut cell_entry.action;
             let mut arcs = ArcHeapCounter::default();
             for d in &extra {
                 arcs.add_cell_pair(&d.before, &d.after);
@@ -10964,13 +11030,25 @@ impl UndoStack {
             return result;
         }
         let (deltas, rich, spills): (&[CellDelta], &[crate::tx::CellRichDelta], &[_]) = match entry {
-            Entry::Tx(_, TxAction {
-                delta: crate::tx::TxDelta::CellBatch { deltas, rich, overwritten_spills, .. }, ..
-            }) => (deltas, rich, overwritten_spills),
-            Entry::Cells(_, a, None, None, None)
-                if a.merges.is_none() && a.snap_before.is_none() && a.snap_after.is_none()
-                    && a.pictures.is_none() && a.shapes.is_none() && a.refresh_sizes.is_none() =>
-                (&a.deltas, &[], &[]),
+            Entry::Tx(_, tx) => match &tx.delta {
+                crate::tx::TxDelta::CellBatch { deltas, rich, overwritten_spills, .. } => {
+                    (deltas, rich, overwritten_spills)
+                }
+                _ => return result,
+            },
+            Entry::Cells(_, c)
+                if c.permutation.is_none()
+                    && c.arrays.is_none()
+                    && c.notes.is_none()
+                    && c.action.merges.is_none()
+                    && c.action.snap_before.is_none()
+                    && c.action.snap_after.is_none()
+                    && c.action.pictures.is_none()
+                    && c.action.shapes.is_none()
+                    && c.action.refresh_sizes.is_none() =>
+            {
+                (&c.action.deltas, &[], &[])
+            }
             Entry::CowBatch(_, a) if a.permutation.is_none() && a.merges.is_none()
                 && a.notes.is_none() && a.dv.is_none() && a.cf.is_none() => {
                 // Keep page bitmaps shared even for a million-cell format action.
@@ -11008,23 +11086,24 @@ impl UndoStack {
     pub fn next_is_cell_shift(&self, redo: bool) -> bool {
         matches!(
             if redo { self.undone.last() } else { self.done.last() },
-            Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::SparseShift { .. }, .. }))
+            Some(Entry::Tx(_, tx)) if matches!(tx.delta, crate::tx::TxDelta::SparseShift { .. })
         )
     }
 
     pub fn next_is_pivot(&self, redo: bool) -> bool {
         matches!(
             if redo { self.undone.last() } else { self.done.last() },
-            Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Pivot(_), .. }))
+            Some(Entry::Tx(_, tx)) if matches!(tx.delta, crate::tx::TxDelta::Pivot(_))
         )
     }
 
     pub fn peek_pivot_undo(&self, redo: bool) -> Option<(&str, &PivotUndoEdit)> {
         let entry = if redo { self.undone.last() } else { self.done.last() };
         match entry? {
-            Entry::Tx(_, TxAction { label, delta: crate::tx::TxDelta::Pivot(edit), .. }) => {
-                Some((label.as_str(), edit))
-            }
+            Entry::Tx(_, tx) => match &tx.delta {
+                crate::tx::TxDelta::Pivot(edit) => Some((tx.label.as_str(), edit)),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -11105,7 +11184,10 @@ impl UndoStack {
 
     pub fn next_room_tx_patch(&self, redo: bool) -> Option<(u64, std::sync::Arc<crate::tx::TxPatch>)> {
         let entry = if redo { self.undone.last() } else { self.done.last() };
-        let Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::RoomPatch { transaction, patch, .. }, .. }) = entry? else {
+        let Entry::Tx(_, tx) = entry? else {
+            return None;
+        };
+        let crate::tx::TxDelta::RoomPatch { transaction, patch, .. } = &tx.delta else {
             return None;
         };
         Some((*transaction, patch.clone()))
@@ -11117,43 +11199,40 @@ impl UndoStack {
 
     pub fn room_shift_history_matches(&self, wb: &Workbook, redo: bool, offline: bool) -> bool {
         let entry = if redo { self.undone.last() } else { self.done.last() };
-        matches!(
-            entry,
-            Some(Entry::Tx(
-                _,
-                TxAction {
-                    delta: crate::tx::TxDelta::RoomPatch {
-                        patch,
-                        sheet_ids,
-                        ownership_conflict,
-                        ..
-                    },
-                    ..
-                }
-            )) if (!offline || !*ownership_conflict)
-                && if matches!(
-                    &**patch,
-                    crate::tx::TxPatch::SheetTab(_) | crate::tx::TxPatch::DeleteRowIntervals(_)
-                ) {
-                    patch.matches(wb, redo)
-                } else if matches!(
-                    &**patch,
-                    crate::tx::TxPatch::CanvasObjects(_)
-                        | crate::tx::TxPatch::Table(_)
-                        | crate::tx::TxPatch::AxisStructural(_)
-                        | crate::tx::TxPatch::Subtotal(_)
-                        | crate::tx::TxPatch::DeleteBandRows(_)
-                ) {
-                    sheet_ids
-                        .iter()
-                        .all(|&(i, id)| wb.sheets.get(i).is_some_and(|s| s.identity == id))
-                        && patch.matches(wb, redo)
-                } else {
-                    sheet_ids
-                        .iter()
-                        .all(|&(i, id)| wb.sheets.get(i).is_some_and(|s| s.identity == id))
-                }
-        )
+        let Some(Entry::Tx(_, tx)) = entry else {
+            return false;
+        };
+        let crate::tx::TxDelta::RoomPatch {
+            patch,
+            sheet_ids,
+            ownership_conflict,
+            ..
+        } = &tx.delta else {
+            return false;
+        };
+        (!offline || !*ownership_conflict)
+            && if matches!(
+                &**patch,
+                crate::tx::TxPatch::SheetTab(_) | crate::tx::TxPatch::DeleteRowIntervals(_)
+            ) {
+                patch.matches(wb, redo)
+            } else if matches!(
+                &**patch,
+                crate::tx::TxPatch::CanvasObjects(_)
+                    | crate::tx::TxPatch::Table(_)
+                    | crate::tx::TxPatch::AxisStructural(_)
+                    | crate::tx::TxPatch::Subtotal(_)
+                    | crate::tx::TxPatch::DeleteBandRows(_)
+            ) {
+                sheet_ids
+                    .iter()
+                    .all(|&(i, id)| wb.sheets.get(i).is_some_and(|s| s.identity == id))
+                    && patch.matches(wb, redo)
+            } else {
+                sheet_ids
+                    .iter()
+                    .all(|&(i, id)| wb.sheets.get(i).is_some_and(|s| s.identity == id))
+            }
     }
 
     /// The replica's authorship map is discarded on leaving a room. Keep the
@@ -11224,7 +11303,7 @@ impl UndoStack {
         };
         if !matches!(
             from.last(),
-            Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::RoomPatch { transaction: tx, .. }, .. })) if *tx == transaction
+            Some(Entry::Tx(_, tx)) if matches!(tx.delta, crate::tx::TxDelta::RoomPatch { transaction: tx_id, .. } if tx_id == transaction)
         ) {
             return false;
         }
@@ -11389,9 +11468,9 @@ impl UndoStack {
     /// Called immediately after recording the nonempty cell action for a sort.
     pub fn tag_sorted_cells(&mut self, order: crate::data_tools::LinePermutation) {
         match self.done.last_mut() {
-            Some(Entry::Cells(stamp, _, slot, _, _)) => {
+            Some(Entry::Cells(stamp, cell_entry)) => {
                 stamp.payload_bytes += order.2.capacity() * size_of::<u32>();
-                *slot = Some(order);
+                cell_entry.permutation = Some(order);
                 self.trim_history(HISTORY_PAYLOAD_BUDGET);
             }
             Some(Entry::CowBatch(stamp, action)) if action.extra_sheets.is_empty() => {
@@ -11412,12 +11491,15 @@ impl UndoStack {
         };
         let entry = if redo { self.undone.last()? } else { self.done.last()? };
         let notes = match entry {
-            Entry::Cells(_, _, _, _, notes) => notes,
+            Entry::Cells(_, c) => &c.notes,
             Entry::CowBatch(_, action) => &action.notes,
             Entry::NumericSort(_, action) => &action.notes,
-            Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Meta(edit), .. }) => {
-                return edit.threads.iter().find_map(|(_, before, after)| check(before, after));
-            }
+            Entry::Tx(_, tx) => match &tx.delta {
+                crate::tx::TxDelta::Meta(edit) => {
+                    return edit.threads.iter().find_map(|(_, before, after)| check(before, after));
+                }
+                _ => return None,
+            },
             _ => return None,
         };
         notes.as_ref()?.threads.iter().find_map(|(_, _, before, after)| check(before, after))
@@ -11428,7 +11510,8 @@ impl UndoStack {
     pub fn next_is_sort(&self, redo: bool) -> bool {
         let entry = if redo { self.undone.last() } else { self.done.last() };
         match entry {
-            Some(Entry::Cells(_, _, Some(_), _, _) | Entry::NumericSort(_, _)) => true,
+            Some(Entry::Cells(_, c)) => c.permutation.is_some(),
+            Some(Entry::NumericSort(_, _)) => true,
             Some(Entry::CowBatch(_, action)) => action.permutation.is_some(),
             _ => false,
         }
@@ -11437,7 +11520,7 @@ impl UndoStack {
     pub fn next_sort_permutation(&self, redo: bool) -> Option<crate::data_tools::LinePermutation> {
         let entry = if redo { self.undone.last()? } else { self.done.last()? };
         let (region, horizontal, mut order) = match entry {
-            Entry::Cells(_, _, Some(p), _, _) => p.clone(),
+            Entry::Cells(_, c) => c.permutation.clone()?,
             Entry::CowBatch(_, a) if a.excluded.is_empty() => a.permutation.clone()?,
             Entry::NumericSort(_, a) if a.excluded.is_empty() => a.sort.permutation(),
             _ => return None,
@@ -11576,34 +11659,44 @@ impl UndoStack {
     ) {
         let notes = notes.filter(|n| !n.is_empty());
         let stamp = next_entry(sort.bytes() + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes));
-        self.push_done(Entry::NumericSort(stamp, NumericSortAction {
+        self.push_done(Entry::NumericSort(stamp, Box::new(NumericSortAction {
             sort, notes, label: label.into(), focus, by_site: self.site, excluded: Default::default(),
-        }));
+        })));
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
     }
 
     pub fn next_changes_table_filter(&self, redo: bool) -> bool {
         let next = if redo { self.undone.last() } else { self.done.last() };
-        matches!(next, Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Meta(edit), .. }))
-            if edit.filter_table.is_some())
+        matches!(
+            next,
+            Some(Entry::Tx(_, tx))
+                if matches!(&tx.delta, crate::tx::TxDelta::Meta(edit) if edit.filter_table.is_some())
+        )
     }
 
     pub fn next_changes_sheet_filter(&self, redo: bool) -> bool {
         let next = if redo { self.undone.last() } else { self.done.last() };
-        matches!(next, Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Meta(edit), .. }))
-            if edit.is_sheet_filter_edit())
+        matches!(
+            next,
+            Some(Entry::Tx(_, tx))
+                if matches!(&tx.delta, crate::tx::TxDelta::Meta(edit) if edit.is_sheet_filter_edit())
+        )
     }
 
     pub fn next_changes_peer_eq_meta(&self, redo: bool) -> bool {
         let next = if redo { self.undone.last() } else { self.done.last() };
         matches!(
             next,
-            Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Meta(edit), .. }))
-                if !edit.kinds.is_empty()
-                    || edit.page_breaks.is_some()
-                    || !edit.ignored_errors.is_empty()
-                    || edit.outline.is_some()
-                    || edit.sparklines.is_some()
+            Some(Entry::Tx(_, tx))
+                if matches!(
+                    &tx.delta,
+                    crate::tx::TxDelta::Meta(edit)
+                        if !edit.kinds.is_empty()
+                            || edit.page_breaks.is_some()
+                            || !edit.ignored_errors.is_empty()
+                            || edit.outline.is_some()
+                            || edit.sparklines.is_some()
+                )
         )
     }
 
@@ -11643,7 +11736,7 @@ impl UndoStack {
         let next = if redo { self.undone.last() } else { self.done.last() };
         match next {
             Some(Entry::CowBatch(_, batch)) => batch.cf.is_some(),
-            Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Meta(edit), .. })) => edit.cf.is_some(),
+            Some(Entry::Tx(_, tx)) => matches!(&tx.delta, crate::tx::TxDelta::Meta(edit) if edit.cf.is_some()),
             Some(entry) => entry.stamp().move_refs.as_ref().is_some_and(|r| r.changes_conditional_formats()),
             None => false,
         }
@@ -11692,20 +11785,17 @@ impl UndoStack {
         self.last_needs_recalc = false;
         if matches!(
             self.done.last(),
-            Some(Entry::Tx(
-                _,
-                TxAction {
-                    delta: crate::tx::TxDelta::DefinedNames { .. }
-                        | crate::tx::TxDelta::Table { .. },
-                    ..
-                }
-            ))
+            Some(Entry::Tx(_, tx))
+                if matches!(
+                    tx.delta,
+                    crate::tx::TxDelta::DefinedNames { .. } | crate::tx::TxDelta::Table { .. }
+                )
         ) {
             if self.done.last().is_some_and(|a| a.by_site() != 0 && self.site != 0 && a.by_site() != self.site) {
                 return None;
             }
-            if let Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Table { patch, .. }, .. })) =
-                self.done.last()
+            if let Some(Entry::Tx(_, tx)) = self.done.last()
+                && let crate::tx::TxDelta::Table { patch, .. } = &tx.delta
             {
                 let blank = Cell::default();
                 for c in patch.cells() {
@@ -11813,20 +11903,17 @@ impl UndoStack {
         self.last_needs_recalc = false;
         if matches!(
             self.undone.last(),
-            Some(Entry::Tx(
-                _,
-                TxAction {
-                    delta: crate::tx::TxDelta::DefinedNames { .. }
-                        | crate::tx::TxDelta::Table { .. },
-                    ..
-                }
-            ))
+            Some(Entry::Tx(_, tx))
+                if matches!(
+                    tx.delta,
+                    crate::tx::TxDelta::DefinedNames { .. } | crate::tx::TxDelta::Table { .. }
+                )
         ) {
             if self.undone.last().is_some_and(|a| a.by_site() != 0 && self.site != 0 && a.by_site() != self.site) {
                 return None;
             }
-            if let Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Table { patch, .. }, .. })) =
-                self.undone.last()
+            if let Some(Entry::Tx(_, tx)) = self.undone.last()
+                && let crate::tx::TxDelta::Table { patch, .. } = &tx.delta
             {
                 let blank = Cell::default();
                 for c in patch.cells() {
@@ -11938,15 +12025,13 @@ impl UndoStack {
         if self.undo_is_structure()
             || matches!(
                 self.done.last(),
-                Some(Entry::Tx(
-                    _,
-                    TxAction {
-                        delta: crate::tx::TxDelta::RoomPatch { .. }
+                Some(Entry::Tx(_, tx))
+                    if matches!(
+                        tx.delta,
+                        crate::tx::TxDelta::RoomPatch { .. }
                             | crate::tx::TxDelta::DefinedNames { .. }
-                            | crate::tx::TxDelta::Table { .. },
-                        ..
-                    }
-                ))
+                            | crate::tx::TxDelta::Table { .. }
+                    )
             )
         {
             return None;
@@ -12046,7 +12131,8 @@ impl UndoStack {
             self.commit_undo_entry(keep.then_some(entry));
             return Some(applied);
         }
-        let Entry::Cells(id, mut action, mut permutation, arrays, mut notes) = self.pop_done()? else { unreachable!() };
+        let Entry::Cells(id, mut cell_entry) = self.pop_done()? else { unreachable!() };
+        let CellsEntry { action, permutation, arrays, notes } = &mut *cell_entry;
         let mut touched = Vec::new();
         let mut skipped = 0;
         let mut merge_changes = Vec::new();
@@ -12090,7 +12176,7 @@ impl UndoStack {
                 recalc_journal: None,
                 style_only: false,
             };
-            self.commit_undo_entry(Some(Entry::Cells(id, action, permutation, arrays, notes)));
+            self.commit_undo_entry(Some(Entry::Cells(id, cell_entry)));
             return Some(applied);
         }
         let merged = action.merges.as_ref().map(|edit| {
@@ -12101,7 +12187,7 @@ impl UndoStack {
         if merge_conflict {
             let label = action.label.clone();
             let focus = action.focus;
-            self.push_done(Entry::Cells(id, action, permutation, arrays, notes));
+            self.push_done(Entry::Cells(id, cell_entry));
             self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::DoneTop);
             return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0, recalc_journal: None, style_only: false });
         }
@@ -12125,7 +12211,7 @@ impl UndoStack {
                 recalc_journal: None,
                 style_only: false,
             };
-            self.commit_undo_entry(Some(Entry::Cells(id, action, permutation, arrays, notes)));
+            self.commit_undo_entry(Some(Entry::Cells(id, cell_entry)));
             return Some(applied);
         }
         let mut excluded = std::collections::HashSet::new();
@@ -12188,7 +12274,7 @@ impl UndoStack {
                 }
             }
         }
-        if let Some(ref mut note_edit) = notes {
+        if let Some(note_edit) = notes.as_mut() {
             if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
                 self.last_meta_sync = note_edit.apply_history(sheets, false, &mut skipped);
             }
@@ -12200,7 +12286,7 @@ impl UndoStack {
         if skipped != 0 {
             let mut i = 0;
             action.deltas.retain(|_| { let keep = !excluded.contains(&i); i += 1; keep });
-            permutation = None;
+            *permutation = None;
         }
         let total_touched = touched.len();
         let style_only = !any_input_changed
@@ -12232,7 +12318,7 @@ impl UndoStack {
             || notes.is_some()
             || id.move_refs.is_some()
             || id.link_source.is_some();
-        self.commit_undo_entry(keep.then_some(Entry::Cells(id, action, permutation, arrays, notes)));
+        self.commit_undo_entry(keep.then_some(Entry::Cells(id, cell_entry)));
         Some(applied)
     }
 
@@ -12246,15 +12332,13 @@ impl UndoStack {
         if self.redo_is_structure()
             || matches!(
                 self.undone.last(),
-                Some(Entry::Tx(
-                    _,
-                    TxAction {
-                        delta: crate::tx::TxDelta::RoomPatch { .. }
+                Some(Entry::Tx(_, tx))
+                    if matches!(
+                        tx.delta,
+                        crate::tx::TxDelta::RoomPatch { .. }
                             | crate::tx::TxDelta::DefinedNames { .. }
-                            | crate::tx::TxDelta::Table { .. },
-                        ..
-                    }
-                ))
+                            | crate::tx::TxDelta::Table { .. }
+                    )
             )
         {
             return None;
@@ -12353,7 +12437,8 @@ impl UndoStack {
             self.commit_redo_entry(keep.then_some(entry));
             return Some(applied);
         }
-        let Entry::Cells(id, mut action, mut permutation, arrays, mut notes) = self.pop_undone()? else { unreachable!() };
+        let Entry::Cells(id, mut cell_entry) = self.pop_undone()? else { unreachable!() };
+        let CellsEntry { action, permutation, arrays, notes } = &mut *cell_entry;
         let mut touched = Vec::new();
         let mut skipped = 0;
         let mut merge_changes = Vec::new();
@@ -12397,7 +12482,7 @@ impl UndoStack {
                 recalc_journal: None,
                 style_only: false,
             };
-            self.commit_redo_entry(Some(Entry::Cells(id, action, permutation, arrays, notes)));
+            self.commit_redo_entry(Some(Entry::Cells(id, cell_entry)));
             return Some(applied);
         }
         let merged = action.merges.as_ref().map(|edit| {
@@ -12408,7 +12493,7 @@ impl UndoStack {
         if merge_conflict {
             let label = action.label.clone();
             let focus = action.focus;
-            self.push_undone(Entry::Cells(id, action, permutation, arrays, notes));
+            self.push_undone(Entry::Cells(id, cell_entry));
             self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::UndoneTop);
             return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0, recalc_journal: None, style_only: false });
         }
@@ -12432,7 +12517,7 @@ impl UndoStack {
                 recalc_journal: None,
                 style_only: false,
             };
-            self.commit_redo_entry(Some(Entry::Cells(id, action, permutation, arrays, notes)));
+            self.commit_redo_entry(Some(Entry::Cells(id, cell_entry)));
             return Some(applied);
         }
         let mut excluded = std::collections::HashSet::new();
@@ -12495,7 +12580,7 @@ impl UndoStack {
                 }
             }
         }
-        if let Some(ref mut note_edit) = notes {
+        if let Some(note_edit) = notes.as_mut() {
             if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
                 self.last_meta_sync = note_edit.apply_history(sheets, true, &mut skipped);
             }
@@ -12507,7 +12592,7 @@ impl UndoStack {
         if skipped != 0 {
             let mut i = 0;
             action.deltas.retain(|_| { let keep = !excluded.contains(&i); i += 1; keep });
-            permutation = None;
+            *permutation = None;
         }
         let total_touched = touched.len();
         let style_only = !any_input_changed
@@ -12539,7 +12624,7 @@ impl UndoStack {
             || notes.is_some()
             || id.move_refs.is_some()
             || id.link_source.is_some();
-        self.commit_redo_entry(keep.then_some(Entry::Cells(id, action, permutation, arrays, notes)));
+        self.commit_redo_entry(keep.then_some(Entry::Cells(id, cell_entry)));
         Some(applied)
     }
 
@@ -14957,7 +15042,7 @@ mod array_edit_tests {
     #[test]
     fn history_budget_enforced_across_done_and_undone_on_all_escape_paths() {
         let dummy_entry = |bytes: usize, label: &str| -> Entry {
-            Entry::Cells(
+            Entry::cells(
                 next_entry(bytes),
                 Action {
                     label: label.into(),
@@ -15118,12 +15203,12 @@ mod array_edit_tests {
         stack.done[0].stamp_mut().payload_bytes = 2 * 1024 * 1024;
         let p_new_entry = Entry::Tx(
             next_entry(160 * 1024 * 1024),
-            TxAction {
+            Box::new(TxAction {
                 label: "p2".into(),
                 focus: (0, 0, 0),
                 by_site: 0,
                 delta: crate::tx::TxDelta::Pivot(Box::new(p_new)),
-            },
+            }),
         );
         stack.push_done(p_new_entry);
         // Now done[0] is CompactPivot (compacted, 160 MiB when inflated) and done[1] is Tx(Pivot, 160 MiB).
@@ -15496,7 +15581,7 @@ mod array_edit_tests {
             patch: Arc::clone(&table_patch_arc),
             sheet_ids: vec![(0, wb.sheets[0].identity)],
         });
-        let table_room_b = estimate_tx_patch_bytes(&crate::tx::TxPatch::Table((*table_patch_arc).clone()));
+        let table_room_b = estimate_tx_patch_bytes(&crate::tx::TxPatch::from_table((*table_patch_arc).clone()));
         assert!(table_delta_b > 0 && table_room_b > 0);
         // Verify larger table (more painted cells) estimates strictly more bytes.
         let mut wb_big_tbl = Workbook::new_blank();
@@ -15536,13 +15621,13 @@ mod array_edit_tests {
             crate::structural::CellShift::new((0, 0, 1, 1), crate::cells::Shift::Vertical, true),
         )
         .expect("cell shift patch");
-        assert!(estimate_tx_patch_bytes(&crate::tx::TxPatch::CellShift(cs_patch)) > 0);
+        assert!(estimate_tx_patch_bytes(&crate::tx::TxPatch::from_cell_shift(cs_patch)) > 0);
 
         let mut wb_after_paste = wb.clone();
         wb_after_paste.sheets[0].set(5, 0, Cell { value: Value::Text("pasted".into()), formula: None });
         let cp_patch = crate::cell_shift_patch::ConditionalPastePatch::between(&wb, &wb_after_paste, 0, false, false)
             .expect("conditional paste patch");
-        assert!(estimate_tx_patch_bytes(&crate::tx::TxPatch::ConditionalPaste(cp_patch)) > 0);
+        assert!(estimate_tx_patch_bytes(&crate::tx::TxPatch::ConditionalPaste(Box::new(cp_patch))) > 0);
 
         let mut tb_after = wb.sheets[0].textboxes.to_vec();
         tb_after.push(crate::textbox::TextBox {
@@ -15553,7 +15638,7 @@ mod array_edit_tests {
         });
         let co_patch = crate::tx::CanvasObjectsPatch::prepare_textboxes(&wb, 0, &tb_after, "新增形状")
             .expect("canvas objects patch");
-        assert!(estimate_tx_patch_bytes(&crate::tx::TxPatch::CanvasObjects(co_patch)) > 0);
+        assert!(estimate_tx_patch_bytes(&crate::tx::TxPatch::from_canvas_objects(co_patch)) > 0);
 
         let ax_patch = crate::tx::AxisStructuralPatch::prepare(
             &wb,
@@ -15561,7 +15646,7 @@ mod array_edit_tests {
             crate::structural::Structural::InsertRows { at: 1, n: 2 },
         )
         .expect("axis structural patch");
-        assert!(estimate_tx_patch_bytes(&crate::tx::TxPatch::AxisStructural(ax_patch)) > 0);
+        assert!(estimate_tx_patch_bytes(&crate::tx::TxPatch::from_axis_structural(ax_patch)) > 0);
 
         // 3) PastedValidation + MoveReferences + TxDelta::Pivot relocation
         let mut sh = Sheet::new("MoveRef");
@@ -15661,7 +15746,7 @@ mod array_edit_tests {
     #[test]
     fn review_fix1_settle_before_replay_on_redo_and_reject_sort_preserve_undone_top() {
         let dummy_cell_entry = |bytes: usize, label: &str, row: u32, val: f64| -> Entry {
-            Entry::Cells(
+            Entry::cells(
                 next_entry(bytes),
                 Action {
                     label: label.into(),
@@ -16365,7 +16450,7 @@ mod array_edit_tests {
         undo.limit = 1;
         undo.push_tx(commit);
         // Manually inflate undone stack to verify commit_undo_entry enforces limit & budget.
-        undo.undone.push(Entry::Cells(
+        undo.undone.push(Entry::cells(
             next_entry(HISTORY_PAYLOAD_BUDGET),
             Action {
                 label: "stale".into(),
@@ -16394,7 +16479,7 @@ mod array_edit_tests {
         );
 
         // Inflate done stack to verify commit_redo_entry enforces limit & budget too.
-        undo.done.push(Entry::Cells(
+        undo.done.push(Entry::cells(
             next_entry(HISTORY_PAYLOAD_BUDGET),
             Action {
                 label: "stale-done".into(),

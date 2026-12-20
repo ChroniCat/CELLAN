@@ -258,7 +258,7 @@ mod tests {
         }
     }
 
-    fn app(ctx: &egui::Context) -> SheetApp {
+    fn app(ctx: &egui::Context) -> Box<SheetApp> {
         let mut a = SheetApp::new_with_context(ctx, None);
         a.workspace.show_start = false;
         a.workspace.has_open_workbook = true;

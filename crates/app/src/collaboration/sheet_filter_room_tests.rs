@@ -88,7 +88,7 @@ fn make_filter_workbook() -> Workbook {
     wb
 }
 
-fn make_app_with_wb(wb: Workbook, name: &str) -> SheetApp {
+fn make_app_with_wb(wb: Workbook, name: &str) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
@@ -101,7 +101,7 @@ fn make_app_with_wb(wb: Workbook, name: &str) -> SheetApp {
     app
 }
 
-fn join_invite_guest(site: u32, name: &str, addr: &str, pw: &str, doc_title: &str) -> SheetApp {
+fn join_invite_guest(site: u32, name: &str, addr: &str, pw: &str, doc_title: &str) -> Box<SheetApp> {
     let mut guest = make_app_with_wb(Workbook::new_blank(), name);
     guest.net = Some(
         net::join(

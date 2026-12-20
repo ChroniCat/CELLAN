@@ -4204,7 +4204,7 @@ mod tests {
         assert_eq!(host.clear_calls, 1);
     }
 
-    fn test_app() -> crate::SheetApp {
+    fn test_app() -> Box<crate::SheetApp> {
         let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
         app.workspace.show_start = false;
         app.workspace.has_open_workbook = true;

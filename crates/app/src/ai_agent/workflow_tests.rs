@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 struct Conversation {
     ctx: egui::Context,
-    app: SheetApp,
+    app: Box<SheetApp>,
     listener: TcpListener,
     _env: crate::test_env::TestEnv,
 }
@@ -155,7 +155,7 @@ fn pending_sheet_request(
     change: JsonValue,
     next: &str,
     args: JsonValue,
-) -> (Conversation, SheetApp) {
+) -> (Conversation, Box<SheetApp>) {
     let mut chat = Conversation::new();
     let (host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&chat._env, |wb| {
         wb.sheets[0].name = "原表".into();

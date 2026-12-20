@@ -59,7 +59,7 @@ fn shared_path_command_line_aliases_collapse_and_exact_loading_tab_focuses_immed
     // Loading placeholders have unique owners, even before Loaded assigns the final uid.
     let mut ids = std::collections::HashSet::new();
     for i in 0..app.workspace.tabs.len() {
-        assert!(ids.insert(tabs::tab_uid(&app, i).unwrap()));
+        assert!(ids.insert(tabs::tab_uid(&*app, i).unwrap()));
     }
     drain(&mut app);
     assert_eq!(app.workspace.tabs.len(), 2);
@@ -83,7 +83,7 @@ fn shared_path_alias_keeps_dirty_owner_and_avoids_ui_filesystem_lookups() {
     let owner = app.doc_uid;
     app.open_in_new_tab(PathBuf::new());
     single_instance::PATH_LOOKUPS.with(|n| n.set(0));
-    open_any(&mut app, alias_path);
+    open_any(&mut *app, alias_path);
     assert_eq!(single_instance::PATH_LOOKUPS.with(|n| n.get()), 0);
     drain(&mut app);
     assert_eq!(app.workspace.tabs.len(), 2);
@@ -93,7 +93,7 @@ fn shared_path_alias_keeps_dirty_owner_and_avoids_ui_filesystem_lookups() {
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(91.0));
 }
 
-fn active_book(path: &Path) -> SheetApp {
+fn active_book(path: &Path) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
     app.workspace.has_open_workbook = true;
     app.workspace.show_start = false;
@@ -120,7 +120,7 @@ fn shared_path_parked_alias_retries_after_owner_moves() {
     for close in [false, true] {
         let mut app = active_book(&original);
         let request = alias(&env, if close { "close" } else { "rename" }, &original);
-        open_any(&mut app, request.clone());
+        open_any(&mut *app, request.clone());
         app.open_in_new_tab(PathBuf::new());
         let active_uid = app.doc_uid;
         app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
@@ -150,7 +150,7 @@ fn shared_path_modal_defer_and_cancel() {
     write_book(&path, 8.0);
     let mut app = active_book(&path);
     let request = alias(&env, "first", &path);
-    open_any(&mut app, request.clone());
+    open_any(&mut *app, request.clone());
     app.force_close_tab(0);
     app.chrome.dialog_modal = true;
     wait_for_deferred_alias(&mut app);
@@ -160,17 +160,17 @@ fn shared_path_modal_defer_and_cancel() {
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(8.0));
     assert!(app.tasks.pending_duplicate_owner.is_none());
 
-    open_any(&mut app, alias(&env, "cancel", &path));
+    open_any(&mut *app, alias(&env, "cancel", &path));
     app.chrome.dialog_modal = true;
     wait_for_deferred_alias(&mut app);
     app.tasks.open_ctrl.as_ref().unwrap().cancel();
-    poll_open(&mut app);
+    poll_open(&mut *app);
     assert!(app.tasks.pending_duplicate_owner.is_none());
     assert!(app.tasks.open_rx.is_none() && app.tasks.open_path.is_none());
     app.chrome.dialog_modal = false;
     let replacement = env.path("replacement.xlsx");
     write_book(&replacement, 9.0);
-    open_any(&mut app, replacement);
+    open_any(&mut *app, replacement);
     drain(&mut app);
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(9.0));
 }
@@ -186,7 +186,7 @@ fn shared_path_pending_save_and_export_block_old_reads() {
     app.tasks.saving = Some(document_tasks::PendingSave {
         target: target.clone(), used_dirty_graph: false, rx, quiet: false, host: None,
     });
-    open_any(&mut app, alias(&env, "save", &target));
+    open_any(&mut *app, alias(&env, "save", &target));
     wait_for_deferred_alias(&mut app);
     let TabSlot::Parked(owner) = &mut app.workspace.tabs[0] else { panic!("missing save owner") };
     owner.core.tasks.saving = None;
@@ -200,7 +200,7 @@ fn shared_path_pending_save_and_export_block_old_reads() {
     std::fs::write(&text, "old contents").unwrap();
     let (_csv_tx, rx) = std::sync::mpsc::channel();
     app.tasks.csv_export = Some(document_tasks::PendingCsvExport { target: text, rx });
-    open_any(&mut app, env.path("save").join("..").join("export.csv"));
+    open_any(&mut *app, env.path("save").join("..").join("export.csv"));
     assert_eq!(app.doc_uid, owner_uid);
     assert_eq!(app.workspace.tabs.len(), 1);
     assert!(app.dialogs.data.csv_dlg.is_none());

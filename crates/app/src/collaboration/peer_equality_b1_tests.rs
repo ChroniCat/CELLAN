@@ -41,7 +41,7 @@ fn cell_formula(f: &str) -> Cell {
     }
 }
 
-fn make_app(wb: Workbook, name: &str) -> SheetApp {
+fn make_app(wb: Workbook, name: &str) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
@@ -79,7 +79,7 @@ fn poll_until(
     }
 }
 
-fn make_host(wb: Workbook, host_net: net::Net) -> SheetApp {
+fn make_host(wb: Workbook, host_net: net::Net) -> Box<SheetApp> {
     let mut host = make_app(wb, "Host");
     let mut host_peer = Peer::new(1);
     host_peer.seed_workbook(&host.wb);
@@ -108,7 +108,7 @@ fn connect_room(
     wb: Workbook,
     doc_title: &str,
     guest_shared_path: Option<std::path::PathBuf>,
-) -> (SheetApp, SheetApp, u16) {
+) -> (Box<SheetApp>, Box<SheetApp>, u16) {
     let (host_net, port) = net::host_for_test(1, "Host", doc_title, "b1pw");
     let mut host = make_host(wb, host_net);
 
@@ -275,7 +275,7 @@ fn b1_forecast_and_scenario_summary_sync_via_sheet_tab_tx_and_respect_structure_
         "scenario syncs to host before summary",
         |p| p[0].wb.sheet(0).scenarios.len() == 1,
     );
-    let summary_name = small_dialogs::what_if_formula::build_scenario_summary(&mut guest, "C1")
+    let summary_name = small_dialogs::what_if_formula::build_scenario_summary(&mut *guest, "C1")
         .expect("guest build_scenario_summary");
     poll_until(
         &mut [&mut host, &mut guest],
@@ -314,7 +314,7 @@ fn b1_forecast_and_scenario_summary_sync_via_sheet_tab_tx_and_respect_structure_
     );
     guest.switch_sheet_view(0);
     assert!(guest.forecast_run("A1:B7", 2).is_err());
-    assert!(small_dialogs::what_if_formula::build_scenario_summary(&mut guest, "C1").is_err());
+    assert!(small_dialogs::what_if_formula::build_scenario_summary(&mut *guest, "C1").is_err());
     assert_eq!(host.wb.sheets.len(), 2);
     assert_eq!(guest.wb.sheets.len(), 2);
 
@@ -400,7 +400,7 @@ fn b1_remote_freeze_survives_stale_save_receipt_without_local_writes() {
 
 // Drive a real file join, holding back only the final event so the UI sees an
 // exact frame boundary, independent of socket speed or worker scheduling.
-pub(super) fn split_initial_file_join(path: &std::path::Path) -> (SheetApp, SheetApp, net::NetEvent) {
+pub(super) fn split_initial_file_join(path: &std::path::Path) -> (Box<SheetApp>, Box<SheetApp>, net::NetEvent) {
     let mut local = Workbook::new_blank();
     local.sheets[0].set(0, 0, cell_num(17.0));
     local.sheets[0].freeze = Some((1, 0));
@@ -488,7 +488,7 @@ fn b1_initial_join_parked_tab_applies_only_complete_snapshot() {
 fn reconnect_to_successor(
     path: &std::path::Path,
     edit: impl FnOnce(&mut SheetApp, &mut SheetApp),
-) -> (SheetApp, SheetApp) {
+) -> (Box<SheetApp>, Box<SheetApp>) {
     sheetcore::xlsx::save_atomic(path, &Workbook::new_blank()).unwrap();
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -783,7 +783,7 @@ fn takeover_at_new_address(
     prepare: impl FnOnce(&mut Workbook),
     edit: impl FnOnce(&mut SheetApp, &mut SheetApp),
     change_successor: impl FnOnce(&mut Workbook),
-) -> (SheetApp, SheetApp) {
+) -> (Box<SheetApp>, Box<SheetApp>) {
     takeover_with_session(path, false, prepare, edit, change_successor)
 }
 
@@ -793,7 +793,7 @@ fn takeover_with_session(
     prepare: impl FnOnce(&mut Workbook),
     edit: impl FnOnce(&mut SheetApp, &mut SheetApp),
     change_successor: impl FnOnce(&mut Workbook),
-) -> (SheetApp, SheetApp) {
+) -> (Box<SheetApp>, Box<SheetApp>) {
     let mut base = Workbook::new_blank();
     base.sheets[0].set(0, 1, cell_num(3.0));
     sheetcore::xlsx::save_atomic(path, &base).unwrap();
@@ -1222,7 +1222,7 @@ fn b1_freeze_page_setup_breaks_and_outline_guest_host_sync_undo_roundtrip() {
     );
 
     // 3. Guest Outline grouping (auto_outline, group_rows, outline settings) + undo/redo!
-    structural_ops::auto_outline(&mut guest);
+    structural_ops::auto_outline(&mut *guest);
     poll_until(
         &mut [&mut host, &mut guest],
         8000,
@@ -1705,7 +1705,7 @@ fn b1_sparklines_tab_color_scenarios_ignored_errors_view_zoom_and_calc_settings(
     );
 
     // 4. TabColor via ctx_menu_ops syncs live!
-    ctx_menu_ops::run_ctx_menu_action(&mut guest, ctx_menu_ops::CtxAct::TabColor(Some([12, 140, 80])), 0, &ctx);
+    ctx_menu_ops::run_ctx_menu_action(&mut *guest, ctx_menu_ops::CtxAct::TabColor(Some([12, 140, 80])), 0, &ctx);
     poll_until(
         &mut [&mut host, &mut guest],
         8000,

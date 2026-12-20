@@ -337,7 +337,7 @@ fn save_via_app(app: &mut SheetApp, env: &TestEnv, dest: &Path) {
     );
 }
 
-fn open_fresh_app(ctx: &egui::Context, path: &Path) -> SheetApp {
+fn open_fresh_app(ctx: &egui::Context, path: &Path) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(ctx, None);
     app.open_path(path.to_path_buf());
     wait_open(&mut app);

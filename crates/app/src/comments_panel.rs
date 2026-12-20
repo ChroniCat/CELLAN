@@ -1053,9 +1053,9 @@ impl SheetApp {
     ) -> bool {
         if self.net.is_none() { return true; }
         self.send_ordered_sheet_meta(sheet, sheetcore::sync::SheetMetaKind::ThreadChange {
-            row, col, before: before.cloned(), after: after.cloned(),
-            before_note: before.is_none().then(|| before_note.cloned()).flatten(),
-            legacy_note: legacy_note.cloned(),
+            row, col, before: before.cloned().map(Box::new), after: after.cloned().map(Box::new),
+            before_note: before.is_none().then(|| before_note.cloned().map(Box::new)).flatten(),
+            legacy_note: legacy_note.cloned().map(Box::new),
         })
     }
 
@@ -2180,7 +2180,7 @@ impl SheetApp {
         let index = self.wb.sheets.len();
         let was_collab = self.net.is_some();
         let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-            sheetcore::tx::SheetTabIntent::Append { sheet: sh },
+            sheetcore::tx::SheetTabIntent::Append { sheet: Box::new(sh) },
         );
         if self
             .execute_local_tx(intent, Some("导出批注汇总".into()), prev_focus)

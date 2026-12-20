@@ -1407,7 +1407,7 @@ mod password_tests {
         sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
         let mut app = SheetApp::new_with_context(&egui::Context::default(), Some(path.clone()));
         let owner = app.doc_uid;
-        tabs::open_in_new_tab(&mut app, PathBuf::new());
+        tabs::open_in_new_tab(&mut *app, PathBuf::new());
         let second = app.doc_uid;
         app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(91.0), formula: None });
         app.wb.dirty = true;
@@ -1417,27 +1417,27 @@ mod password_tests {
 
         // Another spelling of the encrypted file must still find the parked owner.
         std::fs::create_dir_all(env.path("alias")).unwrap();
-        open::open_any(&mut app, env.path("alias").join("..").join("encrypted.xlsx"));
+        open::open_any(&mut *app, env.path("alias").join("..").join("encrypted.xlsx"));
         drain(&mut app);
         assert_eq!(app.workspace.tabs.len(), 2);
         assert_eq!(app.doc_uid, owner);
         assert_eq!(app.dialogs.security.pw_prompt.as_ref().unwrap().0, path);
 
         // Switching between drawing and submitting the dialog cannot replace B.
-        tabs::switch_tab(&mut app, 1);
-        finish_open_password_prompt(&mut app, true);
+        tabs::switch_tab(&mut *app, 1);
+        finish_open_password_prompt(&mut *app, true);
         assert_eq!(app.doc_uid, second);
         assert!(app.tasks.open_rx.is_none() && app.wb.dirty);
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(91.0));
-        tabs::switch_tab(&mut app, 0);
-        open::poll_open(&mut app);
+        tabs::switch_tab(&mut *app, 0);
+        open::poll_open(&mut *app);
         app.dialogs.security.pw_prompt.as_mut().unwrap().1 = "fixture".into();
-        finish_open_password_prompt(&mut app, true);
+        finish_open_password_prompt(&mut *app, true);
         drain(&mut app);
         assert_eq!(app.wb.path.as_ref(), Some(&path));
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(17.0));
         assert!(app.tasks.pending_open_password.is_none());
-        tabs::switch_tab(&mut app, 1);
+        tabs::switch_tab(&mut *app, 1);
         assert_eq!(app.doc_uid, second);
         assert!(app.wb.dirty);
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(91.0));
@@ -1449,28 +1449,28 @@ mod password_tests {
         let path = env.path("retry.xlsx");
         for confirm in [false, true] {
             let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-            open::new_document(&mut app);
+            open::new_document(&mut *app);
             let owner = app.workspace.active_tab;
             let owner_uid = app.doc_uid;
             let (tx, rx) = std::sync::mpsc::channel();
             app.tasks.open_path = Some(path.clone());
             app.tasks.open_rx = Some(rx);
-            tabs::open_in_new_tab(&mut app, PathBuf::new());
+            tabs::open_in_new_tab(&mut *app, PathBuf::new());
             assert!(tx.send(OpenMsg::PasswordFailed(path.clone(), "retry".into())).is_ok());
-            open::poll_open(&mut app);
+            open::poll_open(&mut *app);
             assert!(app.dialogs.security.pw_prompt.is_none());
             assert_ne!(app.doc_uid, owner_uid);
-            tabs::switch_tab(&mut app, owner);
+            tabs::switch_tab(&mut *app, owner);
             assert_eq!(app.doc_uid, owner_uid);
             assert_eq!(app.tasks.pending_open_password.as_deref(), Some("retry"));
             assert_eq!(app.tasks.open_path.as_ref(), Some(&path));
-            open::poll_open(&mut app);
+            open::poll_open(&mut *app);
             assert_eq!(app.dialogs.security.pw_prompt.as_ref().unwrap().2, "retry");
             if confirm {
                 app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(99.0), formula: None });
                 app.wb.dirty = true;
             }
-            finish_open_password_prompt(&mut app, confirm);
+            finish_open_password_prompt(&mut *app, confirm);
             assert!(app.tasks.open_rx.is_none() && app.tasks.open_path.is_none());
             assert!(app.tasks.pending_open_password.is_none());
             assert!(app.dialogs.security.pw_prompt.is_none());

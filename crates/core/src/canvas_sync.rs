@@ -3496,7 +3496,7 @@ mod tests {
 
         // UndoStack ownership tracking on embedded cell coordinate.
         let mut undo = UndoStack::new();
-        undo.push_room_tx_patch(7, Arc::new(TxPatch::CanvasObjects(patch.clone())), &host);
+        undo.push_room_tx_patch(7, Arc::new(TxPatch::from_canvas_objects(patch.clone())), &host);
         assert!(undo.room_shift_history_matches(&host, false, true));
         let mut peer = Peer::new(1);
         peer.cells.insert(

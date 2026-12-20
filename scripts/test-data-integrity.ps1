@@ -1,4 +1,7 @@
 # This gate is also callable on its own. It does not sign or publish a build.
+param(
+    [switch]$ValidateManifestsOnly
+)
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "performance-report.ps1")
 Ensure-CellanCargoPath
@@ -69,9 +72,81 @@ try {
         }
     }
 
+    function Resolve-IntegrityTargetArgs([string]$TargetKey) {
+        if ($TargetKey -ceq 'core-lib') {
+            return @('-p', 'sheetcore', '--lib')
+        }
+        if ($TargetKey -ceq 'app-bin') {
+            return @('-p', 'app', '--no-default-features', '--features', 'glow', '--bin', 'app')
+        }
+        if ($TargetKey -ceq 'epaint-lib') {
+            return @('-p', 'epaint', '--lib')
+        }
+        if ($TargetKey -cmatch '^core-test:([a-zA-Z0-9_-]+)$') {
+            return @('-p', 'sheetcore', '--test', $Matches[1])
+        }
+        throw "Unsupported integrity manifest target '$TargetKey' (expected core-lib, core-test:<name>, app-bin, or epaint-lib)"
+    }
+
+    function Parse-IntegrityManifestLines([string[]]$Lines, [string]$Source) {
+        $entries = New-Object 'System.Collections.Generic.List[object]'
+        for ($i = 0; $i -lt $Lines.Count; $i++) {
+            $raw = [string]$Lines[$i]
+            if ($i -eq 0 -and $raw.Length -gt 0 -and $raw[0] -eq [char]0xFEFF) {
+                $raw = $raw.Substring(1)
+            }
+            $trimmed = $raw.Trim()
+            if ($trimmed.Length -eq 0 -or $trimmed.StartsWith('#')) {
+                continue
+            }
+            $parts = @($trimmed -split '\s+')
+            if ($parts.Count -lt 2 -or ($parts.Count -gt 2 -and -not $parts[2].StartsWith('#'))) {
+                throw "Malformed integrity manifest line at ${Source}:$($i + 1): expected '<target> <full_test_name>'"
+            }
+            $targetKey = $parts[0]
+            $testName = $parts[1]
+            [void](Resolve-IntegrityTargetArgs $targetKey)
+            if ($testName -cnotmatch '^[a-zA-Z0-9_:]+$') {
+                throw "Invalid test name '$testName' at ${Source}:$($i + 1)"
+            }
+            $entries.Add([pscustomobject]@{
+                Target = $targetKey
+                Name   = $testName
+                Line   = $i + 1
+            })
+        }
+        return $entries
+    }
+
+    $inventory = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+    $registeredNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+
+    function Add-IntegrityTest([string]$TargetKey, [string]$TestName, [string]$Source) {
+        [void](Resolve-IntegrityTargetArgs $TargetKey)
+        if ($TestName -cnotmatch '^[a-zA-Z0-9_:]+$') {
+            throw "Invalid test name '$TestName' in $Source"
+        }
+        if (-not $registeredNames.Add($TestName)) {
+            throw "Duplicate required test '$TestName' in $Source"
+        }
+        if (-not $inventory.Contains($TargetKey)) {
+            $inventory[$TargetKey] = New-Object 'System.Collections.Generic.List[string]'
+        }
+        $inventory[$TargetKey].Add($TestName)
+    }
+
+    function Register-BaseTests([string]$TargetKey, [string[]]$Names) {
+        if (-not $Names.Count) { throw "Empty base data integrity inventory for $TargetKey" }
+        foreach ($name in $Names) {
+            Add-IntegrityTest -TargetKey $TargetKey -TestName $name -Source 'scripts/test-data-integrity.ps1'
+        }
+    }
+
     # Pre-compile all required sheetcore targets in one parallel cargo invocation before running serial batches.
-    $corePrebuildArgs = @(
+    $corePrebuildArgs = [System.Collections.Generic.List[string]]::new()
+    foreach ($arg in @(
         'test', '--locked', '--offline', '-p', 'sheetcore', '--no-run', '--lib',
+        '--test', 'sheet_cow_axis_styles',
         '--test', 'cell_shift_preflight',
         '--test', 'band_row_delete',
         '--test', 'band_row_delete_room',
@@ -96,11 +171,17 @@ try {
         '--test', 'perf_pivot_budget_tests',
         '--test', 'perf_core_io_budget_tests',
         '--test', 'perf_text_regex_regressions'
-    )
-    & $cargo @corePrebuildArgs
-    if ($LASTEXITCODE -ne 0) { throw "Failed to pre-compile sheetcore data integrity targets ($LASTEXITCODE)" }
+    )) {
+        $corePrebuildArgs.Add($arg)
+    }
+    $corePrebuildTests = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $corePrebuildArgs.Count - 1; $i++) {
+        if ($corePrebuildArgs[$i] -ceq '--test') {
+            [void]$corePrebuildTests.Add($corePrebuildArgs[$i + 1])
+        }
+    }
 
-    Invoke-RequiredTests @("-p", "sheetcore", "--lib") @(
+    Register-BaseTests 'core-lib' @(
         "biff8_pivot::tests::empty_wizard_preserves_placeholder_and_cache_identity",
         "biff8_pivot::tests::large_axis_switches_index_width_and_fills_continue_records",
         "biff8_pivot::tests::grouped_dates_keep_source_indices_and_calendar_rules",
@@ -597,15 +678,15 @@ try {
         "xlsx::delta::tests::auto_row_heights_roundtrip_ooxml_fresh_delta_and_structural_shift",
         "transfer::tests::resolve_multi_selection_paste_covers_ctrl_select_visible_cells_blocks_and_limits",
         "tx::tests::sheet_paste_intent_commits_compound_payload_atomically_with_undo_redo_and_noop")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
+    Register-BaseTests 'core-test:sheet_cow_axis_styles' @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",
         "row_styles_levels_threads_xlsx_roundtrip_undo_and_collab")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "cell_shift_preflight") @(
+    Register-BaseTests 'core-test:cell_shift_preflight' @(
         "whole_axis_and_multi_insert_reject_tail_overflow_across_all_participants_without_mutating",
         "whole_axis_insert_allows_full_axis_rules_and_non_overflowing_objects_and_bounds_physical_mapper",
         "edge_pinned_rules_pivot_filter_layout_and_uniform_tail_styles_allow_insert_and_roundtrip")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "band_row_delete") @(
+    Register-BaseTests 'core-test:band_row_delete' @(
         "batch_band_delete_matches_sequential_single_shifts",
         "visible_cells_delete_shrinks_filter_and_pivot_source_with_undo_and_reopen",
         "xls_round_trips_or_refuses_without_touching_the_file",
@@ -613,7 +694,7 @@ try {
         "whole_column_source_and_fully_deleted_source_keep_the_pivot",
         "pivot_report_moves_whole_and_is_never_split",
         "objects_that_cannot_be_split_reject_without_changes")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "band_row_delete_room") @(
+    Register-BaseTests 'core-test:band_row_delete_room' @(
         "room_patch_replays_the_offline_delete_with_undo_and_redo",
         "room_patch_undo_restores_objects_removed_with_the_rows",
         "room_patch_rejects_content_changed_by_another_member",
@@ -621,20 +702,20 @@ try {
         "room_patch_validates_untrusted_wire_bands",
         "room_patch_without_room_for_undo_still_deletes",
         "room_shadow_state_follows_the_workbook_through_delete_and_undo")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "room_cell_shift") @(
+    Register-BaseTests 'core-test:room_cell_shift' @(
         "room_shift_replays_all_metadata_styles_and_foreign_references_atomically",
         "room_shift_reconnect_uses_current_metadata_local_source_path_and_local_values")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
+    Register-BaseTests 'core-test:audit_extra_dist' @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
         "db_skips_full_periods_and_prorates_first_and_last")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "save_failure_injection") @(
+    Register-BaseTests 'core-test:save_failure_injection' @(
         "injected_step_failures_do_not_report_success")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "release_192_fixes") @(
+    Register-BaseTests 'core-test:release_192_fixes' @(
         "excel_precision_and_truncation_caches_survive_save_and_reopen",
         "displayed_precision_respects_formats_inputs_and_cross_sheet_dependents",
         "xlinks_break_link_renumbers_names_cf_and_dv")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "workbook_save_conflicts") @(
+    Register-BaseTests 'core-test:workbook_save_conflicts' @(
         "shared_save_chain_rejects_stale_receipts_and_external_replacement",
         "delegated_large_sheet_keeps_saved_freeze_after_rename_and_new_edits",
         "shared_save_restores_deleted_sheet_without_reusing_its_old_part",
@@ -644,17 +725,17 @@ try {
         "native_xls_keeps_its_opened_generation_across_repeated_saves",
         "text_and_generic_exports_preserve_a_newer_destination",
         "folder_export_preserves_a_concurrent_directory_and_cleans_failed_staging")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "signed_save_as") @(
+    Register-BaseTests 'core-test:signed_save_as' @(
         "neither_an_open_signed_document_nor_an_unrelated_workbook_can_replace_a_signed_target")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "excel_multiselect_export") @(
+    Register-BaseTests 'core-test:excel_multiselect_export' @(
         "a_macro_enabled_source_keeps_its_original_project_in_an_xlsm_copy")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "gap4_data_tools") @(
+    Register-BaseTests 'core-test:gap4_data_tools' @(
         "native_data_table_10001_recalculates_all_scenarios_and_persists_formulas")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "format_contracts") @(
+    Register-BaseTests 'core-test:format_contracts' @(
         "cat3_biff8_grid_text_note_formula_and_protection_limits_preserve_original_bytes",
         "cat3_biff8_lossy_overwrite_incomplete_stream_and_inplace_guard_preserve_original_bytes",
         "cat2_xlsx_imported_pivot_structural_location_sync_and_page_fields_s0_s1_s2_s3")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "biff8_cfb_wps_compat") @(
+    Register-BaseTests 'core-test:biff8_cfb_wps_compat' @(
         "relocatable_cfb_path_allowlist_and_denylist",
         "revision_log_validator_accepts_empty_headers_and_rejects_active_changes",
         "wps_etextdata_validates_wps12_tail_and_rejects_malformed_records",
@@ -664,13 +745,13 @@ try {
         "wps_surplus_xfs_require_matching_workbook_xfcrc_and_valid_style_references",
         "xls_read_classifies_modeled_notes_and_autofilter_objs_vs_unmodeled_shapes",
         "cfb_relocatability_and_seamless_open_gate_for_revision_log_wps12_and_opaque_streams")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "biff8_cf12_structural") @(
+    Register-BaseTests 'core-test:biff8_cf12_structural' @(
         "condfmt12_and_cf12_all_types_insert_and_delete_rows_roundtrip",
         "cross_sheet_cf12_3d_refs_shift_when_target_sheet_inserts_or_deletes_rows",
         "cf12_and_condfmt12_with_continue_records_relocate_cleanly",
         "cf12_fail_closed_guards_reject_malformed_overflow_and_continue_frt",
         "features_xls_cf12_colorscale_insert_and_delete_rows_end_to_end")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "biff8_advanced") @(
+    Register-BaseTests 'core-test:biff8_advanced' @(
         "native_calculated_measures_survive_source_insert_rename_move_and_delete_rows",
         "native_page_filter_and_slicer_retain_selected_items",
         "checked_grid_keeps_non_native_calculations_and_rejects_changed_cells",
@@ -681,7 +762,7 @@ try {
         "catalog_grid_cannot_claim_other_cells_or_a_native_report",
         "row_replay_allows_new_note_without_managed_reports"
     )
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "displayed_precision_incremental") @(
+    Register-BaseTests 'core-test:displayed_precision_incremental' @(
         "random_edits_match_a_full_recalculation",
         "edited_constants_are_rounded_before_dependents_read_them",
         "spilled_results_keep_the_format_of_each_cell",
@@ -689,7 +770,7 @@ try {
         "values_loaded_from_a_file_are_rounded_by_the_first_edit",
         "large_workbook_edits_are_scheduled_as_incremental_work"
     )
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "biff8_incremental_patch") @(
+    Register-BaseTests 'core-test:biff8_incremental_patch' @(
         "biff8_wps_foreign_cache_survives_report_insert_refresh_and_removal",
         "biff8_native_fresh_reports_and_comments_survive_second_save",
         "biff8_clean_xls_can_add_discussion_without_conversion",
@@ -701,15 +782,15 @@ try {
         "combined_insert_rows_with_formula_style_and_layout_in_one_save",
         "biff8_native_insert_report_multiple_pivots_and_threaded_notes_repeat_save",
         "fail_closed_guards_leave_original_sha256_unchanged")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "m41_integrity") @(
+    Register-BaseTests 'core-test:m41_integrity' @(
         "m41_ordinary_spill_clear_all_restores_tail_style",
         "m41_spill_style_history_ignores_recalc_but_respects_literal_conflicts",
         "m41_rebased_spill_replacement_survives_manual_save_and_recalc",
         "m41_spill_save_after_clear",
         "m41_spill_undo_batch")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "m4_cross_invariants") @(
+    Register-BaseTests 'core-test:m4_cross_invariants' @(
         "m4_core_spill_blank_noop_clear_all_blocker_undo_and_foreign_dynamic_roundtrip")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "m5_input_semantics") @(
+    Register-BaseTests 'core-test:m5_input_semantics' @(
         "m5_audit_cow_blank_style_change_conflicts_with_new_input",
         "m5_audit_cow_keeps_recalculated_tails_derived_after_unrelated_edit",
         "m5_audit_cow_rejects_style_conflict_without_intervening_recalc",
@@ -723,29 +804,29 @@ try {
         "ordinary_and_compressed_history_equivalence_on_spill_pure_style_edits_and_conflicts",
         "undo_conflict_rejects_regenerated_spill_tail_when_expecting_authored_literal",
         "compressed_history_preserves_styled_spill_tail_redo_and_style_conflict_parity")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "pivot_filter_conditions") @(
+    Register-BaseTests 'core-test:pivot_filter_conditions' @(
         "renamed_axis_filters_match_preview_and_drill_through",
         "mixed_week_labels_have_a_stable_custom_order",
         "custom_list_sort_wildcard_search_counts_and_calc_field_value_sort_filter")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "perf_pivot_budget_tests") @(
+    Register-BaseTests 'core-test:perf_pivot_budget_tests' @(
         "pivot_refresh_correctness_subtotals_filters_sorts_show_as_and_source_edit",
         "pivot_refresh_10k_source_rows_equivalence_and_stats_exactness",
         "pivot_distinct_field_items_single_pass_equivalence",
         "capture_and_build_rect_deltas_fast_respects_explicit_style_zero_over_inherited_col_row_style")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "perf_core_io_budget_tests") @(
+    Register-BaseTests 'core-test:perf_core_io_budget_tests' @(
         "ooxml_large_multisheet_delta_and_rebuild_roundtrip_fidelity",
         "biff8_multisheet_inplace_patch_filtered_roundtrip_and_parallel_xls_write",
         "crypto_agile_and_standard_parallel_hmac_kdf_and_async_retain_roundtrip",
         "sort_order_specialized_paths_and_prefix_tiebreak_parity",
         "undo_dense_cow_batch_and_chain_d_87_op_session_roundtrip")
-    Invoke-RequiredTests @("-p", "sheetcore", "--test", "perf_text_regex_regressions") @(
+    Register-BaseTests 'core-test:perf_text_regex_regressions' @(
         "search_and_find_ascii_unicode_wildcards_and_compat_versions",
         "search_chinese_20k_rows_batch_recalc_correctness",
         "mid_replace_and_byte_text_ascii_unicode_and_surrogate_parity",
         "regex_jit_multithreaded_concurrent_matching_redos_and_edge_cases",
         "text_building_chains_and_functions_stop_at_cell_limit_with_value_error",
         "wildcard_lookups_countif_and_db_preserve_sigma_and_uppercase_semantics")
-    Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
+    Register-BaseTests 'app-bin' @(
         "xls_perf_ux_tests::biff8_pivot_wizard_new_sheet_and_threaded_comment_save_reopen_and_save_again",
         "cell_edit::ctrl_enter_tests::cse_full_rect_preflight_and_undo_cover_sparse_tail_across_dense_limit",
         "cell_edit::ctrl_enter_tests::cse_room_broadcast_is_unique_and_preserves_active_anchor_and_row_order",
@@ -1589,8 +1670,7 @@ try {
         "collaboration::peer_equality_b3_tests::b3_parked_collab_tab_sheet_transfer_copy_move_and_zero_data_loss_on_reject",
         "collaboration::peer_equality_b3_tests::b3_external_links_live_sync_change_break_overlay_and_delegated_save",
         "collaboration::peer_equality_b3_tests::b3_external_csv_sources_and_legacy_cse_arrays_live_sync_undo_redo",
-        "collaboration::peer_equality_b3_tests::b3_subtotal_protection_leases_and_outbox_rebasing")
-    Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
+        "collaboration::peer_equality_b3_tests::b3_subtotal_protection_leases_and_outbox_rebasing",
         "diagnostic_cache::tests::doc_switch_preserves_worker_and_restores_verified_lru_while_rejecting_edits",
         "grid_render_cache::tests::doc_switch_preserves_cross_tab_render_stash_and_rejects_stale_mutations",
         "grid_render_cache::tests::cell_galley_dedup_reuses_arc_for_identical_cells_and_invalidates_on_font_atlas_or_dpi",
@@ -2086,7 +2166,7 @@ try {
         "clipboard::regression_tests::multi_select_paste_rejections_noop_protection_pivots_arrays_and_partial_merges",
         "clipboard::regression_tests::multi_select_paste_tcp_collab_convergence_and_hidden_vs_visible_leases",
         "clipboard::regression_tests::multi_select_paste_fragmented_scale_cow_threshold_and_oversized_cap")
-    Invoke-RequiredTests @("-p", "epaint", "--lib") @(
+    Register-BaseTests 'epaint-lib' @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",
         "image::cleartype_image_tests::cleartype_font_image_uses_3b_subpixel_only_and_zero_copy_clone_with_cow",
@@ -2099,19 +2179,75 @@ try {
         "texture_atlas::atlas_limits_and_growth_tests::fonts_begin_pass_rebuilds_only_above_90_percent_fill_ratio_or_overflow",
         "text::fonts::tests::font_size_quantization_bounds_error_and_reduces_zoom_buckets",
         "text::fonts::tests::fonts_impl_shares_sized_family_across_nearby_zoom_sizes")
-    # Preserve individual assertions, even if an unrelated test was added in
-    # the same commit. Check the tests actually executed, not the filter count.
-    if ($env:CELLAN_ARCH_DIFF_BASE) {
-        if ($env:CELLAN_ARCH_DIFF_BASE -notmatch '^[0-9a-f]{40}$') { throw "Invalid admission base" }
-        $previous = (& git show "${env:CELLAN_ARCH_DIFF_BASE}:scripts/test-data-integrity.ps1") -join "`n"
-        if ($LASTEXITCODE) { throw "Cannot load required tests from the admission base" }
-        $names = [regex]::Matches($previous, '(?m)^\s*"([a-zA-Z0-9_]+)"[,)]')
-        if ($names.Count -lt 186) { throw "Incomplete M5 regression inventory" }
-        foreach ($test in $names) {
-            $name = $test.Groups[1].Value
-            if (!$verifiedNames.Contains($name)) { throw "Required regression removed: $name" }
+
+    # Auto-load drop-in domain manifests from scripts/integrity-manifests/*.txt
+    $manifestDir = Join-Path $PSScriptRoot 'integrity-manifests'
+    $manifestFiles = @()
+    if (Test-Path -LiteralPath $manifestDir) {
+        $manifestFiles = @(Get-ChildItem -LiteralPath $manifestDir -Filter '*.txt' -File | Sort-Object { $_.Name })
+        foreach ($mf in $manifestFiles) {
+            $relManifest = 'scripts/integrity-manifests/' + $mf.Name
+            $lines = @([System.IO.File]::ReadAllLines($mf.FullName, [System.Text.Encoding]::UTF8))
+            foreach ($entry in (Parse-IntegrityManifestLines -Lines $lines -Source $relManifest)) {
+                Add-IntegrityTest -TargetKey $entry.Target -TestName $entry.Name -Source "${relManifest}:$($entry.Line)"
+            }
         }
     }
+
+    # Ensure every sheetcore integration test target (base + drop-in manifests) is in $corePrebuildArgs.
+    foreach ($targetKey in $inventory.Keys) {
+        if ($targetKey -cmatch '^core-test:([a-zA-Z0-9_-]+)$') {
+            $testBin = $Matches[1]
+            if ($corePrebuildTests.Add($testBin)) {
+                $corePrebuildArgs.Add('--test')
+                $corePrebuildArgs.Add($testBin)
+            }
+        }
+    }
+
+    function Assert-NoRegressionsRemoved([System.Collections.Generic.HashSet[string]]$PresentNames) {
+        if (-not $env:CELLAN_ARCH_DIFF_BASE) { return }
+        if ($env:CELLAN_ARCH_DIFF_BASE -notmatch '^[0-9a-f]{40}$') { throw "Invalid admission base" }
+        $prevNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        $previous = (& git show "${env:CELLAN_ARCH_DIFF_BASE}:scripts/test-data-integrity.ps1") -join "`n"
+        if ($LASTEXITCODE) { throw "Cannot load required tests from the admission base" }
+        foreach ($m in [regex]::Matches($previous, '(?m)^\s*"([a-zA-Z0-9_:]+)"[,\)]?\s*$')) {
+            [void]$prevNames.Add($m.Groups[1].Value)
+        }
+        $prevManifestFiles = @(& git ls-tree -r --name-only $env:CELLAN_ARCH_DIFF_BASE -- scripts/integrity-manifests 2>$null | Where-Object { $_ -like '*.txt' })
+        if ($LASTEXITCODE -eq 0) {
+            foreach ($mf in $prevManifestFiles) {
+                $mfLines = @(& git show "${env:CELLAN_ARCH_DIFF_BASE}:$mf")
+                if ($LASTEXITCODE) { throw "Cannot load required manifest $mf from the admission base" }
+                foreach ($entry in (Parse-IntegrityManifestLines -Lines $mfLines -Source "${env:CELLAN_ARCH_DIFF_BASE}:$mf")) {
+                    [void]$prevNames.Add($entry.Name)
+                }
+            }
+        }
+        if ($prevNames.Count -lt 186) { throw "Incomplete M5 regression inventory ($($prevNames.Count))" }
+        foreach ($name in $prevNames) {
+            if (!$PresentNames.Contains($name)) { throw "Required regression removed: $name" }
+        }
+    }
+
+    if ($ValidateManifestsOnly) {
+        Assert-NoRegressionsRemoved -PresentNames $registeredNames
+        Write-Host ("[gate-dry-run] Validated {0} targets, {1} prebuild core integration targets, {2} manifest files, {3} unique required tests." -f `
+            $inventory.Count, $corePrebuildTests.Count, $manifestFiles.Count, $registeredNames.Count)
+        return
+    }
+
+    & $cargo @($corePrebuildArgs.ToArray())
+    if ($LASTEXITCODE -ne 0) { throw "Failed to pre-compile sheetcore data integrity targets ($LASTEXITCODE)" }
+
+    foreach ($targetKey in $inventory.Keys) {
+        $targetArgs = Resolve-IntegrityTargetArgs $targetKey
+        Invoke-RequiredTests -Target $targetArgs -Names @($inventory[$targetKey].ToArray())
+    }
+
+    # Preserve individual assertions, even if an unrelated test was added in
+    # the same commit. Check the tests actually executed, not the filter count.
+    Assert-NoRegressionsRemoved -PresentNames $verifiedNames
     Write-Host "[gate] All required data integrity regressions passed ($($verifiedNames.Count) unique names)."
 } finally {
     foreach ($key in $prior.Keys) {

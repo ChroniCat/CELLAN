@@ -189,7 +189,7 @@ mod tests {
         }
     }
 
-    fn fixture(ctx: &egui::Context) -> SheetApp {
+    fn fixture(ctx: &egui::Context) -> Box<SheetApp> {
         let mut app = SheetApp::new_with_context(ctx, None);
         app.workspace.show_start = false;
         app.app.prefs.name_onboarded = true;

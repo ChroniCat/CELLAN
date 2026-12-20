@@ -30,7 +30,7 @@ function Assert-CellanPerformanceAdmissionReport([string]$Commit, [string]$Repor
 function Test-CellanPerformanceImpact([string[]]$Paths) {
     foreach ($path in $Paths) {
         # Both sides of a rename are supplied by git diff --no-renames.
-        if ($path -match '^(crates/|vendor/|assets/|\.cargo/|Cargo\.(toml|lock)$|rust-toolchain|scripts/(arch-baseline|verify-main|publish|test-data-integrity|.*performance.*)\.ps1$|docs/(architecture-baseline-m0|performance-.*)\.json$)') {
+        if ($path -match '^(crates/|vendor/|assets/|\.cargo/|Cargo\.(toml|lock)$|rust-toolchain|scripts/(arch-baseline|verify-main|publish|test-data-integrity|.*performance.*)\.ps1$|scripts/integrity-manifests/[^/]+\.txt$|docs/(architecture-baseline-m0|performance-.*)\.json$)') {
             return $true
         }
     }

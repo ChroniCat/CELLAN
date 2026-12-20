@@ -9,7 +9,7 @@ use sheetcore::{Sheet, data_tools, sort_filter};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[cfg(test)]
-fn sort_apps(env: &crate::test_env::TestEnv) -> (SheetApp,SheetApp) {
+fn sort_apps(env: &crate::test_env::TestEnv) -> (Box<SheetApp>, Box<SheetApp>) {
     sort_apps_with_baseline(env, |_| {})
 }
 
@@ -17,7 +17,7 @@ fn sort_apps(env: &crate::test_env::TestEnv) -> (SheetApp,SheetApp) {
 pub(crate) fn sort_apps_with_baseline(
     env: &crate::test_env::TestEnv,
     baseline: impl Fn(&mut sheetcore::Workbook),
-) -> (SheetApp, SheetApp) {
+) -> (Box<SheetApp>, Box<SheetApp>) {
     use sheetcore::{Cell,Value};
     use sheetcore::sync::{Peer,Cursor};
     let mut host = SheetApp::new_with_context(&eframe::egui::Context::default(),None);

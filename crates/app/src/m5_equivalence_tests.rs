@@ -31,7 +31,7 @@ use crate::test_env::TestEnv;
 fn collab_pair_with_wb(
     env: &TestEnv,
     init_wb: impl FnOnce(&mut Workbook),
-) -> (SheetApp, SheetApp) {
+) -> (Box<SheetApp>, Box<SheetApp>) {
     use sheetcore::sync::{Cursor, Peer};
 
     let ctx = egui::Context::default();
@@ -156,7 +156,7 @@ fn m5_audit_generic_cell_batch_cannot_skip_permissions() {
     let batch = CellBatchIntent::new(0, vec![CellWrite::cell(0, 0, num(42.))]);
     let result = app.execute_local_tx(sheetcore::tx::TxIntent::CellBatch(batch), None, (0, 0, 0));
     assert!(matches!(result, Err(sheetcore::tx::TxError::WriteBlocked)));
-    assert!(!crate::frame_pipeline::FramePipelineHost::commit_probe_cell(&mut app, 0, 0, num(42.)));
+    assert!(!crate::frame_pipeline::FramePipelineHost::commit_probe_cell(&mut *app, 0, 0, num(42.)));
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
     assert_eq!(app.undo.depth(), (0, 0));
     assert!(!app.wb.dirty);

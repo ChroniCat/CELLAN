@@ -1096,7 +1096,8 @@ pub(crate) fn parse_zoom_percent(raw: &str) -> Result<u16, ZoomPercentParseError
 struct StatusZoomPopoverState {
     anchor: Rect,
     doc_uid: u64,
-    sheet_idx: usize,
+    wb_epoch: u64,
+    sheet_identity: u64,
     custom_buf: String,
     focus_input: bool,
     show_empty_error: bool,
@@ -1134,11 +1135,32 @@ pub(crate) fn close_status_zoom_popover(ctx: &egui::Context) {
     ui_kit::clear_text_edit_widget_state(ctx, input_id);
 }
 
+#[cfg(test)]
+pub(crate) fn open_status_zoom_popover_for_test(
+    ctx: &egui::Context,
+    doc_uid: u64,
+    wb_epoch: u64,
+    sheet_identity: u64,
+    cur_zoom: f32,
+) {
+    close_status_zoom_popover(ctx);
+    toggle_status_zoom_popover(
+        ctx,
+        Rect::from_min_size(egui::pos2(1200.0, 780.0), Vec2::new(60.0, 22.0)),
+        doc_uid,
+        wb_epoch,
+        sheet_identity,
+        cur_zoom,
+        false,
+    );
+}
+
 fn toggle_status_zoom_popover(
     ctx: &egui::Context,
     anchor: Rect,
     doc_uid: u64,
-    sheet_idx: usize,
+    wb_epoch: u64,
+    sheet_identity: u64,
     cur_zoom: f32,
     focus_input: bool,
 ) {
@@ -1156,7 +1178,8 @@ fn toggle_status_zoom_popover(
                 Some(StatusZoomPopoverState {
                     anchor,
                     doc_uid,
-                    sheet_idx,
+                    wb_epoch,
+                    sheet_identity,
                     custom_buf: pct.to_string(),
                     focus_input,
                     show_empty_error: false,
@@ -1181,16 +1204,21 @@ fn draw_status_zoom_popover(
         return false;
     };
 
-    let (cur_doc_uid, cur_sheet_idx, cur_zoom, context_invalid) = {
+    let (cur_doc_uid, cur_wb_epoch, cur_sheet_identity, cur_zoom, context_invalid) = {
         let st = host.ctx_mut();
         (
             st.doc_uid,
-            *st.sheet_idx,
+            st.workspace.wb_epoch,
+            st.wb.sheets.get(*st.sheet_idx).map(|s| s.identity),
             st.doc.view.zoom,
             st.app.backstage || st.dialogs.cell_sheet.zoom_dlg.is_some(),
         )
     };
-    if context_invalid || cur_doc_uid != state.doc_uid || cur_sheet_idx != state.sheet_idx {
+    if context_invalid
+        || cur_doc_uid != state.doc_uid
+        || cur_wb_epoch != state.wb_epoch
+        || cur_sheet_identity != Some(state.sheet_identity)
+    {
         close_status_zoom_popover(ctx);
         return false;
     }
@@ -5463,9 +5491,15 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     // 状态栏只有 22px 高：控件一律压到 18px，否则按钮会顶出面板底边
                     ui.spacing_mut().interact_size.y = 18.0;
                     // 缩放百分比（点击弹出预设/自定义缩放面板，右键快速重置为 100%）
-                    let (cur_zoom, zoom_doc_uid, zoom_sheet_idx, editing_now) = {
+                    let (cur_zoom, zoom_doc_uid, zoom_wb_epoch, zoom_sheet_identity, editing_now) = {
                         let rd = host.ctx();
-                        (rd.doc.view.zoom, rd.doc_uid, rd.sheet_idx, rd.editing.is_some())
+                        (
+                            rd.doc.view.zoom,
+                            rd.doc_uid,
+                            rd.workspace.wb_epoch,
+                            rd.wb.sheets.get(rd.sheet_idx).map_or(0, |s| s.identity),
+                            rd.editing.is_some(),
+                        )
                     };
                     let ztext = format!("{:.0}%", cur_zoom * 100.0);
                     let zoom_pop_open = status_zoom_popover_open(ui.ctx());
@@ -5537,7 +5571,8 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             ui.ctx(),
                             zr,
                             zoom_doc_uid,
-                            zoom_sheet_idx,
+                            zoom_wb_epoch,
+                            zoom_sheet_identity,
                             cur_zoom,
                             !editing_now,
                         );
@@ -7815,10 +7850,10 @@ mod tests {
                 sel_end: (0, 0),
                 doc_gen: 0,
                 doc_uid: 2,
-                tasks: DocumentTasks::default(),
+                tasks: Box::default(),
                 net: None,
             },
-            state: DocState::new_for_blank(&wb),
+            state: Box::new(DocState::new_for_blank(&wb)),
         });
         parked.core.tasks.large_autosave_running = true;
         tabs.push(TabSlot::Parked(parked));
@@ -8140,7 +8175,7 @@ mod tests {
                 },
                 |ctx| {
                     update_phase6_overlays_probes_and_repaint_schedule(
-                        &mut host,
+                        &mut *host,
                         ctx,
                         None,
                         Instant::now(),

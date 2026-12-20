@@ -474,7 +474,7 @@ pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
         host.reset_editor_state();
         let uid = {
             let (c, a) = host.io_mut();
-            *c.tasks = DocumentTasks::default();
+            *c.tasks = Box::default();
             *c.wb = Workbook::new_blank();
             if let Some(stem) = path
                 .file_stem()
@@ -521,7 +521,7 @@ fn start_open_worker(host: &mut impl DocIoHost, slot: usize, path: PathBuf, path
             let TabSlot::Parked(doc) = &mut c.workspace.tabs[slot] else { return };
             (&mut doc.core.tasks, doc.state.collab.auto_share)
         };
-        *tasks = DocumentTasks::default();
+        *tasks = Box::default();
         let use_async_aux = !debug_flags::is_set("SC_REV_REVERT");
         let cached_pubkey = a.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
         let aux_tx = if use_async_aux {
@@ -699,7 +699,7 @@ pub(crate) fn open_path_with_password_inner(
     let ctrl_bg = ctrl.clone();
     let (job, open_cancel, cached_pubkey, aux_tx, xlink_flag_bg) = {
         let (c, a) = host.io_mut();
-        *c.tasks = DocumentTasks::default();
+        *c.tasks = Box::default();
         let use_async_aux = !debug_flags::is_set("SC_REV_REVERT");
         let cached_pubkey = a.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
         let aux_tx = if use_async_aux {

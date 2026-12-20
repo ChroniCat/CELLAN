@@ -420,15 +420,15 @@ pub enum SheetMetaKind {
         row: u32,
         col: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        seed_root: Option<crate::notes::ThreadEntry>,
-        entry: crate::notes::ThreadEntry,
+        seed_root: Option<Box<crate::notes::ThreadEntry>>,
+        entry: Box<crate::notes::ThreadEntry>,
     },
     /// 单独切换批注线程的已解决/未解决状态（不覆盖并发追加的回复）
     ThreadResolve {
         row: u32,
         col: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        seed_root: Option<crate::notes::ThreadEntry>,
+        seed_root: Option<Box<crate::notes::ThreadEntry>>,
         resolved: bool,
     },
     Hyperlink {
@@ -473,10 +473,10 @@ pub enum SheetMetaKind {
     ThreadChange {
         row: u32,
         col: u32,
-        before: Option<crate::notes::ThreadedComment>,
-        after: Option<crate::notes::ThreadedComment>,
-        before_note: Option<crate::notes::Note>,
-        legacy_note: Option<crate::notes::Note>,
+        before: Option<Box<crate::notes::ThreadedComment>>,
+        after: Option<Box<crate::notes::ThreadedComment>>,
+        before_note: Option<Box<crate::notes::Note>>,
+        legacy_note: Option<Box<crate::notes::Note>>,
     },
     /// Gen 6 CAS worksheet page setup (margins, orientation, print area, headers/footers, watermark, manual page breaks).
     PageSetup {
@@ -794,23 +794,24 @@ impl SheetMetaKind {
                     })
             }
             SheetMetaKind::ThreadChange { row, col, before, after, before_note, legacy_note } => {
-                cell_in_bounds(sheet, *row, *col) && thread_snapshots_fit(before.iter().chain(after))
-                    && before.iter().chain(after).all(|tc| tc.r == *row && tc.c == *col
+                cell_in_bounds(sheet, *row, *col)
+                    && thread_snapshots_fit(before.as_deref().into_iter().chain(after.as_deref()))
+                    && before.as_deref().into_iter().chain(after.as_deref()).all(|tc| tc.r == *row && tc.c == *col
                         && tc.entries.len() <= MAX_THREAD_ENTRIES && tc.entries.iter().all(thread_entry_valid))
-                    && before_note.as_ref().is_none_or(|n| before.is_none() && n.r == *row && n.c == *col
+                    && before_note.as_deref().is_none_or(|n| before.is_none() && n.r == *row && n.c == *col
                         && n.author.len() <= MAX_SHORT_TEXT && n.text.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
-                    && legacy_note.as_ref().is_none_or(|n| after.is_none() && n.r == *row && n.c == *col
+                    && legacy_note.as_deref().is_none_or(|n| after.is_none() && n.r == *row && n.c == *col
                         && n.author.len() <= MAX_SHORT_TEXT && n.text.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
             }
             SheetMetaKind::ThreadReply { row, col, seed_root, entry } => {
                 cell_in_bounds(sheet, *row, *col)
                     && !entry.id.is_empty()
                     && thread_entry_valid(entry)
-                    && seed_root.as_ref().is_none_or(|r| !r.id.is_empty() && thread_entry_valid(r))
+                    && seed_root.as_deref().is_none_or(|r| !r.id.is_empty() && thread_entry_valid(r))
             }
             SheetMetaKind::ThreadResolve { row, col, seed_root, .. } => {
                 cell_in_bounds(sheet, *row, *col)
-                    && seed_root.as_ref().is_none_or(|r| !r.id.is_empty() && thread_entry_valid(r))
+                    && seed_root.as_deref().is_none_or(|r| !r.id.is_empty() && thread_entry_valid(r))
             }
             SheetMetaKind::Hyperlink { row, col, target, tooltip } => {
                 cell_in_bounds(sheet, *row, *col)
@@ -2873,7 +2874,7 @@ pub enum Msg {
         #[serde(default)]
         revert_styles: Vec<(u32, u32, Option<crate::style::CellStyle>)>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        revert_axis_styles: Option<AxisStylePatch>,
+        revert_axis_styles: Option<Box<AxisStylePatch>>,
         #[serde(default)]
         revert_merge: Option<(u32, u32, u32, u32, bool)>,
     },
@@ -2891,13 +2892,13 @@ pub enum Msg {
         watermark_seq: Option<u64>,
         /// 宿主原位写回 BIFF8 `.xls` 后的新文件摘要与已落盘整行结构记录；非 BIFF8 或旧版宿主省略。
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        biff8: Option<Biff8SaveReceipt>,
+        biff8: Option<Box<Biff8SaveReceipt>>,
         /// 宿主保存 OOXML `.xlsx`/`.xlsm` 后为新建图表分配的 `(part, drawing)` 及已清理的 `deleted_charts`；非 OOXML、无图表变动或旧版宿主省略。
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        ooxml_charts: Option<OoxmlChartSaveReceipt>,
+        ooxml_charts: Option<Box<OoxmlChartSaveReceipt>>,
         /// 原位保存 OOXML 前后的整文件摘要。无快照水位或旧版宿主省略。
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        ooxml_revision: Option<OoxmlSaveRevision>,
+        ooxml_revision: Option<Box<OoxmlSaveRevision>>,
     },
     /// Gen 6 宿主拒绝访客的远程保存请求（例如宿主工作簿尚未命名或写盘失败），仅发给请求者以即时清除等待态。
     SaveRejected {
@@ -3721,7 +3722,7 @@ impl Msg {
                     })
                     && revert_styles.len() <= MAX_BATCH_ITEMS
                     && revert_styles.iter().all(|(r, c, _)| cell_in_bounds(*sheet, *r, *c))
-                    && revert_axis_styles.as_ref().is_none_or(AxisStylePatch::is_within_limits)
+                    && revert_axis_styles.as_deref().is_none_or(AxisStylePatch::is_within_limits)
                     && revert_merge.is_none_or(|(r1, c1, r2, c2, _)| {
                         cell_in_bounds(*sheet, r1, c1) && cell_in_bounds(*sheet, r2, c2)
                     })
@@ -3738,9 +3739,9 @@ impl Msg {
                     && watermark_seq.is_none_or(ts_ok)
                     && (ooxml_revision.is_none()
                         || (biff8.is_none() && watermark_seq.is_some_and(|wm| wm > 0)))
-                    && biff8.as_ref().is_none_or(Biff8SaveReceipt::is_valid)
+                    && biff8.as_deref().is_none_or(Biff8SaveReceipt::is_valid)
                     && ooxml_charts
-                        .as_ref()
+                        .as_deref()
                         .is_none_or(OoxmlChartSaveReceipt::is_valid)
             }
             Msg::UpdateAnnounce {
@@ -10753,7 +10754,7 @@ mod tests {
             site: 1,
             clock: 42,
             watermark_seq: Some(9),
-            biff8: Some(receipt.clone()),
+            biff8: Some(Box::new(receipt.clone())),
             ooxml_charts: None,
             ooxml_revision: None,
         };
@@ -10770,7 +10771,7 @@ mod tests {
                 assert_eq!(site, 1);
                 assert_eq!(clock, 42);
                 assert_eq!(watermark_seq, Some(9));
-                assert_eq!(biff8, Some(receipt.clone()));
+                assert_eq!(biff8.as_deref(), Some(&receipt));
                 assert_eq!(ooxml_charts, None);
             }
             other => panic!("expected Saved, got {other:?}"),
@@ -10778,7 +10779,7 @@ mod tests {
         let compact = encode_msg_compact(&msg);
         match decode_msg_compact(&compact) {
             Some(Msg::Saved { biff8, ooxml_charts, .. }) => {
-                assert_eq!(biff8, Some(receipt));
+                assert_eq!(biff8.as_deref(), Some(&receipt));
                 assert_eq!(ooxml_charts, None);
             }
             other => panic!("expected compact Saved, got {other:?}"),
@@ -10811,11 +10812,11 @@ mod tests {
             site: 1,
             clock: 1,
             watermark_seq: None,
-            biff8: Some(Biff8SaveReceipt {
+            biff8: Some(Box::new(Biff8SaveReceipt {
                 prev_source: None,
                 new_source: [0x33; 32],
                 committed_row_ops: vec![BiffRowOp::InsertRows { sheet_idx: 0, at: 0, count: 0 }],
-            }),
+            })),
             ooxml_charts: None,
             ooxml_revision: None,
         };
@@ -10835,13 +10836,13 @@ mod tests {
     #[test]
     fn ooxml_save_revision_roundtrip_and_compat() {
         let revision = OoxmlSaveRevision { previous: [0x11; 32], saved: [0x22; 32] };
-        let receipt = |watermark_seq, biff8| Msg::Saved {
+        let receipt = |watermark_seq, biff8: Option<Biff8SaveReceipt>| Msg::Saved {
             site: 1,
             clock: 42,
             watermark_seq,
-            biff8,
+            biff8: biff8.map(Box::new),
             ooxml_charts: None,
-            ooxml_revision: Some(revision),
+            ooxml_revision: Some(Box::new(revision)),
         };
         let msg = receipt(Some(9), None);
         assert!(msg.is_within_limits());
@@ -10850,7 +10851,7 @@ mod tests {
         for saved in [decoded, decode_msg_compact(&encode_msg_compact(&msg)).unwrap()] {
             assert!(matches!(saved, Msg::Saved {
                 watermark_seq: Some(9), ooxml_revision: Some(r), ..
-            } if r == revision));
+            } if *r == revision));
         }
         // Older receivers ignore the optional field and still get the saved watermark.
         #[derive(Deserialize)]
@@ -10887,7 +10888,7 @@ mod tests {
             clock: 11,
             watermark_seq: Some(5),
             biff8: None,
-            ooxml_charts: Some(receipt.clone()),
+            ooxml_charts: Some(Box::new(receipt.clone())),
             ooxml_revision: None,
         };
         assert!(msg.is_within_limits());
@@ -10895,12 +10896,12 @@ mod tests {
         assert!(json.contains("\"ooxml_charts\""));
         let decoded: Msg = serde_json::from_str(&json).unwrap();
         match decoded {
-            Msg::Saved { ooxml_charts, .. } => assert_eq!(ooxml_charts, Some(receipt.clone())),
+            Msg::Saved { ooxml_charts, .. } => assert_eq!(ooxml_charts.as_deref(), Some(&receipt)),
             other => panic!("expected Saved, got {other:?}"),
         }
         let compact = encode_msg_compact(&msg);
         match decode_msg_compact(&compact) {
-            Some(Msg::Saved { ooxml_charts, .. }) => assert_eq!(ooxml_charts, Some(receipt)),
+            Some(Msg::Saved { ooxml_charts, .. }) => assert_eq!(ooxml_charts.as_deref(), Some(&receipt)),
             other => panic!("expected compact Saved, got {other:?}"),
         }
         // Empty sheet_name or part is rejected by is_valid / is_within_limits.
@@ -10910,7 +10911,7 @@ mod tests {
             watermark_seq: None,
             biff8: None,
             ooxml_revision: None,
-            ooxml_charts: Some(OoxmlChartSaveReceipt {
+            ooxml_charts: Some(Box::new(OoxmlChartSaveReceipt {
                 assigned_parts: vec![(
                     String::new(),
                     0,
@@ -10918,7 +10919,7 @@ mod tests {
                     "xl/drawings/drawing1.xml".into(),
                 )],
                 cleared_deleted: Vec::new(),
-            }),
+            })),
         };
         assert!(!bad.is_within_limits());
     }

@@ -439,7 +439,7 @@ impl SheetApp {
                 fresh.series.iter_mut().enumerate().for_each(|(i, s2)| {
                     s2.color = ch.series.get(i).and_then(|x| x.color);
                 });
-                ch = fresh;
+                ch = Box::new(fresh);
                 self.status = if en {
                     format!("Reloaded chart data from {}", self.dialogs.collab_chart_app.chart_src)
                 } else {
@@ -454,7 +454,7 @@ impl SheetApp {
             }
         }
         if ok {
-            self.commit_chart(ch);
+            self.commit_chart(*ch);
         } else if !cancel && open {
             self.dialogs.collab_chart_app.chart_edit = Some(ch);
         }

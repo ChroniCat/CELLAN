@@ -950,10 +950,10 @@ impl SheetApp {
                     let key = sheetcore::CellRef::new(row, col);
                     if let Some(tc) = after {
                         sh.notes.insert(key, tc.summary_note());
-                        sh.threads.insert(key, tc);
+                        sh.threads.insert(key, *tc);
                     } else {
                         sh.threads.remove(&key);
-                        if let Some(note) = legacy_note { sh.notes.insert(key, note); } else { sh.notes.remove(&key); }
+                        if let Some(note) = legacy_note { sh.notes.insert(key, *note); } else { sh.notes.remove(&key); }
                     }
                     sh.notes_dirty = true;
                     sh.threads_dirty = true;
@@ -970,7 +970,7 @@ impl SheetApp {
                         let mut entries = Vec::new();
                         if let Some(root) = seed_root {
                             if root.id != entry.id {
-                                entries.push(root);
+                                entries.push(*root);
                             }
                         }
                         sheetcore::notes::ThreadedComment {
@@ -983,7 +983,7 @@ impl SheetApp {
                     if !tc.entries.iter().any(|e| e.id == entry.id)
                         && tc.entries.len() < sheetcore::sync::MAX_THREAD_ENTRIES
                     {
-                        tc.entries.push(entry);
+                        tc.entries.push(*entry);
                     }
                     let summary = sheetcore::notes::Note {
                         r: row,
@@ -1012,7 +1012,7 @@ impl SheetApp {
                                 r: row,
                                 c: col,
                                 resolved,
-                                entries: vec![root],
+                                entries: vec![*root],
                             },
                         );
                     }

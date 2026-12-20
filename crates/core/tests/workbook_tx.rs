@@ -686,7 +686,7 @@ fn all_five_sheet_tab_intents_roundtrip_and_focus_tracking() {
     let c_append = WorkbookTx::execute(
         &mut wb,
         TxIntent::from_sheet_tab(SheetTabIntent::Append {
-            sheet: Sheet::new("Sales"),
+            sheet: Box::new(Sheet::new("Sales")),
         }),
         (0, 2, 3),
     )
@@ -707,7 +707,7 @@ fn all_five_sheet_tab_intents_roundtrip_and_focus_tracking() {
         &mut wb,
         TxIntent::from_sheet_tab(SheetTabIntent::Insert {
             index: 1,
-            sheet: Sheet::new("Mid"),
+            sheet: Box::new(Sheet::new("Mid")),
         }),
         Some("复制工作表".into()),
         (0, 0, 0),
@@ -850,7 +850,7 @@ fn preflight_errors_leave_workbook_and_undo_untouched() {
             &mut wb,
             TxIntent::from_sheet_tab(SheetTabIntent::Insert {
                 index: 5,
-                sheet: Sheet::new("X")
+                sheet: Box::new(Sheet::new("X")),
             }),
             (0, 0, 0)
         )
@@ -904,7 +904,7 @@ fn preflight_errors_leave_workbook_and_undo_untouched() {
         let err = WorkbookTx::execute(
             &mut wb,
             TxIntent::from_sheet_tab(SheetTabIntent::Append {
-                sheet: Sheet::new(bad),
+                sheet: Box::new(Sheet::new(bad)),
             }),
             (0, 0, 0),
         )
@@ -2006,11 +2006,11 @@ fn workbook_coord_epoch_advances_monotonically_across_all_coord_and_sheet_ops() 
     // 6. All 5 SheetTab intents + Undo + Redo
     let tabs = vec![
         SheetTabIntent::Append {
-            sheet: Sheet::new("S2"),
+            sheet: Box::new(Sheet::new("S2")),
         },
         SheetTabIntent::Insert {
             index: 1,
-            sheet: Sheet::new("Mid"),
+            sheet: Box::new(Sheet::new("Mid")),
         },
         SheetTabIntent::Rename {
             index: 2,

@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn wps_app(ctx: &egui::Context) -> SheetApp {
+fn wps_app(ctx: &egui::Context) -> Box<SheetApp> {
     crate::clear_test_clipboard();
     let mut app = SheetApp::new_with_context(ctx, None);
     app.workspace.show_start = false;
@@ -1612,7 +1612,7 @@ fn home_page_clean_minimal_layout_without_subtitle_sidecards_or_preset_templates
         ..Default::default()
     };
     let mut frame = eframe::Frame::_new_kittest();
-    let out = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let out = ctx.run(raw, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
 
     let mut texts = Vec::new();
     for cs in &out.shapes {
@@ -1679,7 +1679,7 @@ fn home_page_clean_minimal_layout_without_subtitle_sidecards_or_preset_templates
         )),
         ..Default::default()
     };
-    let out2 = ctx.run(raw2, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let out2 = ctx.run(raw2, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     let mut texts2 = Vec::new();
     for cs in &out2.shapes {
         collect_texts(std::slice::from_ref(&cs.shape), &mut texts2);
@@ -1710,7 +1710,7 @@ fn compact_home_keeps_recent_file_visible_and_fits_long_text_in_its_column() {
     let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 420.0));
     let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
     let mut frame = eframe::Frame::_new_kittest();
-    let output = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let output = ctx.run(raw, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     let drawn_text = |label: &str| {
         output.shapes.iter().find_map(|clipped| match &clipped.shape {
             egui::Shape::Text(t) if t.galley.job.text == label => Some((clipped.clip_rect, t)),
@@ -1737,7 +1737,7 @@ fn workbook_chrome_exposes_formula_controls_and_the_active_view_at_high_dpi() {
     let mut render = || {
         let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
-        ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame))
+        ctx.run(input, |ctx| eframe::App::update(&mut *app, ctx, &mut frame))
     };
     render();
     let output = render();
@@ -1761,7 +1761,7 @@ fn narrow_status_message_fits_between_mode_and_selection_statistics() {
     let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
     let mut frame = eframe::Frame::_new_kittest();
     let mut render = || ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-        |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+        |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     render();
     let output = render();
     let visible_bounds = |predicate: &dyn Fn(&str) -> bool| {
@@ -1934,7 +1934,7 @@ fn right_click_insert_comment_no_click_through_autofocus_and_callout_visible() {
             }],
             ..Default::default()
         },
-        |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        |ctx| eframe::App::update(&mut *app, ctx, &mut frame),
     );
     let _ = out_saved;
     assert!(app.dialogs.note.note_edit.is_none(), "Ctrl+Enter 后应保存并关闭批注窗口");
@@ -1958,7 +1958,7 @@ fn right_click_insert_comment_no_click_through_autofocus_and_callout_visible() {
             )),
             ..Default::default()
         },
-        |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        |ctx| eframe::App::update(&mut *app, ctx, &mut frame),
     );
     let mut texts = Vec::new();
     for cs in &out_vis.shapes {
@@ -2126,7 +2126,7 @@ fn bottom_horizontal_scrollbar_mouse_wheel_moves_scroll_and_thumb() {
             )),
             ..Default::default()
         },
-        |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        |ctx| eframe::App::update(&mut *app, ctx, &mut frame),
     );
     assert_eq!(app.doc.view.scroll.x, 0.0);
 
@@ -2169,7 +2169,7 @@ fn bottom_horizontal_scrollbar_mouse_wheel_moves_scroll_and_thumb() {
             ],
             ..Default::default()
         },
-        |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        |ctx| eframe::App::update(&mut *app, ctx, &mut frame),
     );
     let thumb_x1 = find_hsb_thumb_left(&out1.shapes);
     assert!(
@@ -2199,7 +2199,7 @@ fn bottom_horizontal_scrollbar_mouse_wheel_moves_scroll_and_thumb() {
             ],
             ..Default::default()
         },
-        |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        |ctx| eframe::App::update(&mut *app, ctx, &mut frame),
     );
     let thumb_x2 = find_hsb_thumb_left(&out2.shapes);
     assert_eq!(app.doc.view.scroll.x, 0.0, "向上滚轮滚到底应回到 0");
@@ -2519,7 +2519,7 @@ fn grid_rulers_use_physical_pixel_lines_and_selected_range_tracks_the_theme() {
             };
             input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
             let mut frame = eframe::Frame::_new_kittest();
-            let output = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            let output = ctx.run(input, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
             // The frozen grid uses stronger selection tints on dark and high-contrast backgrounds.
             let alpha = match theme {
                 crate::theme::AppTheme::HighContrast => 0.22,
@@ -2617,7 +2617,7 @@ fn frozen_corner_and_cross_freeze_merge_never_overlap_scrolled_rows() {
         ..Default::default()
     };
     let mut frame = eframe::Frame::_new_kittest();
-    let out = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let out = ctx.run(raw, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
 
     fn collect_texts(
         shapes: &[egui::epaint::ClippedShape],
@@ -2756,7 +2756,7 @@ fn top_left_home_and_tab_close_preserve_edits_and_save_silently() {
         ..Default::default()
     };
     let mut frame = eframe::Frame::_new_kittest();
-    let out = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let out = ctx.run(raw, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     let mut texts = Vec::new();
     for cs in &out.shapes {
         collect_shape_texts(std::slice::from_ref(&cs.shape), &mut texts);
@@ -3273,7 +3273,7 @@ fn comments_phase1_pin_toggle_and_auto_show_selected_pref() {
             screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0))),
             ..Default::default()
         },
-        |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        |ctx| eframe::App::update(&mut *app, ctx, &mut frame),
     );
     let mut items = Vec::new();
     for cs in &out.shapes {
@@ -3298,7 +3298,7 @@ fn comments_phase1_pin_toggle_and_auto_show_selected_pref() {
             screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0))),
             ..Default::default()
         },
-        |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        |ctx| eframe::App::update(&mut *app, ctx, &mut frame),
     );
     let mut items2 = Vec::new();
     for cs in &out2.shapes {
@@ -3894,7 +3894,7 @@ fn comments_phase2_sidebar_filter_reply_batch_ops_and_render() {
             screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0))),
             ..Default::default()
         },
-        |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        |ctx| eframe::App::update(&mut *app, ctx, &mut frame),
     );
     let mut items = Vec::new();
     for cs in &out.shapes {
@@ -6192,9 +6192,9 @@ fn multi_currency_dialog_ribbon_input_and_roundtrip() {
         screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0))),
         ..Default::default()
     };
-    let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     app.dialogs.format.fmt_num_cat = 2;
-    let _ = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let _ = ctx.run(raw, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     app.cancel_format_dialog();
 
     // Ribbon 快捷货币格式（AED / GBP / JPY）+ MoreAccountingFormats / MoreCurrencyFormats
@@ -6254,10 +6254,10 @@ fn format_cells_wps_enhanced_all_six_tabs_roundtrip_and_undo() {
                     app.dialogs.format.fmt_num_special_group =
                         sheetcore::number_format_catalog::SPECIAL_UNIT_GROUP_IDX;
                 }
-                let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+                let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
             }
         } else {
-            let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
         }
     }
     // 暗色主题 + 英文界面渲染验证
@@ -6266,7 +6266,7 @@ fn format_cells_wps_enhanced_all_six_tabs_roundtrip_and_undo() {
     i18n::set_current_lang(i18n::AppLang::EnUs);
     for tab in [0u8, 1, 2, 4, 5] {
         app.dialogs.format.fmt_tab = tab;
-        let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+        let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
     }
     app.app.prefs.theme = theme::AppTheme::Light as u8;
     app.app.prefs.lang = i18n::AppLang::ZhCn as u8;
@@ -7163,7 +7163,7 @@ fn polished_dialogs_render_cleanly_across_themes_and_tabs() {
 
         // 2. 导出 CSV / 文本
         app.dialogs.data.csv_export_dlg = Some(CsvExportDlg::default());
-        run_once(&ctx, &mut |c| crate::doc_io::dialogs::csv_export_dialog(&mut app, c));
+        run_once(&ctx, &mut |c| crate::doc_io::dialogs::csv_export_dialog(&mut *app, c));
         app.dialogs.data.csv_export_dlg = None;
 
         // 3. 页面设置 4 页签（且未拖动页边距时不改变 float 相等性）
@@ -9067,7 +9067,7 @@ fn autosum_filtered_generates_subtotal_across_ribbon_shortcuts_and_variants() {
     assert!(ribbon_xml.contains(r#"id="AutoSum2""#) && ribbon_xml.contains(r#"id="SumFn" label="求和" imageMso="Sum" onAction="AutoSum""#));
     assert!(ribbon_xml.contains(r#"id="AvgFn" label="平均值" onAction="AutoAverage""#));
 
-    let setup_filtered = |ctx: &egui::Context| -> SheetApp {
+    let setup_filtered = |ctx: &egui::Context| -> Box<SheetApp> {
         let mut app = wps_app(ctx);
         {
             let sh = app.wb.sheet_mut(0);
@@ -9343,7 +9343,7 @@ fn autosum_filtered_multicell_protection_undo_roundtrip_and_collab() {
         sh.filter = Some(f);
     };
 
-    let make_app = || -> SheetApp {
+    let make_app = || -> Box<SheetApp> {
         let mut app = wps_app(&ctx);
         populate_filtered(&mut app.wb);
         app.recalc_all_and_deps_adaptive();

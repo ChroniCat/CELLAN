@@ -20,19 +20,19 @@ fn open_link_repoint_same_named_workbooks_and_close_bound_source() {
     let (target, abs) = xlink_file_targets(app.wb.path.as_deref(), &first).unwrap();
     app.wb.links.push(ExternalBook { index: 1, target, abs: Some(abs), ..Default::default() });
     let filters = [BookFilter { any_ref: true, fallback_all: true, ..Default::default() }];
-    assert_eq!(sync_xlinks_from_open_tabs_inline_with_filters(&mut app, &filters).len(), 1);
+    assert_eq!(sync_xlinks_from_open_tabs_inline_with_filters(&mut *app, &filters).len(), 1);
     assert_eq!(app.wb.links[0].cache[&(0, 0, 0)], Value::Number(11.0));
     let (target, abs) = xlink_file_targets(app.wb.path.as_deref(), &second).unwrap();
     app.wb.links[0].target = target;
     app.wb.links[0].abs = Some(abs);
-    assert_eq!(sync_xlinks_from_open_tabs_inline_with_filters(&mut app, &filters).len(), 1);
+    assert_eq!(sync_xlinks_from_open_tabs_inline_with_filters(&mut *app, &filters).len(), 1);
     assert_eq!(app.wb.links[0].cache[&(0, 0, 0)], Value::Number(22.0));
-    assert!(sync_xlinks_from_open_tabs_inline_with_filters(&mut app, &filters).is_empty());
+    assert!(sync_xlinks_from_open_tabs_inline_with_filters(&mut *app, &filters).is_empty());
     let key = (app.doc_uid, 1);
     assert!(app.app.xlink_tab_gens.contains_key(&key));
     app.force_close_tab(1);
     assert!(!app.app.xlink_tab_gens.contains_key(&key));
-    assert!(sync_xlinks_from_open_tabs_inline_with_filters(&mut app, &filters).is_empty());
+    assert!(sync_xlinks_from_open_tabs_inline_with_filters(&mut *app, &filters).is_empty());
     assert_eq!(app.wb.links[0].cache[&(0, 0, 0)], Value::Number(22.0));
 }
 
@@ -96,7 +96,7 @@ fn xlink_file_targets_emits_ooxml_iri_and_sync_preserves_imported_wps_target() {
         BookFilter { any_ref: true, fallback_all: true, ..Default::default() },
         BookFilter { any_ref: true, fallback_all: true, ..Default::default() },
     ];
-    let changed = sync_xlinks_from_open_tabs_inline_with_filters(&mut app, &filters);
+    let changed = sync_xlinks_from_open_tabs_inline_with_filters(&mut *app, &filters);
     assert_eq!(changed.len(), 2, "both open Chinese/special-char tabs must sync: {changed:?}");
     assert_eq!(app.wb.links[0].cache[&(0, 0, 0)], Value::Number(70344.0));
     assert_eq!(app.wb.links[1].cache[&(0, 0, 0)], Value::Number(888.0));
@@ -133,7 +133,7 @@ fn setup_container_tracking_tabs(
     env: &crate::test_env::TestEnv,
     src_file: &str,
     encoded_target: bool,
-) -> (crate::SheetApp, PathBuf, PathBuf) {
+) -> (Box<crate::SheetApp>, PathBuf, PathBuf) {
     let mut app = crate::SheetApp::new_with_context(&egui::Context::default(), None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
@@ -204,15 +204,15 @@ fn setup_container_tracking_tabs(
     );
     app.sel = (3, 3);
     app.sel_end = (14, 3);
-    crate::fill_ops::fill_down(&mut app);
+    crate::fill_ops::fill_down(&mut *app);
 
-    let _ = sync_xlinks_from_open_tabs(&mut app, None);
+    let _ = sync_xlinks_from_open_tabs(&mut *app, None);
     assert_eq!(
         app.app.xlink_tab_uids.get(&(app.doc_uid, 1)).copied(),
         Some(src_uid),
         "open-tab link sync must bind link [1] to Tab 0"
     );
-    crate::recalc_sched::request_silent_bg_recalc(&mut app);
+    crate::recalc_sched::request_silent_bg_recalc(&mut *app);
     drain_silent_recalc(&mut app);
     assert_eq!(app.wb.sheets[0].value(3, 3), Value::Text("已放行".into()));
     assert_eq!(app.wb.sheets[0].value(4, 3), Value::Text("在途".into()));
@@ -232,7 +232,7 @@ fn cross_book_insert_col_updates_xlookup_shared_formulas_recalcs_and_roundtrips_
     let (mut app, _src_path, rep_path) = setup_container_tracking_tabs(&env, src_file, false);
 
     // Switch to Tab 0 (source) and insert 1 column at col F (index 5), pushing T -> U.
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
     app.execute_local_tx(
         TxIntent::Transform(CoordTransform::from_structural(
             0,
@@ -245,7 +245,7 @@ fn cross_book_insert_col_updates_xlookup_shared_formulas_recalcs_and_roundtrips_
     assert_eq!(app.wb.sheets[0].value(3, 20), Value::Text("已放行".into()));
 
     // Switch back to Tab 1 (report): formulas must have shifted to `$U:$U` and values must still resolve!
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     drain_silent_recalc(&mut app);
     assert!(app.wb.dirty, "dependent workbook must be marked dirty after ref propagation");
     assert_eq!(
@@ -269,10 +269,10 @@ fn cross_book_insert_col_updates_xlookup_shared_formulas_recalcs_and_roundtrips_
     assert_eq!(app.wb.sheets[0].value(3, 4), Value::Text("已放行".into()));
 
     // Mutate col U in source workbook -> report picks up new value from col U immediately on switch.
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
     app.wb.sheets[0].set(3, 20, Cell { value: Value::Text("已提柜".into()), formula: None });
     app.doc_gen = app.doc_gen.wrapping_add(1);
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     drain_silent_recalc(&mut app);
     assert_eq!(app.wb.sheets[0].value(3, 3), Value::Text("已提柜".into()));
 
@@ -301,7 +301,7 @@ fn cross_book_undo_redo_including_destructive_delete_and_cas_preservation() {
     let (mut app, _, _) = setup_container_tracking_tabs(&env, "货柜追踪.xlsx", false);
 
     // 1. Insert col in Tab 0 -> Undo -> Redo
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
     app.execute_local_tx(
         TxIntent::Transform(CoordTransform::from_structural(
             0,
@@ -311,8 +311,8 @@ fn cross_book_undo_redo_including_destructive_delete_and_cas_preservation() {
         (0, 0, 5),
     )
     .expect("insert col");
-    assert!(crate::structural_ops::apply_undo(&mut app, false));
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    assert!(crate::structural_ops::apply_undo(&mut *app, false));
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     drain_silent_recalc(&mut app);
     assert_eq!(
         app.wb.sheets[0].formula_of(3, 3).as_deref(),
@@ -320,9 +320,9 @@ fn cross_book_undo_redo_including_destructive_delete_and_cas_preservation() {
     );
     assert_eq!(app.wb.sheets[0].value(3, 3), Value::Text("已放行".into()));
 
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
-    assert!(crate::structural_ops::apply_undo(&mut app, true));
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
+    assert!(crate::structural_ops::apply_undo(&mut *app, true));
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     drain_silent_recalc(&mut app);
     assert_eq!(
         app.wb.sheets[0].formula_of(3, 3).as_deref(),
@@ -331,7 +331,7 @@ fn cross_book_undo_redo_including_destructive_delete_and_cas_preservation() {
     assert_eq!(app.wb.sheets[0].value(3, 3), Value::Text("已放行".into()));
 
     // 2. Destructive DeleteCols on col U (index 20) -> `#REF!` recalculates on switch -> Undo restores `$U:$U`!
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
     app.execute_local_tx(
         TxIntent::Transform(CoordTransform::from_structural(
             0,
@@ -341,7 +341,7 @@ fn cross_book_undo_redo_including_destructive_delete_and_cas_preservation() {
         (0, 0, 20),
     )
     .expect("delete col U");
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     drain_silent_recalc(&mut app);
     assert_eq!(
         app.wb.sheets[0].formula_of(3, 3).as_deref(),
@@ -349,9 +349,9 @@ fn cross_book_undo_redo_including_destructive_delete_and_cas_preservation() {
     );
     assert_eq!(app.wb.sheets[0].value(3, 3), Value::Error(ErrKind::Ref));
 
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
-    assert!(crate::structural_ops::apply_undo(&mut app, false));
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
+    assert!(crate::structural_ops::apply_undo(&mut *app, false));
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     drain_silent_recalc(&mut app);
     assert_eq!(
         app.wb.sheets[0].formula_of(3, 3).as_deref(),
@@ -369,9 +369,9 @@ fn cross_book_undo_redo_including_destructive_delete_and_cas_preservation() {
             formula: Some("=XLOOKUP(C4,[1]货柜追踪!$C:$C,[1]货柜追踪!$Z:$Z)".into()),
         },
     );
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
-    assert!(crate::structural_ops::apply_undo(&mut app, false));
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
+    assert!(crate::structural_ops::apply_undo(&mut *app, false));
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     drain_silent_recalc(&mut app);
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(777.0));
     assert_eq!(
@@ -404,7 +404,7 @@ fn cross_book_sheet_rename_delete_permute_move_percent_encoded_and_tab_close_cle
         },
     );
 
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
     // 1. Sheet rename with space -> auto-quoted qualifier + `link.sheets` sync + Undo
     app.execute_local_tx(
         TxIntent::SheetTab(SheetTabIntent::Rename {
@@ -415,7 +415,7 @@ fn cross_book_sheet_rename_delete_permute_move_percent_encoded_and_tab_close_cle
         (0, 0, 0),
     )
     .expect("rename source sheet");
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     drain_silent_recalc(&mut app);
     assert_eq!(app.wb.links[0].sheets, vec!["货柜 明细".to_string()]);
     assert_eq!(
@@ -424,9 +424,9 @@ fn cross_book_sheet_rename_delete_permute_move_percent_encoded_and_tab_close_cle
     );
     assert_eq!(app.wb.sheets[0].value(3, 3), Value::Text("已放行".into()));
 
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
-    assert!(crate::structural_ops::apply_undo(&mut app, false));
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
+    assert!(crate::structural_ops::apply_undo(&mut *app, false));
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     drain_silent_recalc(&mut app);
     assert_eq!(app.wb.links[0].sheets, vec!["货柜追踪".to_string()]);
     assert_eq!(
@@ -435,7 +435,7 @@ fn cross_book_sheet_rename_delete_permute_move_percent_encoded_and_tab_close_cle
     );
 
     // 2. AxisPermute (drag column T -> column F) + Undo
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
     app.execute_local_tx(
         TxIntent::Transform(
             CoordTransform::from_axis_permute(0, Axis::Col, 19, 1, 5).expect("permute"),
@@ -444,37 +444,37 @@ fn cross_book_sheet_rename_delete_permute_move_percent_encoded_and_tab_close_cle
         (0, 0, 5),
     )
     .expect("permute col");
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     drain_silent_recalc(&mut app);
     assert_eq!(
         app.wb.sheets[0].formula_of(3, 3).as_deref(),
         Some("=XLOOKUP(C4,[1]货柜追踪!$C:$C,[1]货柜追踪!$F:$F)")
     );
     assert_eq!(app.wb.sheets[0].value(3, 3), Value::Text("已放行".into()));
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
-    assert!(crate::structural_ops::apply_undo(&mut app, false));
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
+    assert!(crate::structural_ops::apply_undo(&mut *app, false));
 
     // 3. Drag-move single cell T4 -> U6 via `fill_ops::move_selection_with_history` + Undo
     app.sel = (3, 19);
     app.sel_end = (3, 19);
-    assert!(crate::fill_ops::move_selection_with_history(&mut app, 2, 1, true));
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    assert!(crate::fill_ops::move_selection_with_history(&mut *app, 2, 1, true));
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     drain_silent_recalc(&mut app);
     assert_eq!(
         app.wb.sheets[0].formula_of(5, 3).as_deref(),
         Some("=[1]货柜追踪!$U$6")
     );
     assert_eq!(app.wb.sheets[0].value(5, 3), Value::Text("已放行".into()));
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
-    assert!(crate::structural_ops::apply_undo(&mut app, false));
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
+    assert!(crate::structural_ops::apply_undo(&mut *app, false));
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     assert_eq!(
         app.wb.sheets[0].formula_of(5, 3).as_deref(),
         Some("=[1]货柜追踪!$T$4")
     );
 
     // 4. Delete source sheet -> `#REF!` -> Undo restores!
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
     app.wb.sheets.push(sheetcore::model::Sheet::new("备用表"));
     app.execute_local_tx(
         TxIntent::SheetTab(SheetTabIntent::Delete { index: 0 }),
@@ -482,15 +482,15 @@ fn cross_book_sheet_rename_delete_permute_move_percent_encoded_and_tab_close_cle
         (0, 0, 0),
     )
     .expect("delete source sheet");
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     drain_silent_recalc(&mut app);
     assert_eq!(
         app.wb.sheets[0].formula_of(3, 3).as_deref(),
         Some("=XLOOKUP(C4,#REF!,#REF!)")
     );
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
-    assert!(crate::structural_ops::apply_undo(&mut app, false));
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
+    assert!(crate::structural_ops::apply_undo(&mut *app, false));
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     drain_silent_recalc(&mut app);
     assert_eq!(
         app.wb.sheets[0].formula_of(3, 3).as_deref(),
@@ -572,7 +572,7 @@ fn cross_book_unsaved_binding_and_parked_collab_structural_propagation() {
         app.wb.coord_epoch(),
         "foreground dependent tab must have stale last_seen_coord_epoch so UI caches invalidate"
     );
-    let synced = sync_xlinks_from_open_tabs(&mut app, None);
+    let synced = sync_xlinks_from_open_tabs(&mut *app, None);
     assert_eq!(synced.len(), 1);
     drain_silent_recalc(&mut app);
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("OK".into()));

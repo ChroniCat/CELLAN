@@ -128,10 +128,10 @@ fn legacy_comment_frames_preserve_replies_and_replay_demotion_on_reconnect() {
     let demotion = SheetMetaKind::ThreadChange {
         row: 3,
         col: 5,
-        before: Some(current),
+        before: Some(Box::new(current)),
         after: None,
         before_note: None,
-        legacy_note: Some(note),
+        legacy_note: Some(Box::new(note)),
     };
     assert!(host.broadcast_sheet_meta(0, demotion));
     let removed = json!({"Thread":{"row":3,"col":5,"thread":null}});
@@ -231,7 +231,7 @@ fn legacy_welcome_keeps_normal_notes_available_and_rejects_conditional_thread_up
         SheetMetaKind::ThreadChange {
             row: 3,
             col: 5,
-            before: Some(existing),
+            before: Some(Box::new(existing)),
             after: None,
             before_note: None,
             legacy_note: None,

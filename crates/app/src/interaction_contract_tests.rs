@@ -370,7 +370,7 @@ fn snapshot_region_render(
 /// native PivotTable + linked Chart + WPS Shape, driven by real headless `egui::RawInput`.
 struct DirtyFinanceSheetFixture {
     ctx: egui::Context,
-    app: SheetApp,
+    app: Box<SheetApp>,
     frame: eframe::Frame,
     screen: Rect,
     time: f64,
@@ -667,7 +667,7 @@ impl DirtyFinanceSheetFixture {
             events,
             ..Default::default()
         };
-        let app = &mut self.app;
+        let app = &mut *self.app;
         let frame = &mut self.frame;
         self.ctx
             .run(raw, |ctx| eframe::App::update(app, ctx, frame))
@@ -1016,7 +1016,7 @@ impl DirtyFinanceSheetFixture {
 /// selection rectangles via the real Go To Blanks (`SpecialTarget::Blanks`) path.
 struct FragmentedSelectionFixture {
     ctx: egui::Context,
-    app: SheetApp,
+    app: Box<SheetApp>,
     frame: eframe::Frame,
     screen: Rect,
     time: f64,
@@ -1117,7 +1117,7 @@ impl FragmentedSelectionFixture {
             events,
             ..Default::default()
         };
-        let app = &mut self.app;
+        let app = &mut *self.app;
         let frame = &mut self.frame;
         self.ctx
             .run(raw, |ctx| eframe::App::update(app, ctx, frame))

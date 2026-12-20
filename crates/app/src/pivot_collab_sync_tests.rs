@@ -46,7 +46,7 @@ fn make_sales_workbook() -> Workbook {
     wb
 }
 
-fn make_app_with_wb(wb: Workbook) -> SheetApp {
+fn make_app_with_wb(wb: Workbook) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
@@ -75,7 +75,7 @@ fn poll_all(apps: &mut [&mut SheetApp], mut cond: impl FnMut(&mut [&mut SheetApp
     }
 }
 
-fn start_room_host(wb: Workbook, site: u32, name: &str, pw: &str) -> (SheetApp, String) {
+fn start_room_host(wb: Workbook, site: u32, name: &str, pw: &str) -> (Box<SheetApp>, String) {
     let mut host = make_app_with_wb(wb);
     host.app.my_name = name.into();
     host.doc.collab.room_password = pw.into();
@@ -127,7 +127,7 @@ fn join_room_guest(
     addr: &str,
     pw: &str,
     doc_title: &str,
-) -> SheetApp {
+) -> Box<SheetApp> {
     let mut guest = make_app_with_wb(wb);
     guest.app.my_name = name.into();
     guest.dialogs.collab_chart_app.join_addr = addr.into();
@@ -1838,8 +1838,8 @@ fn pivot_collab_filter_expand_collapse_and_header_subtotals_sync_and_undo() {
     host.sheet_idx = host.wb.pivots[0].target_sheet;
     host.sel = reg_hdr;
     host.sel_end = reg_hdr;
-    crate::ctx_menu_ops::run_ctx_menu_action(&mut host, crate::CtxAct::PivotSubtotalCustomAgg(Agg::Sum), 0, &ctx);
-    crate::ctx_menu_ops::run_ctx_menu_action(&mut host, crate::CtxAct::PivotSubtotalCustomAgg(Agg::Avg), 0, &ctx);
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut *host, crate::CtxAct::PivotSubtotalCustomAgg(Agg::Sum), 0, &ctx);
+    crate::ctx_menu_ops::run_ctx_menu_action(&mut *host, crate::CtxAct::PivotSubtotalCustomAgg(Agg::Avg), 0, &ctx);
     poll_all(&mut [&mut host, &mut guest], |apps| {
         apps[1].wb.pivots[0].options.row_ext[0].effective_subtotal_mode()
             == sheetcore::pivot_engine::SubtotalMode::Custom(vec![Agg::Sum, Agg::Avg])

@@ -309,7 +309,7 @@ mod tests {
             merges: None,
             refresh_sizes: None,
         };
-        budget_stack.done.push(super::super::Entry::Cells(
+        budget_stack.done.push(super::super::Entry::cells(
             super::super::next_entry(super::super::HISTORY_PAYLOAD_BUDGET - 1_024),
             old_action,
             None,

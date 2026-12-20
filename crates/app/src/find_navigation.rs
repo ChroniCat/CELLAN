@@ -1366,7 +1366,7 @@ impl SheetApp {
 mod tests {
     use super::*;
 
-    fn formula_review_app(ctx: &egui::Context, literals: usize) -> SheetApp {
+    fn formula_review_app(ctx: &egui::Context, literals: usize) -> Box<SheetApp> {
         let mut app = SheetApp::new_with_context(ctx, None);
         let matching = Cell { value: Value::Number(4.), formula: Some("=2+2".into()) };
         app.wb.sheets[0].set(0, 0, matching.clone());

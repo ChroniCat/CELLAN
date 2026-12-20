@@ -1068,7 +1068,7 @@ impl SheetApp {
         );
         let focus = (self.sheet_idx, self.sel.0, self.sel.1);
         let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-            sheetcore::tx::SheetTabIntent::Append { sheet: sh },
+            sheetcore::tx::SheetTabIntent::Append { sheet: Box::new(sh) },
         );
         self.execute_local_tx(intent, Some("生成规划求解答案报告".into()), focus)
             .map_err(|_| "无法创建答案报告工作表".to_string())?;

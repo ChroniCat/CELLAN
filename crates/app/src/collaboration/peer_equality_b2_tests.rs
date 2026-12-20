@@ -48,7 +48,7 @@ fn cell_formula(f: &str) -> Cell {
     }
 }
 
-fn make_app(wb: Workbook, name: &str) -> SheetApp {
+fn make_app(wb: Workbook, name: &str) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
@@ -90,7 +90,7 @@ fn connect_room(
     wb: Workbook,
     doc_title: &str,
     guest_shared_path: Option<std::path::PathBuf>,
-) -> (SheetApp, SheetApp, u16) {
+) -> (Box<SheetApp>, Box<SheetApp>, u16) {
     let mut host = make_app(wb, "Host");
     let (host_net, port) = net::host_for_test(1, "Host", doc_title, "b2pw");
     let mut host_peer = Peer::new(1);

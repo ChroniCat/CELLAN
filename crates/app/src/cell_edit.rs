@@ -2499,7 +2499,7 @@ mod ctrl_enter_tests {
         }
     }
 
-    fn rich_selection(text: &str) -> SheetApp {
+    fn rich_selection(text: &str) -> Box<SheetApp> {
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
         app.sel = (0, 0);
         app.sel_end = (1, 0);
@@ -3003,7 +3003,7 @@ mod f09_calculated_column_tests {
     use super::*;
     use sheetcore::{Cell, Value, table::Table};
 
-    fn make_table_app(rows: u32) -> SheetApp {
+    fn make_table_app(rows: u32) -> Box<SheetApp> {
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
         app.workspace.has_open_workbook = true;
         {

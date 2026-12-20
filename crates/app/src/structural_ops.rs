@@ -2941,7 +2941,7 @@ pub(crate) fn add_sheet(host: &mut impl StructuralOpsHost) {
         (prev_focus, name, ctx.net.is_some())
     };
     let intent = TxIntent::from_sheet_tab(SheetTabIntent::Append {
-        sheet: Sheet::new(&name),
+        sheet: Box::new(Sheet::new(&name)),
     });
     match host.execute_local_tx(intent, None, prev_focus) {
         Ok(_) => {
@@ -2972,7 +2972,7 @@ pub(crate) fn insert_sheet_after(host: &mut impl StructuralOpsHost, after_idx: u
     };
     let intent = TxIntent::from_sheet_tab(SheetTabIntent::Insert {
         index: insert_at,
-        sheet: Sheet::new(&name),
+        sheet: Box::new(Sheet::new(&name)),
     });
     match host.execute_local_tx(intent, Some("插入工作表".into()), prev_focus) {
         Ok(_) => {
@@ -5575,7 +5575,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
     if let Some((id, patch)) = room_patch {
         return match patch.as_ref() {
             sheetcore::tx::TxPatch::CellShift(cs) => {
-                host.request_room_shift_replay(id, Arc::new(cs.clone()), redo)
+                host.request_room_shift_replay(id, Arc::new((**cs).clone()), redo)
             }
             other => host.request_room_tx_replay(
                 id,

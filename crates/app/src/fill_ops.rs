@@ -5583,7 +5583,7 @@ mod tests {
         //    - ClearFormats / ClearAll / StylePreset on UNLOCKED A1 must be rejected atomically!
         app.sel = (0, 0);
         app.sel_end = (0, 0);
-        clear_formats(&mut app);
+        clear_formats(&mut *app);
         assert!(app.status.contains("受保护"), "clear_formats status: {}", app.status);
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0));
         assert_eq!(app.wb.sheet(0).style_of(0, 0), unlocked_bold_sid);
@@ -5591,7 +5591,7 @@ mod tests {
         assert!(!app.wb.dirty);
         assert_eq!(app.doc_gen, gen0);
 
-        clear_all(&mut app);
+        clear_all(&mut *app);
         assert!(app.status.contains("受保护"), "clear_all status: {}", app.status);
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0));
         assert_eq!(app.wb.sheet(0).style_of(0, 0), unlocked_bold_sid);
@@ -5599,7 +5599,7 @@ mod tests {
         assert!(!app.wb.dirty);
         assert_eq!(app.doc_gen, gen0);
 
-        apply_style_preset(&mut app, "heading");
+        apply_style_preset(&mut *app, "heading");
         assert!(app.status.contains("受保护"), "style preset status: {}", app.status);
         assert_eq!(app.wb.sheet(0).style_of(0, 0), unlocked_bold_sid);
         assert_eq!(app.undo.depth(), undo0);
@@ -5609,7 +5609,7 @@ mod tests {
         // 2) Fill with style change (A1 bold -> A2 plain) rejected atomically across all fill entries!
         app.sel = (0, 0);
         app.sel_end = (1, 0);
-        fill_cmd(&mut app, true);
+        fill_cmd(&mut *app, true);
         assert!(app.status.contains("受保护"), "fill_cmd down status: {}", app.status);
         assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(20.0));
         assert_eq!(app.wb.sheet(0).style_of(1, 0), unlocked_sid);
@@ -5617,7 +5617,7 @@ mod tests {
         assert!(!app.wb.dirty);
         assert_eq!(app.doc_gen, gen0);
 
-        fill_down(&mut app);
+        fill_down(&mut *app);
         assert!(app.status.contains("受保护"), "fill_down status: {}", app.status);
         assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(20.0));
         assert_eq!(app.wb.sheet(0).style_of(1, 0), unlocked_sid);
@@ -5627,7 +5627,7 @@ mod tests {
         // Single-row Ctrl+D on A2 (from bold A1) rejected atomically.
         app.sel = (1, 0);
         app.sel_end = (1, 0);
-        fill_cmd(&mut app, true);
+        fill_cmd(&mut *app, true);
         assert!(app.status.contains("受保护"), "single-row fill_cmd status: {}", app.status);
         assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(20.0));
         assert_eq!(app.undo.depth(), undo0);
@@ -5636,7 +5636,7 @@ mod tests {
         // Smart fill (FillMode::Smart) from bold A1 to plain A2 rejected atomically.
         app.sel = (0, 0);
         app.sel_end = (0, 0);
-        assert!(!fill_to_checked(&mut app, 1, true));
+        assert!(!fill_to_checked(&mut *app, 1, true));
         assert!(app.status.contains("受保护"), "fill_to_checked status: {}", app.status);
         assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(20.0));
         assert_eq!(app.wb.sheet(0).style_of(1, 0), unlocked_sid);
@@ -5644,7 +5644,7 @@ mod tests {
         assert!(!app.wb.dirty);
 
         // DragCopy from bold A1 -> plain A2 rejected atomically.
-        copy_selection_by(&mut app, 1, 0);
+        copy_selection_by(&mut *app, 1, 0);
         assert!(app.status.contains("受保护"), "copy_selection_by status: {}", app.status);
         assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(20.0));
         assert_eq!(app.wb.sheet(0).style_of(1, 0), unlocked_sid);
@@ -5652,7 +5652,7 @@ mod tests {
         assert!(!app.wb.dirty);
 
         // DragMove unlocked A1 (non-zero style) -> unlocked B2 resets A1 style to 0 -> rejected!
-        move_selection_by(&mut app, 1, 1);
+        move_selection_by(&mut *app, 1, 1);
         assert!(app.status.contains("受保护"), "move_selection_by fmt status: {}", app.status);
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0));
         assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty);
@@ -5663,7 +5663,7 @@ mod tests {
         // Huge million-row range (A:A clear / B:B fill_cmd right) rejected in O(sparse) with zero residue.
         app.sel = (0, 0);
         app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 0);
-        clear_values(&mut app);
+        clear_values(&mut *app);
         assert!(app.status.contains("受保护"), "huge clear_values status: {}", app.status);
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0));
         assert_eq!(app.undo.depth(), undo0);
@@ -5671,7 +5671,7 @@ mod tests {
 
         app.sel = (0, 1);
         app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 1);
-        fill_cmd(&mut app, false);
+        fill_cmd(&mut *app, false);
         assert!(app.status.contains("受保护"), "huge fill_cmd right status: {}", app.status);
         assert_eq!(app.undo.depth(), undo0);
         assert!(!app.wb.dirty);
@@ -5680,7 +5680,7 @@ mod tests {
         //    - ClearValues on unlocked A1 succeeds and preserves bold style.
         app.sel = (0, 0);
         app.sel_end = (0, 0);
-        clear_values(&mut app);
+        clear_values(&mut *app);
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
         assert_eq!(app.wb.sheet(0).style_of(0, 0), unlocked_bold_sid);
         assert!(app.wb.dirty);
@@ -5689,20 +5689,20 @@ mod tests {
         //    - Fill B1 -> B2 (both have identical unlocked_sid -> no style change) succeeds!
         app.sel = (0, 1);
         app.sel_end = (1, 1);
-        fill_cmd(&mut app, true);
+        fill_cmd(&mut *app, true);
         assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(30.0));
         assert_eq!(app.wb.sheet(0).style_of(1, 1), unlocked_sid);
 
         //    - DragCopy C1 -> C2 (identical unlocked_sid) succeeds!
         app.sel = (0, 2);
         app.sel_end = (0, 2);
-        copy_selection_by(&mut app, 1, 0);
+        copy_selection_by(&mut *app, 1, 0);
         assert_eq!(app.wb.sheet(0).value(1, 2), Value::Text("keep".into()));
 
         //    - DragMove inside allow-edit range E1 -> E2 (default style 0 on both -> no style change) succeeds!
         app.sel = (0, 4);
         app.sel_end = (0, 4);
-        move_selection_by(&mut app, 1, 0);
+        move_selection_by(&mut *app, 1, 0);
         assert_eq!(app.wb.sheet(0).value(0, 4), Value::Empty);
         assert_eq!(app.wb.sheet(0).value(1, 4), Value::Text("range-move".into()));
 
@@ -5714,17 +5714,17 @@ mod tests {
         //    - Locked D1: ClearValues / ClearAll STILL rejected; StylePreset & ClearFormats SUCCEED!
         app.sel = (0, 3);
         app.sel_end = (0, 3);
-        clear_values(&mut app);
+        clear_values(&mut *app);
         assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("locked".into()));
         assert!(!app.wb.dirty);
         assert_eq!(app.undo.depth(), undo_before_fmt);
 
-        apply_style_preset(&mut app, "good");
+        apply_style_preset(&mut *app, "good");
         let styled_d1 = app.wb.sheet(0).style_of(0, 3);
         assert_ne!(styled_d1, 0, "FormatCells allows styling locked cell");
         assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("locked".into()));
 
-        clear_formats(&mut app);
+        clear_formats(&mut *app);
         assert_eq!(app.wb.sheet(0).style_of(0, 3), 0, "FormatCells allows clearing locked cell format");
         assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("locked".into()));
 
@@ -5733,7 +5733,7 @@ mod tests {
         let undo_before_drag = app.undo.depth();
         app.sel = (0, 0);
         app.sel_end = (0, 0);
-        move_selection_by(&mut app, 0, 3);
+        move_selection_by(&mut *app, 0, 3);
         assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("locked".into()));
         assert_eq!(app.wb.sheet(0).style_of(0, 0), unlocked_bold_sid);
         assert!(!app.wb.dirty);
@@ -5741,7 +5741,7 @@ mod tests {
 
         app.sel = (0, 3);
         app.sel_end = (0, 3);
-        move_selection_by(&mut app, 1, -3);
+        move_selection_by(&mut *app, 1, -3);
         assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("locked".into()));
         assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(20.0));
         assert!(!app.wb.dirty);
@@ -5751,7 +5751,7 @@ mod tests {
         app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(99.0), formula: None });
         app.sel = (0, 0);
         app.sel_end = (1, 0);
-        fill_cmd(&mut app, true);
+        fill_cmd(&mut *app, true);
         assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(99.0));
         assert_eq!(app.wb.sheet(0).style_of(1, 0), unlocked_bold_sid);
     }
@@ -5903,7 +5903,7 @@ mod tests {
         let clock0 = host.doc.collab.peer.as_ref().unwrap().clock;
         host.sel = (1, 1);
         host.sel_end = (1, 1);
-        clear_values(&mut host);
+        clear_values(&mut *host);
         assert!(!host.wb.dirty, "clearing spill tail only must be no-op");
         assert_eq!(host.undo.depth(), undo0);
         assert_eq!(host.doc_gen, gen0);
@@ -5915,7 +5915,7 @@ mod tests {
         //    takes ownership -> #SPILL! on host & guest, and Undo/Redo converges cleanly!
         host.sel = (1, 0);
         host.sel_end = (1, 1);
-        fill_cmd(&mut host, false);
+        fill_cmd(&mut *host, false);
         assert_eq!(host.undo.depth().0, undo0.0 + 1);
         assert!(host.wb.dirty);
         assert!(
@@ -5948,7 +5948,7 @@ mod tests {
         });
         host.sel = (1, 1);
         host.sel_end = (1, 1);
-        clear_values(&mut host);
+        clear_values(&mut *host);
         until(&mut host, &mut guest, |h, g| {
             h.wb.sheet(0).value(0, 1) == Value::Number(1.0)
                 && h.wb.sheet(0).value(1, 1) == Value::Number(2.0)
@@ -5963,7 +5963,7 @@ mod tests {
         //    must NOT materialize spill tails B2/B3 into static literals in D2/D3!
         host.sel = (0, 1);
         host.sel_end = (2, 1);
-        copy_selection_by(&mut host, 0, 2);
+        copy_selection_by(&mut *host, 0, 2);
         until(&mut host, &mut guest, |h, g| {
             h.wb.sheet(0).value(0, 3) == Value::Number(1.0)
                 && h.wb.sheet(0).value(1, 3) == Value::Number(2.0)
@@ -5985,7 +5985,7 @@ mod tests {
         // 4) ClearValues over B1:B3 (anchor + spill tails) evicts spill on both peers & roundtrips Undo/Redo.
         host.sel = (0, 1);
         host.sel_end = (2, 1);
-        clear_values(&mut host);
+        clear_values(&mut *host);
         until(&mut host, &mut guest, |h, g| {
             h.wb.sheet(0).value(0, 1) == Value::Empty
                 && h.wb.sheet(0).value(1, 1) == Value::Empty
@@ -6028,7 +6028,7 @@ mod tests {
         // Move B1:B3 -> E1:E3 cleanly
         local.sel = (0, 1);
         local.sel_end = (2, 1);
-        move_selection_by(&mut local, 0, 3);
+        move_selection_by(&mut *local, 0, 3);
         assert_eq!(local.wb.sheet(0).value(0, 4), Value::Number(1.0));
         assert_eq!(local.wb.sheet(0).value(1, 4), Value::Number(2.0));
         assert_eq!(local.wb.sheet(0).value(2, 4), Value::Number(3.0));
@@ -6044,7 +6044,7 @@ mod tests {
         // Move literal A1 (2.0) onto spill tail B2 (cached 2.0) -> triggers #SPILL!, Undo restores!
         local.sel = (0, 0);
         local.sel_end = (0, 0);
-        move_selection_by(&mut local, 1, 1);
+        move_selection_by(&mut *local, 1, 1);
         assert!(sheetcore::formula::is_cached_spill_error(&local.wb.sheet(0).value(0, 1)));
         assert!(!local.wb.sheet(0).spilled.contains(&CellRef::new(1, 1)));
         assert_eq!(local.wb.sheet(0).value(1, 1), Value::Number(2.0));
@@ -6105,37 +6105,37 @@ mod tests {
         // 1) ClearValues / ClearFormats / ClearAll on empty default-styled range H1:I3
         host.sel = (0, 7);
         host.sel_end = (2, 8);
-        clear_values(&mut host);
+        clear_values(&mut *host);
         check_clean(&host, "clear_values_empty");
-        clear_formats(&mut host);
+        clear_formats(&mut *host);
         check_clean(&host, "clear_formats_default");
-        clear_all(&mut host);
+        clear_all(&mut *host);
         check_clean(&host, "clear_all_empty");
 
         // 2) Multi-row FillDown on identical E1:E2
         host.sel = (0, 4);
         host.sel_end = (1, 4);
-        fill_cmd(&mut host, true);
+        fill_cmd(&mut *host, true);
         check_clean(&host, "fill_cmd_down_identical");
-        fill_down(&mut host);
+        fill_down(&mut *host);
         check_clean(&host, "fill_down_identical");
 
         // 3) Single-row FillDown on E2 (already matches E1)
         host.sel = (1, 4);
         host.sel_end = (1, 4);
-        fill_cmd(&mut host, true);
+        fill_cmd(&mut *host, true);
         check_clean(&host, "fill_cmd_single_row_identical");
 
         // 4) Single-col FillRight on F1 (already matches E1)
         host.sel = (0, 5);
         host.sel_end = (0, 5);
-        fill_cmd(&mut host, false);
+        fill_cmd(&mut *host, false);
         check_clean(&host, "fill_cmd_single_col_identical");
 
         // 5) DragCopy E1 -> F1 (already identical value & style)
         host.sel = (0, 4);
         host.sel_end = (0, 4);
-        copy_selection_by(&mut host, 0, 1);
+        copy_selection_by(&mut *host, 0, 1);
         check_clean(&host, "copy_selection_identical");
 
         // 6) Standalone local no-ops: DragMove empty cell, CoW ClearAll empty column, CoW FillDown empty >20k
@@ -6147,21 +6147,21 @@ mod tests {
 
         local.sel = (0, 10);
         local.sel_end = (0, 10);
-        move_selection_by(&mut local, 0, 1);
+        move_selection_by(&mut *local, 0, 1);
         assert!(!local.wb.dirty, "move empty cell must be strict no-op");
         assert_eq!(local.undo.depth(), l_undo0);
         assert_eq!(local.doc_gen, l_gen0);
 
         local.sel = (0, 25);
         local.sel_end = (sheetcore::sync::MAX_ROWS - 1, 25);
-        clear_all(&mut local);
+        clear_all(&mut *local);
         assert!(!local.wb.dirty, "CoW clear_all on empty column must be strict no-op");
         assert_eq!(local.undo.depth(), l_undo0);
         assert_eq!(local.doc_gen, l_gen0);
 
         local.sel = (0, 25);
         local.sel_end = (30_000, 25);
-        fill_cmd(&mut local, true);
+        fill_cmd(&mut *local, true);
         assert!(!local.wb.dirty, "CoW fill_cmd on empty 30k range must be strict no-op");
         assert_eq!(local.undo.depth(), l_undo0);
         assert_eq!(local.doc_gen, l_gen0);
@@ -6502,7 +6502,7 @@ mod tests {
         // col_styles[4] and sparse explicit style atomically on BOTH Host and Guest.
         guest.sel = (0, 4);
         guest.sel_end = (sheetcore::sync::MAX_ROWS - 1, 4);
-        clear_formats(&mut guest);
+        clear_formats(&mut *guest);
         assert_eq!(guest.status, "已清除格式");
         until(&mut host, &mut guest, |h, g| {
             !h.wb.sheet(0).col_styles.contains_key(&4)
@@ -6520,7 +6520,7 @@ mod tests {
         guest.status.clear();
         guest.sel = (0, 5);
         guest.sel_end = (300_000, 5);
-        clear_formats(&mut guest);
+        clear_formats(&mut *guest);
         assert_eq!(guest.status, COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
         assert!(guest.wb.sheet(0).col_styles.contains_key(&5));
         assert!(host.wb.sheet(0).col_styles.contains_key(&5));
@@ -6530,12 +6530,12 @@ mod tests {
         guest.status.clear();
         guest.sel = (0, 6);
         guest.sel_end = (sheetcore::sync::MAX_ROWS - 1, 6);
-        clear_formats(&mut guest);
+        clear_formats(&mut *guest);
         assert_eq!(guest.status, COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
         assert_eq!(guest.wb.sheet(0).explicit_style_of(0, 6), Some(bold_sid));
         assert_eq!(guest.wb.sheet(0).explicit_style_of(500_000, 6), Some(bold_sid));
         guest.status.clear();
-        clear_all(&mut guest);
+        clear_all(&mut *guest);
         assert_eq!(guest.status, COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
         assert_eq!(guest.wb.sheet(0).value(10, 6), Value::Number(7.0));
         assert_eq!(guest.wb.sheet(0).explicit_style_of(10, 6), Some(bold_sid));
@@ -6545,7 +6545,7 @@ mod tests {
         guest.status.clear();
         guest.sel = (0, 14);
         guest.sel_end = (300_000, 14);
-        clear_all(&mut guest);
+        clear_all(&mut *guest);
         assert_eq!(guest.status, COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
         assert_eq!(guest.wb.sheet(0).value(4, 14), Value::Text("待清除".into()));
         assert!(dv::find(&guest.wb.sheet(0).dv, 4, 14).is_some_and(|d| d.same_rule(&rule)));
@@ -6555,7 +6555,7 @@ mod tests {
         guest.status.clear();
         guest.sel = (0, 14);
         guest.sel_end = (sheetcore::sync::MAX_ROWS - 1, 14);
-        clear_all(&mut guest);
+        clear_all(&mut *guest);
         until(&mut host, &mut guest, |h, g| {
             dv::find(&h.wb.sheet(0).dv, 4, 14).is_none()
                 && dv::find(&h.wb.sheet(0).dv, sheetcore::sync::MAX_ROWS - 1, 14).is_none()
@@ -6618,7 +6618,7 @@ mod tests {
             app.sel = sel;
             app.sel_end = sel_end;
             let started = std::time::Instant::now();
-            fill_cmd(&mut app, down);
+            fill_cmd(&mut *app, down);
             let elapsed = started.elapsed();
             assert!(
                 app.status.contains("填充范围过大"),
@@ -6641,7 +6641,7 @@ mod tests {
         // Whole-column single-col Ctrl+R (B:B) still uses the O(sparse) fast path cleanly.
         app.sel = (0, 1);
         app.sel_end = (MAX_ROWS - 1, 1);
-        fill_cmd(&mut app, false);
+        fill_cmd(&mut *app, false);
         assert_eq!(app.wb.sheet(0).value(5, 1), Value::Text("from-a".into()));
         assert_eq!(app.wb.sheet(0).col_styles.get(&1).copied(), Some(bold_sid));
         assert_eq!(app.undo.depth().0, undo0.0 + 1);

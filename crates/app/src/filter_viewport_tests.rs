@@ -19,7 +19,7 @@ fn cell_num(n: f64) -> Cell {
     }
 }
 
-fn make_app(ctx: &egui::Context) -> SheetApp {
+fn make_app(ctx: &egui::Context) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(ctx, None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
@@ -1295,7 +1295,7 @@ fn cross_feature_filter_jump_tightens_scrollbar_and_blank_col_delete_preserves_a
     );
 
     crate::structural_ops::structural(
-        &mut app,
+        &mut *app,
         sheetcore::structural::Structural::DeleteCols {
             at: 10,
             n: sheetcore::sync::MAX_COLS - 10,

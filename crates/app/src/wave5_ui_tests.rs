@@ -1,6 +1,6 @@
 use super::*;
 
-fn new_test_app() -> (SheetApp, egui::Context) {
+fn new_test_app() -> (Box<SheetApp>, egui::Context) {
     let ctx = egui::Context::default();
     let app = SheetApp::new_with_context(&ctx, None);
     (app, ctx)

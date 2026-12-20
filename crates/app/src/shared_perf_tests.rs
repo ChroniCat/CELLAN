@@ -49,7 +49,7 @@ fn make_book(n: u32) -> sheetcore::Workbook {
     }
     wb
 }
-pub(crate) fn start(ctx: &egui::Context) -> SheetApp {
+pub(crate) fn start(ctx: &egui::Context) -> Box<SheetApp> {
     let mut a = SheetApp::new_with_context(ctx, None);
     a.workspace.has_open_workbook = true;
     a.workspace.show_start = false;
@@ -250,8 +250,8 @@ fn paired_apps(
     disk_fixture: bool,
     delegated: bool,
 ) -> [Box<SheetApp>; 2] {
-    let mut host = Box::new(start(&contexts[0]));
-    let mut guest = Box::new(start(&contexts[1]));
+    let mut host = start(&contexts[0]);
+    let mut guest = start(&contexts[1]);
     let mut wb = make_book(rows);
     for r in 0..2 {
         wb.sheet_mut(0).set(

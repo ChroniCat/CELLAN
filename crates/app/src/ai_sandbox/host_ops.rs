@@ -947,7 +947,7 @@ impl StagedWorkbookPatch {
                 StagedSheetOp::Create { name } => {
                     let focus = (app.sheet_idx, app.sel.0, app.sel.1);
                     let intent = TxIntent::from_sheet_tab(SheetTabIntent::Append {
-                        sheet: Sheet::new(name.clone()),
+                        sheet: Box::new(Sheet::new(name.clone())),
                     });
                     app.execute_local_tx(intent, Some(format!("AI Python 新建工作表「{name}」")), focus)
                         .map_err(|e| e.message().to_owned())?;
@@ -2245,7 +2245,7 @@ impl WorkbookBridge {
                     ));
                 }
                 let intent = TxIntent::from_sheet_tab(SheetTabIntent::Append {
-                    sheet: Sheet::new(name),
+                    sheet: Box::new(Sheet::new(name)),
                 });
                 if let Err(e) = WorkbookTx::execute_with_label(
                     &mut self.working_wb,

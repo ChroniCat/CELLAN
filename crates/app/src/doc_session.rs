@@ -239,7 +239,7 @@ pub(crate) struct DocCore {
     pub(crate) sel_end: (u32, u32),
     pub(crate) doc_gen: u64,
     pub(crate) doc_uid: u64,
-    pub(crate) tasks: DocumentTasks,
+    pub(crate) tasks: Box<DocumentTasks>,
     pub(crate) net: Option<net::Net>,
 }
 
@@ -714,7 +714,7 @@ pub(crate) struct DocCollabState {
     /// 与 `rejoin_outbox` 配对的房间号与统一坐标纪元 `(doc_uid, room_id, CoordEpoch)`
     pub(crate) rejoin_outbox_meta: Option<cell_shift::RejoinOutboxMeta>,
     /// 断线瞬间工作簿 O(pages) CoW 样式基线，用于重连补发样式时的 CAS 冲突检测
-    pub(crate) rejoin_style_baseline: Option<sheetcore::Workbook>,
+    pub(crate) rejoin_style_baseline: Option<Box<sheetcore::Workbook>>,
     /// 断线期间暂存的本地样式、合并与透视表变更
     pub(crate) rejoin_style_outbox: Vec<cell_shift::RejoinStyleEntry>,
     pub(crate) rejoin_merge_outbox: Vec<cell_shift::RejoinMergeEntry>,
@@ -1013,7 +1013,7 @@ pub(crate) struct DocAnalysisState {
 /// 单文档并排比较状态（3 字段）。
 pub(crate) struct DocCompareState {
     /// 并排比较的第二个工作簿 + 表序号 + 滚动
-    pub(crate) compare: Option<(sheetcore::model::Workbook, usize, Vec2)>,
+    pub(crate) compare: Option<(Box<sheetcore::model::Workbook>, usize, Vec2)>,
     /// 同步滚动
     pub(crate) compare_sync: bool,
     /// 用独立窗口显示比较文件（否则同窗左右分栏）
@@ -1078,7 +1078,31 @@ impl DocState {
 pub(crate) struct DocSession {
     pub(crate) title: String,
     pub(crate) core: DocCore,
-    pub(crate) state: DocState,
+    pub(crate) state: Box<DocState>,
+}
+
+impl DocSession {
+    /// Allocate a blank `DocSession` directly on the heap so parking/swapping
+    /// never stages an unboxed `DocSession` or `DocState` on the stack.
+    pub(crate) fn new_blank_boxed(title: String) -> Box<Self> {
+        let wb = Workbook::new_blank();
+        let state = Box::new(DocState::new_for_blank(&wb));
+        Box::new(Self {
+            title,
+            core: DocCore {
+                wb,
+                undo: sheetcore::undo::UndoStack::new(),
+                sheet_idx: 0,
+                sel: (0, 0),
+                sel_end: (0, 0),
+                doc_gen: 0,
+                doc_uid: 0,
+                tasks: Box::default(),
+                net: None,
+            },
+            state,
+        })
+    }
 }
 
 /// 标签页槽位：一个是当前活动的，其余挂起为 `DocSession`。

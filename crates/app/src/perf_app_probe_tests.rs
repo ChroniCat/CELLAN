@@ -932,7 +932,7 @@ fn perf_app_probe() {
     }
 }
 
-fn open_and_settle(path: &Path) -> (egui::Context, SheetApp) {
+fn open_and_settle(path: &Path) -> (egui::Context, Box<SheetApp>) {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
     app.workspace.show_start = false;

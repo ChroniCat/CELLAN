@@ -93,7 +93,7 @@ struct Bench {
     setup_ms: f64,
     started: Instant,
     session: SandboxSession,
-    app: SheetApp,
+    app: Box<SheetApp>,
     mounts: Vec<MountSpec>,
     output: PathBuf,
     counts: Counts,

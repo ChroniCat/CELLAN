@@ -384,13 +384,13 @@ mod tests {
         std::fs::write(&target, b"other").unwrap();
         recent::touch(&old);
         for name in ["", "NUL", "../other", "D:\\escape", "bad.", "a|b"] {
-            assert!(form(&old, name).submit(&app, &ctx).is_err(), "{name}");
+            assert!(form(&old, name).submit(&*app, &ctx).is_err(), "{name}");
         }
-        assert!(!form(&old, "book.xls").submit(&app, &ctx).unwrap());
+        assert!(!form(&old, "book.xls").submit(&*app, &ctx).unwrap());
         let input = form(&old, "业务");
         let prepare = || check(&old, target.clone(), vec![], true);
         let checked = prepare().unwrap();
-        assert!(input.commit(&mut app, &checked).is_err());
+        assert!(input.commit(&mut *app, &checked).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"other");
         assert_eq!(std::fs::read(&old).unwrap(), b"original");
         assert!(check(&old, target.clone(), vec![old.clone()], true).is_err());
@@ -402,8 +402,8 @@ mod tests {
         std::fs::rename(&old, env.path("prior.xls")).unwrap();
         std::fs::write(&old, b"replaced").unwrap();
         // 用户输入期间发生替换，后台提交检查和最终落盘看到的都是替换后的文件。
-        assert!(input.commit(&mut app, &prepare().unwrap()).is_err());
-        assert!(input.commit(&mut app, &checked).is_err());
+        assert!(input.commit(&mut *app, &prepare().unwrap()).is_err());
+        assert!(input.commit(&mut *app, &checked).is_err());
         assert_eq!(std::fs::read(&old).unwrap(), b"replaced");
         assert!(!target.exists());
         assert_eq!(recent::load(), vec![old]);
@@ -435,27 +435,27 @@ mod tests {
         let active = app.doc_uid;
         assert_ne!(uid, active);
         let mut input = form(&old, "after");
-        input.owner = owner(&app, &old);
+        input.owner = owner(&*app, &old);
         assert_eq!(input.owner, Some(uid));
         let checked = check(
             &old,
             target.clone(),
-            protected_paths(&app, input.owner),
+            protected_paths(&*app, input.owner),
             false,
         )
         .unwrap();
-        assert!(form(&old, "after").commit(&mut app, &checked).is_err());
+        assert!(form(&old, "after").commit(&mut *app, &checked).is_err());
         let TabSlot::Parked(d) = &mut app.workspace.tabs[0] else {
             panic!()
         };
         d.state.collab.room_lost = true;
-        assert!(input.commit(&mut app, &checked).is_err());
+        assert!(input.commit(&mut *app, &checked).is_err());
         assert!(old.is_file() && !target.exists());
         let TabSlot::Parked(d) = &mut app.workspace.tabs[0] else {
             panic!()
         };
         d.state.collab.room_lost = false;
-        assert_eq!(input.commit(&mut app, &checked).unwrap(), None);
+        assert_eq!(input.commit(&mut *app, &checked).unwrap(), None);
         assert_eq!(app.doc_uid, active);
         assert!(!old.exists());
         assert!(recent::is_pinned(&target));

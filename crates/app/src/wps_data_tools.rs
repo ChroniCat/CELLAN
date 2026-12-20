@@ -258,7 +258,7 @@ impl SheetApp {
             self.execute_local_tx(
                 sheetcore::tx::TxIntent::from_sheet_tab(sheetcore::tx::SheetTabIntent::Insert {
                     index: last,
-                    sheet,
+                    sheet: Box::new(sheet),
                 }),
                 Some(label.into()),
                 (self.sheet_idx, self.sel.0, self.sel.1),

@@ -3140,7 +3140,7 @@ impl SheetApp {
                     return ("工作簿结构受保护".into(), json!({"ok": false, "error": self.status}));
                 }
                 self.ai_submit_sheet_tab(
-                    sheetcore::tx::SheetTabIntent::Append { sheet: sheetcore::model::Sheet::new(name) },
+                    sheetcore::tx::SheetTabIntent::Append { sheet: Box::new(sheetcore::model::Sheet::new(name)) },
                     name, format!("新建工作表「{name}」"), "名称无效或已存在",
                 )
             }
@@ -6053,7 +6053,7 @@ impl SheetApp {
                                                 runtime_sandbox_running,
                                                 last_quick_action_wire,
                                                 ..
-                                            } = &mut self.ai;
+                                            } = &mut *self.ai;
                                             let msg = &messages[idx];
                                             let has_timeline = !msg.timeline.is_empty();
                                             let has_reason = !has_timeline && !msg.reasoning.is_empty();
@@ -9420,7 +9420,7 @@ mod grouped_undo_tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn edited_by_ai() -> SheetApp {
+    fn edited_by_ai() -> Box<SheetApp> {
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.ai.bound_doc_uid = Some(app.doc_uid);

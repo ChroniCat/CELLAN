@@ -3181,6 +3181,11 @@ impl SheetApp {
         *shape_undo = None;
         self.chart_studio.pending_undo = None;
         self.chart_studio.inline_title_modal = None;
+        self.chart_studio.active_popover = None;
+        self.print_studio.clear_sheet_drafts();
+        if let Some(ctx) = self.caches.ui_ctx.as_ref() {
+            crate::frame_pipeline::close_status_zoom_popover(ctx);
+        }
         self.interaction.tb_inline_edit = None;
         self.dialogs.collab_chart_app.tb_dlg = None;
         self.dialogs.collab_chart_app.pic_crop_dlg = None;
@@ -5861,7 +5866,7 @@ mod tests {
         assert_eq!(app.doc_uid, doc_a);
         app.execute_local_tx(
             TxIntent::from_sheet_tab(SheetTabIntent::Append {
-                sheet: Sheet::new("Target"),
+                sheet: Box::new(Sheet::new("Target")),
             }),
             None,
             (0, 0, 0),
@@ -5890,7 +5895,7 @@ mod tests {
         .unwrap();
         app.execute_local_tx(
             TxIntent::from_sheet_tab(SheetTabIntent::Append {
-                sheet: Sheet::new("Replacement"),
+                sheet: Box::new(Sheet::new("Replacement")),
             }),
             None,
             (0, 0, 0),

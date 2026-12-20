@@ -3781,7 +3781,7 @@ impl SheetApp {
                     self.finish_room_tx_history(
                         id,
                         phase,
-                        Arc::new(TxPatch::CanvasObjects(co.clone())),
+                        Arc::new(TxPatch::from_canvas_objects(co.clone())),
                     );
                     self.status = match phase {
                         CellShiftPhase::Forward => format!("已{label}"),
@@ -3834,7 +3834,7 @@ impl SheetApp {
                     self.finish_room_tx_history(
                         id,
                         phase,
-                        Arc::new(TxPatch::Table(tp.clone())),
+                        Arc::new(TxPatch::from_table(tp.clone())),
                     );
                     self.status = match phase {
                         CellShiftPhase::Forward => format!("已{label}"),
@@ -4007,7 +4007,7 @@ impl SheetApp {
                     self.finish_room_tx_history(
                         id,
                         phase,
-                        Arc::new(TxPatch::Subtotal(sp.clone())),
+                        Arc::new(TxPatch::from_subtotal(sp.clone())),
                     );
                     self.status = match phase {
                         CellShiftPhase::Forward => match &sp.intent {

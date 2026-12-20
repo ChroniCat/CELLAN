@@ -1226,10 +1226,10 @@ mod tests {
                 sel_end: (0, 0),
                 doc_gen: 1,
                 doc_uid: 42,
-                tasks: DocumentTasks::default(),
+                tasks: Box::default(),
                 net: None,
             },
-            state,
+            state: Box::new(state),
         };
         assert!(!parked_tab_needs_repaint(&doc));
         doc.state.collab.failover_retry_at =
@@ -1410,7 +1410,7 @@ mod tests {
                 },
                 |ctx| {
                     crate::frame_pipeline::update_phase2_floating_dialogs_and_popups(
-                        &mut guest,
+                        &mut *guest,
                         ctx,
                     );
                 },
@@ -1443,7 +1443,7 @@ mod tests {
                 },
                 |ctx| {
                     crate::frame_pipeline::update_phase2_floating_dialogs_and_popups(
-                        &mut guest,
+                        &mut *guest,
                         ctx,
                     );
                 },
@@ -1488,7 +1488,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                crate::frame_pipeline::update_phase2_floating_dialogs_and_popups(&mut guest, ctx);
+                crate::frame_pipeline::update_phase2_floating_dialogs_and_popups(&mut *guest, ctx);
             },
         );
         assert_eq!(

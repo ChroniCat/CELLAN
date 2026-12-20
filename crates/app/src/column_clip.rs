@@ -1320,7 +1320,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.tasks.recalc_pending() && std::time::Instant::now() < deadline {
             app.tasks.last_edit = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
-            crate::recalc_sched::start_silent_recalc(&mut app, &ctx);
+            crate::recalc_sched::start_silent_recalc(&mut *app, &ctx);
             app.poll_silent_recalc();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }

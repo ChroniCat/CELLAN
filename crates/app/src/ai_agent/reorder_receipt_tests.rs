@@ -26,7 +26,7 @@ mod fixtures {
         });
     }
 
-    pub(super) fn local(ctx: &egui::Context) -> SheetApp {
+    pub(super) fn local(ctx: &egui::Context) -> Box<SheetApp> {
         let mut app = SheetApp::new_with_context(ctx, None);
         app.wb.sheet_mut(0).set(0, 0, number(2.));
         app.wb.sheet_mut(0).set(1, 0, number(1.));

@@ -179,7 +179,7 @@ pub(super) struct PageBreaks {
     /// 空闲态公式栏文本缓存（消除空闲/悬停帧重复 `display_formula` 与 `Value::display` 分配）。
     pub(crate) formula_bar: Option<(FormulaBarKey, Arc<str>)>,
     /// 打印预览分页与当前页绘制指令缓存（按表修订号与页面设置失效，避免每帧重算 `paginate` / `page_ops`）。
-    pub(crate) print_preview: Option<PrintPreviewCache>,
+    pub(crate) print_preview: Option<Box<PrintPreviewCache>>,
     #[cfg(test)]
     pub(crate) print_preview_renderer_builds: u64,
     /// 并排比较副窗格持久复用的 `Rules`（防止每帧 `std::mem::take` 重建与销毁副窗格缓存和后台统计线程）。
@@ -4754,7 +4754,7 @@ mod tests {
             "hover/selection frame must skip screen re-translation"
         );
 
-        app.doc.compare.compare = Some((Workbook::new_blank(), 0, egui::Vec2::ZERO));
+        app.doc.compare.compare = Some((Box::new(Workbook::new_blank()), 0, egui::Vec2::ZERO));
         let run_compare = |app: &mut SheetApp| {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

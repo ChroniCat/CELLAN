@@ -11165,7 +11165,7 @@ mod tests {
     use super::*;
     use crate::test_env::TestEnv;
 
-    fn new_test_app(ctx: &egui::Context) -> SheetApp {
+    fn new_test_app(ctx: &egui::Context) -> Box<SheetApp> {
         let mut app = SheetApp::new_with_context(ctx, None);
         app.workspace.show_start = false;
         app.workspace.has_open_workbook = true;

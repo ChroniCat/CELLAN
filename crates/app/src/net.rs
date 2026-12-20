@@ -4871,8 +4871,8 @@ fn apply_host_thread_meta(
             let current = map.get(&key);
             let live = match current { Some(HostComment::Thread(tc)) => Some(tc), _ => None };
             let live_note = match current { Some(HostComment::Note(n)) => Some(n), _ => None };
-            let merged = if sheetcore::notes::traditional_baseline_matches(live, live_note, before.as_ref(), before_note.as_ref(), after.as_ref(), legacy_note.as_ref()) {
-                sheetcore::notes::merge_thread_change(live, before.as_ref(), after.as_ref())
+            let merged = if sheetcore::notes::traditional_baseline_matches(live, live_note, before.as_deref(), before_note.as_deref(), after.as_deref(), legacy_note.as_deref()) {
+                sheetcore::notes::merge_thread_change(live, before.as_deref(), after.as_deref())
             } else { Err("传统批注已更新") };
             let merged = merged.and_then(|tc| {
                 if sheetcore::sync::thread_snapshots_fit(tc.iter()) { Ok(tc) } else { Err("批注会话超过同步帧上限") }
@@ -4884,7 +4884,7 @@ fn apply_host_thread_meta(
                 }
                 Ok(None) => {
                     if let Some(n) = &legacy_note {
-                        map.insert(key, HostComment::Note(n.clone()));
+                        map.insert(key, HostComment::Note((**n).clone()));
                     } else {
                         map.remove(&key);
                     }
@@ -4893,7 +4893,7 @@ fn apply_host_thread_meta(
                 Err(_) => Err(match current {
                     Some(HostComment::Thread(tc)) => SheetMetaKind::Thread { row, col, thread: Some(tc.clone()) },
                     other => SheetMetaKind::ThreadChange { row, col, before: None, after: None, before_note: None,
-                        legacy_note: match other { Some(HostComment::Note(n)) => Some(n.clone()), _ => None } },
+                        legacy_note: match other { Some(HostComment::Note(n)) => Some(Box::new(n.clone())), _ => None } },
                 }),
             }
         }
@@ -4904,13 +4904,13 @@ fn apply_host_thread_meta(
                 && !seed_root.as_ref().is_some_and(|root| root.text == note.text
                     && (note.author.trim().is_empty() || root.author.trim() == note.author.trim())) {
                 return Err(SheetMetaKind::ThreadChange { row, col, before: None, after: None,
-                    before_note: None, legacy_note: Some(note.clone()) });
+                    before_note: None, legacy_note: Some(Box::new(note.clone())) });
             }
             if !matches!(map.get(&key), Some(HostComment::Thread(_))) {
                 let mut entries = Vec::new();
                 if let Some(root) = seed_root {
                     if root.id != entry.id {
-                        entries.push(root);
+                        entries.push(*root);
                     }
                 }
                 map.insert(key, HostComment::Thread(sheetcore::notes::ThreadedComment {
@@ -4929,7 +4929,7 @@ fn apply_host_thread_meta(
                         thread: Some(tc.clone()),
                     });
                 }
-                tc.entries.push(entry);
+                tc.entries.push(*entry);
                 if !sheetcore::sync::thread_snapshots_fit(std::iter::once(&*tc)) {
                     tc.entries.pop();
                     return Err(SheetMetaKind::Thread { row, col, thread: Some(tc.clone()) });
@@ -4951,7 +4951,7 @@ fn apply_host_thread_meta(
                 && !seed_root.as_ref().is_some_and(|root| root.text == note.text
                     && (note.author.trim().is_empty() || root.author.trim() == note.author.trim())) {
                 return Err(SheetMetaKind::ThreadChange { row, col, before: None, after: None,
-                    before_note: None, legacy_note: Some(note.clone()) });
+                    before_note: None, legacy_note: Some(Box::new(note.clone())) });
             }
             let tc = match map.get_mut(&key) {
                 Some(HostComment::Thread(existing)) => {
@@ -4970,7 +4970,7 @@ fn apply_host_thread_meta(
                         r: row,
                         c: col,
                         resolved,
-                        entries: vec![root],
+                        entries: vec![*root],
                     };
                     map.insert(key, HostComment::Thread(created.clone()));
                     created
@@ -4991,7 +4991,7 @@ fn apply_host_thread_meta(
             if from_guest && let Some(HostComment::Note(note)) = map.get(&key) {
                 if !thread.as_ref().is_some_and(|tc| tc.summary_note() == *note) {
                     return Err(SheetMetaKind::ThreadChange { row, col, before: None, after: None,
-                        before_note: None, legacy_note: Some(note.clone()) });
+                        before_note: None, legacy_note: Some(Box::new(note.clone())) });
                 }
             }
             if from_guest && let Some(HostComment::Thread(live)) = map.get(&key) {
@@ -9388,7 +9388,7 @@ fn send_room_message(msg: Msg, limit: usize, mut send: impl FnMut(String) -> boo
                     ok = style_frames(&ax.rows, limit, |batch| serde_json::to_string(&Msg::WriteDeny {
                         holder, holder_name: holder_name.clone(), sheet, row, col,
                         revert_ops: Vec::new(), revert_styles: Vec::new(),
-                        revert_axis_styles: Some(AxisStylePatch { rows: batch.to_vec(), cols: Vec::new() }),
+                        revert_axis_styles: Some(Box::new(AxisStylePatch { rows: batch.to_vec(), cols: Vec::new() })),
                         revert_merge: None,
                     }), &mut send);
                 }
@@ -9396,7 +9396,7 @@ fn send_room_message(msg: Msg, limit: usize, mut send: impl FnMut(String) -> boo
                     ok = style_frames(&ax.cols, limit, |batch| serde_json::to_string(&Msg::WriteDeny {
                         holder, holder_name: holder_name.clone(), sheet, row, col,
                         revert_ops: Vec::new(), revert_styles: Vec::new(),
-                        revert_axis_styles: Some(AxisStylePatch { rows: Vec::new(), cols: batch.to_vec() }),
+                        revert_axis_styles: Some(Box::new(AxisStylePatch { rows: Vec::new(), cols: batch.to_vec() })),
                         revert_merge: None,
                     }), &mut send);
                 }
@@ -11391,9 +11391,9 @@ impl Net {
             site: self.site,
             clock,
             watermark_seq,
-            biff8,
-            ooxml_charts,
-            ooxml_revision,
+            biff8: biff8.map(Box::new),
+            ooxml_charts: ooxml_charts.map(Box::new),
+            ooxml_revision: ooxml_revision.map(Box::new),
         };
         if let Some(roster) = &self.host_roster {
             queue_room_change(&self.cmd, roster, None, RoomChange::Message(msg));
@@ -16053,12 +16053,12 @@ fn host_initialized(
                                     (0, "工作表位置已变更".into(), row, col)
                                 }));
                                 if let Some((holder, holder_name, row, col)) = conflict {
-                                    let revert_axis_styles = Some(
+                                    let revert_axis_styles = Some(Box::new(
                                         host_watermark
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner())
                                             .authoritative_axis_revert(sheet, &patch),
-                                    );
+                                    ));
                                     let _ = host_dispatch.push_priority(Cmd::Deliver(
                                         vec![tx.clone()],
                                         RoomChange::Message(Msg::WriteDeny {
@@ -16151,7 +16151,7 @@ fn host_initialized(
                                             first = ch;
                                             false
                                         });
-                                        first
+                                        Box::new(first)
                                     });
                                     let _ = host_dispatch.push_priority(Cmd::Deliver(
                                         vec![tx.clone()],
@@ -19148,7 +19148,7 @@ fn join_session(
                                 col,
                                 revert_ops,
                                 revert_styles,
-                                revert_axis_styles,
+                                revert_axis_styles: revert_axis_styles.map(|b| *b),
                                 revert_merge,
                             });
                         }
@@ -19158,7 +19158,10 @@ fn join_session(
                         Msg::Saved { clock, watermark_seq, biff8, ooxml_charts, ooxml_revision, .. } => {
                             let _ = evt_tx.send(NetEvent::Saved {
                                 acked_op_ts: acked_op_ts_for_reader.load(Ordering::Acquire),
-                                room_id: conn_room_id.clone(), clock, watermark_seq, biff8, ooxml_charts, ooxml_revision,
+                                room_id: conn_room_id.clone(), clock, watermark_seq,
+                                biff8: biff8.map(|b| *b),
+                                ooxml_charts: ooxml_charts.map(|b| *b),
+                                ooxml_revision: ooxml_revision.map(|b| *b),
                             });
                         }
                         Msg::SaveRejected { reason } => {

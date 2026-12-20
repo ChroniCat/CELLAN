@@ -16,7 +16,7 @@ fn put(app: &mut SheetApp, row: u32, text: &str) {
     );
 }
 
-fn setup(ctx: &egui::Context) -> SheetApp {
+fn setup(ctx: &egui::Context) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(ctx, None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;

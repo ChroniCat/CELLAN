@@ -303,11 +303,11 @@ impl SheetApp {
                         }
                         if !finish_only && w.sheet == sheet.identity {
                             let canvas = w.canvas.get_or_insert_with(|| {
-                                Box::new(SheetApp::new_with_prefs(
+                                SheetApp::new_with_prefs(
                                     ctx,
                                     None,
                                     Some(self.app.prefs.clone()),
-                                ))
+                                )
                             });
                             canvas.doc_gen = generation;
                             canvas.doc_uid = w.doc;

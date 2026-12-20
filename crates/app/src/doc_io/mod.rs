@@ -48,9 +48,9 @@ pub(crate) struct DocIoCore<'a> {
     pub(crate) sel_end: &'a mut (u32, u32),
     pub(crate) doc_gen: &'a mut u64,
     pub(crate) doc_uid: &'a mut u64,
-    pub(crate) tasks: &'a mut DocumentTasks,
+    pub(crate) tasks: &'a mut Box<DocumentTasks>,
     pub(crate) net: &'a mut Option<net::Net>,
-    pub(crate) doc: &'a mut DocState,
+    pub(crate) doc: &'a mut Box<DocState>,
     pub(crate) status: &'a mut String,
     pub(crate) workspace: &'a mut AppWorkspaceState,
 }
@@ -315,9 +315,9 @@ mod tests {
         sel_end: (u32, u32),
         doc_gen: u64,
         doc_uid: u64,
-        tasks: DocumentTasks,
+        tasks: Box<DocumentTasks>,
         net: Option<net::Net>,
-        doc: DocState,
+        doc: Box<DocState>,
         status: String,
         workspace: AppWorkspaceState,
         t0: Instant,
@@ -363,7 +363,7 @@ mod tests {
     impl MockDocIoHost {
         fn new() -> Self {
             let wb = Workbook::new_blank();
-            let doc = DocState::new_for_blank(&wb);
+            let doc = Box::new(DocState::new_for_blank(&wb));
             Self {
                 wb,
                 undo: sheetcore::undo::UndoStack::new(),
@@ -372,7 +372,7 @@ mod tests {
                 sel_end: (0, 0),
                 doc_gen: 0,
                 doc_uid: 1,
-                tasks: DocumentTasks::default(),
+                tasks: Box::default(),
                 net: None,
                 doc,
                 status: String::new(),
@@ -682,10 +682,10 @@ mod tests {
                 sel_end: (0, 0),
                 doc_gen: 0,
                 doc_uid: 2,
-                tasks: DocumentTasks::default(),
+                tasks: Box::default(),
                 net: None,
             },
-            state: parked_state,
+            state: Box::new(parked_state),
         })));
         host.workspace.active_tab = 0;
 

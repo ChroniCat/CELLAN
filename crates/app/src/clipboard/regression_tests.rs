@@ -201,7 +201,7 @@ fn clipboard_data_validation_cut_undo_and_redo_are_atomic_across_sheets() {
     assert!(dv::find(&app.wb.sheet(1).dv, 5, 3).unwrap().same_rule(&strict));
 }
 
-fn protected_paste_fixture(ctx: &egui::Context, height: u32) -> (SheetApp, u16) {
+fn protected_paste_fixture(ctx: &egui::Context, height: u32) -> (Box<SheetApp>, u16) {
     use sheetcore::style::CellStyle;
     crate::clear_test_clipboard();
     let mut app = SheetApp::new_with_context(ctx, None);
@@ -3643,7 +3643,7 @@ fn m3a_filtered_visible_rows_equivalence_across_paste_special_sparse_and_fill() 
     let (mut c, src_sid, hidden_sid) = make_filtered();
     c.sel = (0, 1);
     c.sel_end = (4, 1);
-    crate::fill_ops::fill_cmd(&mut c, true);
+    crate::fill_ops::fill_cmd(&mut *c, true);
     assert_filtered(&c, src_sid, hidden_sid, "fill_cmd_filtered");
 }
 
@@ -3756,7 +3756,7 @@ fn m3a_cut_move_equivalence_between_clipboard_cut_and_border_drag() {
     let (mut drag_app, _) = build();
     drag_app.sel = (0, 0);
     drag_app.sel_end = (0, 1);
-    crate::fill_ops::move_selection_by(&mut drag_app, 2, 2);
+    crate::fill_ops::move_selection_by(&mut *drag_app, 2, 2);
 
     // Verify both apps match across all 10 attribute classes & undo/redo!
     for (name, app) in [("clipboard_cut", &mut cut_app), ("border_drag", &mut drag_app)] {
@@ -5345,7 +5345,7 @@ fn filtered_select_all_cross_workbook_paste_preserves_vlookup_links_and_roundtri
     app.clip_copy(false, &ctx);
     assert!(app.clipboard.clip.as_ref().unwrap().deferred.is_some());
 
-    crate::doc_io::tabs::create_from_template(&mut app, 0);
+    crate::doc_io::tabs::create_from_template(&mut *app, 0);
     assert_eq!(app.workspace.tabs.len(), 2);
     assert!(app.is_cross_doc_clip());
     app.sel = (0, 0);
@@ -5389,9 +5389,9 @@ fn filtered_select_all_cross_workbook_paste_preserves_vlookup_links_and_roundtri
     }
 
     // Live cross-tab update: edit price in Source Book A and switch back to Book B.
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
     app.wb.sheet_mut(1).set(1, 1, number(15.25));
-    crate::doc_io::tabs::switch_tab(&mut app, 1);
+    crate::doc_io::tabs::switch_tab(&mut *app, 1);
     sheetcore::formula::recalc_all(&mut app.wb);
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(15.25));
     assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(15.25));
@@ -5434,7 +5434,7 @@ fn filtered_select_all_cross_workbook_paste_preserves_vlookup_links_and_roundtri
     unsaved_app.sel = (0, 0);
     unsaved_app.sel_end = (sheetcore::sync::MAX_ROWS - 1, sheetcore::sync::MAX_COLS - 1);
     unsaved_app.clip_copy(false, &ctx);
-    crate::doc_io::tabs::create_from_template(&mut unsaved_app, 0);
+    crate::doc_io::tabs::create_from_template(&mut *unsaved_app, 0);
     unsaved_app.sel = (0, 0);
     unsaved_app.sel_end = (0, 0);
     unsaved_app.clip_paste(false, None);
@@ -5509,7 +5509,7 @@ fn cross_workbook_paste_special_wps_variants_xmlss_and_guards() {
     );
 
     // Open Book B (saved path matches Book A's link `[1]`, with local sheet `本地价`).
-    crate::doc_io::tabs::create_from_template(&mut app, 0);
+    crate::doc_io::tabs::create_from_template(&mut *app, 0);
     app.wb.path = Some(book_b_path);
     let mut local_prices = Sheet::new("本地价");
     local_prices.set(0, 0, Cell { value: Value::Text("P1".into()), formula: None });
@@ -5561,7 +5561,7 @@ fn cross_workbook_paste_special_wps_variants_xmlss_and_guards() {
 
     // 5) Small filtered XMLSS paste (`parse_sparse` -> `paste_sparse_xmlss_ext`) at row 10
     //    on a fresh blank tab resolves `[源表.xlsx]` against parked Tab 0 without `#REF!`.
-    crate::doc_io::tabs::create_from_template(&mut app, 0);
+    crate::doc_io::tabs::create_from_template(&mut *app, 0);
     let parsed_xmlss = sheetcore::clipboard_xmlss::parse_sparse(&small_xmlss).expect("parse filtered XMLSS");
     app.sel = (0, 0);
     app.sel_end = (0, 0);
@@ -5573,12 +5573,12 @@ fn cross_workbook_paste_special_wps_variants_xmlss_and_guards() {
     assert_eq!(app.wb.sheet(0).formula_of(0, 2), Some("=VLOOKUP(A1,'[1]单价表'!A:B,2,0)"));
 
     // 6) Unfiltered Select-All cross-workbook paste (routed from full-column shortcut) also qualifies links.
-    crate::doc_io::tabs::switch_tab(&mut app, 0);
+    crate::doc_io::tabs::switch_tab(&mut *app, 0);
     app.wb.sheet_mut(0).hidden_rows.clear();
     app.sel = (0, 0);
     app.sel_end = (sheetcore::sync::MAX_ROWS - 1, sheetcore::sync::MAX_COLS - 1);
     app.clip_copy(false, &ctx);
-    crate::doc_io::tabs::create_from_template(&mut app, 0);
+    crate::doc_io::tabs::create_from_template(&mut *app, 0);
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.clip_paste(false, None);
@@ -5586,14 +5586,14 @@ fn cross_workbook_paste_special_wps_variants_xmlss_and_guards() {
     assert_eq!(app.wb.sheet(0).value(519, 1), Value::Number(77.5));
 
     // 7) Purely local formulas pasted across workbooks must NOT allocate any spurious `wb.links`.
-    crate::doc_io::tabs::create_from_template(&mut app, 0);
+    crate::doc_io::tabs::create_from_template(&mut *app, 0);
     app.wb.sheet_mut(0).set(0, 0, number(21.0));
     app.wb.sheet_mut(0).set(0, 1, formula("=A1*2"));
     sheetcore::formula::recalc_all(&mut app.wb);
     app.sel = (0, 0);
     app.sel_end = (sheetcore::sync::MAX_ROWS - 1, sheetcore::sync::MAX_COLS - 1);
     app.clip_copy(false, &ctx);
-    crate::doc_io::tabs::create_from_template(&mut app, 0);
+    crate::doc_io::tabs::create_from_template(&mut *app, 0);
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.clip_paste(false, None);
@@ -5635,7 +5635,7 @@ fn cross_workbook_filtered_paste_syncs_external_links_and_cells_in_collab_room()
     host.clip_copy(false, &ctx);
 
     // Tab 1 on host: new shared room workbook joined by a live Guest peer.
-    crate::doc_io::tabs::create_from_template(&mut host, 0);
+    crate::doc_io::tabs::create_from_template(&mut *host, 0);
     let (host_net, port) = crate::net::host_for_test(1, "Host", "共享新表.xlsx", "pw123");
     let mut host_peer = Peer::new(1);
     host_peer.seed_workbook(&host.wb);

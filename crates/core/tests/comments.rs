@@ -352,12 +352,12 @@ fn meta_edit_and_sheet_snapshot_undo_threads_and_emit_sync() {
     let sync_undo = undo.take_meta_sync();
     assert!(matches!(sync_undo.as_slice(), [(0, SheetMetaKind::ThreadChange {
         row: 2, col: 3, before: Some(before), after: None, legacy_note: None, ..
-    })] if before == &tc));
+    })] if before.as_ref() == &tc));
 
     undo.redo(&mut wb.sheets, |_, _, _, _| true).expect("重做线程批注");
     assert_eq!(wb.sheet(0).threads.get(&CellRef::new(2, 3)), Some(&tc));
     let sync_redo = undo.take_meta_sync();
-    assert!(sync_redo.iter().any(|(_, k)| matches!(k, SheetMetaKind::ThreadChange { row: 2, col: 3, after: Some(t), .. } if t == &tc)));
+    assert!(sync_redo.iter().any(|(_, k)| matches!(k, SheetMetaKind::ThreadChange { row: 2, col: 3, after: Some(t), .. } if t.as_ref() == &tc)));
 
     // SheetSnapshot 删除工作表后恢复，必须还原 notes 与 threads
     let snap = snapshot_sheet(wb.sheet(0), 0);
@@ -387,7 +387,7 @@ fn review_183_issue_17_wire_budget_counts_escaped_text_across_both_versions() {
     });
     assert!(history.next_thread_sync_error(false, true).is_some());
     assert!(!SheetMetaKind::ThreadChange {
-        row: 0, col: 0, before: Some(tc.clone()), after: Some(tc), before_note: None, legacy_note: None,
+        row: 0, col: 0, before: Some(Box::new(tc.clone())), after: Some(Box::new(tc)), before_note: None, legacy_note: None,
     }.valid(0));
 }
 

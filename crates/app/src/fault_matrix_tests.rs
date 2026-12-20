@@ -6,7 +6,7 @@ use sheetcore::structural::Structural;
 use sheetcore::tx::{CellBatchIntent, CellWrite};
 use std::path::Path;
 
-fn open(path: &Path, index: usize) -> SheetApp {
+fn open(path: &Path, index: usize) -> Box<SheetApp> {
     let mut p = app();
     p.app.my_name = format!("editor-{index}");
     p.workspace.has_open_workbook = true;
@@ -23,7 +23,7 @@ fn host(p: &SheetApp) -> bool {
     p.net.as_ref().is_some_and(|n| n.hosting)
 }
 
-fn joined(peers: &[SheetApp], room: &str) -> bool {
+fn joined(peers: &[Box<SheetApp>], room: &str) -> bool {
     peers.iter().filter(|p| host(p)).count() == 1
         && peers.iter().all(|p| {
             p.net.as_ref().is_some_and(|n| {
@@ -41,7 +41,7 @@ fn joined(peers: &[SheetApp], room: &str) -> bool {
         })
 }
 
-fn poll(peers: &mut [SheetApp], ctx: &egui::Context, monitor: bool) {
+fn poll(peers: &mut [Box<SheetApp>], ctx: &egui::Context, monitor: bool) {
     for p in peers {
         p.poll_net();
         p.drain_collab_outbox_frame();
@@ -61,10 +61,10 @@ fn poll(peers: &mut [SheetApp], ctx: &egui::Context, monitor: bool) {
 }
 
 fn wait(
-    peers: &mut [SheetApp],
+    peers: &mut [Box<SheetApp>],
     ctx: &egui::Context,
     phase: &str,
-    mut condition: impl FnMut(&mut [SheetApp]) -> bool,
+    mut condition: impl FnMut(&mut [Box<SheetApp>]) -> bool,
 ) {
     let t = Instant::now();
     loop {
@@ -139,20 +139,20 @@ fn ledger(wb: &Workbook, expected: &[i32], shifted: bool, amount: i32) -> bool {
 
 // The save callback can enqueue a separate vault job. Give the UI its
 // result before the host leaves, without adding vault time to the XLSX timer.
-fn drain_backups(peers: &mut [SheetApp], ctx: &egui::Context) {
+fn drain_backups(peers: &mut [Box<SheetApp>], ctx: &egui::Context) {
     wait(peers, ctx, "backup_drained", |ps| {
         ps.iter().all(|p| !p.app.backup_center.is_busy())
     });
 }
 
 fn autosave(
-    peers: &mut [SheetApp],
+    peers: &mut [Box<SheetApp>],
     ctx: &egui::Context,
     path: &Path,
     expected: &[i32],
     amount: i32,
 ) {
-    let h = peers.iter().position(host).unwrap();
+    let h = peers.iter().position(|p| host(p)).unwrap();
     assert!(peers[h].wb.dirty);
     peers[h].app.autosave = true;
     let mut started = false;

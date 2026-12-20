@@ -1961,7 +1961,7 @@ mod idle_watch_tests {
         // 1. 首次空闲轮询启动单个常驻线程并加载初始缓存值 10.0
         assert!(
             wait_until(Duration::from_secs(5), || {
-                poll_auto_xlinks(&mut app, &ctx);
+                poll_auto_xlinks(&mut *app, &ctx);
                 app.wb.links[0].cache.get(&(0, 0, 0)) == Some(&Value::Number(10.0))
             }),
             "常驻外部链接线程应自动读取初始外部值 10.0"
@@ -1989,7 +1989,7 @@ mod idle_watch_tests {
         // 排空初始同步产生的重绘请求，进入稳态空闲
         for _ in 0..3 {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                poll_auto_xlinks(&mut app, ctx);
+                poll_auto_xlinks(&mut *app, ctx);
             });
         }
 
@@ -2000,7 +2000,7 @@ mod idle_watch_tests {
 
         for _ in 0..10 {
             let out = ctx.run(egui::RawInput::default(), |ctx| {
-                poll_auto_xlinks(&mut app, ctx);
+                poll_auto_xlinks(&mut *app, ctx);
             });
             assert_eq!(
                 out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
@@ -2038,7 +2038,7 @@ mod idle_watch_tests {
         // 3. 编辑态零克隆验证
         app.begin_edit(Some("=1+2".into()));
         for _ in 0..5 {
-            poll_auto_xlinks(&mut app, &ctx);
+            poll_auto_xlinks(&mut *app, &ctx);
         }
         assert_eq!(
             TEST_THREAD_POLL_CAPTURE_CLONES.with(|c| c.get()),
@@ -2059,7 +2059,7 @@ mod idle_watch_tests {
         );
         assert!(
             wait_until(Duration::from_secs(2), || {
-                poll_auto_xlinks(&mut app, &ctx);
+                poll_auto_xlinks(&mut *app, &ctx);
                 app.wb.links[0].cache.get(&(0, 0, 0)) == Some(&Value::Number(55.0))
             }),
             "收到唤醒后 poll_auto_xlinks 应将外部缓存更新为 55.0"
@@ -2067,7 +2067,7 @@ mod idle_watch_tests {
 
         // 5. 清除外部链接后常驻后台线程必须立刻干净退出（M9 无线程泄漏）
         app.wb.links.clear();
-        poll_auto_xlinks(&mut app, &ctx);
+        poll_auto_xlinks(&mut *app, &ctx);
         assert!(app.app.xlink_bg_rx.is_none());
         assert!(
             wait_until(Duration::from_secs(2), || exited.load(Ordering::Acquire)),
@@ -2110,7 +2110,7 @@ mod idle_watch_tests {
 
         // 启动常驻监测并等待完成至少 3 轮探测
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            poll_auto_xlinks(&mut app, ctx);
+            poll_auto_xlinks(&mut *app, ctx);
         });
         let (ticks, exited) = match app.app.xlink_bg_rx.as_ref() {
             Some(XlinkWatch {
@@ -2126,7 +2126,7 @@ mod idle_watch_tests {
         wake_hits.store(0, Ordering::Release);
         for _ in 0..5 {
             let out = ctx.run(egui::RawInput::default(), |ctx| {
-                poll_auto_xlinks(&mut app, ctx);
+                poll_auto_xlinks(&mut *app, ctx);
             });
             assert_eq!(
                 out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,

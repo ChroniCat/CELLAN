@@ -58,7 +58,7 @@ fn make_chart_workbook() -> Workbook {
     wb
 }
 
-fn make_app_with_wb(wb: Workbook, name: &str) -> SheetApp {
+fn make_app_with_wb(wb: Workbook, name: &str) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
@@ -76,7 +76,7 @@ fn join_invite_guest(
     addr: &str,
     pw: &str,
     doc_title: &str,
-) -> SheetApp {
+) -> Box<SheetApp> {
     let mut guest = make_app_with_wb(Workbook::new_blank(), name);
     guest.dialogs.collab_chart_app.join_addr = addr.into();
     guest.doc.collab.room_password = pw.into();

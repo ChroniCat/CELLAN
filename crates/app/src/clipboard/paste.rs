@@ -3413,7 +3413,7 @@ impl SheetApp {
         } else {
             (si, target, 0)
         };
-        let intent = sheetcore::tx::TxIntent::InsertCopiedAxis(
+        let intent = sheetcore::tx::TxIntent::InsertCopiedAxis(Box::new(
             sheetcore::tx::InsertCopiedAxisIntent {
                 sheet: si,
                 is_col,
@@ -3426,7 +3426,7 @@ impl SheetApp {
                 axis_styles,
                 clear_source,
             },
-        );
+        ));
         if let Err(err) = self.execute_local_tx(intent, Some(label.clone()), focus) {
             self.status = err.message().into();
             return;

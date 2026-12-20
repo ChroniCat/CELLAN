@@ -805,7 +805,7 @@ pub(crate) fn other_document_paths(host: &impl DocIoHost, owner: usize) -> Vec<P
         }
         let (wb, tasks) = match tab {
             TabSlot::Active => (c.wb, c.tasks),
-            TabSlot::Parked(doc) => (&doc.core.wb, &doc.core.tasks),
+            TabSlot::Parked(doc) => (&doc.core.wb, doc.core.tasks.as_ref()),
         };
         paths.extend(wb.path.iter().chain(tasks.open_path.iter()).cloned());
         paths.extend(tasks.saving.iter().map(|save| save.target.clone()));
@@ -2403,7 +2403,7 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
                     doc.core.doc_uid,
                     false,
                     &doc.core.wb,
-                    &doc.core.tasks,
+                    doc.core.tasks.as_ref(),
                     doc.core.net.as_ref(),
                     &doc.state.collab,
                     doc.state.load.load_diag.as_ref(),

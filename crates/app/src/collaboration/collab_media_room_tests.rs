@@ -63,7 +63,7 @@ fn make_picture(part: &str, name: &str, row: u32, payload: Vec<u8>) -> Picture {
     }
 }
 
-fn make_app_with_wb(wb: Workbook, name: &str) -> SheetApp {
+fn make_app_with_wb(wb: Workbook, name: &str) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
     app.workspace.show_start = false;
     app.workspace.has_open_workbook = true;
@@ -75,7 +75,7 @@ fn make_app_with_wb(wb: Workbook, name: &str) -> SheetApp {
     app
 }
 
-fn make_invite_guest(invite: &str, name: &str) -> SheetApp {
+fn make_invite_guest(invite: &str, name: &str) -> Box<SheetApp> {
     let mut guest = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
     guest.workspace.show_start = true;
     guest.workspace.has_open_workbook = false;
@@ -1293,7 +1293,7 @@ fn collab_media_m9_lifecycle_cancel_stale_conn_gen_parked_backfill_and_zero_leak
         |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
     );
     // Open a fresh local tab 1 so tab 0 (the remote collab guest) is parked in background!
-    crate::doc_io::tabs::open_in_new_tab(&mut multi, std::path::PathBuf::new());
+    crate::doc_io::tabs::open_in_new_tab(&mut *multi, std::path::PathBuf::new());
     assert_eq!(multi.workspace.active_tab, 1);
     assert!(multi.workspace.tabs.len() >= 2);
     poll_until(
@@ -1316,7 +1316,7 @@ fn collab_media_m9_lifecycle_cancel_stale_conn_gen_parked_backfill_and_zero_leak
         },
     );
     // Switch back to tab 0 and verify all 10 pictures match exact SHA-256!
-    crate::doc_io::tabs::switch_tab(&mut multi, 0);
+    crate::doc_io::tabs::switch_tab(&mut *multi, 0);
     for (i, pic) in multi.wb.sheet(0).pictures.iter().enumerate() {
         assert_eq!(
             MediaDigest::of_bytes(pic.data.as_ref().unwrap()).sha256,
@@ -1880,7 +1880,7 @@ fn collab_media_dispimg_viewport_invalidation_notice_isolation_and_failed_save_g
     assert!(guest.wb.unhydrated_picture_parts().is_empty());
     let blocked_disp_path = env.path("must_not_save_failed_dispimg.xlsx");
     let target = sheetcore::xlsx::SaveTarget::new_file(&blocked_disp_path).unwrap();
-    crate::doc_io::save::resume_deferred_media_save(&mut guest, true, Some(target));
+    crate::doc_io::save::resume_deferred_media_save(&mut *guest, true, Some(target));
     assert!(
         guest.tasks.saving.is_none() && !blocked_disp_path.exists(),
         "failed DISPIMG cell_image (failed_count > 0) must fail closed on Save-As"

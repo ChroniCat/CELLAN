@@ -2317,4 +2317,169 @@ mod xlfn_table_tests {
             assert_eq!(fast.as_ref(), slow, "mismatch for {f}");
         }
     }
+
+    #[test]
+    fn core_enum_size_of_ratchets() {
+        use std::mem::size_of;
+
+        // Core enum variant-skew ratchets (x86_64):
+        // Before boxing: SheetTabIntent=2864, TxIntent=2864, TxPatch=1320,
+        // undo::Entry=800, SheetMetaKind=208, Msg=240.
+        let sheet_tab_intent = size_of::<crate::tx::SheetTabIntent>();
+        let tx_intent = size_of::<crate::tx::TxIntent>();
+        let tx_patch = size_of::<crate::tx::TxPatch>();
+        let sheet_meta_kind = size_of::<crate::sync::SheetMetaKind>();
+        let msg = size_of::<crate::sync::Msg>();
+        let undo_entry = crate::undo::entry_size_diagnostics()
+            .into_iter()
+            .find_map(|(name, sz)| (name == "Entry").then_some(sz))
+            .expect("Entry size diagnostic must be present");
+
+        assert!(
+            sheet_tab_intent <= 64,
+            "SheetTabIntent grew to {sheet_tab_intent}B (cap 64B); box large payloads like Box<Sheet>"
+        );
+        assert!(
+            tx_intent <= 96,
+            "TxIntent grew to {tx_intent}B (cap 96B); box large intent variants"
+        );
+        assert!(
+            tx_patch <= 136,
+            "TxPatch grew to {tx_patch}B (cap 136B); box large patch variants"
+        );
+        assert!(
+            undo_entry <= 128,
+            "undo::Entry grew to {undo_entry}B (cap 128B); keep large payloads boxed"
+        );
+        assert!(
+            sheet_meta_kind <= 104,
+            "SheetMetaKind grew to {sheet_meta_kind}B (cap 104B); keep large thread/note payloads boxed"
+        );
+        assert!(
+            msg <= 216,
+            "Msg grew to {msg}B (cap 216B); box large optional receipt/revert payloads"
+        );
+    }
+
+    #[test]
+    fn core_boxed_enums_serde_wire_compat() {
+        use crate::sync::{decode_msg_compact, encode_msg_compact, Msg, SheetMetaKind};
+        use crate::tx::TxPatch;
+        use serde_json::json;
+
+        // 1. Legacy unboxed JSON for SheetMetaKind::{ThreadChange, ThreadReply, ThreadResolve}
+        let thread_change_json = json!({
+            "ThreadChange": {
+                "row": 3,
+                "col": 5,
+                "before": {
+                    "r": 3, "c": 5, "resolved": false,
+                    "entries": [{"id": "e1", "author": "Alice", "timestamp": "2026-01-01T00:00:00Z", "text": "hello"}]
+                },
+                "after": {
+                    "r": 3, "c": 5, "resolved": true,
+                    "entries": [{"id": "e1", "author": "Alice", "timestamp": "2026-01-01T00:00:00Z", "text": "hello"}]
+                },
+                "before_note": {"r": 3, "c": 5, "text": "old note", "author": "Bob"},
+                "legacy_note": {"r": 3, "c": 5, "text": "legacy", "author": "Carol"}
+            }
+        });
+        let decoded_tc: SheetMetaKind = serde_json::from_value(thread_change_json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&decoded_tc).unwrap(), thread_change_json);
+
+        let thread_reply_json = json!({
+            "ThreadReply": {
+                "row": 1,
+                "col": 2,
+                "seed_root": {"id": "r0", "author": "Alice", "timestamp": "", "text": "root"},
+                "entry": {"id": "r1", "author": "Bob", "timestamp": "", "text": "reply"}
+            }
+        });
+        let decoded_tr: SheetMetaKind = serde_json::from_value(thread_reply_json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&decoded_tr).unwrap(), thread_reply_json);
+
+        let thread_resolve_json = json!({
+            "ThreadResolve": {
+                "row": 4,
+                "col": 6,
+                "seed_root": {"id": "r0", "author": "Alice", "timestamp": "", "text": "root"},
+                "resolved": true
+            }
+        });
+        let decoded_res: SheetMetaKind = serde_json::from_value(thread_resolve_json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&decoded_res).unwrap(), thread_resolve_json);
+
+        // 2. Legacy unboxed JSON & compact_v3 roundtrip for Msg::Saved and Msg::WriteDeny
+        let saved_json = json!({
+            "t": "Saved",
+            "site": 1,
+            "clock": 42,
+            "watermark_seq": 99,
+            "biff8": {
+                "prev_source": vec![1u8; 32],
+                "new_source": vec![2u8; 32]
+            },
+            "ooxml_charts": {
+                "assigned_parts": [["Sheet1", 0, "xl/charts/chart1.xml", "xl/drawings/drawing1.xml"]]
+            },
+            "ooxml_revision": {
+                "previous": vec![3u8; 32],
+                "saved": vec![4u8; 32]
+            }
+        });
+        let saved_msg: Msg = serde_json::from_value(saved_json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&saved_msg).unwrap(), saved_json);
+        let saved_compact = encode_msg_compact(&saved_msg);
+        let saved_back = decode_msg_compact(&saved_compact).expect("compact Saved decode");
+        assert_eq!(serde_json::to_value(&saved_back).unwrap(), saved_json);
+
+        let bold_style = serde_json::to_value(crate::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let write_deny_json = json!({
+            "t": "WriteDeny",
+            "holder": 2,
+            "holder_name": "Peer",
+            "sheet": 0,
+            "row": 1,
+            "col": 2,
+            "revert_ops": [],
+            "revert_styles": [],
+            "revert_axis_styles": {
+                "rows": [[1, bold_style]],
+                "cols": []
+            }
+        });
+        let deny_msg: Msg = serde_json::from_value(write_deny_json.clone()).unwrap();
+        let deny_reencoded = serde_json::to_value(&deny_msg).unwrap();
+        assert_eq!(deny_reencoded["t"], "WriteDeny");
+        assert_eq!(deny_reencoded["revert_axis_styles"]["rows"][0][0], 1);
+        assert_eq!(deny_reencoded["revert_axis_styles"]["rows"][0][1]["bold"], true);
+        let deny_compact = encode_msg_compact(&deny_msg);
+        let deny_back = decode_msg_compact(&deny_compact).expect("compact WriteDeny decode");
+        assert_eq!(serde_json::to_value(&deny_back).unwrap(), deny_reencoded);
+
+        // 3. TxPatch untagged serde roundtrip for boxed variants
+        let table_patch = TxPatch::from(crate::table_sync::TablePatch {
+            table_op: crate::table_sync::TablePatchOp::ConvertToRange,
+            table_sheet: 0,
+            sheet_names: vec![(0, "Sheet1".into())],
+            sheet_tables: Vec::new(),
+            before_filter: None,
+            after_filter: None,
+            filter_changed: false,
+            style_palette: std::sync::Arc::from([]),
+            cells: Vec::new(),
+            rich: Vec::new(),
+            table_name: "Table1".into(),
+            affected_range: (0, 0, 2, 2),
+            label: String::new(),
+        });
+        let encoded_patch = serde_json::to_value(&table_patch).unwrap();
+        assert_eq!(encoded_patch["table_op"], "ConvertToRange");
+        let decoded_patch: TxPatch = serde_json::from_value(encoded_patch.clone()).unwrap();
+        assert_eq!(decoded_patch, table_patch);
+    }
 }
