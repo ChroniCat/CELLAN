@@ -179,7 +179,11 @@ fn sparse_cell_shift_tx_revision_deltas_coord_rev_and_conflict_guard() {
     assert!(matches!(commit.delta, TxDelta::SparseShift { .. }));
     assert!(!commit.effects.structural);
     assert!(commit.effects.coord_changed);
-    assert_eq!(commit.effects.recalc, RecalcScope::Full);
+    assert!(!commit.effects.invalidate_deps);
+    assert_eq!(
+        commit.effects.recalc,
+        RecalcScope::Cells(vec![(0, 1, 0), (0, 2, 0), (0, 3, 0), (1, 0, 0)])
+    );
     assert_eq!(commit.effects.touched_sheets, vec![0, 1]);
     // Revision deltas must include moved target cells AND rewritten cross-sheet formula.
     assert!(
@@ -244,6 +248,107 @@ fn sparse_cell_shift_tx_revision_deltas_coord_rev_and_conflict_guard() {
     let depth_before = undo.depth();
     assert_eq!(undo.push_tx(empty_commit), 0);
     assert_eq!(undo.depth(), depth_before);
+}
+
+#[test]
+fn f08_cell_shift_incremental_recalc_and_defined_name_safety() {
+    use sheetcore::formula::deps::Deps;
+    use sheetcore::formula::{recalc_all_force, recalc_dirty};
+
+    // 1. Branch 2 (SparseShift): incremental RecalcScope::Cells + invalidate_deps == false
+    //    matches full recalculation including cross-sheet formulas and position-sensitive =ROW().
+    {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "S".into();
+        wb.sheets[0].set(0, 0, num(10.0));
+        wb.sheets[0].set(1, 0, num(20.0));
+        wb.sheets[0].set(2, 0, fml("=ROW()"));
+        wb.sheets[0].set(0, 1, fml("=SUM(A1:A3)"));
+        let mut other = Sheet::new("Other");
+        other.set(0, 0, fml("=SUM(S!A1:A3)"));
+        wb.sheets.push(other);
+        recalc_all_force(&mut wb);
+        let mut deps = Deps::build_after_recalc(&wb);
+
+        let op = CellShift::new((1, 0, 1, 0), CellShiftDir::Vertical, true);
+        let commit = WorkbookTx::execute(&mut wb, TxIntent::from_cell_shift(0, &op), (0, 1, 0)).unwrap();
+        assert!(matches!(commit.delta, TxDelta::SparseShift { .. }));
+        assert!(!commit.effects.invalidate_deps);
+        let RecalcScope::Cells(keys) = &commit.effects.recalc else {
+            panic!("expected RecalcScope::Cells, got {:?}", commit.effects.recalc);
+        };
+        for &k in keys {
+            deps.update_cell(&wb, k);
+        }
+        recalc_dirty(&mut wb, &deps, keys);
+
+        let mut oracle = wb.clone();
+        recalc_all_force(&mut oracle);
+        assert_eq!(wb.sheets[0].value(3, 0), Value::Number(4.0));
+        assert_eq!(wb.sheets[0].value(0, 1), oracle.sheets[0].value(0, 1));
+        assert_eq!(wb.sheets[1].value(0, 0), oracle.sheets[1].value(0, 0));
+    }
+
+    // 2. Branch 1 with defined-name mutation: MUST stay RecalcScope::Full + invalidate_deps == true
+    //    so formulas referencing the defined name (whose text did not change) never miss recalc.
+    {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "S".into();
+        wb.sheets[0].set(0, 0, num(10.0));
+        wb.sheets[0].set(1, 0, num(20.0));
+        wb.sheets[0].set(2, 0, num(30.0));
+        wb.names.push(("MySum".into(), None, "S!$A$1:$A$3".into()));
+        wb.sheets[0].set(0, 1, fml("=SUM(MySum)"));
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(60.0));
+
+        let op = CellShift::new((1, 0, 1, 0), CellShiftDir::Vertical, true);
+        let commit = WorkbookTx::execute(&mut wb, TxIntent::from_cell_shift(0, &op), (0, 1, 0)).unwrap();
+        assert!(matches!(commit.delta, TxDelta::Structure(_)));
+        assert_eq!(wb.names[0].2, "S!$A$1:$A$4");
+        assert!(commit.effects.invalidate_deps, "name change must invalidate deps");
+        assert_eq!(commit.effects.recalc, RecalcScope::Full, "name change must trigger full recalc");
+
+        recalc_all_force(&mut wb);
+        let deps = Deps::build_after_recalc(&wb);
+        // Edit the newly expanded cell A4 (now part of MySum = S!$A$1:$A$4): B1 must recalculate.
+        wb.sheets[0].set(3, 0, num(100.0));
+        recalc_dirty(&mut wb, &deps, &[(0, 3, 0)]);
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(130.0));
+    }
+
+    // 3. Branch 1 without defined-name change (only a cell Note moves): incremental recalc!
+    {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "S".into();
+        wb.sheets[0].set(0, 0, num(5.0));
+        wb.sheets[0].set(1, 0, num(7.0));
+        wb.sheets[0].notes.insert(
+            CellRef::new(1, 0),
+            Note { r: 1, c: 0, author: "u".into(), text: "note".into() },
+        );
+        wb.names.push(("Untouched".into(), None, "S!$Z$1:$Z$3".into()));
+        wb.sheets[0].set(0, 1, fml("=SUM(A1:A2)"));
+        recalc_all_force(&mut wb);
+
+        let op = CellShift::new((1, 0, 1, 0), CellShiftDir::Vertical, true);
+        let commit = WorkbookTx::execute(&mut wb, TxIntent::from_cell_shift(0, &op), (0, 1, 0)).unwrap();
+        assert!(matches!(commit.delta, TxDelta::Structure(_)));
+        assert!(!commit.effects.invalidate_deps, "unchanged names must keep deps");
+        assert!(matches!(commit.effects.recalc, RecalcScope::Cells(_)));
+    }
+
+    // 4. precision_as_displayed == true forces Full + invalidate_deps even in Branch 2.
+    {
+        let mut wb = Workbook::new_blank();
+        wb.precision_as_displayed = true;
+        wb.sheets[0].set(1, 0, num(1.234));
+        let op = CellShift::new((1, 0, 1, 0), CellShiftDir::Vertical, true);
+        let commit = WorkbookTx::execute(&mut wb, TxIntent::from_cell_shift(0, &op), (0, 1, 0)).unwrap();
+        assert!(matches!(commit.delta, TxDelta::SparseShift { .. }));
+        assert!(commit.effects.invalidate_deps);
+        assert_eq!(commit.effects.recalc, RecalcScope::Full);
+    }
 }
 
 #[test]

@@ -1856,7 +1856,8 @@ try {
         "edit_regression_tests::ctx_head_wps_stats_strip_copy_formulas_protection_and_xlsx_roundtrip",
         "edit_regression_tests::ctx_head_wps_copied_axis_freeze_sort_filter_and_collab_sync",
         "grid_render_cache::tests::cf_worker_resubmits_when_cf_definitions_change_with_same_cell_version",
-        "wps_regression_tests::highlight_duplicates_whole_column_empty_multi_sel_case_insensitive_and_roundtrip")
+        "wps_regression_tests::highlight_duplicates_whole_column_empty_multi_sel_case_insensitive_and_roundtrip",
+        "cell_shift::track_d_tests::f08_shift_cells_preserves_deps_on_sparse_shift_and_recalcs_defined_name_formulas")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

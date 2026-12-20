@@ -4716,7 +4716,27 @@ impl WorkbookTx {
             ..TxCollabSync::default()
         };
 
+        const MAX_INCREMENTAL_SHIFT_RECALC_KEYS: usize = 500_000;
+        let cell_shift_recalc_scope =
+            |deltas: &[CellDelta], force_full: bool| -> (RecalcScope, bool) {
+                if force_full || deltas.len() > MAX_INCREMENTAL_SHIFT_RECALC_KEYS {
+                    return (RecalcScope::Full, true);
+                }
+                if deltas.is_empty() {
+                    return (RecalcScope::None, false);
+                }
+                let mut keys: Vec<(usize, u32, u32)> =
+                    deltas.iter().map(|d| (d.sheet, d.row, d.col)).collect();
+                keys.sort_unstable();
+                keys.dedup();
+                (RecalcScope::Cells(keys), false)
+            };
+
         if let Some(before) = before_meta.filter(|s| s.cell_shift_changed_metadata(wb)) {
+            let (recalc, invalidate_deps) = cell_shift_recalc_scope(
+                &deltas,
+                wb.precision_as_displayed || before.names_changed(wb),
+            );
             touched_sheets.extend(before.foreign_sheets());
             touched_sheets.sort_unstable();
             touched_sheets.dedup();
@@ -4729,8 +4749,8 @@ impl WorkbookTx {
                 changes,
                 collab_sync,
                 effects: TxEffects {
-                    recalc: RecalcScope::Full,
-                    invalidate_deps: true,
+                    recalc,
+                    invalidate_deps,
                     invalidate_render_caches: true,
                     coord_changed: true,
                     structural: true,
@@ -4743,6 +4763,8 @@ impl WorkbookTx {
                 by_site: 0,
             })
         } else {
+            let (recalc, invalidate_deps) =
+                cell_shift_recalc_scope(&deltas, wb.precision_as_displayed);
             touched_sheets.sort_unstable();
             touched_sheets.dedup();
             let mut id_indices: Vec<usize> = deltas
@@ -4767,8 +4789,8 @@ impl WorkbookTx {
                 changes,
                 collab_sync,
                 effects: TxEffects {
-                    recalc: RecalcScope::Full,
-                    invalidate_deps: true,
+                    recalc,
+                    invalidate_deps,
                     invalidate_render_caches: true,
                     coord_changed: true,
                     structural: false,

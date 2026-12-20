@@ -8866,6 +8866,10 @@ impl StructureSnapshot {
         out
     }
 
+    pub(crate) fn names_changed(&self, wb: &Workbook) -> bool {
+        self.names != wb.names
+    }
+
     /// Cell deltas already cover values, formulas and styles. A partial shift
     /// needs structural history only if it also changed other workbook state.
     pub fn cell_shift_changed_metadata(&self, wb: &Workbook) -> bool {
