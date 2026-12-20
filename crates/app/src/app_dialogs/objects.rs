@@ -426,6 +426,8 @@ impl SheetApp {
                     ch.kind,
                 );
                 fresh.anchor = ch.anchor;
+                fresh.placement = ch.placement;
+                fresh.lock_aspect = ch.lock_aspect;
                 fresh.legend = ch.legend;
                 fresh.legend_pos = ch.legend_pos.clone();
                 fresh.show_labels = ch.show_labels;

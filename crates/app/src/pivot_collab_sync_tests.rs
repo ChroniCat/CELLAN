@@ -1605,6 +1605,7 @@ fn pivot_collab_pivot_chart_edit_drag_reorder_delete_and_autorefresh_link_sync()
     });
     // Drag PivotChart on connected guest via `finish_chart_drag`.
     let old_anchor = guest.wb.sheet(0).charts[1].anchor;
+    let old_placement = guest.wb.sheet(0).charts[1].placement;
     let uid_raw = guest.wb.sheet(0).charts[1].uid.raw();
     let new_anchor = (old_anchor.0 + 1, old_anchor.1 + 1, old_anchor.2 + 1, old_anchor.3 + 1);
     guest.bind_layout_drag();
@@ -1614,8 +1615,11 @@ fn pivot_collab_pivot_chart_edit_drag_reorder_delete_and_autorefresh_link_sync()
         start: egui::Pos2::ZERO,
         rect: (0.0, 0.0, 100.0, 100.0),
         anchor: old_anchor,
+        placement: old_placement,
+        lock_aspect: false,
         uid: uid_raw,
-        preview: Some(new_anchor),
+        preview: Some((new_anchor, old_placement)),
+        hud_text: String::new(),
     });
     poll_all(&mut [&mut host, &mut guest], |apps| {
         apps[0].wb.sheet(0).charts[1].anchor == new_anchor

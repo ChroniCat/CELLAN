@@ -542,12 +542,35 @@ impl<'a> GridViewport<'a> {
         )
     }
 
+    pub(super) fn chart_rect_for(
+        &self,
+        anchor: (u32, u32, u32, u32),
+        placement: sheetcore::charts::ChartPlacement,
+    ) -> Rect {
+        let (r1, c1, r2, c2) = anchor;
+        match placement {
+            sheetcore::charts::ChartPlacement::CellFit => Rect::from_min_max(
+                egui::pos2(self.x.position(c1), self.y.position(r1)),
+                egui::pos2(self.x.position(c2), self.y.position(r2)),
+            ),
+            sheetcore::charts::ChartPlacement::FreeSize {
+                col_off,
+                row_off,
+                width_emu,
+                height_emu,
+            } => {
+                let scale = self.zoom / (sheetcore::charts::EMU_PER_PX as f32);
+                let x0 = self.x.position(c1) + (col_off as f32) * scale;
+                let y0 = self.y.position(r1) + (row_off as f32) * scale;
+                let w = ((width_emu as f32) * scale).max(8.0 * self.zoom);
+                let h = ((height_emu as f32) * scale).max(8.0 * self.zoom);
+                Rect::from_min_size(egui::pos2(x0, y0), egui::Vec2::new(w, h))
+            }
+        }
+    }
+
     pub(super) fn chart_rect(&self, ch: &sheetcore::charts::Chart) -> Rect {
-        let (r1, c1, r2, c2) = ch.anchor;
-        Rect::from_min_max(
-            egui::pos2(self.x.position(c1), self.y.position(r1)),
-            egui::pos2(self.x.position(c2), self.y.position(r2)),
-        )
+        self.chart_rect_for(ch.anchor, ch.placement)
     }
 
     /// 可编辑形状/文本框的精确屏幕矩形（完整适配缩放比例、滚动与冻结窗格）。

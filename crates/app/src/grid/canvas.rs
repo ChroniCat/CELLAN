@@ -913,14 +913,15 @@ impl SheetApp {
                     painted_pictures += 1;
                 }
                 let chart = &self.wb.sheet(self.sheet_idx).charts[ci];
-                let (r1, c1, r2, c2) = self.interaction.chart_drag.as_ref()
+                let (anchor, placement) = self
+                    .interaction
+                    .chart_drag
+                    .as_ref()
                     .filter(|d| d.uid == chart.uid.raw())
                     .and_then(|d| d.preview)
-                    .unwrap_or(chart.anchor);
-                let rect = Rect::from_min_max(
-                    egui::pos2(view.x.position(c1), view.y.position(r1)),
-                    egui::pos2(view.x.position(c2), view.y.position(r2)),
-                );
+                    .unwrap_or((chart.anchor, chart.placement));
+                let (r1, c1, r2, c2) = anchor;
+                let rect = view.chart_rect_for(anchor, placement);
                 if rect.intersects(clip) {
                     let p2 = painter.with_clip_rect(clip);
                     let dark_canvas = grid_pal.is_dark_canvas();
@@ -2109,8 +2110,11 @@ impl SheetApp {
                                     start: pos,
                                     rect: (r.left(), r.top(), r.right(), r.bottom()),
                                     anchor: ch.anchor,
+                                    placement: ch.placement,
+                                    lock_aspect: ch.lock_aspect,
                                     uid: ch.uid.raw(),
                                     preview: None,
+                                    hud_text: String::new(),
                                 });
                             }
                         }
@@ -2132,8 +2136,11 @@ impl SheetApp {
                                             start: pos,
                                             rect: (r.left(), r.top(), r.right(), r.bottom()),
                                             anchor: ch.anchor,
+                                            placement: ch.placement,
+                                            lock_aspect: ch.lock_aspect,
                                             uid: ch.uid.raw(),
                                             preview: None,
+                                            hud_text: String::new(),
                                         },
                                     )
                                 })
@@ -2149,6 +2156,22 @@ impl SheetApp {
             }
             if resp.dragged() || resp.drag_stopped() {
                 if let (Some(d), Some(pos)) = (self.interaction.chart_drag.clone(), resp.interact_pointer_pos()) {
+                    let modifiers = ctx.input(|i| i.modifiers);
+                    let shift_down = modifiers.shift;
+                    let alt_down = modifiers.alt;
+                    let z = view.zoom.max(0.05);
+                    let min_w = (sheetcore::charts::MIN_CHART_W_EMU as f32
+                        / sheetcore::charts::EMU_PER_PX as f32)
+                        * z;
+                    let min_h = (sheetcore::charts::MIN_CHART_H_EMU as f32
+                        / sheetcore::charts::EMU_PER_PX as f32)
+                        * z;
+                    let min_x = view.x.position(0);
+                    let min_y = view.y.position(0);
+                    let (ox0, oy0, ox1, oy1) = d.rect;
+                    let orig_w = (ox1 - ox0).max(1.0);
+                    let orig_h = (oy1 - oy0).max(1.0);
+                    let orig_ratio = (orig_w / orig_h).max(0.05);
                     let dx = pos.x - d.start.x;
                     let dy = pos.y - d.start.y;
                     let (mut x0, mut y0, mut x1, mut y1) = d.rect;
@@ -2158,6 +2181,23 @@ impl SheetApp {
                             x1 += dx;
                             y0 += dy;
                             y1 += dy;
+                            if x0 < min_x {
+                                let shift_x = min_x - x0;
+                                x0 += shift_x;
+                                x1 += shift_x;
+                            }
+                            if y0 < min_y {
+                                let shift_y = min_y - y0;
+                                y0 += shift_y;
+                                y1 += shift_y;
+                            }
+                            if d.placement.is_free() && alt_down {
+                                let snapped = view.snap_screen_pos_to_grid(egui::pos2(x0, y0));
+                                x0 = snapped.x.max(min_x);
+                                y0 = snapped.y.max(min_y);
+                                x1 = x0 + orig_w;
+                                y1 = y0 + orig_h;
+                            }
                         }
                         1 => {
                             x0 += dx;
@@ -2180,27 +2220,230 @@ impl SheetApp {
                         }
                         _ => x0 += dx,
                     }
-                    if x1 - x0 >= 48.0 && y1 - y0 >= 36.0 {
-                        let nearest_col = |x: f32| {
-                            let col = view.x.index_at(x);
-                            if col < 16_383 && x - view.x.position(col) > view.x.end_position(col) - x { col+1 } else { col }
-                        };
-                        let nearest_row = |y: f32| {
-                            let row = view.y.index_at(y);
-                            if row < 1_048_575 && y - view.y.position(row) > view.y.end_position(row) - y { row+1 } else { row }
-                        };
-                        let c1 = nearest_col(x0);
-                        let r1 = nearest_row(y0);
-                        let c2 = nearest_col(x1).max(c1+1);
-                        let r2 = nearest_row(y1).max(r1+1);
-                        self.interaction.chart_drag.as_mut().unwrap().preview = Some((r1, c1, r2, c2));
-                        self.status = format!(
-                            "图表{} {}",
-                            if d.mode == 0 { "移动" } else { "调整大小" },
-                            cell_name(r1, c1)
-                        );
+                    if d.mode != 0 {
+                        if d.placement.is_free() && alt_down {
+                            if matches!(d.mode, 1 | 7 | 8) {
+                                x0 = view.snap_screen_pos_to_grid(egui::pos2(x0, y0)).x;
+                            }
+                            if matches!(d.mode, 3 | 4 | 5) {
+                                x1 = view.snap_screen_pos_to_grid(egui::pos2(x1, y1)).x;
+                            }
+                            if matches!(d.mode, 1 | 2 | 3) {
+                                y0 = view.snap_screen_pos_to_grid(egui::pos2(x0, y0)).y;
+                            }
+                            if matches!(d.mode, 5 | 6 | 7) {
+                                y1 = view.snap_screen_pos_to_grid(egui::pos2(x1, y1)).y;
+                            }
+                        }
+                        if matches!(d.mode, 1 | 7 | 8) {
+                            x0 = x0.min(x1 - min_w).max(min_x);
+                        }
+                        if matches!(d.mode, 3 | 4 | 5) {
+                            x1 = x1.max(x0 + min_w);
+                        }
+                        if matches!(d.mode, 1 | 2 | 3) {
+                            y0 = y0.min(y1 - min_h).max(min_y);
+                        }
+                        if matches!(d.mode, 5 | 6 | 7) {
+                            y1 = y1.max(y0 + min_h);
+                        }
+                        let is_corner = matches!(d.mode, 1 | 3 | 5 | 7);
+                        if d.placement.is_free() && (d.lock_aspect || (shift_down && is_corner)) {
+                            if is_corner {
+                                let w = (x1 - x0).max(min_w);
+                                let h = (y1 - y0).max(min_h);
+                                let (mut nw, mut nh) = if (w / orig_ratio) >= h {
+                                    (w, w / orig_ratio)
+                                } else {
+                                    (h * orig_ratio, h)
+                                };
+                                if nw < min_w {
+                                    nw = min_w;
+                                    nh = nw / orig_ratio;
+                                }
+                                if nh < min_h {
+                                    nh = min_h;
+                                    nw = nh * orig_ratio;
+                                }
+                                match d.mode {
+                                    1 => {
+                                        let max_w = (ox1 - min_x).max(min_w);
+                                        let max_h = (oy1 - min_y).max(min_h);
+                                        if nw > max_w {
+                                            nw = max_w;
+                                            nh = (nw / orig_ratio).max(min_h);
+                                        }
+                                        if nh > max_h {
+                                            nh = max_h;
+                                            nw = (nh * orig_ratio).max(min_w);
+                                        }
+                                        x0 = ox1 - nw;
+                                        x1 = ox1;
+                                        y0 = oy1 - nh;
+                                        y1 = oy1;
+                                    }
+                                    3 => {
+                                        let max_h = (oy1 - min_y).max(min_h);
+                                        if nh > max_h {
+                                            nh = max_h;
+                                            nw = (nh * orig_ratio).max(min_w);
+                                        }
+                                        x0 = ox0;
+                                        x1 = ox0 + nw;
+                                        y0 = oy1 - nh;
+                                        y1 = oy1;
+                                    }
+                                    5 => {
+                                        x0 = ox0;
+                                        x1 = ox0 + nw;
+                                        y0 = oy0;
+                                        y1 = oy0 + nh;
+                                    }
+                                    _ => {
+                                        let max_w = (ox1 - min_x).max(min_w);
+                                        if nw > max_w {
+                                            nw = max_w;
+                                            nh = (nw / orig_ratio).max(min_h);
+                                        }
+                                        x0 = ox1 - nw;
+                                        x1 = ox1;
+                                        y0 = oy0;
+                                        y1 = oy0 + nh;
+                                    }
+                                }
+                            } else if matches!(d.mode, 4 | 8) {
+                                let nw = (x1 - x0).max(min_w);
+                                let nh = (nw / orig_ratio).max(min_h);
+                                y0 = oy0;
+                                y1 = oy0 + nh;
+                            } else {
+                                let nh = (y1 - y0).max(min_h);
+                                let nw = (nh * orig_ratio).max(min_w);
+                                x0 = ox0;
+                                x1 = ox0 + nw;
+                            }
+                        }
+                    }
+                    if x1 - x0 >= min_w - 0.5 && y1 - y0 >= min_h - 0.5 {
+                        if let sheetcore::charts::ChartPlacement::FreeSize {
+                            width_emu: orig_w_emu,
+                            height_emu: orig_h_emu,
+                            ..
+                        } = d.placement
+                        {
+                            let (c1, mut col_off, r1, mut row_off) =
+                                view.anchor_of_screen_pos(egui::pos2(x0, y0));
+                            if alt_down {
+                                if col_off.abs() <= sheetcore::charts::EMU_PER_PX / 2 {
+                                    col_off = 0;
+                                }
+                                if row_off.abs() <= sheetcore::charts::EMU_PER_PX / 2 {
+                                    row_off = 0;
+                                }
+                            }
+                            let (width_emu, height_emu) = if d.mode == 0 {
+                                (orig_w_emu, orig_h_emu)
+                            } else {
+                                (
+                                    (((x1 - x0) / z) as f64
+                                        * sheetcore::charts::EMU_PER_PX as f64)
+                                        .round() as i64,
+                                    (((y1 - y0) / z) as f64
+                                        * sheetcore::charts::EMU_PER_PX as f64)
+                                        .round() as i64,
+                                )
+                            };
+                            let next_placement = sheetcore::charts::ChartPlacement::FreeSize {
+                                col_off,
+                                row_off,
+                                width_emu,
+                                height_emu,
+                            }
+                            .normalized();
+                            let c2 = view.x.index_at(x1).max(c1.saturating_add(1)).min(16_383);
+                            let r2 = view.y.index_at(y1).max(r1.saturating_add(1)).min(1_048_575);
+                            let next_anchor = (r1, c1, r2, c2);
+                            let (w_emu, h_emu) = match next_placement {
+                                sheetcore::charts::ChartPlacement::FreeSize {
+                                    width_emu,
+                                    height_emu,
+                                    ..
+                                } => (width_emu, height_emu),
+                                sheetcore::charts::ChartPlacement::CellFit => {
+                                    (orig_w_emu, orig_h_emu)
+                                }
+                            };
+                            let dim_hud = crate::chart_ui::format_chart_size_hud(
+                                w_emu,
+                                h_emu,
+                                self.chart_studio.size_unit,
+                            );
+                            let hud = if d.mode == 0 {
+                                format!("{} · {dim_hud}", cell_name(r1, c1))
+                            } else {
+                                dim_hud
+                            };
+                            if let Some(cur) = self.interaction.chart_drag.as_mut() {
+                                cur.preview = Some((next_anchor, next_placement));
+                                cur.hud_text = hud.clone();
+                            }
+                            self.status = format!(
+                                "图表{} {hud}",
+                                if d.mode == 0 { "移动" } else { "调整大小" }
+                            );
+                            resp.ctx.request_repaint();
+                        } else {
+                            let nearest_col = |x: f32| {
+                                let col = view.x.index_at(x);
+                                if col < 16_383
+                                    && x - view.x.position(col) > view.x.end_position(col) - x
+                                {
+                                    col + 1
+                                } else {
+                                    col
+                                }
+                            };
+                            let nearest_row = |y: f32| {
+                                let row = view.y.index_at(y);
+                                if row < 1_048_575
+                                    && y - view.y.position(row) > view.y.end_position(row) - y
+                                {
+                                    row + 1
+                                } else {
+                                    row
+                                }
+                            };
+                            let c1 = nearest_col(x0);
+                            let r1 = nearest_row(y0);
+                            let c2 = nearest_col(x1).max(c1 + 1);
+                            let r2 = nearest_row(y1).max(r1 + 1);
+                            let hud = format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2));
+                            if let Some(cur) = self.interaction.chart_drag.as_mut() {
+                                cur.preview = Some((
+                                    (r1, c1, r2, c2),
+                                    sheetcore::charts::ChartPlacement::CellFit,
+                                ));
+                                cur.hud_text = hud.clone();
+                            }
+                            self.status = format!(
+                                "图表{} {hud}",
+                                if d.mode == 0 { "移动" } else { "调整大小" }
+                            );
+                            resp.ctx.request_repaint();
+                        }
                     }
                 }
+            }
+            if let Some(d) = &self.interaction.chart_drag
+                && !d.hud_text.is_empty()
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                super::headers::paint_resize_hud_capsule(
+                    &resp.ctx,
+                    "chart_drag_hud_tooltip",
+                    p,
+                    &d.hud_text,
+                );
             }
             if resp.drag_stopped() {
                 if let Some(d) = self.interaction.chart_drag.take() {

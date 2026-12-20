@@ -1203,6 +1203,7 @@
             <box boxStyle="vertical">
               <button id="ChartCycleTheme" label="切换配色主题" imageMso="Chart" screentip="切换图表配色主题" onAction="ChartCycleTheme" sizeString="108"/>
               <button id="ChartSwitchRowCol" label="切换行/列" imageMso="SortDialog" screentip="一键互换分类轴与数据系列方向" onAction="ChartSwitchRowCol" sizeString="108"/>
+              <toggleButton id="ChartToggleFitToCells" label="贴合单元格" imageMso="PrintGrid" screentip="切换图表为贴合单元格网格线或自由固定长宽" onAction="ChartToggleFitToCells" sizeString="108"/>
             </box>
           </group>
           <group id="GroupChartAnalytics" label="元素与分析">

@@ -961,6 +961,8 @@ pub(super) fn workbook_overlay_hash(
             ch.title.hash(&mut h);
             ch.legend.hash(&mut h);
             ch.anchor.hash(&mut h);
+            ch.placement.hash(&mut h);
+            ch.lock_aspect.hash(&mut h);
             ch.legend_pos.hash(&mut h);
             ch.part.hash(&mut h);
             ch.drawing.hash(&mut h);

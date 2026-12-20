@@ -2457,11 +2457,13 @@ pub fn build_smart_chart(
             ChartKind::Waterfall | ChartKind::Funnel | ChartKind::Histogram | ChartKind::Treemap
         ),
         anchor: (r1, c2 + 2, r1 + 16, c2 + 10),
+        placement: crate::charts::ChartPlacement::default_free(),
         legend_pos: "b".into(),
         source_range: src_ref,
         content_dirty: true,
         ..Chart::default()
     };
+    ch.sync_free_anchor_span_on_sheet(sheet);
     ch.style.switch_row_col = switch_row_col;
     if kind == ChartKind::Doughnut {
         ch.analytics.show_center_kpi = true;

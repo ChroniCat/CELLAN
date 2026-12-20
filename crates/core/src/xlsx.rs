@@ -2716,6 +2716,8 @@ struct SavedChart {
     part: String,
     drawing: String,
     anchor: (u32, u32, u32, u32),
+    placement: crate::charts::ChartPlacement,
+    lock_aspect: bool,
     rotation: i32,
     picture_depth: usize,
     ref_fixes: Vec<(String, String)>,
@@ -2728,6 +2730,8 @@ fn chart_content_matches(live: &crate::charts::Chart, saved: &crate::charts::Cha
     let mut b = saved.clone();
     // Drawing geometry is compared separately when the receipt is applied.
     a.anchor = b.anchor;
+    a.placement = b.placement;
+    a.lock_aspect = b.lock_aspect;
     a.rotation = b.rotation;
     a.picture_depth = b.picture_depth;
     a.part = b.part.clone();
@@ -3127,6 +3131,8 @@ impl SaveReceipt {
                     // A drawing-only edit can leave the chart XML and content_dirty unchanged.
                     dirty |= saved_index != index
                         || baseline.anchor != chart.anchor
+                        || baseline.placement != chart.placement
+                        || baseline.lock_aspect != chart.lock_aspect
                         || baseline.rotation != chart.rotation
                         || baseline.picture_depth != chart.picture_depth
                         || (baseline.created.is_none() && baseline.drawing != chart.drawing)
@@ -3897,6 +3903,8 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
                     uid: chart.uid.raw(),
                     part: chart.part.clone(), drawing: chart.drawing.clone(),
                     anchor: chart.anchor,
+                    placement: chart.placement,
+                    lock_aspect: chart.lock_aspect,
                     rotation: chart.rotation,
                     picture_depth: chart.picture_depth,
                     ref_fixes: chart.ref_fixes.clone(),
@@ -9281,8 +9289,16 @@ fn save_plain_at(
                                 } else {
                                     return None;
                                 };
-                            (owner == drawing)
-                                .then_some((part, ch.anchor, ch.rotation, ch.picture_depth))
+                            (owner == drawing).then_some(
+                                crate::chart_write::ChartLayoutWanted {
+                                    part,
+                                    anchor: ch.anchor,
+                                    placement: ch.placement,
+                                    lock_aspect: ch.lock_aspect,
+                                    rotation: ch.rotation,
+                                    picture_depth: ch.picture_depth,
+                                },
+                            )
                         })
                         .collect();
                     must_save!(
@@ -11445,6 +11461,67 @@ mod tests {
     #[test]
     fn chart_layout_receipt_clears_unchanged_snapshot() {
         check_chart_layout_receipt(0, 1, None, None);
+    }
+
+    #[test]
+    fn chart_layout_receipt_preserves_post_snapshot_placement_and_lock_aspect() {
+        use crate::canvas_sync::CanvasObjectsPatch;
+        use crate::charts::{ChartKind, ChartPlacement};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chart-placement-receipt.xlsx");
+        let mut seed = Workbook::new_blank();
+        let sh = &mut seed.sheets[0];
+        sh.set(0, 1, Cell { value: Value::text("金额"), formula: None });
+        sh.set(1, 0, Cell { value: Value::text("一月"), formula: None });
+        sh.set(1, 1, Cell { value: Value::Number(42.0), formula: None });
+        let mut chart = crate::chart_write::chart_from_selection(
+            sh,
+            &sh.name,
+            (0, 0, 1, 1),
+            "布局回执",
+            ChartKind::Column,
+        );
+        chart.placement = ChartPlacement::default_free();
+        sh.charts.push(chart);
+        sh.charts_dirty = true;
+        save_atomic(&path, &seed).unwrap();
+
+        let mut live = load(&path).unwrap();
+        assert!(live.sheets[0].charts[0].placement.is_free());
+        assert!(!live.sheets[0].charts[0].lock_aspect);
+
+        // Snapshot taken before a post-snapshot FreeSize resize + lock_aspect toggle.
+        let snapshot = live.clone();
+        let mut edited = live.sheets[0].charts[0].clone();
+        edited.placement = ChartPlacement::FreeSize {
+            col_off: 95_250,
+            row_off: 47_625,
+            width_emu: ChartPlacement::cm_to_emu(16.0),
+            height_emu: ChartPlacement::cm_to_emu(9.0),
+        };
+        edited.lock_aspect = true;
+        let patch = CanvasObjectsPatch::prepare_charts(&live, 0, &[edited.clone()], &[], "调整图表尺寸").unwrap();
+        assert!(patch.apply(&mut live, true));
+        assert!(live.sheets[0].charts_dirty);
+        assert!(!live.sheets[0].charts[0].content_dirty);
+
+        // Stale save receipt MUST keep charts_dirty and wb.dirty true for the newer layout.
+        let (receipt, _) = save_snapshot_with_receipt(&path, snapshot).unwrap();
+        receipt.adopt_document(&mut live, &path, true);
+        assert!(live.sheets[0].charts_dirty, "stale receipt must not clear newer placement/lock_aspect");
+        assert!(live.dirty);
+
+        // Next save persists the post-snapshot placement and lock_aspect cleanly.
+        let snapshot2 = live.clone();
+        live.dirty = false;
+        let (receipt2, _) = save_snapshot_with_receipt(&path, snapshot2).unwrap();
+        receipt2.adopt_document(&mut live, &path, true);
+        assert!(!live.sheets[0].charts_dirty && !live.dirty);
+
+        let reopened = load(&path).unwrap();
+        assert_eq!(reopened.sheets[0].charts[0].placement, edited.placement);
+        assert!(reopened.sheets[0].charts[0].lock_aspect);
     }
 
     #[test]

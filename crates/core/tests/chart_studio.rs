@@ -226,6 +226,7 @@ fn blank_workbook_multi_sheet_chart_insert_edit_delete_save_reload_roundtrip() {
             DateSystem::D1900,
         );
         ch0.anchor = (1, 5, 16, 13);
+        ch0.placement = sheetcore::charts::ChartPlacement::CellFit;
         ch0.style.theme = ChartThemeId::DarkBi;
         ch0.ref_lines.push(ReferenceLine::default());
         sh0.charts.push(ch0);
@@ -262,6 +263,7 @@ fn blank_workbook_multi_sheet_chart_insert_edit_delete_save_reload_roundtrip() {
             DateSystem::D1900,
         );
         wf.anchor = (2, 4, 15, 11);
+        wf.placement = sheetcore::charts::ChartPlacement::CellFit;
         sh1.charts.push(wf);
         sh1.charts_dirty = true;
     }

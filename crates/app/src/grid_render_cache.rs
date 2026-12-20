@@ -3925,6 +3925,8 @@ pub(crate) fn charts_fingerprint(charts: &[sheetcore::charts::Chart]) -> u64 {
         ch.legend.hash(&mut h);
         ch.legend_pos.hash(&mut h);
         ch.anchor.hash(&mut h);
+        ch.placement.hash(&mut h);
+        ch.lock_aspect.hash(&mut h);
         ch.show_labels.hash(&mut h);
         ch.label_opts.show_cat.hash(&mut h);
         ch.label_opts.show_ser.hash(&mut h);

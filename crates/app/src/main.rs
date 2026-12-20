@@ -1097,8 +1097,11 @@ pub(crate) struct ChartDrag {
     start: egui::Pos2,
     rect: (f32, f32, f32, f32),
     anchor: (u32, u32, u32, u32),
+    placement: sheetcore::charts::ChartPlacement,
+    lock_aspect: bool,
     uid: u64,
-    preview: Option<(u32, u32, u32, u32)>,
+    preview: Option<((u32, u32, u32, u32), sheetcore::charts::ChartPlacement)>,
+    hud_text: String,
 }
 
 /// 图片拖动/缩放：松手才进撤销栈

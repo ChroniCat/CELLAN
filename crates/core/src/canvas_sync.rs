@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::cell_images::CellImage;
 use crate::cell_shift_patch::{ShiftValue, valid_rect};
 use crate::charts::{
-    AnalyticsOpts, AxisConfig, Chart, ChartKind, ChartNameSource, ChartStyleOpts, ChartUid,
-    ErrorBar, ErrorBarKind, LabelOpts, RefLineMode, ReferenceLine, Trendline,
+    AnalyticsOpts, AxisConfig, Chart, ChartKind, ChartNameSource, ChartPlacement, ChartStyleOpts,
+    ChartUid, ErrorBar, ErrorBarKind, LabelOpts, RefLineMode, ReferenceLine, Trendline,
     refresh_chart_from_sheets,
 };
 use crate::model::{Cell, CellRef, Sheet, Value, Workbook};
@@ -758,6 +758,10 @@ pub struct PortableChart {
     #[serde(default = "default_true")]
     pub legend: bool,
     pub anchor: (u32, u32, u32, u32),
+    #[serde(default, skip_serializing_if = "ChartPlacement::is_cell_fit")]
+    pub placement: ChartPlacement,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lock_aspect: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub legend_pos: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -825,6 +829,8 @@ impl PortableChart {
                 .collect(),
             legend: ch.legend,
             anchor: ch.anchor,
+            placement: ch.placement.normalized(),
+            lock_aspect: ch.lock_aspect,
             legend_pos: ch.legend_pos.clone(),
             part: ch.part.clone(),
             drawing: ch.drawing.clone(),
@@ -886,6 +892,8 @@ impl PortableChart {
             series: self.series.iter().map(PortableChartSeries::to_series).collect(),
             legend: self.legend,
             anchor: self.anchor,
+            placement: self.placement.normalized(),
+            lock_aspect: self.lock_aspect,
             legend_pos: self.legend_pos.clone(),
             part: self.part.clone(),
             drawing: self.drawing.clone(),
@@ -922,6 +930,7 @@ impl PortableChart {
 
     pub fn valid(&self) -> bool {
         valid_rect(&self.anchor)
+            && self.placement.valid()
             && self.title.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             && self.subtitle.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             && self.legend_pos.len() <= 32
@@ -989,6 +998,15 @@ impl PortableChart {
                 .all(|(a, b)| series_matches_live(a, b))
     }
 
+    #[inline]
+    pub fn same_chart_layout(&self, other: &Self) -> bool {
+        self.anchor == other.anchor
+            && self.placement == other.placement
+            && self.lock_aspect == other.lock_aspect
+            && self.rotation == other.rotation
+            && self.picture_depth == other.picture_depth
+    }
+
     /// Semantic CAS comparison against a live [`Chart`].
     ///
     /// - Tolerates empty-vs-assigned `(part, drawing)` across delegated saves.
@@ -1006,6 +1024,8 @@ impl PortableChart {
             && self.rotation == live_p.rotation
             && self.picture_depth == live_p.picture_depth
             && self.anchor == live_p.anchor
+            && self.placement == live_p.placement
+            && self.lock_aspect == live_p.lock_aspect
             && self.same_chart_content(&live_p)
     }
 }
@@ -1141,7 +1161,7 @@ impl CanvasChartDiff {
                     let unchanged_from_before = self
                         .before
                         .get(bi)
-                        .is_some_and(|b| b == target || (b.same_chart_content(target) && b.anchor == target.anchor && b.rotation == target.rotation && b.picture_depth == target.picture_depth));
+                        .is_some_and(|b| b == target || (b.same_chart_content(target) && b.same_chart_layout(target)));
                     if unchanged_from_before {
                         // Untouched sibling chart: keep live instance verbatim (uid, part, drawing, ref_fixes, content_dirty).
                         new_charts.push(live.clone());
@@ -1223,7 +1243,7 @@ impl CanvasChartDiff {
                     let unchanged_from_after = self
                         .after
                         .get(ai)
-                        .is_some_and(|a| a == target || (a.same_chart_content(target) && a.anchor == target.anchor && a.rotation == target.rotation && a.picture_depth == target.picture_depth));
+                        .is_some_and(|a| a == target || (a.same_chart_content(target) && a.same_chart_layout(target)));
                     if unchanged_from_after {
                         new_charts.push(live.clone());
                     } else {
@@ -3893,5 +3913,86 @@ mod tests {
         let mut bad_oob = plain;
         bad_oob.hidden_categories = vec![1_048_576];
         assert!(!bad_oob.valid());
+    }
+
+    #[test]
+    fn canvas_chart_free_size_wire_roundtrip_validation_and_cas() {
+        use crate::charts::ChartPlacement;
+
+        let mut wb = Workbook::new_blank();
+        let ch = Chart {
+            kind: ChartKind::Column,
+            title: "比例图表".into(),
+            anchor: (1, 2, 16, 10),
+            placement: ChartPlacement::CellFit,
+            lock_aspect: false,
+            ..Chart::default()
+        };
+        wb.sheets[0].charts.push(ch);
+
+        // Default CellFit + unlocked omits optional fields on the wire for backward compatibility.
+        let plain = PortableChart::from_chart(&wb.sheets[0].charts[0]);
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("placement"));
+        assert!(!plain_json.contains("lock_aspect"));
+        assert!(plain.valid());
+
+        // Switching to FreeSize + lock_aspect round-trips cleanly and keeps content_dirty untouched.
+        let mut after = wb.sheets[0].charts.to_vec();
+        let free = ChartPlacement::FreeSize {
+            col_off: 142_875,
+            row_off: 76_200,
+            width_emu: ChartPlacement::cm_to_emu(14.0),
+            height_emu: ChartPlacement::cm_to_emu(10.5),
+        };
+        after[0].placement = free;
+        after[0].lock_aspect = true;
+        let patch = CanvasObjectsPatch::prepare_charts(&wb, 0, &after, &[], "切换自由尺寸").unwrap();
+        assert!(patch.wire_valid());
+        let wire = serde_json::to_string(&patch).unwrap();
+        let decoded: CanvasObjectsPatch = serde_json::from_str(&wire).unwrap();
+        assert!(decoded.wire_valid());
+
+        let mut peer = wb.clone();
+        assert!(decoded.apply(&mut peer, true));
+        assert_eq!(peer.sheets[0].charts[0].placement, free);
+        assert!(peer.sheets[0].charts[0].lock_aspect);
+        assert!(
+            !peer.sheets[0].charts[0].content_dirty,
+            "layout-only placement/lock_aspect patch must not mark chart XML content_dirty"
+        );
+        // CAS mismatch when live placement differs.
+        assert!(!plain.matches_live(&peer.sheets[0].charts[0]));
+        assert!(decoded.apply(&mut peer, false));
+        assert_eq!(peer.sheets[0].charts[0].placement, ChartPlacement::CellFit);
+        assert!(!peer.sheets[0].charts[0].lock_aspect);
+
+        // Reject malformed/out-of-range FreeSize payloads on the wire.
+        let mut bad_neg = plain.clone();
+        bad_neg.placement = ChartPlacement::FreeSize {
+            col_off: -1,
+            row_off: 0,
+            width_emu: ChartPlacement::px_to_emu(400.0),
+            height_emu: ChartPlacement::px_to_emu(300.0),
+        };
+        assert!(!bad_neg.valid());
+
+        let mut bad_tiny = plain.clone();
+        bad_tiny.placement = ChartPlacement::FreeSize {
+            col_off: 0,
+            row_off: 0,
+            width_emu: 100,
+            height_emu: ChartPlacement::px_to_emu(300.0),
+        };
+        assert!(!bad_tiny.valid());
+
+        let mut bad_huge = plain;
+        bad_huge.placement = ChartPlacement::FreeSize {
+            col_off: 0,
+            row_off: 0,
+            width_emu: i64::MAX / 2,
+            height_emu: ChartPlacement::px_to_emu(300.0),
+        };
+        assert!(!bad_huge.valid());
     }
 }

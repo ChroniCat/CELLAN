@@ -555,8 +555,10 @@ impl StatefulHarness {
     fn chart_rect(&self, idx: usize) -> Rect {
         let (_, _, cell_origin) = self.grid_hit_origin();
         let (cols, rows) = self.app.view_axes();
-        let (r1, c1, r2, c2) = self.app.wb.sheet(self.app.sheet_idx).charts[idx].anchor;
+        let ch = &self.app.wb.sheet(self.app.sheet_idx).charts[idx];
+        let (r1, c1, r2, c2) = ch.anchor;
         let scroll = self.app.doc.view.scroll;
+        let zoom = self.app.doc.view.zoom;
         let (fr, fc) = self
             .app
             .wb
@@ -565,9 +567,26 @@ impl StatefulHarness {
             .unwrap_or((0, 0));
         let x0 = cell_origin.x + cols.pos(c1) - if c1 >= fc { scroll.x } else { 0.0_f32 };
         let y0 = cell_origin.y + rows.pos(r1) - if r1 >= fr { scroll.y } else { 0.0_f32 };
-        let x1 = cell_origin.x + cols.pos(c2) - if c2 >= fc { scroll.x } else { 0.0_f32 };
-        let y1 = cell_origin.y + rows.pos(r2) - if r2 >= fr { scroll.y } else { 0.0_f32 };
-        Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+        match ch.placement {
+            sheetcore::charts::ChartPlacement::CellFit => {
+                let x1 = cell_origin.x + cols.pos(c2) - if c2 >= fc { scroll.x } else { 0.0_f32 };
+                let y1 = cell_origin.y + rows.pos(r2) - if r2 >= fr { scroll.y } else { 0.0_f32 };
+                Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+            }
+            sheetcore::charts::ChartPlacement::FreeSize {
+                col_off,
+                row_off,
+                width_emu,
+                height_emu,
+            } => {
+                let scale = zoom / (sheetcore::charts::EMU_PER_PX as f32);
+                let fx = x0 + (col_off as f32) * scale;
+                let fy = y0 + (row_off as f32) * scale;
+                let w = ((width_emu as f32) * scale).max(8.0 * zoom);
+                let h = ((height_emu as f32) * scale).max(8.0 * zoom);
+                Rect::from_min_size(egui::pos2(fx, fy), egui::Vec2::new(w, h))
+            }
+        }
     }
 
     fn shape_rect(&self, idx: usize) -> Rect {
@@ -2509,6 +2528,7 @@ fn perf_stateful_chain_d_pivot_charts_shapes_ime_combo() {
             h.app.wb.date_system,
         );
         ch.anchor = anchor;
+        ch.placement = sheetcore::charts::ChartPlacement::CellFit;
         ch.legend = true;
         assert!(h.app.insert_chart_in_memory(ch).is_some());
     }

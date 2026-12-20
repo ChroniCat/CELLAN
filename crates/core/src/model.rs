@@ -5976,6 +5976,14 @@ impl Workbook {
         }
     }
 
+    /// 替换指定工作表的图表列表并标记 `charts_dirty`（供本地图表事务提交路径复用）。
+    pub fn apply_sheet_charts(&mut self, idx: usize, next: SharedList<crate::charts::Chart>) {
+        if let Some(sh) = self.sheets.get_mut(idx) {
+            sh.charts = next;
+            sh.charts_dirty = true;
+        }
+    }
+
     /// 协作房间拖拽/缩放/旋转实时预览浮动图片列表：仅更新内存几何，不置 `pictures_dirty`/`wb.dirty`。
     pub fn preview_sheet_pictures(&mut self, idx: usize, next: Vec<crate::pic::Picture>) {
         if let Some(sh) = self.sheets.get_mut(idx)

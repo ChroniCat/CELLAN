@@ -183,13 +183,16 @@ impl SheetApp {
         if !self.finish_on_drag_sheet() {
             return;
         }
-        let Some(anchor) = d.preview else { return };
+        let Some((anchor, placement)) = d.preview else { return };
+        let placement = placement.normalized();
         let label = if d.mode == 0 {
             "移动图表"
         } else {
             "调整图表大小"
         };
-        if !self.chart_edit_allowed(d.idx, label) || anchor == d.anchor {
+        if !self.chart_edit_allowed(d.idx, label)
+            || (anchor == d.anchor && placement == d.placement)
+        {
             return;
         }
         self.flush_chart_pending_undo();
@@ -199,11 +202,16 @@ impl SheetApp {
             let Some(ch) = sh.charts.get(d.idx) else {
                 return;
             };
-            if ch.uid.raw() != d.uid || ch.anchor != d.anchor {
+            if ch.uid.raw() != d.uid || ch.anchor != d.anchor || ch.placement != d.placement {
                 return;
             }
             let mut after = sh.charts.to_vec();
             after[d.idx].anchor = anchor;
+            after[d.idx].placement = placement;
+            after[d.idx].sync_free_anchor_span_on_sheet(sh);
+            if after[d.idx].anchor == d.anchor && after[d.idx].placement == d.placement {
+                return;
+            }
             let deleted = sh.deleted_charts.clone();
             match self.submit_charts_patch_in_room(si, label, after, deleted) {
                 Ok(_) => self.set_status_info("图表位置已更新（Ctrl+Z 可撤销）"),
@@ -215,11 +223,18 @@ impl SheetApp {
         let Some(ch) = sh.charts.get(d.idx) else {
             return;
         };
-        if ch.uid.raw() != d.uid || ch.anchor != d.anchor {
+        if ch.uid.raw() != d.uid || ch.anchor != d.anchor || ch.placement != d.placement {
+            return;
+        }
+        let mut next_chart = ch.clone();
+        next_chart.anchor = anchor;
+        next_chart.placement = placement;
+        next_chart.sync_free_anchor_span_on_sheet(sh);
+        if next_chart.anchor == d.anchor && next_chart.placement == d.placement {
             return;
         }
         let charts_before = sh.charts.clone();
-        sh.charts[d.idx].anchor = anchor;
+        sh.charts[d.idx] = next_chart;
         sh.charts_dirty = true;
         let edit = ChartUndoEdit {
             sheet: si,

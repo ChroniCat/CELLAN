@@ -836,6 +836,8 @@ pub(super) const RIBBON_TEXT_EN: &[(&str, &str)] = &[
     ("切换图表配色主题", "Cycle chart color themes"),
     ("切换行/列", "Switch Row/Column"),
     ("一键互换分类轴与数据系列方向", "Swap data series between rows and columns"),
+    ("贴合单元格", "Fit to Cells"),
+    ("切换图表为贴合单元格网格线或自由固定长宽", "Toggle chart between snapping to cells and free fixed dimensions"),
     ("元素与分析", "Elements & Analytics"),
     ("图表筛选", "Chart Filters"),
     ("按系列或类别筛选当前图表数据", "Filter chart data by series or categories"),

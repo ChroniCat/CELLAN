@@ -512,8 +512,9 @@ impl PageContentIndex {
             }
         }
         for ch in &sheet.charts {
-            if rects_overlap(ch.anchor, body_bounds) {
-                rects.push(ch.anchor);
+            let bounds = ch.bounding_cells_on_sheet(sheet);
+            if rects_overlap(bounds, body_bounds) {
+                rects.push(bounds);
             }
         }
         for pic in &sheet.pictures {
@@ -589,8 +590,9 @@ pub fn paginate(sheet: &Sheet, setup: &PageSetup) -> Layout {
                 .map(|(_, _, r, c)| (r, c))
                 .unwrap_or((0, 0));
             for ch in &sheet.charts {
-                max_r = max_r.max(ch.anchor.2);
-                max_c = max_c.max(ch.anchor.3);
+                let (_, _, br2, bc2) = ch.bounding_cells_on_sheet(sheet);
+                max_r = max_r.max(br2);
+                max_c = max_c.max(bc2);
             }
             for pic in &sheet.pictures {
                 max_r = max_r.max(pic.rect.2);
@@ -2571,6 +2573,53 @@ fn chart_text(out: &mut Out, x: f32, y: f32, size: f32, text: &str, color: [u8; 
 }
 
 #[allow(clippy::too_many_arguments)]
+fn grid_free_rect_in_page(
+    sheet: &Sheet,
+    span: &PageSpan,
+    r1: u32,
+    c1: u32,
+    col_off: i64,
+    row_off: i64,
+    width_emu: i64,
+    height_emu: i64,
+    sx: f32,
+    sy: f32,
+    px: f32,
+) -> (f32, f32, f32, f32) {
+    let e = |v: i64| v as f32 / (crate::charts::EMU_PER_PX as f32);
+    let hc = sheet.hidden_cols.intervals();
+    let hr1 = sheet.hidden_rows.intervals();
+    let hr2 = sheet.hidden_rows_user.intervals();
+    let page_x0 = if span.cols.0 > 0 {
+        sum_axis_px(&sheet.cols, hc, &[], 0, span.cols.0 - 1)
+    } else {
+        0.0
+    };
+    let page_y0 = if span.rows.0 > 0 {
+        sum_axis_px(&sheet.rows, hr1, hr2, 0, span.rows.0 - 1)
+    } else {
+        0.0
+    };
+    let x1 = if c1 > 0 {
+        sum_axis_px(&sheet.cols, hc, &[], 0, c1 - 1)
+    } else {
+        0.0
+    } + e(col_off)
+        - page_x0;
+    let t1 = if r1 > 0 {
+        sum_axis_px(&sheet.rows, hr1, hr2, 0, r1 - 1)
+    } else {
+        0.0
+    } + e(row_off)
+        - page_y0;
+    let w = (e(width_emu) * px).max(1.0);
+    let h = (e(height_emu) * px).max(1.0);
+    let xa = x1 * px + sx;
+    let tb = t1 * px + h;
+    (xa, sy - tb, w, h)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_chart(
     sheet: &Sheet,
     span: &PageSpan,
@@ -2582,7 +2631,19 @@ fn draw_chart(
     out: &mut Out,
 ) {
     let (a, b, c, d) = ch.anchor;
-    let bounds = grid_rect_in_page(sheet, span, a, b, c, d, [0; 4], sx, sy, px);
+    let bounds = match ch.placement {
+        crate::charts::ChartPlacement::CellFit => {
+            grid_rect_in_page(sheet, span, a, b, c, d, [0; 4], sx, sy, px)
+        }
+        crate::charts::ChartPlacement::FreeSize {
+            col_off,
+            row_off,
+            width_emu,
+            height_emu,
+        } => grid_free_rect_in_page(
+            sheet, span, a, b, col_off, row_off, width_emu, height_emu, sx, sy, px,
+        ),
+    };
     draw_chart_in_bounds(ch, bounds, bw, out);
 }
 

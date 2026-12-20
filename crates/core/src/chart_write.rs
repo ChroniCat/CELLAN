@@ -1054,22 +1054,49 @@ fn chart_xml(ch: &Chart) -> String {
     out
 }
 
-/// 一个图表的 twoCellAnchor 片段（精确保存起点与右下角跨度，不再写死 5400000×2900000）
+/// 一个图表的绘图锚点片段：
+/// - `ChartPlacement::FreeSize` 写出标准 OOXML `oneCellAnchor`（精确左上偏移 + 固定 EMU 宽高）；
+/// - `ChartPlacement::CellFit` 写出 `twoCellAnchor`（严格贴合单元格网格线，偏移为 0）。
 fn anchor_xml(ch: &Chart, rid: &str, docpr: u32) -> String {
     let (r1, c1, r2, c2) = ch.anchor;
     let r2 = r2.max(r1.saturating_add(1));
     let c2 = c2.max(c1.saturating_add(1));
-    let rotation = if ch.rotation == 0 { String::new() } else { format!(" rot=\"{}\"", ch.rotation) };
-    format!(
-        "<xdr:twoCellAnchor editAs=\"oneCell\">\
-         <xdr:from><xdr:col>{c1}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{r1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>\
-         <xdr:to><xdr:col>{c2}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{r2}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>\
-         <xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{docpr}\" name=\"图表 {docpr}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>\
+    let rotation = if ch.rotation == 0 {
+        String::new()
+    } else {
+        format!(" rot=\"{}\"", ch.rotation)
+    };
+    let cnv_pr = if ch.lock_aspect {
+        "<xdr:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></xdr:cNvGraphicFramePr>"
+    } else {
+        "<xdr:cNvGraphicFramePr/>"
+    };
+    let frame = format!(
+        "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{docpr}\" name=\"图表 {docpr}\"/>{cnv_pr}</xdr:nvGraphicFramePr>\
          <xdr:xfrm{rotation}><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm>\
          <a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\">\
          <c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"{rid}\"/></a:graphicData></a:graphic></xdr:graphicFrame>\
-         <xdr:clientData/></xdr:twoCellAnchor>"
-    )
+         <xdr:clientData/>"
+    );
+    match ch.placement.normalized() {
+        crate::charts::ChartPlacement::FreeSize {
+            col_off,
+            row_off,
+            width_emu,
+            height_emu,
+        } => format!(
+            "<xdr:oneCellAnchor>\
+             <xdr:from><xdr:col>{c1}</xdr:col><xdr:colOff>{col_off}</xdr:colOff><xdr:row>{r1}</xdr:row><xdr:rowOff>{row_off}</xdr:rowOff></xdr:from>\
+             <xdr:ext cx=\"{width_emu}\" cy=\"{height_emu}\"/>\
+             {frame}</xdr:oneCellAnchor>"
+        ),
+        crate::charts::ChartPlacement::CellFit => format!(
+            "<xdr:twoCellAnchor editAs=\"twoCell\">\
+             <xdr:from><xdr:col>{c1}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{r1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>\
+             <xdr:to><xdr:col>{c2}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{r2}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>\
+             {frame}</xdr:twoCellAnchor>"
+        ),
+    }
 }
 
 fn drawing_xml(ch: &Chart, rid: &str) -> String {
@@ -1729,7 +1756,11 @@ fn delete_chart_inner(path: &Path, drawing_part: &str, chart_part: &str) -> Resu
     let mut out = String::new();
     let mut i = 0usize;
     let bytes = drawing.as_str();
-    let anchor_opens = [format!("<{pre}oneCellAnchor"), format!("<{pre}twoCellAnchor")];
+    let anchor_opens = [
+        format!("<{pre}oneCellAnchor"),
+        format!("<{pre}twoCellAnchor"),
+        format!("<{pre}absoluteAnchor"),
+    ];
     while i < bytes.len() {
         let next = anchor_opens
             .iter()
@@ -1742,6 +1773,8 @@ fn delete_chart_inner(path: &Path, drawing_part: &str, chart_part: &str) -> Resu
         out.push_str(&bytes[i..start]);
         let kind = if open_tag.ends_with("oneCellAnchor") {
             "oneCellAnchor"
+        } else if open_tag.ends_with("absoluteAnchor") {
+            "absoluteAnchor"
         } else {
             "twoCellAnchor"
         };
@@ -1831,8 +1864,14 @@ fn drawing_spans(xml: &str) -> Vec<(usize,usize,bool)> {
     results
 }
 
-/// 把 drawing 里第 ordinal 个图表锚点改成单元格锚点（twoCellAnchor，单元格偏移 0）
-pub fn rewrite_anchor_xml(xml: &str, ordinal: usize, anchor: (u32, u32, u32, u32)) -> String {
+/// 把 drawing 里第 ordinal 个图表锚点改成指定定位模式（`CellFit` → `twoCellAnchor`，`FreeSize` → `oneCellAnchor`）
+pub fn rewrite_chart_anchor_xml(
+    xml: &str,
+    ordinal: usize,
+    anchor: (u32, u32, u32, u32),
+    placement: crate::charts::ChartPlacement,
+) -> String {
+    let placement = placement.normalized();
     let (r1, c1, r2, c2) = anchor;
     let (r2, c2) = (r2.max(r1.saturating_add(1)), c2.max(c1.saturating_add(1)));
     let pre = if xml.contains("xmlns:xdr=") || xml.starts_with("<xdr:") {
@@ -1840,26 +1879,60 @@ pub fn rewrite_anchor_xml(xml: &str, ordinal: usize, anchor: (u32, u32, u32, u32
     } else {
         ""
     };
-    let spans: Vec<_> = drawing_spans(xml).into_iter().filter_map(|(a,b,ch)| ch.then_some((a,b))).collect();
+    let spans: Vec<_> = drawing_spans(xml)
+        .into_iter()
+        .filter_map(|(a, b, ch)| ch.then_some((a, b)))
+        .collect();
     let Some(&(s0, s1)) = spans.get(ordinal) else {
         return xml.to_string();
     };
     let old = &xml[s0..s1];
-    let Some((cells, _)) = crate::charts::parse_drawing_anchors(old).into_iter().next() else {
+    let Some(parsed) = crate::charts::parse_drawing_anchors_full(old).into_iter().next() else {
         return xml.to_string();
     };
-    if cells == anchor {
+    let already_same = parsed.placement == placement
+        && match placement {
+            crate::charts::ChartPlacement::CellFit => {
+                parsed.anchor == (r1, c1, r2, c2)
+                    && (old.starts_with("<xdr:twoCellAnchor") || old.starts_with("<twoCellAnchor"))
+            }
+            crate::charts::ChartPlacement::FreeSize { .. } => {
+                parsed.anchor.0 == r1
+                    && parsed.anchor.1 == c1
+                    && (old.starts_with("<xdr:oneCellAnchor") || old.starts_with("<oneCellAnchor"))
+            }
+        };
+    if already_same {
         return xml.to_string();
     }
     // Keep the original graphic frame, relationship namespace, rotation and extension payload.
     let frame_tag = format!("<{pre}graphicFrame");
-    let Some(frame_start) = old.find(&frame_tag) else { return xml.to_owned() };
-    let Some(frame_end) = old.rfind("</") else { return xml.to_owned() };
+    let Some(frame_start) = old.find(&frame_tag) else {
+        return xml.to_owned();
+    };
+    let Some(frame_end) = old.rfind("</") else {
+        return xml.to_owned();
+    };
     let payload = &old[frame_start..frame_end];
     let p = pre;
-    let new = format!(
-        "<{p}twoCellAnchor editAs=\"oneCell\"><{p}from><{p}col>{c1}</{p}col><{p}colOff>0</{p}colOff><{p}row>{r1}</{p}row><{p}rowOff>0</{p}rowOff></{p}from><{p}to><{p}col>{c2}</{p}col><{p}colOff>0</{p}colOff><{p}row>{r2}</{p}row><{p}rowOff>0</{p}rowOff></{p}to>{payload}</{p}twoCellAnchor>"
-    );
+    let client_data_suffix = if payload.contains("clientData") {
+        String::new()
+    } else {
+        format!("<{p}clientData/>")
+    };
+    let new = match placement {
+        crate::charts::ChartPlacement::FreeSize {
+            col_off,
+            row_off,
+            width_emu,
+            height_emu,
+        } => format!(
+            "<{p}oneCellAnchor><{p}from><{p}col>{c1}</{p}col><{p}colOff>{col_off}</{p}colOff><{p}row>{r1}</{p}row><{p}rowOff>{row_off}</{p}rowOff></{p}from><{p}ext cx=\"{width_emu}\" cy=\"{height_emu}\"/>{payload}{client_data_suffix}</{p}oneCellAnchor>"
+        ),
+        crate::charts::ChartPlacement::CellFit => format!(
+            "<{p}twoCellAnchor editAs=\"twoCell\"><{p}from><{p}col>{c1}</{p}col><{p}colOff>0</{p}colOff><{p}row>{r1}</{p}row><{p}rowOff>0</{p}rowOff></{p}from><{p}to><{p}col>{c2}</{p}col><{p}colOff>0</{p}colOff><{p}row>{r2}</{p}row><{p}rowOff>0</{p}rowOff></{p}to>{payload}{client_data_suffix}</{p}twoCellAnchor>"
+        ),
+    };
     let mut out = String::with_capacity(xml.len() + new.len());
     out.push_str(&xml[..s0]);
     out.push_str(&new);
@@ -1867,24 +1940,55 @@ pub fn rewrite_anchor_xml(xml: &str, ordinal: usize, anchor: (u32, u32, u32, u32
     out
 }
 
+/// 把 drawing 里第 ordinal 个图表锚点改成单元格锚点（twoCellAnchor，单元格偏移 0）
+pub fn rewrite_anchor_xml(xml: &str, ordinal: usize, anchor: (u32, u32, u32, u32)) -> String {
+    rewrite_chart_anchor_xml(xml, ordinal, anchor, crate::charts::ChartPlacement::CellFit)
+}
+
 fn frame_transform_tag(fragment: &str) -> Option<std::ops::Range<usize>> {
     let open = fragment.find("<xdr:xfrm").or_else(|| fragment.find("<xfrm"))?;
     Some(open..open + fragment[open..].find('>')? + 1)
 }
 
-pub(crate) fn chart_frame_layouts(xml: &str) -> Vec<(i32,usize)> {
+fn parse_frame_lock_aspect(fragment: &str) -> bool {
+    let Some(open) = fragment
+        .find("<a:graphicFrameLocks")
+        .or_else(|| fragment.find("<graphicFrameLocks"))
+    else {
+        return false;
+    };
+    let Some(gt) = fragment[open..].find('>') else {
+        return false;
+    };
+    let tag = &fragment[open..=open + gt];
+    crate::charts::extract_attr(tag, "noChangeAspect")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+pub(crate) fn chart_frame_layouts(xml: &str) -> Vec<(i32, usize, bool)> {
     let mut pictures = 0;
-    drawing_spans(xml).into_iter().filter_map(|(a,b,ch)| {
-        if !ch { pictures+=1; return None; }
-        let fragment = &xml[a..b];
-        let rotation = frame_transform_tag(fragment).and_then(|range| crate::charts::extract_attr(&fragment[range], "rot"))
-            .and_then(|value| value.parse().ok()).unwrap_or(0);
-        Some((rotation,pictures))
-    }).collect()
+    drawing_spans(xml)
+        .into_iter()
+        .filter_map(|(a, b, ch)| {
+            if !ch {
+                pictures += 1;
+                return None;
+            }
+            let fragment = &xml[a..b];
+            let rotation = frame_transform_tag(fragment)
+                .and_then(|range| crate::charts::extract_attr(&fragment[range], "rot"))
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let lock_aspect = parse_frame_lock_aspect(fragment);
+            Some((rotation, pictures, lock_aspect))
+        })
+        .collect()
 }
 
 fn set_frame_rotation(fragment: &mut String, rotation: i32) {
-    let Some(range) = frame_transform_tag(fragment) else { return };
+    let Some(range) = frame_transform_tag(fragment) else {
+        return;
+    };
     let tag = &fragment[range.clone()];
     let updated = if let Some(val) = crate::charts::extract_attr(tag, "rot") {
         tag.replace(&format!("rot=\"{val}\""), &format!("rot=\"{rotation}\""))
@@ -1895,38 +1999,137 @@ fn set_frame_rotation(fragment: &mut String, rotation: i32) {
     fragment.replace_range(range, &updated);
 }
 
+fn set_frame_lock_aspect(fragment: &mut String, lock_aspect: bool) {
+    if let Some(open) = fragment
+        .find("<a:graphicFrameLocks")
+        .or_else(|| fragment.find("<graphicFrameLocks"))
+        && let Some(gt) = fragment[open..].find('>')
+    {
+        let range = open..open + gt + 1;
+        let tag = &fragment[range.clone()];
+        let val = if lock_aspect { "1" } else { "0" };
+        let updated = if let Some(old) = crate::charts::extract_attr(tag, "noChangeAspect") {
+            tag.replace(
+                &format!("noChangeAspect=\"{old}\""),
+                &format!("noChangeAspect=\"{val}\""),
+            )
+        } else if lock_aspect {
+            let suffix = if tag.ends_with("/>") { "/>" } else { ">" };
+            format!(
+                "{} noChangeAspect=\"1\"{suffix}",
+                tag.trim_end_matches(suffix)
+            )
+        } else {
+            return;
+        };
+        fragment.replace_range(range, &updated);
+        return;
+    }
+    if !lock_aspect {
+        return;
+    }
+    let pre = if fragment.contains("<xdr:") { "xdr:" } else { "" };
+    let empty_tag = format!("<{pre}cNvGraphicFramePr/>");
+    if let Some(pos) = fragment.find(&empty_tag) {
+        let repl = format!(
+            "<{pre}cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></{pre}cNvGraphicFramePr>"
+        );
+        fragment.replace_range(pos..pos + empty_tag.len(), &repl);
+        return;
+    }
+    let open_pat = format!("<{pre}cNvGraphicFramePr");
+    if let Some(pos) = fragment.find(&open_pat)
+        && let Some(gt) = fragment[pos..].find('>')
+    {
+        let tag = &fragment[pos..=pos + gt];
+        if tag.ends_with("/>") {
+            let attrs = tag
+                .trim_start_matches(&open_pat)
+                .trim_end_matches("/>");
+            let repl = format!(
+                "<{pre}cNvGraphicFramePr{attrs}><a:graphicFrameLocks noChangeAspect=\"1\"/></{pre}cNvGraphicFramePr>"
+            );
+            fragment.replace_range(pos..=pos + gt, &repl);
+        } else {
+            fragment.insert_str(
+                pos + gt + 1,
+                "<a:graphicFrameLocks noChangeAspect=\"1\"/>",
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChartLayoutWanted<'a> {
+    pub part: &'a str,
+    pub anchor: (u32, u32, u32, u32),
+    pub placement: crate::charts::ChartPlacement,
+    pub lock_aspect: bool,
+    pub rotation: i32,
+    pub picture_depth: usize,
+}
+
 /// Put chart anchors into workbook order without disturbing interleaved pictures, shapes or relationships.
 pub(crate) fn write_chart_layout(
-    path: &Path, drawing: &str, original: &[&crate::charts::Chart], wanted: &[(&str, (u32,u32,u32,u32), i32,usize)],
+    path: &Path,
+    drawing: &str,
+    original: &[&crate::charts::Chart],
+    wanted: &[ChartLayoutWanted<'_>],
 ) -> Result<()> {
     anyhow::ensure!(original.len() == wanted.len(), "图表关系数量已改变");
     let raw = crate::patch::stage_read_part(path, drawing)
         .with_context(|| format!("缺少绘图部件 {drawing}"))?;
     let xml = crate::xlsx::patch_xml_text(&raw, drawing)?.into_owned();
     let spans = drawing_spans(&xml);
-    let chart_spans: Vec<_> = spans.iter().filter_map(|&(a,b,ch)| ch.then_some((a,b))).collect();
+    let chart_spans: Vec<_> = spans
+        .iter()
+        .filter_map(|&(a, b, ch)| ch.then_some((a, b)))
+        .collect();
     anyhow::ensure!(chart_spans.len() == original.len(), "图表锚点数量与关系不一致");
-    let count = spans.len()-chart_spans.len();
-    if original.iter().zip(wanted).all(|(a,(part,anchor,rotation,depth))| a.part == *part && a.anchor == *anchor
-        && a.rotation == *rotation && a.picture_depth == (*depth).min(count)) { return Ok(()); }
+    let count = spans.len() - chart_spans.len();
+    if original.iter().zip(wanted).all(|(a, w)| {
+        a.part == w.part
+            && a.anchor_matches_layout(w.anchor, w.placement)
+            && a.lock_aspect == w.lock_aspect
+            && a.rotation == w.rotation
+            && a.picture_depth == w.picture_depth.min(count)
+    }) {
+        return Ok(());
+    }
     let mut order = Vec::with_capacity(spans.len());
     let mut pi = 0;
-    for &(a,b,chart) in &spans {
-        if !chart { order.push((pi,1,xml[a..b].to_owned())); pi+=1; }
+    for &(a, b, chart) in &spans {
+        if !chart {
+            order.push((pi, 1, xml[a..b].to_owned()));
+            pi += 1;
+        }
     }
-    for &(part,anchor,rotation,depth) in wanted {
-        let src = original.iter().position(|ch| ch.part == part).context("图表关系已改变")?;
-        let (from,to) = chart_spans[src];
-        let mut fragment = if original[src].anchor == anchor { xml[from..to].to_owned() }
-            else { rewrite_anchor_xml(&xml[from..to], 0, anchor) };
-        if original[src].rotation != rotation { set_frame_rotation(&mut fragment, rotation); }
-        order.push((depth.min(count),0,fragment));
+    for w in wanted {
+        let src = original
+            .iter()
+            .position(|ch| ch.part == w.part)
+            .context("图表关系已改变")?;
+        let (from, to) = chart_spans[src];
+        let mut fragment = if original[src].anchor_matches_layout(w.anchor, w.placement) {
+            xml[from..to].to_owned()
+        } else {
+            rewrite_chart_anchor_xml(&xml[from..to], 0, w.anchor, w.placement)
+        };
+        if original[src].rotation != w.rotation {
+            set_frame_rotation(&mut fragment, w.rotation);
+        }
+        if original[src].lock_aspect != w.lock_aspect {
+            set_frame_lock_aspect(&mut fragment, w.lock_aspect);
+        }
+        order.push((w.picture_depth.min(count), 0, fragment));
     }
-    order.sort_by_key(|entry|(entry.0,entry.1));
+    order.sort_by_key(|entry| (entry.0, entry.1));
     let mut out = String::with_capacity(xml.len());
-    let mut cursor=0;
-    for ((start,end,_),(_,_,block)) in spans.into_iter().zip(order) {
-        out.push_str(&xml[cursor..start]); out.push_str(&block); cursor=end;
+    let mut cursor = 0;
+    for ((start, end, _), (_, _, block)) in spans.into_iter().zip(order) {
+        out.push_str(&xml[cursor..start]);
+        out.push_str(&block);
+        cursor = end;
     }
     out.push_str(&xml[cursor..]);
     crate::patch::append_entry(path, drawing, out.as_bytes())?;

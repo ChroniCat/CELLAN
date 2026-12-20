@@ -14,9 +14,10 @@ use sheetcore::chart_engine::{
     pie_labels_use_callout, series_rgb, switch_row_column, ChartRecommendation, SelectionProfile,
 };
 use sheetcore::charts::{
-    AxisConfig, BlankPolicy, Chart, ChartKind, ChartNameSource, ChartThemeId, ErrorBar,
-    ErrorBarDir, ErrorBarKind, LineDash, MarkerStyle, RefLineAxis, RefLineMode, ReferenceLine,
-    Series, Trendline, TrendlineKind,
+    AxisConfig, BlankPolicy, Chart, ChartKind, ChartNameSource, ChartPlacement, ChartThemeId,
+    EMU_PER_CM, EMU_PER_PX, ErrorBar, ErrorBarDir, ErrorBarKind, LineDash, MAX_CHART_H_EMU,
+    MAX_CHART_W_EMU, MIN_CHART_H_EMU, MIN_CHART_W_EMU, MarkerStyle, RefLineAxis, RefLineMode,
+    ReferenceLine, Series, Trendline, TrendlineKind,
 };
 use sheetcore::model::SharedList;
 use sheetcore::undo::ChartUndoEdit;
@@ -39,6 +40,62 @@ pub(crate) enum ChartAxisTab {
     X,
 }
 
+/// 图表尺寸显示与输入单位（支持厘米 `cm` 与像素 `px` 一键切换，96 DPI: 1 cm = 360000 EMU）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ChartSizeUnit {
+    #[default]
+    Cm,
+    Px,
+}
+
+pub(crate) const CHART_ASPECT_PRESETS: &[(u32, u32, &str)] = &[
+    (16, 9, "16:9"),
+    (4, 3, "4:3"),
+    (3, 2, "3:2"),
+    (1, 1, "1:1"),
+    (2, 1, "2:1"),
+];
+
+pub(crate) fn format_chart_ratio_label(w_emu: i64, h_emu: i64) -> String {
+    let w = w_emu.max(1) as f64;
+    let h = h_emu.max(1) as f64;
+    let r = w / h;
+    for &(n, d, label) in [
+        (16u32, 9u32, "16:9"),
+        (16, 10, "16:10"),
+        (4, 3, "4:3"),
+        (3, 2, "3:2"),
+        (1, 1, "1:1"),
+        (2, 1, "2:1"),
+        (3, 4, "3:4"),
+        (9, 16, "9:16"),
+    ]
+    .iter()
+    {
+        let target = n as f64 / d as f64;
+        if ((r - target) / target).abs() <= 0.015 {
+            return label.to_string();
+        }
+    }
+    format!("{r:.2}:1")
+}
+
+pub(crate) fn format_chart_size_hud(w_emu: i64, h_emu: i64, unit: ChartSizeUnit) -> String {
+    let ratio = format_chart_ratio_label(w_emu, h_emu);
+    match unit {
+        ChartSizeUnit::Cm => format!(
+            "{:.2} × {:.2} cm ({ratio})",
+            ChartPlacement::emu_to_cm(w_emu),
+            ChartPlacement::emu_to_cm(h_emu)
+        ),
+        ChartSizeUnit::Px => format!(
+            "{:.0} × {:.0} px ({ratio})",
+            ChartPlacement::emu_to_px(w_emu),
+            ChartPlacement::emu_to_px(h_emu)
+        ),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ChartCreateWizard {
     pub source_sheet_idx: usize,
@@ -56,6 +113,8 @@ pub(crate) struct ChartCreateWizard {
     pub show_growth_badge: bool,
     pub show_summary_bar: bool,
     pub gallery_cat: usize,
+    /// 新建图表定位预设：0 = 自由 16:9（默认），1 = 自由 4:3，2 = 自由 1:1，3 = 贴合单元格
+    pub placement_preset: u8,
     pub pivot_source: String,
     pub preview_chart: Chart,
 }
@@ -90,6 +149,7 @@ struct ChartManagerRow {
     title: String,
     series_len: usize,
     anchor: (u32, u32, u32, u32),
+    placement: ChartPlacement,
     is_chartex: bool,
 }
 
@@ -225,6 +285,7 @@ pub(crate) struct ChartStudioState {
     pub wizard: Option<ChartCreateWizard>,
     pub active_tab: ChartStudioTab,
     pub axis_tab: ChartAxisTab,
+    pub size_unit: ChartSizeUnit,
     pub selected_series: usize,
     pub source_edit_buf: String,
     source_edit_key: Option<ChartSourceKey>,
@@ -273,6 +334,7 @@ impl Default for ChartStudioState {
             wizard: None,
             active_tab: ChartStudioTab::Style,
             axis_tab: ChartAxisTab::YPrimary,
+            size_unit: ChartSizeUnit::Cm,
             selected_series: 0,
             source_edit_buf: String::new(),
             source_edit_key: None,
@@ -1260,6 +1322,7 @@ impl SheetApp {
             show_growth_badge: false,
             show_summary_bar: false,
             gallery_cat,
+            placement_preset: 0,
             pivot_source,
             preview_chart: preview,
         });
@@ -1285,6 +1348,23 @@ impl SheetApp {
         ch.analytics.show_growth_badge = w.show_growth_badge;
         ch.analytics.show_summary_bar = w.show_summary_bar;
         ch.pivot_source = w.pivot_source.clone();
+        match w.placement_preset {
+            1 => {
+                ch.placement = ChartPlacement::free_px(0, 0, 520.0, 390.0);
+                ch.sync_free_anchor_span_on_sheet(sh);
+            }
+            2 => {
+                ch.placement = ChartPlacement::free_px(0, 0, 420.0, 420.0);
+                ch.sync_free_anchor_span_on_sheet(sh);
+            }
+            3 => {
+                ch.placement = ChartPlacement::CellFit;
+            }
+            _ => {
+                ch.placement = ChartPlacement::default_free();
+                ch.sync_free_anchor_span_on_sheet(sh);
+            }
+        }
         w.preview_chart = ch;
     }
 
@@ -1397,10 +1477,15 @@ impl SheetApp {
         if ch.anchor == (0, 0, 0, 0) || ch.anchor.2 <= ch.anchor.0 || ch.anchor.3 <= ch.anchor.1 {
             ch.anchor = (1 + offset_r, 4 + offset_c, 16 + offset_r, 12 + offset_c);
         } else if existing_count > 0 {
-            let collides = self.wb.sheets[sh_idx]
-                .charts
-                .iter()
-                .any(|c| c.anchor == ch.anchor);
+            let collides = self.wb.sheets[sh_idx].charts.iter().any(|c| {
+                if ch.placement.is_free() && c.placement.is_free() {
+                    c.anchor.0 == ch.anchor.0
+                        && c.anchor.1 == ch.anchor.1
+                        && c.placement == ch.placement
+                } else {
+                    c.anchor == ch.anchor
+                }
+            });
             if collides {
                 ch.anchor = (
                     ch.anchor.0 + 2,
@@ -1409,6 +1494,10 @@ impl SheetApp {
                     ch.anchor.3 + 1,
                 );
             }
+        }
+        if ch.placement.is_free() {
+            ch.placement = ch.placement.normalized();
+            ch.sync_free_anchor_span_on_sheet(&self.wb.sheets[sh_idx]);
         }
         ch.content_dirty = true;
         ch.sync_axis_compat();
@@ -1553,6 +1642,239 @@ impl SheetApp {
             },
         );
         true
+    }
+
+    /// 修改指定下标的图表绘图级布局（定位模式、自由尺寸、纵横比锁定等），
+    /// 不覆写未改动的 `chartN.xml` / `chartExN.xml`，适用于全部图表（含只读扩展图表）。
+    pub(crate) fn mutate_chart_layout_at(
+        &mut self,
+        idx: usize,
+        label: &str,
+        f: impl FnOnce(&mut Chart) -> bool,
+    ) -> bool {
+        if !self.chart_edit_allowed(idx, label) {
+            return false;
+        }
+        self.flush_chart_pending_undo();
+        let sh_idx = self.sheet_idx;
+        if idx >= self.wb.sheets[sh_idx].charts.len() {
+            return false;
+        }
+        let charts_before = self.wb.sheets[sh_idx].charts.clone();
+        let deleted_before = self.wb.sheets[sh_idx].deleted_charts.clone();
+        let mut after = charts_before.to_vec();
+        if !f(&mut after[idx]) {
+            return false;
+        }
+        if self.net.is_some() && !self.doc.collab.room_lost {
+            return match self.submit_charts_patch_in_room(sh_idx, label, after, deleted_before) {
+                Ok(tx_id) => {
+                    self.ai.pending_canvas_room_tx = Some(tx_id);
+                    true
+                }
+                Err(err) => {
+                    self.set_status_warn(err);
+                    false
+                }
+            };
+        }
+        let charts_after = SharedList::from(after);
+        self.wb.apply_sheet_charts(sh_idx, charts_after.clone());
+        let deleted_after = self.wb.sheets[sh_idx].deleted_charts.clone();
+        self.commit_chart_tx(
+            label,
+            (sh_idx, self.sel.0, self.sel.1),
+            ChartUndoEdit {
+                sheet: sh_idx,
+                charts_before,
+                charts_after,
+                deleted_before,
+                deleted_after,
+            },
+        );
+        true
+    }
+
+    /// 切换指定图表的定位模式：`free = true` 切为自由尺寸，`false` 切为贴合单元格。
+    pub(crate) fn set_chart_placement_mode(&mut self, ci: usize, free: bool) -> bool {
+        let label = if free {
+            "切换图表为自由尺寸"
+        } else {
+            "切换图表为贴合单元格"
+        };
+        if !self.chart_edit_allowed(ci, label) {
+            return false;
+        }
+        let next = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let Some(ch) = sh.charts.get(ci) else {
+                return false;
+            };
+            let mut draft = ch.clone_without_series_data();
+            let changed = if free {
+                draft.switch_to_free_size_on_sheet(sh)
+            } else {
+                draft.switch_to_cell_fit_on_sheet(sh)
+            };
+            changed.then_some((draft.anchor, draft.placement))
+        };
+        let Some((next_anchor, next_placement)) = next else {
+            return false;
+        };
+        let ok = self.mutate_chart_layout_at(ci, label, |ch| {
+            if ch.anchor == next_anchor && ch.placement == next_placement {
+                return false;
+            }
+            ch.anchor = next_anchor;
+            ch.placement = next_placement;
+            true
+        });
+        if ok {
+            self.set_status_info(if free {
+                pick(
+                    "已切换为自由尺寸（改列宽/行高不变形，按 Alt 拖动可吸附网格）",
+                    "Switched to Free Size (fixed dimensions; hold Alt while dragging to snap)",
+                )
+            } else {
+                pick(
+                    "已切换为贴合单元格（四边对齐网格线并随列宽/行高缩放）",
+                    "Switched to Fit to Cells (snapped to grid lines)",
+                )
+            });
+        }
+        ok
+    }
+
+    /// 功能区快捷切换当前选中图表的「贴合单元格 / 自由尺寸」模式。
+    pub(crate) fn toggle_selected_chart_fit_to_cells(&mut self) -> bool {
+        let Some(ci) = self.interaction.selected_chart() else {
+            return false;
+        };
+        let currently_fit = self
+            .wb
+            .sheet(self.sheet_idx)
+            .charts
+            .get(ci)
+            .is_some_and(|ch| ch.placement.is_cell_fit());
+        self.set_chart_placement_mode(ci, currently_fit)
+    }
+
+    /// 一次性将自由尺寸图表四边对齐到最近的单元格网格线（继续保持自由尺寸模式）。
+    pub(crate) fn snap_chart_to_grid(&mut self, ci: usize) -> bool {
+        let label = "对齐图表到网格";
+        if !self.chart_edit_allowed(ci, label) {
+            return false;
+        }
+        let next = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let Some(ch) = sh.charts.get(ci) else {
+                return false;
+            };
+            let mut draft = ch.clone_without_series_data();
+            draft
+                .snap_free_to_grid_on_sheet(sh)
+                .then_some((draft.anchor, draft.placement))
+        };
+        let Some((next_anchor, next_placement)) = next else {
+            return false;
+        };
+        let ok = self.mutate_chart_layout_at(ci, label, |ch| {
+            if ch.anchor == next_anchor && ch.placement == next_placement {
+                return false;
+            }
+            ch.anchor = next_anchor;
+            ch.placement = next_placement;
+            true
+        });
+        if ok {
+            self.set_status_info(pick(
+                "已将图表对齐到最近单元格网格（保持自由尺寸不变形）",
+                "Chart snapped to nearest cell grid (kept in Free Size mode)",
+            ));
+        }
+        ok
+    }
+
+    /// 精确设置图表宽高（EMU）；若当前为贴合单元格模式会自动切换为自由尺寸。
+    pub(crate) fn set_chart_size_emu(&mut self, ci: usize, width_emu: i64, height_emu: i64) -> bool {
+        let label = "设置图表尺寸";
+        if !self.chart_edit_allowed(ci, label) {
+            return false;
+        }
+        let next = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let Some(ch) = sh.charts.get(ci) else {
+                return false;
+            };
+            let mut draft = ch.clone_without_series_data();
+            draft
+                .set_free_size_emu_on_sheet(sh, width_emu, height_emu)
+                .then_some((draft.anchor, draft.placement))
+        };
+        let Some((next_anchor, next_placement)) = next else {
+            return false;
+        };
+        self.mutate_chart_layout_at(ci, label, |ch| {
+            if ch.anchor == next_anchor && ch.placement == next_placement {
+                return false;
+            }
+            ch.anchor = next_anchor;
+            ch.placement = next_placement;
+            true
+        })
+    }
+
+    /// 开关图表的纵横比锁定标志。
+    pub(crate) fn set_chart_lock_aspect(&mut self, ci: usize, lock: bool) -> bool {
+        let label = if lock {
+            "锁定图表纵横比"
+        } else {
+            "取消锁定图表纵横比"
+        };
+        self.mutate_chart_layout_at(ci, label, |ch| {
+            if ch.lock_aspect == lock {
+                return false;
+            }
+            ch.lock_aspect = lock;
+            true
+        })
+    }
+
+    /// 将图表调整为指定常用比例（如 16:9 / 4:3 / 1:1），保持宽度并自动切换为自由尺寸。
+    pub(crate) fn apply_chart_aspect_ratio(&mut self, ci: usize, num: u32, den: u32) -> bool {
+        let label = "设置图表比例";
+        if !self.chart_edit_allowed(ci, label) {
+            return false;
+        }
+        let next = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let Some(ch) = sh.charts.get(ci) else {
+                return false;
+            };
+            let mut draft = ch.clone_without_series_data();
+            draft
+                .apply_aspect_ratio_on_sheet(sh, num, den)
+                .then_some((draft.anchor, draft.placement))
+        };
+        let Some((next_anchor, next_placement)) = next else {
+            return false;
+        };
+        let ok = self.mutate_chart_layout_at(ci, label, |ch| {
+            if ch.anchor == next_anchor && ch.placement == next_placement {
+                return false;
+            }
+            ch.anchor = next_anchor;
+            ch.placement = next_placement;
+            true
+        });
+        if ok {
+            self.set_status_info(if is_en() {
+                format!("Chart aspect ratio set to {num}:{den}")
+            } else {
+                format!("已将图表比例调整为 {num}:{den}")
+            });
+        }
+        ok
     }
 
     pub(crate) fn mutate_selected_chart(
@@ -1902,8 +2224,26 @@ impl SheetApp {
 
     /// 导出出版级无损矢量 SVG 文件
     pub(crate) fn export_chart_svg_dialog(&mut self, idx: usize) {
-        let Some(ch) = self.wb.sheet(self.sheet_idx).charts.get(idx).cloned() else {
-            return;
+        let (ch, svg_w, svg_h) = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let Some(ch) = sh.charts.get(idx) else {
+                return;
+            };
+            let (w_px, h_px) = ch.size_px_on_sheet(sh);
+            let (svg_w, svg_h) = if ch.placement.is_free() {
+                (
+                    (w_px as f32).clamp(160.0, 4000.0),
+                    (h_px as f32).clamp(120.0, 3000.0),
+                )
+            } else if w_px >= 120.0 && h_px >= 90.0 {
+                (
+                    (w_px as f32).clamp(160.0, 4000.0),
+                    (h_px as f32).clamp(120.0, 3000.0),
+                )
+            } else {
+                (960.0_f32, 560.0_f32)
+            };
+            (ch.clone(), svg_w, svg_h)
         };
         let default_name = if ch.title.trim().is_empty() {
             format!("chart_{}.svg", idx + 1)
@@ -1946,7 +2286,7 @@ impl SheetApp {
                 format!("正在后台导出高清矢量图：{}", path.display())
             };
             let _ = crate::recalc_sched::bg_calc_worker_pool().submit(move || {
-                let svg = sheetcore::chart_svg::render_chart_svg(&ch, 960.0, 560.0, ds);
+                let svg = sheetcore::chart_svg::render_chart_svg(&ch, svg_w, svg_h, ds);
                 let res = target
                     .write_export(|stage| Ok(std::fs::write(stage, svg)?))
                     .map(|()| out_path)
@@ -1955,7 +2295,7 @@ impl SheetApp {
             });
             return;
         }
-        let svg = sheetcore::chart_svg::render_chart_svg(&ch, 960.0, 560.0, self.wb.date_system);
+        let svg = sheetcore::chart_svg::render_chart_svg(&ch, svg_w, svg_h, self.wb.date_system);
         match target.write_export(|stage| Ok(std::fs::write(stage, svg)?)) {
             Ok(()) => {
                 self.status = if is_en() {
@@ -2703,6 +3043,37 @@ impl SheetApp {
                                                     needs_rebuild = true;
                                                 }
                                             });
+                                            ui.add_space(4.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(pick("尺寸模式：", "Sizing:"))
+                                                        .size(11.0)
+                                                        .color(pal.text_weak),
+                                                );
+                                                let presets = [
+                                                    (0u8, pick("自由 16:9", "Free 16:9")),
+                                                    (1u8, pick("自由 4:3", "Free 4:3")),
+                                                    (2u8, pick("自由 1:1", "Free 1:1")),
+                                                    (3u8, pick("贴合单元格", "Fit to Cells")),
+                                                ];
+                                                for (pid, plabel) in presets {
+                                                    let active = w.placement_preset == pid;
+                                                    if ui_kit::dialog_chip(
+                                                        ui,
+                                                        active,
+                                                        plabel,
+                                                        false,
+                                                        22.0,
+                                                        "",
+                                                    )
+                                                    .clicked()
+                                                        && !active
+                                                    {
+                                                        w.placement_preset = pid;
+                                                        needs_rebuild = true;
+                                                    }
+                                                }
+                                            });
                                         });
                                 });
                             });
@@ -2920,6 +3291,9 @@ impl SheetApp {
                                         )
                                         .wrap(),
                                     );
+                                    ui.separator();
+                                    self.draw_chart_size_position_section(ui, ci, &chart_snapshot);
+                                    ui.separator();
                                     if chart_snapshot.is_chartex
                                         && ui_kit::primary_button(
                                             ui,
@@ -3230,6 +3604,237 @@ impl SheetApp {
         }
     }
 
+    fn draw_chart_size_position_section(&mut self, ui: &mut egui::Ui, ci: usize, snap: &Chart) {
+        let pal = crate::theme::palette();
+        let en = is_en();
+        let unit = self.chart_studio.size_unit;
+        let is_free = snap.placement.is_free();
+        let (w_emu, h_emu) = snap.size_emu_on_sheet(self.wb.sheet(self.sheet_idx));
+
+        // 标题行 + 右侧 cm / px 单位切换
+        ui.horizontal(|ui| {
+            ui_kit::dialog_section_title(ui, pick("尺寸与位置", "Size & Position"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui_kit::dialog_chip(ui, unit == ChartSizeUnit::Px, "px", false, 20.0, "")
+                    .on_hover_text(pick("以逻辑像素（96 DPI）显示与输入尺寸", "Display and edit size in logical pixels (96 DPI)"))
+                    .clicked()
+                {
+                    self.chart_studio.size_unit = ChartSizeUnit::Px;
+                }
+                if ui_kit::dialog_chip(ui, unit == ChartSizeUnit::Cm, "cm", false, 20.0, "")
+                    .on_hover_text(pick("以厘米（cm）显示与输入尺寸", "Display and edit size in centimeters (cm)"))
+                    .clicked()
+                {
+                    self.chart_studio.size_unit = ChartSizeUnit::Cm;
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        // 定位模式切换：自由尺寸 / 贴合单元格（自由模式下提供一键对齐网格）
+        ui.horizontal_wrapped(|ui| {
+            if ui_kit::dialog_chip(
+                ui,
+                is_free,
+                pick("自由尺寸", "Free Size"),
+                false,
+                22.0,
+                "",
+            )
+            .on_hover_text(pick(
+                "固定宽高与纵横比，拖动自由定位，调列宽/行高不变形（按 Alt 拖动可吸附网格）",
+                "Fixed dimensions and aspect ratio; does not stretch when resizing columns/rows (hold Alt while dragging to snap)",
+            ))
+            .clicked()
+                && !is_free
+            {
+                self.set_chart_placement_mode(ci, true);
+            }
+            if ui_kit::dialog_chip(
+                ui,
+                !is_free,
+                pick("贴合单元格", "Fit to Cells"),
+                false,
+                22.0,
+                "",
+            )
+            .on_hover_text(pick(
+                "四边严格贴合单元格网格线，随列宽/行高变化同步拉伸",
+                "Snap all four edges strictly to cell gridlines and resize with cells",
+            ))
+            .clicked()
+                && is_free
+            {
+                self.set_chart_placement_mode(ci, false);
+            }
+            if is_free
+                && ui_kit::small_action(ui, pick("对齐网格", "Snap Grid"))
+                    .on_hover_text(pick(
+                        "将当前四边一次性对齐到最近单元格网格线，同时保持自由尺寸不变形",
+                        "Snap edges to nearest cell gridlines once while staying in Free Size mode",
+                    ))
+                    .clicked()
+            {
+                self.snap_chart_to_grid(ci);
+            }
+        });
+        ui.add_space(6.0);
+
+        // 精确宽 / 高数值输入（cm 或 px；若当前为贴合单元格，改数值会自动切换为自由尺寸）
+        let (mut w_val, mut h_val, min_w, max_w, min_h, max_h, step, unit_lbl) = match unit {
+            ChartSizeUnit::Cm => (
+                ((w_emu as f64 / EMU_PER_CM as f64) * 100.0).round() / 100.0,
+                ((h_emu as f64 / EMU_PER_CM as f64) * 100.0).round() / 100.0,
+                1.27_f64,
+                105.83_f64,
+                0.95_f64,
+                105.83_f64,
+                0.5_f64,
+                "cm",
+            ),
+            ChartSizeUnit::Px => (
+                (w_emu as f64 / EMU_PER_PX as f64).round(),
+                (h_emu as f64 / EMU_PER_PX as f64).round(),
+                48.0_f64,
+                4000.0_f64,
+                36.0_f64,
+                3000.0_f64,
+                10.0_f64,
+                "px",
+            ),
+        };
+        let mut pending_size: Option<(i64, i64)> = None;
+        let spin_w = ((ui.available_width() - 78.0) * 0.5).clamp(64.0, 96.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(pick("宽", "W"))
+                    .size(12.0)
+                    .color(pal.text_weak),
+            );
+            let w_changed = ui_kit::spin(ui, &mut w_val, min_w, max_w, step, spin_w);
+            ui.label(
+                egui::RichText::new(unit_lbl)
+                    .size(11.0)
+                    .color(pal.text_weak),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(pick("高", "H"))
+                    .size(12.0)
+                    .color(pal.text_weak),
+            );
+            let h_changed = ui_kit::spin(ui, &mut h_val, min_h, max_h, step, spin_w);
+            ui.label(
+                egui::RichText::new(unit_lbl)
+                    .size(11.0)
+                    .color(pal.text_weak),
+            );
+            if w_changed {
+                let nw = match unit {
+                    ChartSizeUnit::Cm => ChartPlacement::cm_to_emu(w_val),
+                    ChartSizeUnit::Px => ChartPlacement::px_to_emu(w_val),
+                }
+                .clamp(MIN_CHART_W_EMU, MAX_CHART_W_EMU);
+                let nh = if snap.lock_aspect && w_emu > 0 {
+                    (nw as f64 * h_emu as f64 / w_emu as f64).round() as i64
+                } else {
+                    h_emu
+                }
+                .clamp(MIN_CHART_H_EMU, MAX_CHART_H_EMU);
+                pending_size = Some((nw, nh));
+            } else if h_changed {
+                let nh = match unit {
+                    ChartSizeUnit::Cm => ChartPlacement::cm_to_emu(h_val),
+                    ChartSizeUnit::Px => ChartPlacement::px_to_emu(h_val),
+                }
+                .clamp(MIN_CHART_H_EMU, MAX_CHART_H_EMU);
+                let nw = if snap.lock_aspect && h_emu > 0 {
+                    (nh as f64 * w_emu as f64 / h_emu as f64).round() as i64
+                } else {
+                    w_emu
+                }
+                .clamp(MIN_CHART_W_EMU, MAX_CHART_W_EMU);
+                pending_size = Some((nw, nh));
+            }
+        });
+        if let Some((nw, nh)) = pending_size {
+            self.set_chart_size_emu(ci, nw, nh);
+        }
+        ui.add_space(4.0);
+
+        // 锁定纵横比
+        let mut lock_aspect = snap.lock_aspect;
+        if ui
+            .checkbox(
+                &mut lock_aspect,
+                pick("锁定纵横比", "Lock aspect ratio"),
+            )
+            .on_hover_text(pick(
+                "修改宽/高或拖拽画布缩放手柄时保持当前宽高比（自由拖动四角时按住 Shift 也可临时等比）",
+                "Keep width/height ratio when editing dimensions or dragging resize handles (hold Shift on corners to preserve ratio temporarily)",
+            ))
+            .changed()
+        {
+            self.set_chart_lock_aspect(ci, lock_aspect);
+        }
+        ui.add_space(4.0);
+
+        // 常用比例快捷预设（16:9 / 4:3 / 3:2 / 1:1 / 2:1）
+        let cur_ratio = (w_emu.max(1) as f64) / (h_emu.max(1) as f64);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(pick("比例", "Ratio"))
+                    .size(11.0)
+                    .color(pal.text_weak),
+            );
+            for &(num, den, label) in CHART_ASPECT_PRESETS {
+                let target = num as f64 / den as f64;
+                let active = is_free && ((cur_ratio - target) / target).abs() <= 0.015;
+                if ui_kit::dialog_chip(ui, active, label, false, 20.0, "").clicked() {
+                    self.apply_chart_aspect_ratio(ci, num, den);
+                }
+            }
+        });
+        ui.add_space(4.0);
+
+        // 双单位实时换算摘要
+        let ratio_str = format_chart_ratio_label(w_emu, h_emu);
+        let summary = if is_free {
+            format!(
+                "{:.2} × {:.2} cm · {:.0} × {:.0} px · {ratio_str}",
+                ChartPlacement::emu_to_cm(w_emu),
+                ChartPlacement::emu_to_cm(h_emu),
+                ChartPlacement::emu_to_px(w_emu),
+                ChartPlacement::emu_to_px(h_emu),
+            )
+        } else if en {
+            format!(
+                "Fit {}:{} · {:.2} × {:.2} cm ({:.0} × {:.0} px)",
+                cell_name(snap.anchor.0, snap.anchor.1),
+                cell_name(snap.anchor.2, snap.anchor.3),
+                ChartPlacement::emu_to_cm(w_emu),
+                ChartPlacement::emu_to_cm(h_emu),
+                ChartPlacement::emu_to_px(w_emu),
+                ChartPlacement::emu_to_px(h_emu),
+            )
+        } else {
+            format!(
+                "贴合 {}:{} · {:.2} × {:.2} cm ({:.0} × {:.0} px)",
+                cell_name(snap.anchor.0, snap.anchor.1),
+                cell_name(snap.anchor.2, snap.anchor.3),
+                ChartPlacement::emu_to_cm(w_emu),
+                ChartPlacement::emu_to_cm(h_emu),
+                ChartPlacement::emu_to_px(w_emu),
+                ChartPlacement::emu_to_px(h_emu),
+            )
+        };
+        ui.label(
+            egui::RichText::new(summary)
+                .size(11.0)
+                .color(pal.text_weak),
+        );
+    }
+
     fn draw_studio_tab_style(
         &mut self,
         ui: &mut egui::Ui,
@@ -3382,6 +3987,11 @@ impl SheetApp {
                 }
             }
         });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        self.draw_chart_size_position_section(ui, ci, snap);
 
         ui.add_space(8.0);
         ui.separator();
@@ -5566,6 +6176,7 @@ impl SheetApp {
                 title: ch.title.clone(),
                 series_len: ch.series.len(),
                 anchor: ch.anchor,
+                placement: ch.placement,
                 is_chartex: ch.is_chartex,
             })
             .collect();
@@ -5629,21 +6240,36 @@ impl SheetApp {
                                             .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY))
                                             .color(pal.text),
                                     );
+                                    let loc_desc = match ch.placement {
+                                        ChartPlacement::FreeSize {
+                                            width_emu,
+                                            height_emu,
+                                            ..
+                                        } => match self.chart_studio.size_unit {
+                                            ChartSizeUnit::Cm => format!(
+                                                "{} · {:.1}×{:.1} cm",
+                                                cell_name(ch.anchor.0, ch.anchor.1),
+                                                ChartPlacement::emu_to_cm(width_emu),
+                                                ChartPlacement::emu_to_cm(height_emu)
+                                            ),
+                                            ChartSizeUnit::Px => format!(
+                                                "{} · {:.0}×{:.0} px",
+                                                cell_name(ch.anchor.0, ch.anchor.1),
+                                                ChartPlacement::emu_to_px(width_emu),
+                                                ChartPlacement::emu_to_px(height_emu)
+                                            ),
+                                        },
+                                        ChartPlacement::CellFit => format!(
+                                            "{}-{}",
+                                            cell_name(ch.anchor.0, ch.anchor.1),
+                                            cell_name(ch.anchor.2, ch.anchor.3)
+                                        ),
+                                    };
                                     ui.label(
                                         egui::RichText::new(if en {
-                                            format!(
-                                                "{} series · {}-{}",
-                                                ch.series_len,
-                                                cell_name(ch.anchor.0, ch.anchor.1),
-                                                cell_name(ch.anchor.2, ch.anchor.3)
-                                            )
+                                            format!("{} series · {loc_desc}", ch.series_len)
                                         } else {
-                                            format!(
-                                                "{}系列 · {}-{}",
-                                                ch.series_len,
-                                                cell_name(ch.anchor.0, ch.anchor.1),
-                                                cell_name(ch.anchor.2, ch.anchor.3)
-                                            )
+                                            format!("{}系列 · {loc_desc}", ch.series_len)
                                         })
                                         .size(11.0)
                                         .color(pal.text_weak),
@@ -8001,5 +8627,342 @@ mod tests {
         assert_eq!(app.wb.sheet(0).charts[ci].style.theme, ChartThemeId::Financial);
         app.apply_undo(false);
         assert_eq!(app.wb.sheet(0).charts[ci].style.theme, ChartThemeId::CellanModern);
+    }
+
+    #[test]
+    fn chart_free_size_studio_cm_px_switch_aspect_presets_snap_undo_and_protection() {
+        let _env = crate::test_env::TestEnv::new("chart-free-size-studio-ui");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        seed_sales_sheet(&mut app);
+
+        // 1) 通过新建向导默认创建图表：应默认为自由尺寸 16:9（560×315 px = 14.82×8.33 cm）
+        app.sel = (0, 0);
+        app.sel_end = (4, 2);
+        app.open_chart_create_wizard(Some(ChartKind::Column));
+        let wiz = app.chart_studio.wizard.take().expect("wizard open");
+        assert_eq!(wiz.placement_preset, 0);
+        assert_eq!(wiz.preview_chart.placement, ChartPlacement::default_free());
+        let ci = app.insert_chart_in_memory(wiz.preview_chart).expect("insert free chart");
+        assert_eq!(app.wb.sheet(0).charts[ci].placement, ChartPlacement::default_free());
+        assert!(!app.ctl_state("ChartToggleFitToCells").checked);
+
+        // 也验证向导「贴合单元格」预设能直接生成贴合单元格图表
+        app.open_chart_create_wizard(Some(ChartKind::Line));
+        let mut wiz_fit = app.chart_studio.wizard.take().expect("wizard open 2");
+        wiz_fit.placement_preset = 3;
+        app.rebuild_wizard_preview(&mut wiz_fit);
+        assert_eq!(wiz_fit.preview_chart.placement, ChartPlacement::CellFit);
+
+        // 2) 打开右侧 Chart Studio 面板，验证默认 cm 单位显示、按钮/芯片与 cm ↔ px 切换（纯视图切换不脏文档）
+        app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+        app.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::ChartStudio);
+        app.chart_studio.active_tab = ChartStudioTab::Style;
+        assert_eq!(app.chart_studio.size_unit, ChartSizeUnit::Cm);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+            ..Default::default()
+        };
+        let render_studio = |ctx: &egui::Context, app: &mut SheetApp| -> Vec<(String, Rect)> {
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                out = ctx.run(raw.clone(), |ctx| {
+                    app.draw_chart_studio_sidebar(ctx);
+                });
+            }
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                collect_text_rects(std::slice::from_ref(&cs.shape), &mut texts);
+            }
+            texts
+        };
+        let texts_cm = render_studio(&ctx, &mut app);
+        for needle in ["尺寸与位置", "cm", "px", "自由尺寸", "贴合单元格", "对齐网格", "锁定纵横比", "16:9", "4:3", "1:1"] {
+            assert!(
+                texts_cm.iter().any(|(t, _)| t == needle),
+                "Chart Studio must render {needle}; got: {:?}",
+                texts_cm.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            texts_cm.iter().any(|(t, _)| t.contains("14.82 × 8.33 cm")),
+            "Default free chart summary must show 14.82 × 8.33 cm"
+        );
+
+        // 点击「px」切换单位：不修改工作簿、不增加撤销历史
+        let undo_before_unit = app.undo.depth();
+        let gen_before_unit = app.doc_gen;
+        let px_pos = texts_cm.iter().find(|(t, _)| t == "px").unwrap().1.center();
+        for evs in [
+            vec![egui::Event::PointerMoved(px_pos)],
+            vec![egui::Event::PointerButton {
+                pos: px_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: px_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let mut r = raw.clone();
+            r.events = evs;
+            let _ = ctx.run(r, |ctx| app.draw_chart_studio_sidebar(ctx));
+        }
+        assert_eq!(app.chart_studio.size_unit, ChartSizeUnit::Px);
+        assert_eq!(app.undo.depth(), undo_before_unit);
+        assert_eq!(app.doc_gen, gen_before_unit);
+
+        // 3) 精确输入尺寸、应用比例预设、锁定纵横比、一键对齐网格、功能区切换贴合单元格与完整撤销/重做
+        let w_cm = ChartPlacement::cm_to_emu(12.0);
+        let h_cm = ChartPlacement::cm_to_emu(9.0);
+        assert!(app.set_chart_size_emu(ci, w_cm, h_cm));
+        assert_eq!(app.wb.sheet(0).charts[ci].size_emu_on_sheet(app.wb.sheet(0)), (w_cm, h_cm));
+        // 幂等无变化调用必须保留重做分支、不增撤销步
+        assert!(app.apply_undo(false));
+        let depth_with_redo = app.undo.depth();
+        assert_eq!(depth_with_redo.1, 1);
+        assert!(!app.set_chart_placement_mode(ci, true));
+        assert!(!app.set_chart_lock_aspect(ci, false));
+        assert_eq!(app.undo.depth(), depth_with_redo, "no-op layout calls must preserve redo branch");
+        assert!(app.apply_undo(true));
+
+        // 常用比例预设 1:1（保持宽度 12cm → 高 12cm）
+        assert!(app.apply_chart_aspect_ratio(ci, 1, 1));
+        assert_eq!(app.wb.sheet(0).charts[ci].size_emu_on_sheet(app.wb.sheet(0)), (w_cm, w_cm));
+
+        // 锁定纵横比 + 复制副本保留 placement 与 lock_aspect
+        assert!(app.set_chart_lock_aspect(ci, true));
+        assert!(app.wb.sheet(0).charts[ci].lock_aspect);
+        app.duplicate_chart_at(ci);
+        assert_eq!(app.wb.sheet(0).charts.len(), 2);
+        assert_eq!(app.wb.sheet(0).charts[1].placement, app.wb.sheet(0).charts[ci].placement);
+        assert!(app.wb.sheet(0).charts[1].lock_aspect);
+        assert!(app.apply_undo(false)); // 撤销复制，回到 1 张图
+        assert_eq!(app.wb.sheet(0).charts.len(), 1);
+        app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+
+        // 一次性对齐网格：四边贴合网格线且保持自由尺寸模式
+        assert!(app.snap_chart_to_grid(ci));
+        assert!(app.wb.sheet(0).charts[ci].placement.is_free());
+        if let ChartPlacement::FreeSize { col_off, row_off, .. } = app.wb.sheet(0).charts[ci].placement {
+            assert_eq!((col_off, row_off), (0, 0));
+        }
+
+        // 功能区命令「贴合单元格」在 FreeSize <-> CellFit 间切换，且 CellFit 下不暴露无效的「对齐网格」按钮
+        app.ribbon_action("ChartToggleFitToCells", &ctx);
+        assert_eq!(app.wb.sheet(0).charts[ci].placement, ChartPlacement::CellFit);
+        assert!(app.ctl_state("ChartToggleFitToCells").checked);
+        let texts_fit = render_studio(&ctx, &mut app);
+        assert!(
+            !texts_fit.iter().any(|(t, _)| t == "对齐网格"),
+            "CellFit mode must hide redundant Snap Grid button"
+        );
+        // 在 CellFit 模式下应用 4:3 比例会自动切换回 FreeSize
+        assert!(app.apply_chart_aspect_ratio(ci, 4, 3));
+        assert!(app.wb.sheet(0).charts[ci].placement.is_free());
+        let (rw, rh) = app.wb.sheet(0).charts[ci].size_emu_on_sheet(app.wb.sheet(0));
+        assert!(((rw as f64 / rh as f64) - (4.0 / 3.0)).abs() < 0.01);
+
+        // 4) 保护工作表（禁止编辑对象）时，全部布局修改均拒绝且零副作用（保留重做分支）
+        assert!(app.apply_undo(false));
+        let undo_before_prot = app.undo.depth();
+        assert!(undo_before_prot.1 >= 1);
+        let charts_before_prot = app.wb.sheet(0).charts.clone();
+        let gen_before_prot = app.doc_gen;
+        app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection {
+            sheet: true,
+            objects: true,
+            perms: sheetcore::protection::ProtPerms {
+                edit_objects: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(!app.set_chart_placement_mode(ci, true));
+        assert!(!app.set_chart_size_emu(ci, w_cm, h_cm));
+        assert!(!app.set_chart_lock_aspect(ci, false));
+        assert!(!app.apply_chart_aspect_ratio(ci, 16, 9));
+        assert!(!app.snap_chart_to_grid(ci));
+        app.ribbon_action("ChartToggleFitToCells", &ctx);
+        assert_eq!(app.wb.sheet(0).charts, charts_before_prot);
+        assert_eq!(app.undo.depth(), undo_before_prot);
+        assert_eq!(app.doc_gen, gen_before_prot);
+
+        // 5) 只读 ChartEx 外部扩展图表允许调整尺寸/模式/锁定纵横比，且不标 content_dirty
+        app.wb.sheet_mut(0).protection = None;
+        let mut cx = Chart {
+            kind: ChartKind::Waterfall,
+            title: "外部瀑布图".into(),
+            anchor: (1, 1, 12, 8),
+            placement: ChartPlacement::CellFit,
+            is_chartex: true,
+            content_dirty: false,
+            ..Chart::default()
+        };
+        cx.content_dirty = false;
+        let cx_idx = app.wb.sheet(0).charts.len();
+        app.wb.sheet_mut(0).charts.push(cx);
+        app.wb.sheet_mut(0).charts[cx_idx].content_dirty = false;
+        assert!(app.set_chart_size_emu(cx_idx, w_cm, h_cm));
+        assert!(app.set_chart_lock_aspect(cx_idx, true));
+        assert!(app.wb.sheet(0).charts[cx_idx].placement.is_free());
+        assert!(app.wb.sheet(0).charts[cx_idx].lock_aspect);
+        assert!(
+            !app.wb.sheet(0).charts[cx_idx].content_dirty,
+            "layout edit on read-only ChartEx must not dirty chartEx XML content"
+        );
+    }
+
+    #[test]
+    fn chart_free_size_canvas_drag_shift_aspect_alt_snap_and_zoom_roundtrip() {
+        let _env = crate::test_env::TestEnv::new("chart-free-size-drag-zoom");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        seed_sales_sheet(&mut app);
+
+        let ch = build_smart_chart(
+            app.wb.sheet(0),
+            &app.wb.sheet(0).name,
+            (0, 0, 4, 2),
+            "拖拽缩放图",
+            ChartKind::Column,
+            false,
+            Some(&app.wb.styles),
+            app.wb.date_system,
+        );
+        let ci = app.insert_chart_in_memory(ch).expect("insert chart");
+        app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+
+        // 1) 在 100% 和 150% 缩放下，自由尺寸图表屏幕宽高严格按 zoom 缩放，且拉宽底层列宽不改变图表像素宽高
+        let base_w_px = ChartPlacement::emu_to_px(sheetcore::charts::DEFAULT_FREE_CHART_W_EMU) as f32;
+        let base_h_px = ChartPlacement::emu_to_px(sheetcore::charts::DEFAULT_FREE_CHART_H_EMU) as f32;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut clock = 1.0_f64;
+        let mut step_frame = |app: &mut SheetApp, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            clock += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(clock),
+                modifiers,
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame));
+        };
+        app.doc.view.zoom = 1.0;
+        step_frame(&mut app, Vec::new(), egui::Modifiers::NONE);
+        step_frame(&mut app, Vec::new(), egui::Modifiers::NONE);
+        let r100 = app.chart_studio.last_selected_chart_rect.expect("chart rect at 100%");
+        assert!((r100.width() - base_w_px).abs() < 1.5, "got {:?}", r100);
+        assert!((r100.height() - base_h_px).abs() < 1.5, "got {:?}", r100);
+
+        // 把图表底下的列宽翻倍、行高翻倍，自由尺寸图表屏幕宽高必须纹丝不动
+        let c_start = app.wb.sheet(0).charts[ci].anchor.1;
+        let r_start = app.wb.sheet(0).charts[ci].anchor.0;
+        app.wb.sheet_mut(0).cols.set(c_start + 1, 200.0);
+        app.wb.sheet_mut(0).rows.set(r_start + 1, 60.0);
+        step_frame(&mut app, Vec::new(), egui::Modifiers::NONE);
+        let r_after_axis = app.chart_studio.last_selected_chart_rect.expect("chart rect after axis resize");
+        assert!((r_after_axis.width() - base_w_px).abs() < 1.5);
+        assert!((r_after_axis.height() - base_h_px).abs() < 1.5);
+
+        // 150% 缩放下宽高严格为 1.5 倍
+        app.doc.view.zoom = 1.5;
+        step_frame(&mut app, Vec::new(), egui::Modifiers::NONE);
+        let r150 = app.chart_studio.last_selected_chart_rect.expect("chart rect at 150%");
+        assert!((r150.width() - base_w_px * 1.5).abs() < 2.0, "r150={r150:?}");
+        assert!((r150.height() - base_h_px * 1.5).abs() < 2.0, "r150={r150:?}");
+        app.doc.view.zoom = 1.0;
+        step_frame(&mut app, Vec::new(), egui::Modifiers::NONE);
+
+        // 2) 真实 RawInput 拖拽图表本体移动：亚格自由偏移生效，且原始宽高 EMU 零漂移
+        let before_rect = app.chart_studio.last_selected_chart_rect.expect("rect before move");
+        let start_pt = before_rect.center();
+        let end_pt = start_pt + Vec2::new(23.0, 17.0);
+        let mut run_drag = |app: &mut SheetApp, a: Pos2, b: Pos2, mods: egui::Modifiers| {
+            let mid = a.lerp(b, 0.5);
+            for evs in [
+                vec![egui::Event::PointerMoved(a)],
+                vec![egui::Event::PointerButton {
+                    pos: a,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: mods,
+                }],
+                vec![egui::Event::PointerMoved(mid)],
+                vec![egui::Event::PointerMoved(b)],
+                vec![egui::Event::PointerButton {
+                    pos: b,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: mods,
+                }],
+            ] {
+                step_frame(app, evs, mods);
+            }
+            step_frame(app, Vec::new(), egui::Modifiers::NONE);
+        };
+        run_drag(&mut app, start_pt, end_pt, egui::Modifiers::NONE);
+        let moved_placement = app.wb.sheet(0).charts[ci].placement;
+        match moved_placement {
+            ChartPlacement::FreeSize {
+                col_off,
+                row_off,
+                width_emu,
+                height_emu,
+            } => {
+                assert_eq!(width_emu, sheetcore::charts::DEFAULT_FREE_CHART_W_EMU);
+                assert_eq!(height_emu, sheetcore::charts::DEFAULT_FREE_CHART_H_EMU);
+                assert!(
+                    col_off > 0 || row_off > 0,
+                    "free drag by (23, 17) px must land at sub-cell offset: {moved_placement:?}"
+                );
+            }
+            other => panic!("expected FreeSize after drag move, got {other:?}"),
+        }
+
+        // 3) 按住 Shift 拖拽右下角手柄缩放：保持 16:9 纵横比
+        let rect_before_resize = app.chart_studio.last_selected_chart_rect.expect("rect before resize");
+        let br = rect_before_resize.right_bottom();
+        let shift_mods = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        run_drag(&mut app, br, br + Vec2::new(160.0, 10.0), shift_mods);
+        let (w_after_shift, h_after_shift) = app.wb.sheet(0).charts[ci].size_emu_on_sheet(app.wb.sheet(0));
+        assert!(w_after_shift > sheetcore::charts::DEFAULT_FREE_CHART_W_EMU);
+        assert!(
+            ((w_after_shift as f64 / h_after_shift as f64) - (16.0 / 9.0)).abs() < 0.03,
+            "Shift corner resize must preserve 16:9 ratio: w={w_after_shift} h={h_after_shift}"
+        );
+
+        // 4) 按住 Alt 拖拽图表本体移动：左上角自动吸附到单元格网格线（col_off == 0, row_off == 0）
+        let rect_before_alt = app.chart_studio.last_selected_chart_rect.expect("rect before alt");
+        let alt_mods = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        run_drag(
+            &mut app,
+            rect_before_alt.center(),
+            rect_before_alt.center() + Vec2::new(19.0, 11.0),
+            alt_mods,
+        );
+        match app.wb.sheet(0).charts[ci].placement {
+            ChartPlacement::FreeSize {
+                col_off, row_off, ..
+            } => {
+                assert_eq!(col_off, 0, "Alt drag must snap left edge to cell grid");
+                assert_eq!(row_off, 0, "Alt drag must snap top edge to cell grid");
+            }
+            other => panic!("expected FreeSize after Alt snap drag, got {other:?}"),
+        }
     }
 }
