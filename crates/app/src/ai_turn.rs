@@ -2538,7 +2538,7 @@ impl SheetApp {
                     if bg_stopping.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
-                    let cancel = CancelToken::new();
+                    let cancel = CancelToken::with_stop_flag(Arc::clone(&bg_stopping));
                     let _ = bg_mgr.register_into_router(&bg_router, &cancel);
                     if bg_stopping.load(std::sync::atomic::Ordering::Acquire) {
                         crate::ai_runtime::McpToolBridge::close_all(bg_mgr.as_ref());

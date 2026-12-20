@@ -412,6 +412,7 @@ struct TransportState {
 pub struct StdioMcpTransport {
     config: McpServerConfig,
     next_id: AtomicU64,
+    closed: AtomicBool,
     state: Mutex<TransportState>,
 }
 
@@ -442,6 +443,7 @@ impl StdioMcpTransport {
         Self {
             config,
             next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
             state: Mutex::new(TransportState {
                 conn: None,
                 initialized: false,
@@ -465,6 +467,7 @@ impl StdioMcpTransport {
         Ok(Self {
             config,
             next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
             state: Mutex::new(TransportState {
                 conn: Some(conn),
                 initialized: false,
@@ -479,6 +482,9 @@ impl StdioMcpTransport {
     }
 
     fn ensure_connected_locked(&self, state: &mut TransportState) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("MCP 连接已关闭".to_owned());
+        }
         if let Some(conn) = &state.conn
             && !conn.closed.load(Ordering::Acquire)
         {
@@ -725,6 +731,7 @@ impl McpTransport for StdioMcpTransport {
     }
 
     fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.initialized = false;
         state.server_info = None;
@@ -837,6 +844,7 @@ pub struct McpManager {
     configs: Vec<McpServerConfig>,
     config_by_name: BTreeMap<String, McpServerConfig>,
     transports: RwLock<BTreeMap<String, Arc<dyn McpTransport>>>,
+    closed: AtomicBool,
 }
 
 impl McpManager {
@@ -856,6 +864,7 @@ impl McpManager {
             configs,
             config_by_name,
             transports: RwLock::new(transports),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -876,6 +885,7 @@ impl McpManager {
             configs,
             config_by_name,
             transports: RwLock::new(transports),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -912,6 +922,9 @@ impl McpManager {
 
 impl McpToolBridge for McpManager {
     fn list_tools(&self, cancel: &CancelToken) -> Result<Vec<McpToolSpec>, String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("MCP 管理器已关闭".to_owned());
+        }
         let snapshot: Vec<(String, Arc<dyn McpTransport>)> = {
             let guard = self.transports.read().unwrap_or_else(|e| e.into_inner());
             guard
@@ -923,6 +936,9 @@ impl McpToolBridge for McpManager {
         let mut specs = Vec::new();
         for (server_name, transport) in snapshot {
             cancel.check()?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err("MCP 管理器已关闭".to_owned());
+            }
             transport.initialize(cancel)?;
             let default_read_only = self
                 .config_by_name
@@ -1008,6 +1024,9 @@ impl McpToolBridge for McpManager {
         cancel: &CancelToken,
     ) -> Result<McpCallResult, String> {
         cancel.check()?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("MCP 管理器已关闭".to_owned());
+        }
         let transport = self.transport_for(server_name)?;
         transport.initialize(cancel)?;
 
@@ -1043,6 +1062,7 @@ impl McpToolBridge for McpManager {
     }
 
     fn close_all(&self) {
+        self.closed.store(true, Ordering::Release);
         let transports: Vec<Arc<dyn McpTransport>> = {
             let guard = self.transports.read().unwrap_or_else(|e| e.into_inner());
             guard.values().cloned().collect::<Vec<_>>()
@@ -1950,5 +1970,119 @@ for raw in sys.stdin:
 
         manager.close_all();
         let _ = server_thread.join();
+    }
+
+    /// F55: linking `ai-mcp-connect` to the session stop flag via
+    /// `CancelToken::with_stop_flag` aborts discovery immediately and prevents
+    /// subsequent MCP servers from spawning after `close_all()`.
+    #[test]
+    fn mcp_connect_cancel_token_and_close_all_prevent_respawn() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ProbeTransport {
+            name: String,
+            init_calls: Arc<AtomicUsize>,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            wait_for_cancel: bool,
+        }
+
+        impl McpTransport for ProbeTransport {
+            fn server_name(&self) -> &str {
+                &self.name
+            }
+
+            fn initialize(&self, cancel: &CancelToken) -> Result<JsonValue, String> {
+                self.init_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if self.wait_for_cancel {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < deadline {
+                        if cancel.is_cancelled() {
+                            return Err("MCP 请求已取消".to_owned());
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    return Err("probe timed out".to_owned());
+                }
+                Ok(json!({}))
+            }
+
+            fn send_request(
+                &self,
+                _method: &str,
+                _params: JsonValue,
+                cancel: &CancelToken,
+            ) -> Result<JsonValue, String> {
+                cancel.check()?;
+                Ok(json!({"tools": []}))
+            }
+
+            fn send_notification(&self, _method: &str, _params: JsonValue) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn close(&self) {}
+        }
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let first_inits = Arc::new(AtomicUsize::new(0));
+        let second_inits = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+
+        let cfg1 = test_server_config("a_first", 5_000);
+        let cfg2 = test_server_config("b_second", 5_000);
+        let t1: Arc<dyn McpTransport> = Arc::new(ProbeTransport {
+            name: "a_first".into(),
+            init_calls: Arc::clone(&first_inits),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            wait_for_cancel: true,
+        });
+        let t2: Arc<dyn McpTransport> = Arc::new(ProbeTransport {
+            name: "b_second".into(),
+            init_calls: Arc::clone(&second_inits),
+            entered_tx: Mutex::new(None),
+            wait_for_cancel: false,
+        });
+
+        let mut map = BTreeMap::new();
+        map.insert("a_first".into(), t1);
+        map.insert("b_second".into(), t2);
+        let manager = Arc::new(McpManager::with_transports(vec![cfg1, cfg2], map));
+        let router = Arc::new(ToolRouter::new());
+
+        let bg_mgr = Arc::clone(&manager);
+        let bg_router = Arc::clone(&router);
+        let bg_stop = Arc::clone(&stopping);
+        let handle = thread::spawn(move || {
+            let cancel = CancelToken::with_stop_flag(bg_stop);
+            bg_mgr.register_into_router(&bg_router, &cancel)
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first server should enter initialize");
+        stopping.store(true, Ordering::Release);
+        manager.close_all();
+
+        let res = handle.join().expect("discovery thread exited");
+        assert!(res.is_err(), "cancelled discovery must fail cleanly");
+        assert_eq!(first_inits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            second_inits.load(Ordering::SeqCst),
+            0,
+            "second server must never start after session stop/close_all"
+        );
+
+        // Even with a fresh CancelToken, closed McpManager / StdioMcpTransport never respawns.
+        let fresh = CancelToken::new();
+        assert!(manager.list_tools(&fresh).is_err());
+        assert_eq!(second_inits.load(Ordering::SeqCst), 0);
+
+        let closed_stdio = StdioMcpTransport::new(test_server_config("closed_stdio", 1_000));
+        closed_stdio.close();
+        let err = closed_stdio.initialize(&fresh).unwrap_err();
+        assert!(err.contains("已关闭"), "{err}");
     }
 }

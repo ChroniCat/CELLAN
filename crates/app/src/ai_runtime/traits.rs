@@ -41,6 +41,7 @@ struct CancelInner {
     approval: std::sync::atomic::AtomicU64,
     refreshed_sources: AtomicBool,
     stopped: AtomicBool,
+    external_stop: Option<Arc<AtomicBool>>,
     interrupts: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -69,6 +70,18 @@ impl std::fmt::Debug for CancelToken {
 impl CancelToken {
     #[must_use]
     pub fn new() -> Self {
+        Self::new_inner(None)
+    }
+
+    /// Creates a [`CancelToken`] linked to an external session teardown flag
+    /// (such as `AiState.runtime_stopping`), so background discovery threads
+    /// like `ai-mcp-connect` cancel immediately when the session stops (F55).
+    #[must_use]
+    pub fn with_stop_flag(stop: Arc<AtomicBool>) -> Self {
+        Self::new_inner(Some(stop))
+    }
+
+    fn new_inner(external_stop: Option<Arc<AtomicBool>>) -> Self {
         Self {
             tool_grant: None,
             inner: Arc::new(CancelInner {
@@ -79,6 +92,7 @@ impl CancelToken {
                 approval: std::sync::atomic::AtomicU64::new(0),
                 refreshed_sources: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),
+                external_stop,
                 interrupts: Mutex::new(Vec::new()),
             }),
         }
@@ -158,6 +172,11 @@ impl CancelToken {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.stopped.load(Ordering::Acquire)
+            || self
+                .inner
+                .external_stop
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
             || self.tool_grant.is_some_and(|grant| {
                 grant >> 2 != self.inner.approval.load(Ordering::Acquire) >> 2
             })
