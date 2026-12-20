@@ -4345,6 +4345,16 @@ impl Sheet {
         removed
     }
 
+    /// If `col_styles` consists of a single uniform non-zero style covering the entire sheet width
+    /// (`0..=MAX_COLS-1`), returns that style id.
+    pub fn full_uniform_col_style(&self) -> Option<u16> {
+        let spans = self.col_styles.spans();
+        (spans.len() == 1
+            && spans[0].start == 0
+            && spans[0].end >= crate::sync::MAX_COLS - 1)
+            .then_some(spans[0].style_id)
+    }
+
     /// Span-compressed whole-column range style setter (`id == 0` clears the range).
     pub fn set_col_style_range(&mut self, c1: u32, c2: u32, id: u16) -> bool {
         let (c1, c2) = (c1.min(c2), c1.max(c2));
@@ -7175,19 +7185,123 @@ impl Workbook {
             let full_rows = tc1 == 0 && tc2 >= 16_000;
             let full_sheet = full_cols && full_rows;
             let mut eff_target = (tr1, tc1, tr2, tc2);
-            if full_sheet && row_uniform {
-                if !sheet.row_styles.is_empty() {
-                    sheet.row_styles.clear();
-                    sheet.row_styles_dirty = true;
-                }
-                sheet.clear_explicit_styles_in_rect(0, 0, max_r, max_c);
-                if all_uniform {
-                    sheet.set_col_style_range(0, max_c, pattern[0][0]);
+            let can_preserve_full_sheet_hidden = sheet.hidden_rows.is_empty()
+                || sheet.full_uniform_col_style().is_some()
+                || (sheet.col_styles.is_empty() && pattern[0].iter().all(|&sid| sid == 0));
+            if full_sheet && row_uniform && can_preserve_full_sheet_hidden {
+                if sheet.hidden_rows.is_empty() {
+                    if !sheet.row_styles.is_empty() {
+                        sheet.row_styles.clear();
+                        sheet.row_styles_dirty = true;
+                    }
+                    sheet.clear_explicit_styles_in_rect(0, 0, max_r, max_c);
+                    if all_uniform {
+                        sheet.set_col_style_range(0, max_c, pattern[0][0]);
+                    } else {
+                        sheet.set_col_styles_batch(
+                            (0..=max_c).map(|c| (c, pattern[0][(c % sw) as usize])),
+                            (max_c + 1) as usize,
+                        );
+                    }
                 } else {
-                    sheet.set_col_styles_batch(
-                        (0..=max_c).map(|c| (c, pattern[0][(c % sw) as usize])),
-                        (max_c + 1) as usize,
-                    );
+                    // Preserve every filter-hidden row's exact pre-edit style while propagating
+                    // the painted style across all visible rows (including the unbounded tail)
+                    // via `col_styles` with zero explicit tail materialization.
+                    let hidden_intervals: Vec<(u32, u32)> =
+                        sheet.hidden_rows.intervals().to_vec();
+                    let mut vis_rows: Vec<(u32, u32)> = Vec::with_capacity(hidden_intervals.len() + 1);
+                    let mut cur_r = 0u32;
+                    for &(h1, h2) in &hidden_intervals {
+                        if h1 > cur_r {
+                            vis_rows.push((cur_r, h1 - 1));
+                        }
+                        if h2 >= max_r {
+                            cur_r = max_r.saturating_add(1);
+                            break;
+                        }
+                        cur_r = h2 + 1;
+                    }
+                    if cur_r <= max_r {
+                        vis_rows.push((cur_r, max_r));
+                    }
+                    if vis_rows.is_empty() {
+                        continue;
+                    }
+                    // 1) Clear existing row_styles on visible rows (leaving hidden row_styles intact).
+                    if let Some(max_rs) = sheet.row_styles.max_index() {
+                        for &(v1, v2) in &vis_rows {
+                            if v1 > max_rs {
+                                break;
+                            }
+                            sheet.set_row_style_range(v1, v2.min(max_rs), 0);
+                        }
+                    }
+                    // 2) Push uniform pre-edit col_styles down to uncovered hidden rows so changing
+                    //    col_styles never mutates any filter-hidden row's effective style.
+                    if let Some(old_col_sid) = sheet.full_uniform_col_style()
+                        && !(all_uniform && pattern[0][0] == old_col_sid)
+                    {
+                        let mut row_gaps: Vec<(u32, u32)> = Vec::new();
+                        for &(h1, h2) in &hidden_intervals {
+                            let mut c = h1;
+                            for sp in sheet.row_styles.spans_in_range(h1, h2) {
+                                if sp.start > c {
+                                    row_gaps.push((c, sp.start - 1));
+                                }
+                                if sp.end >= h2 {
+                                    c = h2.saturating_add(1);
+                                    break;
+                                }
+                                c = sp.end + 1;
+                            }
+                            if c <= h2 {
+                                row_gaps.push((c, h2));
+                            }
+                        }
+                        for (g1, g2) in row_gaps {
+                            sheet.set_row_style_range(g1, g2, old_col_sid);
+                        }
+                    }
+                    // 3) Clear explicit styles on visible rows (leaving hidden explicit styles intact).
+                    if let Some((max_sr, _)) = sheet.styles.max_coords() {
+                        for &(v1, v2) in &vis_rows {
+                            if v1 > max_sr {
+                                break;
+                            }
+                            sheet.clear_explicit_styles_in_rect(v1, 0, v2.min(max_sr), max_c);
+                        }
+                    }
+                    // 4) Update col_styles for the entire sheet width.
+                    if all_uniform {
+                        sheet.set_col_style_range(0, max_c, pattern[0][0]);
+                    } else {
+                        sheet.set_col_styles_batch(
+                            (0..=max_c).map(|c| (c, pattern[0][(c % sw) as usize])),
+                            (max_c + 1) as usize,
+                        );
+                    }
+                    // 5) Apply optional merges / CF only on clamped visible row slices (never on
+                    //    hidden rows or unbounded empty tail).
+                    let eff_mr = effective_max_row(sheet);
+                    for &(v1, v2) in &vis_rows {
+                        let clamped_v2 = if v1 > 0 && v2 >= 1_000_000 {
+                            match eff_mr {
+                                Some(mr) if mr >= v1 => v2.min(mr),
+                                _ => continue,
+                            }
+                        } else {
+                            v2
+                        };
+                        let vis_rect = (v1, tc1, clamped_v2, tc2);
+                        if allow_merges && !merges.is_empty() {
+                            sheet.apply_painter_merges(merges, vis_rect, sh, sw);
+                        }
+                        if apply_cf(&mut sheet.cf, &sheet_name, vis_rect) {
+                            sheet.cf_dirty = true;
+                            sheet.bump_display_style_revision();
+                        }
+                    }
+                    continue;
                 }
             } else if full_cols && !full_rows && row_uniform {
                 sheet.clear_explicit_styles_in_rect(0, tc1, max_r, tc2);

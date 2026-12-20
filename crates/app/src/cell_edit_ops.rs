@@ -3591,10 +3591,31 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
         return;
     }
     let si = host.ctx_mut().sheet_idx;
+    let row_uniform = (1..p.styles.len()).all(|r| p.styles[r] == p.styles[0]);
     let raw_sel_rects = host.sel_rects();
     let mut targets: Vec<((u32, u32, u32, u32), (u32, u32), bool)> = Vec::new();
     let mut visible_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
     for raw_rect in raw_sel_rects {
+        let is_full_sheet = raw_rect.0 == 0
+            && raw_rect.2 >= 1_000_000
+            && raw_rect.1 == 0
+            && raw_rect.3 >= 16_000;
+        let preserve_full_sheet_axis = !host.has_net()
+            && row_uniform
+            && is_full_sheet
+            && {
+                let sh = host.ctx_mut().wb.sheet(si);
+                sh.hidden_rows.len() < sheetcore::sync::MAX_ROWS as usize
+                    && (sh.hidden_rows.is_empty()
+                        || sh.full_uniform_col_style().is_some()
+                        || (sh.col_styles.is_empty() && p.styles[0].iter().all(|&sid| sid == 0)))
+            };
+        if preserve_full_sheet_axis {
+            let allow_merges = !host.rect_overlaps_any_pivot(si, raw_rect);
+            targets.push((raw_rect, (raw_rect.0, raw_rect.1), allow_merges));
+            visible_rects.push(raw_rect);
+            continue;
+        }
         let mut vis = host.visible_rects_for_filter(&[raw_rect]);
         {
             let ctx = host.ctx_mut();
@@ -5023,6 +5044,42 @@ mod tests {
         assert!(t0.elapsed() < std::time::Duration::from_secs(2));
         assert_eq!(host.wb.sheet(0).styles.len(), 0);
         assert_eq!(host.wb.sheet(0).style_of(500_000, 8_000), red_id);
+
+        // Apply 1x1 painter onto whole-sheet Ctrl+A with filter-hidden rows and uniform col_styles:
+        // visible rows (including unbounded tail) route via col_styles while filter-hidden rows
+        // retain their exact pre-edit col_styles & explicit styles.
+        host.wb.sheet_mut(0).hidden_rows.insert(1);
+        host.wb.sheet_mut(0).hidden_rows.insert(5);
+        host.wb.sheet_mut(0).set_style(1, 2, blue_id);
+        let green_id = {
+            let mut st = host.wb.styles.get(0).clone();
+            st.fill = Some([0, 255, 0]);
+            host.wb.styles.intern(st)
+        };
+        host.format_painter = Some(FormatPainter {
+            rect: (0, 0, 0, 0),
+            styles: vec![vec![green_id]],
+            merges: Vec::new(),
+            cf_blocks: Vec::new(),
+            cf_dxfs: Vec::new(),
+            continuous: false,
+            wb_epoch: host.wb_epoch,
+            sheet: 0,
+        });
+        host.sel = (0, 0);
+        host.sel_end = (1_048_575, 16_383);
+        apply_format_painter(&mut host);
+        assert_eq!(host.wb.sheet(0).col_styles.get(&16_383), Some(&green_id));
+        assert_eq!(host.wb.sheet(0).style_of(0, 0), green_id);
+        assert_eq!(host.wb.sheet(0).style_of(500_000, 8_000), green_id);
+        assert_eq!(host.wb.sheet(0).style_of(1, 0), red_id, "hidden row inherits prior col_style");
+        assert_eq!(host.wb.sheet(0).style_of(1, 2), blue_id, "hidden row explicit style preserved");
+        assert_eq!(host.wb.sheet(0).style_of(5, 16_383), red_id, "hidden row tail preserved");
+        assert_eq!(host.wb.sheet(0).styles.len(), 1, "only preserved hidden-row explicit style remains");
+        host.wb.sheet_mut(0).hidden_rows.clear();
+        host.wb.sheet_mut(0).row_styles.clear();
+        host.wb.sheet_mut(0).clear_explicit_styles_in_rect(0, 0, 10, 10);
+        host.wb.sheet_mut(0).set_col_style_range(0, 16_383, red_id);
 
         // Apply 2x1 vertical pattern onto whole column B:B: bounded and fast.
         host.format_painter = Some(FormatPainter {
