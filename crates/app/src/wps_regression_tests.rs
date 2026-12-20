@@ -9052,3 +9052,441 @@ fn highlight_duplicates_whole_column_empty_multi_sel_case_insensitive_and_roundt
     assert_eq!(app.wb.sheet(0).cf.blocks.len(), blocks_before, "protected sheet must not add CF rule");
     assert_eq!(app.undo.depth(), undo_before, "rejected highlight_duplicates must not record undo");
 }
+
+#[test]
+fn autosum_filtered_generates_subtotal_across_ribbon_shortcuts_and_variants() {
+    use std::collections::HashSet;
+
+    let _env = crate::test_env::TestEnv::new("autosum-filtered-subtotal-variants");
+    let ctx = egui::Context::default();
+
+    // 0) Verify customUI.xml wires BOTH Home tab and Formulas tab AutoSum controls to AutoSum/Auto*.
+    let ribbon_xml = include_str!("../assets/ribbon/customUI.xml");
+    assert!(ribbon_xml.contains(r#"id="AutoSumSplit""#));
+    assert!(ribbon_xml.contains(r#"id="AutoSumSplit2""#));
+    assert!(ribbon_xml.contains(r#"id="AutoSum2""#) && ribbon_xml.contains(r#"id="SumFn" label="求和" imageMso="Sum" onAction="AutoSum""#));
+    assert!(ribbon_xml.contains(r#"id="AvgFn" label="平均值" onAction="AutoAverage""#));
+
+    let setup_filtered = |ctx: &egui::Context| -> SheetApp {
+        let mut app = wps_app(ctx);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("部门".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("数量".into()), formula: None });
+            let rows = [
+                (1u32, "销售", 100.0, 2.0),
+                (2, "研发", 200.0, 4.0),
+                (3, "销售", 300.0, 6.0),
+                (4, "研发", 400.0, 8.0),
+            ];
+            for (r, dept, amt, qty) in rows {
+                sh.set(r, 0, Cell { value: Value::Text(dept.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(amt), formula: None });
+                sh.set(r, 2, Cell { value: Value::Number(qty), formula: None });
+            }
+            let mut f = sheetcore::sort_filter::Filter::new(0, 0, 4, 2);
+            f.allows.insert(0, HashSet::from(["销售".to_string()]));
+            sh.hidden_rows = f.hidden_rows(sh).into();
+            sh.filter = Some(f);
+        }
+        app.recalc_all_and_deps_adaptive();
+        app
+    };
+
+    // 1) Home Ribbon AutoSum below active AutoFilter -> =SUBTOTAL(9,B2:B5) preview, drag-pick preserves SUBTOTAL,
+    //    and pressing AutoSum a second time confirms & evaluates visible rows only (100 + 300 = 400).
+    let mut app = setup_filtered(&ctx);
+    app.sel = (5, 1);
+    app.sel_end = (5, 1);
+    app.ribbon_action("AutoSum", &ctx);
+    {
+        let ed = app.editing.as_ref().expect("单格筛选自动求和应进入公式预览编辑态");
+        assert_eq!(ed.buf, "=SUBTOTAL(9,B2:B5)");
+        assert_eq!(ed.text_selection, Some((12, 17)), "应高亮选区引用方便拖拽替换");
+        assert_eq!(app.editor.pick_rect, Some((1, 1, 4, 1)));
+        assert_eq!(app.editor.pick_span, Some((12, 17)));
+    }
+    // Picking another cell replaces only B2:B5, keeping =SUBTOTAL(9,...)
+    app.insert_pick_reference(1, 2);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUBTOTAL(9,C2)");
+    app.cancel_edit();
+
+    // Trigger AutoSum once (preview) then a second time (confirm & commit)
+    app.sel = (5, 1);
+    app.sel_end = (5, 1);
+    app.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUBTOTAL(9,B2:B5)");
+    app.ribbon_action("AutoSum", &ctx);
+    assert!(app.editing.is_none(), "再次点击 AutoSum 应直接确认提交");
+    assert_eq!(app.wb.sheet(0).formula_of(5, 1), Some("=SUBTOTAL(9,B2:B5)"));
+    assert_eq!(app.wb.sheet(0).value(5, 1), Value::Number(400.0));
+
+    // Changing filter to 研发 updates SUBTOTAL dynamically to 200 + 400 = 600; clearing -> 1000
+    app.wb.sheet_mut(0).filter.as_mut().unwrap().allows.insert(0, HashSet::from(["研发".to_string()]));
+    app.ribbon_action("FilterReapply", &ctx);
+    assert_eq!(app.wb.sheet(0).value(5, 1), Value::Number(600.0));
+    app.ribbon_action("FilterClear", &ctx);
+    assert_eq!(app.wb.sheet(0).value(5, 1), Value::Number(1000.0));
+
+    // 2) Alt+= keyboard shortcut triggers the same filtered SUBTOTAL(9, ...) path.
+    let mut app_kbd = setup_filtered(&ctx);
+    app_kbd.sel = (5, 1);
+    app_kbd.sel_end = (5, 1);
+    wps_frame(&mut app_kbd, &ctx, vec![], egui::Modifiers::NONE);
+    let alt_eq = egui::Event::Key {
+        key: egui::Key::Equals,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::ALT,
+    };
+    wps_frame(&mut app_kbd, &ctx, vec![alt_eq], egui::Modifiers::ALT);
+    assert_eq!(
+        app_kbd.editing.as_ref().map(|e| e.buf.as_str()),
+        Some("=SUBTOTAL(9,B2:B5)")
+    );
+    assert!(app_kbd.commit_edit(None));
+    assert_eq!(app_kbd.wb.sheet(0).value(5, 1), Value::Number(400.0));
+
+    // 3) All 5 AutoSum dropdown variants under active filter: SUM(9), AVERAGE(1), COUNT(2), MAX(4), MIN(5).
+    for (act, expected_formula, expected_val) in [
+        ("AutoSum", "=SUBTOTAL(9,B2:B5)", 400.0),
+        ("AutoAverage", "=SUBTOTAL(1,B2:B5)", 200.0),
+        ("AutoCount", "=SUBTOTAL(2,B2:B5)", 2.0),
+        ("AutoMax", "=SUBTOTAL(4,B2:B5)", 300.0),
+        ("AutoMin", "=SUBTOTAL(5,B2:B5)", 100.0),
+    ] {
+        let mut a = setup_filtered(&ctx);
+        a.sel = (5, 1);
+        a.sel_end = (5, 1);
+        a.ribbon_action(act, &ctx);
+        assert_eq!(
+            a.editing.as_ref().map(|e| e.buf.as_str()),
+            Some(expected_formula),
+            "action={act}"
+        );
+        assert!(a.commit_edit(None));
+        assert_eq!(a.wb.sheet(0).value(5, 1), Value::Number(expected_val), "action={act}");
+    }
+
+    // 4) Edge cases: trailing blank hidden row, blank row gap + text label on left ("合计"),
+    //    numeric header in filter (excluded!), and 100%-filtered-out table.
+    {
+        let mut a = setup_filtered(&ctx);
+        // Make hidden row 5 blank in col B + put numeric header 2025 in B1 + leave B6 blank with A7="合计"
+        a.wb.sheet_mut(0).remove(4, 1);
+        a.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(2025.0), formula: None });
+        a.wb.sheet_mut(0).set(6, 0, Cell { value: Value::Text("合计".into()), formula: None });
+        // Click B6 (immediately below filtered table despite hidden blank B5)
+        a.sel = (5, 1);
+        a.sel_end = (5, 1);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUBTOTAL(9,B2:B5)");
+        a.cancel_edit();
+        // Click B7 (blank row B6 above, text "合计" on left)
+        a.sel = (6, 1);
+        a.sel_end = (6, 1);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUBTOTAL(9,B2:B5)");
+        assert!(a.commit_edit(None));
+        assert_eq!(a.wb.sheet(0).value(6, 1), Value::Number(400.0));
+    }
+    {
+        // Whole-column AutoFilter (A1:C1048576) with blank row B6 and total on B7 must never self-reference!
+        let mut a = setup_filtered(&ctx);
+        a.wb.sheet_mut(0).filter.as_mut().unwrap().range = (0, 0, sheetcore::sync::MAX_ROWS - 1, 2);
+        a.wb.sheet_mut(0).remove(4, 1); // hidden row 5 blank in col B
+        a.wb.sheet_mut(0).set(6, 0, Cell { value: Value::Text("合计".into()), formula: None });
+        a.sel = (6, 1);
+        a.sel_end = (6, 1);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUBTOTAL(9,B2:B5)");
+        assert!(a.commit_edit(None));
+        assert_eq!(a.wb.sheet(0).value(6, 1), Value::Number(400.0));
+    }
+    {
+        // 100% filtered out: all data rows hidden -> still detects B2:B5 and evaluates 0
+        let mut a = setup_filtered(&ctx);
+        a.wb.sheet_mut(0).filter.as_mut().unwrap().allows.insert(0, HashSet::from(["不存在".to_string()]));
+        a.ribbon_action("FilterReapply", &ctx);
+        assert_eq!(a.wb.sheet(0).hidden_rows.len(), 4);
+        a.sel = (5, 1);
+        a.sel_end = (5, 1);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUBTOTAL(9,B2:B5)");
+        assert!(a.commit_edit(None));
+        assert_eq!(a.wb.sheet(0).value(5, 1), Value::Number(0.0));
+        a.ribbon_action("FilterClear", &ctx);
+        assert_eq!(a.wb.sheet(0).value(5, 1), Value::Number(1000.0));
+    }
+
+    // 5) Non-filtered & horizontal invariants:
+    //    - Filter arrows ON with NO active criteria -> regular =SUM(B2:B5)
+    //    - Manual hidden rows WITHOUT filter -> regular =SUM(B2:B5)
+    //    - Horizontal AutoSum right of numbers while rows are filtered -> regular =SUM(B2:C2)
+    {
+        let mut a = setup_filtered(&ctx);
+        a.ribbon_action("FilterClear", &ctx);
+        assert!(a.wb.sheet(0).filter.is_some());
+        a.sel = (5, 1);
+        a.sel_end = (5, 1);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUM(B2:B5)");
+        a.cancel_edit();
+
+        // Manual hide row 3 without filter -> still =SUM(B2:B5)
+        a.wb.sheet_mut(0).filter = None;
+        a.wb.sheet_mut(0).hidden_rows_user.insert(2);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUM(B2:B5)");
+        a.cancel_edit();
+    }
+    {
+        // Horizontal AutoSum on row 2 while rows 3 & 5 are filtered -> =SUM(B2:C2), never SUBTOTAL
+        let mut a = setup_filtered(&ctx);
+        a.wb.sheet_mut(0).set(0, 3, Cell { value: Value::Text("行合计".into()), formula: None });
+        a.sel = (1, 3);
+        a.sel_end = (1, 3);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUM(B2:C2)");
+        assert!(a.commit_edit(None));
+        assert_eq!(a.wb.sheet(0).value(1, 3), Value::Number(102.0));
+    }
+
+    // 6) In-place Advanced Filter (no Filter struct, only hidden_rows) -> =SUBTOTAL(9,B2:B5).
+    {
+        let mut a = setup_filtered(&ctx);
+        a.wb.sheet_mut(0).filter = None;
+        assert!(!a.wb.sheet(0).hidden_rows.is_empty());
+        a.sel = (5, 1);
+        a.sel_end = (5, 1);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUBTOTAL(9,B2:B5)");
+        assert!(a.commit_edit(None));
+        assert_eq!(a.wb.sheet(0).value(5, 1), Value::Number(400.0));
+    }
+
+    // 7) Excel Table (ListObject) with active table filter -> SUBTOTAL(9,...) below table,
+    //    and inside Table Totals Row -> SUBTOTAL(109,...).
+    {
+        let mut a = wps_app(&ctx);
+        {
+            let sh = a.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("部门".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("销售".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(100.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("研发".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(200.0), formula: None });
+            sh.set(3, 0, Cell { value: Value::Text("销售".into()), formula: None });
+            sh.set(3, 1, Cell { value: Value::Number(300.0), formula: None });
+            let mut tf = sheetcore::sort_filter::Filter::new(0, 0, 3, 1);
+            tf.allows.insert(0, HashSet::from(["销售".to_string()]));
+            sh.hidden_rows = tf.hidden_rows(sh).into();
+            sh.tables.push(sheetcore::table::Table {
+                name: "Table1".into(),
+                display: "Table1".into(),
+                range: (0, 0, 3, 1),
+                columns: vec!["部门".into(), "金额".into()],
+                column_ids: vec![1, 2],
+                header_row: true,
+                totals_row: false,
+                filter: Some(Box::new(tf)),
+                ..Default::default()
+            });
+        }
+        a.sel = (4, 1);
+        a.sel_end = (4, 1);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUBTOTAL(9,B2:B4)");
+        a.cancel_edit();
+
+        // Now turn on Table totals_row at row 4 -> inside totals row uses SUBTOTAL(109,...)
+        a.wb.sheet_mut(0).tables[0].range = (0, 0, 4, 1);
+        a.wb.sheet_mut(0).tables[0].totals_row = true;
+        a.sel = (4, 1);
+        a.sel_end = (4, 1);
+        a.ribbon_action("AutoSum", &ctx);
+        assert_eq!(a.editing.as_ref().unwrap().buf, "=SUBTOTAL(109,B2:B4)");
+        assert!(a.commit_edit(None));
+        assert_eq!(a.wb.sheet(0).value(4, 1), Value::Number(400.0));
+    }
+}
+
+#[test]
+fn autosum_filtered_multicell_protection_undo_roundtrip_and_collab() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    use std::collections::HashSet;
+
+    let env = crate::test_env::TestEnv::new("autosum-filtered-multicell-collab");
+    let ctx = egui::Context::default();
+
+    let populate_filtered = |wb: &mut sheetcore::Workbook| {
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("部门".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+        sh.set(0, 2, Cell { value: Value::Text("数量".into()), formula: None });
+        for (r, dept, amt, qty) in [
+            (1u32, "销售", 100.0, 2.0),
+            (2, "研发", 200.0, 4.0),
+            (3, "销售", 300.0, 6.0),
+            (4, "研发", 400.0, 8.0),
+        ] {
+            sh.set(r, 0, Cell { value: Value::Text(dept.into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number(amt), formula: None });
+            sh.set(r, 2, Cell { value: Value::Number(qty), formula: None });
+        }
+        let mut f = sheetcore::sort_filter::Filter::new(0, 0, 4, 2);
+        f.allows.insert(0, HashSet::from(["销售".to_string()]));
+        sh.hidden_rows = f.hidden_rows(sh).into();
+        sh.filter = Some(f);
+    };
+
+    let make_app = || -> SheetApp {
+        let mut app = wps_app(&ctx);
+        populate_filtered(&mut app.wb);
+        app.recalc_all_and_deps_adaptive();
+        app
+    };
+
+    // 1) Multi-cell data selection B2:C5 under active filter -> B6/C6 = SUBTOTAL(9,...) + Undo/Redo.
+    let mut app = make_app();
+    app.sel = (1, 1);
+    app.sel_end = (4, 2);
+    app.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app.sel, (5, 1));
+    assert_eq!(app.sel_end, (5, 2));
+    assert_eq!(app.wb.sheet(0).formula_of(5, 1), Some("=SUBTOTAL(9,B2:B5)"));
+    assert_eq!(app.wb.sheet(0).formula_of(5, 2), Some("=SUBTOTAL(9,C2:C5)"));
+    assert_eq!(app.wb.sheet(0).value(5, 1), Value::Number(400.0));
+    assert_eq!(app.wb.sheet(0).value(5, 2), Value::Number(8.0));
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).value(5, 1), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(5, 2), Value::Empty);
+    assert!(app.apply_undo(true));
+    assert_eq!(app.wb.sheet(0).value(5, 1), Value::Number(400.0));
+    assert_eq!(app.wb.sheet(0).value(5, 2), Value::Number(8.0));
+
+    // 2) XLSX save + reload + recalc roundtrip preserves SUBTOTAL(9,...) and filtered values.
+    let xlsx_path = env.path("autosum-filtered-roundtrip.xlsx");
+    sheetcore::xlsx::save_atomic(&xlsx_path, &app.wb).expect("save filtered autosum xlsx");
+    let mut reloaded = sheetcore::xlsx::load(&xlsx_path).expect("reload filtered autosum xlsx");
+    sheetcore::formula::recalc_all_force(&mut reloaded);
+    assert_eq!(reloaded.sheet(0).formula_of(5, 1), Some("=SUBTOTAL(9,B2:B5)"));
+    assert_eq!(reloaded.sheet(0).value(5, 1), Value::Number(400.0));
+    assert_eq!(reloaded.sheet(0).formula_of(5, 2), Some("=SUBTOTAL(9,C2:C5)"));
+    assert_eq!(reloaded.sheet(0).value(5, 2), Value::Number(8.0));
+
+    // 3) Selection ending at visible B2:B4 when trailing row B5 is hidden by filter:
+    //    must NOT overwrite hidden B5 (400.0), and must write =SUBTOTAL(9,B2:B5) to visible B6!
+    let mut app_vis = make_app();
+    app_vis.sel = (1, 1);
+    app_vis.sel_end = (3, 1);
+    app_vis.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app_vis.sel, (5, 1));
+    assert_eq!(
+        app_vis.wb.sheet(0).value(4, 1),
+        Value::Number(400.0),
+        "隐藏行 B5 原始数据绝不能被汇总公式覆盖"
+    );
+    assert_eq!(app_vis.wb.sheet(0).formula_of(5, 1), Some("=SUBTOTAL(9,B2:B5)"));
+    assert_eq!(app_vis.wb.sheet(0).value(5, 1), Value::Number(400.0));
+
+    // 4) Selection including a trailing blank visible row B2:C6 -> writes into B6:C6 directly.
+    let mut app_blank = make_app();
+    app_blank.sel = (1, 1);
+    app_blank.sel_end = (5, 2);
+    app_blank.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app_blank.sel, (5, 1));
+    assert_eq!(app_blank.sel_end, (5, 2));
+    assert_eq!(app_blank.wb.sheet(0).formula_of(5, 1), Some("=SUBTOTAL(9,B2:B5)"));
+    assert_eq!(app_blank.wb.sheet(0).formula_of(5, 2), Some("=SUBTOTAL(9,C2:C5)"));
+    assert_eq!(app_blank.wb.sheet(0).value(6, 1), Value::Empty);
+
+    // 5) Whole-column selection B:B under active filter -> skips filter header B1, writes B6 without OOM.
+    let mut app_col = make_app();
+    app_col.sel = (0, 1);
+    app_col.sel_end = (sheetcore::sync::MAX_ROWS - 1, 1);
+    app_col.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app_col.sel, (5, 1));
+    assert_eq!(app_col.wb.sheet(0).formula_of(5, 1), Some("=SUBTOTAL(9,B2:B5)"));
+    assert_eq!(app_col.wb.sheet(0).value(5, 1), Value::Number(400.0));
+
+    // 6) Multi-empty-cell horizontal selection B6:C6 below filtered table -> batch fills SUBTOTAL(9,...)
+    let mut app_empty = make_app();
+    app_empty.sel = (5, 1);
+    app_empty.sel_end = (5, 2);
+    app_empty.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app_empty.wb.sheet(0).formula_of(5, 1), Some("=SUBTOTAL(9,B2:B5)"));
+    assert_eq!(app_empty.wb.sheet(0).formula_of(5, 2), Some("=SUBTOTAL(9,C2:C5)"));
+    assert_eq!(app_empty.wb.sheet(0).value(5, 1), Value::Number(400.0));
+    assert_eq!(app_empty.wb.sheet(0).value(5, 2), Value::Number(8.0));
+
+    // 7) Horizontal multi-cell selection B2:C2 while rows are filtered -> D2 = SUM(B2:C2), not SUBTOTAL.
+    let mut app_horiz = make_app();
+    app_horiz.sel = (1, 1);
+    app_horiz.sel_end = (1, 2);
+    app_horiz.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app_horiz.sel, (1, 3));
+    assert_eq!(app_horiz.wb.sheet(0).formula_of(1, 3), Some("=SUM(B2:C2)"));
+    assert_eq!(app_horiz.wb.sheet(0).value(1, 3), Value::Number(102.0));
+
+    // 8) Protected sheet rejection (both single-cell and multi-cell): zero mutation, redo preserved.
+    let mut app_prot = make_app();
+    app_prot.sel = (1, 1);
+    app_prot.sel_end = (4, 1);
+    app_prot.ribbon_action("AutoSum", &ctx);
+    assert!(app_prot.apply_undo(false), "seed redo branch before protection check");
+    let mut prot = sheetcore::protection::SheetProtection::default();
+    prot.sheet = true;
+    app_prot.wb.sheet_mut(0).protection = Some(prot);
+    app_prot.wb.dirty = false;
+    let depth_before = app_prot.undo.depth();
+    let gen_before = app_prot.doc_gen;
+    // Multi-cell rejected
+    app_prot.sel = (1, 1);
+    app_prot.sel_end = (4, 1);
+    app_prot.ribbon_action("AutoSum", &ctx);
+    assert_eq!(app_prot.wb.sheet(0).value(5, 1), Value::Empty);
+    assert_eq!(app_prot.undo.depth(), depth_before, "拒写不得破坏撤销/重做分支");
+    assert_eq!(app_prot.doc_gen, gen_before);
+    assert!(!app_prot.wb.dirty);
+    // Single-cell rejected without clobbering status or opening editor
+    app_prot.sel = (5, 1);
+    app_prot.sel_end = (5, 1);
+    app_prot.ribbon_action("AutoSum", &ctx);
+    assert!(app_prot.editing.is_none());
+    assert!(app_prot.editor.pick_rect.is_none());
+    assert!(app_prot.status.contains("受保护"), "status={}", app_prot.status);
+    assert_eq!(app_prot.undo.depth(), depth_before);
+    assert_eq!(app_prot.doc_gen, gen_before);
+    assert!(!app_prot.wb.dirty);
+
+    // 9) Real TCP collaboration: guest executes filtered AutoSum, host & guest converge + Undo/Redo.
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, populate_filtered);
+    guest.sel = (1, 1);
+    guest.sel_end = (4, 2);
+    guest.ribbon_action("AutoSum", &ctx);
+    until(&mut host, &mut guest, |h, g| {
+        [h, g].into_iter().all(|a| {
+            a.wb.sheet(0).formula_of(5, 1) == Some("=SUBTOTAL(9,B2:B5)")
+                && a.wb.sheet(0).value(5, 1) == Value::Number(400.0)
+                && a.wb.sheet(0).formula_of(5, 2) == Some("=SUBTOTAL(9,C2:C5)")
+                && a.wb.sheet(0).value(5, 2) == Value::Number(8.0)
+        })
+    });
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        [h, g].into_iter().all(|a| {
+            a.wb.sheet(0).value(5, 1) == Value::Empty && a.wb.sheet(0).value(5, 2) == Value::Empty
+        })
+    });
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        [h, g].into_iter().all(|a| {
+            a.wb.sheet(0).formula_of(5, 1) == Some("=SUBTOTAL(9,B2:B5)")
+                && a.wb.sheet(0).value(5, 1) == Value::Number(400.0)
+        })
+    });
+}

@@ -48,6 +48,314 @@ fn cell_anchor_in_sheet(sh: &sheetcore::Sheet, r: u32, c: u32) -> (u32, u32) {
     (r, c)
 }
 
+fn auto_func_subtotal_code(func: &str) -> Option<u8> {
+    match func.to_ascii_uppercase().as_str() {
+        "AVERAGE" => Some(1),
+        "COUNT" => Some(2),
+        "MAX" => Some(4),
+        "MIN" => Some(5),
+        "SUM" => Some(9),
+        _ => None,
+    }
+}
+
+fn format_auto_func_formula(
+    func: &str,
+    range: (u32, u32, u32, u32),
+    subtotal_code: Option<u8>,
+) -> (String, (usize, usize)) {
+    let (r1, c1, r2, c2) = range;
+    let ref_str = format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2));
+    let prefix = if let Some(code) = subtotal_code {
+        format!("=SUBTOTAL({code},")
+    } else {
+        format!("={func}(")
+    };
+    let ref_start = prefix.chars().count();
+    let ref_end = ref_start + ref_str.chars().count();
+    (format!("{prefix}{ref_str})"), (ref_start, ref_end))
+}
+
+fn sheet_filter_is_active(sh: &sheetcore::Sheet, f: &sheetcore::sort_filter::Filter) -> bool {
+    f.has_any_active()
+        || (f.range.0 < f.range.2
+            && !sh.hidden_rows.is_empty()
+            && sh.hidden_rows.intersects_range(f.range.0 + 1, f.range.2))
+}
+
+fn vertical_range_uses_subtotal(sh: &sheetcore::Sheet, r1: u32, r2: u32, col: u32) -> bool {
+    if !sh.hidden_rows.is_empty() && sh.hidden_rows.intersects_range(r1, r2) {
+        return true;
+    }
+    sh.filters().any(|f| {
+        f.has_any_active()
+            && (f.range.1..=f.range.3).contains(&col)
+            && (f.range.0 == f.range.2 || r1 <= f.range.2)
+            && r2 >= f.range.0.saturating_add(1)
+    })
+}
+
+fn auto_func_vertical_subtotal_code(
+    sh: &sheetcore::Sheet,
+    target_r: u32,
+    col: u32,
+    r1: u32,
+    r2: u32,
+    func: &str,
+) -> Option<u8> {
+    let base = auto_func_subtotal_code(func)?;
+    if sh.tables.iter().any(|t| {
+        t.totals_row
+            && target_r == t.range.2
+            && (t.range.1..=t.range.3).contains(&col)
+            && r2 < target_r
+            && r1 >= t.range.0 + u32::from(t.header_row)
+    }) {
+        return Some(base + 100);
+    }
+    vertical_range_uses_subtotal(sh, r1, r2, col).then_some(base)
+}
+
+fn next_unfiltered_row(hidden: &sheetcore::layout::HiddenIndices, row: u32) -> Option<u32> {
+    let intervals = hidden.intervals();
+    let pos = intervals.partition_point(|&(lo, _)| lo <= row);
+    let candidate = if pos > 0 && row <= intervals[pos - 1].1 {
+        intervals[pos - 1].1.checked_add(1)?
+    } else {
+        row
+    };
+    (candidate < sheetcore::sync::MAX_ROWS).then_some(candidate)
+}
+
+fn hidden_interval_containing(
+    hidden: &sheetcore::layout::HiddenIndices,
+    row: u32,
+) -> Option<(u32, u32)> {
+    let intervals = hidden.intervals();
+    let pos = intervals.partition_point(|&(lo, _)| lo <= row);
+    (pos > 0 && row <= intervals[pos - 1].1).then(|| intervals[pos - 1])
+}
+
+#[inline]
+fn value_is_numeric_candidate(val: &Value, has_formula: bool) -> bool {
+    matches!(val, Value::Number(_) | Value::Error(_))
+        || (has_formula && matches!(val, Value::Empty))
+}
+
+#[inline]
+fn cell_is_numeric_candidate(cell: &Cell) -> bool {
+    value_is_numeric_candidate(&cell.value, cell.formula.is_some())
+}
+
+fn is_table_or_filter_header_for_col(
+    sh: &sheetcore::Sheet,
+    row: u32,
+    col: u32,
+    data_bot: u32,
+) -> bool {
+    data_bot > row
+        && (sh
+            .filters()
+            .any(|f| f.range.0 == row && (f.range.1..=f.range.3).contains(&col))
+            || sh.tables.iter().any(|t| {
+                t.header_row && t.range.0 == row && (t.range.1..=t.range.3).contains(&col)
+            }))
+}
+
+fn col_has_numeric_candidate(sh: &sheetcore::Sheet, r1: u32, r2: u32, col: u32) -> bool {
+    r1 <= r2
+        && sh
+            .iter_rect_views((r1, col, r2, col))
+            .any(|(_, v)| value_is_numeric_candidate(v.value().as_ref(), v.formula().is_some()))
+}
+
+fn scan_vertical_top(sh: &sheetcore::Sheet, start: u32, col: u32, data_bot: u32) -> u32 {
+    if let Some(f) = sh.filters().find(|f| {
+        sheet_filter_is_active(sh, f)
+            && (f.range.1..=f.range.3).contains(&col)
+            && f.range.0 < start
+            && start <= f.range.2
+    }) {
+        return f.range.0 + 1;
+    }
+    let mut top = start;
+    while top > 0 {
+        let prev = top - 1;
+        if is_table_or_filter_header_for_col(sh, prev, col, data_bot) {
+            break;
+        }
+        if sh.get(prev, col).as_deref().is_some_and(cell_is_numeric_candidate) {
+            top = prev;
+            continue;
+        }
+        // Skip over blank filter-hidden gaps (e.g. in-place Advanced Filter) only when
+        // another numeric data cell sits above the hidden gap without crossing a header.
+        if sh.hidden_rows.contains(&prev) && sh.get(prev, col).is_none_or(|x| x.is_blank()) {
+            let mut peek = prev;
+            let mut found = None;
+            while let Some((lo, _)) = hidden_interval_containing(&sh.hidden_rows, peek) {
+                if let Some(r_hit) = sh
+                    .iter_rect_views((lo, col, peek, col))
+                    .filter(|(_, v)| !v.is_blank())
+                    .map(|(cr, _)| cr.row)
+                    .max()
+                {
+                    found = Some(r_hit);
+                    break;
+                }
+                let Some(above) = lo.checked_sub(1) else {
+                    break;
+                };
+                peek = above;
+                if !sh.hidden_rows.contains(&peek) {
+                    found = Some(peek);
+                    break;
+                }
+            }
+            if let Some(r_hit) = found
+                && !is_table_or_filter_header_for_col(sh, r_hit, col, data_bot)
+                && sh.get(r_hit, col).as_deref().is_some_and(cell_is_numeric_candidate)
+            {
+                top = r_hit;
+                continue;
+            }
+        }
+        break;
+    }
+    top
+}
+
+fn probe_auto_func_vertical_immediate(
+    sh: &sheetcore::Sheet,
+    r: u32,
+    c: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if r == 0 {
+        return None;
+    }
+    // 1) Inside an Excel Table's Totals Row: cover all data rows of the table column.
+    if let Some(t) = sh.tables.iter().find(|t| {
+        t.totals_row && r == t.range.2 && (t.range.1..=t.range.3).contains(&c)
+    }) {
+        let data_top = t.range.0 + u32::from(t.header_row);
+        let data_bot = t.range.2.saturating_sub(1);
+        if data_top <= data_bot && col_has_numeric_candidate(sh, data_top, data_bot, c) {
+            return Some((data_top, c, data_bot, c));
+        }
+    }
+    // 2) Immediately below an active AutoFilter / Table filter: cover full filter data rows
+    // even when trailing filtered-out rows are blank or all rows are currently filtered out.
+    if let Some(f) = sh.filters().find(|f| {
+        sheet_filter_is_active(sh, f)
+            && (f.range.1..=f.range.3).contains(&c)
+            && f.range.0 < f.range.2
+            && r == f.range.2 + 1
+    }) && col_has_numeric_candidate(sh, f.range.0 + 1, f.range.2, c)
+    {
+        return Some((f.range.0 + 1, c, f.range.2, c));
+    }
+    // 3) Immediately above (skipping contiguous blank filter-hidden rows directly above `r`).
+    let probe_bot = r - 1;
+    let mut scan = probe_bot;
+    while sh.hidden_rows.contains(&scan) && sh.get(scan, c).is_none_or(|x| x.is_blank()) {
+        let Some((lo, _)) = hidden_interval_containing(&sh.hidden_rows, scan) else {
+            break;
+        };
+        if let Some(r_hit) = sh
+            .iter_rect_views((lo, c, scan, c))
+            .filter(|(_, v)| !v.is_blank())
+            .map(|(cr, _)| cr.row)
+            .max()
+        {
+            scan = r_hit;
+            break;
+        }
+        let Some(above) = lo.checked_sub(1) else {
+            return None;
+        };
+        scan = above;
+    }
+    if !is_table_or_filter_header_for_col(sh, scan, c, probe_bot + 1)
+        && sh.get(scan, c).as_deref().is_some_and(cell_is_numeric_candidate)
+    {
+        let top = scan_vertical_top(sh, scan, c, probe_bot);
+        return Some((top, c, probe_bot, c));
+    }
+    None
+}
+
+fn probe_auto_func_left(sh: &sheetcore::Sheet, r: u32, c: u32) -> Option<(u32, u32, u32, u32)> {
+    if c == 0 || !sh.get(r, c - 1).as_deref().is_some_and(cell_is_numeric_candidate) {
+        return None;
+    }
+    let mut left = c - 1;
+    while left > 0 && sh.get(r, left - 1).as_deref().is_some_and(cell_is_numeric_candidate) {
+        left -= 1;
+    }
+    Some((r, left, r, c - 1))
+}
+
+fn probe_auto_func_vertical_skip_blank(
+    sh: &sheetcore::Sheet,
+    r: u32,
+    c: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if r == 0 {
+        return None;
+    }
+    let (ur1, _, ur2, _) = sh.used_bounds()?;
+    let hi = (r - 1).min(ur2);
+    if ur1 > hi {
+        return None;
+    }
+    let found_bot = sh
+        .iter_rect_views((ur1, c, hi, c))
+        .filter(|(cr, v)| {
+            value_is_numeric_candidate(v.value().as_ref(), v.formula().is_some())
+                && !is_table_or_filter_header_for_col(sh, cr.row, c, r)
+        })
+        .map(|(cr, _)| cr.row)
+        .max()?;
+    if let Some(f) = sh.filters().find(|f| {
+        sheet_filter_is_active(sh, f)
+            && (f.range.1..=f.range.3).contains(&c)
+            && f.range.0 < found_bot
+            && found_bot <= f.range.2
+    }) {
+        let bot = if f.range.2 < r {
+            f.range.2
+        } else {
+            // Filter range extends past `r` (e.g. whole-column AutoFilter A1:D1048576):
+            // never include `r` itself, while keeping any trailing hidden rows directly after `found_bot`.
+            let after = found_bot + 1;
+            if after < r && sh.hidden_rows.contains(&after) {
+                hidden_interval_containing(&sh.hidden_rows, after)
+                    .map(|(_, hi)| hi.min(r - 1))
+                    .unwrap_or(found_bot)
+            } else {
+                found_bot
+            }
+        };
+        return Some((f.range.0 + 1, c, bot, c));
+    }
+    let top = scan_vertical_top(sh, found_bot, c, found_bot);
+    Some((top, c, found_bot, c))
+}
+
+fn probe_auto_func_single(
+    sh: &sheetcore::Sheet,
+    r: u32,
+    c: u32,
+) -> Option<((u32, u32, u32, u32), bool)> {
+    if let Some(rect) = probe_auto_func_vertical_immediate(sh, r, c) {
+        return Some((rect, true));
+    }
+    if let Some(rect) = probe_auto_func_left(sh, r, c) {
+        return Some((rect, false));
+    }
+    probe_auto_func_vertical_skip_blank(sh, r, c).map(|rect| (rect, true))
+}
+
 impl SheetApp {
     /// 记录最近颜色（去重，最多保留 8 个）
     pub(crate) fn push_recent_color(&mut self, rgb: [u8; 3]) {
@@ -611,150 +919,289 @@ impl SheetApp {
         self.status = format!("已合并 {} 组相同单元格", to_merge.len());
     }
 
-    /// WPS：自动求和 / 常用汇总函数（先上探，空则左探；单格进预览编辑模式，多格直填总计）
+    /// WPS：自动求和 / 常用汇总函数（先上探，空则左探；筛选态自动生成 SUBTOTAL，单格进预览编辑模式，多格直填总计）
     pub(crate) fn auto_func_wps(&mut self, func: &str) {
+        use sheetcore::tx::{CellBatchIntent, CellWrite};
+
         if self.edit_blocked() {
             return;
         }
         let (sr1, sc1, mut sr2, mut sc2) = self.sel_rect();
-        // 多格选中且包含内容：自动把汇总放到下方（若多行多列）或右侧空格
+        // 多格选中：有数据时汇总到下方（或尾行/尾列留空时直接写入该空位）；
+        // 全空单行/单列选区按 Excel/WPS 习惯为每格批量填充对应列/行汇总。
         if sr2 > sr1 || sc2 > sc1 {
-            let sh = self.wb.sheet(self.sheet_idx);
-            let mut has_data = false;
-            if (sr2 - sr1 + 1) as u64 * (sc2 - sc1 + 1) as u64 > 200_000 {
-                if let Some((_, _, ur2, uc2)) = sh.used_bounds() {
-                    if ur2 >= sr1 && uc2 >= sc1 {
-                        sr2 = sr2.min(ur2);
-                        sc2 = sc2.min(uc2);
-                        has_data = true;
-                    }
-                }
-            } else {
-                for r in sr1..=sr2 {
-                    for c in sc1..=sc2 {
-                        if sh.get(r, c).is_some_and(|x| !x.is_blank()) {
-                            has_data = true;
-                            break;
-                        }
-                    }
-                    if has_data {
-                        break;
-                    }
-                }
+            if !self.finish_pending_edit() {
+                return;
             }
+            let si = self.sheet_idx;
+            let orig_cells = (sr2 - sr1 + 1) as u64 * (sc2 - sc1 + 1) as u64;
+            let (has_data, clamped_giant) = {
+                let sh = self.wb.sheet(si);
+                if orig_cells > 200_000 {
+                    if let Some((_, _, ur2, uc2)) = sh.used_bounds() {
+                        if ur2 >= sr1 && uc2 >= sc1 {
+                            sr2 = sr2.min(ur2);
+                            sc2 = sc2.min(uc2);
+                            let non_blank = sh
+                                .iter_rect_views((sr1, sc1, sr2, sc2))
+                                .any(|(_, v)| !v.is_blank());
+                            (non_blank, true)
+                        } else {
+                            (false, true)
+                        }
+                    } else {
+                        (false, true)
+                    }
+                } else {
+                    let non_blank = sh
+                        .iter_rect_views((sr1, sc1, sr2, sc2))
+                        .any(|(_, v)| !v.is_blank());
+                    (non_blank, false)
+                }
+            };
             if has_data && (sr2 > sr1 || sc2 > sc1) {
                 if sr2 > sr1 {
-                    if sr2 >= 1_048_575 || (sc2 - sc1 + 1) > 1_024 {
+                    if (sc2 - sc1 + 1) > 1_024 {
                         self.status = "选区贴到底部边界或列数过多，无法在下方插入汇总行".into();
                         return;
                     }
-                    let target_r = sr2 + 1;
-                    let mut keys = Vec::new();
-                    for c in sc1..=sc2 {
-                        keys.push((target_r, c));
+                    let (target_r, writes) = {
+                        let sh = self.wb.sheet(si);
+                        let bottom_blank_visible = !clamped_giant
+                            && !sh.hidden_rows.contains(&sr2)
+                            && sh
+                                .iter_rect_views((sr2, sc1, sr2, sc2))
+                                .all(|(_, v)| v.is_blank())
+                            && sh
+                                .iter_rect_views((sr1, sc1, sr2 - 1, sc2))
+                                .any(|(_, v)| !v.is_blank());
+                        let (sum_r2, target_r) = if bottom_blank_visible {
+                            (sr2 - 1, sr2)
+                        } else {
+                            let Some(next_r) = sr2
+                                .checked_add(1)
+                                .and_then(|r| next_unfiltered_row(&sh.hidden_rows, r))
+                            else {
+                                self.status =
+                                    "选区贴到底部边界或列数过多，无法在下方插入汇总行".into();
+                                return;
+                            };
+                            let ext_r2 = if next_r > sr2 + 1
+                                && sh.filters().any(|f| {
+                                    sheet_filter_is_active(sh, f)
+                                        && f.range.2 == next_r - 1
+                                        && f.range.0 < sr2
+                                        && sc1 <= f.range.3
+                                        && sc2 >= f.range.1
+                                }) {
+                                next_r - 1
+                            } else {
+                                sr2
+                            };
+                            (ext_r2, next_r)
+                        };
+                        let mut writes = Vec::with_capacity((sc2 - sc1 + 1) as usize);
+                        for c in sc1..=sc2 {
+                            let col_r1 = if sr1 < sum_r2
+                                && is_table_or_filter_header_for_col(sh, sr1, c, sum_r2)
+                            {
+                                sr1 + 1
+                            } else {
+                                sr1
+                            };
+                            let code = auto_func_vertical_subtotal_code(
+                                sh, target_r, c, col_r1, sum_r2, func,
+                            );
+                            let (formula, _) =
+                                format_auto_func_formula(func, (col_r1, c, sum_r2, c), code);
+                            writes.push(CellWrite::cell(
+                                target_r,
+                                c,
+                                Cell {
+                                    value: Value::Empty,
+                                    formula: Some(formula.into()),
+                                },
+                            ));
+                        }
+                        (target_r, writes)
+                    };
+                    match self.execute_cell_batch_edit(
+                        CellBatchIntent { sheet: si, writes },
+                        func,
+                        (si, target_r, sc1),
+                    ) {
+                        Ok(_) => {
+                            self.sel = (target_r, sc1);
+                            self.sel_end = (target_r, sc2);
+                            self.doc.view.extra_sel.clear();
+                        }
+                        Err(err) => {
+                            if self.status.is_empty() {
+                                self.status = err.message().into();
+                            }
+                        }
                     }
-                    if !self.write_preflight(&keys, func) {
-                        return;
-                    }
-                    let txn = self.txn_begin(&keys);
-                    for c in sc1..=sc2 {
-                        let formula = format!("={func}({}:{})", cell_name(sr1, c), cell_name(sr2, c));
-                        self.wb.sheet_mut(self.sheet_idx).set(
-                            target_r,
-                            c,
-                            Cell {
-                                value: Value::Empty,
-                                formula: Some(formula.into()),
-                            },
-                        );
-                    }
-                    let _delegated_scope =
-                        crate::collab_session::scoped_delegated_post_commit_sync();
-                    self.txn_end(func, txn);
-                    let touched: Vec<_> = keys.iter().map(|&(r, c)| (self.sheet_idx, r, c)).collect();
-                    self.recalc_and_broadcast(&touched);
-                    self.sel = (target_r, sc1);
-                    self.sel_end = (target_r, sc2);
                     return;
                 } else {
-                    // 单行多列：填到右侧格
-                    if sc2 >= 16_383 {
-                        self.status = "已到达最后一列边界，无法在右侧生成汇总".into();
-                        return;
-                    }
-                    let target_c = sc2 + 1;
-                    let keys = vec![(sr1, target_c)];
-                    if !self.write_preflight(&keys, func) {
-                        return;
-                    }
-                    let txn = self.txn_begin(&keys);
-                    let formula = format!("={func}({}:{})", cell_name(sr1, sc1), cell_name(sr1, sc2));
-                    self.wb.sheet_mut(self.sheet_idx).set(
+                    // 单行多列：填到右侧格（横向汇总始终用普通函数，不改 SUBTOTAL）
+                    let (target_c, formula) = {
+                        let sh = self.wb.sheet(si);
+                        let right_blank = !clamped_giant
+                            && sh.get(sr1, sc2).is_none_or(|x| x.is_blank())
+                            && sh
+                                .iter_rect_views((sr1, sc1, sr1, sc2 - 1))
+                                .any(|(_, v)| !v.is_blank());
+                        let (sum_c2, target_c) = if right_blank {
+                            (sc2 - 1, sc2)
+                        } else {
+                            if sc2 >= sheetcore::sync::MAX_COLS - 1 {
+                                self.status = "已到达最后一列边界，无法在右侧生成汇总".into();
+                                return;
+                            }
+                            (sc2, sc2 + 1)
+                        };
+                        let (formula, _) =
+                            format_auto_func_formula(func, (sr1, sc1, sr1, sum_c2), None);
+                        (target_c, formula)
+                    };
+                    let writes = vec![CellWrite::cell(
                         sr1,
                         target_c,
                         Cell {
                             value: Value::Empty,
                             formula: Some(formula.into()),
                         },
-                    );
-                    let _delegated_scope =
-                        crate::collab_session::scoped_delegated_post_commit_sync();
-                    self.txn_end(func, txn);
-                    self.recalc_and_broadcast(&[(self.sheet_idx, sr1, target_c)]);
-                    self.sel = (sr1, target_c);
-                    self.sel_end = (sr1, target_c);
+                    )];
+                    match self.execute_cell_batch_edit(
+                        CellBatchIntent { sheet: si, writes },
+                        func,
+                        (si, sr1, target_c),
+                    ) {
+                        Ok(_) => {
+                            self.sel = (sr1, target_c);
+                            self.sel_end = (sr1, target_c);
+                            self.doc.view.extra_sel.clear();
+                        }
+                        Err(err) => {
+                            if self.status.is_empty() {
+                                self.status = err.message().into();
+                            }
+                        }
+                    }
+                    return;
+                }
+            } else if !has_data && !clamped_giant && orig_cells <= 1_024 {
+                let writes = {
+                    let sh = self.wb.sheet(si);
+                    let mut out = Vec::new();
+                    if sr1 == sr2 && sc2 > sc1 {
+                        for c in sc1..=sc2 {
+                            if let Some((r1, _, r2, _)) =
+                                probe_auto_func_vertical_immediate(sh, sr1, c)
+                                    .or_else(|| probe_auto_func_vertical_skip_blank(sh, sr1, c))
+                            {
+                                let code = auto_func_vertical_subtotal_code(
+                                    sh, sr1, c, r1, r2, func,
+                                );
+                                let (formula, _) =
+                                    format_auto_func_formula(func, (r1, c, r2, c), code);
+                                out.push(CellWrite::cell(
+                                    sr1,
+                                    c,
+                                    Cell {
+                                        value: Value::Empty,
+                                        formula: Some(formula.into()),
+                                    },
+                                ));
+                            }
+                        }
+                    } else if sc1 == sc2 && sr2 > sr1 {
+                        for r in sr1..=sr2 {
+                            if sh.hidden_rows.contains(&r) {
+                                continue;
+                            }
+                            if let Some(rect) = probe_auto_func_left(sh, r, sc1) {
+                                let (formula, _) = format_auto_func_formula(func, rect, None);
+                                out.push(CellWrite::cell(
+                                    r,
+                                    sc1,
+                                    Cell {
+                                        value: Value::Empty,
+                                        formula: Some(formula.into()),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    out
+                };
+                if !writes.is_empty() {
+                    let focus = (si, writes[0].row, writes[0].col);
+                    if let Err(err) = self.execute_cell_batch_edit(
+                        CellBatchIntent { sheet: si, writes },
+                        func,
+                        focus,
+                    ) && self.status.is_empty()
+                    {
+                        self.status = err.message().into();
+                    }
                     return;
                 }
             }
         }
 
-        // 单格：先向上探连续非空，若上方无数据则向左探
-        let (r, c) = self.sel;
-        let sheet = self.wb.sheet(self.sheet_idx);
-        let mut top = r;
-        while top > 0
-            && sheet
-                .get(top - 1, c)
-                .map(|x| !x.is_blank())
-                .unwrap_or(false)
-        {
-            top -= 1;
-        }
-        let (formula, preview_rect) = if top < r {
-            let f = format!("={func}({}:{})", cell_name(top, c), cell_name(r - 1, c));
-            (f, Some((top, c, r - 1, c)))
-        } else {
-            let mut left = c;
-            while left > 0
-                && sheet
-                    .get(r, left - 1)
-                    .map(|x| !x.is_blank())
-                    .unwrap_or(false)
-            {
-                left -= 1;
-            }
-            if left < c {
-                let f = format!("={func}({}:{})", cell_name(r, left), cell_name(r, c - 1));
-                (f, Some((r, left, r, c - 1)))
+        // 单格：先向上探连续数值/筛选数据区，空则向左探，再空则越过空行上探
+        let (r, c) = self.merge_anchor_at(self.sel.0, self.sel.1);
+        let (formula, preview) = {
+            let sheet = self.wb.sheet(self.sheet_idx);
+            if let Some((rect, is_vertical)) = probe_auto_func_single(sheet, r, c) {
+                let code = if is_vertical {
+                    auto_func_vertical_subtotal_code(sheet, r, c, rect.0, rect.2, func)
+                } else {
+                    None
+                };
+                let (f, ref_span) = format_auto_func_formula(func, rect, code);
+                (f, Some((rect, ref_span)))
             } else {
                 (format!("={func}()"), None)
             }
         };
-        let caret = if preview_rect.is_some() {
-            formula.chars().count()
-        } else {
-            formula.chars().count().saturating_sub(1)
-        };
+        // 再次点击同一汇总命令直接确认提交（与 Excel / WPS 连续点击自动求和一致）
+        if preview.is_some()
+            && self.editor.edit_doc_uid == Some(self.doc_uid)
+            && self.editor.edit_sheet == Some(self.sheet_idx)
+            && self.editor.edit_sel == Some((r, c))
+            && self
+                .editing
+                .as_ref()
+                .is_some_and(|ed| ed.buf.eq_ignore_ascii_case(&formula))
+        {
+            self.commit_edit(None);
+            return;
+        }
+        let empty_caret = formula.chars().count().saturating_sub(1);
         self.begin_edit(Some(formula));
         if let Some(ed) = self.editing.as_mut() {
-            ed.caret = caret;
-            ed.caret_override = Some(caret);
-        }
-        self.editor.pick_rect = preview_rect;
-        if let Some((pr1, pc1, pr2, pc2)) = preview_rect {
-            self.status = format!("确认汇总区域 {}:{}（按 Enter 提交，或拖动修改区域）", cell_name(pr1, pc1), cell_name(pr2, pc2));
-        } else {
-            self.status = format!("请输入 {func} 参数区域并按 Enter");
+            if let Some(((pr1, pc1, pr2, pc2), (ref_start, ref_end))) = preview {
+                ed.caret = ref_end;
+                ed.text_selection = Some((ref_start, ref_end));
+                ed.caret_override = None;
+                ed.selection_override = Some((ref_start, ref_end));
+                ed.mode = crate::EditMode::Point;
+                self.editor.pick_rect = Some((pr1, pc1, pr2, pc2));
+                self.editor.pick_span = Some((ref_start, ref_end));
+                self.editor.pick_anchor = Some((pr1, pc1));
+                self.status = format!(
+                    "确认汇总区域 {}:{}（按 Enter 提交，或拖动修改区域）",
+                    cell_name(pr1, pc1),
+                    cell_name(pr2, pc2)
+                );
+            } else {
+                ed.caret = empty_caret;
+                ed.caret_override = Some(empty_caret);
+                self.editor.pick_rect = None;
+                self.status = format!("请输入 {func} 参数区域并按 Enter");
+            }
         }
     }
 
