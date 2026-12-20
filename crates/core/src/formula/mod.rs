@@ -39,6 +39,8 @@ pub fn request_worker_heap_collect() {
 }
 #[cfg(test)]
 mod performance_tests;
+#[cfg(test)]
+mod calc_pipeline_tests;
 pub(crate) use compiled::compile_at;
 pub(crate) use compiled::with_node as with_compiled_node;
 pub use compiled::RuleFormulas;
@@ -3287,6 +3289,10 @@ pub struct Calc<'a> {
     pub(super) cancel: Option<&'a std::sync::atomic::AtomicBool>,
     pub(super) deadline: Option<std::time::Instant>,
     pub(super) aborted: bool,
+    /// Per-cell abort checks while a deadline is active; throttles `Instant::now()` reads.
+    abort_tick: u32,
+    #[cfg(test)]
+    deadline_clock_checks: usize,
     pub(super) deps_watch: Option<self::deps::DynamicWatchTarget<'a>>,
     /// 区域物化实际读取的单元格数（测试/诊断用）
     pub range_reads: usize,
@@ -3835,6 +3841,9 @@ impl<'a> Calc<'a> {
             cancel: None,
             deadline: None,
             aborted: false,
+            abort_tick: 0,
+            #[cfg(test)]
+            deadline_clock_checks: 0,
             deps_watch: None,
             scheduling: false,
             requested: None,
@@ -3891,6 +3900,38 @@ impl<'a> Calc<'a> {
         {
             self.aborted = true;
             return true;
+        }
+        false
+    }
+
+    /// Per-cell variant of [`Self::check_abort`] for hot evaluation loops: the `cancel` flag is
+    /// read every call, while the `deadline` clock is checked on tick 0 (`tick & 255 == 0`) and
+    /// every 256th call thereafter.
+    #[inline]
+    pub(super) fn check_abort_throttled(&mut self) -> bool {
+        if self.aborted {
+            return true;
+        }
+        if self
+            .cancel
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            self.aborted = true;
+            return true;
+        }
+        if let Some(d) = self.deadline {
+            let tick = self.abort_tick;
+            self.abort_tick = tick.wrapping_add(1);
+            if tick & 255 == 0 {
+                #[cfg(test)]
+                {
+                    self.deadline_clock_checks += 1;
+                }
+                if std::time::Instant::now() >= d {
+                    self.aborted = true;
+                    return true;
+                }
+            }
         }
         false
     }
@@ -4577,7 +4618,7 @@ impl<'a> Calc<'a> {
 
     pub(super) fn cell_value_inner(&mut self, si: usize, r: u32, c: u32, evaluate: bool) -> FValue {
         if self.requested.is_some() { return FValue::Error(ErrKind::Ref); }
-        if self.check_abort() { return FValue::Error(ErrKind::Value); }
+        if self.check_abort_throttled() { return FValue::Error(ErrKind::Value); }
         let key = (si, r, c);
         if (!self.memo.is_empty() || !self.memo_overflow.is_empty())
             && let Some(v) = self.get_memo(key)
