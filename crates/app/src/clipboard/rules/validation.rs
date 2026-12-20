@@ -317,6 +317,85 @@ impl CopiedValidations {
         }
     }
 
+    pub(crate) fn touches_multi(
+        &self,
+        dest: &[DataValidation],
+        target: &sheetcore::transfer::MultiPasteTarget,
+        tile: (u32, u32),
+        transpose: bool,
+        mask: Option<&[Rect]>,
+    ) -> bool {
+        if !self.is_empty()
+            && (mask.is_none()
+                || self.0.iter().any(|entry| {
+                    entry.ranges.iter().any(|(_, rect)| {
+                        !target
+                            .map_source_rects(std::slice::from_ref(rect), tile, transpose, mask)
+                            .is_empty()
+                    })
+                }))
+        {
+            return true;
+        }
+        if dest.is_empty() {
+            return false;
+        }
+        let cuts = match mask {
+            Some(m) => Cow::Borrowed(m),
+            None => Cow::Owned(target.disjoint_physical_rects()),
+        };
+        dest.iter()
+            .flat_map(|rule| &rule.ranges)
+            .any(|&r| touches_cuts(r, &cuts))
+    }
+
+    pub(crate) fn build_pasted_multi(
+        &self,
+        dest: &[DataValidation],
+        sheet_name: &str,
+        target: &sheetcore::transfer::MultiPasteTarget,
+        tile: (u32, u32),
+        transpose: bool,
+        mask: Option<&[Rect]>,
+    ) -> Vec<DataValidation> {
+        let compacted_mask = mask.map(compact_row_bands);
+        let mask_ref = compacted_mask.as_deref();
+        if let Some([]) = mask_ref {
+            return dest.to_vec();
+        }
+        let cuts = match mask_ref {
+            Some(m) => Cow::Borrowed(m),
+            None => Cow::Owned(target.disjoint_physical_rects()),
+        };
+        let mut out = Vec::with_capacity(dest.len());
+        for rule in dest {
+            if !rule.ranges.iter().any(|&r| touches_cuts(r, &cuts)) {
+                out.push(rule.clone());
+                continue;
+            }
+            let mut pieces = Vec::new();
+            for &rect in &rule.ranges {
+                for part in remaining_ranges(&[rect], &cuts) {
+                    let bounds = bounds_at(rule, (rect.0, rect.1), (part.0, part.1), sheet_name, None);
+                    push_rule(&mut pieces, rule, part, bounds);
+                }
+            }
+            out.extend(pieces);
+        }
+        for entry in &self.0 {
+            let mut incoming = Vec::new();
+            for &(origin, rect) in &entry.ranges {
+                let mapped = target.map_source_rects(&[rect], tile, transpose, mask_ref);
+                for part in mapped {
+                    let bounds = bounds_at(&entry.rule, origin, (part.0, part.1), sheet_name, None);
+                    push_rule(&mut incoming, &entry.rule, part, bounds);
+                }
+            }
+            append_coalesced(&mut out, incoming, sheet_name);
+        }
+        out
+    }
+
     pub(crate) fn paste_cut_plan(
         &self,
         sh: &mut Sheet,

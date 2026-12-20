@@ -4,9 +4,10 @@ use super::{LastPasteState, current_os_clipboard_seq, read_system_clip};
 use crate::{SheetApp, office_clipboard};
 use sheetcore::Cell;
 use sheetcore::transfer::{
-    CellTransferPlan, CellTransferPolicy, MappedRows, SourceAxis, TilingOutcome,
-    TransferExecutionStrategy, TransferOpKind, VisiblePasteOutcome, VisiblePasteTarget,
-    resolve_tiling, resolve_visible_paste_target,
+    CellTransferPlan, CellTransferPolicy, MappedRows, MultiPasteOutcome, MultiPasteTarget,
+    RowFilterMode, SourceAxis, TilingOutcome, TransferExecutionStrategy, TransferOpKind,
+    VisiblePasteOutcome, VisiblePasteTarget, resolve_multi_selection_paste, resolve_tiling,
+    resolve_visible_paste_target,
 };
 
 /// Matches `sheetcore::cell_shift_patch::MAX_ENTRIES`.
@@ -189,6 +190,14 @@ impl SheetApp {
                         .map(|r| (r, clip.rect.1, clip.rect.3, !clip.merges.is_empty()))
                 })
         {
+            if !self.doc.view.extra_sel.is_empty() {
+                self.status = crate::i18n::pick(
+                    "整列不支持粘贴到多个不连续区域，请先选中具体数据区域后再复制",
+                    "Whole columns cannot be pasted into multiple non-contiguous selections",
+                )
+                .into();
+                return;
+            }
             let (r, dest) = self.sel;
             let cols_fit = r == 0
                 && sc1 <= sc2
@@ -366,6 +375,10 @@ impl SheetApp {
         let si = self.sheet_idx;
         if use_internal {
             if !self.refresh_cut_sheet() { return; }
+            if !self.doc.view.extra_sel.is_empty() {
+                self.clip_paste_internal_multi(values_only);
+                return;
+            }
             let cross_doc = self.is_cross_doc_clip();
             let use_sparse_internal = self.clipboard.clip.as_ref().is_some_and(|clip| {
                 clip.deferred.as_ref().is_some_and(|range| {
@@ -505,6 +518,10 @@ impl SheetApp {
             return;
         }
         if rows.is_empty() {
+            return;
+        }
+        if !self.doc.view.extra_sel.is_empty() {
+            self.clip_paste_tsv_multi(&rows, values_only);
             return;
         }
 
@@ -2155,6 +2172,440 @@ impl SheetApp {
                 self.status = err.message().into();
             }
         }
+    }
+
+    pub(super) fn compact_clip_merges(clip: &super::Clip) -> Vec<(u32, u32, u32, u32)> {
+        if clip.merges.is_empty() {
+            return Vec::new();
+        }
+        let (sr1, sc1, _, _) = clip.rect;
+        let map_row_start = |r: u32| -> Option<u32> {
+            match clip.source_rows.as_deref() {
+                Some(rows) => {
+                    let i = rows.partition_point(|&x| x < r);
+                    (i < rows.len()).then_some(i as u32)
+                }
+                None => r.checked_sub(sr1),
+            }
+        };
+        let map_row_end = |r: u32| -> Option<u32> {
+            match clip.source_rows.as_deref() {
+                Some(rows) => rows.partition_point(|&x| x <= r).checked_sub(1).map(|i| i as u32),
+                None => r.checked_sub(sr1),
+            }
+        };
+        let map_col_start = |c: u32| -> Option<u32> {
+            match clip.source_cols.as_deref() {
+                Some(cols) => {
+                    let i = cols.partition_point(|&x| x < c);
+                    (i < cols.len()).then_some(i as u32)
+                }
+                None => c.checked_sub(sc1),
+            }
+        };
+        let map_col_end = |c: u32| -> Option<u32> {
+            match clip.source_cols.as_deref() {
+                Some(cols) => cols.partition_point(|&x| x <= c).checked_sub(1).map(|i| i as u32),
+                None => c.checked_sub(sc1),
+            }
+        };
+        let mut out = Vec::with_capacity(clip.merges.len());
+        for &(a, b, c, d) in &clip.merges {
+            if let (Some(ra), Some(cb), Some(rc), Some(cd)) =
+                (map_row_start(a), map_col_start(b), map_row_end(c), map_col_end(d))
+                && ra <= rc
+                && cb <= cd
+                && (ra < rc || cb < cd)
+            {
+                out.push((ra, cb, rc, cd));
+            }
+        }
+        out
+    }
+
+    /// Unified multi-selection paste executor (`extra_sel` non-empty) shared by ordinary
+    /// paste, Paste Special, WPS paste variants, external Office HTML/XMLSS, and TSV.
+    pub(crate) fn paste_multi_selection_exec(
+        &mut self,
+        source: super::multi_paste::MultiPasteSource<'_>,
+        mut cross_book: Option<super::cross_book::CrossBookPasteSession>,
+        label: &str,
+        status_prefix_zh: &str,
+        status_prefix_en: &str,
+    ) -> bool {
+        let base_h = source.matrix.len() as u32;
+        let base_w = source.matrix.iter().map(Vec::len).max().unwrap_or(0) as u32;
+        if base_h == 0 || base_w == 0 {
+            self.status = "剪贴板是空的".into();
+            return false;
+        }
+        let in_room = self.net.is_some() || self.doc.collab.room_lost;
+        let max_cells = if in_room {
+            MAX_ROOM_PASTE_ENTRIES
+        } else {
+            sheetcore::undo::MAX_DENSE_RECT_KEYS
+        };
+        let oversized_msg = if in_room {
+            "粘贴内容过大（单次最多支持 20 万个单元格）"
+        } else {
+            "粘贴内容过大（单次最多支持 50 万个单元格）"
+        };
+        let si = source.sheet;
+        let sel_rects = self.sel_rects();
+        let target = match resolve_multi_selection_paste(
+            self.wb.sheet(si),
+            base_h,
+            base_w,
+            &sel_rects,
+            RowFilterMode::FilterHiddenOnly,
+            max_cells,
+        ) {
+            MultiPasteOutcome::Target(t) => t,
+            MultiPasteOutcome::NoVisibleCells => {
+                self.status = "所选区域内没有可粘贴的可见单元格".into();
+                return false;
+            }
+            MultiPasteOutcome::OutOfBounds => {
+                self.status = "粘贴区域超出工作表行列边界".into();
+                return false;
+            }
+            MultiPasteOutcome::Oversized { .. } => {
+                self.status = oversized_msg.into();
+                return false;
+            }
+            MultiPasteOutcome::IncompatibleMultiSelection => {
+                self.status = crate::i18n::pick(
+                    "多重选区与剪贴板尺寸不匹配，无法粘贴",
+                    "Multi-selection dimensions do not match clipboard size",
+                )
+                .into();
+                return false;
+            }
+        };
+        if target
+            .physical_rects()
+            .into_iter()
+            .any(|rect| self.rect_overlaps_any_pivot(si, rect))
+        {
+            self.status = "不能粘贴覆盖数据透视表区域".into();
+            return false;
+        }
+        let built = match super::multi_paste::build_multi_paste(
+            &self.wb,
+            &source,
+            &target,
+            cross_book.as_mut(),
+        ) {
+            Ok(built) => built,
+            Err(err) => {
+                self.status = err.message().into();
+                return false;
+            }
+        };
+        if !self.can_paste_rules(built.carry_cf)
+            || !self.can_paste_validations_for_paste(
+                built.carry_dv || source.policy.op == TransferOpKind::PasteValidation,
+            )
+        {
+            return false;
+        }
+        if source.policy.op == TransferOpKind::PasteValidation && !built.carry_dv {
+            self.editor.last_paste = None;
+            self.status = "所选来源和目标均不包含数据验证".into();
+            return false;
+        }
+        if built.affects_threads && !self.thread_change_allowed(true) {
+            return false;
+        }
+        for &(start_col, col_width) in &built.touched_col_runs {
+            if !self.preflight_paste_widths(start_col, col_width) {
+                return false;
+            }
+        }
+        let before_links = self.wb.capture_external_links();
+        let was_shared_links = self.only_shared_cell_edits();
+        let first_pos = target.bounds().map_or(self.sel, |(first, _)| first);
+        match self.execute_sheet_paste_edit(built.intent, &built.req, label, (si, first_pos.0, first_pos.1)) {
+            Ok(
+                crate::tx_exec::ValuesBatchOutcome::Committed(_)
+                | crate::tx_exec::ValuesBatchOutcome::QueuedInRoom,
+            ) => {
+                if let Some(cb) = cross_book {
+                    self.commit_cross_book_links(cb, before_links, was_shared_links);
+                }
+                self.editor.last_paste = None;
+                let en = crate::i18n::is_en();
+                self.status = match &target {
+                    MultiPasteTarget::Grid { rows, cols, .. } => {
+                        if en {
+                            format!("{status_prefix_en} ({} rows × {} cols)", rows.len(), cols.len())
+                        } else {
+                            format!("{status_prefix_zh} {} 行 × {} 列", rows.len(), cols.len())
+                        }
+                    }
+                    MultiPasteTarget::ScatteredScalar { cell_count, .. }
+                    | MultiPasteTarget::Blocks { cell_count, .. } => {
+                        let n = if source.skip_blanks {
+                            built.written_cells as u64
+                        } else {
+                            *cell_count
+                        };
+                        if en {
+                            format!("{status_prefix_en} ({n} cells)")
+                        } else {
+                            format!("{status_prefix_zh} {n} 个单元格")
+                        }
+                    }
+                };
+                true
+            }
+            Ok(crate::tx_exec::ValuesBatchOutcome::NoOp) => {
+                self.editor.last_paste = None;
+                self.status = crate::i18n::pick("所选单元格内容无变化", "Selected cells unchanged").into();
+                true
+            }
+            Err(sheetcore::tx::TxError::WriteBlocked | sheetcore::tx::TxError::CollabRejected) => false,
+            Err(err) => {
+                self.status = err.message().into();
+                false
+            }
+        }
+    }
+
+    /// Paste Column Widths (`ps_kind == 5`) onto a multi-selection (`extra_sel` non-empty).
+    pub(crate) fn paste_multi_selection_col_widths(&mut self, widths: &[f32]) -> bool {
+        if widths.is_empty() {
+            self.status = "剪贴板是空的".into();
+            return false;
+        }
+        let in_room = self.net.is_some() || self.doc.collab.room_lost;
+        let max_cells = if in_room {
+            MAX_ROOM_PASTE_ENTRIES
+        } else {
+            sheetcore::undo::MAX_DENSE_RECT_KEYS
+        };
+        let si = self.sheet_idx;
+        // Column widths depend only on selected column spans, independent of row height.
+        let col_rects: Vec<(u32, u32, u32, u32)> = self
+            .sel_rects()
+            .into_iter()
+            .map(|(r1, c1, _, c2)| (r1, c1, r1, c2))
+            .collect();
+        let target = match resolve_multi_selection_paste(
+            self.wb.sheet(si),
+            1,
+            widths.len() as u32,
+            &col_rects,
+            RowFilterMode::FilterHiddenOnly,
+            max_cells,
+        ) {
+            MultiPasteOutcome::Target(t) => t,
+            MultiPasteOutcome::NoVisibleCells => {
+                self.status = "所选区域内没有可粘贴的可见单元格".into();
+                return false;
+            }
+            MultiPasteOutcome::OutOfBounds => {
+                self.status = "选择性粘贴超出工作表行列边界".into();
+                return false;
+            }
+            MultiPasteOutcome::Oversized { .. } => {
+                self.status = "选择性粘贴范围过大".into();
+                return false;
+            }
+            MultiPasteOutcome::IncompatibleMultiSelection => {
+                self.status = crate::i18n::pick(
+                    "多重选区与剪贴板列数不匹配，无法粘贴列宽",
+                    "Multi-selection column count does not match clipboard widths",
+                )
+                .into();
+                return false;
+            }
+        };
+        let (intent, req, touched_col_runs, col_count) =
+            super::multi_paste::build_multi_col_widths_paste(&self.wb, si, &target, widths);
+        for &(start_col, col_width) in &touched_col_runs {
+            if !self.preflight_paste_widths(start_col, col_width) {
+                return false;
+            }
+        }
+        let first_pos = target.bounds().map_or(self.sel, |(first, _)| first);
+        match self.execute_sheet_paste_edit(intent, &req, "粘贴列宽", (si, first_pos.0, first_pos.1)) {
+            Ok(_) => {
+                self.editor.last_paste = None;
+                self.status = format!("已粘贴 {col_count} 列宽");
+                true
+            }
+            Err(sheetcore::tx::TxError::WriteBlocked | sheetcore::tx::TxError::CollabRejected) => false,
+            Err(err) => {
+                self.status = err.message().into();
+                false
+            }
+        }
+    }
+
+    fn clip_paste_internal_multi(&mut self, values_only: bool) {
+        let Some(clip) = self.clipboard.clip.clone() else {
+            self.status = "剪贴板是空的".into();
+            return;
+        };
+        if clip.cut {
+            self.status = crate::i18n::pick(
+                "剪切内容不支持粘贴到多个不连续区域",
+                "Cut cells cannot be pasted into multiple non-contiguous selections",
+            )
+            .into();
+            return;
+        }
+        if office_clipboard::delayed::is_full_columns(clip.rect) {
+            self.status = crate::i18n::pick(
+                "整列不支持粘贴到多个不连续区域，请先选中具体数据区域后再复制",
+                "Whole columns cannot be pasted into multiple non-contiguous selections",
+            )
+            .into();
+            return;
+        }
+        let in_room = self.net.is_some() || self.doc.collab.room_lost;
+        let max_cells = if in_room {
+            MAX_ROOM_PASTE_ENTRIES
+        } else {
+            sheetcore::undo::MAX_DENSE_RECT_KEYS
+        };
+        if let Some(range) = clip.deferred.as_ref() {
+            let (h, w) = range.dimensions();
+            if h == 0 || w == 0 {
+                self.status = "剪贴板是空的".into();
+                return;
+            }
+            if u64::from(h).saturating_mul(u64::from(w)) > max_cells as u64 {
+                self.status = if in_room {
+                    "粘贴内容过大（单次最多支持 20 万个单元格）"
+                } else {
+                    "粘贴内容过大（单次最多支持 50 万个单元格）"
+                }
+                .into();
+                return;
+            }
+        }
+        let mut matrix = clip.cells().to_vec();
+        let base_h = matrix.len() as u32;
+        let base_w = matrix.iter().map(Vec::len).max().unwrap_or(0) as u32;
+        if base_h == 0 || base_w == 0 {
+            self.status = "剪贴板是空的".into();
+            return;
+        }
+        let mut coords: Vec<Vec<(u32, u32)>> = Vec::with_capacity(matrix.len());
+        for (i, row) in matrix.iter().enumerate() {
+            coords.push(
+                (0..row.len())
+                    .map(|j| (clip.source_row(i), clip.source_col(j)))
+                    .collect(),
+            );
+        }
+        let cross_doc = self.is_cross_doc_clip();
+        let staged_styles = if cross_doc
+            && let Some(range) = clip.deferred.as_ref()
+        {
+            let mut styles = self.wb.styles.clone();
+            Self::remap_deferred_matrix_styles(&mut styles, &mut matrix, range);
+            Some(styles)
+        } else {
+            None
+        };
+        let policy = CellTransferPolicy::for_op(TransferOpKind::for_paste(false, values_only, false));
+        let compact_merges = Self::compact_clip_merges(&clip);
+        let (clip_notes, clip_threads) = if policy.writes_comments() {
+            self.resolve_clip_notes_for_paste(&clip)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let cross_book = (!values_only)
+            .then(|| {
+                clip.deferred
+                    .as_ref()
+                    .and_then(|r| self.cross_book_session_for_deferred(r))
+            })
+            .flatten();
+        let clip_dynamic = self.clipboard.clip_dynamic.clone();
+        let clip_runs = self
+            .clipboard
+            .clip_metadata_captured
+            .then(|| self.clipboard.clip_runs.clone());
+        let clip_cf = self
+            .clipboard
+            .clip_metadata_captured
+            .then(|| self.clipboard.clip_cf.clone());
+        let clip_dv = self
+            .clipboard
+            .clip_metadata_captured
+            .then(|| self.clipboard.clip_dv.clone());
+        let wb_styles_snap = staged_styles.is_none().then(|| self.wb.styles.clone());
+        let source_styles = staged_styles
+            .as_ref()
+            .unwrap_or_else(|| wb_styles_snap.as_ref().unwrap());
+        let source = super::multi_paste::MultiPasteSource {
+            sheet: self.sheet_idx,
+            policy,
+            matrix: &matrix,
+            pre_transpose_tile: (base_h, base_w),
+            source_styles,
+            styles_already_in_wb: staged_styles.is_none(),
+            coords: Some(&coords),
+            xmlss_formulas: false,
+            ps_op: 0,
+            transpose: false,
+            skip_blanks: false,
+            handle_merges: true,
+            compact_merges: &compact_merges,
+            clear_added_merge_interiors: false,
+            dynamic_anchors: Some(&clip_dynamic),
+            copied_runs: clip_runs.as_ref(),
+            clip_cf: clip_cf.as_ref(),
+            clip_dv: clip_dv.as_ref(),
+            clip_notes: &clip_notes,
+            clip_threads: &clip_threads,
+            comments_only_notes: None,
+            comments_only_threads: None,
+            src_col_widths: &[],
+        };
+        let (label, zh, en) = if values_only {
+            ("粘贴数值", "已粘贴数值到", "Pasted values")
+        } else {
+            ("粘贴", "已粘贴到", "Pasted")
+        };
+        self.paste_multi_selection_exec(source, cross_book, label, zh, en);
+    }
+
+    fn clip_paste_tsv_multi(&mut self, rows: &[Vec<(Cell, u16)>], values_only: bool) {
+        let base_h = rows.len() as u32;
+        let base_w = rows.iter().map(Vec::len).max().unwrap_or(0) as u32;
+        let policy = CellTransferPolicy::for_op(TransferOpKind::for_paste(false, values_only, true));
+        let styles = self.wb.styles.clone();
+        let source = super::multi_paste::MultiPasteSource {
+            sheet: self.sheet_idx,
+            policy,
+            matrix: rows,
+            pre_transpose_tile: (base_h, base_w),
+            source_styles: &styles,
+            styles_already_in_wb: true,
+            coords: None,
+            xmlss_formulas: false,
+            ps_op: 0,
+            transpose: false,
+            skip_blanks: false,
+            handle_merges: false,
+            compact_merges: &[],
+            clear_added_merge_interiors: false,
+            dynamic_anchors: None,
+            copied_runs: None,
+            clip_cf: None,
+            clip_dv: None,
+            clip_notes: &[],
+            clip_threads: &[],
+            comments_only_notes: None,
+            comments_only_threads: None,
+            src_col_widths: &[],
+        };
+        self.paste_multi_selection_exec(source, None, "粘贴", "已粘贴到", "Pasted");
     }
 
     pub(super) fn paste_merge_edit(

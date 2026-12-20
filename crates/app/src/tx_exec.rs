@@ -2352,6 +2352,75 @@ impl SheetApp {
         }
     }
 
+    /// Unified single-sheet compound paste executor (`preflight -> WorkbookTx -> finalize/room`).
+    ///
+    /// Routes pure cell/style/strip-rich pastes through `execute_cell_batch_edit` /
+    /// `execute_cell_batch_values_edit` for incremental collaboration sync, and routes
+    /// compound pastes (merges, CF, DV, notes/threads, copied rich runs, dynamic declarations,
+    /// deferred style values, column widths) through `TxIntent::SheetPaste` (offline) or
+    /// `ConditionalPastePatch` (live/disconnected collab room).
+    pub(crate) fn execute_sheet_paste_edit(
+        &mut self,
+        intent: sheetcore::tx::SheetPasteIntent,
+        req: &AccessRequirements,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<ValuesBatchOutcome, TxError> {
+        if !self.preflight_paste_access(req, label) {
+            return Err(TxError::WriteBlocked);
+        }
+        let in_room = self.net.is_some() || self.doc.collab.room_lost;
+        let has_dynamic_clear = intent.sheet < self.wb.sheets.len()
+            && !self.wb.sheet(intent.sheet).dynamic_formula_declarations().is_empty()
+            && intent.writes.iter().any(|w| {
+                w.dynamic == Some(false)
+                    && self
+                        .wb
+                        .sheet(intent.sheet)
+                        .is_declared_dynamic_formula(w.row, w.col)
+            });
+        if intent.is_simple_cell_batch() && !has_dynamic_clear {
+            let strip_rich = intent.strips_rich_uniformly();
+            let batch = intent.into_cell_batch();
+            if strip_rich {
+                return self.execute_cell_batch_values_edit(batch, label, focus);
+            }
+            let outcome = self.execute_cell_batch_edit(batch, label, focus)?;
+            return if outcome.entry_id == 0 {
+                Ok(ValuesBatchOutcome::NoOp)
+            } else {
+                Ok(ValuesBatchOutcome::Committed(outcome))
+            };
+        }
+        let tx = TxIntent::SheetPaste(Box::new(intent));
+        WorkbookTx::preflight(&self.wb, &tx)?;
+        if in_room {
+            let mut draft = self.wb.clone();
+            let commit =
+                WorkbookTx::execute_with_label(&mut draft, tx, Some(label.into()), focus)?;
+            if commit.is_noop() {
+                return Ok(ValuesBatchOutcome::NoOp);
+            }
+            return if self.submit_room_paste_draft(draft, false, false) {
+                Ok(ValuesBatchOutcome::QueuedInRoom)
+            } else {
+                Err(TxError::CollabRejected)
+            };
+        }
+        let (entry_id, effects) = self.execute_local_tx(tx, Some(label.into()), focus)?;
+        if entry_id == 0 {
+            Ok(ValuesBatchOutcome::NoOp)
+        } else {
+            Ok(ValuesBatchOutcome::Committed(TxBatchOutcome {
+                entry_id,
+                delivery: TxDeliveryState::LocalCommitted,
+                effects,
+                deferred_recalc_cells: Vec::new(),
+                collab_sync: TxCollabSync::default(),
+            }))
+        }
+    }
+
     /// High-level sparse authored-cell value transform over an inclusive rectangle
     /// `(r1, c1, r2, c2)`. Skips derived dynamic-array spill tails via `authored_input`,
     /// enforces protection and collaboration locks via [`PreparedEdit`], and commits

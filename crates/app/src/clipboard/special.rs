@@ -105,16 +105,19 @@ impl SheetApp {
         cfg: super::sparse::PasteSpecialBgConfig,
         anchor: (u32, u32),
         sel_end: (u32, u32),
+        extra_sel: Vec<(u32, u32, u32, u32)>,
         payload: super::sparse::BackgroundPastePayload,
     ) {
         let saved_sel = self.sel;
         let saved_end = self.sel_end;
+        let saved_extra = self.doc.view.extra_sel.clone();
         let saved_kind = self.dialogs.cell_sheet.ps_kind;
         let saved_op = self.dialogs.cell_sheet.ps_op;
         let saved_transpose = self.dialogs.cell_sheet.ps_transpose;
         let saved_skip = self.dialogs.cell_sheet.ps_skip_blanks;
         self.sel = anchor;
         self.sel_end = sel_end;
+        self.doc.view.extra_sel = extra_sel;
         self.dialogs.cell_sheet.ps_kind = cfg.ps_kind;
         self.dialogs.cell_sheet.ps_op = cfg.ps_op;
         self.dialogs.cell_sheet.ps_transpose = cfg.ps_transpose;
@@ -155,6 +158,7 @@ impl SheetApp {
         if self.undo.top_undo_id() == undo_before {
             self.sel = saved_sel;
             self.sel_end = saved_end;
+            self.doc.view.extra_sel = saved_extra;
         } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
             self.track_deferred_paste(first, peer.clock);
         }
@@ -170,7 +174,19 @@ impl SheetApp {
         let pre_parsed_tsv = super::BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
         let force_external = super::BackgroundPaste::take_force_external(&mut self.clipboard.bg_paste);
         let allow_bg = pre_parsed_tsv.is_none() && ext_rich.is_none();
-        if self.edit_blocked() {
+        if matches!(self.dialogs.cell_sheet.ps_kind, 3 | 5) {
+            if self.waiting_for_shared_snapshot() {
+                return;
+            }
+            if self.net.as_ref().is_some_and(crate::net::Net::pending_structure) {
+                self.status = "正在等待宿主确认插删操作".into();
+                return;
+            }
+            if self.doc.calc.deps_pending {
+                self.status = "大型工作簿正在后台构建依赖图，请稍候再编辑".into();
+                return;
+            }
+        } else if self.edit_blocked() {
             return;
         }
         let (r0, c0) = self.sel;
@@ -187,12 +203,37 @@ impl SheetApp {
         let internal = self.clipboard.clip.as_ref().filter(|_| use_internal);
         let Some(op) = TransferOpKind::from_paste_special_kind(self.dialogs.cell_sheet.ps_kind) else {
             let Some(clip) = internal else { self.status = "外部剪贴板不含源列宽信息".into(); return };
+            if !self.doc.view.extra_sel.is_empty() && clip.cut {
+                self.status = crate::i18n::pick(
+                    "剪切内容不支持粘贴到多个不连续区域",
+                    "Cut cells cannot be pasted into multiple non-contiguous selections",
+                )
+                .into();
+                return;
+            }
             let (first_row, first_col, last_row, last_col) = clip.rect;
             let source = if let Some(range) = &clip.deferred { range.book().sheet(0) }
                 else if let Some(sh) = self.wb.sheets.get(clip.sheet) { sh }
                 else { self.status = "找不到复制列宽的工作表".into(); return };
             let height = clip.source_rows.as_ref().map_or(last_row - first_row + 1, |rows| rows.len() as u32);
             let width = if self.dialogs.cell_sheet.ps_transpose { height } else { last_col - first_col + 1 };
+            if !self.doc.view.extra_sel.is_empty() {
+                if width == 0 || width > sheetcore::sync::MAX_COLS {
+                    self.status = "选择性粘贴超出工作表行列边界".into();
+                    return;
+                }
+                let widths: Vec<f32> = (0..width)
+                    .map(|j| {
+                        source.cols.size(if self.dialogs.cell_sheet.ps_transpose {
+                            first_col
+                        } else {
+                            clip.source_col(j as usize)
+                        })
+                    })
+                    .collect();
+                let _ = self.paste_multi_selection_col_widths(&widths);
+                return;
+            }
             if width == 0 || c0.saturating_add(width) > sheetcore::sync::MAX_COLS {
                 self.status = "选择性粘贴超出工作表行列边界".into(); return;
             }
@@ -251,6 +292,14 @@ impl SheetApp {
         };
         let policy = CellTransferPolicy::for_op(op);
         if let Some(clip) = internal {
+            if !self.doc.view.extra_sel.is_empty() && clip.cut {
+                self.status = crate::i18n::pick(
+                    "剪切内容不支持粘贴到多个不连续区域",
+                    "Cut cells cannot be pasted into multiple non-contiguous selections",
+                )
+                .into();
+                return;
+            }
             let clip_h = clip
                 .source_rows
                 .as_ref()
@@ -264,6 +313,14 @@ impl SheetApp {
                 && !self.dialogs.cell_sheet.ps_transpose
                 && !self.dialogs.cell_sheet.ps_skip_blanks;
             if office_clipboard::delayed::is_full_columns(clip.rect) {
+                if !self.doc.view.extra_sel.is_empty() {
+                    self.status = crate::i18n::pick(
+                        "整列不支持粘贴到多个不连续区域，请先选中具体数据区域后再复制",
+                        "Whole columns cannot be pasted into multiple non-contiguous selections",
+                    )
+                    .into();
+                    return;
+                }
                 if plain_streaming_ok
                     && matches!(policy.op, TransferOpKind::PasteAll | TransferOpKind::PasteValues)
                 {
@@ -286,6 +343,10 @@ impl SheetApp {
             // Check clip dimensions BEFORE materializing `clip.cells()` so a filtered Ctrl+A
             // or wide-row copy (>500k cells) never OOMs allocating a dense matrix.
             if clip_area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
+                if !self.doc.view.extra_sel.is_empty() {
+                    self.status = "选择性粘贴范围过大（单次最多支持 50 万个单元格）".into();
+                    return;
+                }
                 if plain_streaming_ok
                     && clip.deferred.is_some()
                     && clip.source_cols.is_none()
@@ -611,6 +672,126 @@ impl SheetApp {
         let base_rows = matrix.len() as u32;
         let base_cols = matrix.iter().map(|r| r.len()).max().unwrap_or(0) as u32;
         if base_rows == 0 || base_cols == 0 {
+            return;
+        }
+        if !self.doc.view.extra_sel.is_empty() {
+            let comments_only = policy.op == TransferOpKind::PasteComments;
+            let ps_op = self.dialogs.cell_sheet.ps_op;
+            let ps_transpose = self.dialogs.cell_sheet.ps_transpose;
+            let ps_skip_blanks = self.dialogs.cell_sheet.ps_skip_blanks;
+            let (clip_notes, clip_threads) = if use_internal
+                && policy.writes_comments()
+                && !comments_only
+                && ps_op == 0
+                && !ps_transpose
+                && !ps_skip_blanks
+                && let Some(clip) = self.clipboard.clip.as_ref()
+            {
+                self.resolve_clip_notes_for_paste(clip)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let comments_only_notes: Option<Vec<Vec<Option<sheetcore::notes::Note>>>> =
+                if comments_only
+                    && let (Some(co), Some(ssi)) = (&coords, src_sheet_idx)
+                {
+                    let src_sh = self.wb.sheet(ssi);
+                    Some(
+                        co.iter()
+                            .map(|row_co| {
+                                row_co
+                                    .iter()
+                                    .map(|&(sr, sc)| {
+                                        src_sh
+                                            .notes
+                                            .get(&sheetcore::model::CellRef::new(sr, sc))
+                                            .cloned()
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+            let comments_only_threads: Option<Vec<Vec<Option<sheetcore::notes::ThreadedComment>>>> =
+                if comments_only
+                    && let (Some(co), Some(ssi)) = (&coords, src_sheet_idx)
+                {
+                    let src_sh = self.wb.sheet(ssi);
+                    Some(
+                        co.iter()
+                            .map(|row_co| {
+                                row_co
+                                    .iter()
+                                    .map(|&(sr, sc)| {
+                                        src_sh
+                                            .threads
+                                            .get(&sheetcore::model::CellRef::new(sr, sc))
+                                            .cloned()
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+            let cross_book = if policy.writes_cells() && !policy.evaluates_formulas_to_values() {
+                deferred_remap
+                    .as_ref()
+                    .and_then(|range| self.cross_book_session_for_deferred(range))
+                    .or_else(|| xmlss_formulas.then(|| self.cross_book_session_for_xmlss()))
+            } else {
+                None
+            };
+            let clip_dynamic = use_internal.then(|| self.clipboard.clip_dynamic.clone());
+            let clip_runs = (use_internal && self.clipboard.clip_metadata_captured)
+                .then(|| self.clipboard.clip_runs.clone());
+            let clip_cf = (use_internal && policy.writes_conditional_format())
+                .then(|| self.clipboard.clip_cf.clone());
+            let clip_dv = (use_internal
+                && self.clipboard.clip_metadata_captured
+                && policy.writes_data_validation())
+            .then(|| self.clipboard.clip_dv.clone());
+            let source = super::multi_paste::MultiPasteSource {
+                sheet: self.sheet_idx,
+                policy,
+                matrix: &matrix,
+                pre_transpose_tile: (init_h as u32, init_w as u32),
+                source_styles: &paste_styles,
+                styles_already_in_wb: use_internal && deferred_remap.is_none(),
+                coords: coords.as_deref(),
+                xmlss_formulas,
+                ps_op,
+                transpose: ps_transpose,
+                skip_blanks: ps_skip_blanks,
+                handle_merges: false,
+                compact_merges: &[],
+                clear_added_merge_interiors: false,
+                dynamic_anchors: clip_dynamic.as_ref(),
+                copied_runs: clip_runs.as_ref(),
+                clip_cf: clip_cf.as_ref(),
+                clip_dv: clip_dv.as_ref(),
+                clip_notes: &clip_notes,
+                clip_threads: &clip_threads,
+                comments_only_notes: comments_only_notes.as_deref(),
+                comments_only_threads: comments_only_threads.as_deref(),
+                src_col_widths: &[],
+            };
+            let label = match policy.op {
+                TransferOpKind::PasteFormats => "粘贴单元格格式",
+                TransferOpKind::PasteValidation => "选择性粘贴数据验证",
+                TransferOpKind::PasteComments => "选择性粘贴批注",
+                _ => "选择性粘贴",
+            };
+            let _ = self.paste_multi_selection_exec(
+                source,
+                cross_book,
+                label,
+                "已选择性粘贴到",
+                "Pasted special",
+            );
             return;
         }
         // 选择性粘贴平铺扩展 + 筛选可见行语义（复用 sheetcore::transfer::resolve_tiling）

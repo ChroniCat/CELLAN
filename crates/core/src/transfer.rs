@@ -1407,6 +1407,38 @@ impl MappedCols {
         run.phys_start + (offset - run.logical_start)
     }
 
+    /// Map logical inclusive interval `[logical_first, logical_last]` to physical column runs
+    /// in `O(log runs + emitted_runs)` without walking individual columns.
+    pub fn physical_runs(&self, logical_first: u32, logical_last: u32) -> Vec<(u32, u32)> {
+        if logical_first > logical_last || self.runs.is_empty() {
+            return Vec::new();
+        }
+        let i = self
+            .runs
+            .partition_point(|r| r.logical_start <= logical_first)
+            .saturating_sub(1);
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for run in &self.runs[i..] {
+            if run.logical_start > logical_last {
+                break;
+            }
+            let lo = logical_first.max(run.logical_start);
+            let hi = logical_last.min(run.logical_end());
+            if lo <= hi {
+                let p_lo = run.phys_start + (lo - run.logical_start);
+                let p_hi = run.phys_start + (hi - run.logical_start);
+                if let Some(prev) = out.last_mut()
+                    && prev.1.checked_add(1) == Some(p_lo)
+                {
+                    prev.1 = p_hi;
+                } else {
+                    out.push((p_lo, p_hi));
+                }
+            }
+        }
+        out
+    }
+
     /// Materialize physical column indices only when `self.len() <= max_len`.
     pub fn to_dense_cols(&self, max_len: usize) -> Option<Vec<u32>> {
         if self.total_cols as usize > max_len {
@@ -1712,6 +1744,718 @@ pub fn resolve_visible_paste_target(
     }
 
     VisiblePasteOutcome::IncompatibleMultiSelection
+}
+
+/// Exact `O(N log N)` sweep-line check determining whether a set of normalized rectangles
+/// `(r1, c1, r2, c2)` are pairwise disjoint.
+pub fn rects_are_pairwise_disjoint(rects: &[Rect]) -> bool {
+    let n = rects.len();
+    if n <= 1 {
+        return true;
+    }
+    if n <= 64 {
+        for i in 0..n {
+            let (a1, b1, a2, b2) = rects[i];
+            for &(x1, y1, x2, y2) in &rects[i + 1..] {
+                if a1 <= x2 && x1 <= a2 && b1 <= y2 && y1 <= b2 {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    let mut events: Vec<(u32, u8, usize)> = Vec::with_capacity(n * 2);
+    for (idx, &(r1, _, r2, _)) in rects.iter().enumerate() {
+        events.push((r1, 0, idx));
+        events.push((r2, 1, idx));
+    }
+    events.sort_unstable();
+    let mut active: std::collections::BTreeSet<(u32, u32, usize)> = std::collections::BTreeSet::new();
+    for (_, kind, idx) in events {
+        let (_, c1, _, c2) = rects[idx];
+        if kind == 0 {
+            if let Some(&(_, prev_c2, _)) = active.range(..(c1, u32::MAX, usize::MAX)).next_back()
+                && prev_c2 >= c1
+            {
+                return false;
+            }
+            if let Some(&(next_c1, _, _)) = active.range((c1, 0, 0)..).next()
+                && next_c1 <= c2
+            {
+                return false;
+            }
+            active.insert((c1, c2, idx));
+        } else {
+            active.remove(&(c1, c2, idx));
+        }
+    }
+    true
+}
+
+/// Decompose possibly overlapping rectangles into a compact, sorted list of pairwise-disjoint
+/// rectangles covering the exact same set of cells (`O(E log E)` row sweep when overlaps exist;
+/// zero-decomposition fast path when already disjoint).
+pub fn disjoint_union_rects(raw: &[Rect]) -> Vec<Rect> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut rects: Vec<Rect> = raw
+        .iter()
+        .map(|&(a, b, c, d)| (a.min(c), b.min(d), a.max(c), b.max(d)))
+        .collect();
+    rects.sort_unstable();
+    rects.dedup();
+    if rects_are_pairwise_disjoint(&rects) {
+        return rects;
+    }
+    let mut ys: Vec<u64> = Vec::with_capacity(rects.len() * 2);
+    for &(r1, _, r2, _) in &rects {
+        ys.push(u64::from(r1));
+        ys.push(u64::from(r2) + 1);
+    }
+    ys.sort_unstable();
+    ys.dedup();
+
+    let mut out: Vec<Rect> = Vec::new();
+    let mut prev_band: Vec<(u32, u32, usize)> = Vec::new();
+    let mut cols: Vec<(u32, u32)> = Vec::new();
+    for pair in ys.windows(2) {
+        let y_lo = pair[0] as u32;
+        let y_hi = (pair[1] - 1) as u32;
+        cols.clear();
+        for &(r1, c1, r2, c2) in &rects {
+            if r1 <= y_lo && r2 >= y_hi {
+                cols.push((c1, c2));
+            }
+        }
+        if cols.is_empty() {
+            prev_band.clear();
+            continue;
+        }
+        cols.sort_unstable();
+        let mut merged_cols: Vec<(u32, u32)> = Vec::with_capacity(cols.len());
+        for (c1, c2) in cols.drain(..) {
+            if let Some(last) = merged_cols.last_mut()
+                && c1 <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(c2);
+            } else {
+                merged_cols.push((c1, c2));
+            }
+        }
+        let mut next_band: Vec<(u32, u32, usize)> = Vec::with_capacity(merged_cols.len());
+        let mut pi = 0usize;
+        for (c1, c2) in merged_cols {
+            while pi < prev_band.len() && (prev_band[pi].0, prev_band[pi].1) < (c1, c2) {
+                pi += 1;
+            }
+            if pi < prev_band.len()
+                && prev_band[pi].0 == c1
+                && prev_band[pi].1 == c2
+                && out[prev_band[pi].2].2.checked_add(1) == Some(y_lo)
+            {
+                let idx = prev_band[pi].2;
+                out[idx].2 = y_hi;
+                next_band.push((c1, c2, idx));
+            } else {
+                let idx = out.len();
+                out.push((y_lo, c1, y_hi, c2));
+                next_band.push((c1, c2, idx));
+            }
+        }
+        prev_band = next_band;
+    }
+    out.sort_unstable();
+    out
+}
+
+fn coalesce_adjacent_bands(bands: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(bands.len());
+    for &(a, b) in bands {
+        if let Some(last) = out.last_mut()
+            && last.1.checked_add(1) == Some(a)
+        {
+            last.1 = b;
+        } else {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+fn coalesce_axis_aligned_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
+    if rects.len() <= 1 {
+        return rects;
+    }
+    // Pass 1: merge vertically adjacent rects with identical column spans.
+    rects.sort_unstable_by_key(|&(r1, c1, r2, c2)| (c1, c2, r1, r2));
+    let mut vert: Vec<Rect> = Vec::with_capacity(rects.len());
+    for r in rects {
+        if let Some(last) = vert.last_mut()
+            && last.1 == r.1
+            && last.3 == r.3
+            && last.2.checked_add(1) == Some(r.0)
+        {
+            last.2 = r.2;
+        } else {
+            vert.push(r);
+        }
+    }
+    // Pass 2: merge horizontally adjacent rects with identical row spans.
+    vert.sort_unstable_by_key(|&(r1, c1, r2, c2)| (r1, r2, c1, c2));
+    let mut out: Vec<Rect> = Vec::with_capacity(vert.len());
+    for r in vert {
+        if let Some(last) = out.last_mut()
+            && last.0 == r.0
+            && last.2 == r.2
+            && last.3.checked_add(1) == Some(r.1)
+        {
+            last.3 = r.3;
+        } else {
+            out.push(r);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// One independently tiled/matched target block inside [`MultiPasteTarget::Blocks`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiPasteBlock {
+    pub dst_rows: MappedRows,
+    pub dst_col: u32,
+    pub dst_width: u32,
+    pub repeat_rows: u32,
+    pub repeat_cols: u32,
+}
+
+impl MultiPasteBlock {
+    #[inline]
+    pub fn cell_count(&self) -> u64 {
+        u64::from(self.dst_rows.len()).saturating_mul(u64::from(self.dst_width))
+    }
+
+    pub fn physical_rects(&self) -> Vec<Rect> {
+        if self.dst_width == 0 || self.dst_rows.is_empty() {
+            return Vec::new();
+        }
+        let right = self.dst_col + self.dst_width - 1;
+        self.dst_rows.rects(self.dst_col, right).collect()
+    }
+}
+
+/// Resolved destination geometry for multi-selection paste across ordinary paste,
+/// Paste Special, WPS paste variants, external Office/TSV paste, and Paste Link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MultiPasteTarget {
+    /// Cartesian grid of rows × columns (e.g. `Ctrl+G` Visible Cells, same-col or same-row
+    /// multi-select). Supports exact match and integer-multiple tiling along both axes.
+    Grid {
+        rows: MappedRows,
+        cols: MappedCols,
+        repeat_rows: u32,
+        repeat_cols: u32,
+    },
+    /// Arbitrary (possibly non-Cartesian or overlapping) multi-selection when clipboard is 1×1.
+    /// `rects` are sorted, deduplicated, visible-row-filtered physical rects.
+    ScatteredScalar {
+        rects: Vec<Rect>,
+        cell_count: u64,
+    },
+    /// Non-Cartesian pairwise-disjoint multi-selection where each selected block independently
+    /// matches or tiles `(base_h, base_w)` (e.g. copying 2×2 and Ctrl-selecting D1:E2 and G5:H6).
+    Blocks {
+        blocks: Vec<MultiPasteBlock>,
+        cell_count: u64,
+    },
+}
+
+impl MultiPasteTarget {
+    /// Total number of unique destination cells written by this target.
+    pub fn cell_count(&self) -> u64 {
+        match self {
+            Self::Grid { rows, cols, .. } => {
+                u64::from(rows.len()).saturating_mul(u64::from(cols.len()))
+            }
+            Self::ScatteredScalar { cell_count, .. } => *cell_count,
+            Self::Blocks { cell_count, .. } => *cell_count,
+        }
+    }
+
+    /// Compact physical rectangles covering every destination cell.
+    pub fn physical_rects(&self) -> Vec<Rect> {
+        match self {
+            Self::Grid { rows, cols, .. } => {
+                let mut out = Vec::with_capacity(rows.runs().len().saturating_mul(cols.runs().len()));
+                for r in rows.runs() {
+                    for c in cols.runs() {
+                        out.push((r.phys_start, c.phys_start, r.phys_end, c.phys_end));
+                    }
+                }
+                out
+            }
+            Self::ScatteredScalar { rects, .. } => rects.clone(),
+            Self::Blocks { blocks, .. } => {
+                let mut out = Vec::new();
+                for block in blocks {
+                    out.extend(block.physical_rects());
+                }
+                out.sort_unstable();
+                out
+            }
+        }
+    }
+
+    /// Pairwise-disjoint physical rectangles covering the exact destination cell set.
+    pub fn disjoint_physical_rects(&self) -> Vec<Rect> {
+        match self {
+            Self::ScatteredScalar { rects, .. } => disjoint_union_rects(rects),
+            _ => self.physical_rects(),
+        }
+    }
+
+    /// Top-left and bottom-right physical coordinates of this target.
+    pub fn bounds(&self) -> Option<((u32, u32), (u32, u32))> {
+        match self {
+            Self::Grid { rows, cols, .. } => {
+                Some(((rows.first_row()?, cols.first_col()?), (rows.last_row()?, cols.last_col()?)))
+            }
+            Self::ScatteredScalar { rects, .. } => {
+                let &(r1, c1, r2, c2) = rects.first()?;
+                let (mut min_r, mut min_c, mut max_r, mut max_c) = (r1, c1, r2, c2);
+                for &(a, b, c, d) in &rects[1..] {
+                    min_r = min_r.min(a);
+                    min_c = min_c.min(b);
+                    max_r = max_r.max(c);
+                    max_c = max_c.max(d);
+                }
+                Some(((min_r, min_c), (max_r, max_c)))
+            }
+            Self::Blocks { blocks, .. } => {
+                let first = blocks.first()?;
+                let mut min_r = first.dst_rows.first_row()?;
+                let mut max_r = first.dst_rows.last_row()?;
+                let mut min_c = first.dst_col;
+                let mut max_c = first.dst_col + first.dst_width.saturating_sub(1);
+                for b in &blocks[1..] {
+                    if let (Some(r1), Some(r2)) = (b.dst_rows.first_row(), b.dst_rows.last_row()) {
+                        min_r = min_r.min(r1);
+                        max_r = max_r.max(r2);
+                    }
+                    min_c = min_c.min(b.dst_col);
+                    max_c = max_c.max(b.dst_col + b.dst_width.saturating_sub(1));
+                }
+                Some(((min_r, min_c), (max_r, max_c)))
+            }
+        }
+    }
+
+    /// Sorted unique physical column indices touched by this target paired with their
+    /// source-column offset `src_j = lj % base_w` (for Paste Column Widths).
+    pub fn col_source_offsets(&self, base_w: u32) -> Vec<(u32, u32)> {
+        if base_w == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        match self {
+            Self::Grid { cols, .. } => {
+                for c_run in cols.runs() {
+                    for cc in c_run.phys_start..=c_run.phys_end {
+                        let lj = c_run.logical_start + (cc - c_run.phys_start);
+                        out.push((cc, lj % base_w));
+                    }
+                }
+            }
+            Self::ScatteredScalar { rects, .. } => {
+                let mut seen = std::collections::BTreeSet::new();
+                for &(_, c1, _, c2) in rects {
+                    for cc in c1..=c2 {
+                        seen.insert(cc);
+                    }
+                }
+                out.extend(seen.into_iter().map(|cc| (cc, 0)));
+            }
+            Self::Blocks { blocks, .. } => {
+                let mut seen = std::collections::BTreeMap::new();
+                for block in blocks {
+                    for j in 0..block.dst_width {
+                        seen.entry(block.dst_col + j).or_insert(j % base_w);
+                    }
+                }
+                out.extend(seen);
+            }
+        }
+        out
+    }
+
+    /// Visit every unique destination cell `(dst_row, dst_col, src_i, src_j)` exactly once,
+    /// where `(src_i, src_j)` are compact indices into the `base_h × base_w` source matrix.
+    pub fn for_each_cell(
+        &self,
+        base_h: u32,
+        base_w: u32,
+        mut visit: impl FnMut(u32, u32, u32, u32),
+    ) {
+        if base_h == 0 || base_w == 0 {
+            return;
+        }
+        match self {
+            Self::Grid { rows, cols, .. } => {
+                for r_run in rows.runs() {
+                    for rr in r_run.phys_start..=r_run.phys_end {
+                        let li = r_run.logical_start + (rr - r_run.phys_start);
+                        let src_i = li % base_h;
+                        for c_run in cols.runs() {
+                            for cc in c_run.phys_start..=c_run.phys_end {
+                                let lj = c_run.logical_start + (cc - c_run.phys_start);
+                                visit(rr, cc, src_i, lj % base_w);
+                            }
+                        }
+                    }
+                }
+            }
+            Self::ScatteredScalar { rects, .. } => {
+                let disjoint = disjoint_union_rects(rects);
+                for (r1, c1, r2, c2) in disjoint {
+                    for rr in r1..=r2 {
+                        for cc in c1..=c2 {
+                            visit(rr, cc, 0, 0);
+                        }
+                    }
+                }
+            }
+            Self::Blocks { blocks, .. } => {
+                for block in blocks {
+                    for r_run in block.dst_rows.runs() {
+                        for rr in r_run.phys_start..=r_run.phys_end {
+                            let li = r_run.logical_start + (rr - r_run.phys_start);
+                            let src_i = li % base_h;
+                            for j in 0..block.dst_width {
+                                visit(rr, block.dst_col + j, src_i, j % base_w);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Map compact source-space rectangles (e.g. CF or DV ranges in `0..tile_h × 0..tile_w`)
+    /// into physical destination rectangles respecting grid gaps, hidden rows/cols, tiling,
+    /// transpose, and optional `write_mask`.
+    pub fn map_source_rects(
+        &self,
+        compact_src_rects: &[Rect],
+        tile: (u32, u32),
+        transpose: bool,
+        write_mask: Option<&[Rect]>,
+    ) -> Vec<Rect> {
+        let (tile_h, tile_w) = tile;
+        if compact_src_rects.is_empty() || tile_h == 0 || tile_w == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match self {
+            Self::Grid { rows, cols, .. } => {
+                let total_h = rows.len();
+                let total_w = cols.len();
+                for &(mut a, mut b, mut c, mut d) in compact_src_rects {
+                    if transpose {
+                        (a, b, c, d) = (b, a, d, c);
+                    }
+                    let row_reps = repeated_intervals(a, c, tile_h, total_h);
+                    let col_reps = repeated_intervals(b, d, tile_w, total_w);
+                    for &(r_lo, r_hi) in &row_reps {
+                        let p_rows = rows.physical_runs(r_lo, r_hi);
+                        for &(c_lo, c_hi) in &col_reps {
+                            let p_cols = cols.physical_runs(c_lo, c_hi);
+                            for &(pr1, pr2) in &p_rows {
+                                for &(pc1, pc2) in &p_cols {
+                                    out.push((pr1, pc1, pr2, pc2));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Self::ScatteredScalar { .. } => {
+                let covers_origin = compact_src_rects.iter().any(|&(a, b, _, _)| a == 0 && b == 0);
+                if covers_origin {
+                    out = self.disjoint_physical_rects();
+                }
+            }
+            Self::Blocks { blocks, .. } => {
+                for block in blocks {
+                    let mapped = mapped_ranges_with_rows(
+                        compact_src_rects,
+                        block.dst_col,
+                        tile,
+                        (block.dst_rows.len(), block.dst_width),
+                        &block.dst_rows,
+                        transpose,
+                        None,
+                    );
+                    out.extend(mapped);
+                }
+            }
+        }
+        if let Some(mask) = write_mask {
+            out = intersect_rect_lists(&out, mask);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Map compact source-space merges `(rel_r1, rel_c1, rel_r2, rel_c2)` into destination
+    /// merges. Merges crossing a hidden row or column gap split into visible rectangular
+    /// sub-bands (dropping 1×1 singletons), matching single-rect filtered paste semantics.
+    pub fn map_source_merges(
+        &self,
+        compact_merges: &[Rect],
+        tile: (u32, u32),
+    ) -> Vec<Rect> {
+        let (tile_h, tile_w) = tile;
+        if compact_merges.is_empty() || tile_h == 0 || tile_w == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match self {
+            Self::Grid { rows, cols, repeat_rows, repeat_cols } => {
+                for tr in 0..*repeat_rows {
+                    for tc in 0..*repeat_cols {
+                        for &(a, b, c, d) in compact_merges {
+                            let p_rows = rows.physical_runs(tr * tile_h + a, tr * tile_h + c);
+                            let p_cols = cols.physical_runs(tc * tile_w + b, tc * tile_w + d);
+                            for &(pr1, pr2) in &p_rows {
+                                for &(pc1, pc2) in &p_cols {
+                                    if pr1 < pr2 || pc1 < pc2 {
+                                        out.push((pr1, pc1, pr2, pc2));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Self::ScatteredScalar { .. } => {}
+            Self::Blocks { blocks, .. } => {
+                for block in blocks {
+                    for tr in 0..block.repeat_rows {
+                        for tc in 0..block.repeat_cols {
+                            for &(a, b, c, d) in compact_merges {
+                                let left = block.dst_col + tc * tile_w + b;
+                                let right = block.dst_col + tc * tile_w + d;
+                                let p_rows = block.dst_rows.physical_runs(tr * tile_h + a, tr * tile_h + c);
+                                for &(pr1, pr2) in &p_rows {
+                                    if pr1 < pr2 || left < right {
+                                        out.push((pr1, left, pr2, right));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn intersect_rect_lists(rects: &[Rect], mask: &[Rect]) -> Vec<Rect> {
+    if rects.is_empty() || mask.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted_mask = mask.to_vec();
+    sorted_mask.sort_unstable();
+    let mut out = Vec::new();
+    for &(r1, c1, r2, c2) in rects {
+        // Only inspect mask entries whose `r1 <= rect.r2`.
+        let end = sorted_mask.partition_point(|m| m.0 <= r2);
+        for &(mr1, mc1, mr2, mc2) in &sorted_mask[..end] {
+            if mr2 < r1 || mc2 < c1 || mc1 > c2 {
+                continue;
+            }
+            let ir1 = r1.max(mr1);
+            let ic1 = c1.max(mc1);
+            let ir2 = r2.min(mr2);
+            let ic2 = c2.min(mc2);
+            if ir1 <= ir2 && ic1 <= ic2 {
+                out.push((ir1, ic1, ir2, ic2));
+            }
+        }
+    }
+    out
+}
+
+/// Pure resolution outcome for multi-selection paste (`extra_sel` non-empty).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MultiPasteOutcome {
+    Target(MultiPasteTarget),
+    NoVisibleCells,
+    OutOfBounds,
+    Oversized { cell_count: u64 },
+    IncompatibleMultiSelection,
+}
+
+/// Resolve destination geometry for pasting a `base_h × base_w` source block into a
+/// multi-area selection (`sel_rects()`, e.g. Ctrl+Click multi-select or `Ctrl+G` Go To
+/// Special -> Visible Cells / Blanks / Formulas / Constants).
+///
+/// Resolution priority:
+/// 1. **Cartesian grid (`Grid`)**: when visible rects form a disjoint row-bands × col-bands
+///    product whose total height/width are integer multiples of `(base_h, base_w)` (covers
+///    `Ctrl+G` Visible Cells, same-col / same-row multi-select, and 1×1 on grids).
+/// 2. **Arbitrary 1×1 scalar (`ScatteredScalar`)**: when `base_h == 1 && base_w == 1`, any
+///    multi-selection (even non-Cartesian or overlapping) writes every unique selected cell.
+/// 3. **Independent blocks (`Blocks`)**: when `base_h > 1 || base_w > 1` on a non-Cartesian
+///    multi-selection whose selected areas are pairwise disjoint and each area's visible
+///    dimensions are integer multiples of `(base_h, base_w)`.
+/// 4. Otherwise returns [`MultiPasteOutcome::IncompatibleMultiSelection`].
+pub fn resolve_multi_selection_paste(
+    sh: &Sheet,
+    base_h: u32,
+    base_w: u32,
+    selection_rects: &[Rect],
+    row_filter: RowFilterMode,
+    max_cells: usize,
+) -> MultiPasteOutcome {
+    if base_h == 0 || base_w == 0 || selection_rects.is_empty() {
+        return MultiPasteOutcome::NoVisibleCells;
+    }
+    let max_u64 = max_cells as u64;
+    let mut norm = Vec::with_capacity(selection_rects.len());
+    for &(a, b, c, d) in selection_rects {
+        let (r1, r2) = (a.min(c), a.max(c));
+        let (c1, c2) = (b.min(d), b.max(d));
+        if r2 >= MAX_ROWS || c2 >= MAX_COLS {
+            return MultiPasteOutcome::OutOfBounds;
+        }
+        norm.push((r1, c1, r2, c2));
+    }
+    norm.sort_unstable();
+    norm.dedup();
+
+    // Filter each normalized rect according to `row_filter`.
+    let mut vis_rects: Vec<Rect> = Vec::with_capacity(norm.len());
+    let mut block_candidates: Vec<(MappedRows, u32, u32)> = Vec::with_capacity(norm.len());
+    for &(r1, c1, r2, c2) in &norm {
+        let vr = MappedRows::visible_in_range(sh, r1, r2, row_filter);
+        if vr.is_empty() {
+            continue;
+        }
+        for run in vr.runs() {
+            vis_rects.push((run.phys_start, c1, run.phys_end, c2));
+        }
+        block_candidates.push((vr, c1, c2 - c1 + 1));
+    }
+    if vis_rects.is_empty() {
+        return MultiPasteOutcome::NoVisibleCells;
+    }
+    vis_rects.sort_unstable();
+    vis_rects.dedup();
+
+    // Coalesce axis-aligned touching rectangles (e.g. Ctrl-clicking A1 then A2) for Cartesian check.
+    let grid_rects = coalesce_axis_aligned_rects(vis_rects.clone());
+    let mut row_bands: Vec<(u32, u32)> = grid_rects.iter().map(|r| (r.0, r.2)).collect();
+    row_bands.sort_unstable();
+    row_bands.dedup();
+    let mut col_bands: Vec<(u32, u32)> = grid_rects.iter().map(|r| (r.1, r.3)).collect();
+    col_bands.sort_unstable();
+    col_bands.dedup();
+    let rows_disjoint = row_bands.windows(2).all(|w| w[0].1 < w[1].0);
+    let cols_disjoint = col_bands.windows(2).all(|w| w[0].1 < w[1].0);
+    let is_cartesian = rows_disjoint
+        && cols_disjoint
+        && grid_rects.len() == row_bands.len().saturating_mul(col_bands.len())
+        && row_bands.iter().all(|&(ra, rb)| {
+            col_bands
+                .iter()
+                .all(|&(ca, cb)| grid_rects.binary_search(&(ra, ca, rb, cb)).is_ok())
+        });
+
+    if is_cartesian {
+        let merged_rows = coalesce_adjacent_bands(&row_bands);
+        let merged_cols = coalesce_adjacent_bands(&col_bands);
+        let vis_rows = MappedRows::from_intervals(&merged_rows);
+        let vis_cols = MappedCols::from_intervals(&merged_cols);
+        let vh = vis_rows.len();
+        let vw = vis_cols.len();
+        if vh % base_h == 0 && vw % base_w == 0 {
+            let area = u64::from(vh).saturating_mul(u64::from(vw));
+            if area > max_u64 {
+                return MultiPasteOutcome::Oversized { cell_count: area };
+            }
+            return MultiPasteOutcome::Target(MultiPasteTarget::Grid {
+                rows: vis_rows,
+                cols: vis_cols,
+                repeat_rows: vh / base_h,
+                repeat_cols: vw / base_w,
+            });
+        }
+    }
+
+    if base_h == 1 && base_w == 1 {
+        let cell_count = if rects_are_pairwise_disjoint(&vis_rects) {
+            let mut sum = 0u64;
+            for &(r1, c1, r2, c2) in &vis_rects {
+                let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
+                sum = sum.saturating_add(area);
+                if sum > max_u64 {
+                    return MultiPasteOutcome::Oversized { cell_count: sum };
+                }
+            }
+            sum
+        } else {
+            let disjoint = disjoint_union_rects(&vis_rects);
+            let mut sum = 0u64;
+            for &(r1, c1, r2, c2) in &disjoint {
+                let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
+                sum = sum.saturating_add(area);
+                if sum > max_u64 {
+                    return MultiPasteOutcome::Oversized { cell_count: sum };
+                }
+            }
+            sum
+        };
+        return MultiPasteOutcome::Target(MultiPasteTarget::ScatteredScalar {
+            rects: vis_rects,
+            cell_count,
+        });
+    }
+
+    // Non-Cartesian multi-cell source: allow pasting when every selected area is pairwise
+    // disjoint and independently matches or tiles `(base_h, base_w)`.
+    if !block_candidates.is_empty()
+        && rects_are_pairwise_disjoint(&vis_rects)
+        && block_candidates
+            .iter()
+            .all(|(vr, _, w)| vr.len() % base_h == 0 && w % base_w == 0)
+    {
+        let mut total = 0u64;
+        let mut blocks = Vec::with_capacity(block_candidates.len());
+        for (dst_rows, dst_col, dst_width) in block_candidates {
+            let h = dst_rows.len();
+            let area = u64::from(h).saturating_mul(u64::from(dst_width));
+            total = total.saturating_add(area);
+            if total > max_u64 {
+                return MultiPasteOutcome::Oversized { cell_count: total };
+            }
+            blocks.push(MultiPasteBlock {
+                dst_rows,
+                dst_col,
+                dst_width,
+                repeat_rows: h / base_h,
+                repeat_cols: dst_width / base_w,
+            });
+        }
+        return MultiPasteOutcome::Target(MultiPasteTarget::Blocks {
+            blocks,
+            cell_count: total,
+        });
+    }
+
+    MultiPasteOutcome::IncompatibleMultiSelection
 }
 
 /// Source coordinate axis: contiguous `[start, start + len - 1]` or compact explicit indices.
@@ -3272,5 +4016,131 @@ mod tests {
             resolve_visible_paste_target(&sh, 3, 1, &[(MAX_ROWS - 2, 0, MAX_ROWS - 2, 0)], 1000),
             VisiblePasteOutcome::OutOfBounds
         );
+    }
+
+    #[test]
+    fn resolve_multi_selection_paste_covers_ctrl_select_visible_cells_blocks_and_limits() {
+        let mut sh = Sheet::new("Multi");
+        sh.hidden_rows.insert(1);
+        sh.hidden_rows_user.insert(3);
+
+        // 1) Ctrl+Click scattered 1x1 cells (non-Cartesian, with overlap deduplication):
+        let scattered = resolve_multi_selection_paste(
+            &sh,
+            1,
+            1,
+            &[(0, 0, 0, 0), (2, 3, 4, 4), (4, 4, 5, 5)],
+            RowFilterMode::FilterAndUserWhenFiltered,
+            1000,
+        );
+        let MultiPasteOutcome::Target(ref target) = scattered else {
+            panic!("expected ScatteredScalar, got {scattered:?}");
+        };
+        assert_eq!(target.cell_count(), 1 + 6 + 4 - 1); // (4,4) deduplicated!
+        let mut visited = Vec::new();
+        target.for_each_cell(1, 1, |r, c, si, sj| visited.push((r, c, si, sj)));
+        assert_eq!(visited.len(), 10);
+        assert_eq!(visited.iter().filter(|&&(r, c, _, _)| (r, c) == (4, 4)).count(), 1);
+
+        // 2) Ctrl+G Visible Cells produces Cartesian extra_sel (with hidden row & hidden col):
+        //    Rows {0, 2, 4} × Cols {1, 3} -> exact 3×2 match, skipping hidden rows 1,3 and col 2!
+        let goto_vis = resolve_multi_selection_paste(
+            &sh,
+            3,
+            2,
+            &[(0, 1, 0, 1), (0, 3, 0, 3), (2, 1, 2, 1), (2, 3, 2, 3), (4, 1, 4, 1), (4, 3, 4, 3)],
+            RowFilterMode::FilterAndUserWhenFiltered,
+            1000,
+        );
+        let MultiPasteOutcome::Target(MultiPasteTarget::Grid {
+            rows,
+            cols,
+            repeat_rows,
+            repeat_cols,
+        }) = goto_vis
+        else {
+            panic!("expected Grid, got {goto_vis:?}");
+        };
+        assert_eq!((repeat_rows, repeat_cols), (1, 1));
+        assert_eq!(rows.to_dense_rows(16).unwrap(), vec![0, 2, 4]);
+        assert_eq!(cols.to_dense_cols(16).unwrap(), vec![1, 3]);
+
+        // 3) Non-Cartesian matching blocks (2×2 pasted into D1:E2 and G5:H8 tiled):
+        let mut plain = Sheet::new("Plain");
+        plain.hidden_rows_user.insert(10); // manual hide without filter: ignored by FilterAndUserWhenFiltered
+        let blocks_out = resolve_multi_selection_paste(
+            &plain,
+            2,
+            2,
+            &[(0, 3, 1, 4), (4, 6, 7, 7)],
+            RowFilterMode::FilterAndUserWhenFiltered,
+            1000,
+        );
+        let MultiPasteOutcome::Target(MultiPasteTarget::Blocks { blocks, cell_count }) = blocks_out else {
+            panic!("expected Blocks, got {blocks_out:?}");
+        };
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(cell_count, 4 + 8);
+        assert_eq!((blocks[0].repeat_rows, blocks[0].repeat_cols), (1, 1));
+        assert_eq!((blocks[1].repeat_rows, blocks[1].repeat_cols), (2, 1));
+
+        // 4) Overlapping multi-cell blocks reject cleanly to prevent ambiguous offsets:
+        assert_eq!(
+            resolve_multi_selection_paste(
+                &plain,
+                2,
+                2,
+                &[(0, 0, 1, 1), (1, 1, 2, 2)],
+                RowFilterMode::FilterAndUserWhenFiltered,
+                1000,
+            ),
+            MultiPasteOutcome::IncompatibleMultiSelection
+        );
+
+        // 5) Mismatched multi-cell source on Cartesian 3×1 visible cells rejects (never overwrites hidden rows!):
+        assert_eq!(
+            resolve_multi_selection_paste(
+                &sh,
+                2,
+                1,
+                &[(0, 0, 0, 0), (2, 0, 2, 0), (4, 0, 4, 0)],
+                RowFilterMode::FilterAndUserWhenFiltered,
+                1000,
+            ),
+            MultiPasteOutcome::IncompatibleMultiSelection
+        );
+
+        // 6) Large 65,538-row fragmented visible selection resolves in O(N log N) without OOM:
+        let mut big = Sheet::new("Big");
+        let last = 131_074u32;
+        big.hidden_rows = HiddenIndices::from_intervals((1..last).step_by(2).map(|r| (r, r)));
+        let rects: Vec<Rect> = (0..=last).step_by(2).map(|r| (r, 0, r, 0)).collect();
+        let big_out = resolve_multi_selection_paste(
+            &big,
+            1,
+            1,
+            &rects,
+            RowFilterMode::FilterAndUserWhenFiltered,
+            500_000,
+        );
+        let MultiPasteOutcome::Target(MultiPasteTarget::Grid { rows, cols, repeat_rows, .. }) = big_out else {
+            panic!("expected large Grid, got {big_out:?}");
+        };
+        assert_eq!(rows.len(), 65_538);
+        assert_eq!(cols.len(), 1);
+        assert_eq!(repeat_rows, 65_538);
+
+        // 7) Oversized multi-selection rejects immediately without allocating cells:
+        assert!(matches!(
+            resolve_multi_selection_paste(
+                &plain,
+                1,
+                1,
+                &[(0, 0, MAX_ROWS - 1, 0), (0, 2, MAX_ROWS - 1, 2)],
+                RowFilterMode::FilterAndUserWhenFiltered,
+                500_000,
+            ),
+            MultiPasteOutcome::Oversized { .. }
+        ));
     }
 }

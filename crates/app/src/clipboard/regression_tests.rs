@@ -5815,3 +5815,982 @@ fn paste_special_filtered_ctrl_a_streams_without_oom_and_oversized_blank_tile_us
     assert_eq!(app3.wb.sheet(2).formula_of(1, 0), Some("=A1*2"));
     assert_eq!(app3.wb.sheet(2).style_of(1, 0), dst_bold, "PasteFormulas must preserve destination style");
 }
+
+#[test]
+fn multi_select_paste_ctrl_scattered_blocks_formulas_metadata_external_and_roundtrip() {
+    use sheetcore::CellRef;
+    use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, Dxf};
+    use sheetcore::dv::{DataValidation, DvKind};
+    use sheetcore::notes::Note;
+    use sheetcore::richtext::RichRun;
+    use sheetcore::style::CellStyle;
+
+    let env = TestEnv::new("multi-select-paste-ctrl-blocks");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+
+    let yellow_bold = app.wb.styles.intern(CellStyle {
+        bold: true,
+        fill: Some([255, 242, 204]),
+        format: "#,##0.00".into(),
+        ..Default::default()
+    });
+    let blue_fill = app.wb.styles.intern(CellStyle {
+        fill: Some([217, 225, 242]),
+        ..Default::default()
+    });
+    let rich_runs = vec![
+        RichRun { bold: true, ..RichRun::plain("Hi ") },
+        RichRun { color: Some([220, 40, 40]), ..RichRun::plain("All") },
+    ];
+    {
+        let sh = app.wb.sheet_mut(0);
+        // Seed inputs for relative formula checks: row 1 (index 0) and row 2 (index 1)
+        for r in 0..8u32 {
+            sh.set(r, 0, number((r + 1) as f64 * 10.0));
+        }
+        // Source 1x1 formula + style + note + CF + DV at B1 (0, 1): =A1*2
+        sh.set(0, 1, formula("=A1*2"));
+        sh.set_style(0, 1, yellow_bold);
+        sh.notes.insert(
+            CellRef::new(0, 1),
+            Note { r: 0, c: 1, author: "tester".into(), text: "formula-note".into() },
+        );
+        sh.cf.dxfs.push(Dxf { fill: Some([200, 255, 200]), ..Default::default() });
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 1, 0, 1)],
+            rules: vec![CfRule {
+                kind: CfKind::CellIs { op: CfOp::Greater, a: "10".into(), b: String::new(), dxf: 0 },
+                priority: 1,
+                stop: false,
+            }],
+            pivot: false,
+        });
+        sh.dv.push(DataValidation {
+            ranges: vec![(0, 1, 0, 1)],
+            kind: DvKind::Whole,
+            op: sheetcore::dv::DvOp::Greater,
+            f1: "0".into(),
+            ..Default::default()
+        });
+        // Source 1x1 rich text at B2 (1, 1)
+        sh.set(1, 1, Cell { value: Value::Text("Hi All".into()), formula: None });
+        sh.rich.insert((1, 1), rich_runs.clone());
+        sh.set_style(1, 1, blue_fill);
+    }
+    app.recalc_all_and_deps_adaptive();
+
+    // 1) Ctrl multi-select scattered cells (C2, E4, G6) + overlapping rect (E4:F5 & F5:G6):
+    //    paste 1x1 formula + style + note + CF + DV via Ctrl+V.
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    app.clip_copy(false, &ctx);
+    let stamp1 = app.clipboard.clip_stamp.clone();
+
+    app.sel = (1, 2); // C2
+    app.sel_end = (1, 2);
+    app.doc.view.extra_sel = vec![(3, 4, 4, 5), (4, 5, 5, 6)]; // E4:F5 overlapping F5:G6
+    app.clip_paste(false, stamp1.clone());
+
+    let expected_targets = [
+        (1, 2), // C2 -> =B2*2
+        (3, 4), (3, 5), (4, 4), (4, 5), (4, 6), (5, 5), (5, 6),
+    ];
+    let verify_scattered = |wb: &sheetcore::Workbook, tag: &str| {
+        let sh = wb.sheet(0);
+        for &(rr, cc) in &expected_targets {
+            let expected_f = format!("={}*2", sheetcore::cell_name(rr, cc - 1));
+            assert_eq!(sh.formula_of(rr, cc), Some(expected_f.as_str()), "{tag} ({rr},{cc}) formula");
+            let st = wb.styles.get(sh.style_of(rr, cc));
+            assert!(st.bold && st.fill == Some([255, 242, 204]), "{tag} ({rr},{cc}) style");
+            assert_eq!(
+                sh.notes.get(&CellRef::new(rr, cc)).map(|n| n.text.as_str()),
+                Some("formula-note"),
+                "{tag} ({rr},{cc}) note"
+            );
+            assert!(sheetcore::dv::find(&sh.dv, rr, cc).is_some(), "{tag} ({rr},{cc}) DV");
+            assert!(
+                sh.cf.blocks.iter().any(|b| b.ranges.iter().any(|&(a, b, c, d)| rr >= a && rr <= c && cc >= b && cc <= d)),
+                "{tag} ({rr},{cc}) CF"
+            );
+        }
+        // Gap cells must remain untouched.
+        assert_eq!(sh.value(2, 3), Value::Empty, "{tag} gap D3");
+        assert_eq!(sh.value(3, 6), Value::Empty, "{tag} gap G4");
+        assert_eq!(sh.value(5, 4), Value::Empty, "{tag} gap E6");
+    };
+    verify_scattered(&app.wb, "after-paste");
+    // Multi-selection must be preserved after paste!
+    assert_eq!(app.sel, (1, 2));
+    assert_eq!(app.doc.view.extra_sel, vec![(3, 4, 4, 5), (4, 5, 5, 6)]);
+
+    // 1-step Undo restores every target cell, style, note, CF, DV; Redo re-applies.
+    assert!(app.apply_undo(false), "undo scattered paste: {}", app.status);
+    for &(rr, cc) in &expected_targets {
+        assert_eq!(app.wb.sheet(0).value(rr, cc), Value::Empty);
+        assert!(app.wb.sheet(0).formula_of(rr, cc).is_none());
+        assert!(app.wb.sheet(0).notes.get(&CellRef::new(rr, cc)).is_none());
+        assert!(sheetcore::dv::find(&app.wb.sheet(0).dv, rr, cc).is_none());
+    }
+    assert!(app.apply_undo(true), "redo scattered paste: {}", app.status);
+    verify_scattered(&app.wb, "after-redo");
+
+    // XLSX save & reopen roundtrip preserves all pasted formulas, styles, notes, CF, DV.
+    let xlsx_path = env.path("multi-select-scattered.xlsx");
+    sheetcore::xlsx::save_atomic(&xlsx_path, &app.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&xlsx_path).unwrap();
+    verify_scattered(&reopened, "after-xlsx-reopen");
+
+    // 2) Paste rich text via Ctrl+V copies runs to all Ctrl-selected cells; Ctrl+Shift+V strips runs & preserves style.
+    app.sel = (1, 1);
+    app.sel_end = (1, 1);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(false, &ctx);
+    let rich_stamp = app.clipboard.clip_stamp.clone();
+
+    app.sel = (0, 8); // I1
+    app.sel_end = (0, 8);
+    app.doc.view.extra_sel = vec![(2, 8, 2, 8), (4, 9, 4, 9)]; // I3, J5
+    app.clip_paste(false, rich_stamp.clone());
+    for &(rr, cc) in &[(0, 8), (2, 8), (4, 9)] {
+        assert_eq!(app.wb.sheet(0).value(rr, cc), Value::Text("Hi All".into()));
+        assert_eq!(app.wb.sheet(0).rich.get(&(rr, cc)), Some(&rich_runs));
+        assert_eq!(app.wb.sheet(0).style_of(rr, cc), blue_fill);
+    }
+    // Now paste values only onto same multi-selection: strips rich runs, preserves style.
+    app.clip_paste(true, rich_stamp);
+    for &(rr, cc) in &[(0, 8), (2, 8), (4, 9)] {
+        assert_eq!(app.wb.sheet(0).value(rr, cc), Value::Text("Hi All".into()));
+        assert!(!app.wb.sheet(0).rich.contains_key(&(rr, cc)), "Ctrl+Shift+V must clear rich runs");
+        assert_eq!(app.wb.sheet(0).style_of(rr, cc), blue_fill, "Ctrl+Shift+V must keep existing style");
+    }
+
+    // 3) Multi-cell 2x2 block with merge + formula pasted to two disjoint non-Cartesian blocks
+    //    (exact 2x2 at K1:L2 + tiled 4x2 at N5:O8).
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(10, 0, number(5.0));
+        sh.set(10, 1, formula("=A11*3"));
+        sh.set(11, 0, Cell { value: Value::Text("MergedHeader".into()), formula: None });
+        sh.merges.push((11, 0, 11, 1));
+    }
+    app.recalc_all_and_deps_adaptive();
+    app.sel = (10, 0);
+    app.sel_end = (11, 1);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(false, &ctx);
+    let blk_stamp = app.clipboard.clip_stamp.clone();
+
+    app.sel = (0, 10); // K1:L2 (2x2)
+    app.sel_end = (1, 11);
+    app.doc.view.extra_sel = vec![(4, 13, 7, 14)]; // N5:O8 (4x2 = 2x1 tiled)
+    app.clip_paste(false, blk_stamp);
+    assert_eq!(app.wb.sheet(0).value(0, 10), Value::Number(5.0), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).formula_of(0, 11), Some("=K1*3"));
+    assert_eq!(app.wb.sheet(0).value(0, 11), Value::Number(15.0));
+    assert_eq!(app.wb.sheet(0).value(1, 10), Value::Text("MergedHeader".into()));
+    assert!(app.wb.sheet(0).merges.contains(&(1, 10, 1, 11)));
+    // Second block N5:O8 tiled twice vertically:
+    for top in [4u32, 6u32] {
+        assert_eq!(app.wb.sheet(0).value(top, 13), Value::Number(5.0));
+        assert_eq!(
+            app.wb.sheet(0).formula_of(top, 14),
+            Some(format!("=N{}*3", top + 1).as_str())
+        );
+        assert_eq!(app.wb.sheet(0).value(top + 1, 13), Value::Text("MergedHeader".into()));
+        assert!(app.wb.sheet(0).merges.contains(&(top + 1, 13, top + 1, 14)));
+    }
+    assert!(app.apply_undo(false));
+    assert!(!app.wb.sheet(0).merges.contains(&(1, 10, 1, 11)));
+    assert!(!app.wb.sheet(0).merges.contains(&(5, 13, 5, 14)));
+    assert!(app.apply_undo(true));
+    assert!(app.wb.sheet(0).merges.contains(&(7, 13, 7, 14)));
+
+    // 4) External TSV, external HTML (`paste_office_block`), and external XMLSS (`paste_sparse_xmlss_ext`)
+    //    pasted to Ctrl multi-selected cells.
+    app.sel = (15, 0);
+    app.sel_end = (15, 0);
+    app.doc.view.extra_sel = vec![(15, 2, 15, 2), (17, 4, 17, 4)];
+    app.clip_paste(false, Some("777".into()));
+    for &(rr, cc) in &[(15, 0), (15, 2), (17, 4)] {
+        assert_eq!(app.wb.sheet(0).value(rr, cc), Value::Number(777.0), "TSV multi-select ({rr},{cc})");
+    }
+
+    let html_blk = crate::office_clipboard::OfficeBlock {
+        rows: vec![vec![crate::office_clipboard::OfficeCell {
+            text: "HtmlVal".into(),
+            bold: true,
+            fill: Some([255, 200, 200]),
+            ..Default::default()
+        }]],
+    };
+    app.sel = (18, 0);
+    app.sel_end = (18, 0);
+    app.doc.view.extra_sel = vec![(18, 3, 18, 3)];
+    assert!(app.paste_office_block(&html_blk));
+    for &(rr, cc) in &[(18, 0), (18, 3)] {
+        assert_eq!(app.wb.sheet(0).value(rr, cc), Value::Text("HtmlVal".into()));
+        let st = app.wb.styles.get(app.wb.sheet(0).style_of(rr, cc));
+        assert!(st.bold && st.fill == Some([255, 200, 200]));
+    }
+
+    let xml = r##"<?xml version="1.0"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Worksheet ss:Name="Sheet1">
+  <Table ss:ExpandedColumnCount="1" ss:ExpandedRowCount="1">
+   <Row>
+    <Cell ss:Formula="=RC[-1]+10"><Data ss:Type="Number">10</Data></Cell>
+   </Row>
+  </Table>
+ </Worksheet>
+</Workbook>"##;
+    let sparse = sheetcore::clipboard_xmlss::parse_sparse_ext(xml, false).unwrap();
+    app.wb.sheet_mut(0).set(20, 0, number(5.0));
+    app.wb.sheet_mut(0).set(22, 2, number(8.0));
+    app.sel = (20, 1); // B21 -> =A21+10 = 15
+    app.sel_end = (20, 1);
+    app.doc.view.extra_sel = vec![(22, 3, 22, 3)]; // D23 -> =C23+10 = 18
+    assert!(app.paste_sparse_xmlss_ext(&sparse, false));
+    assert_eq!(app.wb.sheet(0).formula_of(20, 1), Some("=A21+10"));
+    assert_eq!(app.wb.sheet(0).value(20, 1), Value::Number(15.0));
+    assert_eq!(app.wb.sheet(0).formula_of(22, 3), Some("=C23+10"));
+    assert_eq!(app.wb.sheet(0).value(22, 3), Value::Number(18.0));
+}
+
+#[test]
+fn multi_select_paste_ctrl_g_visible_cells_and_blanks_skip_all_hidden_rows_and_cols() {
+    use crate::wps_menus::SpecialTarget;
+    use sheetcore::style::CellStyle;
+
+    let _env = TestEnv::new("multi-select-ctrl-g-visible-blanks");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+
+    let accent = app.wb.styles.intern(CellStyle {
+        fill: Some([198, 224, 180]),
+        ..Default::default()
+    });
+    {
+        let sh = app.wb.sheet_mut(0);
+        // Seed A1:D6 (rows 0..=5, cols 0..=3) with sentinel values.
+        // Hide row 1 (filter), row 3 (manual), and col 1 (B).
+        for r in 0..6u32 {
+            for c in 0..4u32 {
+                sh.set(r, c, number((r * 100 + c) as f64));
+            }
+        }
+        sh.hidden_rows.insert(1);
+        sh.hidden_rows_user.insert(3);
+        sh.hidden_cols.insert(1);
+        // Source 1x1 styled value at F1 (0, 5)
+        sh.set(0, 5, number(999.0));
+        sh.set_style(0, 5, accent);
+    }
+
+    // 1) Ctrl+G -> VisibleCells on A1:D6, then 1x1 Ctrl+V:
+    app.sel = (0, 5);
+    app.sel_end = (0, 5);
+    app.clip_copy(false, &ctx);
+    let stamp1 = app.clipboard.clip_stamp.clone();
+
+    app.sel = (0, 0);
+    app.sel_end = (5, 3);
+    app.doc.view.extra_sel.clear();
+    app.select_special(SpecialTarget::VisibleCells);
+    assert!(!app.doc.view.extra_sel.is_empty(), "VisibleCells must split across hidden row/col");
+    app.clip_paste(false, stamp1);
+
+    let vis_rows = [0u32, 2, 4, 5];
+    let vis_cols = [0u32, 2, 3];
+    for r in 0..6u32 {
+        for c in 0..4u32 {
+            let is_vis = vis_rows.contains(&r) && vis_cols.contains(&c);
+            if is_vis {
+                assert_eq!(app.wb.sheet(0).value(r, c), Value::Number(999.0), "visible ({r},{c})");
+                assert_eq!(app.wb.sheet(0).style_of(r, c), accent, "visible style ({r},{c})");
+            } else {
+                assert_eq!(
+                    app.wb.sheet(0).value(r, c),
+                    Value::Number((r * 100 + c) as f64),
+                    "hidden ({r},{c}) MUST NOT be overwritten"
+                );
+                assert_eq!(app.wb.sheet(0).style_of(r, c), 0, "hidden style ({r},{c}) untouched");
+            }
+        }
+    }
+    // Single-step Undo restores original visible cells cleanly.
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(0.0));
+    assert_eq!(app.wb.sheet(0).value(5, 3), Value::Number(503.0));
+
+    // 2) Multi-cell 2x3 clipboard pasted onto Ctrl+G VisibleCells (4 visible rows x 3 visible cols = 2x1 tiled):
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(10, 5, number(11.0));
+        sh.set(10, 6, number(12.0));
+        sh.set(10, 7, number(13.0));
+        sh.set(11, 5, number(21.0));
+        sh.set(11, 6, number(22.0));
+        sh.set(11, 7, number(23.0));
+    }
+    app.sel = (10, 5);
+    app.sel_end = (11, 7);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(false, &ctx);
+    let stamp2x3 = app.clipboard.clip_stamp.clone();
+
+    app.sel = (0, 0);
+    app.sel_end = (5, 3);
+    app.select_special(SpecialTarget::VisibleCells);
+    app.clip_paste(false, stamp2x3);
+    let expect_rows = [(0u32, 10.0), (2, 20.0), (4, 10.0), (5, 20.0)];
+    for &(r, base) in &expect_rows {
+        assert_eq!(app.wb.sheet(0).value(r, 0), Value::Number(base + 1.0));
+        assert_eq!(app.wb.sheet(0).value(r, 2), Value::Number(base + 2.0));
+        assert_eq!(app.wb.sheet(0).value(r, 3), Value::Number(base + 3.0));
+    }
+    // Hidden rows & col B still untouched!
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(100.0));
+    assert_eq!(app.wb.sheet(0).value(3, 3), Value::Number(303.0));
+    assert_eq!(app.wb.sheet(0).value(2, 1), Value::Number(201.0));
+
+    // 3) Ctrl+G -> Blanks + 1x1 formula paste fills every blank cell with relative formula!
+    app.wb.sheets.push(Sheet::new("BlanksTest"));
+    app.switch_sheet_view(1);
+    {
+        let sh = app.wb.sheet_mut(1);
+        sh.set(0, 0, number(10.0));
+        // (1, 0) blank -> should become =A1
+        sh.set(2, 0, number(20.0));
+        // (3, 0) blank -> should become =A3
+        // (4, 0) blank -> should become =A4
+        sh.set(0, 1, number(100.0));
+        // (1, 1) blank -> should become =B1
+        sh.set(2, 1, number(200.0));
+        // Source formula at D2 (1, 3) referencing cell above: =D1
+        sh.set(1, 3, formula("=D1"));
+    }
+    app.sel = (1, 3);
+    app.sel_end = (1, 3);
+    app.clip_copy(false, &ctx);
+    let blank_stamp = app.clipboard.clip_stamp.clone();
+
+    app.sel = (0, 0);
+    app.sel_end = (4, 1);
+    app.doc.view.extra_sel.clear();
+    app.select_special(SpecialTarget::Blanks);
+    assert!(!app.doc.view.extra_sel.is_empty(), "Blanks selection should have multiple areas");
+    app.clip_paste(false, blank_stamp);
+
+    assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(10.0));
+    assert_eq!(app.wb.sheet(1).formula_of(1, 0), Some("=A1"));
+    assert_eq!(app.wb.sheet(1).value(1, 0), Value::Number(10.0));
+    assert_eq!(app.wb.sheet(1).value(2, 0), Value::Number(20.0));
+    assert_eq!(app.wb.sheet(1).formula_of(3, 0), Some("=A3"));
+    assert_eq!(app.wb.sheet(1).value(3, 0), Value::Number(20.0));
+    assert_eq!(app.wb.sheet(1).formula_of(4, 0), Some("=A4"));
+    assert_eq!(app.wb.sheet(1).value(4, 0), Value::Number(20.0));
+    assert_eq!(app.wb.sheet(1).formula_of(1, 1), Some("=B1"));
+    assert_eq!(app.wb.sheet(1).value(1, 1), Value::Number(100.0));
+
+    // 4) Background async TSV paste preserves `extra_sel` across async completion!
+    app.sel = (10, 0);
+    app.sel_end = (10, 0);
+    app.doc.view.extra_sel = vec![(10, 2, 10, 2), (12, 1, 12, 1)];
+    let tx = app.begin_background_paste_payload(false, None);
+    tx.send(Ok(super::sparse::BackgroundPastePayload::Tsv(vec![vec![(
+        number(42.0),
+        0,
+    )]])))
+    .unwrap();
+    app.poll_background_paste();
+    for &(rr, cc) in &[(10, 0), (10, 2), (12, 1)] {
+        assert_eq!(app.wb.sheet(1).value(rr, cc), Value::Number(42.0), "bg paste ({rr},{cc})");
+    }
+}
+
+#[test]
+fn multi_select_paste_special_wps_variants_and_paste_link() {
+    use crate::wps_menus::PasteMode;
+    use sheetcore::CellRef;
+    use sheetcore::dv::{DataValidation, DvKind};
+    use sheetcore::notes::Note;
+    use sheetcore::protection::{ProtPerms, SheetProtection};
+    use sheetcore::style::{Border, CellStyle};
+
+    let _env = TestEnv::new("multi-select-paste-special-wps-link");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+
+    let bordered_fmt = app.wb.styles.intern(CellStyle {
+        bold: true,
+        format: "0.00%".into(),
+        border: [Border { style: 1, color: [0, 0, 0] }; 4],
+        locked: false,
+        ..Default::default()
+    });
+    let locked_hidden = app.wb.styles.intern(CellStyle {
+        locked: true,
+        hidden: true,
+        ..Default::default()
+    });
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, number(5.0));
+        sh.set_style(0, 0, bordered_fmt);
+        sh.cols.set(0, 140.0);
+        sh.notes.insert(
+            CellRef::new(0, 0),
+            Note { r: 0, c: 0, author: "u".into(), text: "note-a1".into() },
+        );
+        sh.dv.push(DataValidation {
+            ranges: vec![(0, 0, 0, 0)],
+            kind: DvKind::List,
+            f1: r#""A,B""#.into(),
+            ..Default::default()
+        });
+        // Seed targets for Paste Special -> Add on overlapping rects (C1:D2 + D2:E3)
+        for &(r, c, v) in &[(0, 2, 10.0), (0, 3, 20.0), (1, 3, 30.0), (2, 4, 40.0)] {
+            sh.set(r, c, number(v));
+        }
+        // Locked+hidden cells for PasteFormats protection test
+        sh.set(5, 2, number(1.0));
+        sh.set_style(5, 2, locked_hidden);
+        sh.set(5, 4, number(2.0));
+        sh.set_style(5, 4, locked_hidden);
+    }
+
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.clip_copy(false, &ctx);
+    let stamp = app.clipboard.clip_stamp.clone();
+
+    // 1) Paste Special -> Add (ps_op = 1) onto overlapping multi-selection: D2 (1,3) must add ONCE (+5 = 35, NOT +10 = 40)!
+    app.sel = (0, 2);
+    app.sel_end = (1, 3);
+    app.doc.view.extra_sel = vec![(1, 3, 2, 4)];
+    app.dialogs.cell_sheet.ps_kind = 1; // Values
+    app.dialogs.cell_sheet.ps_op = 1; // Add
+    app.dialogs.cell_sheet.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_skip_blanks = false;
+    app.paste_special_apply_text(&ctx, stamp.clone());
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(15.0));
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(25.0));
+    assert_eq!(app.wb.sheet(0).value(1, 3), Value::Number(35.0), "overlapping cell must add once");
+    assert_eq!(app.wb.sheet(0).value(2, 4), Value::Number(45.0));
+    assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(5.0), "blank target treated as 0 + 5");
+
+    // 2) Paste Special -> Comments (ps_kind = 8) & Validation (ps_kind = 9) & Column Widths (ps_kind = 5)
+    app.dialogs.cell_sheet.ps_op = 0;
+    app.sel = (0, 6);
+    app.sel_end = (0, 6);
+    app.doc.view.extra_sel = vec![(2, 8, 2, 8)];
+    app.dialogs.cell_sheet.ps_kind = 8; // Comments
+    app.paste_special_apply_text(&ctx, stamp.clone());
+    assert_eq!(app.wb.sheet(0).notes.get(&CellRef::new(0, 6)).map(|n| n.text.as_str()), Some("note-a1"));
+    assert_eq!(app.wb.sheet(0).notes.get(&CellRef::new(2, 8)).map(|n| n.text.as_str()), Some("note-a1"));
+
+    app.dialogs.cell_sheet.ps_kind = 9; // Validation
+    app.paste_special_apply_text(&ctx, stamp.clone());
+    assert!(sheetcore::dv::find(&app.wb.sheet(0).dv, 0, 6).is_some());
+    assert!(sheetcore::dv::find(&app.wb.sheet(0).dv, 2, 8).is_some());
+
+    app.dialogs.cell_sheet.ps_kind = 5; // Column Widths
+    app.paste_special_apply_text(&ctx, stamp.clone());
+    assert!((app.wb.sheet(0).cols.size(6) - 140.0).abs() < 0.5);
+    assert!((app.wb.sheet(0).cols.size(8) - 140.0).abs() < 0.5);
+    assert!(app.apply_undo(false));
+    assert!((app.wb.sheet(0).cols.size(6) - 140.0).abs() > 1.0);
+    assert!((app.wb.sheet(0).cols.size(8) - 140.0).abs() > 1.0);
+
+    // 3) Paste Special -> Formats (ps_kind = 3) on protected sheet with FormatCells = true
+    //    formats ALL locked multi-selected cells while preserving locked & hidden flags!
+    app.wb.sheet_mut(0).protection = Some(SheetProtection {
+        sheet: true,
+        perms: ProtPerms { format_cells: true, ..ProtPerms::default() },
+        ..SheetProtection::default()
+    });
+    app.sel = (5, 2);
+    app.sel_end = (5, 2);
+    app.doc.view.extra_sel = vec![(5, 4, 5, 4)];
+    app.dialogs.cell_sheet.ps_kind = 3; // Formats
+    app.paste_special_apply_text(&ctx, stamp.clone());
+    for &(r, c) in &[(5, 2), (5, 4)] {
+        let st = app.wb.styles.get(app.wb.sheet(0).style_of(r, c));
+        assert!(st.bold && st.format == "0.00%", "format pasted to ({r},{c}): {}", app.status);
+        assert!(st.locked && st.hidden, "locked & hidden preserved on ({r},{c})");
+    }
+    app.wb.sheet_mut(0).protection = None;
+
+    // 4) Paste Special -> Transpose (1x2 -> 2x1) onto two disjoint 2x1 blocks + Skip Blanks
+    app.wb.sheet_mut(0).set(8, 0, number(100.0));
+    app.wb.sheet_mut(0).set(8, 1, Cell::default()); // blank
+    app.sel = (8, 0);
+    app.sel_end = (8, 1);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(false, &ctx);
+    let tr_stamp = app.clipboard.clip_stamp.clone();
+
+    app.wb.sheet_mut(0).set(9, 2, number(555.0)); // second cell of first 2x1 block
+    app.wb.sheet_mut(0).set(11, 5, number(666.0)); // second cell of second 2x1 block
+    app.sel = (8, 2);
+    app.sel_end = (9, 2);
+    app.doc.view.extra_sel = vec![(10, 5, 11, 5)];
+    app.dialogs.cell_sheet.ps_kind = 0;
+    app.dialogs.cell_sheet.ps_transpose = true;
+    app.dialogs.cell_sheet.ps_skip_blanks = true;
+    app.paste_special_apply_text(&ctx, tr_stamp);
+    assert_eq!(app.wb.sheet(0).value(8, 2), Value::Number(100.0));
+    assert_eq!(app.wb.sheet(0).value(9, 2), Value::Number(555.0), "skip blanks kept C10");
+    assert_eq!(app.wb.sheet(0).value(10, 5), Value::Number(100.0));
+    assert_eq!(app.wb.sheet(0).value(11, 5), Value::Number(666.0), "skip blanks kept F12");
+    app.dialogs.cell_sheet.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_skip_blanks = false;
+
+    // 5) WPS Paste Variants (`NoBorders`, `ValuesNumFmt`, `ColWidths`) & `paste_link` on Ctrl multi-selection
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(false, &ctx);
+    let wps_stamp = app.clipboard.clip_stamp.clone();
+
+    app.sel = (15, 1);
+    app.sel_end = (15, 1);
+    app.doc.view.extra_sel = vec![(15, 3, 15, 3)];
+    app.apply_wps_paste_variant_rich(PasteMode::NoBorders, wps_stamp.clone(), None);
+    for &(r, c) in &[(15, 1), (15, 3)] {
+        assert_eq!(app.wb.sheet(0).value(r, c), Value::Number(5.0));
+        let st = app.wb.styles.get(app.wb.sheet(0).style_of(r, c));
+        assert!(st.bold && st.border.iter().all(|b| b.style == 0), "NoBorders cleared borders on ({r},{c})");
+    }
+
+    app.sel = (16, 1);
+    app.sel_end = (16, 1);
+    app.doc.view.extra_sel = vec![(16, 3, 16, 3)];
+    app.apply_wps_paste_variant_rich(PasteMode::ColWidths, wps_stamp.clone(), None);
+    assert!((app.wb.sheet(0).cols.size(1) - 140.0).abs() < 0.5);
+    assert!((app.wb.sheet(0).cols.size(3) - 140.0).abs() < 0.5);
+
+    // Paste Link onto two Ctrl-selected cells
+    app.sel = (17, 1);
+    app.sel_end = (17, 1);
+    app.doc.view.extra_sel = vec![(18, 4, 18, 4)];
+    app.paste_link();
+    assert_eq!(app.wb.sheet(0).formula_of(17, 1), Some("=A1"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).formula_of(18, 4), Some("=A1"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(17, 1), Value::Number(5.0));
+    assert_eq!(app.wb.sheet(0).value(18, 4), Value::Number(5.0));
+    assert!(app.apply_undo(false));
+    assert!(app.wb.sheet(0).formula_of(17, 1).is_none());
+    assert!(app.wb.sheet(0).formula_of(18, 4).is_none());
+}
+
+#[test]
+fn multi_select_paste_rejections_noop_protection_pivots_arrays_and_partial_merges() {
+    use crate::wps_menus::SpecialTarget;
+    use sheetcore::CellRef;
+    use sheetcore::protection::{ProtPerms, SheetProtection};
+    use sheetcore::style::CellStyle;
+
+    let _env = TestEnv::new("multi-select-paste-rejections-guards");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+
+    // Seed redo branch so every rejection & NoOp verifies redo stack is preserved!
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.execute_cell_batch_edit(
+        sheetcore::tx::CellBatchIntent::new(0, vec![sheetcore::tx::CellWrite::cell(0, 0, number(1.0))]),
+        "seed-1",
+        (0, 0, 0),
+    )
+    .unwrap();
+    app.execute_cell_batch_edit(
+        sheetcore::tx::CellBatchIntent::new(0, vec![sheetcore::tx::CellWrite::cell(0, 0, number(2.0))]),
+        "seed-2",
+        (0, 0, 0),
+    )
+    .unwrap();
+    assert!(app.apply_undo(false));
+    let redo_before = app.undo.depth().1;
+    assert!(redo_before > 0);
+    app.wb.dirty = false;
+
+    // 1) Mismatched multi-cell clipboard (2x2) on 3 visible rows (Ctrl+G VisibleCells) -> rejected!
+    {
+        let sh = app.wb.sheet_mut(0);
+        for r in 0..2u32 {
+            for c in 0..2u32 {
+                sh.set(r, c, number((r * 10 + c + 1) as f64));
+            }
+        }
+        sh.set(1, 4, number(999.0)); // hidden row sentinel
+        sh.hidden_rows_user.insert(1);
+    }
+    app.sel = (0, 0);
+    app.sel_end = (1, 1);
+    app.clip_copy(false, &ctx);
+    let stamp2x2 = app.clipboard.clip_stamp.clone();
+
+    let gen_before = app.doc_gen;
+    app.sel = (0, 4);
+    app.sel_end = (3, 5); // 3 visible rows (0, 2, 3) x 2 cols -> not divisible by 2 rows!
+    app.select_special(SpecialTarget::VisibleCells);
+    app.clip_paste(false, stamp2x2.clone());
+    assert!(app.status.contains("不匹配"), "{}", app.status);
+    assert_eq!(app.doc_gen, gen_before);
+    assert!(!app.wb.dirty);
+    assert_eq!(app.undo.depth().1, redo_before);
+    assert_eq!(app.wb.sheet(0).value(1, 4), Value::Number(999.0), "hidden row untouched");
+
+    // 2) Cut + multi-selection -> rejected cleanly across clip_paste, PasteSpecial, paste_link!
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(true, &ctx);
+    let cut_stamp = app.clipboard.clip_stamp.clone();
+
+    app.sel = (5, 0);
+    app.sel_end = (5, 0);
+    app.doc.view.extra_sel = vec![(5, 2, 5, 2)];
+    app.clip_paste(false, cut_stamp.clone());
+    assert!(app.status.contains("剪切"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(1.0), "cut source intact");
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Empty);
+    assert_eq!(app.undo.depth().1, redo_before);
+
+    app.dialogs.cell_sheet.ps_kind = 1;
+    app.paste_special_apply_text(&ctx, cut_stamp.clone());
+    assert!(app.status.contains("剪切"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Empty);
+
+    app.paste_link();
+    assert!(app.status.contains("剪切"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Empty);
+
+    // 3) Partial merge overlap -> rejected atomically!
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(false, &ctx);
+    let stamp1x1 = app.clipboard.clip_stamp.clone();
+
+    app.wb.sheet_mut(0).merges.push((8, 0, 9, 1)); // A9:B10
+    app.sel = (8, 3); // D9
+    app.sel_end = (8, 3);
+    app.doc.view.extra_sel = vec![(8, 0, 8, 0)]; // partial top-left of A9:B10
+    app.clip_paste(false, stamp1x1.clone());
+    assert!(app.status.contains("合并"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(8, 3), Value::Empty, "sibling D9 must stay empty");
+    assert_eq!(app.undo.depth().1, redo_before);
+
+    // 4) Partial CSE array overlap & pivot overlap -> rejected atomically!
+    app.wb.sheet_mut(0).arrays.push((CellRef::new(12, 0), (12, 0, 13, 1)));
+    app.sel = (12, 0);
+    app.sel_end = (12, 0);
+    app.doc.view.extra_sel = vec![(12, 3, 12, 3)];
+    app.clip_paste(false, stamp1x1.clone());
+    assert_eq!(app.wb.sheet(0).value(12, 3), Value::Empty, "partial array must block whole batch");
+    assert_eq!(app.undo.depth().1, redo_before);
+
+    let sheet_id = app.wb.sheet(0).identity;
+    app.wb.external_pivots.push(
+        sheetcore::pivot_parse::external::ExternalPivot::stub_for_test(
+            sheet_id,
+            "PivotMulti".into(),
+            "xl/pivotTables/pivotTable1.xml".into(),
+            (14, 0, 14, 1),
+        ),
+    );
+    app.sel = (14, 0);
+    app.sel_end = (14, 0);
+    app.doc.view.extra_sel = vec![(14, 4, 14, 4)];
+    app.clip_paste(false, stamp1x1.clone());
+    assert!(app.status.contains("透视表"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(14, 4), Value::Empty, "pivot overlap must block sibling");
+    assert_eq!(app.undo.depth().1, redo_before);
+    app.wb.external_pivots.clear();
+
+    // 5) Protected sheet:
+    //    (a) Unlocked target + locked sibling -> atomic rejection!
+    //    (b) Hidden locked row excluded by Ctrl+G VisibleCells -> unlocked visible targets SUCCEED!
+    let unlocked = app.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+    let unlocked_red = app.wb.styles.intern(CellStyle {
+        locked: false,
+        fill: Some([255, 0, 0]),
+        ..Default::default()
+    });
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, number(77.0));
+        sh.set_style(0, 0, unlocked_red);
+        sh.set_style(15, 0, unlocked); // unlocked
+        // (15, 2) stays default locked!
+        // Visible rows 17 & 19 unlocked, hidden row 18 stays locked!
+        sh.set_style(17, 0, unlocked);
+        sh.set_style(19, 0, unlocked);
+        sh.hidden_rows_user.insert(18);
+        sh.protection = Some(SheetProtection {
+            sheet: true,
+            perms: ProtPerms { format_cells: false, ..ProtPerms::default() },
+            ..SheetProtection::default()
+        });
+    }
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.doc.view.extra_sel.clear();
+    app.clip_copy(false, &ctx);
+    let prot_stamp = app.clipboard.clip_stamp.clone();
+
+    // (a) Locked sibling blocks whole batch
+    app.sel = (15, 0);
+    app.sel_end = (15, 0);
+    app.doc.view.extra_sel = vec![(15, 2, 15, 2)];
+    app.clip_paste(true, prot_stamp.clone());
+    assert!(app.status.contains("受保护"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(15, 0), Value::Empty, "unlocked sibling untouched on reject");
+
+    // (b) Ctrl+G VisibleCells skips locked hidden row 18:
+    //     PasteAll (changes fill when FormatCells=false) rejects; PasteValues succeeds!
+    app.sel = (17, 0);
+    app.sel_end = (19, 0);
+    app.doc.view.extra_sel.clear();
+    app.select_special(SpecialTarget::VisibleCells);
+    app.clip_paste(false, prot_stamp.clone());
+    assert!(app.status.contains("受保护"), "FormatCells=false must block style change: {}", app.status);
+    assert_eq!(app.wb.sheet(0).value(17, 0), Value::Empty);
+
+    app.clip_paste(true, prot_stamp.clone());
+    assert_eq!(app.wb.sheet(0).value(17, 0), Value::Number(77.0), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(18, 0), Value::Empty, "locked hidden row 18 untouched");
+    assert_eq!(app.wb.sheet(0).value(19, 0), Value::Number(77.0));
+
+    // 6) Strict No-Op preserves redo branch, dirty flag, and doc_gen!
+    app.wb.sheet_mut(0).protection = None;
+    app.wb.dirty = false;
+    let gen_noop = app.doc_gen;
+    let undo_noop = app.undo.depth();
+    // Make a redo entry first
+    app.execute_cell_batch_edit(
+        sheetcore::tx::CellBatchIntent::new(0, vec![sheetcore::tx::CellWrite::cell(25, 0, number(1.0))]),
+        "seed-noop",
+        (0, 25, 0),
+    )
+    .unwrap();
+    assert!(app.apply_undo(false));
+    app.wb.dirty = false;
+    let redo_noop = app.undo.depth().1;
+    let gen_after_undo = app.doc_gen;
+    let undo_after_undo = app.undo.depth();
+    let _ = (gen_noop, undo_noop);
+
+    // Paste same 77.0 values again onto (17, 0) & (19, 0) -> strict NoOp!
+    app.sel = (17, 0);
+    app.sel_end = (17, 0);
+    app.doc.view.extra_sel = vec![(19, 0, 19, 0)];
+    app.clip_paste(true, prot_stamp);
+    assert!(!app.wb.dirty, "strict NoOp must not dirty workbook");
+    assert_eq!(app.doc_gen, gen_after_undo, "strict NoOp must not bump doc_gen");
+    assert_eq!(app.undo.depth(), undo_after_undo, "strict NoOp must not push undo");
+    assert_eq!(app.undo.depth().1, redo_noop, "strict NoOp must preserve redo branch");
+}
+
+#[test]
+fn multi_select_paste_tcp_collab_convergence_and_hidden_vs_visible_leases() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    use crate::wps_menus::SpecialTarget;
+    use sheetcore::CellRef;
+    use sheetcore::dv::{DataValidation, DvKind};
+    use sheetcore::notes::Note;
+    use sheetcore::richtext::RichRun;
+    use sheetcore::style::CellStyle;
+
+    let env = TestEnv::new("multi-select-paste-tcp-collab");
+    let ctx = egui::Context::default();
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+
+    let bold_fill = host.wb.styles.intern(CellStyle {
+        bold: true,
+        fill: Some([255, 242, 204]),
+        ..Default::default()
+    });
+    let rich_runs = vec![RichRun { bold: true, ..RichRun::plain("CollabRich") }];
+    {
+        let sh = host.wb.sheet_mut(0);
+        sh.set(0, 0, number(50.0));
+        sh.set(0, 1, Cell { value: Value::Text("CollabRich".into()), formula: None });
+        sh.set_style(0, 1, bold_fill);
+        sh.rich.insert((0, 1), rich_runs.clone());
+        sh.notes.insert(
+            CellRef::new(0, 1),
+            Note { r: 0, c: 1, author: "H".into(), text: "shared-note".into() },
+        );
+        sh.dv.push(DataValidation {
+            ranges: vec![(0, 1, 0, 1)],
+            kind: DvKind::List,
+            f1: r#""CollabRich,Other""#.into(),
+            ..Default::default()
+        });
+        for r in 0..4u32 {
+            sh.set(r, 4, number((r + 1) as f64));
+        }
+        sh.hidden_rows_user.insert(1);
+    }
+    let seeded: Vec<(usize, u32, u32)> = vec![(0, 0, 0), (0, 0, 1), (0, 0, 4), (0, 1, 4), (0, 2, 4), (0, 3, 4)];
+    host.recalc_and_broadcast(&seeded);
+    until(&mut host, &mut guest, |_, g| {
+        g.wb.sheet(0).value(3, 4) == Value::Number(4.0)
+    });
+
+    // 1) Plain multi-select Ctrl+V values converge across TCP + Undo/Redo converge!
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.clip_copy(false, &ctx);
+    let plain_stamp = host.clipboard.clip_stamp.clone();
+
+    host.sel = (2, 0);
+    host.sel_end = (2, 0);
+    host.doc.view.extra_sel = vec![(4, 2, 4, 2), (6, 3, 6, 3)];
+    host.clip_paste(true, plain_stamp);
+    until(&mut host, &mut guest, |_, g| {
+        g.wb.sheet(0).value(2, 0) == Value::Number(50.0)
+            && g.wb.sheet(0).value(4, 2) == Value::Number(50.0)
+            && g.wb.sheet(0).value(6, 3) == Value::Number(50.0)
+    });
+
+    assert!(host.apply_undo(false));
+    until(&mut host, &mut guest, |_, g| {
+        g.wb.sheet(0).value(2, 0) == Value::Empty
+            && g.wb.sheet(0).value(4, 2) == Value::Empty
+            && g.wb.sheet(0).value(6, 3) == Value::Empty
+    });
+    assert!(host.apply_undo(true));
+    until(&mut host, &mut guest, |_, g| {
+        g.wb.sheet(0).value(6, 3) == Value::Number(50.0)
+    });
+
+    // 2) Compound Ctrl multi-select paste (style + rich runs + note + DV) converges via ConditionalPastePatch!
+    host.sel = (0, 1);
+    host.sel_end = (0, 1);
+    host.doc.view.extra_sel.clear();
+    host.clip_copy(false, &ctx);
+    let comp_stamp = host.clipboard.clip_stamp.clone();
+
+    host.sel = (8, 0);
+    host.sel_end = (8, 0);
+    host.doc.view.extra_sel = vec![(8, 2, 8, 2)];
+    host.clip_paste(false, comp_stamp);
+    until(&mut host, &mut guest, |_, g| {
+        g.wb.sheet(0).value(8, 0) == Value::Text("CollabRich".into())
+            && g.wb.sheet(0).value(8, 2) == Value::Text("CollabRich".into())
+            && g.wb.sheet(0).rich.get(&(8, 2)) == Some(&rich_runs)
+            && g.wb.sheet(0).notes.get(&CellRef::new(8, 2)).map(|n| n.text.as_str()) == Some("shared-note")
+            && sheetcore::dv::find(&g.wb.sheet(0).dv, 8, 2).is_some()
+    });
+    for &(r, c) in &[(8, 0), (8, 2)] {
+        let g_st = guest.wb.styles.get(guest.wb.sheet(0).style_of(r, c));
+        assert!(g_st.bold && g_st.fill == Some([255, 242, 204]));
+    }
+
+    // 3) Ctrl+G VisibleCells + collab leases:
+    //    (a) Guest leases HIDDEN row (1, 4) -> Host pastes to visible cells in E1:E4 -> SUCCEEDS!
+    guest.editor.edit_sel = Some((1, 4));
+    guest.doc.collab.pending_edit = Some("edit".into());
+    guest.net.as_ref().unwrap().request_lock(0, 1, 4, "Guest");
+    until(&mut host, &mut guest, |h, g| {
+        h.lock_holder_on(0, 1, 4).is_some() && g.doc.collab.my_lock == Some((0, 1, 4))
+    });
+
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.doc.view.extra_sel.clear();
+    host.clip_copy(false, &ctx);
+    let v_stamp = host.clipboard.clip_stamp.clone();
+
+    host.sel = (0, 4);
+    host.sel_end = (3, 4);
+    host.select_special(SpecialTarget::VisibleCells);
+    host.clip_paste(true, v_stamp.clone());
+    until(&mut host, &mut guest, |_, g| {
+        g.wb.sheet(0).value(0, 4) == Value::Number(50.0)
+            && g.wb.sheet(0).value(2, 4) == Value::Number(50.0)
+            && g.wb.sheet(0).value(3, 4) == Value::Number(50.0)
+    });
+    assert_eq!(guest.wb.sheet(0).value(1, 4), Value::Number(2.0), "hidden row 1 preserved");
+
+    guest.net.as_ref().unwrap().release_lock(0, 1, 4);
+    guest.doc.collab.my_lock = None;
+    until(&mut host, &mut guest, |h, _| h.lock_holder_on(0, 1, 4).is_none());
+
+    //    (b) Guest leases VISIBLE target (3, 4) -> Host paste to Ctrl+G VisibleCells REJECTED atomically!
+    guest.editor.edit_sel = Some((3, 4));
+    guest.doc.collab.pending_edit = Some("edit".into());
+    guest.net.as_ref().unwrap().request_lock(0, 3, 4, "G");
+    until(&mut host, &mut guest, |h, g| {
+        h.lock_holder_on(0, 3, 4).is_some() && g.doc.collab.my_lock == Some((0, 3, 4))
+    });
+
+    host.sel = (0, 4);
+    host.sel_end = (3, 4);
+    host.select_special(SpecialTarget::VisibleCells);
+    host.clip_paste(false, Some("999".into()));
+    assert!(host.status.contains("正在编辑 E4"), "{}", host.status);
+    assert_eq!(host.wb.sheet(0).value(0, 4), Value::Number(50.0), "atomic reject keeps E1");
+    assert_eq!(guest.wb.sheet(0).value(0, 4), Value::Number(50.0));
+}
+
+#[test]
+fn multi_select_paste_fragmented_scale_cow_threshold_and_oversized_cap() {
+    use crate::wps_menus::SpecialTarget;
+
+    let _env = TestEnv::new("multi-select-paste-scale-cap");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+
+    // 1) Fragmented alternating hidden/visible rows (5,000 rows -> 2,500 disjoint visible rects)
+    //    spanning 2 cols (5,000 visible cells): must resolve & paste in O(N log N) without hanging.
+    {
+        let sh = app.wb.sheet_mut(0);
+        for r in (1..5_000u32).step_by(2) {
+            sh.hidden_rows_user.insert(r);
+            sh.set(r, 0, number(-1.0));
+        }
+        sh.set(0, 5, number(123.0));
+    }
+    app.sel = (0, 5);
+    app.sel_end = (0, 5);
+    app.clip_copy(false, &ctx);
+    let stamp = app.clipboard.clip_stamp.clone();
+
+    app.sel = (0, 0);
+    app.sel_end = (4_999, 1);
+    app.select_special(SpecialTarget::VisibleCells);
+    assert_eq!(app.doc.view.extra_sel.len(), 2_499);
+    let t0 = std::time::Instant::now();
+    app.clip_paste(true, stamp.clone());
+    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "fragmented paste took {:?}", t0.elapsed());
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(123.0));
+    assert_eq!(app.wb.sheet(0).value(4_998, 1), Value::Number(123.0));
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(-1.0));
+    assert_eq!(app.wb.sheet(0).value(4_999, 0), Value::Number(-1.0));
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).value(4_998, 1), Value::Empty);
+    assert!(app.apply_undo(true));
+    assert_eq!(app.wb.sheet(0).value(4_998, 1), Value::Number(123.0));
+
+    // 2) Oversized multi-selection (>500k cells) rejects cleanly without OOM or partial write.
+    let undo_before = app.undo.depth();
+    app.sel = (0, 10);
+    app.sel_end = (300_000, 10);
+    app.doc.view.extra_sel = vec![(0, 11, 300_000, 11)]; // 600,002 cells > 500,000 cap
+    app.clip_paste(true, stamp);
+    assert!(app.status.contains("50 万"), "{}", app.status);
+    assert_eq!(app.undo.depth(), undo_before);
+    assert_eq!(app.wb.sheet(0).value(0, 10), Value::Empty);
+}

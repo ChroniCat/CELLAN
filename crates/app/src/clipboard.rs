@@ -13,6 +13,7 @@ mod run_history;
 pub(crate) use run_history::PasteRunHistory;
 pub(crate) mod cut;
 mod notes;
+pub(crate) mod multi_paste;
 mod office;
 mod paste;
 mod sparse;

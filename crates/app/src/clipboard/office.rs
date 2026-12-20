@@ -195,6 +195,9 @@ impl SheetApp {
         if block.is_empty() {
             return false;
         }
+        if !self.doc.view.extra_sel.is_empty() {
+            return self.paste_office_block_multi(block);
+        }
         let (r0, c0) = self.sel;
         // 统一按 HTML 表格占位规则计算每格的真实 (rel_r, rel_c)，确保 rowspan 覆盖的下方列自动右移，不左偏覆盖
         let mut occupied: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
@@ -539,6 +542,186 @@ impl SheetApp {
         if std::env::var_os("SC_CLIP_LOG").is_some() {
             eprintln!("[paste] office 块 {rows}x{cols}");
         }
+        true
+    }
+
+    fn paste_office_block_multi(&mut self, block: &office_clipboard::OfficeBlock) -> bool {
+        let mut occupied: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+        let mut placements: Vec<(usize, usize, u32, u32)> =
+            Vec::with_capacity(block.rows.iter().map(Vec::len).sum());
+        let mut max_rows: u64 = 0;
+        let mut max_cols: u64 = 0;
+        let mut compact_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for (ri, row) in block.rows.iter().enumerate() {
+            let rel_r = ri as u32;
+            let mut rel_c = 0u32;
+            for (ci, cell) in row.iter().enumerate() {
+                if !occupied.is_empty() {
+                    while occupied.contains(&(rel_r, rel_c)) {
+                        rel_c = rel_c.saturating_add(1);
+                    }
+                }
+                let rs = cell.rowspan.max(1);
+                let cs = cell.colspan.max(1);
+                let end_r = u64::from(rel_r).saturating_add(u64::from(rs));
+                let end_c = u64::from(rel_c).saturating_add(u64::from(cs));
+                if end_r > 1_048_576 || end_c > 16_384 {
+                    self.status = "粘贴区域超过工作表边界或单次 50 万格上限".into();
+                    return true;
+                }
+                max_rows = max_rows.max(end_r);
+                max_cols = max_cols.max(end_c);
+                placements.push((ri, ci, rel_r, rel_c));
+                if rs > 1 || cs > 1 {
+                    compact_merges.push((rel_r, rel_c, rel_r + rs - 1, rel_c + cs - 1));
+                    for dr in 1..rs {
+                        for dc in 0..cs {
+                            occupied.insert((rel_r + dr, rel_c + dc));
+                        }
+                    }
+                }
+                rel_c = rel_c.saturating_add(cs);
+            }
+        }
+        if max_rows == 0 || max_cols == 0 {
+            return false;
+        }
+        let max_cells = if self.net.is_some() || self.doc.collab.room_lost {
+            200_000u64
+        } else {
+            sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
+        };
+        if max_rows.saturating_mul(max_cols) > max_cells {
+            self.status = "粘贴区域超过工作表边界或单次上限".into();
+            return true;
+        }
+        let (rows, cols) = (max_rows as usize, max_cols as usize);
+        let date_system = self.wb.date_system;
+        let mut paste_styles = self.wb.styles.clone();
+        let mut style_cache: std::collections::HashMap<OfficeStyleKey<'_>, Option<u16>> =
+            std::collections::HashMap::new();
+        let mut matrix = vec![vec![(Cell::default(), 0u16); cols]; rows];
+        let parse_office_num = |s: &str| -> Result<f64, std::num::ParseFloatError> {
+            if s.as_bytes().contains(&b',') {
+                s.replace(',', "").parse::<f64>()
+            } else {
+                s.parse::<f64>()
+            }
+        };
+        for &(ri, ci, rel_r, rel_c) in &placements {
+            let cell = &block.rows[ri][ci];
+            let text = cell.text.trim();
+            let mut base_id = 0u16;
+            let value = if cell.formula.is_some() {
+                match cell.kind {
+                    0 => parse_office_num(text)
+                        .map(Value::Number)
+                        .unwrap_or(Value::Empty),
+                    2 => Value::Bool(text == "1" || text.eq_ignore_ascii_case("true")),
+                    4 => sheetcore::formula::ErrKind::from_text(text)
+                        .map(Value::Error)
+                        .unwrap_or(Value::Text(text.into())),
+                    _ => {
+                        if text.is_empty() {
+                            Value::Empty
+                        } else {
+                            Value::Text(text.into())
+                        }
+                    }
+                }
+            } else if let Some(raw) = cell.raw.as_deref() {
+                if raw.is_empty() {
+                    Value::Empty
+                } else if cell.kind == 2 {
+                    Value::Bool(raw == "1" || raw.eq_ignore_ascii_case("true"))
+                } else if cell.kind == 0 {
+                    match parse_office_num(raw) {
+                        Ok(n) => Value::Number(n),
+                        Err(_) => Value::Text(raw.into()),
+                    }
+                } else {
+                    Value::Text(raw.into())
+                }
+            } else if text.is_empty() {
+                Value::Empty
+            } else if cell.kind == 4 {
+                sheetcore::formula::ErrKind::from_text(text)
+                    .map(Value::Error)
+                    .unwrap_or_else(|| Value::Text(text.into()))
+            } else if cell.kind == 3 {
+                match sheetcore::clipboard_xmlss::iso_to_serial(date_system, text) {
+                    Some((serial, _)) => {
+                        if cell.num_format.trim().is_empty() {
+                            base_id = paste_styles.intern(sheetcore::style::CellStyle {
+                                format: "yyyy-mm-dd".into(),
+                                ..Default::default()
+                            });
+                        }
+                        Value::Number(serial)
+                    }
+                    None => Value::Text(text.into()),
+                }
+            } else if cell.kind == 0 {
+                match parse_office_num(text) {
+                    Ok(n) => Value::Number(n),
+                    Err(_) => Value::Text(text.into()),
+                }
+            } else {
+                Value::Text(text.into())
+            };
+            let cache_key = OfficeStyleKey::from_cell(base_id, cell);
+            let sid = match style_cache.get(&cache_key).copied() {
+                Some(cached) => cached.unwrap_or(base_id),
+                None => {
+                    let resolved = cache_key.resolve(&mut paste_styles);
+                    style_cache.insert(cache_key, resolved);
+                    resolved.unwrap_or(base_id)
+                }
+            };
+            matrix[rel_r as usize][rel_c as usize] = (
+                Cell {
+                    value,
+                    formula: cell.formula.as_deref().map(Into::into),
+                },
+                sid,
+            );
+        }
+        let cross_book = Some(self.cross_book_session_for_xmlss());
+        let policy = sheetcore::transfer::CellTransferPolicy::for_op(
+            sheetcore::transfer::TransferOpKind::PasteAll,
+        );
+        let source = super::multi_paste::MultiPasteSource {
+            sheet: self.sheet_idx,
+            policy,
+            matrix: &matrix,
+            pre_transpose_tile: (rows as u32, cols as u32),
+            source_styles: &paste_styles,
+            styles_already_in_wb: false,
+            coords: None,
+            xmlss_formulas: false,
+            ps_op: 0,
+            transpose: false,
+            skip_blanks: false,
+            handle_merges: true,
+            compact_merges: &compact_merges,
+            clear_added_merge_interiors: true,
+            dynamic_anchors: None,
+            copied_runs: None,
+            clip_cf: None,
+            clip_dv: None,
+            clip_notes: &[],
+            clip_threads: &[],
+            comments_only_notes: None,
+            comments_only_threads: None,
+            src_col_widths: &[],
+        };
+        let _ = self.paste_multi_selection_exec(
+            source,
+            cross_book,
+            "从 Excel 粘贴",
+            "已粘贴 Excel 区域到",
+            "Pasted Excel block",
+        );
         true
     }
 

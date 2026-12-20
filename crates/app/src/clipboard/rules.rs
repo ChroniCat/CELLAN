@@ -194,6 +194,128 @@ impl CopiedRules {
         self.install_blocks(sh, incoming);
     }
 
+    pub(crate) fn touches_multi(
+        &self,
+        dest: &CfSheet,
+        target: &sheetcore::transfer::MultiPasteTarget,
+        tile: (u32, u32),
+        transpose: bool,
+        mask: Option<&[Rect]>,
+    ) -> bool {
+        if !self.is_empty()
+            && (mask.is_none()
+                || self.blocks.iter().any(|(_, b)| {
+                    !target
+                        .map_source_rects(&b.ranges, tile, transpose, mask)
+                        .is_empty()
+                }))
+        {
+            return true;
+        }
+        if dest.blocks.is_empty() {
+            return false;
+        }
+        let cuts = match mask {
+            Some(m) => std::borrow::Cow::Borrowed(m),
+            None => std::borrow::Cow::Owned(target.disjoint_physical_rects()),
+        };
+        dest.blocks
+            .iter()
+            .flat_map(|b| &b.ranges)
+            .any(|&rect| touches_cuts(rect, &cuts))
+    }
+
+    pub(crate) fn build_pasted_multi(
+        &self,
+        dest: &CfSheet,
+        sheet_name: &str,
+        target: &sheetcore::transfer::MultiPasteTarget,
+        tile: (u32, u32),
+        transpose: bool,
+        mask: Option<&[Rect]>,
+    ) -> CfSheet {
+        let mut out = dest.clone();
+        let cuts = match mask {
+            Some(m) => m.to_vec(),
+            None => target.disjoint_physical_rects(),
+        };
+        for block in &mut out.blocks {
+            let Some(&(ar, ac, _, _)) = block.ranges.first() else {
+                continue;
+            };
+            block.ranges = remaining_ranges(&block.ranges, &cuts);
+            if let Some(&(r, c, _, _)) = block.ranges.first() {
+                crate::cell_edit_ops::translate_cf_rules(
+                    &mut block.rules,
+                    i64::from(r) - i64::from(ar),
+                    i64::from(c) - i64::from(ac),
+                    sheet_name,
+                );
+            }
+        }
+        out.blocks.retain(|b| !b.ranges.is_empty());
+
+        let mut incoming = Vec::new();
+        for ((ar, ac), block) in &self.blocks {
+            let ranges = target.map_source_rects(&block.ranges, tile, transpose, mask);
+            if let Some(&(r, c, _, _)) = ranges.first() {
+                let mut rules = block.rules.clone();
+                crate::cell_edit_ops::translate_cf_rules(
+                    &mut rules,
+                    i64::from(r) - i64::from(*ar),
+                    i64::from(c) - i64::from(*ac),
+                    sheet_name,
+                );
+                incoming.push(CfBlock {
+                    ranges,
+                    rules,
+                    pivot: false,
+                });
+            }
+        }
+        if !incoming.is_empty() {
+            let dxf_map: Vec<_> = self
+                .dxfs
+                .iter()
+                .map(|d| {
+                    if let Some(i) = out.dxfs.iter().position(|v| v == d) {
+                        return i;
+                    }
+                    out.dxfs.push(d.clone());
+                    out.dxfs.len() - 1
+                })
+                .collect();
+            let max_priority = out
+                .blocks
+                .iter()
+                .flat_map(|b| &b.rules)
+                .map(|r| r.priority)
+                .max()
+                .unwrap_or(0);
+            let mut ordered: Vec<_> = incoming
+                .iter()
+                .enumerate()
+                .flat_map(|(bi, b)| {
+                    b.rules.iter().enumerate().map(move |(ri, r)| {
+                        (
+                            if r.priority == 0 { u32::MAX } else { r.priority },
+                            bi,
+                            ri,
+                        )
+                    })
+                })
+                .collect();
+            ordered.sort_unstable();
+            for (idx, (_, bi, ri)) in ordered.into_iter().enumerate() {
+                let rule = &mut incoming[bi].rules[ri];
+                rule.kind.remap_dxf(&dxf_map);
+                rule.priority = max_priority.saturating_add(idx as u32 + 1);
+            }
+            out.blocks.extend(incoming);
+        }
+        out
+    }
+
     pub(crate) fn remove_from_source(
         sh: &mut Sheet,
         rect: Rect,
