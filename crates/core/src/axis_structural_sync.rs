@@ -4206,6 +4206,11 @@ impl SubtotalPatch {
             .get(sheet)
             .ok_or_else(|| "目标工作表不存在".to_string())?;
         check_subtotal_region_conflicts(wb, sheet, region)?;
+        if matches!(intent, SubtotalIntent::Apply { .. })
+            && crate::subtotal::region_intersects_active_filter(sh, region)
+        {
+            return Err(crate::subtotal::FILTER_CONFLICT.into());
+        }
 
         let old_rows = find_subtotal_summary_rows(sh, region.0 + 1, region.2, region.1, region.3);
         let will_delete_old = match intent {

@@ -216,7 +216,13 @@ impl SheetApp {
                 else if let Some(sh) = self.wb.sheets.get(clip.sheet) { sh }
                 else { self.status = "找不到复制列宽的工作表".into(); return };
             let height = clip.source_rows.as_ref().map_or(last_row - first_row + 1, |rows| rows.len() as u32);
-            let width = if self.dialogs.cell_sheet.ps_transpose { height } else { last_col - first_col + 1 };
+            let width = if self.dialogs.cell_sheet.ps_transpose {
+                height
+            } else {
+                clip.source_cols
+                    .as_ref()
+                    .map_or(last_col - first_col + 1, |cols| cols.len() as u32)
+            };
             if !self.doc.view.extra_sel.is_empty() {
                 if width == 0 || width > sheetcore::sync::MAX_COLS {
                     self.status = "选择性粘贴超出工作表行列边界".into();
@@ -225,7 +231,7 @@ impl SheetApp {
                 let widths: Vec<f32> = (0..width)
                     .map(|j| {
                         source.cols.size(if self.dialogs.cell_sheet.ps_transpose {
-                            first_col
+                            clip.source_col(0)
                         } else {
                             clip.source_col(j as usize)
                         })
@@ -234,14 +240,30 @@ impl SheetApp {
                 let _ = self.paste_multi_selection_col_widths(&widths);
                 return;
             }
-            if width == 0 || c0.saturating_add(width) > sheetcore::sync::MAX_COLS {
-                self.status = "选择性粘贴超出工作表行列边界".into(); return;
-            }
+            let si = self.sheet_idx;
+            let Some(mapped_cols) =
+                sheetcore::transfer::MappedCols::from_sheet_anchor_visible(self.wb.sheet(si), c0, width)
+            else {
+                self.status = "选择性粘贴超出工作表行列边界".into();
+                return;
+            };
             // Paste Widths changes the entire columns, independent of selected row
             // count. Check column-format permission and all leases on these columns.
-            let widths: Vec<_> = (0..width).map(|j| source.cols.size(if self.dialogs.cell_sheet.ps_transpose { first_col } else { first_col+j })).collect();
-            let si = self.sheet_idx;
-            if !self.preflight_paste_widths(c0, width) { return; }
+            let widths: Vec<_> = (0..width)
+                .map(|j| {
+                    source.cols.size(if self.dialogs.cell_sheet.ps_transpose {
+                        clip.source_col(0)
+                    } else {
+                        clip.source_col(j as usize)
+                    })
+                })
+                .collect();
+            for run in mapped_cols.runs() {
+                if !self.preflight_paste_widths(run.phys_start, run.len()) {
+                    return;
+                }
+            }
+            let target_cols: Vec<u32> = (0..width).map(|j| mapped_cols.at(j)).collect();
             let was_shared_only = self.only_shared_cell_edits();
             let layout_ok_before = {
                 let sh = self.wb.sheet(si);
@@ -249,27 +271,31 @@ impl SheetApp {
             };
             let sh = self.wb.sheet_mut(si);
             let prior_revision = sh.cols.revision();
-            let before_widths: Vec<(u32, Option<f32>, Option<f32>)> = widths
+            let before_widths: Vec<(u32, Option<f32>, Option<f32>)> = target_cols
                 .iter()
-                .enumerate()
-                .map(|(j, &w)| {
-                    let col = c0 + j as u32;
+                .zip(&widths)
+                .map(|(&col, &w)| {
                     let old = sh.cols.size(col);
                     (col, Some(old), Some(w))
                 })
                 .collect();
-            let sync_widths: Vec<(u32, f32)> = widths
+            let sync_widths: Vec<(u32, f32)> = target_cols
                 .iter()
-                .enumerate()
-                .map(|(j, &w)| (c0 + j as u32, w))
+                .zip(&widths)
+                .map(|(&col, &w)| (col, w))
                 .collect();
-            sh.cols.set_many((c0..).zip(widths));
+            sh.cols.set_many(target_cols.iter().copied().zip(widths));
             if prior_revision != sh.cols.revision() {
                 sh.layout_dirty = true;
                 if self.net.is_some() {
                     let synced = self.send_ordered_sheet_meta(si, sheetcore::sync::SheetMetaKind::ColWidths(sync_widths));
                     self.mark_sheet_layout_synced(si, synced && layout_ok_before);
                 }
+                let changed_cols: Vec<u32> = before_widths
+                    .iter()
+                    .filter(|&&(_, b, a)| b != a)
+                    .map(|&(col, _, _)| col)
+                    .collect();
                 self.commit_meta_tx(
                     "粘贴列宽",
                     (si, r0, c0),
@@ -284,6 +310,9 @@ impl SheetApp {
                 );
                 if was_shared_only && self.is_delegated_collab_client() {
                     self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                }
+                if !changed_cols.is_empty() {
+                    let _ = self.sync_wrap_rows_for_cols(&changed_cols, None, self.undo.top_undo_id());
                 }
             }
             self.editor.last_paste = None;
@@ -317,6 +346,14 @@ impl SheetApp {
                     self.status = crate::i18n::pick(
                         "整列不支持粘贴到多个不连续区域，请先选中具体数据区域后再复制",
                         "Whole columns cannot be pasted into multiple non-contiguous selections",
+                    )
+                    .into();
+                    return;
+                }
+                if clip.source_rows.is_none() && !self.wb.sheet(self.sheet_idx).hidden_rows.is_empty() {
+                    self.status = crate::i18n::pick(
+                        "目标工作表存在筛选隐藏行，不支持整列粘贴，请取消筛选或复制具体数据区域",
+                        "Cannot paste whole columns onto a sheet with filter-hidden rows; clear the filter or copy a bounded range",
                     )
                     .into();
                     return;
@@ -1181,6 +1218,9 @@ impl SheetApp {
         let mut before_runs = super::PasteRunHistory::capture(&self.wb,txn.iter());
         let mut wire_styles = Vec::new();
         let mut touched = Vec::new();
+        let collect_wrap_cells = !policy.is_metadata_only()
+            && (dst_rows.is_some() || self.dialogs.cell_sheet.ps_skip_blanks);
+        let mut wrap_cells: Vec<(u32, u32)> = Vec::new();
         let mut no_border_cache: std::collections::HashMap<u16, u16> = std::collections::HashMap::new();
         let mut fmt_merge_cache: std::collections::HashMap<(u16, u16), u16> = std::collections::HashMap::new();
         let before_links = self.wb.capture_external_links();
@@ -1244,6 +1284,9 @@ impl SheetApp {
                 }
                 if policy.is_metadata_only() {
                     continue;
+                }
+                if collect_wrap_cells && wrap_cells.len() < 65_536 {
+                    wrap_cells.push((r, c));
                 }
                 let mut cell = self
                     .wb
@@ -1523,6 +1566,19 @@ impl SheetApp {
                     self.mark_note_undo_edit_record_metadata_synced(ne, &special_rec_cov_before);
                 }
                 let _ = self.certify_delegated_edit(sent_owners || !touched.is_empty());
+            }
+            if !policy.is_metadata_only() && rows > 0 && cols > 0 {
+                let undo_id = self.undo.top_undo_id();
+                if collect_wrap_cells {
+                    if !wrap_cells.is_empty() {
+                        let _ = self.sync_edited_cells_for_wrap(&wrap_cells, None, undo_id);
+                    }
+                } else {
+                    self.sync_rect_for_wrap(
+                        (r0, c0, target_last_row, c0.saturating_add(cols.saturating_sub(1))),
+                        undo_id,
+                    );
+                }
             }
         }
         self.editor.last_paste = None;

@@ -2140,7 +2140,7 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/data_reorder.rs", 2),
     ("crates/app/src/document_tasks.rs", 1),
     ("crates/app/src/headless_probes.rs", 3),
-    ("crates/app/src/main.rs", 3),
+    ("crates/app/src/main.rs", 2),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
     ("crates/app/src/recovery/panel.rs", 1), // RestoreWorker::load 恢复快照标记 dirty
@@ -2184,7 +2184,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/grid/headers.rs", 1),
     ("crates/app/src/headless_probes.rs", 16),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 7), // 仅在线 self.wb；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 5), // 仅在线 self.wb；preview/snapshot 已豁免
     ("crates/app/src/note_editor_dialog.rs", 7),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui.rs", 1),

@@ -1925,6 +1925,28 @@ impl FilteredSheetBuilder {
     }
 }
 
+fn clipped_hidden_intervals(
+    set: &crate::layout::HiddenIndices,
+    r1: u32,
+    r2: u32,
+) -> impl Iterator<Item = (u32, u32)> + '_ {
+    let ivs = set.intervals();
+    let first = ivs.partition_point(|&(_, hi)| hi < r1);
+    ivs[first..]
+        .iter()
+        .take_while(move |&&(lo, _)| lo <= r2)
+        .map(move |&(lo, hi)| (lo.max(r1), hi.min(r2)))
+}
+
+fn hidden_equal_in_range(
+    a: &crate::layout::HiddenIndices,
+    b: &crate::layout::HiddenIndices,
+    r1: u32,
+    r2: u32,
+) -> bool {
+    a == b || clipped_hidden_intervals(a, r1, r2).eq(clipped_hidden_intervals(b, r1, r2))
+}
+
 impl Sheet {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -3607,6 +3629,8 @@ impl Sheet {
         snapshot.threads = self.threads.clone();
         snapshot.hyperlinks = self.hyperlinks.clone();
         snapshot.rich = self.rich.clone();
+        snapshot.hidden_rows = self.hidden_rows.clone();
+        snapshot.hidden_rows_user = self.hidden_rows_user.clone();
         snapshot
     }
 
@@ -3616,6 +3640,7 @@ impl Sheet {
             && self.row_styles == source.row_styles && self.col_styles == source.col_styles
             && self.merges == source.merges && self.arrays == source.arrays && self.spilled == source.spilled
             && self.notes == source.notes && self.threads == source.threads && self.hyperlinks == source.hyperlinks && self.rich == source.rich
+            && self.hidden_rows == source.hidden_rows && self.hidden_rows_user == source.hidden_rows_user
     }
 
     /// CSV writes cells, while a sort also depends on cached values and formats.
@@ -3694,6 +3719,8 @@ impl Sheet {
             && axis_matches(&self.row_styles, &before.row_styles, r1, r2)
             && axis_matches(&self.col_styles, &before.col_styles, c1, c2)
             && !self.styles.changed_keys(&before.styles).chain(before.styles.changed_keys(&self.styles)).any(inside)
+            && hidden_equal_in_range(&self.hidden_rows, &before.hidden_rows, r1, r2)
+            && hidden_equal_in_range(&self.hidden_rows_user, &before.hidden_rows_user, r1, r2)
     }
 
     /// Carry concurrent edits outside a validated operation into its prepared COW pages.
@@ -3777,6 +3804,14 @@ impl Sheet {
                 prepared.set_dynamic_formula_declaration(k.row, k.col, live.contains(k));
             }
         }
+        if self.hidden_rows_user != before.hidden_rows_user {
+            let mut rebased = self.hidden_rows_user.clone();
+            rebased.remove_range(r1, r2);
+            for (lo, hi) in clipped_hidden_intervals(&prepared.hidden_rows_user, r1, r2) {
+                rebased.insert_range(lo, hi);
+            }
+            prepared.hidden_rows_user = rebased;
+        }
     }
 
     /// Install validated and rebased sort results. CSV and replacement use their
@@ -3789,6 +3824,11 @@ impl Sheet {
             for k in old.symmetric_difference(new) {
                 self.set_dynamic_formula_declaration(k.row, k.col, new.contains(k));
             }
+        }
+        if result.layout_dirty && self.hidden_rows_user != result.hidden_rows_user {
+            std::mem::swap(&mut self.hidden_rows_user, &mut result.hidden_rows_user);
+            self.layout_dirty = true;
+            self.bump_display_style_revision();
         }
     }
 

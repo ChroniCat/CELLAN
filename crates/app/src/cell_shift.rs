@@ -2232,6 +2232,17 @@ impl SheetApp {
             return Ok(self.status.clone());
         }
         let sheet = intent.sheet();
+        if let sheetcore::room_tx::SubtotalIntent::Apply { region, .. } = &intent
+            && self
+                .wb
+                .sheets
+                .get(sheet)
+                .is_some_and(|sh| sheetcore::subtotal::region_intersects_active_filter(sh, *region))
+        {
+            let msg = sheetcore::subtotal::FILTER_CONFLICT.to_string();
+            self.status = msg.clone();
+            return Err(msg);
+        }
         let preview = self
             .wb
             .sheets

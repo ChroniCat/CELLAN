@@ -6108,9 +6108,18 @@ impl SheetApp {
             fixed_widths: fixed,
             col_modes: parse_col_modes(&dlg.col_modes),
         };
+        let si = self.sheet_idx;
+        if self.wb.sheet(si).hidden_rows.intersects_range(r1, r2) {
+            self.status = crate::i18n::pick(
+                "目标区域包含筛选隐藏行，请先取消筛选后再执行分列",
+                "Cannot run Text to Columns on a range containing filter-hidden rows; clear the filter first",
+            )
+            .into();
+            return;
+        }
         // 单次流式规划：超限立即中止，未超限直接复用已拆结果（消除 dry_run + apply 重复拆分两遍）
         let plan = match sheetcore::data_tools::plan_text_to_columns(
-            self.wb.sheet(self.sheet_idx),
+            self.wb.sheet(si),
             (r1, c1, r2, c2),
             &opts,
             Some(sheetcore::data_tools::MAX_SPLIT_OUTPUT_CELLS),
@@ -6125,22 +6134,38 @@ impl SheetApp {
             self.status = "选区内没有可分列的数据".into();
             return;
         };
-        // 分列会向右写出 width 列：权限门禁和撤销都必须覆盖选区与目标展开后的区域
+        if self.wb.sheet(si).hidden_rows.intersects_range(dst_r1, dst_r2) {
+            self.status = crate::i18n::pick(
+                "分列目标区域包含筛选隐藏行，请先取消筛选或更换目标位置",
+                "Text to Columns destination intersects filter-hidden rows; clear the filter or choose another destination",
+            )
+            .into();
+            return;
+        }
+        // 分列会向右写出 width 列并整体右移右侧原有列：权限门禁和撤销都必须覆盖完整展开区域
         if (dst_r2 - dst_r1 + 1) as u64 * (dst_c2 - dst_c1 + 1) as u64
             > sheetcore::data_tools::MAX_SPLIT_OUTPUT_CELLS
         {
             self.status = "分列展开后超过 20 万格，请分批处理".into();
             return;
         }
-        if self.rect_overlaps_any_pivot(self.sheet_idx, (dst_r1, dst_c1, dst_r2, dst_c2)) {
+        if self.rect_overlaps_any_pivot(si, (dst_r1, dst_c1, dst_r2, dst_c2)) {
             self.status = "分列目标区域包含数据透视表，无法执行".into();
             return;
         }
-        let keys = sheetcore::undo::rect_keys(dst_r1, dst_c1, dst_r2, dst_c2);
-        if !self.write_preflight(&keys, "分列") {
+        let overwritten = plan.preview.overwritten;
+        let split_paste = plan.into_sheet_paste_intent(self.wb.sheet(si), si);
+        let mut req = crate::tx_exec::AccessRequirements::for_sheet(si)
+            .with_content_rect((dst_r1, dst_c1, dst_r2, dst_c2));
+        if split_paste.has_style_or_rich_change {
+            req = req.with_format_cells();
+        }
+        if self.preflight_access(&req, "分列").is_err() {
             return;
         }
-        let overwritten = plan.preview.overwritten;
+        if split_paste.has_thread_change && !self.thread_change_allowed(true) {
+            return;
+        }
         if overwritten > 0 && self.dialogs.data.split_confirm != Some((self.doc_gen, overwritten)) {
             self.dialogs.data.split_confirm = Some((self.doc_gen, overwritten));
             self.status = format!(
@@ -6150,28 +6175,22 @@ impl SheetApp {
             return;
         }
         self.dialogs.data.split_confirm = None;
-        let txn = self.txn_begin(&keys);
-        let report = plan.apply(
-            self.wb.sheet_mut(self.sheet_idx),
-        );
-        let n = report.width;
-        if !report.date_cells.is_empty() {
-            let mut st = sheetcore::style::CellStyle::default();
-            st.format = "yyyy-mm-dd".into();
-            let id = self.wb.styles.intern(st);
-            for (r, c) in &report.date_cells {
-                self.wb.sheet_mut(self.sheet_idx).set_style(*r, *c, id);
+        let n = split_paste.report.width;
+        match self.execute_sheet_paste_edit(split_paste.intent, &req, "分列", (si, dst_r1, dst_c1)) {
+            Ok(crate::tx_exec::ValuesBatchOutcome::Committed(_))
+            | Ok(crate::tx_exec::ValuesBatchOutcome::NoOp) => {
+                self.status = if n <= 1 {
+                    "没有找到分隔符".into()
+                } else {
+                    format!("已分成 {n} 列")
+                };
+            }
+            Ok(crate::tx_exec::ValuesBatchOutcome::QueuedInRoom) => {}
+            Err(sheetcore::tx::TxError::WriteBlocked | sheetcore::tx::TxError::CollabRejected) => {}
+            Err(err) => {
+                self.status = err.message().into();
             }
         }
-        self.txn_end("分列", txn);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.recalc_all_and_deps_adaptive();
-        self.status = if n <= 1 {
-            "没有找到分隔符".into()
-        } else {
-            format!("已分成 {n} 列")
-        };
     }
 
     /// 打印预览：按页面设置分页，把每一页画成一张纸

@@ -730,6 +730,14 @@ impl SheetApp {
             return;
         }
         let si = self.sheet_idx;
+        if !self.wb.sheet(si).hidden_rows.is_empty() {
+            self.status = crate::i18n::pick(
+                "目标工作表存在筛选隐藏行，不支持整列粘贴，请取消筛选或复制具体数据区域",
+                "Cannot paste whole columns onto a sheet with filter-hidden rows; clear the filter or copy a bounded range",
+            )
+            .into();
+            return;
+        }
         let Some(transfer_plan) =
             CellTransferPlan::for_whole_columns(values_only, None, si, first, last, dest)
         else {
@@ -1702,5 +1710,75 @@ mod tests {
         assert_eq!(app.wb.sheets[0].value(5, 14), Value::Number(36.0));
         app.do_undo(false);
         assert_eq!(app.wb.sheets[0].value(0, 14), Value::Empty);
+    }
+
+    #[test]
+    fn paste_full_columns_rejects_filtered_destination_without_overwriting_hidden_rows() {
+        let _env = TestEnv::new("paste-full-cols-filtered-dest");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        crate::clear_test_clipboard();
+        app.wb.sheets.push(sheetcore::Sheet::new("Dest"));
+        {
+            let src = app.wb.sheet_mut(0);
+            src.set(0, 0, num(10.0));
+            src.set(1, 0, num(20.0));
+            src.set(2, 0, num(30.0));
+        }
+        {
+            let dst = app.wb.sheet_mut(1);
+            dst.set(0, 0, num(100.0));
+            dst.set(1, 0, num(999.0)); // filter-hidden row
+            dst.set(2, 0, num(300.0));
+            dst.hidden_rows.insert(1);
+        }
+
+        // Copy full unfiltered column A on sheet 0.
+        app.switch_sheet_view(0);
+        app.sel = (0, 0);
+        app.sel_end = (ROWS - 1, 0);
+        app.clip_copy(false, &ctx);
+        let stamp = app.clipboard.clip_stamp.clone();
+
+        // Attempt whole-column paste (all, values-only, and direct `paste_full_columns`) onto filtered sheet 1.
+        app.switch_sheet_view(1);
+        app.sel = (0, 0);
+        app.sel_end = (ROWS - 1, 0);
+        app.wb.dirty = false;
+        let gen0 = app.doc_gen;
+        let undo0 = app.undo.depth();
+
+        app.clip_paste(false, stamp.clone());
+        assert!(app.status.contains("筛选") || app.status.contains("filter"), "{}", app.status);
+        assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(100.0));
+        assert_eq!(app.wb.sheet(1).value(1, 0), Value::Number(999.0), "hidden row MUST stay untouched");
+        assert_eq!(app.wb.sheet(1).value(2, 0), Value::Number(300.0));
+        assert!(!app.wb.dirty);
+        assert_eq!(app.doc_gen, gen0);
+        assert_eq!(app.undo.depth(), undo0);
+
+        app.clip_paste(true, stamp.clone());
+        assert!(app.status.contains("筛选") || app.status.contains("filter"), "{}", app.status);
+        assert_eq!(app.wb.sheet(1).value(1, 0), Value::Number(999.0));
+        assert!(!app.wb.dirty);
+        assert_eq!(app.doc_gen, gen0);
+        assert_eq!(app.undo.depth(), undo0);
+
+        // Direct `paste_full_columns` guard must also reject without mutation.
+        let src_book = app.wb.clone();
+        app.paste_full_columns(&src_book, 0, 0, true);
+        assert!(app.status.contains("筛选") || app.status.contains("filter"), "{}", app.status);
+        assert_eq!(app.wb.sheet(1).value(1, 0), Value::Number(999.0));
+        assert!(!app.wb.dirty);
+        assert_eq!(app.doc_gen, gen0);
+        assert_eq!(app.undo.depth(), undo0);
+
+        // Paste Special (Formats) on whole column onto filtered dest also rejected cleanly.
+        app.dialogs.cell_sheet.ps_kind = 3;
+        app.paste_special_apply_text(&ctx, stamp);
+        assert!(app.status.contains("筛选") || app.status.contains("filter"), "{}", app.status);
+        assert_eq!(app.wb.sheet(1).value(1, 0), Value::Number(999.0));
+        assert!(!app.wb.dirty);
+        assert_eq!(app.undo.depth(), undo0);
     }
 }

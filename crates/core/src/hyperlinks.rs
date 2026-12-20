@@ -120,6 +120,76 @@ pub(crate) fn reorder_links(
     }).collect()
 }
 
+/// Reorder hyperlink coverage using an explicit source->destination row mapping (used for
+/// filtered deduplication where filter-hidden rows stay fixed in place while visible rows compact).
+pub(crate) fn reorder_links_mapped_rows(
+    sheet: &crate::Sheet,
+    sheet_idx: usize,
+    rect: (u32, u32, u32, u32),
+    inverse: &HashMap<u32, u32>,
+) -> Vec<LinkChange> {
+    if sheet.hyperlinks.is_empty() {
+        return Vec::new();
+    }
+    let mut removed = Vec::new();
+    let mut placed = Vec::new();
+    for (&pos, link) in &sheet.hyperlinks {
+        let source = link.rect(pos);
+        let overlap = (
+            source.0.max(rect.0),
+            source.1.max(rect.1),
+            source.2.min(rect.2),
+            source.3.min(rect.3),
+        );
+        if overlap.0 > overlap.2 || overlap.1 > overlap.3 {
+            continue;
+        }
+        let (lo, hi) = (overlap.0, overlap.2);
+        let mut lines: Vec<u32> = Vec::new();
+        for row in lo..=hi {
+            if sheet.hidden_rows.contains(&row) {
+                lines.push(row);
+            } else if let Some(&dst) = inverse.get(&row) {
+                lines.push(dst);
+            }
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        for line in lines {
+            match spans.last_mut() {
+                Some((_, end)) if *end + 1 == line => *end = line,
+                _ => spans.push((line, line)),
+            }
+        }
+        if spans.as_slice() == [(lo, hi)] {
+            continue;
+        }
+        removed.push(pos);
+        let moved = spans
+            .into_iter()
+            .map(|(a, b)| (a, overlap.1, b, overlap.3));
+        for (r, c, end_r, end_c) in crate::cf::subtract_rect(&[source], overlap)
+            .into_iter()
+            .chain(moved)
+        {
+            let mut part = link.clone();
+            part.span = (end_r - r, end_c - c);
+            placed.push(((r, c), Some(part)));
+        }
+    }
+    let mut changes: std::collections::BTreeMap<_, _> =
+        removed.into_iter().map(|pos| (pos, None)).collect();
+    changes.extend(placed);
+    changes
+        .into_iter()
+        .filter_map(|(pos, after)| {
+            let before = sheet.hyperlinks.get(&pos);
+            (before != after.as_ref()).then(|| (sheet_idx, pos, before.cloned(), after))
+        })
+        .collect()
+}
+
 /// Move the hyperlinks covered by a cut, clearing links in overwritten cells.
 /// Each block maps a contiguous set of physical source rows to destination rows.
 pub fn cut_links(

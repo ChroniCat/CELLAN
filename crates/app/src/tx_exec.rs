@@ -4000,6 +4000,9 @@ impl SheetApp {
             false,
             true,
         )?;
+        if outcome.entry_id > 0 && sheet == self.sheet_idx {
+            let _ = self.sync_edited_cells_for_wrap(&[(r, c)], None, Some(outcome.entry_id));
+        }
         Ok(outcome.entry_id > 0)
     }
 
@@ -4266,6 +4269,12 @@ impl SheetApp {
                     self.mark_note_undo_edit_record_metadata_synced(rn, &rec_cov_before);
                 }
                 let _ = self.certify_delegated_edit(true);
+            }
+            if let Some((_, active_keys)) = prepared.sheets.get(&self.sheet_idx)
+                && !active_keys.is_empty()
+            {
+                let undo_id = self.undo.top_undo_id();
+                let _ = self.sync_edited_cells_for_wrap(active_keys, None, undo_id);
             }
         }
         self.status = status.clone();
