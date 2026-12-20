@@ -3730,9 +3730,16 @@ pub fn parse_cf_blocks(xml: &str) -> Vec<CfBlock> {
 }
 
 pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBook) -> Vec<CfBlock> {
+    parse_cf_blocks_with_palettes(xml, &theme.palette, &theme.indexed_palette)
+}
+
+pub(crate) fn parse_cf_blocks_with_palettes(
+    xml: &str,
+    theme_palette: &[[u8; 3]],
+    indexed: &[[u8; 3]; 64],
+) -> Vec<CfBlock> {
     let mut out: Vec<CfBlock> = Vec::new();
     let mut r = Reader::from_str(xml);
-    let indexed = crate::style_theme::DEFAULT_INDEXED_PALETTE;
     // 当前块、当前规则的临时状态
     let mut cur_block: Option<CfBlock> = None;
     let mut cur_rule: Option<(String, HashMap<String, String>)> = None;
@@ -3819,7 +3826,7 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
                     if local == "formula" {
                         text_buf.clear();
                     } else if local == "color" {
-                        if let Some(c) = crate::style_theme::resolve_color_attrs(&e, &theme.palette, &indexed) {
+                        if let Some(c) = crate::style_theme::resolve_color_attrs(&e, theme_palette, indexed) {
                             last_color = Some(c);
                             let rty = cur_rule.as_ref().and_then(|(_, at)| at.get("type").map(|t| t.as_str()));
                             if rty == Some("colorScale") {
@@ -3876,7 +3883,7 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
                     }
                 } else if depth_rule > 0 {
                     if local == "color" {
-                        if let Some(c) = crate::style_theme::resolve_color_attrs(&e, &theme.palette, &indexed) {
+                        if let Some(c) = crate::style_theme::resolve_color_attrs(&e, theme_palette, indexed) {
                             last_color = Some(c);
                             let rty = cur_rule.as_ref().and_then(|(_, at)| at.get("type").map(|t| t.as_str()));
                             if rty == Some("colorScale") {

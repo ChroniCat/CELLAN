@@ -107,12 +107,14 @@ pub fn load_layout(path: &Path) -> Result<HashMap<String, SheetLayout>> {
 
     // 2) rels：r:id → 目标文件
     let mut targets: HashMap<String, String> = HashMap::new();
+    let mut rels_xml = String::new();
     if let Some(xml) = crate::fixups::read_zip_part_string_limited(
         &mut zip,
         "xl/_rels/workbook.xml.rels",
         crate::fixups::MAX_META_PART_BYTES,
     ) {
-        let mut r = Reader::from_str(&xml);
+        rels_xml = xml;
+        let mut r = Reader::from_str(&rels_xml);
         loop {
             match r.read_event() {
                 Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.name().as_ref().ends_with("Relationship") => {
@@ -138,17 +140,31 @@ pub fn load_layout(path: &Path) -> Result<HashMap<String, SheetLayout>> {
         }
     }
 
-    // dxf 格式表（styles.xml，全局一份，挂到每张表上）
-    let mut dxfs: Vec<crate::cf::Dxf> = Vec::new();
-    let mut styles_xml = String::new();
-    if let Some(s) = crate::fixups::read_zip_part_string_limited(
-        &mut zip,
-        "xl/styles.xml",
-        crate::fixups::MAX_META_PART_BYTES,
-    ) {
-        styles_xml = s;
-        dxfs = crate::cf::parse_dxfs(&styles_xml);
+    let (styles_part, theme_part) = crate::style_theme::parse_workbook_style_theme_rels(&rels_xml);
+    let mut theme_palette = crate::style_theme::read_theme_xml_from_zip(&mut zip, theme_part.as_deref())
+        .map(|xml| crate::style_theme::parse_palette(&xml))
+        .unwrap_or_default();
+    if theme_palette.is_empty() {
+        theme_palette = crate::style_theme::DEFAULT_THEME_PALETTE.to_vec();
     }
+
+    // dxf 格式表与自定义索引色（styles.xml，全局一份，挂到每张表上）
+    let styles_xml = styles_part
+        .as_deref()
+        .and_then(|p| crate::style_theme::read_zip_text_ci(&mut zip, p))
+        .or_else(|| crate::style_theme::read_zip_text_ci(&mut zip, "xl/styles.xml"))
+        .unwrap_or_default();
+    let indexed_palette = crate::style_theme::parse_indexed_palette(&styles_xml);
+    let dxfs = if styles_xml.is_empty() {
+        Vec::new()
+    } else {
+        let theme_for_dxf = crate::style_theme::ThemeBook {
+            palette: theme_palette.clone(),
+            indexed_palette,
+            ..Default::default()
+        };
+        crate::cf::parse_dxfs_with_theme(&styles_xml, &theme_for_dxf)
+    };
 
     let mut out: HashMap<String, SheetLayout> = HashMap::new();
     for (idx, (name, rid)) in order.iter().enumerate() {
@@ -166,7 +182,13 @@ pub fn load_layout(path: &Path) -> Result<HashMap<String, SheetLayout>> {
             &entry,
             crate::fixups::MAX_SHEET_PART_BYTES,
         ) else { continue };
-        let lay = sheet_layout(&xml, &dxfs, crate::cf::dxfs_unsupported(&styles_xml));
+        let lay = sheet_layout_with_palettes(
+            &xml,
+            &dxfs,
+            crate::cf::dxfs_unsupported(&styles_xml),
+            &theme_palette,
+            &indexed_palette,
+        );
         if !lay.merges.is_empty()
             || lay.col_default.is_some()
             || !lay.col_widths.is_empty()
@@ -194,19 +216,25 @@ pub fn load_layout(path: &Path) -> Result<HashMap<String, SheetLayout>> {
     Ok(out)
 }
 
-pub(crate) fn sheet_layout(xml: &str, dxfs: &[crate::cf::Dxf], dxf_ext: bool) -> SheetLayout {
-    sheet_layout_with_theme(xml, dxfs, dxf_ext, &crate::style_theme::ThemeBook::default())
-}
-
 pub(crate) fn sheet_layout_with_theme(
     xml: &str,
     dxfs: &[crate::cf::Dxf],
     dxf_ext: bool,
     theme: &crate::style_theme::ThemeBook,
 ) -> SheetLayout {
-    let mut layout = parse_layout_with_dxfs(xml, dxfs);
+    sheet_layout_with_palettes(xml, dxfs, dxf_ext, &theme.palette, &theme.indexed_palette)
+}
+
+pub(crate) fn sheet_layout_with_palettes(
+    xml: &str,
+    dxfs: &[crate::cf::Dxf],
+    dxf_ext: bool,
+    theme_palette: &[[u8; 3]],
+    indexed_palette: &[[u8; 3]; 64],
+) -> SheetLayout {
+    let mut layout = parse_layout_with_palettes(xml, dxfs, None, theme_palette, indexed_palette);
     (layout.scenario_settings, layout.scenarios) = crate::scenarios::parse_with_settings(xml);
-    layout.cf = crate::cf::parse_cf_blocks_with_theme(xml, theme);
+    layout.cf = crate::cf::parse_cf_blocks_with_palettes(xml, theme_palette, indexed_palette);
     layout.cf_ext = crate::cf::xml_has_cf_ext(xml);
     layout.dxfs = dxfs.to_vec();
     layout.dxf_ext = dxf_ext;
@@ -228,6 +256,22 @@ pub(crate) fn parse_layout_with_filter_range(
     xml: &str,
     dxfs: &[crate::cf::Dxf],
     table_range: Option<(u32, u32, u32, u32)>,
+) -> SheetLayout {
+    parse_layout_with_palettes(
+        xml,
+        dxfs,
+        table_range,
+        &crate::style_theme::DEFAULT_THEME_PALETTE,
+        &crate::style_theme::DEFAULT_INDEXED_PALETTE,
+    )
+}
+
+pub(crate) fn parse_layout_with_palettes(
+    xml: &str,
+    dxfs: &[crate::cf::Dxf],
+    table_range: Option<(u32, u32, u32, u32)>,
+    theme_palette: &[[u8; 3]],
+    indexed_palette: &[[u8; 3]; 64],
 ) -> SheetLayout {
     #[inline]
     fn attr_cow<'a>(raw: &'a str) -> std::borrow::Cow<'a, str> {
@@ -260,12 +304,30 @@ pub(crate) fn parse_layout_with_filter_range(
     let mut freeze_x = 0u32;
     let mut saw_pane = false;
     let mut default_row_ht = 15.0f32;
+    let mut ext_depth = 0usize;
     let mut r = Reader::from_str(xml);
     loop {
         match r.read_event() {
-            Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
+            ev @ (Ok(Event::Empty(_)) | Ok(Event::Start(_))) => {
+                let is_start = matches!(&ev, Ok(Event::Start(_)));
+                let e = match &ev {
+                    Ok(Event::Empty(e)) | Ok(Event::Start(e)) => e,
+                    _ => unreachable!(),
+                };
                 let nm = e.name();
                 let name = nm.as_ref();
+                if ext_depth > 0 {
+                    if is_start {
+                        ext_depth += 1;
+                    }
+                    continue;
+                }
+                if name == "extLst" || name.ends_with(":extLst") {
+                    if is_start {
+                        ext_depth = 1;
+                    }
+                    continue;
+                }
                 // Fast-skip 95%+ of worksheet tags (`<c>`, `<v>`, `<f>`, `<t>`, `<is>`, `<r>`).
                 if matches!(name, "c" | "v" | "f" | "t" | "is" | "r") {
                     continue;
@@ -364,23 +426,12 @@ pub(crate) fn parse_layout_with_filter_range(
                             }
                         }
                     }
-                } else if name.ends_with("tabColor") {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref().ends_with("rgb") {
-                            let v = crate::model::xml_unescape(&a.value.to_string());
-                            let hex = v.trim_start_matches('#');
-                            let hex = if hex.len() == 8 { &hex[2..] } else { hex };
-                            if hex.len() == 6 {
-                                if let (Ok(r), Ok(g), Ok(b)) = (
-                                    u8::from_str_radix(&hex[0..2], 16),
-                                    u8::from_str_radix(&hex[2..4], 16),
-                                    u8::from_str_radix(&hex[4..6], 16),
-                                ) {
-                                    out.tab_color = Some([r, g, b]);
-                                }
-                            }
-                        }
-                    }
+                } else if name == "tabColor" || name.ends_with(":tabColor") {
+                    out.tab_color = crate::style_theme::resolve_color_attrs(
+                        e,
+                        theme_palette,
+                        indexed_palette,
+                    );
                 } else if name.ends_with("outlinePr") {
                     let (mut below, mut right, mut symbols) = (true, true, true);
                     for a in e.attributes().flatten() {
@@ -797,6 +848,11 @@ pub(crate) fn parse_layout_with_filter_range(
                     }
                 }
             }
+            Ok(Event::End(_)) => {
+                if ext_depth > 0 {
+                    ext_depth -= 1;
+                }
+            }
             Ok(Event::Eof) => break,
             Err(_) => break,
             _ => {}
@@ -904,11 +960,79 @@ mod tests {
         assert_eq!(parse_range("bad"), None);
     }
 
-        #[test]
+    #[test]
     fn parses_tab_color() {
         let xml = r#"<worksheet><sheetPr><tabColor rgb="0070AD47" /><outlinePr/><pageSetUpPr /></sheetPr><cols/><sheetData/></worksheet>"#;
         let lay = parse_layout(xml);
         assert_eq!(lay.tab_color, Some([0x70, 0xAD, 0x47]));
+    }
+
+    #[test]
+    fn parses_tab_color_theme_indexed_tint_and_auto() {
+        let mut custom_theme = crate::style_theme::DEFAULT_THEME_PALETTE.to_vec();
+        custom_theme[4] = [0x5B, 0x9B, 0xD5]; // WPS Office accent1
+        custom_theme[5] = [0xED, 0x7D, 0x31]; // accent2
+        let mut custom_indexed = crate::style_theme::DEFAULT_INDEXED_PALETTE;
+        custom_indexed[10] = [0x33, 0xCC, 0x99];
+
+        // 1) Base theme color (WPS "主题颜色" first row)
+        let xml_theme = r#"<worksheet><sheetPr><tabColor theme="4"/></sheetPr><sheetData/></worksheet>"#;
+        let lay = sheet_layout_with_palettes(xml_theme, &[], false, &custom_theme, &custom_indexed);
+        assert_eq!(lay.tab_color, Some([0x5B, 0x9B, 0xD5]));
+
+        // 2) Tinted theme color (WPS "主题颜色" lighter/darker rows)
+        let xml_tint = r#"<worksheet><sheetPr><tabColor theme="4" tint="0.39997558519241921"/></sheetPr><sheetData/></worksheet>"#;
+        let lay = sheet_layout_with_palettes(xml_tint, &[], false, &custom_theme, &custom_indexed);
+        assert_eq!(
+            lay.tab_color,
+            Some(crate::style_theme::tint_rgb([0x5B, 0x9B, 0xD5], 0.3999756))
+        );
+
+        // 3) Theme 0 = lt1 (white) with negative tint, Theme 1 = dk1 (black)
+        let xml_lt1 = r#"<worksheet><sheetPr><tabColor theme="0" tint="-0.15"/></sheetPr><sheetData/></worksheet>"#;
+        let lay = sheet_layout_with_palettes(xml_lt1, &[], false, &custom_theme, &custom_indexed);
+        assert_eq!(
+            lay.tab_color,
+            Some(crate::style_theme::tint_rgb([0xFF, 0xFF, 0xFF], -0.15))
+        );
+        let xml_dk1 = r#"<worksheet><sheetPr><tabColor theme="1"/></sheetPr><sheetData/></worksheet>"#;
+        let lay = sheet_layout_with_palettes(xml_dk1, &[], false, &custom_theme, &custom_indexed);
+        assert_eq!(lay.tab_color, Some([0, 0, 0]));
+
+        // 4) Indexed color (default palette + custom <indexedColors> + tint)
+        let xml_idx_def = r#"<worksheet><sheetPr><tabColor indexed="51"/></sheetPr><sheetData/></worksheet>"#;
+        let lay = parse_layout(xml_idx_def);
+        assert_eq!(lay.tab_color, Some([255, 204, 0]));
+
+        let xml_idx_custom = r#"<worksheet><sheetPr><tabColor indexed="10" tint="0.5"/></sheetPr><sheetData/></worksheet>"#;
+        let lay = sheet_layout_with_palettes(xml_idx_custom, &[], false, &custom_theme, &custom_indexed);
+        assert_eq!(
+            lay.tab_color,
+            Some(crate::style_theme::tint_rgb([0x33, 0xCC, 0x99], 0.5))
+        );
+
+        // 5) RGB + tint and prefixed non-self-closing <x:tabColor>
+        let xml_rgb_tint = r#"<x:worksheet><x:sheetPr><x:tabColor rgb="FFFF0000" tint="-0.25"></x:tabColor></x:sheetPr><x:sheetData/></x:worksheet>"#;
+        let lay = sheet_layout_with_palettes(xml_rgb_tint, &[], false, &custom_theme, &custom_indexed);
+        assert_eq!(
+            lay.tab_color,
+            Some(crate::style_theme::tint_rgb([0xFF, 0x00, 0x00], -0.25))
+        );
+
+        // 6) Auto / system indexed >= 64 -> None
+        for xml_none in [
+            r#"<worksheet><sheetPr><tabColor auto="1"/></sheetPr><sheetData/></worksheet>"#,
+            r#"<worksheet><sheetPr><tabColor indexed="64"/></sheetPr><sheetData/></worksheet>"#,
+            r#"<worksheet><sheetPr><tabColor indexed="65"/></sheetPr><sheetData/></worksheet>"#,
+        ] {
+            let lay = sheet_layout_with_palettes(xml_none, &[], false, &custom_theme, &custom_indexed);
+            assert_eq!(lay.tab_color, None, "{xml_none}");
+        }
+
+        // 7) Nested <extLst> elements must not clobber sheetPr/tabColor
+        let xml_ext = r#"<worksheet><sheetPr><tabColor theme="5"/></sheetPr><sheetData/><extLst><ext uri="{1}"><tabColor rgb="FF112233"/></ext></extLst></worksheet>"#;
+        let lay = sheet_layout_with_palettes(xml_ext, &[], false, &custom_theme, &custom_indexed);
+        assert_eq!(lay.tab_color, Some([0xED, 0x7D, 0x31]));
     }
 
 #[test]

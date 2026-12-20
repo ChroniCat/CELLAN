@@ -1250,6 +1250,7 @@ fn parse_biff_worksheet_slot(
     retain_fonts: bool,
     filter_db_range: Option<(u32, u32, u32, u32)>,
     palette: &[[u8; 3]; 64],
+    theme_palette: &[[u8; 3]],
 ) -> Result<SlotPassResult> {
     check_sheet_bof(stream, start, true)?;
     let style_id = |ixfe: u16| -> u16 { xf_ids.get(ixfe as usize).copied().unwrap_or(0) };
@@ -1892,6 +1893,10 @@ fn parse_biff_worksheet_slot(
                     sh.zoom_scale = percent;
                 }
             }
+            crate::xls_layout::SHEETEXT => {
+                sh.tab_color =
+                    crate::xls_layout::decode_sheetext_tab_color(body, palette, theme_palette);
+            }
             PANE if frozen && body.len() >= 10 => {
                 let pos = (
                     u32::from(u16le(body, 2).unwrap()),
@@ -2349,6 +2354,7 @@ fn read_biff8_masked(
     let mut text_issues = BTreeSet::new();
     let mut style_builder = BiffStyleBuilder::new();
     let mut palette = crate::xls_style::DEFAULT_PALETTE;
+    let mut theme_palette: Vec<[u8; 3]> = crate::style_theme::DEFAULT_THEME_PALETTE.to_vec();
     let mut formula_ctx = DecodeContext::default();
     let mut sst = ParsedSst::default();
     let mut saw_sst = false;
@@ -2539,6 +2545,12 @@ fn read_biff8_masked(
                         if off + 3 <= body.len() && 8 + k < palette.len() {
                             palette[8 + k] = [body[off], body[off + 1], body[off + 2]];
                         }
+                    }
+                } else if typ == crate::xls_layout::THEME {
+                    if let Some(pal) =
+                        crate::xls_layout::parse_biff_theme_palette(stream, body_start, len)
+                    {
+                        theme_palette = pal;
                     }
                 }
                 style_builder.feed_record(typ, body);
@@ -2791,6 +2803,7 @@ fn read_biff8_masked(
                 let text_fonts_mutex = &text_fonts_mutex;
                 let sheet_filter_ranges = &sheet_filter_ranges;
                 let palette = &palette;
+                let theme_palette = &theme_palette;
                 s.spawn(move || loop {
                     let ti = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if ti >= task_slots.len() {
@@ -2816,6 +2829,7 @@ fn read_biff8_masked(
                         retain_fonts,
                         sheet_filter_ranges[wi],
                         palette,
+                        theme_palette,
                     )
                     .map(|r| (slot_idx, wi, sh, r));
                     *out_slots[ti].lock().unwrap() = Some(res);
@@ -2866,6 +2880,7 @@ fn read_biff8_masked(
                 retain_fonts,
                 sheet_filter_ranges[wi],
                 &palette,
+                &theme_palette,
             )?;
             slot_results[slot_idx] = Some(pass_res);
         }

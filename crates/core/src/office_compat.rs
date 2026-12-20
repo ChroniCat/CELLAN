@@ -1380,10 +1380,8 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                         // GUTS with non-zero outline grouping levels.
                         needs_office = true;
                     }
-                    0x0862 if body.len() >= 20 => {
-                        // SHEETEXT: icvPlain at offset 16..18; 0x7F means automatic/no tab color.
-                        let icv = u16::from_le_bytes([body[16], body[17]]) & 0x007F;
-                        if icv != 0x7F {
+                    crate::xls_layout::SHEETEXT if body.len() >= 20 => {
+                        if crate::xls_layout::sheetext_has_tab_color(body) {
                             needs_office = true;
                         }
                     }
