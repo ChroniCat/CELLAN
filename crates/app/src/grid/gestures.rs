@@ -1134,6 +1134,7 @@ impl SheetApp {
                     }
                 } else {
                     self.interaction.header_sel_drag = None;
+                    header_painter_applied = true;
                     if self.clipboard.format_painter.is_some()
                         && !editing_formula
                         && self.editing.is_none()
@@ -1141,7 +1142,6 @@ impl SheetApp {
                         && drag.deselect.is_none()
                     {
                         self.apply_format_painter();
-                        header_painter_applied = true;
                         ctx.request_repaint();
                     }
                 }
@@ -1230,11 +1230,17 @@ impl SheetApp {
                         }
                         None => {
                             let c = view.x.index_at((pos.x - 1.0).max(origin.x + head_w));
+                            let target = (0, c, sheetcore::sync::MAX_ROWS - 1, c);
+                            let was_deselect = ctrl
+                                && !shift
+                                && self.editor.wiz_pick.is_none()
+                                && rect_fully_covered_by(target, &self.expanded_sel_rects());
                             if self.select_axis_header(c, true, ctrl, shift) {
                                 if self.editing.is_none() && self.editor.wiz_pick.is_none() {
                                     self.release_grid_widget_focus(ctx);
                                 }
                                 if !header_painter_applied
+                                    && !was_deselect
                                     && self.clipboard.format_painter.is_some()
                                     && self.editing.is_none()
                                     && self.editor.wiz_pick.is_none()
@@ -1274,11 +1280,17 @@ impl SheetApp {
                         }
                         None => {
                             let r = view.y.index_at((pos.y - 1.0).max(origin.y + hh));
+                            let target = (r, 0, r, sheetcore::sync::MAX_COLS - 1);
+                            let was_deselect = ctrl
+                                && !shift
+                                && self.editor.wiz_pick.is_none()
+                                && rect_fully_covered_by(target, &self.expanded_sel_rects());
                             if self.select_axis_header(r, false, ctrl, shift) {
                                 if self.editing.is_none() && self.editor.wiz_pick.is_none() {
                                     self.release_grid_widget_focus(ctx);
                                 }
                                 if !header_painter_applied
+                                    && !was_deselect
                                     && self.clipboard.format_painter.is_some()
                                     && self.editing.is_none()
                                     && self.editor.wiz_pick.is_none()

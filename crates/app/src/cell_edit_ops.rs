@@ -1580,7 +1580,11 @@ fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
         let ctx = host.ctx_mut();
         clamp_unbounded_row_tails(ctx.wb.sheet(ctx.sheet_idx), &mut rects);
     }
-    if rects.is_empty() {
+    let has_grouped_extra = {
+        let ctx = host.ctx_mut();
+        has_visible_grouped_extra_sheets(&ctx)
+    };
+    if rects.is_empty() && !has_grouped_extra {
         return false;
     }
     let prot_denied = {
@@ -1591,15 +1595,11 @@ fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
             .as_ref()
             .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells))
     };
-    if prot_denied && host.rects_have_locked(&rects) {
+    if prot_denied && !rects.is_empty() && host.rects_have_locked(&rects) {
         *host.ctx_mut().status =
             "工作表受保护：选区含锁定单元格，且未授予「设置单元格格式」权限".into();
         return false;
     }
-    let has_grouped_extra = {
-        let ctx = host.ctx_mut();
-        has_visible_grouped_extra_sheets(&ctx)
-    };
     if !has_grouped_extra && !host.has_net() && rects.iter().any(|&rc| is_axis_rect(rc)) {
         return apply_axis_style_uniform_offline(host, &rects, f);
     }
@@ -3665,18 +3665,20 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
     if let Some(original) = room_original {
         if changes.is_empty() && merge_edit.is_none() && !cf_changed {
             *host.ctx_mut().wb = original;
-        } else if !host.submit_room_paste(original, false, false) {
+            let ctx = host.ctx_mut();
+            if p.continuous {
+                *ctx.status = "格式刷（连续）：继续选择目标区域，Esc 结束".into();
+            } else {
+                *ctx.format_painter = None;
+                *ctx.status = "已套用格式".into();
+            }
             return;
-        } else {
-            let undo_id = host.ctx_mut().undo.top_undo_id();
-            host.sync_wrap_rows_after_style_edit(undo_id, true, true);
         }
-        let ctx = host.ctx_mut();
-        if p.continuous {
-            *ctx.status = "格式刷（连续）：继续选择目标区域，Esc 结束".into();
-        } else {
-            *ctx.format_painter = None;
-            *ctx.status = "已套用格式".into();
+        if !host.submit_room_paste(original, false, false) {
+            return;
+        }
+        if !p.continuous {
+            *host.ctx_mut().format_painter = None;
         }
         return;
     }

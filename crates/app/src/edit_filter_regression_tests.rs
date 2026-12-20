@@ -78,12 +78,18 @@ fn formula(s: &str) -> Cell {
     }
 }
 
-fn run_grid_frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+fn run_grid_frame_mods(
+    app: &mut SheetApp,
+    ctx: &egui::Context,
+    events: Vec<egui::Event>,
+    modifiers: egui::Modifiers,
+) {
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
             egui::vec2(800.0, 600.0),
         )),
+        modifiers,
         events,
         ..Default::default()
     };
@@ -94,29 +100,43 @@ fn run_grid_frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Eve
     });
 }
 
-fn click_pos(app: &mut SheetApp, ctx: &egui::Context, pos: egui::Pos2) {
-    let m = egui::Modifiers::default();
-    run_grid_frame(app, ctx, vec![egui::Event::PointerMoved(pos)]);
-    run_grid_frame(
+fn run_grid_frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+    run_grid_frame_mods(app, ctx, events, egui::Modifiers::default());
+}
+
+fn click_pos_mods(
+    app: &mut SheetApp,
+    ctx: &egui::Context,
+    pos: egui::Pos2,
+    modifiers: egui::Modifiers,
+) {
+    run_grid_frame_mods(app, ctx, vec![egui::Event::PointerMoved(pos)], modifiers);
+    run_grid_frame_mods(
         app,
         ctx,
         vec![egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
             pressed: true,
-            modifiers: m,
+            modifiers,
         }],
+        modifiers,
     );
-    run_grid_frame(
+    run_grid_frame_mods(
         app,
         ctx,
         vec![egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
             pressed: false,
-            modifiers: m,
+            modifiers,
         }],
+        modifiers,
     );
+}
+
+fn click_pos(app: &mut SheetApp, ctx: &egui::Context, pos: egui::Pos2) {
+    click_pos_mods(app, ctx, pos, egui::Modifiers::default());
 }
 
 fn drag_pos(app: &mut SheetApp, ctx: &egui::Context, from: egui::Pos2, to: egui::Pos2) {
@@ -597,20 +617,64 @@ fn format_painter_headers_and_autoscroll_release_via_raw_input() {
     assert_eq!(app.wb.sheet(0).style_of(5, 2), src_sid);
     assert!(app.clipboard.format_painter.is_some());
 
+    // (a1b) Ctrl+click already-selected Column C header (deselect!) must NOT apply format painter
+    let ctrl_mod = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let col_d_hdr = egui::pos2(HEAD_W + cols.pos(3) + cols.size(3) * 0.5, HEAD_H * 0.5);
+    click_pos_mods(&mut app, &ctx, col_d_hdr, ctrl_mod);
+    assert_eq!(app.undo.depth(), (2, 0), "Ctrl+add col D header should paint once: {}", app.status);
+    assert_eq!(app.wb.sheet(0).style_of(0, 3), src_sid);
+    // Clear style on col D cell (6,3) so if Ctrl-deselect of col C falsely triggered painter on remaining col D it would be caught!
+    let alt_sid = app.wb.styles.intern(CellStyle {
+        italic: true,
+        ..Default::default()
+    });
+    app.wb.sheet_mut(0).set_style(6, 3, alt_sid);
+    click_pos_mods(&mut app, &ctx, col_c_hdr, ctrl_mod);
+    assert_eq!(
+        app.undo.depth(),
+        (2, 0),
+        "Ctrl+deselect of already-selected col header must NOT apply format painter: {}",
+        app.status
+    );
+    assert_eq!(
+        app.wb.sheet(0).style_of(6, 3),
+        alt_sid,
+        "Ctrl+deselect col header must not repaint remaining selected column"
+    );
+
     // (a2) Drag across Row headers 4..=5 (rows 3..=4) and release -> paints once on release
     let row_3_hdr = egui::pos2(HEAD_W * 0.5, HEAD_H + rows.pos(3) + rows.size(3) * 0.5);
     let row_4_hdr = egui::pos2(HEAD_W * 0.5, HEAD_H + rows.pos(4) + rows.size(4) * 0.5);
     drag_pos(&mut app, &ctx, row_3_hdr, row_4_hdr);
-    assert_eq!(app.undo.depth(), (2, 0), "row header drag status: {}", app.status);
+    assert_eq!(app.undo.depth(), (3, 0), "row header drag status: {}", app.status);
     assert_eq!(app.wb.sheet(0).style_of(3, 1), src_sid);
     assert_eq!(app.wb.sheet(0).style_of(4, 4), src_sid);
     assert_eq!(app.wb.sheet(0).style_of(5, 1), 0);
     assert!(app.clipboard.format_painter.is_some());
 
+    // (a2b) Ctrl+click already-selected Row 4 (index 3) header (deselect) must NOT apply format painter
+    app.wb.sheet_mut(0).set_style(4, 6, alt_sid);
+    click_pos_mods(&mut app, &ctx, row_3_hdr, ctrl_mod);
+    assert_eq!(
+        app.undo.depth(),
+        (3, 0),
+        "Ctrl+deselect of already-selected row header must NOT apply format painter: {}",
+        app.status
+    );
+    assert_eq!(
+        app.wb.sheet(0).style_of(4, 6),
+        alt_sid,
+        "Ctrl+deselect row header must not repaint remaining selected row"
+    );
+
     // (a3) Click Select-All corner -> paints entire sheet once
     let corner = egui::pos2(HEAD_W * 0.5, HEAD_H * 0.5);
     click_pos(&mut app, &ctx, corner);
-    assert_eq!(app.undo.depth(), (3, 0), "corner click status: {}", app.status);
+    assert_eq!(app.undo.depth(), (4, 0), "corner click status: {}", app.status);
     assert_eq!(app.wb.sheet(0).style_of(20, 10), src_sid);
     assert!(app.apply_undo(false));
     assert_eq!(app.wb.sheet(0).style_of(20, 10), 0);
@@ -627,7 +691,7 @@ fn format_painter_headers_and_autoscroll_release_via_raw_input() {
     );
     let outside = egui::pos2(860.0, 640.0);
     drag_pos(&mut app, &ctx, start, outside);
-    assert_eq!(app.undo.depth(), (3, 0), "clamped autoscroll release should commit");
+    assert_eq!(app.undo.depth(), (4, 0), "clamped autoscroll release should commit");
     assert_eq!(app.wb.sheet(0).style_of(6, 4), src_sid);
     assert_eq!(app.wb.sheet(0).style_of(8, 6), src_sid);
     assert!(
@@ -738,19 +802,63 @@ fn format_painter_atomic_undo_filter_extra_sel_and_wrap_row_height() {
     assert_eq!(app.wb.sheet(0).cf.blocks[0].ranges, vec![(0, 0, 0, 0)]);
     assert!((app.wb.sheet(0).rows.size(3) - default_rh).abs() < 0.5);
 
-    // 2) TCP Collab check: style + CF format painter converges on Host + Guest + Undo
-    let (mut host, mut guest) = collab_pair(&env, setup_wb);
+    // 2) TCP Collab check: style + CF format painter with a prior unrelated undo entry and pre-wrapped
+    // target row must preserve pending room status, must NOT mutate row heights or pollute the prior
+    // undo entry before Host confirms, and must converge cleanly across Host + Guest + Undo.
+    let (mut host, mut guest) = collab_pair(&env, |wb| {
+        setup_wb(wb);
+        // Pre-mark row 5 as wrapped at default height so a buggy premature sync_wrap_rows_after_style_edit
+        // against reverted `original` would mutate row 5 height and attach RowResize to the prior undo entry!
+        let pre_wrap = wb.styles.intern(CellStyle {
+            wrap: true,
+            ..Default::default()
+        });
+        wb.sheet_mut(0).set_style(5, 1, pre_wrap);
+    });
+    let collab_default_rh = host.wb.sheet(0).rows.size(100);
+    // Create an unrelated prior undo entry at F1 (0, 5)
+    host.sel = (0, 5);
+    host.sel_end = (0, 5);
+    host.begin_edit(Some("PRIOR_EDIT".into()));
+    assert!(host.commit_edit(None));
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).value(0, 5) == Value::text("PRIOR_EDIT")
+            && g.wb.sheet(0).value(0, 5) == Value::text("PRIOR_EDIT")
+    });
+    assert_eq!(host.undo.depth(), (1, 0));
+
     host.sel = (0, 0);
     host.sel_end = (0, 0);
     host.ribbon_action("FormatPainter", &ctx);
     host.sel = (3, 1);
     host.sel_end = (5, 1);
     host.apply_format_painter();
+    // Immediately after async room submit (before Host confirms):
+    assert!(
+        host.clipboard.format_painter.is_none(),
+        "single-shot format painter should clear on room submit"
+    );
+    assert!(
+        host.status.contains("等待") || host.status.contains("排队"),
+        "pending room confirmation status must be preserved, got: {}",
+        host.status
+    );
+    assert_eq!(host.undo.depth(), (1, 0), "undo depth must wait for room confirmation");
+    assert!(
+        (host.wb.sheet(0).rows.size(5) - collab_default_rh).abs() < 0.5,
+        "must NOT run sync_wrap_rows_after_style_edit against reverted original before room confirmation (got {})",
+        host.wb.sheet(0).rows.size(5)
+    );
+    assert!(
+        (guest.wb.sheet(0).rows.size(5) - collab_default_rh).abs() < 0.5,
+        "must NOT leak premature row-height Meta broadcast to Guest"
+    );
+
     until(&mut host, &mut guest, |h, g| {
         [h, g].into_iter().all(|a| {
             let sh = a.wb.sheet(0);
             a.wb.styles.get(sh.style_of(3, 1)).wrap
-                && a.wb.styles.get(sh.style_of(5, 1)).wrap
+                && a.wb.styles.get(sh.style_of(5, 1)).bold
                 && sh.style_of(4, 1) == 0
                 && sh.cf.blocks.iter().any(|b| b.ranges.iter().any(|&(r1, c1, r2, c2)| r1 <= 3 && 3 <= r2 && c1 <= 1 && 1 <= c2))
         })
@@ -760,9 +868,19 @@ fn format_painter_atomic_undo_filter_extra_sel_and_wrap_row_height() {
         [h, g].into_iter().all(|a| {
             let sh = a.wb.sheet(0);
             !a.wb.styles.get(sh.style_of(3, 1)).wrap
+                && !a.wb.styles.get(sh.style_of(5, 1)).bold
                 && sh.cf.blocks.len() == 1
                 && sh.cf.blocks[0].ranges == vec![(0, 0, 0, 0)]
+                && sh.value(0, 5) == Value::text("PRIOR_EDIT")
         })
+    });
+    // Undoing the prior edit reverts F1 cleanly without any leaked RowResize side effects
+    assert!(host.apply_undo(false), "prior edit undo failed: {}", host.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).value(0, 5) == Value::Empty
+            && g.wb.sheet(0).value(0, 5) == Value::Empty
+            && (h.wb.sheet(0).rows.size(5) - collab_default_rh).abs() < 0.5
+            && (g.wb.sheet(0).rows.size(5) - collab_default_rh).abs() < 0.5
     });
 }
 
@@ -1089,6 +1207,38 @@ fn style_filter_locked_check_visible_outer_borders_and_grouped_sheet_filter_isol
     assert!(app_g.apply_undo(false));
     assert_eq!(app_g.wb.sheet(0).value(0, 0), Value::text("S0R0"));
     assert_eq!(app_g.wb.sheet(1).value(1, 0), Value::text("S1R1"));
+
+    // Active sheet hides ALL selected rows (0..=2) while grouped Sheet2 still has visible rows (0, 1):
+    // apply_style (which runs through apply_style_cached) must still format Sheet2's visible rows!
+    let mut app_all_hid = SheetApp::new_with_context(&ctx, None);
+    app_all_hid.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+    for r in 0..=2 {
+        app_all_hid.wb.sheet_mut(0).hidden_rows.insert(r);
+    }
+    app_all_hid.wb.sheet_mut(1).hidden_rows.insert(2);
+    app_all_hid.sheet_idx = 0;
+    app_all_hid.interaction.selected_sheets = [0, 1].into_iter().collect();
+    app_all_hid.sel = (0, 0);
+    app_all_hid.sel_end = (2, 0);
+    app_all_hid.apply_style(|st| st.bold = true);
+    for r in 0..=2 {
+        assert!(
+            !app_all_hid.wb.styles.get(app_all_hid.wb.sheet(0).style_of(r, 0)).bold,
+            "active sheet hidden row {r} must stay unbold"
+        );
+    }
+    assert!(
+        app_all_hid.wb.styles.get(app_all_hid.wb.sheet(1).style_of(0, 0)).bold,
+        "grouped Sheet2 visible row 0 must be bolded even when active sheet hides all selected rows"
+    );
+    assert!(
+        app_all_hid.wb.styles.get(app_all_hid.wb.sheet(1).style_of(1, 0)).bold,
+        "grouped Sheet2 visible row 1 must be bolded"
+    );
+    assert!(
+        !app_all_hid.wb.styles.get(app_all_hid.wb.sheet(1).style_of(2, 0)).bold,
+        "grouped Sheet2 hidden row 2 must stay unbold"
+    );
 }
 
 // ============================================================================
