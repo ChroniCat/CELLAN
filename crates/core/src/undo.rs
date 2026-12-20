@@ -3844,7 +3844,7 @@ impl TxAction {
             applied.skipped = deltas.len();
             return Some(applied);
         }
-        for delta in deltas {
+        for delta in deltas.iter() {
             delta.replay(&mut sheets[delta.sheet], redo, &mut applied.style_changes);
             applied.touched.push((delta.sheet, delta.row, delta.col));
         }
@@ -9857,7 +9857,9 @@ impl UndoStack {
                 }
             }
             crate::tx::TxDelta::SparseShift { deltas, .. } => {
-                deltas.shrink_to_fit();
+                if let Some(v) = std::sync::Arc::get_mut(deltas) {
+                    v.shrink_to_fit();
+                }
             }
             _ => {}
         }
@@ -9899,7 +9901,7 @@ impl UndoStack {
         match delta {
             TxDelta::SparseShift { deltas, .. } => {
                 let mut arcs = ArcHeapCounter::default();
-                for d in deltas {
+                for d in deltas.iter() {
                     arcs.add_cell_pair(&d.before, &d.after);
                 }
                 deltas.capacity() * std::mem::size_of::<CellDelta>() + arcs.bytes()
@@ -10052,18 +10054,19 @@ impl UndoStack {
     }
 
     /// One partial shift may span sheets, but it must replay as a single move.
-    pub fn push_cell_shift(&mut self, label: &str, deltas: Vec<CellDelta>, focus: (usize, u32, u32), sheets: &[Sheet]) {
+    pub fn push_cell_shift(&mut self, label: &str, mut deltas: Vec<CellDelta>, focus: (usize, u32, u32), sheets: &[Sheet]) {
         if deltas.is_empty() { return; }
         let mut indices: Vec<_> = deltas.chunk_by(|a, b| a.sheet == b.sheet).map(|group| group[0].sheet).collect();
         indices.push(focus.0);
         indices.sort_unstable();
         indices.dedup();
         let sheet_ids = indices.into_iter().map(|idx| (idx, sheets[idx].identity)).collect();
+        deltas.shrink_to_fit();
         self.push_tx_delta(
             label.to_owned(),
             focus,
             crate::tx::TxDelta::SparseShift {
-                deltas,
+                deltas: std::sync::Arc::new(deltas),
                 sheet_ids,
                 focus_sheet: focus.0,
             },

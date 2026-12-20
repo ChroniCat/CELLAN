@@ -352,6 +352,69 @@ fn f08_cell_shift_incremental_recalc_and_defined_name_safety() {
 }
 
 #[test]
+fn f23_sparse_shift_shares_delta_arc_and_skips_unrelated_foreign_stores() {
+    use std::sync::Arc;
+
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "S".into();
+    wb.sheets[0].set(0, 0, num(10.0));
+    wb.sheets[0].set(1, 0, num(20.0));
+    wb.sheets[0].set(2, 0, num(30.0));
+    wb.sheets[0].set_style(1, 0, 4);
+
+    // Sheet 1: has local formulas & styles, NO cross-sheet formulas -> skipped in before_stores.
+    let mut no_cross = Sheet::new("NoCross");
+    for r in 0..512u32 {
+        no_cross.set(r, 0, num(r as f64));
+        no_cross.set(r, 1, fml(&format!("=A{}+1", r + 1)));
+        no_cross.set_style(r, 0, 2);
+    }
+    wb.sheets.push(no_cross);
+
+    // Sheet 2: has cross-sheet formula AND explicit style -> cell rewritten, style untouched.
+    let mut has_cross = Sheet::new("HasCross");
+    has_cross.set(0, 0, fml("=SUM(S!A1:A3)"));
+    has_cross.set_style(0, 0, 5);
+    wb.sheets.push(has_cross);
+
+    let op = CellShift::new((1, 0, 1, 0), CellShiftDir::Vertical, true);
+    let commit = WorkbookTx::execute(&mut wb, TxIntent::from_cell_shift(0, &op), (0, 1, 0)).unwrap();
+
+    let TxDelta::SparseShift { ref deltas, .. } = commit.delta else {
+        panic!("expected TxDelta::SparseShift");
+    };
+    assert!(
+        Arc::ptr_eq(deltas, &commit.effects.revision_deltas),
+        "SparseShift and revision_deltas must share one Arc<Vec<CellDelta>> without cloning"
+    );
+    assert_eq!(
+        deltas.capacity(),
+        deltas.len(),
+        "deltas must shrink_to_fit before sharing via Arc"
+    );
+    assert_eq!(commit.effects.touched_sheets, vec![0, 2]);
+    let cross_delta = deltas
+        .iter()
+        .find(|d| d.sheet == 2 && d.row == 0 && d.col == 0)
+        .expect("cross-sheet formula delta missing");
+    assert_eq!(cross_delta.before.formula.as_deref(), Some("=SUM(S!A1:A3)"));
+    assert_eq!(cross_delta.after.formula.as_deref(), Some("=SUM(S!A1:A4)"));
+    assert_eq!(cross_delta.before_style, 5);
+    assert_eq!(cross_delta.after_style, 5);
+
+    let mut undo = UndoStack::new();
+    undo.push_tx(commit);
+    undo.undo_workbook(&mut wb, allow_all).unwrap();
+    assert_eq!(wb.sheets[2].formula_of(0, 0), Some("=SUM(S!A1:A3)"));
+    assert_eq!(wb.sheets[2].style_of(0, 0), 5);
+    assert_eq!(wb.sheets[0].style_of(1, 0), 4);
+    undo.redo_workbook(&mut wb, allow_all).unwrap();
+    assert_eq!(wb.sheets[2].formula_of(0, 0), Some("=SUM(S!A1:A4)"));
+    assert_eq!(wb.sheets[2].style_of(0, 0), 5);
+    assert_eq!(wb.sheets[0].style_of(2, 0), 4);
+}
+
+#[test]
 fn metadata_bearing_cell_shift_promotes_to_structure_and_reports_detached_sources() {
     let mut wb = Workbook::new_blank();
     wb.sheets[0].name = "Data".into();
