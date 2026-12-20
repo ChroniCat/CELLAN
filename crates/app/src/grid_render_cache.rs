@@ -2146,15 +2146,22 @@ pub(super) struct Rules {
     stash_restorable: bool,
     lru_wb_epoch: u64,
     sheet_lru: Vec<SheetRenderStash>,
-    /// Per-context row/column header text galley cache (keyed by `(is_col, index, color_u32)`).
+    /// Per-context split row/column header text galley caches (2-generation eviction so
+    /// vertical row scrolling never evicts column headers `A..Z` or causes whole-cache cliffs).
     header_galley_epoch: Option<(u32, u64, FontAtlasId)>,
-    header_galleys: HashMap<(bool, u32, u32), Arc<egui::Galley>>,
-    /// Per-atlas single-line cell text galley deduplication cache (keyed by exact text+font+color+italic+vert_align).
+    col_header_galleys: HashMap<(u32, u32), Arc<egui::Galley>>,
+    col_header_galleys_prev: HashMap<(u32, u32), Arc<egui::Galley>>,
+    row_header_galleys: HashMap<(u32, u32), Arc<egui::Galley>>,
+    row_header_galleys_prev: HashMap<(u32, u32), Arc<egui::Galley>>,
+    /// Per-atlas single-line cell text galley deduplication cache (2-generation eviction).
     cell_galley_epoch: Option<(u32, u64, FontAtlasId)>,
     cell_galleys: HashMap<u64, CellGalleyEntry>,
-    /// Per-header AccessKit label cache `(is_col, idx, selected) -> label` avoiding per-frame
-    /// `format!` / `col_label` churn across ~65 visible row/column headers when UIA is active.
-    header_a11y_labels: HashMap<(bool, u32, bool), Box<str>>,
+    cell_galleys_prev: HashMap<u64, CellGalleyEntry>,
+    /// Split row/column header AccessKit label caches `(idx, selected) -> label` (2-generation eviction).
+    col_header_a11y_labels: HashMap<(u32, bool), Box<str>>,
+    col_header_a11y_labels_prev: HashMap<(u32, bool), Box<str>>,
+    row_header_a11y_labels: HashMap<(u32, bool), Box<str>>,
+    row_header_a11y_labels_prev: HashMap<(u32, bool), Box<str>>,
     /// Cached active-cell & grid-summary AccessKit strings (reused across typing/blink frames).
     pub(crate) cell_a11y_cache: Option<CellA11yCache>,
     pub(crate) grid_a11y_cache: Option<GridA11yCache>,
@@ -2224,6 +2231,7 @@ impl Rules {
         self.sheet_lru.clear();
         self.clear_charts_cache();
         self.cell_galleys.clear();
+        self.cell_galleys_prev.clear();
         self.cell_galley_epoch = None;
         if let Some(w) = self.cf_worker.as_mut() {
             w.in_flight = None;
@@ -2516,6 +2524,7 @@ impl Rules {
         });
         if !epoch_ok {
             self.cell_galleys.clear();
+            self.cell_galleys_prev.clear();
             self.cell_galley_epoch = Some((ppp_bits, fonts_gen, font_atlas.clone()));
         }
         if text.len() > 96 {
@@ -2541,16 +2550,31 @@ impl Rules {
         italic.hash(&mut h);
         vert_align.hash(&mut h);
         let key_hash = h.finish();
-        if let Some(entry) = self.cell_galleys.get(&key_hash) {
-            if entry.size_bits == size_bits
+        let entry_matches = |entry: &CellGalleyEntry| -> bool {
+            entry.size_bits == size_bits
                 && entry.color_bits == color_bits
                 && entry.italic == italic
                 && entry.vert_align == vert_align
                 && &*entry.text == text
                 && entry.family == font.family
-            {
-                return entry.galley.clone();
+        };
+        if let Some(entry) = self.cell_galleys.get(&key_hash)
+            && entry_matches(entry)
+        {
+            return entry.galley.clone();
+        }
+        const CELL_GALLEY_GEN_CAP: usize = CELL_GALLEY_CACHE_CAP / 2;
+        if let Some(entry) = self.cell_galleys_prev.get(&key_hash)
+            && entry_matches(entry)
+        {
+            let promoted = self.cell_galleys_prev.remove(&key_hash).unwrap();
+            let g = promoted.galley.clone();
+            if self.cell_galleys.len() >= CELL_GALLEY_GEN_CAP {
+                self.cell_galleys_prev.clear();
+                std::mem::swap(&mut self.cell_galleys, &mut self.cell_galleys_prev);
             }
+            self.cell_galleys.insert(key_hash, promoted);
+            return g;
         }
         let g = layout_cell_galley_direct(
             painter,
@@ -2562,8 +2586,9 @@ impl Rules {
             None,
             egui::Align::Min,
         );
-        if self.cell_galleys.len() >= CELL_GALLEY_CACHE_CAP {
-            self.cell_galleys.clear();
+        if self.cell_galleys.len() >= CELL_GALLEY_GEN_CAP {
+            self.cell_galleys_prev.clear();
+            std::mem::swap(&mut self.cell_galleys, &mut self.cell_galleys_prev);
         }
         self.cell_galleys.insert(
             key_hash,
@@ -2614,16 +2639,33 @@ impl Rules {
             e.0 == ppp_bits && e.1 == fonts_gen && e.2 == *font_atlas
         });
         if !epoch_ok {
-            self.header_galleys.clear();
+            self.col_header_galleys.clear();
+            self.col_header_galleys_prev.clear();
+            self.row_header_galleys.clear();
+            self.row_header_galleys_prev.clear();
             self.header_galley_epoch = Some((ppp_bits, fonts_gen, font_atlas.clone()));
         }
         let color_bits = u32::from_le_bytes(color.to_array());
-        let key = (is_col, idx, color_bits);
-        if let Some(g) = self.header_galleys.get(&key) {
+        let key = (idx, color_bits);
+        let (cur, prev, gen_cap) = if is_col {
+            (&mut self.col_header_galleys, &mut self.col_header_galleys_prev, 256usize)
+        } else {
+            (&mut self.row_header_galleys, &mut self.row_header_galleys_prev, 512usize)
+        };
+        if let Some(g) = cur.get(&key) {
             return g.clone();
         }
-        if self.header_galleys.len() >= 1024 {
-            self.header_galleys.clear();
+        if let Some(g) = prev.remove(&key) {
+            if cur.len() >= gen_cap {
+                prev.clear();
+                std::mem::swap(cur, prev);
+            }
+            cur.insert(key, g.clone());
+            return g;
+        }
+        if cur.len() >= gen_cap {
+            prev.clear();
+            std::mem::swap(cur, prev);
         }
         let text = if is_col {
             crate::col_label(idx)
@@ -2631,7 +2673,7 @@ impl Rules {
             (idx + 1).to_string()
         };
         let g = painter.layout_no_wrap(text, font.clone(), color);
-        self.header_galleys.insert(key, g.clone());
+        cur.insert(key, g.clone());
         g
     }
 
@@ -2639,15 +2681,16 @@ impl Rules {
     /// `format!` / `col_label` allocations when Windows UIA / AccessKit is active.
     #[inline]
     pub fn header_a11y_label(&mut self, is_col: bool, idx: u32, selected: bool) -> &str {
-        if self.header_a11y_labels.len() >= 1024
-            && !self.header_a11y_labels.contains_key(&(is_col, idx, selected))
-        {
-            self.header_a11y_labels.clear();
-        }
-        &**self
-            .header_a11y_labels
-            .entry((is_col, idx, selected))
-            .or_insert_with(|| {
+        let key = (idx, selected);
+        let (cur, prev, gen_cap) = if is_col {
+            (&mut self.col_header_a11y_labels, &mut self.col_header_a11y_labels_prev, 256usize)
+        } else {
+            (&mut self.row_header_a11y_labels, &mut self.row_header_a11y_labels_prev, 512usize)
+        };
+        if !cur.contains_key(&key) {
+            let entry = if let Some(promoted) = prev.remove(&key) {
+                promoted
+            } else {
                 let s = if is_col {
                     if selected {
                         format!("列 {}，已选中", crate::col_label(idx))
@@ -2660,7 +2703,14 @@ impl Rules {
                     format!("第 {} 行", idx + 1)
                 };
                 s.into_boxed_str()
-            })
+            };
+            if cur.len() >= gen_cap {
+                prev.clear();
+                std::mem::swap(cur, prev);
+            }
+            cur.insert(key, entry);
+        }
+        &cur[&key]
     }
 
     #[inline]
@@ -7480,5 +7530,70 @@ mod tests {
         assert!(!Arc::ptr_eq(&s3, &s4), "cross-sheet edit must invalidate cached sparkline shapes");
         assert_eq!(app.caches.cf_inputs.sparks.series_builds, 2);
         assert_eq!(app.caches.cf_inputs.sparks.shape_builds, 3);
+    }
+
+    #[test]
+    fn header_and_cell_galley_caches_use_split_two_gen_eviction() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let fonts_gen = crate::system_fonts::generation();
+        let mut rules = Rules::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                let atlas = FontAtlasId::current(ctx);
+                let font = egui::FontId::proportional(12.0);
+                let col = Color32::BLACK;
+
+                // Populate column headers A..Z.
+                let col_a = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, true, 0, col);
+                let col_z = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, true, 25, col);
+
+                // Scroll through 1,500 row headers (past 512 generation threshold multiple times).
+                let mut row_510 = None;
+                for r in 0..512u32 {
+                    let g = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, false, r, col);
+                    if r == 510 {
+                        row_510 = Some(g);
+                    }
+                }
+                // Trigger 1st generation rotation (insert row 512): row 510 is still warm in `prev` and promotes cleanly!
+                let _ = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, false, 512, col);
+                let row_510_after = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, false, 510, col);
+                assert!(
+                    Arc::ptr_eq(row_510.as_ref().unwrap(), &row_510_after),
+                    "recent row header must promote from previous generation without re-layout"
+                );
+                for r in 513..1_500u32 {
+                    let _ = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, false, r, col);
+                }
+                // Column headers MUST remain completely untouched by row scrolling!
+                let col_a_after = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, true, 0, col);
+                let col_z_after = rules.header_galley_with_atlas(painter, &font, fonts_gen, &atlas, true, 25, col);
+                assert!(Arc::ptr_eq(&col_a, &col_a_after), "row scroll must not evict column header A");
+                assert!(Arc::ptr_eq(&col_z, &col_z_after), "row scroll must not evict column header Z");
+
+                // Cell galley 2-gen rotation preserves hot entry across the half-cap boundary.
+                let mut g_hot = None;
+                for i in 0..1_024u32 {
+                    let s = format!("cell-{i}");
+                    let g = rules.cell_galley_with_atlas(painter, fonts_gen, &atlas, &s, &font, col, false, 0);
+                    if i == 1_023 {
+                        g_hot = Some(g);
+                    }
+                }
+                // Trigger rotation with entry 1024, then re-query 1023 -> promoted with exact Arc reuse!
+                let _ = rules.cell_galley_with_atlas(painter, fonts_gen, &atlas, "cell-1024", &font, col, false, 0);
+                let g_hot_after = rules.cell_galley_with_atlas(painter, fonts_gen, &atlas, "cell-1023", &font, col, false, 0);
+                assert!(
+                    Arc::ptr_eq(g_hot.as_ref().unwrap(), &g_hot_after),
+                    "hot cell galley must survive generation rotation via warm prev map"
+                );
+            });
+        });
     }
 }
