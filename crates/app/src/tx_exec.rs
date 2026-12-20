@@ -3080,6 +3080,7 @@ impl SheetApp {
             &mut self.doc.collab,
             true,
         );
+        self.enforce_collab_outbox_capacity();
         commit_seq
     }
 
@@ -3118,6 +3119,7 @@ impl SheetApp {
             &mut self.doc.collab,
             false,
         );
+        self.enforce_collab_outbox_capacity();
         commit_seq
     }
 
@@ -3156,6 +3158,7 @@ impl SheetApp {
             &mut self.doc.collab,
             false,
         );
+        self.enforce_collab_outbox_capacity();
         commit_seq
     }
 
@@ -3202,6 +3205,7 @@ impl SheetApp {
             &mut self.doc.collab,
             false,
         );
+        self.enforce_collab_outbox_capacity();
         commit_seq
     }
 
@@ -3238,6 +3242,7 @@ impl SheetApp {
             &mut self.doc.collab,
             false,
         );
+        self.enforce_collab_outbox_capacity();
         commit_seq
     }
 

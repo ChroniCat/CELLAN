@@ -710,6 +710,135 @@ impl SheetApp {
         );
     }
 
+    /// Enforces `CollabOutbox` pending-op limits via coordinate-preserving in-order
+    /// coalescing and, if still over the hard cap, explicitly transitions to offline
+    /// local editing mode with a user notice (never silently drops chunks, F32).
+    pub(crate) fn enforce_collab_outbox_capacity(&mut self) -> bool {
+        let (compact_at, max_ops) = crate::collab_outbox::outbox_capacity_limits();
+        match self.doc.collab.outbox.enforce_capacity(compact_at, max_ops) {
+            crate::collab_outbox::OutboxCapacityOutcome::Overflowed {
+                pending_ops,
+                max_ops,
+            } => {
+                self.switch_to_offline_local_on_outbox_overflow(pending_ops, max_ops);
+                true
+            }
+            crate::collab_outbox::OutboxCapacityOutcome::Ok
+            | crate::collab_outbox::OutboxCapacityOutcome::Compacted { .. } => false,
+        }
+    }
+
+    /// Bounds offline `rejoin_style_outbox` / `rejoin_merge_outbox` for the current
+    /// document via coordinate-preserving coalescing (keeping earliest baseline and
+    /// latest edit), or explicitly transitions to local offline mode on overflow (F32).
+    pub(crate) fn enforce_rejoin_outbox_capacity(&mut self) -> bool {
+        let (compact_at, max_ops) = crate::collab_outbox::outbox_capacity_limits();
+        let uid = self.doc_uid;
+        let style_total: usize = self
+            .doc
+            .collab
+            .rejoin_style_outbox
+            .iter()
+            .filter(|e| e.doc_uid == uid)
+            .map(|e| e.items.len())
+            .sum();
+        let merge_total: usize = self
+            .doc
+            .collab
+            .rejoin_merge_outbox
+            .iter()
+            .filter(|e| e.doc_uid == uid)
+            .count();
+        if style_total.saturating_add(merge_total) <= compact_at {
+            return false;
+        }
+        // Coalesce style entries per (coord, sheet, row, col), preserving earliest before_style.
+        let mut other_styles = Vec::new();
+        let mut grouped: Vec<(
+            crate::cell_shift::OutboxCoord,
+            usize,
+            std::collections::HashMap<
+                (u32, u32),
+                (sheetcore::style::CellStyle, sheetcore::style::CellStyle),
+            >,
+        )> = Vec::new();
+        for entry in std::mem::take(&mut self.doc.collab.rejoin_style_outbox) {
+            if entry.doc_uid != uid {
+                other_styles.push(entry);
+                continue;
+            }
+            let pos = grouped
+                .iter()
+                .position(|(c, sh, _)| *c == entry.coord && *sh == entry.sheet);
+            let map = if let Some(idx) = pos {
+                &mut grouped[idx].2
+            } else {
+                grouped.push((entry.coord, entry.sheet, std::collections::HashMap::new()));
+                &mut grouped.last_mut().unwrap().2
+            };
+            for (r, c, before, after) in entry.items {
+                map.entry((r, c))
+                    .and_modify(|(_, last_after)| *last_after = after.clone())
+                    .or_insert((before, after));
+            }
+        }
+        let mut new_style_total = 0usize;
+        for (coord, sheet, map) in grouped {
+            let mut items: Vec<_> = map
+                .into_iter()
+                .map(|((r, c), (before, after))| (r, c, before, after))
+                .collect();
+            items.sort_unstable_by_key(|&(r, c, _, _)| (r, c));
+            new_style_total += items.len();
+            if !items.is_empty() {
+                other_styles.push(crate::cell_shift::RejoinStyleEntry {
+                    doc_uid: uid,
+                    coord,
+                    sheet,
+                    items,
+                });
+            }
+        }
+        self.doc.collab.rejoin_style_outbox = other_styles;
+
+        // Coalesce consecutive identical-rect merge entries for this document, keeping earliest baseline.
+        let mut next_merges: Vec<crate::cell_shift::RejoinMergeEntry> =
+            Vec::with_capacity(self.doc.collab.rejoin_merge_outbox.len());
+        let mut new_merge_total = 0usize;
+        for entry in std::mem::take(&mut self.doc.collab.rejoin_merge_outbox) {
+            if entry.doc_uid == uid
+                && let Some(prev) = next_merges.last_mut()
+                && prev.doc_uid == uid
+                && prev.coord == entry.coord
+                && prev.sheet == entry.sheet
+                && prev.rect == entry.rect
+            {
+                prev.on = entry.on;
+                continue;
+            }
+            if entry.doc_uid == uid {
+                new_merge_total += 1;
+            }
+            next_merges.push(entry);
+        }
+        self.doc.collab.rejoin_merge_outbox = next_merges;
+
+        let total_after = new_style_total.saturating_add(new_merge_total);
+        if total_after > max_ops {
+            self.switch_to_offline_local_on_outbox_overflow(total_after, max_ops);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn switch_to_offline_local_on_outbox_overflow(&mut self, pending_ops: usize, max_ops: usize) {
+        let _ = self.exit_collab_session_with_timeout(SessionExitReason::LeaveRoom, Duration::ZERO);
+        self.status = format!(
+            "待同步协作修改（{pending_ops} 条）超出队列上限（{max_ops} 条），已切换为本地离线编辑模式，本地修改已完整保留"
+        );
+    }
+
     pub(crate) fn stop_parked_doc_session(doc: &mut DocSession) {
         let source = doc.core.wb.path.clone();
         Self::stop_parked_doc_session_at(doc, source.as_deref());
@@ -4516,5 +4645,90 @@ mod collab_outbox_session_tests {
         }
         guest.leave_session();
         host.leave_session();
+    }
+
+    #[test]
+    fn f32_outbox_overflow_transitions_explicitly_to_offline_local_mode_without_losing_edits() {
+        struct ResetLimits;
+        impl Drop for ResetLimits {
+            fn drop(&mut self) {
+                crate::collab_outbox::set_outbox_capacity_limits_for_test(None);
+            }
+        }
+        let _reset = ResetLimits;
+        crate::collab_outbox::set_outbox_capacity_limits_for_test(Some((4, 8)));
+
+        let _env = TestEnv::new("f32-outbox-offline-fallback");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        let (host_net, _port) = net::host_for_test(1, "Host", "f32-doc", "pw-f32");
+        let session_id = host_net.outbox_session_id();
+        app.doc.collab.peer = Some(Peer::new(1));
+        app.net = Some(host_net);
+        app.doc.collab.room_lost = true; // simulate stalled/offline backlog
+
+        // 1. Repeated edits to the same 2 cells stay below max_ops via compaction.
+        let mut dup_ops = Vec::new();
+        for i in 0..10u32 {
+            app.wb.sheets[0].set(i % 2, 0, text(&format!("v{i}")));
+            dup_ops.push(
+                app.doc
+                    .collab
+                    .peer
+                    .as_mut()
+                    .unwrap()
+                    .local_set_shared(0, i % 2, 0, &text(&format!("v{i}"))),
+            );
+        }
+        app.doc
+            .collab
+            .outbox
+            .enqueue_cells(app.doc_uid, &session_id, dup_ops);
+        assert!(
+            !app.enforce_collab_outbox_capacity(),
+            "compacting duplicate coords to 2 ops must stay connected"
+        );
+        assert!(app.net.is_some());
+        assert_eq!(app.doc.collab.outbox.pending_ops(), 2);
+
+        // 2. Distinct edits exceeding max_ops=8 must NOT silently drop chunks: explicitly
+        //    switch to local offline mode with status notice while preserving local edits.
+        let mut distinct_ops = Vec::new();
+        for r in 2..14u32 {
+            app.wb.sheets[0].set(r, 0, text(&format!("keep-{r}")));
+            distinct_ops.push(
+                app.doc
+                    .collab
+                    .peer
+                    .as_mut()
+                    .unwrap()
+                    .local_set_shared(0, r, 0, &text(&format!("keep-{r}"))),
+            );
+        }
+        app.doc
+            .collab
+            .outbox
+            .enqueue_cells(app.doc_uid, &session_id, distinct_ops);
+        assert!(
+            app.enforce_collab_outbox_capacity(),
+            "distinct pending ops > max_ops must transition explicitly to offline local mode"
+        );
+        assert!(app.net.is_none());
+        assert!(!app.doc.collab.room_lost);
+        assert!(app.doc.collab.outbox.is_empty());
+        assert!(
+            app.status.contains("本地离线编辑模式"),
+            "unexpected status: {}",
+            app.status
+        );
+        for r in 2..14u32 {
+            assert_eq!(
+                app.wb.sheet(0).value(r, 0),
+                Value::Text(format!("keep-{r}").into()),
+                "local edit at row {r} must remain intact after offline fallback"
+            );
+        }
     }
 }

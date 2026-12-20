@@ -5406,6 +5406,7 @@ impl SheetApp {
             sheet,
             items,
         });
+        self.enforce_rejoin_outbox_capacity();
     }
 
     fn push_rejoin_merge(&mut self, sheet: usize, rect: (u32, u32, u32, u32), on: bool) {
@@ -5418,6 +5419,7 @@ impl SheetApp {
             before_present: !on,
             on,
         });
+        self.enforce_rejoin_outbox_capacity();
     }
 
     fn queue_or_broadcast_style(
