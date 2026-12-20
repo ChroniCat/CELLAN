@@ -16416,167 +16416,232 @@ impl Store {
                     .is_some_and(|esc| contains_ascii_ci(prefix, esc.as_bytes()))
         };
 
-        let mut candidates: Vec<(u32, &mut Arc<Page>)> = Vec::new();
-        for (pi, slot) in self.pages.iter_mut().enumerate() {
-            if let Some(page) = slot.as_mut()
-                && page.may_have_formula
-                && page.may_have_qualified_formula
-            {
-                candidates.push((pi as u32, page));
-            }
-        }
-        if let Some(far) = self.far_pages.as_deref_mut() {
-            for (&pi, page) in far.iter_mut() {
-                if page.may_have_formula && page.may_have_qualified_formula {
-                    candidates.push((pi, page));
-                }
-            }
-        }
-        if candidates.is_empty() {
+        if !self
+            .iter_pages()
+            .any(|(_, page)| page.may_have_formula && page.may_have_qualified_formula)
+        {
             return (false, Vec::new());
         }
 
-        let process_page = |pi: u32,
-                            page_arc: &mut Arc<Page>,
-                            scratch: &mut S,
-                            local_coords: &mut Vec<CellRef>|
-         -> (bool, Option<(u32, Arc<Page>)>) {
+        let process_shared_page = |pi: u32,
+                                   page_arc: &Arc<Page>,
+                                   scratch: &mut S,
+                                   local_coords: &mut Vec<CellRef>|
+         -> Option<(u32, Arc<Page>)> {
             let base = pi * PAGE_ROWS;
-            if let Some(page) = Arc::get_mut(page_arc) {
-                let mut page_changed = false;
-                let mut any_qual = page.may_have_qualified_formula;
-                page.cols.for_each_entry_mut(|col, slab_arc| {
-                    if !matches!(slab_arc.as_ref(), ColSlab::Mixed(_)) {
-                        return;
-                    }
-                    if let Some(ColSlab::Mixed(ms)) = Arc::get_mut(slab_arc) {
-                        if rewrite_slab(
-                            ms,
-                            base,
-                            col,
-                            scratch,
-                            &matches_foreign,
-                            &mut any_qual,
-                            if collect_coords { Some(local_coords) } else { None },
-                        ) {
-                            page_changed = true;
-                        }
-                    } else if let ColSlab::Mixed(cs) = slab_arc.as_ref() {
-                        if !cs.dirty_mut && cs.formula_mask == [0; 4] {
-                            return;
-                        }
-                        let mut cloned = cs.clone();
-                        if rewrite_slab(
-                            &mut cloned,
-                            base,
-                            col,
-                            scratch,
-                            &matches_foreign,
-                            &mut any_qual,
-                            if collect_coords { Some(local_coords) } else { None },
-                        ) {
-                            *slab_arc = Arc::new(ColSlab::Mixed(cloned));
-                            page_changed = true;
-                        }
-                    }
-                });
-                if page_changed {
-                    page.may_have_qualified_formula = any_qual;
+            let mut updated_cols: Vec<(u32, Arc<ColSlab>)> = Vec::new();
+            let mut any_qual = page_arc.may_have_qualified_formula;
+            for (col, slab) in page_arc.cols.iter_entries() {
+                let ColSlab::Mixed(cs) = slab.as_ref() else {
+                    continue;
+                };
+                if !cs.dirty_mut && cs.formula_mask == [0; 4] {
+                    continue;
                 }
-                (page_changed, None)
-            } else {
-                let mut updated_cols: Vec<(u32, Arc<ColSlab>)> = Vec::new();
-                let mut any_qual = page_arc.may_have_qualified_formula;
-                for (col, slab) in page_arc.cols.iter_entries() {
-                    let ColSlab::Mixed(cs) = slab.as_ref() else {
-                        continue;
-                    };
-                    if !cs.dirty_mut && cs.formula_mask == [0; 4] {
-                        continue;
-                    }
-                    let mut cloned = cs.clone();
-                    if rewrite_slab(
-                        &mut cloned,
-                        base,
-                        col,
-                        scratch,
-                        &matches_foreign,
-                        &mut any_qual,
-                        if collect_coords { Some(local_coords) } else { None },
-                    ) {
-                        updated_cols.push((col, Arc::new(ColSlab::Mixed(cloned))));
-                    }
+                let mut cloned = cs.clone();
+                if rewrite_slab(
+                    &mut cloned,
+                    base,
+                    col,
+                    scratch,
+                    &matches_foreign,
+                    &mut any_qual,
+                    if collect_coords { Some(local_coords) } else { None },
+                ) {
+                    updated_cols.push((col, Arc::new(ColSlab::Mixed(cloned))));
                 }
-                if updated_cols.is_empty() {
-                    return (false, None);
-                }
-                let mut new_page = page_arc.as_ref().clone();
-                new_page.may_have_qualified_formula = any_qual;
-                for (col, slab) in updated_cols {
-                    new_page.cols.set(col, slab);
-                }
-                (false, Some((pi, Arc::new(new_page))))
             }
+            if updated_cols.is_empty() {
+                return None;
+            }
+            let mut new_page = page_arc.as_ref().clone();
+            new_page.may_have_qualified_formula = any_qual;
+            for (col, slab) in updated_cols {
+                new_page.cols.set(col, slab);
+            }
+            Some((pi, Arc::new(new_page)))
         };
 
         let mut all_coords: Vec<CellRef> = Vec::new();
         let mut deferred_updates: Vec<(u32, Arc<Page>)> = Vec::new();
         let mut in_place_changed = false;
-        if candidates.len() < 8 {
-            let mut scratch = init_worker();
-            for (pi, page_arc) in &mut candidates {
-                let (mutated, deferred) =
-                    process_page(*pi, page_arc, &mut scratch, &mut all_coords);
-                in_place_changed |= mutated;
-                if let Some(upd) = deferred {
-                    deferred_updates.push(upd);
-                }
-            }
-        } else {
-            let max_w = crate::formula::pool::max_workers().min(16);
-            let workers = max_w.min(candidates.len().div_ceil(4)).max(1);
-            let chunk_size = (candidates.len() / (workers * 4)).clamp(1, 16);
-            let any_in_place = std::sync::atomic::AtomicBool::new(false);
-            let work = std::sync::Mutex::new(candidates.chunks_mut(chunk_size));
-            let shared_updates = std::sync::Mutex::new(Vec::<(u32, Arc<Page>)>::new());
-            let shared_coords = std::sync::Mutex::new(Vec::<CellRef>::new());
-            crate::formula::pool::run_parallel(workers, |_| {
+        if self.pages.is_shared() {
+            let candidates: Vec<(u32, &Arc<Page>)> = self
+                .iter_pages()
+                .filter(|(_, page)| page.may_have_formula && page.may_have_qualified_formula)
+                .collect();
+            if candidates.len() < 8 {
                 let mut scratch = init_worker();
-                let mut local_in_place = false;
-                let mut local_updates = Vec::new();
-                let mut local_coords = Vec::new();
-                loop {
-                    let chunk = {
-                        let mut guard = work.lock().unwrap();
-                        guard.next()
-                    };
-                    let Some(chunk) = chunk else {
-                        break;
-                    };
-                    for (pi, page_arc) in chunk.iter_mut() {
-                        let (mutated, deferred) =
-                            process_page(*pi, page_arc, &mut scratch, &mut local_coords);
-                        local_in_place |= mutated;
-                        if let Some(upd) = deferred {
-                            local_updates.push(upd);
-                        }
+                for &(pi, page_arc) in &candidates {
+                    if let Some(upd) =
+                        process_shared_page(pi, page_arc, &mut scratch, &mut all_coords)
+                    {
+                        deferred_updates.push(upd);
                     }
                 }
-                if local_in_place {
-                    any_in_place.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                let max_w = crate::formula::pool::max_workers().min(16);
+                let workers = max_w.min(candidates.len().div_ceil(4)).max(1);
+                let chunk_size = (candidates.len() / (workers * 4)).clamp(1, 16);
+                let work = std::sync::Mutex::new(candidates.chunks(chunk_size));
+                let shared_updates = std::sync::Mutex::new(Vec::<(u32, Arc<Page>)>::new());
+                let shared_coords = std::sync::Mutex::new(Vec::<CellRef>::new());
+                crate::formula::pool::run_parallel(workers, |_| {
+                    let mut scratch = init_worker();
+                    let mut local_updates = Vec::new();
+                    let mut local_coords = Vec::new();
+                    loop {
+                        let chunk = {
+                            let mut guard = work.lock().unwrap();
+                            guard.next()
+                        };
+                        let Some(chunk) = chunk else {
+                            break;
+                        };
+                        for &(pi, page_arc) in chunk {
+                            if let Some(upd) =
+                                process_shared_page(pi, page_arc, &mut scratch, &mut local_coords)
+                            {
+                                local_updates.push(upd);
+                            }
+                        }
+                    }
+                    if !local_updates.is_empty() {
+                        shared_updates.lock().unwrap().extend(local_updates);
+                    }
+                    if collect_coords && !local_coords.is_empty() {
+                        shared_coords.lock().unwrap().extend(local_coords);
+                    }
+                });
+                deferred_updates = shared_updates.into_inner().unwrap();
+                all_coords = shared_coords.into_inner().unwrap();
+            }
+        } else {
+            let mut candidates: Vec<(u32, &mut Arc<Page>)> = Vec::new();
+            for (pi, slot) in self.pages.make_mut().iter_mut().enumerate() {
+                if let Some(page) = slot.as_mut()
+                    && page.may_have_formula
+                    && page.may_have_qualified_formula
+                {
+                    candidates.push((pi as u32, page));
                 }
-                if !local_updates.is_empty() {
-                    shared_updates.lock().unwrap().extend(local_updates);
+            }
+            if let Some(far) = self.far_pages.as_deref_mut() {
+                for (&pi, page) in far.iter_mut() {
+                    if page.may_have_formula && page.may_have_qualified_formula {
+                        candidates.push((pi, page));
+                    }
                 }
-                if collect_coords && !local_coords.is_empty() {
-                    shared_coords.lock().unwrap().extend(local_coords);
+            }
+
+            let process_page = |pi: u32,
+                                page_arc: &mut Arc<Page>,
+                                scratch: &mut S,
+                                local_coords: &mut Vec<CellRef>|
+             -> (bool, Option<(u32, Arc<Page>)>) {
+                let base = pi * PAGE_ROWS;
+                if let Some(page) = Arc::get_mut(page_arc) {
+                    let mut page_changed = false;
+                    let mut any_qual = page.may_have_qualified_formula;
+                    page.cols.for_each_entry_mut(|col, slab_arc| {
+                        if !matches!(slab_arc.as_ref(), ColSlab::Mixed(_)) {
+                            return;
+                        }
+                        if let Some(ColSlab::Mixed(ms)) = Arc::get_mut(slab_arc) {
+                            if rewrite_slab(
+                                ms,
+                                base,
+                                col,
+                                scratch,
+                                &matches_foreign,
+                                &mut any_qual,
+                                if collect_coords { Some(local_coords) } else { None },
+                            ) {
+                                page_changed = true;
+                            }
+                        } else if let ColSlab::Mixed(cs) = slab_arc.as_ref() {
+                            if !cs.dirty_mut && cs.formula_mask == [0; 4] {
+                                return;
+                            }
+                            let mut cloned = cs.clone();
+                            if rewrite_slab(
+                                &mut cloned,
+                                base,
+                                col,
+                                scratch,
+                                &matches_foreign,
+                                &mut any_qual,
+                                if collect_coords { Some(local_coords) } else { None },
+                            ) {
+                                *slab_arc = Arc::new(ColSlab::Mixed(cloned));
+                                page_changed = true;
+                            }
+                        }
+                    });
+                    if page_changed {
+                        page.may_have_qualified_formula = any_qual;
+                    }
+                    (page_changed, None)
+                } else {
+                    (false, process_shared_page(pi, page_arc, scratch, local_coords))
                 }
-            });
-            in_place_changed = any_in_place.load(std::sync::atomic::Ordering::Relaxed);
-            deferred_updates = shared_updates.into_inner().unwrap();
-            all_coords = shared_coords.into_inner().unwrap();
+            };
+
+            if candidates.len() < 8 {
+                let mut scratch = init_worker();
+                for (pi, page_arc) in &mut candidates {
+                    let (mutated, deferred) =
+                        process_page(*pi, page_arc, &mut scratch, &mut all_coords);
+                    in_place_changed |= mutated;
+                    if let Some(upd) = deferred {
+                        deferred_updates.push(upd);
+                    }
+                }
+            } else {
+                let max_w = crate::formula::pool::max_workers().min(16);
+                let workers = max_w.min(candidates.len().div_ceil(4)).max(1);
+                let chunk_size = (candidates.len() / (workers * 4)).clamp(1, 16);
+                let any_in_place = std::sync::atomic::AtomicBool::new(false);
+                let work = std::sync::Mutex::new(candidates.chunks_mut(chunk_size));
+                let shared_updates = std::sync::Mutex::new(Vec::<(u32, Arc<Page>)>::new());
+                let shared_coords = std::sync::Mutex::new(Vec::<CellRef>::new());
+                crate::formula::pool::run_parallel(workers, |_| {
+                    let mut scratch = init_worker();
+                    let mut local_in_place = false;
+                    let mut local_updates = Vec::new();
+                    let mut local_coords = Vec::new();
+                    loop {
+                        let chunk = {
+                            let mut guard = work.lock().unwrap();
+                            guard.next()
+                        };
+                        let Some(chunk) = chunk else {
+                            break;
+                        };
+                        for (pi, page_arc) in chunk.iter_mut() {
+                            let (mutated, deferred) =
+                                process_page(*pi, page_arc, &mut scratch, &mut local_coords);
+                            local_in_place |= mutated;
+                            if let Some(upd) = deferred {
+                                local_updates.push(upd);
+                            }
+                        }
+                    }
+                    if local_in_place {
+                        any_in_place.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if !local_updates.is_empty() {
+                        shared_updates.lock().unwrap().extend(local_updates);
+                    }
+                    if collect_coords && !local_coords.is_empty() {
+                        shared_coords.lock().unwrap().extend(local_coords);
+                    }
+                });
+                in_place_changed = any_in_place.load(std::sync::atomic::Ordering::Relaxed);
+                deferred_updates = shared_updates.into_inner().unwrap();
+                all_coords = shared_coords.into_inner().unwrap();
+            }
         }
-        drop(candidates);
 
         let changed = in_place_changed || !deferred_updates.is_empty();
         if !deferred_updates.is_empty() {

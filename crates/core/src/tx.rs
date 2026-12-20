@@ -5888,7 +5888,7 @@ impl WorkbookTx {
         if intent.is_simple_cell_batch() && !has_dynamic_clear_change {
             let strip_rich = intent.strips_rich_uniformly();
             let batch = intent.into_cell_batch();
-            return Self::execute_cell_batch_impl(wb, batch, label, focus, strip_rich);
+            return Self::execute_cell_batch_impl(wb, batch, label, focus, strip_rich, &[]);
         }
 
         let before_sheet = wb.sheets[si].clone();
@@ -6115,6 +6115,7 @@ impl WorkbookTx {
                     revision_deltas: Default::default(),
                     touched_sheets: vec![si],
                     new_focus: None,
+                    external_ref_changes: Vec::new(),
                 },
                 delivery: TxDeliveryState::LocalCommitted,
                 by_site: 0,
